@@ -26,9 +26,14 @@ help: ## List targets
 check: catalog cli-test lint security ## Run every static check that is installed locally
 
 .PHONY: catalog
-catalog: ## Verify catalog structure, cross-references, profiles, examples and vendored charts
+catalog: ## Verify catalog, profiles, examples, vendored charts and generated docs
 	$(PYTHON) scripts/verify-catalog.py
+	$(PYTHON) scripts/gen-docs.py --check
 	@if [ -x scripts/verify-vendored-charts.sh ]; then scripts/verify-vendored-charts.sh; fi
+
+.PHONY: docs
+docs: ## Regenerate docs/profiles.md and docs/matrices/ from catalog/ and profiles/
+	$(PYTHON) scripts/gen-docs.py
 
 .PHONY: catalog-online
 catalog-online: ## Re-resolve every catalog digest and checksum from registries and GitHub (network)
