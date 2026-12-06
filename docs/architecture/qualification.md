@@ -1,0 +1,52 @@
+# Qualification
+
+Every deployment target, infrastructure provider, Terraform blueprint and profile in Bastion carries
+exactly one qualification status (ADR-0009). The status says what has actually been exercised, not
+what the artifacts are meant to do.
+
+## Statuses
+
+| Status | Meaning | Required evidence | CLI behaviour |
+|---|---|---|---|
+| `qualified` | Full lifecycle exercised end to end: provision (when applicable), deploy, verify, upgrade, rollback, destroy. | A CI job that runs on every change, or a dated record under `docs/qualification/` naming the versions, commands, environment and results. | Runs normally. |
+| `partial` | Some lifecycle operations exercised against real infrastructure (for example deploy, verify and destroy); others validated only statically. | Same as `qualified`, scoped to the operations listed in the record. | Runs normally; operations outside the record print a notice. |
+| `experimental` | Artifacts exist and pass static validation (`tofu validate`, `helm lint`, `ansible-lint`, schema checks, policy scans) but have never been applied to real infrastructure by the project. | Static checks in CI. | Prints a warning before acting; protected environments additionally require `--allow-experimental`. |
+| `planned` | On the roadmap. Nothing ships. | None. | Refused (exit 5). |
+| `unsupported` | Not planned. | None. | Refused (exit 5). |
+| `qualified-for-tests` | A local cluster type used only by Bastion's own test suite (kind). | The e2e job that uses it. | Not a customer target. |
+
+## What does not count as evidence
+
+- A successful `ferrum-bastion render`, `helm template`, `tofu plan`, `tofu validate` or
+  `ansible-playbook --check`. These prove that artifacts are well formed, not that a deployment works.
+- A deployment that was never verified (health endpoints, admin API reachability, end-to-end request
+  through the gateway) or never destroyed cleanly.
+- A test against a mock of the target API.
+
+## Recording evidence
+
+A qualification record lives at `docs/qualification/<date>-<target>.md` and states:
+
+1. Bastion commit, suite release and lock digest.
+2. Target and environment (cluster version, cloud region, instance types, tool versions).
+3. Exact commands run and their exit codes.
+4. Verification results (`ferrum-bastion verify` output, Anvil results if run).
+5. Timings and resource footprint where measured (see `docs/benchmarks.md`).
+6. Teardown result, including a check that no `managed` resources remain.
+7. Known limitations observed.
+
+CI jobs that qualify a target upload their evidence (deployment summary, redacted logs) as workflow
+artifacts; the status in `catalog/providers.yaml` names the job in `evidence`.
+
+## Real-cloud qualification
+
+Real-cloud runs create billable resources and are therefore never automatic. They run only through
+the `cloud-qualification` workflow, which requires a manual dispatch, an explicit authorization
+phrase, a protected GitHub environment with required reviewers, short-lived OIDC credentials, a
+hard time-to-live and an unconditional teardown step. See `docs/qualification/README.md`.
+
+## Changing a status
+
+A pull request that changes a status in `catalog/providers.yaml` or a profile must include the
+evidence (or the CI job that produces it) and update `docs/STATUS.md` in the same change. Downgrades
+(for example after an upstream change breaks a path) need no evidence and should happen promptly.

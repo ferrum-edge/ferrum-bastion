@@ -1,0 +1,32 @@
+# Shared yamllint configuration (make lint). Line length is relaxed for long image digests,
+# citations and command lines; everything else follows the default rule set.
+extends: default
+
+ignore: |
+  kubernetes/helm/vendor/
+  **/templates/
+  target/
+  target/
+  rendered/
+  .bastion/
+  tests/e2e/compose/.work/
+
+rules:
+  line-length:
+    max: 160
+    level: error
+  document-start: disable
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  braces:
+    max-spaces-inside: 1
+  brackets:
+    max-spaces-inside: 1
+  # ansible-lint (production profile) requires these octal settings.
+  octal-values:
+    forbid-implicit-octal: true
+    forbid-explicit-octal: true

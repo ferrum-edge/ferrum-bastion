@@ -19,3 +19,5 @@ crash.log
 # Python
 .venv/
 venv/
+# Test and e2e scratch directories (may hold throwaway keys and generated config)
+.work/

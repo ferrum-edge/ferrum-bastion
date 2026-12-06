@@ -1,0 +1,15 @@
+# Checkov IaC scanning. Each skip must carry a reason; prefer inline `#checkov:skip=` comments next to
+# the resource so the justification travels with the code.
+framework:
+  - terraform
+  - kubernetes
+  - helm
+  - dockerfile
+  - github_actions
+  - secrets
+skip-path:
+  - kubernetes/helm/vendor
+  - target
+  - tests/integration/migration/.work
+quiet: true
+compact: true
