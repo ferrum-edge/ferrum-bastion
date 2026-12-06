@@ -1,0 +1,23 @@
+# Deployment profile: Hybrid Cloud
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: hybrid
+  title: Hybrid Cloud
+  status: supported
+spec:
+  summary: "Control planes in one environment (cloud or data center) and data planes split across cloud Kubernetes and on-prem VMs."
+  supportedTargets: [kubernetes, vm]
+  products: [edge, foundry]
+  footprint: "As distributed, with at least one kubernetes target and one vm target in the same environment."
+  costDrivers: "As distributed plus private connectivity (VPN/interconnect) between sites."
+  limitations:
+    - "CP gRPC (50051) must be reachable from every data plane site over TLS; plaintext is refused in protected environments."
+  defaults:
+    products:
+      edge: {enabled: true, mode: cp-dp, replicas: 2, database: edge, dataPlane: {replicas: 2}, grpcTls: {mode: generated}}
+    databases:
+      edge: {engine: postgres, ownership: referenced}
+    secrets:
+      edgeAdminJwt: {generate: {}}
+      edgeCpDpJwt: {generate: {}}

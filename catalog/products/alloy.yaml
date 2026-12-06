@@ -1,0 +1,48 @@
+# Ferrum Alloy — verified product inventory entry (sources: ferrum-alloy@v1.0.0
+# crates/*, examples/edge-observability, docs/getting-started.md, rust-toolchain.toml).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: alloy
+  name: Ferrum Alloy
+  repository: https://github.com/ferrum-edge/ferrum-alloy
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: application-toolkit
+  description: Rust/Axum toolkit for API services that run behind Ferrum Edge. Not a running server product.
+  deployable: false # customers deploy services built with it; Bastion ships reference deployments
+  dependsOn:
+    - product: edge
+      interface: backend-mtls (SPIFFE gateway identity)
+  versions:
+    - version: 1.0.0
+      tag: v1.0.0
+      commit: d95e7aecd526c8973be7b1369519c342b086b3bf
+      released: "2026-12-05"
+      contracts: contracts-edge-1.0.1
+      requires:
+        edge: 1.0.1
+      distribution:
+        cargo: 'ferrum-alloy = { git = "https://github.com/ferrum-edge/ferrum-alloy", tag = "v1.0.0" }'
+        cli: cargo install --locked --git https://github.com/ferrum-edge/ferrum-alloy --tag v1.0.0 ferrum-alloy-cli
+        msrv: "1.94"
+        toolchain: "1.98.1"
+  runtime:
+    defaults:
+      appBind: 127.0.0.1:8080 # containers must set FERRUM_ALLOY_BIND=0.0.0.0:8080
+      managementBind: 127.0.0.1:9090
+    health:
+      - {name: liveness, path: /livez, auth: none}
+      - {name: readiness, path: /readyz, auth: none}
+      - {name: health, path: /health, auth: "bearer token >= 32 chars (FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE)"}
+      - {name: metrics, path: /metrics, auth: "bearer token >= 32 chars"}
+    otel: {protocol: otlp-http-protobuf, enableEnv: FERRUM_ALLOY_OTLP_ENABLED, endpointEnv: FERRUM_ALLOY_OTLP_ENDPOINT}
+    gatewayIdentity:
+      mechanism: mTLS with SPIFFE identity
+      serviceEnv: [FERRUM_ALLOY_TLS_*, FERRUM_ALLOY_TRUSTED_IDENTITIES, FERRUM_ALLOY_EDGE_MODE]
+      edgeProxyFields: [backend_tls_client_cert_path, backend_tls_client_key_path, backend_tls_server_ca_cert_path, backend_tls_verify_server_cert]
+  sources:
+    - crates/ferrum-alloy
+    - crates/ferrum-alloy-edge
+    - crates/ferrum-alloy-cli
+    - examples/edge-observability

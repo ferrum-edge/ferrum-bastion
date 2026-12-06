@@ -1,0 +1,42 @@
+# Ferrum Contracts — verified product inventory entry (sources: ferrum-contracts@contracts-edge-1.0.1
+# README.md, docs/versioning.md, docs/adoption.md, docs/allowed_signers).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: contracts
+  name: Ferrum Contracts
+  repository: https://github.com/ferrum-edge/ferrum-contracts
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: contracts
+  description: Versioned cross-product wire contracts (JSON Schema 2020-12 schemas, vocabularies, conformance fixtures).
+  deployable: false
+  versions:
+    - version: contracts-edge-1.0.1
+      tag: contracts-edge-1.0.1
+      tagObject: a834ad82cc4c5e987eba122f542e9d3aee90d1b8
+      commit: fe3d0661d5262fb920fe44c481b73f1bd1c5df7d
+      released: "2026-12-04"
+      edge: 1.0.1
+      releaseAssets: [] # consumers vendor files from the signed tag and record a PIN file
+      verification:
+        method: ssh-signed git tag
+        command: git verify-tag contracts-edge-1.0.1 (with gpg.ssh.allowedSignersFile = docs/allowed_signers)
+        signerFingerprint: SHA256:Vmu4Mlo+BWuA7Utxg3kBmxCak87nfJxwNN1uWKXRDJQ
+  consumption:
+    vendorPath: contracts/ferrum-contracts/
+    pinFile: contracts/ferrum-contracts/PIN
+    gitattributes: "-text"
+    usedByBastion:
+      - resource-schemas/ProxyCreate.schema.json
+      - resource-schemas/UpstreamCreate.schema.json
+      - resource-schemas/ConsumerCreate.schema.json
+      - resource-schemas/PluginConfigCreate.schema.json
+  upstreamGaps:
+    - No cross-product compatibility matrix (closest: docs/versioning.md Edge->contracts tag table).
+    - No schema for a whole file-mode configuration document; only per-resource Create schemas.
+  sources:
+    - README.md
+    - docs/versioning.md
+    - docs/adoption.md
+    - docs/allowed_signers

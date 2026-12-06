@@ -1,0 +1,22 @@
+# ADR-0004: Suite releases, compatibility enforcement and lockfiles
+
+- Status: accepted
+- Date: 2026-12-06
+
+## Context
+Upstream products pin each other by exact versions (Foundry v1.0.0, Nexus v1.0.0 and GitForgeOps
+v1.0.1 all pin Edge v1.0.1 image digest `sha256:c86003cf...` and `contracts-edge-1.0.1`). Edge CP and DP
+must run an identical build. ferrum-contracts publishes no cross-product matrix.
+
+## Decision
+- `catalog/releases/<YYYY.MM.N>.yaml` defines a **suite release**: one version per product, each
+  pairing backed by evidence from the product's own release (`evidence:`). A stack selects exactly
+  one suite. Bastion refuses product versions outside the selected suite.
+- `ferrum-stack.lock` records exact artifacts (digests, sha256, commits, vendored chart hashes,
+  contracts version, spec digest). Deploys use only the lock. The lock changes only through
+  `ferrum-bastion lock --update` and is reviewed like code.
+- New upstream releases never upgrade a stack automatically. A scheduled workflow proposes a new
+  suite release (pull request) after integration tests; customers adopt it by changing `suite:`
+  and re-locking.
+- Upgrade ordering is derived from the catalog: backups first; Edge CP before DPs (same window);
+  Edge before Foundry/Nexus; Nexus migrations with all Nexus instances stopped.

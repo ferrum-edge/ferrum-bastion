@@ -1,0 +1,100 @@
+# Ferrum Nexus — verified product inventory entry (sources: ferrum-nexus@v1.0.0
+# server/src/config/index.ts, docker/Dockerfile, docs/operations.md, docs/security.md,
+# release/compatibility.env, contracts/ferrum-contracts/PIN).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: nexus
+  name: Ferrum Nexus
+  repository: https://github.com/ferrum-edge/ferrum-nexus
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: developer-portal
+  description: Developer portal for discovering, publishing, securing and enabling APIs served through Ferrum Edge.
+  deployable: true
+  dependsOn:
+    - product: edge
+      interface: admin-api
+      requires: {edgeVersion: exact, contracts: exact, sharedNamespace: true}
+    - kind: database
+      engines: [sqlite, postgres, mysql, mongodb]
+  versions:
+    - version: 1.0.0
+      tag: v1.0.0
+      commit: 40e21d0fc16af459f0edb4b773d891421b61129a
+      released: "2026-12-05"
+      contracts: contracts-edge-1.0.1
+      requires:
+        edge: 1.0.1
+        edgeImageDigest: sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+      images: [] # NOT PUBLISHED: releases are tagged source builds (no GHCR/Docker Hub image, no release assets)
+      build:
+        # Bastion builds the image from the exact tagged commit when no customer image is supplied.
+        context: https://github.com/ferrum-edge/ferrum-nexus.git#40e21d0fc16af459f0edb4b773d891421b61129a
+        dockerfile: docker/Dockerfile
+        base: node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+        script: scripts/build-nexus-image.sh
+      migrations:
+        automaticIn: [empty-database-only]
+        explicit: node server/dist/db/migrate-cli.js
+        requiresAllInstancesStopped: true
+        forwardOnly: true
+        rollback: restore-paired-backup (Nexus database + Edge /backup taken together)
+  runtime:
+    ports:
+      - {name: http, port: 8787, protocol: TCP}
+    health:
+      - {name: health, path: /api/health, auth: none, unhealthyWhen: database probe fails (gateway-down is 200 degraded)}
+      - {name: edge, path: /api/health/edge, auth: none}
+    metrics: none
+    stateless: false
+    volumes: [/app/data] # SQLite default path /app/data/nexus.sqlite
+    replicas: {max: 1, horizontal: false, note: "exactly one active writer; active/passive only"}
+    edgeConnection:
+      adminUrlEnv: FERRUM_ADMIN_URL
+      jwtSecretEnv: FERRUM_ADMIN_JWT_SECRET # must equal Edge FERRUM_ADMIN_JWT_SECRET
+      jwtAudienceEnv: FERRUM_ADMIN_JWT_AUDIENCE
+      namespaceEnv: FERRUM_NAMESPACE # must equal the serving Edge namespace (Nexus default "nexus", Edge default "ferrum")
+      caEnv: FERRUM_ADMIN_CA_FILE
+      insecureEnv: FERRUM_ADMIN_ALLOW_INSECURE_HTTP
+      gatewayPublicUrlEnv: FERRUM_GATEWAY_PUBLIC_URL
+    edgeRequirements:
+      - FERRUM_BASIC_AUTH_HMAC_SECRET set on Edge before any basic_auth API is published
+      - FERRUM_BACKEND_ALLOW_IPS=public on Edge unless NEXUS_ALLOW_PRIVATE_UPSTREAMS=true
+      - FERRUM_NAMESPACE identical on Edge and Nexus
+    startupSideEffects:
+      - registers its Edge namespace
+      - creates a namespace-global prometheus_metrics plugin config if missing
+    secrets:
+      - {env: NEXUS_SECRET_KEY, minLength: 32, rotation: "procedure only; loss makes encrypted settings unreadable"}
+      - {env: FERRUM_ADMIN_JWT_SECRET, minLength: 32, sameValueAs: edge.FERRUM_ADMIN_JWT_SECRET}
+      - {env: NEXUS_DB_URL, requiredUnless: sqlite}
+      - {env: NEXUS_BOOTSTRAP_TOKEN, minLength: 16, recommended: true}
+      - {env: NEXUS_SMTP_PASSWORD, optional: true}
+    secretIndirection: [] # env-only
+    database:
+      driverEnv: NEXUS_DB_DRIVER
+      urlEnv: NEXUS_DB_URL
+      engines:
+        - {engine: sqlite, note: single instance, no NFS}
+        - {engine: postgres}
+        - {engine: mysql}
+        - {engine: mongodb, note: replica set required, 4.4.2-9.0}
+    publicUrlEnv: NEXUS_PUBLIC_URL # required in production
+    trustedProxiesEnv: NEXUS_TRUSTED_PROXIES
+    tlsTermination: external # Nexus does not terminate TLS
+    defaultRegistration: open # review registration policy after bootstrap
+    telemetry: none
+    licenseActivation: none
+  upstreamGaps:
+    - No published container image; Bastion builds from the tagged commit or uses a customer-supplied image.
+    - No Helm chart or Kubernetes manifests upstream; Bastion ships a bridge chart (kubernetes/helm/charts/ferrum-nexus).
+    - No CPU/memory sizing guidance; no numeric runtime UID in the Dockerfile.
+    - Secrets are env-only (no _FILE); only minimum length is checked (no placeholder refusal).
+  sources:
+    - server/src/config/index.ts
+    - docker/Dockerfile
+    - docker/docker-compose.example.yml
+    - docs/operations.md
+    - docs/security.md
+    - release/compatibility.env

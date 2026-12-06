@@ -1,0 +1,19 @@
+# Deployment profile: Service Mesh
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: mesh
+  title: Service Mesh
+  status: planned
+spec:
+  summary: "Ferrum Edge service mesh through the upstream ferrum-mesh chart (control plane, injector, node agent)."
+  supportedTargets: [kubernetes]
+  products: [edge]
+  footprint: "Mesh control plane + per-node agents; requires Gateway API experimental CRDs v1.5.1 and Kubernetes >= 1.29."
+  costDrivers: "Per-node agent overhead plus control plane."
+  limitations:
+    - "Planned: Bastion does not yet render ferrum-mesh values; use the vendored chart and upstream docs directly."
+    - "The mesh chart cannot be digest-pinned for node-agent/ambient tiers (upstream gap)."
+  defaults:
+    products:
+      edge: {enabled: true, mode: database}

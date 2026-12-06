@@ -1,0 +1,17 @@
+# Deployment profile: Custom
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: custom
+  title: Custom
+  status: supported
+spec:
+  summary: "No defaults: you choose every product and setting explicitly."
+  supportedTargets: [compose, kubernetes, vm]
+  products: [edge, foundry, nexus, gitforgeops, anvil]
+  footprint: "Depends on your selection."
+  costDrivers: "Depends on your selection."
+  limitations:
+    - "All validation rules still apply (compatibility, secrets, protected environments)."
+  defaults:
+    products: {}

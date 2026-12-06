@@ -1,0 +1,481 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.ferrumedge.com/bastion/ferrum-stack.v1alpha1.schema.json",
+  "title": "FerrumStack (bastion.ferrumedge.com/v1alpha1)",
+  "description": "Declarative description of a Ferrum product deployment. Secrets are referenced, never embedded.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {"const": "bastion.ferrumedge.com/v1alpha1"},
+    "kind": {"const": "FerrumStack"},
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "organization"],
+      "properties": {
+        "name": {"$ref": "#/$defs/dnsLabel"},
+        "organization": {"$ref": "#/$defs/dnsLabel"},
+        "businessUnit": {"$ref": "#/$defs/dnsLabel"},
+        "labels": {"$ref": "#/$defs/labels"}
+      }
+    },
+    "spec": {"$ref": "#/$defs/stackSpec"}
+  },
+  "$defs": {
+    "dnsLabel": {
+      "type": "string",
+      "pattern": "^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$",
+      "description": "Lowercase DNS-1123 label, at most 40 characters."
+    },
+    "labels": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$"},
+      "additionalProperties": {"type": "string", "maxLength": 63}
+    },
+    "relativePath": {"type": "string", "minLength": 1, "not": {"pattern": "(^|/)\\.\\.(/|$)"}},
+    "hostname": {"type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$|^localhost$"},
+    "httpUrl": {"type": "string", "pattern": "^https?://[^\\s/?#@]+(/[^\\s?#]*)?$"},
+    "httpsUrl": {"type": "string", "pattern": "^https://[^\\s/?#@]+(/[^\\s?#]*)?$"},
+    "cidr": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$|^[0-9a-fA-F:]+/[0-9]{1,3}$"},
+    "envName": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$"},
+    "secretRef": {
+      "description": "Where a secret value lives. Exactly one source.",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "generate": {
+          "description": "Bastion generates a random value once and stores it in the target's secret store (local 0600 file store, or a Kubernetes Secret). Never written to rendered output.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"length": {"type": "integer", "minimum": 32, "maximum": 128}}
+        },
+        "env": {"$ref": "#/$defs/envName"},
+        "file": {"type": "string", "minLength": 1},
+        "kubernetes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "key"],
+          "properties": {"name": {"type": "string", "minLength": 1}, "key": {"type": "string", "minLength": 1}}
+        },
+        "externalSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["storeName", "remoteKey"],
+          "properties": {
+            "storeName": {"type": "string", "minLength": 1},
+            "storeKind": {"enum": ["ClusterSecretStore", "SecretStore"], "default": "ClusterSecretStore"},
+            "remoteKey": {"type": "string", "minLength": 1},
+            "property": {"type": "string"}
+          }
+        },
+        "aws": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["secretId"],
+          "properties": {"secretId": {"type": "string", "minLength": 1}, "jsonKey": {"type": "string"}, "region": {"type": "string"}}
+        },
+        "azure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["vaultName", "secretName"],
+          "properties": {"vaultName": {"type": "string", "minLength": 1}, "secretName": {"type": "string", "minLength": 1}}
+        },
+        "gcp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["project", "secret"],
+          "properties": {"project": {"type": "string", "minLength": 1}, "secret": {"type": "string", "minLength": 1}, "version": {"type": "string", "default": "latest"}}
+        },
+        "vault": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "field"],
+          "properties": {"path": {"type": "string", "minLength": 1}, "field": {"type": "string", "minLength": 1}}
+        },
+        "sops": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file", "key"],
+          "properties": {"file": {"type": "string", "minLength": 1}, "key": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "tlsSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {"enum": ["disabled", "generated", "existing", "cert-manager"]},
+        "kubernetesSecret": {"type": "string", "description": "existing kubernetes.io/tls Secret (kubernetes targets)"},
+        "certFile": {"type": "string"},
+        "keyFile": {"$ref": "#/$defs/secretRef"},
+        "caFile": {"type": "string"},
+        "issuerRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name"],
+          "properties": {"name": {"type": "string"}, "kind": {"enum": ["Issuer", "ClusterIssuer"], "default": "ClusterIssuer"}}
+        }
+      }
+    },
+    "size": {"enum": ["small", "medium", "large"]},
+    "products": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "edge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "variant": {"enum": ["default"], "description": "image variant from the catalog"},
+            "mode": {"enum": ["file", "database", "cp-dp"]},
+            "namespace": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9_-]{0,62})$"},
+            "replicas": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "dataPlane": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "replicas": {"type": "integer", "minimum": 1, "maximum": 1000},
+                "configMaxStaleSeconds": {"type": "integer", "minimum": 0},
+                "configStaleAction": {"enum": ["fail_closed", "readiness_only"]}
+              }
+            },
+            "size": {"$ref": "#/$defs/size"},
+            "http3": {"type": "boolean"},
+            "configFile": {"$ref": "#/$defs/relativePath", "description": "file mode: resources document, relative to the stack file"},
+            "database": {"type": "string", "description": "key into spec.databases (database and cp-dp modes)"},
+            "logLevel": {"enum": ["error", "warn", "info", "debug", "trace"]},
+            "admin": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tls": {"$ref": "#/$defs/tlsSource"},
+                "allowedCidrs": {"type": "array", "items": {"$ref": "#/$defs/cidr"}, "uniqueItems": true},
+                "jwtAudience": {"type": "string"},
+                "readOnly": {"type": "boolean"}
+              }
+            },
+            "frontendTls": {"$ref": "#/$defs/tlsSource"},
+            "grpcTls": {"$ref": "#/$defs/tlsSource"},
+            "backendAllowIps": {"enum": ["public", "private", "all"], "description": "FERRUM_BACKEND_ALLOW_IPS"},
+            "env": {
+              "type": "object",
+              "description": "Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected.",
+              "propertyNames": {"pattern": "^FERRUM_[A-Z0-9_]+$"},
+              "additionalProperties": {"type": "string"}
+            }
+          }
+        },
+        "foundry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "replicas": {"type": "integer", "minimum": 1, "maximum": 20},
+            "authMode": {"enum": ["trusted-proxy", "static"]},
+            "hostname": {"$ref": "#/$defs/hostname"},
+            "oidc": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["issuerUrl", "clientId"],
+              "properties": {
+                "issuerUrl": {"$ref": "#/$defs/httpsUrl"},
+                "clientId": {"type": "string", "minLength": 1},
+                "emailDomains": {"type": "array", "items": {"type": "string"}},
+                "redirectUrl": {"$ref": "#/$defs/httpsUrl"}
+              }
+            }
+          }
+        },
+        "nexus": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "database": {"type": "string"},
+            "publicUrl": {"$ref": "#/$defs/httpUrl"},
+            "hostname": {"$ref": "#/$defs/hostname"},
+            "image": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reference"],
+              "properties": {"reference": {"type": "string", "pattern": "^[^\\s@]+@sha256:[0-9a-f]{64}$"}}
+            },
+            "allowPrivateUpstreams": {"type": "boolean"},
+            "smtp": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["host", "from"],
+              "properties": {
+                "host": {"type": "string"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "secure": {"type": "boolean"},
+                "username": {"type": "string"},
+                "from": {"type": "string"}
+              }
+            }
+          }
+        },
+        "gitforgeops": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "repository": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["owner", "name"],
+              "properties": {
+                "owner": {"type": "string", "pattern": "^[A-Za-z0-9-]{1,39}$"},
+                "name": {"type": "string", "pattern": "^[A-Za-z0-9._-]{1,100}$"},
+                "visibility": {"enum": ["private", "internal", "public"]}
+              }
+            },
+            "ownershipMode": {"enum": ["shared", "exclusive"]},
+            "environments": {"type": "array", "items": {"$ref": "#/$defs/dnsLabel"}, "uniqueItems": true}
+          }
+        },
+        "anvil": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "acceptance": {"type": "boolean"},
+            "load": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "virtualUsers": {"type": "integer", "minimum": 1, "maximum": 500},
+                "durationSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+                "maxRequestsPerSecond": {"type": "integer", "minimum": 1, "maximum": 10000}
+              }
+            }
+          }
+        }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engine", "ownership"],
+      "properties": {
+        "engine": {"enum": ["postgres", "mysql", "sqlite", "mongodb"]},
+        "ownership": {"enum": ["managed", "referenced"]},
+        "version": {"type": "string"},
+        "url": {"$ref": "#/$defs/secretRef"},
+        "storageSize": {"type": "string", "pattern": "^[0-9]+(Mi|Gi|Ti)$"}
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "edgeAdminJwt": {"$ref": "#/$defs/secretRef"},
+        "edgeCpDpJwt": {"$ref": "#/$defs/secretRef"},
+        "edgeBasicAuthHmac": {"$ref": "#/$defs/secretRef"},
+        "edgeMetricsBearer": {"$ref": "#/$defs/secretRef"},
+        "foundryTrustedProxy": {"$ref": "#/$defs/secretRef"},
+        "foundryBffToken": {"$ref": "#/$defs/secretRef"},
+        "foundryOidcClientSecret": {"$ref": "#/$defs/secretRef"},
+        "foundryOidcCookieSecret": {"$ref": "#/$defs/secretRef"},
+        "nexusSecretKey": {"$ref": "#/$defs/secretRef"},
+        "nexusBootstrapToken": {"$ref": "#/$defs/secretRef"},
+        "nexusSmtpPassword": {"$ref": "#/$defs/secretRef"},
+        "postgresPassword": {"$ref": "#/$defs/secretRef"}
+      }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prometheus": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "serviceMonitor": {"type": "boolean"},
+            "alerts": {"type": "boolean"},
+            "dashboards": {"type": "boolean"},
+            "allowedCidrs": {"type": "array", "items": {"$ref": "#/$defs/cidr"}}
+          }
+        }
+      }
+    },
+    "backup": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "schedule": {"type": "string"},
+        "retentionDays": {"type": "integer", "minimum": 1, "maximum": 3650},
+        "directory": {"type": "string", "description": "local destination for compose and vm targets"}
+      }
+    },
+    "composeTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectName": {"$ref": "#/$defs/dnsLabel"},
+        "bindAddress": {"type": "string"},
+        "networkSubnet": {"$ref": "#/$defs/cidr"},
+        "ports": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "proxyHttp": {"$ref": "#/$defs/port"},
+            "proxyHttps": {"$ref": "#/$defs/port"},
+            "admin": {"$ref": "#/$defs/port"},
+            "foundry": {"$ref": "#/$defs/port"},
+            "nexus": {"$ref": "#/$defs/port"}
+          }
+        }
+      }
+    },
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "kubernetesTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["context", "namespace"],
+      "properties": {
+        "context": {"type": "string", "minLength": 1, "description": "kubeconfig context; always explicit, never the current default"},
+        "kubeconfig": {"type": "string"},
+        "namespace": {"$ref": "#/$defs/dnsLabel"},
+        "createNamespace": {"type": "boolean"},
+        "serviceType": {"enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+        "serviceAnnotations": {"type": "object", "additionalProperties": {"type": "string"}},
+        "storageClass": {"type": "string"},
+        "imagePullSecrets": {"type": "array", "items": {"type": "string"}},
+        "imageRegistryMirror": {"type": "string", "description": "air-gapped: rewrite image repositories to this registry (digests unchanged)"}
+      }
+    },
+    "vmTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "installMethod": {"enum": ["binary", "container"]},
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "address"],
+            "properties": {
+              "name": {"type": "string"},
+              "address": {"type": "string"},
+              "groups": {"type": "array", "items": {"enum": ["ferrum_edge", "ferrum_cp", "ferrum_dp", "ferrum_foundry", "ferrum_nexus"]}},
+              "user": {"type": "string"},
+              "port": {"$ref": "#/$defs/port"}
+            }
+          }
+        },
+        "inventoryFile": {"type": "string", "description": "existing Ansible inventory (static or dynamic) instead of hosts"},
+        "become": {"type": "boolean"}
+      }
+    },
+    "infrastructure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "ownership"],
+      "properties": {
+        "provider": {"enum": ["aws", "azure", "gcp"]},
+        "ownership": {"enum": ["managed", "existing"], "description": "managed: Bastion provisions through the blueprint; existing: infrastructure is referenced only"},
+        "blueprint": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+        "tool": {"enum": ["tofu", "terraform"]},
+        "variables": {"type": "object", "description": "provider-native blueprint inputs, passed through unchanged"},
+        "backend": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": {"enum": ["local", "s3", "azurerm", "gcs"]},
+            "config": {"type": "object", "additionalProperties": {"type": ["string", "boolean", "number"]}}
+          }
+        }
+      }
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type"],
+      "properties": {
+        "name": {"$ref": "#/$defs/dnsLabel"},
+        "type": {"enum": ["compose", "kubernetes", "vm"]},
+        "region": {"type": "string"},
+        "zone": {"type": "string"},
+        "role": {"enum": ["all", "control-plane", "data-plane"], "default": "all"},
+        "compose": {"$ref": "#/$defs/composeTarget"},
+        "kubernetes": {"$ref": "#/$defs/kubernetesTarget"},
+        "vm": {"$ref": "#/$defs/vmTarget"},
+        "infrastructure": {"$ref": "#/$defs/infrastructure"}
+      }
+    },
+    "rollout": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxParallel": {"type": "integer", "minimum": 1, "maximum": 64},
+        "waves": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/dnsLabel"}, "minItems": 1}},
+        "haltOnFailure": {"type": "boolean"},
+        "healthTimeoutSeconds": {"type": "integer", "minimum": 10, "maximum": 7200},
+        "pauseBetweenWavesSeconds": {"type": "integer", "minimum": 0, "maximum": 86400}
+      }
+    },
+    "maintenanceWindow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["days", "start", "durationMinutes"],
+      "properties": {
+        "days": {"type": "array", "items": {"enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}, "minItems": 1, "uniqueItems": true},
+        "start": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
+        "durationMinutes": {"type": "integer", "minimum": 15, "maximum": 1440},
+        "timezone": {"const": "UTC"}
+      }
+    },
+    "overrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Partial spec merged over the stack-level values for one environment (maps merge, arrays replace).",
+      "properties": {
+        "products": {"type": "object"},
+        "databases": {"type": "object"},
+        "secrets": {"type": "object"},
+        "observability": {"type": "object"},
+        "backup": {"type": "object"}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "targets"],
+      "properties": {
+        "name": {"$ref": "#/$defs/dnsLabel"},
+        "protected": {"type": "boolean", "description": "production safeguards: approvals, no generated local secrets, no insecure modes, no destroy without --confirm"},
+        "inherits": {"$ref": "#/$defs/dnsLabel"},
+        "overrides": {"$ref": "#/$defs/overrides"},
+        "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}, "minItems": 1},
+        "rollout": {"$ref": "#/$defs/rollout"},
+        "maintenanceWindow": {"$ref": "#/$defs/maintenanceWindow"},
+        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose last successful lock digest must equal this one before deploy"}
+      }
+    },
+    "stackSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["suite", "profile", "environments"],
+      "properties": {
+        "suite": {"type": "string", "pattern": "^[0-9]{4}\\.[0-9]{2}\\.[0-9]+$"},
+        "profile": {"enum": ["local", "gateway", "api-management", "ai-gateway", "enterprise", "distributed", "mesh", "hybrid", "migration-evaluation", "air-gapped", "custom"]},
+        "products": {"$ref": "#/$defs/products"},
+        "databases": {"type": "object", "propertyNames": {"$ref": "#/$defs/dnsLabel"}, "additionalProperties": {"$ref": "#/$defs/database"}},
+        "secrets": {"$ref": "#/$defs/secrets"},
+        "observability": {"$ref": "#/$defs/observability"},
+        "backup": {"$ref": "#/$defs/backup"},
+        "environments": {"type": "array", "items": {"$ref": "#/$defs/environment"}, "minItems": 1}
+      }
+    }
+  }
+}

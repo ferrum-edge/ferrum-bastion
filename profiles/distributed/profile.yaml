@@ -1,0 +1,26 @@
+# Deployment profile: Distributed Gateway Fleet
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: distributed
+  title: Distributed Gateway Fleet
+  status: supported
+spec:
+  summary: "Central or regional control planes (cp) with many data planes (dp) across regions and clusters."
+  supportedTargets: [kubernetes, vm]
+  products: [edge, foundry]
+  footprint: "CP x2 per region + one shared database cluster; DP fleets sized per region."
+  costDrivers: "CP compute, database cluster (cross-region replication), DP compute per region, inter-region gRPC traffic."
+  limitations:
+    - "CP and every DP must run the identical build (1.0.1+configsync.r10): upgrades go CP first, then all DPs in one window."
+    - "A DP keeps no on-disk config cache: restarting a DP while its CP is unreachable leaves it empty and not ready."
+    - "Multi-namespace CPs require a trust bundle (FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH)."
+  defaults:
+    products:
+      edge: {enabled: true, mode: cp-dp, replicas: 2, size: medium, database: edge, dataPlane: {replicas: 3, configStaleAction: fail_closed}, grpcTls: {mode: generated}}
+    databases:
+      edge: {engine: postgres, ownership: referenced}
+    secrets:
+      edgeAdminJwt: {generate: {}}
+      edgeCpDpJwt: {generate: {}}
+      edgeMetricsBearer: {generate: {}}

@@ -1,0 +1,51 @@
+# Suite release 2026.12.0 — the "Ferrum Edge v1.0 family".
+# A suite release is a pinned, mutually compatible set of product versions. Bastion refuses to
+# deploy product versions that are not members of one suite release (ADR-0004).
+# Evidence: every pairing below is declared by the product itself at its release tag.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: SuiteRelease
+metadata:
+  id: 2026.12.0
+  channel: stable
+  published: "2026-12-06"
+spec:
+  anchor:
+    product: edge
+    version: 1.0.1
+  products:
+    edge: 1.0.1
+    contracts: contracts-edge-1.0.1
+    foundry: 1.0.0
+    nexus: 1.0.0
+    gitforgeops: 1.0.1
+    anvil: 1.0.0
+    alloy: 1.0.0
+    migration: 1.0.1
+  evidence:
+    - product: foundry
+      declares: {edge: 1.0.1, edgeImageDigest: "sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631", contracts: contracts-edge-1.0.1}
+      source: ferrum-foundry@v1.0.0 docs/compatibility.json
+    - product: nexus
+      declares: {edge: 1.0.1, edgeImageDigest: "sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631", contracts: contracts-edge-1.0.1}
+      source: ferrum-nexus@v1.0.0 release/compatibility.env, contracts/ferrum-contracts/PIN
+    - product: gitforgeops
+      declares: {edge: 1.0.1, edgeImageDigest: "sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631", contracts: contracts-edge-1.0.1}
+      source: ferrum-edge-git-forge-ops@v1.0.1 contracts/ferrum-contracts/PIN
+    - product: anvil
+      declares: {edge: 1.0.1, contracts: contracts-edge-1.0.1, alloy: 1.0.0}
+      source: ferrum-anvil@anvil-v1.0.0
+    - product: alloy
+      declares: {edge: 1.0.1, contracts: contracts-edge-1.0.1}
+      source: ferrum-alloy@v1.0.0
+    - product: migration
+      declares: {edge: 1.0.1}
+      source: ferrum-migration@v1.0.1 README.md and org profile matrix
+    - product: contracts
+      declares: {edge: 1.0.1}
+      source: ferrum-contracts docs/versioning.md (Edge -> contracts tag table)
+  upgradeFrom: [] # first suite release; 0.9.x -> 1.0 Edge requires rebuild-and-restore (not an upgrade path)
+  supportStatus: supported
+  endOfSupport: null
+  notes:
+    - Edge v1.0.0 was never published (its release run failed); v1.0.1 is the first 1.0 release.
+    - CP and DP must run the identical build identity 1.0.1+configsync.r10.

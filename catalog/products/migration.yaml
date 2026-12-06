@@ -1,0 +1,47 @@
+# Ferrum Migration — verified product inventory entry (sources: ferrum-migration@v1.0.1
+# pyproject.toml, src/, README.md; PyPI and release assets checked 2026-12-06).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: migration
+  name: Ferrum Migration
+  repository: https://github.com/ferrum-edge/ferrum-migration
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: migration-cli
+  description: Offline CLI converting Kong, NGINX, Traefik, Envoy and Istio configuration into Ferrum Edge file-mode resources, settings and a migration report.
+  deployable: false
+  dependsOn:
+    - product: edge
+      interface: "ferrum-edge validate --settings ferrum.conf --spec resources.yaml"
+  versions:
+    - version: 1.0.1
+      tag: v1.0.1
+      commit: 77d5f430e4c46913db709c200ed7e820552c95e2
+      released: "2026-12-06"
+      requires:
+        edge: 1.0.1
+      contracts: none # no contracts pin declared upstream
+      distribution:
+        pypi: ferrum-migration==1.0.1
+        python: ">=3.11"
+        wheel: {asset: ferrum_migration-1.0.1-py3-none-any.whl, sha256: 3e29d267103898894327ca8504aaebc8bcf6a0ef345a9f3d4f10c8ea2268e8f2}
+        sdist: {asset: ferrum_migration-1.0.1.tar.gz, sha256: 040350985c06889f2c624164e479039de7802b3ae8faf26c6a7b93473a798b7a}
+        checksumsAsset: SHA256SUMS
+  cli:
+    binary: ferrum-migrate
+    commands: [convert, check, platforms]
+    sources: [kong, nginx, traefik, envoy, istio]
+    input: one local file or stdin (no live API access, no directories)
+    outputs: [resources.yaml, ferrum.conf, migration-report.json, migration-report.md]
+    reportSchemaVersion: "1"
+    exitCodes: {"0": converted, "4": review required (refused or partial items), other: "see upstream README"}
+    refusedRoutes: emitted as 503 placeholders labelled ferrum-migration/status=refused
+    validation: delegated to `ferrum-edge validate --settings ferrum.conf --spec resources.yaml`
+  knownIssues:
+    - v1.0.1 ferrum.conf can be overridden by the official Edge image environment (plaintext listener can reopen); fixed on main with ferrum.env. Bastion renders explicit env for migration environments.
+    - Output is file-mode resources, not GitForgeOps kind/spec trees; no documented bridge.
+  sources:
+    - pyproject.toml
+    - src/ferrum_migration/
+    - README.md

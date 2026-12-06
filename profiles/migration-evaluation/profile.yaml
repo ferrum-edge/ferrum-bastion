@@ -1,0 +1,23 @@
+# Deployment profile: Migration Evaluation
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: migration-evaluation
+  title: Migration Evaluation
+  status: supported
+spec:
+  summary: "An isolated Ferrum Edge environment that runs configuration converted by ferrum-migration, for acceptance testing before any production cutover."
+  supportedTargets: [compose, kubernetes]
+  products: [edge, migration, anvil]
+  footprint: "One file-mode Edge instance fed by the converted resources document."
+  costDrivers: "Minimal; one gateway instance."
+  limitations:
+    - "Never redirects production traffic; cutover is a separate, explicitly approved step."
+    - "Routes ferrum-migration refuses become 503 placeholders and are listed in the report."
+  defaults:
+    products:
+      edge: {enabled: true, mode: file, replicas: 1, size: small, configFile: migration/resources.yaml}
+      anvil: {acceptance: true}
+    secrets:
+      edgeAdminJwt: {generate: {}}
+      edgeMetricsBearer: {generate: {}}

@@ -1,0 +1,81 @@
+# Ferrum Foundry — verified product inventory entry (sources: ferrum-foundry@v1.0.0
+# server/config.ts, docker/Dockerfile, docs/deployment.md, docs/compatibility.json; registry
+# inspected 2026-12-06).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: foundry
+  name: Ferrum Foundry
+  repository: https://github.com/ferrum-edge/ferrum-foundry
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: admin-ui
+  description: Administration UI and backend-for-frontend (BFF) for a Ferrum Edge gateway.
+  deployable: true
+  dependsOn:
+    - product: edge
+      interface: admin-api
+      requires: {edgeVersion: exact, contracts: exact}
+  versions:
+    - version: 1.0.0
+      tag: v1.0.0
+      commit: d7a294879693e0dcb3aa35fd7f8a8bd745ec0ddc
+      released: "2026-12-05"
+      contracts: contracts-edge-1.0.1
+      requires:
+        edge: 1.0.1
+        edgeImageDigest: sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+      images:
+        - variant: default
+          repositories:
+            - docker.io/ferrumedge/ferrum-foundry
+            - ghcr.io/ferrum-edge/ferrum-foundry
+          tag: v1.0.0
+          digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+          platforms: [linux/amd64, linux/arm64]
+          user: "65532:65532"
+      signature:
+        type: buildkit-attestations # SLSA provenance (mode=max) + SPDX SBOM; no cosign signature
+      migrations: {stateful: false}
+  runtime:
+    ports:
+      - {name: http, port: 8080, protocol: TCP}
+    health:
+      - {name: liveness, path: /api/health/live, auth: none}
+      - {name: readiness, path: /api/health/ready, auth: none}
+    metrics: none
+    stateless: true
+    replicas: {min: 1, horizontal: true, condition: "trusted-proxy auth mode"}
+    edgeConnection:
+      adminUrlEnv: FERRUM_ADMIN_URL # must be https in production unless loopback
+      jwtSecretEnv: FERRUM_JWT_SECRET # must equal Edge FERRUM_ADMIN_JWT_SECRET
+      jwtAudienceEnv: FERRUM_JWT_AUDIENCE # must equal Edge FERRUM_ADMIN_JWT_AUDIENCE
+      caEnv: FERRUM_TLS_CA_PATH
+      insecureEnv: FERRUM_ALLOW_INSECURE_ADMIN_HTTP # same name as an Edge var: never share env files
+    auth:
+      productionMode: trusted-proxy # static refused when NODE_ENV=production
+      trustedProxySecretEnv: FERRUM_TRUSTED_PROXY_SECRET
+      identityProxy: "external OIDC-aware proxy (upstream starter: oauth2-proxy + nginx)"
+      mustNotBePublicWithoutProxy: true
+    secrets:
+      - {env: FERRUM_JWT_SECRET, minLength: 32, sameValueAs: edge.FERRUM_ADMIN_JWT_SECRET}
+      - {env: FERRUM_TRUSTED_PROXY_SECRET, minLength: 32, requiredIn: [trusted-proxy]}
+      - {env: FERRUM_BFF_AUTH_TOKEN, minLength: 32, requiredIn: [static]}
+    secretIndirection: [] # no _FILE support; secrets arrive as environment variables
+    shutdown: {signal: SIGTERM, envTimeoutMs: FERRUM_SHUTDOWN_TIMEOUT, defaultMs: 10000}
+    sizing:
+      default: {cpuRequest: 100m, memoryRequest: 192Mi, cpuLimit: 500m, memoryLimit: 512Mi}
+    readOnlyRootFilesystem: true
+    telemetry: none
+    licenseActivation: none
+  upstreamGaps:
+    - No Helm chart or Kubernetes manifests upstream; Bastion ships a bridge chart (kubernetes/helm/charts/ferrum-foundry).
+    - Secrets cannot be read from files (_FILE); env-only.
+    - deploy/starter/compose.yaml at v1.0.0 still defaults FOUNDRY_IMAGE to the v0.5.6 digest (fixed on main).
+  sources:
+    - server/config.ts
+    - docker/Dockerfile
+    - docs/deployment.md
+    - docs/authentication.md
+    - docs/compatibility.json
+    - deploy/starter/compose.yaml

@@ -1,0 +1,66 @@
+# Deployment targets and infrastructure providers, with their honest qualification status.
+# Status vocabulary (docs/architecture/qualification.md):
+#   qualified    - end-to-end deploy + verify + teardown exercised in CI or a recorded run
+#   partial      - some lifecycle operations exercised; static validation of the rest
+#   experimental - artifacts exist and pass static validation only; never applied
+#   planned      - on the roadmap; nothing shipped
+#   unsupported  - not planned
+# `ferrum-bastion` refuses targets whose status is planned/unsupported and warns on experimental.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: ProviderCatalog
+spec:
+  targets:
+    - id: compose
+      name: Docker Compose (single host)
+      tier: 1
+      status: partial
+      tools: [docker]
+      evidence: tests/e2e/compose
+    - id: kubernetes
+      name: Generic Kubernetes (existing cluster, Helm)
+      tier: 1
+      status: partial
+      tools: [helm, kubectl]
+      minimumKubernetes: "1.29"
+      evidence: tests/e2e/kubernetes (kind)
+    - id: vm
+      name: Linux virtual machines and bare metal (Ansible, systemd)
+      tier: 1
+      status: experimental
+      tools: [ansible-playbook]
+      evidence: tests/integration/ansible
+  infrastructure:
+    - id: aws
+      name: Amazon Web Services
+      tier: 1
+      status: experimental
+      tools: [tofu-or-terraform]
+      blueprints: [aws-vm-fleet, aws-rds-postgres]
+    - id: azure
+      name: Microsoft Azure
+      tier: 1
+      status: experimental
+      tools: [tofu-or-terraform]
+      blueprints: [azure-vmss-fleet, azure-postgres-flexible]
+    - id: gcp
+      name: Google Cloud
+      tier: 1
+      status: experimental
+      tools: [tofu-or-terraform]
+      blueprints: [gcp-mig-fleet, gcp-cloudsql-postgres]
+    - {id: oci, name: Oracle Cloud Infrastructure / OKE, tier: 2, status: planned}
+    - {id: digitalocean, name: DigitalOcean / DOKS, tier: 2, status: planned}
+    - {id: hetzner, name: Hetzner Cloud, tier: 2, status: planned}
+    - {id: akamai, name: Akamai Cloud / Linode, tier: 2, status: planned}
+    - {id: openshift, name: Red Hat OpenShift, tier: 2, status: planned}
+    - {id: rancher, name: Rancher-managed Kubernetes, tier: 2, status: planned}
+    - {id: k3s, name: K3s, tier: 2, status: planned}
+    - {id: rke2, name: RKE2, tier: 2, status: planned}
+    - {id: vsphere, name: VMware vSphere, tier: 2, status: planned}
+    - {id: proxmox, name: Proxmox VE, tier: 2, status: planned}
+    - {id: openstack, name: OpenStack, tier: 2, status: planned}
+    - {id: nomad, name: HashiCorp Nomad, tier: 2, status: planned}
+  localClusters:
+    - {id: kind, status: qualified-for-tests, note: used by tests/e2e/kubernetes}
+    - {id: k3d, status: planned}
+    - {id: minikube, status: planned}

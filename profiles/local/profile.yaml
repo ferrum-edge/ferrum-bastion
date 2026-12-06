@@ -1,0 +1,33 @@
+# Deployment profile: Local Developer
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: local
+  title: Local Developer
+  status: supported
+spec:
+  summary: "Evaluate Ferrum Edge (optionally Foundry and Nexus) on one workstation with Docker. No cloud account needed."
+  supportedTargets: [compose, kubernetes]
+  products: [edge, foundry, nexus]
+  footprint: "1 host; ~2 vCPU and 2 GiB RAM with all three products; ~1.5 GiB of images (Nexus is built locally from its tagged source)."
+  costDrivers: "None beyond the workstation."
+  limitations:
+    - "Binds every port to 127.0.0.1 by default."
+    - "Foundry uses static (token) authentication and plaintext admin HTTP on the private compose network; refused in protected environments."
+    - "Generated secrets live in .bastion/secrets (mode 0600), never in rendered output."
+  defaults:
+    products:
+      edge: {enabled: true, mode: file, replicas: 1, size: small, logLevel: info, configFile: gateway/resources.yaml}
+      foundry: {enabled: false, authMode: static, replicas: 1}
+      nexus: {enabled: false, database: nexus, publicUrl: "http://127.0.0.1:8787", allowPrivateUpstreams: true}
+      anvil: {acceptance: false}
+    databases:
+      nexus: {engine: sqlite, ownership: managed}
+    secrets:
+      edgeAdminJwt: {generate: {}}
+      edgeBasicAuthHmac: {generate: {}}
+      edgeMetricsBearer: {generate: {}}
+      foundryBffToken: {generate: {}}
+      nexusSecretKey: {generate: {}}
+      nexusBootstrapToken: {generate: {}}
+      postgresPassword: {generate: {}}

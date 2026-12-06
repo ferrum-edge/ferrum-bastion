@@ -1,0 +1,65 @@
+# Ferrum GitForgeOps — verified product inventory entry (sources:
+# ferrum-edge-git-forge-ops@v1.0.1 src/, docs/quickstart.md, release/README.md, Dockerfile).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: gitforgeops
+  name: Ferrum GitForgeOps
+  repository: https://github.com/ferrum-edge/ferrum-edge-git-forge-ops
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: gitops-config
+  description: GitHub template repository plus the `gitforgeops` CLI that manages Ferrum Edge gateway resources through pull requests.
+  deployable: false # not a long-running service; runs inside the customer's GitHub Actions
+  dependsOn:
+    - product: edge
+      interface: admin-api
+      requires: {edgeVersion: exact, contracts: exact}
+  versions:
+    - version: 1.0.1
+      tag: v1.0.1
+      commit: a8e5757b1092228a3aa8e8e170c020801f76e476
+      released: "2026-12-05"
+      contracts: contracts-edge-1.0.1
+      requires:
+        edge: 1.0.1
+        edgeImageDigest: sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+      images:
+        - variant: default
+          repositories:
+            - docker.io/ferrumedge/ferrum-edge-git-forge-ops
+            - ghcr.io/ferrum-edge/ferrum-edge-git-forge-ops
+          tag: v1.0.1
+          digest: sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6
+          platforms: [linux/amd64, linux/arm64]
+          user: "65532"
+          entrypoint: /app/gitforgeops
+  cli:
+    binary: gitforgeops
+    commands: [validate, diff, plan, apply, export, import, review, verify, doctor, envs, version, rotate]
+    scaffoldCommand: none # onboarding = copy template repo at the release SHA + bootstrap script
+  onboarding:
+    template: https://github.com/ferrum-edge/ferrum-edge-git-forge-ops (copy at release commit; release/README.md:95-125)
+    bootstrapScript: bootstrap_repo_settings.py --repo OWNER/REPO [--apply]
+    config: .gitforgeops/config.yaml (version: 1)
+    environmentSecrets:
+      - FERRUM_GATEWAY_URL
+      - FERRUM_ADMIN_JWT_SECRET
+      - FERRUM_ADMIN_JWT_VIEWER_SECRET
+      - GITFORGEOPS_STATE_APP_PRIVATE_KEY
+      - FERRUM_GH_PROVISIONER_TOKEN
+    repositoryVariables: [GITFORGEOPS_STATE_APP_ID]
+    ciSupport: [github-actions]
+  ownership:
+    ledger: .state/<env>.json (managed:v1 markers)
+    gatewayLabel: provisioned-by=ferrum-edge-git-forge-ops (attribution only)
+    manages: [Proxy, Consumer, Upstream, PluginConfig]
+    neverManages: [api_specs, trust bundles]
+    modes:
+      exclusive: prunes every undeclared row in owned namespaces (including Nexus- or Bastion-created rows)
+      shared: required when another writer (e.g. Nexus) uses the same Edge namespace
+  sources:
+    - src/
+    - docs/quickstart.md
+    - release/README.md
+    - Dockerfile

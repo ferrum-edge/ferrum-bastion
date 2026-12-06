@@ -1,0 +1,21 @@
+/target
+/cli/target
+**/*.rs.bk
+.DS_Store
+__pycache__/
+*.pyc
+/.claude/*
+!/.claude/skills/
+# Bastion runtime state: generated secrets, run directories, history. Never commit.
+.bastion/
+/rendered/
+# Terraform/OpenTofu working files
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+.terraform.lock.hcl.bak
+# Python
+.venv/
+venv/

@@ -1,0 +1,29 @@
+# Third-party runtime artifacts Bastion bundles reference. Digests resolved with
+# `docker buildx imagetools inspect` on 2026-12-06. Licenses are the upstream projects' licenses;
+# Bastion references these images, it does not redistribute them.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: DependencyCatalog
+spec:
+  images:
+    - id: postgres
+      purpose: Evaluation-only PostgreSQL for compose and non-protected Kubernetes environments
+      reference: docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+      license: PostgreSQL License
+    - id: oauth2-proxy
+      purpose: Identity-aware proxy in front of Ferrum Foundry (trusted-proxy auth); same pin as the Foundry starter
+      reference: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+      license: MIT
+    - id: nginx
+      purpose: TLS-terminating reverse proxy for single-host compose deployments; same pin as the Foundry starter
+      reference: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+      license: BSD-2-Clause
+  tools:
+    # Orchestrated, never bundled. Minimum versions are the oldest Bastion CI exercises.
+    - {id: docker, minimum: "24.0", license: Apache-2.0, note: "compose v2 plugin required"}
+    - {id: helm, minimum: "3.14", license: Apache-2.0}
+    - {id: kubectl, minimum: "1.29", license: Apache-2.0}
+    - {id: ansible-core, minimum: "2.17", license: GPL-3.0-or-later, note: "invoked as an external program; not linked or redistributed"}
+    - {id: tofu, minimum: "1.8", license: MPL-2.0, note: "preferred IaC engine (open source)"}
+    - {id: terraform, minimum: "1.6", license: BUSL-1.1, note: "supported when the customer already licenses/uses it; Bastion never bundles it"}
+    - {id: anvil, minimum: "1.0.0", license: PolyForm-Noncommercial-1.0.0}
+    - {id: ferrum-migrate, minimum: "1.0.1", license: PolyForm-Noncommercial-1.0.0}

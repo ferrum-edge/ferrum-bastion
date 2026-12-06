@@ -1,0 +1,62 @@
+# Ferrum Anvil — verified product inventory entry (sources: ferrum-anvil@anvil-v1.0.0
+# CLI clap definitions, docs/runner.md, docs/load.md, docs/release.md; release assets 2026-12-06).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: anvil
+  name: Ferrum Anvil
+  repository: https://github.com/ferrum-edge/ferrum-anvil
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: test-client
+  description: Desktop and command-line API testing client; Bastion uses the CLI for post-deployment acceptance and optional bounded load tests.
+  deployable: false # workstation/CI tool, never a server workload
+  dependsOn:
+    - product: edge
+      interface: proxy-listeners
+  versions:
+    - version: 1.0.0
+      tag: anvil-v1.0.0
+      commit: f0ecc08888ac1efd0eca2a928284bdb44a5c42d8
+      released: "2026-12-05"
+      contracts: contracts-edge-1.0.1
+      requires:
+        edge: 1.0.1
+        alloy: 1.0.0
+      cliArchives:
+        - {target: x86_64-unknown-linux-gnu, asset: anvil-cli-1.0.0-x86_64-unknown-linux-gnu.tar.gz, sha256: 2414732a76475f2c0bb9abcaba5abe09b6c2da1c2626d857f7b5581bb3e7ab74}
+        - {target: aarch64-apple-darwin, asset: anvil-cli-1.0.0-aarch64-apple-darwin.tar.gz, sha256: a8242306c8c4b1fdebd977471c35549ce613508520ad95f4f435c2f5d22a044b}
+        - {target: x86_64-apple-darwin, asset: anvil-cli-1.0.0-x86_64-apple-darwin.tar.gz, sha256: bf4285cd647e200a177390f0ab68d3b53e3f77ba36f8831314de40b690159795}
+        - {target: x86_64-pc-windows-msvc, asset: anvil-cli-1.0.0-x86_64-pc-windows-msvc.zip, sha256: 482a5b6da1646c16e728b828a8642086057da8e66e6cc9fae73dc9caef2a7364}
+      checksumsAsset: SHA256SUMS
+      sbom: CycloneDX per archive (*.cdx.json)
+      releaseUrl: https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.0.0/
+      platformNotes:
+        - No Linux arm64 or musl CLI build; no container image; not on crates.io/Homebrew/winget.
+        - Linux build baseline is Ubuntu 26.04 glibc (22.04/24.04 are not release targets).
+  cli:
+    binary: anvil
+    dataDirEnv: ANVIL_DATA_DIR
+    passphrase: --passphrase-stdin (or ANVIL_PASSPHRASE in isolated CI)
+    flow:
+      - anvil profile create <profile>
+      - anvil import <suite>.anvil
+      - anvil env set <workspace> <var> --secret --value-env <ENV>
+      - anvil run <workspace> --folder / --env <env> --junit <file> --json <file>
+    exitCodes: {"0": ok, "1": transport or application failure, "2": assertion failure, "3": usage or could not start}
+    loadTesting:
+      command: anvil load run
+      requiresFlag: --i-am-authorized
+      limits: {maxVirtualUsers: 5000, maxRequestsPerSecond: 100000, maxDuration: 24h, maxIterations: 100000000}
+    tlsChecks: "diagnostic{code} assertions (client.tls.expired, name_mismatch, spiffe_id_mismatch) or send --json peer certificate fields"
+    proxy: workspace profiles only (HTTP(S)_PROXY not read)
+    telemetry: none
+  desktop:
+    optional: true
+    silentInstall: {windowsPerUser: "setup.exe /S", windowsPerMachine: "msiexec /qn"}
+    updater: update check off by default
+  sources:
+    - crates/ (CLI clap definitions)
+    - docs/runner.md
+    - docs/load.md
+    - docs/release.md

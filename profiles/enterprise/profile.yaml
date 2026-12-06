@@ -1,0 +1,28 @@
+# Deployment profile: Enterprise Production
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: enterprise
+  title: Enterprise Production
+  status: supported
+spec:
+  summary: "Highly available Edge with admin TLS, external secrets, managed PostgreSQL, monitoring, backups and protected environments."
+  supportedTargets: [kubernetes, vm]
+  products: [edge, foundry, nexus, gitforgeops, anvil]
+  footprint: "Edge >= 3 replicas across zones (PDB, topology spread), Foundry x2, Nexus x1 + standby, managed PostgreSQL with PITR, Prometheus Operator."
+  costDrivers: "Multi-zone compute, managed database (HA), load balancers, secret manager, monitoring storage, backups."
+  limitations:
+    - "Secrets must come from an external store (generate is refused in protected environments for compose/vm targets)."
+    - "Database must be referenced (managed cloud database) rather than an in-cluster container."
+  defaults:
+    products:
+      edge: {enabled: true, mode: database, replicas: 3, size: medium, database: edge, admin: {tls: {mode: generated}}}
+      foundry: {enabled: true, authMode: trusted-proxy, replicas: 2}
+      nexus: {enabled: true, database: nexus}
+      anvil: {acceptance: true}
+    observability:
+      prometheus: {enabled: true, serviceMonitor: true, alerts: true, dashboards: true}
+    backup:
+      enabled: true
+      schedule: "0 3 * * *"
+      retentionDays: 30

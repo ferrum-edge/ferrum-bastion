@@ -1,0 +1,157 @@
+# Ferrum Edge — verified product inventory entry.
+# Every value below was read from the upstream repository at the cited tag/commit
+# or from the published registry/release (2026-12-06). Do not edit by hand without
+# re-verifying upstream; `scripts/verify-catalog.sh` re-checks digests and assets.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Product
+metadata:
+  id: edge
+  name: Ferrum Edge
+  repository: https://github.com/ferrum-edge/ferrum-edge
+  license: PolyForm-Noncommercial-1.0.0 (commercial license required for commercial use)
+spec:
+  role: gateway
+  description: Edge proxy, API gateway, AI gateway and service-mesh data plane (single Rust binary).
+  deployable: true
+  dependsOn: []
+  versions:
+    - version: 1.0.1
+      tag: v1.0.1
+      commit: a2974b9f1594de32fec3722612f899946486a8ab
+      released: "2026-12-04"
+      contracts: contracts-edge-1.0.1
+      # CP and every DP must run the identical build identity (docs/cp_dp_mode.md:941).
+      buildIdentity: 1.0.1+configsync.r10
+      images:
+        - variant: default
+          repositories:
+            - docker.io/ferrumedge/ferrum-edge
+            - ghcr.io/ferrum-edge/ferrum-edge
+          tag: v1.0.1
+          digest: sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+          platforms: [linux/amd64, linux/arm64]
+          user: "65532"
+          base: gcr.io/distroless/cc-debian13:nonroot
+        - variant: ebpf
+          repositories:
+            - docker.io/ferrumedge/ferrum-edge
+            - ghcr.io/ferrum-edge/ferrum-edge
+          tag: v1.0.1-ebpf
+          digest: sha256:4de09b478d53cc77b1d475ed85a53236f88a8de8d0734739a91cac86cde710d3
+          platforms: [linux/amd64, linux/arm64]
+          user: "65532"
+        - variant: ebpf-tools
+          repositories:
+            - docker.io/ferrumedge/ferrum-edge
+            - ghcr.io/ferrum-edge/ferrum-edge
+          tag: v1.0.1-ebpf-tools
+          digest: sha256:2a32155d7ca9913b5a7f2304665fd44408dace49cebea267ae8517bc7fcd3e24
+          platforms: [linux/amd64, linux/arm64]
+          user: "0" # runs as root (Dockerfile:302); mesh node-agent tier only
+      signature:
+        type: cosign-keyless
+        certificateIdentity: https://github.com/ferrum-edge/ferrum-edge/.github/workflows/release.yml@refs/tags/v1.0.1
+        certificateOidcIssuer: https://token.actions.githubusercontent.com
+        attestations: [slsaprovenance1, spdxjson]
+      binaries:
+        # Raw executables (not archives); one `<asset>.sha256` sibling each. glibc >= 2.34, no musl.
+        - os: linux
+          arch: x86_64
+          asset: ferrum-edge-linux-x86_64
+          sha256: 42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6
+        - os: linux
+          arch: aarch64
+          asset: ferrum-edge-linux-aarch64
+          sha256: cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28
+        - os: macos
+          arch: x86_64
+          asset: ferrum-edge-macos-x86_64
+          sha256: cfc7ec29fd92dec88ebf4237bcad9d6cc56019217bdb85f8a3858e393e68354d
+        - os: macos
+          arch: aarch64
+          asset: ferrum-edge-macos-aarch64
+          sha256: 114e31eacf53ec100efd7fa09f43cf7ef1356b02bd027b9b33fcd0b7d34c8653
+        - os: windows
+          arch: x86_64
+          asset: ferrum-edge-windows-x86_64.exe
+          sha256: 5031eb920d0d0719ae559cf43acd9667b38caa3374fb39baa92aac0b8452e76b
+      binaryReleaseUrl: https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/
+      charts:
+        # Upstream charts are NOT published to any Helm/OCI repository (docs/support_policy.md:106-108).
+        # Bastion vendors them byte-for-byte from the tag; see kubernetes/helm/vendor/*/UPSTREAM.md.
+        - name: ferrum-gateway
+          version: 0.1.0
+          appVersion: 1.0.1
+          source: {git: https://github.com/ferrum-edge/ferrum-edge, ref: v1.0.1, path: charts/ferrum-gateway}
+          vendoredPath: kubernetes/helm/vendor/ferrum-gateway
+          published: false
+          digestPinning: tag-at-digest # image.tag: "v1.0.1@sha256:..." (schema rejects image.digest)
+        - name: ferrum-mesh
+          version: 0.1.0
+          appVersion: 1.0.1
+          source: {git: https://github.com/ferrum-edge/ferrum-edge, ref: v1.0.1, path: charts/ferrum-mesh}
+          vendoredPath: kubernetes/helm/vendor/ferrum-mesh
+          published: false
+          digestPinning: unsupported # appends -ebpf after the digest for node-agent/ambient tiers
+          prerequisites:
+            - Gateway API experimental CRDs v1.5.1
+            - Kubernetes >= 1.29 (native sidecars, preStop sleep)
+      migrations:
+        automaticIn: [database, cp]
+        explicit: FERRUM_MODE=migrate (FERRUM_MIGRATE_ACTION=up|status|config)
+        forwardOnly: true
+        rollback: restore-pre-upgrade-backup
+        from0x: rebuild-and-restore # 0.9.x -> 1.0 has no in-place path (docs/migrations.md:51-74)
+  runtime:
+    modes:
+      - {id: file, adminWritable: false, proxy: true, configSource: yaml-or-json-file, reload: SIGHUP}
+      - {id: database, adminWritable: true, proxy: true, configSource: database}
+      - {id: cp, adminWritable: true, proxy: false, configSource: database, serves: grpc-configsync}
+      - {id: dp, adminWritable: false, proxy: true, configSource: grpc-from-cp}
+      - {id: mesh, adminWritable: false, proxy: true, configSource: xds-or-meshsubscribe}
+      - {id: migrate, proxy: false}
+    ports:
+      - {name: proxy-http, port: 8000, protocol: TCP}
+      - {name: proxy-https, port: 8443, protocol: TCP, when: frontend TLS cert and key set}
+      - {name: proxy-http3, port: 8443, protocol: UDP, when: FERRUM_ENABLE_HTTP3=true plus frontend TLS, note: image does not EXPOSE UDP}
+      - {name: admin-http, port: 9000, protocol: TCP, defaultBind: 127.0.0.1}
+      - {name: admin-https, port: 9443, protocol: TCP, defaultBind: 127.0.0.1}
+      - {name: cp-grpc, port: 50051, protocol: TCP, modes: [cp]}
+      - {name: stream, port: data-driven, protocol: TCP/UDP, note: each proxy's listen_port}
+    health:
+      - {name: liveness, path: /live, listener: admin, auth: none, cli: "ferrum-edge health --live"}
+      - {name: readiness, path: /health, listener: admin, auth: none, cli: "ferrum-edge health", unready: [starting, draining, dp-stale]}
+      - {name: metrics, path: /metrics, listener: admin, auth: "admin JWT, FERRUM_METRICS_BEARER_TOKEN, or FERRUM_METRICS_ALLOWED_CIDRS"}
+    secrets:
+      - {env: FERRUM_ADMIN_JWT_SECRET, minLength: 32, requiredIn: [database, cp, dp], fileSuffix: true}
+      - {env: FERRUM_CP_DP_GRPC_JWT_SECRET, minLength: 32, requiredIn: [dp, cp], mustDifferFrom: FERRUM_ADMIN_JWT_SECRET, fileSuffix: true}
+      - {env: FERRUM_DB_URL, requiredIn: [database, cp, migrate], fileSuffix: true}
+      - {env: FERRUM_BASIC_AUTH_HMAC_SECRET, minLength: 32, requiredWhen: basic_auth plugin used (Nexus publishes basic_auth APIs)}
+      - {env: FERRUM_METRICS_BEARER_TOKEN, minLength: 32, optional: true}
+    secretIndirection: [_FILE, _VAULT, _AWS, _AZURE, _GCP]
+    adminBootstrap: none # no login endpoint; clients mint HS256 JWTs (iss, sub, exp, iat, nbf, jti, role)
+    adminExposureGuard: "database/cp refuse non-loopback plaintext admin without FERRUM_ADMIN_ALLOWED_CIDRS (must include 127.0.0.1/32), admin TLS with FERRUM_ADMIN_HTTP_PORT=0, or FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true"
+    databases:
+      - {engine: postgres, dbType: postgres, minimumVersion: unspecified (CI uses 16)}
+      - {engine: mysql, dbType: mysql, minimumVersion: "8.0.17"}
+      - {engine: sqlite, dbType: sqlite, url: "sqlite:////data/ferrum.db?mode=rwc", note: single instance only}
+      - {engine: mongodb, dbType: mongodb, minimumVersion: "4.4.2", maximumVersion: "9.0"}
+    shutdown: {signal: SIGTERM, drainSeconds: 30, worstCaseSeconds: 78, recommendedGraceSeconds: 110}
+    sizing:
+      small: {cpuRequest: 250m, memoryRequest: 64Mi, cpuLimit: "2", memoryLimit: 256Mi}
+      medium: {cpuRequest: "1", memoryRequest: 256Mi, cpuLimit: "4", memoryLimit: 1Gi}
+      large: {cpuRequest: "4", memoryRequest: 1Gi, cpuLimit: "8", memoryLimit: 4Gi}
+    telemetry: none
+    licenseActivation: none
+  sources:
+    - docs/configuration.md
+    - docs/cp_dp_mode.md
+    - docs/migrations.md
+    - docs/graceful_shutdown.md
+    - docs/infrastructure_sizing.md
+    - docs/hardening.md
+    - docs/docker.md
+    - docs/ci_cd.md (image verification, lines 3515-3596)
+    - Dockerfile.release
+    - charts/ferrum-gateway/values.yaml
+    - .github/workflows/release.yml

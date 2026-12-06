@@ -1,0 +1,36 @@
+# Deployment profile: API Management Platform
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: api-management
+  title: API Management Platform
+  status: supported
+spec:
+  summary: "Ferrum Edge in database mode with Foundry (admin UI) and Nexus (developer portal); GitForgeOps optional."
+  supportedTargets: [compose, kubernetes]
+  products: [edge, foundry, nexus, gitforgeops]
+  footprint: "Edge x2, Foundry x2, Nexus x1 (single active writer), PostgreSQL (two databases: edge, nexus)."
+  costDrivers: "Compute for three services, PostgreSQL storage and backups, TLS certificates, identity provider for Foundry."
+  limitations:
+    - "Nexus has no published image upstream: Bastion builds it from the tagged commit or uses your registry image."
+    - "Nexus runs exactly one active instance (upstream rule)."
+    - "Nexus and GitForgeOps sharing an Edge namespace requires GitForgeOps ownershipMode: shared."
+  defaults:
+    products:
+      edge: {enabled: true, mode: database, replicas: 2, size: small, database: edge, backendAllowIps: public}
+      foundry: {enabled: true, authMode: trusted-proxy, replicas: 2}
+      nexus: {enabled: true, database: nexus}
+      gitforgeops: {enabled: false, ownershipMode: shared}
+      anvil: {acceptance: true}
+    databases:
+      edge: {engine: postgres, ownership: managed, version: "16"}
+      nexus: {engine: postgres, ownership: managed, version: "16"}
+    secrets:
+      edgeAdminJwt: {generate: {}}
+      edgeBasicAuthHmac: {generate: {}}
+      edgeMetricsBearer: {generate: {}}
+      foundryTrustedProxy: {generate: {}}
+      foundryOidcCookieSecret: {generate: {}}
+      nexusSecretKey: {generate: {}}
+      nexusBootstrapToken: {generate: {}}
+      postgresPassword: {generate: {}}

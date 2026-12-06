@@ -1,0 +1,279 @@
+# Render contract
+
+This is the binding interface between the `ferrum-bastion` CLI and the native deployment
+bundles in this repository (Compose, Helm/Kubernetes, Ansible, Terraform/OpenTofu). The CLI
+never contains deployment logic that a native tool already provides: it validates a
+`ferrum-stack.yaml`, resolves exact artifacts from the catalog, and writes **parameter files**
+for native bundles. Every bundle must remain usable on its own with hand-written parameters.
+
+Change this document in the same pull request as any change to an interface it describes.
+
+## 1. Rendered output layout
+
+`ferrum-bastion render --env <environment> [--out rendered]` writes one directory per target:
+
+```
+rendered/<stack>/<environment>/<target>/
+  bastion.render.json        # metadata: stack, environment, target, suite, lock digest,
+                             # generator version, and sha256 of every file written
+  README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
+  <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
+  <parameter files>          # generated, listed per target type below
+```
+
+Rules:
+
+- Output is deterministic: identical inputs (stack file, lockfile, CLI version) produce
+  byte-identical output. Maps are written with sorted keys; no timestamps in files.
+- **No secret value is ever written into `rendered/`.** Secret material is resolved at deploy time
+  into the target's secret store (Kubernetes Secret, host env file with mode 0600, or a runtime
+  directory under `.bastion/run/` that the CLI deletes after use).
+- Every generated resource carries ownership labels (section 7).
+
+## 2. Compose target (`containers/compose/`)
+
+Bundle files: `compose.yaml` plus any `config/` it references. The compose file is static and
+selects services with Compose profiles. All tunables come from `bastion.env` (non-secret) and
+per-service secret env files in `BASTION_SECRETS_DIR` (outside `rendered/`).
+
+Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
+
+| Variable | Meaning | Default in bundle |
+|---|---|---|
+| `COMPOSE_PROJECT_NAME` | `<stack>-<environment>` | required |
+| `COMPOSE_PROFILES` | comma list from: `edge`, `postgres`, `foundry`, `nexus` | `edge` |
+| `BASTION_SECRETS_DIR` | absolute path holding the secret env files below | required |
+| `BASTION_STACK`, `BASTION_ENVIRONMENT` | written to `com.ferrumedge.bastion.*` labels | required |
+| `BASTION_BIND_ADDRESS` | host address for published ports | `127.0.0.1` |
+| `BASTION_NETWORK_SUBNET` | subnet of the private compose network | `10.231.0.0/24` |
+| `FERRUM_EDGE_IMAGE` | `repo@sha256:...` (digest-pinned) | required |
+| `FERRUM_EDGE_MODE` | `file` or `database` | `file` |
+| `FERRUM_EDGE_NAMESPACE` | Edge `FERRUM_NAMESPACE` | `ferrum` |
+| `FERRUM_EDGE_LOG_LEVEL` | Edge `FERRUM_LOG_LEVEL` | `warn` |
+| `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` / `FERRUM_EDGE_ADMIN_PORT` | published host ports | `8000` / `8443` / `9000` |
+| `FERRUM_EDGE_ENABLE_HTTP3` | `true` publishes UDP on the HTTPS port as well | `false` |
+| `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document (file mode) | `./config/resources.yaml` |
+| `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | — / `3000` |
+| `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin | — / `8787` / `http://127.0.0.1:8787` |
+| `FERRUM_NEXUS_DB_DRIVER` | `sqlite` or `postgres` | `sqlite` |
+| `POSTGRES_IMAGE` | digest-pinned postgres image | `postgres:16-alpine@sha256:…` |
+
+Secret env files (created by the CLI with mode 0600 in `BASTION_SECRETS_DIR`; documented in the
+bundle README for manual use):
+
+| File | Keys |
+|---|---|
+| `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode) |
+| `postgres.env` | `POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `NEXUS_DB_NAME`, `NEXUS_DB_PASSWORD` |
+| `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth) |
+| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres) |
+
+Service names (stable, used by `status`/`verify`): `edge`, `postgres`, `foundry`, `nexus`
+(plus one-shot helpers suffixed `-init`). Health checks: Edge `ferrum-edge health`, Foundry
+`/api/health/ready`, Nexus `/api/health`.
+
+## 3. Kubernetes target (`kubernetes/`)
+
+Releases, installed in this order (Helm release names are fixed):
+
+| Order | Release | Chart | Notes |
+|---|---|---|---|
+| 0 | `ferrum-postgres` | `kubernetes/helm/charts/bastion-postgres` (evaluation only) | only when a database has `ownership: managed` on a kubernetes target; refused in protected environments (use a referenced managed cloud database) |
+| 1 | `ferrum-edge` (or `ferrum-cp` + `ferrum-dp` for `cp-dp`) | `kubernetes/helm/vendor/ferrum-gateway` (upstream, vendored) | values written by the CLI |
+| 2 | `ferrum-foundry` | `kubernetes/helm/charts/ferrum-foundry` (Bastion bridge chart) | |
+| 3 | `ferrum-nexus` | `kubernetes/helm/charts/ferrum-nexus` (Bastion bridge chart) | |
+
+Generated parameter files: `values/<release>.yaml`, plus `manifests/*.yaml` for objects the
+charts do not own (Namespace, ExternalSecret, Lease, NetworkPolicy additions), and
+`deploy.sh` containing the exact `helm upgrade --install` commands in order.
+
+### 3.1 `ferrum-gateway` (upstream) keys the CLI sets
+
+`mode`, `image.repository`, `image.tag` (`"v1.0.1@sha256:<digest>"` — the schema rejects
+`image.digest`), `replicaCount`, `ferrumNamespace`, `resources`, `admin.bindAddress`,
+`admin.allowedCidrs`, `admin.service.enabled`, `admin.jwtSecret.existingSecret.{name,key}`,
+`grpc.jwtSecret.existingSecret.{name,key}`, `database.type`,
+`database.existingSecret.{name,urlKey}`, `file.inlineConfig` / `file.existingConfigMap`,
+`dp.cpGrpcUrls`, `tls.admin.*`, `tls.frontend.*`, `tls.cpGrpc.*`, `tls.dpGrpc.*`, `ports.adminHttp`,
+`service.type`, `service.annotations`, `env` (non-reserved names only, e.g. `FERRUM_ENABLE_HTTP3`,
+`FERRUM_LOG_LEVEL`, `FERRUM_BACKEND_ALLOW_IPS`, `FERRUM_BASIC_AUTH_HMAC_SECRET` is NOT allowed
+here — it is delivered through `extraEnv` with `valueFrom.secretKeyRef`), `extraEnv`,
+`networkPolicy.*`, `metrics.*`, `commonLabels`, `podLabels`.
+
+The values schema is strict (`additionalProperties: false`); the CLI validates generated values
+against the vendored `values.schema.json` before writing them.
+
+### 3.2 Bridge chart `ferrum-foundry` values (the CLI sets only these; others keep defaults)
+
+```yaml
+image: {repository: "", digest: "", pullPolicy: IfNotPresent, pullSecrets: []}
+replicaCount: 2
+edge:
+  adminUrl: ""                 # https://ferrum-edge-ferrum-gateway-admin.<ns>.svc:9443
+  caSecret: {name: "", key: ca.crt}
+  jwtAudience: ""
+auth:
+  mode: trusted-proxy          # or static (refused by the chart unless allowInsecureStatic=true)
+  allowInsecureStatic: false
+  existingSecret: ""           # keys: jwt-secret, trusted-proxy-secret | bff-auth-token
+oauth2Proxy:
+  enabled: false
+  image: {repository: "", digest: ""}
+  existingSecret: ""           # keys: client-id, client-secret, cookie-secret
+  issuerUrl: ""
+  redirectUrl: ""
+  emailDomains: []
+service: {type: ClusterIP, port: 80}
+resources: {}
+commonLabels: {}
+networkPolicy: {enabled: true}
+```
+
+### 3.3 Bridge chart `ferrum-nexus` values
+
+```yaml
+image: {repository: "", digest: "", pullPolicy: IfNotPresent, pullSecrets: []}
+edge:
+  adminUrl: ""
+  caSecret: {name: "", key: ca.crt}
+  namespace: ferrum            # must equal Edge FERRUM_NAMESPACE
+  jwtAudience: ""
+  gatewayPublicUrl: ""
+publicUrl: ""                  # NEXUS_PUBLIC_URL
+trustedProxies: ""             # NEXUS_TRUSTED_PROXIES
+database:
+  driver: sqlite               # sqlite|postgres|mysql|mongodb
+  existingSecret: ""           # key: url  (not used for sqlite)
+persistence: {enabled: true, size: 1Gi, storageClass: ""}   # sqlite only
+existingSecret: ""             # keys: secret-key, admin-jwt-secret, bootstrap-token
+smtp: {host: "", port: 587, secure: false, user: "", from: "", passwordSecret: {name: "", key: smtp-password}}
+service: {type: ClusterIP, port: 80}
+resources: {}
+commonLabels: {}
+networkPolicy: {enabled: true}
+```
+
+`replicaCount` is fixed at 1 and `strategy` is `Recreate` (one active writer, upstream rule).
+
+### 3.3a Bridge chart `bastion-postgres` values (evaluation only)
+
+```yaml
+image: {repository: docker.io/library/postgres, digest: "sha256:..."}   # catalog/dependencies.yaml
+existingSecret: ferrum-postgres-credentials   # key: postgres-password
+databases: [ferrum, nexus]                     # created at first start
+persistence: {enabled: true, size: 2Gi, storageClass: ""}
+resources: {}
+commonLabels: {}
+```
+
+Service DNS: `ferrum-postgres.<namespace>.svc:5432`. The CLI builds the `url` keys of
+`ferrum-edge-db` / `ferrum-nexus-db` from it (`?sslmode=disable` inside the cluster network).
+
+### 3.4 Secrets on Kubernetes
+
+The CLI creates (or adopts, if `kubernetes:` refs are used) these Secrets before installing
+charts; names are fixed per release:
+
+| Secret | Keys |
+|---|---|
+| `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `basic-auth-hmac-secret`, `metrics-bearer-token` |
+| `ferrum-edge-db` | `url` |
+| `ferrum-edge-admin-tls` | `tls.crt`, `tls.key`, `ca.crt` (SANs include the admin Service DNS names, `localhost`, `127.0.0.1`) |
+| `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
+| `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, `bootstrap-token` |
+| `ferrum-nexus-db` | `url` |
+| `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
+
+With `externalSecret` refs the CLI renders `ExternalSecret` objects (external-secrets.io/v1)
+targeting the same Secret names instead of creating Secrets itself.
+
+## 4. VM target (`ansible/`)
+
+Bundle files: `ansible/playbooks/`, `ansible/roles/`, `ansible/ansible.cfg`.
+Generated parameter files: `inventory.yml` and `group_vars/all/bastion.yml`.
+
+Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
+`ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:
+`playbooks/verify.yml`, `playbooks/upgrade.yml` (serial, health-gated), `playbooks/remove.yml`.
+
+Variables the CLI writes (role defaults document the rest):
+
+```yaml
+bastion_stack: ""                 # labels and paths
+bastion_environment: ""
+ferrum_edge_version: "1.0.1"
+ferrum_edge_install_method: binary          # binary | container
+ferrum_edge_binary_url: ""                  # from the lock (release asset URL for the host arch)
+ferrum_edge_binary_sha256: {x86_64: "", aarch64: ""}
+ferrum_edge_image: ""                       # repo@sha256 (container method)
+ferrum_edge_mode: file                      # file | database | cp | dp (per host via group vars)
+ferrum_edge_namespace: ferrum
+ferrum_edge_env: {}                         # non-secret FERRUM_* settings
+ferrum_edge_config_src: ""                  # file mode resources document on the controller
+ferrum_edge_cp_grpc_urls: ""                # dp hosts
+ferrum_foundry_image: ""
+ferrum_nexus_image: ""
+```
+
+Secrets reach Ansible only through the controller process environment as
+`BASTION_SECRET_<NAME>` (for example `BASTION_SECRET_EDGE_ADMIN_JWT`), read with
+`lookup('ansible.builtin.env', ...)` in tasks marked `no_log: true`, and written to
+`/etc/ferrum/<service>.env` (mode 0640, owner root, group `ferrum`). Edge may instead use
+its native `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes so the value never lands on disk.
+
+## 5. Terraform / OpenTofu (`terraform/`)
+
+Bastion does not invent a cross-cloud abstraction. Each provider has small composable modules
+under `terraform/modules/<provider>/<module>` and runnable root configurations ("blueprints")
+under `terraform/blueprints/<blueprint>`. Generated parameter files for a target with
+`infrastructure:` set:
+
+```
+infrastructure/
+  <blueprint files, copied>
+  bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim
+  backend.tf                 # only if the spec declares a backend
+```
+
+Common variables every blueprint accepts (and may ignore if irrelevant):
+
+| Variable | Type | Meaning |
+|---|---|---|
+| `stack_name` | string | metadata.name |
+| `environment` | string | environment name |
+| `region` | string | target region / location |
+| `labels` | map(string) | merged tags/labels, always including `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` |
+| `ferrum_edge_image` | string | digest-pinned image reference |
+| `ferrum_edge_version` | string | e.g. `1.0.1` |
+| `ferrum_edge_binary_sha256` | map(string) | arch -> sha256 (VM blueprints installing the binary) |
+| `enable_http3` | bool | open UDP on the HTTPS port end to end |
+
+Provider-specific inputs (VPC IDs, instance types, CIDRs, zone names, ...) are passed through
+from the stack file's `infrastructure.variables` unchanged, so customers configure the cloud in
+its own vocabulary. Blueprint outputs consumed by the CLI: `gateway_endpoints` (list of
+`{name, address, port, protocol}`), `database_url_secret_ref` (provider-native secret reference,
+never the value), `ansible_inventory` (map of group -> host list) for VM fleets.
+
+## 6. Plans and lockfiles
+
+- `ferrum-stack.lock` (JSON, sorted keys) pins: suite id, catalog digest, per product the
+  version, tag, commit, image digests, binary sha256 values, chart source+sha256 of the vendored
+  tree, contracts version, the Bastion version that wrote it, and the sha256 of the normalized
+  stack spec. `render`, `plan` and `deploy` refuse to run if the lock is missing or stale unless
+  `--update-lock` is given (never implied in protected environments).
+- `ferrum-bastion plan -o json` emits `{"apiVersion":"bastion.ferrumedge.com/v1alpha1","kind":"Plan", ...}`
+  with ordered `steps[]`, each `{id, target, action, tool, command, dependsOn, ownership, destructive}`.
+
+## 7. Ownership labels
+
+| Where | Labels / tags |
+|---|---|
+| Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` |
+| Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed` |
+| Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` |
+| Hosts | `/etc/ferrum/bastion.json` records stack, environment and the lock digest |
+
+Ownership values: `managed` (created and may be destroyed by Bastion), `referenced` (used, never
+modified or destroyed), `external` (owned by another system such as GitForgeOps — Bastion must
+not write to it). `destroy` only ever acts on `managed`.

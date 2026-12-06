@@ -1,0 +1,23 @@
+# Deployment profile: Gateway Only
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: Profile
+metadata:
+  id: gateway
+  title: Gateway Only
+  status: supported
+spec:
+  summary: "A standalone Ferrum Edge gateway (file mode, or database mode with PostgreSQL) without supporting products."
+  supportedTargets: [compose, kubernetes, vm]
+  products: [edge]
+  footprint: "2 gateway replicas (small: 250m CPU / 64Mi request each); database mode adds one PostgreSQL instance."
+  costDrivers: "Gateway compute; load balancer; managed PostgreSQL in database mode."
+  limitations:
+    - "File mode is read-only at the admin API; configuration changes ship as a new resources document (SIGHUP reload)."
+    - "HTTP/3 needs UDP end to end; some L7 load balancers cannot carry it (see docs/providers)."
+  defaults:
+    products:
+      edge: {enabled: true, mode: file, replicas: 2, size: small}
+    secrets:
+      edgeAdminJwt: {generate: {}}
+      edgeBasicAuthHmac: {generate: {}}
+      edgeMetricsBearer: {generate: {}}
