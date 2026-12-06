@@ -39,9 +39,9 @@ spec:
     commands: [validate, diff, plan, apply, export, import, review, verify, doctor, envs, version, rotate]
     scaffoldCommand: none # onboarding = copy template repo at the release SHA + bootstrap script
   onboarding:
-    template: https://github.com/ferrum-edge/ferrum-edge-git-forge-ops (copy at release commit; release/README.md:95-125)
+    template: "https://github.com/ferrum-edge/ferrum-edge-git-forge-ops (copy at release commit; release/README.md:95-125)"
     bootstrapScript: bootstrap_repo_settings.py --repo OWNER/REPO [--apply]
-    config: .gitforgeops/config.yaml (version: 1)
+    config: ".gitforgeops/config.yaml (version: 1)"
     environmentSecrets:
       - FERRUM_GATEWAY_URL
       - FERRUM_ADMIN_JWT_SECRET
