@@ -55,9 +55,14 @@ command (`docker compose` or `docker-compose`) found on the runner is part of th
 For environments that declare `promotesFrom: staging`, the GitHub Actions, GitLab CI and Azure
 DevOps templates pass only `$STACK_DIR/.bastion/history/` (never `.bastion/secrets/`) as a workflow
 artifact from the staging deploy job to the production deploy job (`promotes-from: staging` in the
-GitHub Actions caller). In Jenkins or when running independent pipelines, share `.bastion/history/`
-(or a dedicated `--state-dir` backed by shared storage) across the staging and production deploy
-stages while keeping `.bastion/secrets/` private to each job.
+GitHub Actions caller). Because a per-run artifact captures the staging history of that run only,
+the GitHub Actions caller serializes `main` release runs with a workflow-level `concurrency` group
+and the GitLab template shares one `resource_group` across staging and production so a newer
+staging run cannot modify or fail staging while an earlier run awaits production approval (on Azure
+DevOps, serialize `main` runs with an Exclusive Lock check). When you need independent concurrent
+staging runs while production awaits approval, or in Jenkins, back `--state-dir` with shared
+storage (keeping `.bastion/secrets/` private or using external secret stores rather than
+`generate: {}`).
 
 **The `ferrum-bastion` CLI is built in this repository and has no published release yet.** Pin a
 release once one exists and check the commands above against its `--help`.

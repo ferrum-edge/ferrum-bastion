@@ -245,12 +245,18 @@ const ENV_ALLOW_PREFIX: &[&str] = &[
 ///   filter left in the caller's shell) could turn a full blueprint destroy into a partial
 ///   destroy, and `TF_WORKSPACE` / `TF_DATA_DIR` would divert state away from the default
 ///   workspace and working directory Bastion tracks.
+/// - Ansible: `ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`, `ANSIBLE_LIMIT` and `ANSIBLE_CHECK`
+///   could silently skip lifecycle tasks or hosts while fact gathering still exits 0.
 const ENV_DENY: &[&str] = &[
     "HELM_NAMESPACE",
     "HELM_DRIVER",
     "HELM_DRIVER_SQL_CONNECTION_STRING",
     "TF_WORKSPACE",
     "TF_DATA_DIR",
+    "ANSIBLE_RUN_TAGS",
+    "ANSIBLE_SKIP_TAGS",
+    "ANSIBLE_LIMIT",
+    "ANSIBLE_CHECK",
 ];
 
 /// Prefixes of [`ENV_DENY`]-like variables (`HELM_KUBE*` and `TF_CLI_ARGS*`).
@@ -972,6 +978,32 @@ mod tests {
         assert_eq!(
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["TF_LOG", "TF_PLUGIN_CACHE_DIR", "TF_VAR_region"]
+        );
+    }
+
+    /// Inherited Ansible task/host filters (`ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`,
+    /// `ANSIBLE_LIMIT`, `ANSIBLE_CHECK`) never reach a child, while other Ansible settings
+    /// (`ANSIBLE_CONFIG`, `ANSIBLE_SSH_EXTRA_ARGS`, `ANSIBLE_VERBOSITY`) still pass through.
+    #[test]
+    fn ansible_task_and_host_filters_never_reach_children() {
+        let vars = [
+            ("ANSIBLE_RUN_TAGS", "maintenance"),
+            ("ANSIBLE_SKIP_TAGS", "all"),
+            ("ANSIBLE_LIMIT", "gw-2"),
+            ("ANSIBLE_CHECK", "1"),
+            ("ANSIBLE_CONFIG", "/tmp/ansible.cfg"),
+            ("ANSIBLE_SSH_EXTRA_ARGS", "-o StrictHostKeyChecking=yes"),
+            ("ANSIBLE_VERBOSITY", "1"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = allowed_env(vars);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "ANSIBLE_CONFIG",
+                "ANSIBLE_SSH_EXTRA_ARGS",
+                "ANSIBLE_VERBOSITY"
+            ]
         );
     }
 

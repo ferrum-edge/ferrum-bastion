@@ -30,7 +30,10 @@ on:
         type: string
         required: true
       promotes-from:
-        description: Source environment whose Bastion history artifact is restored before deploy (for environments with promotesFrom).
+        description: >-
+          Source environment whose Bastion history artifact is restored before deploy (serialize
+          caller releases so newer staging runs cannot supersede waiting promotions, or use a
+          shared --state-dir).
         type: string
         default: ""
       deploy:

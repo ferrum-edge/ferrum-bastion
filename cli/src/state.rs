@@ -427,6 +427,11 @@ pub struct DeploymentRecord {
     /// Kubernetes targets: what destroy must remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesRecord>,
+    /// VM targets: Ansible inventory hostnames converged by `site.yml` (and inline `vm.hosts`).
+    /// `verify` and `destroy` require every recorded host to complete so a reduced external
+    /// inventory cannot silently skip live hosts and delete their backing infrastructure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vm_hosts: Vec<String>,
     /// The destroy run without `--delete-data` that removed the application and kept its
     /// data: the record then describes what remains of the deployment. A destroy that finds no
     /// record (a state directory written before attempts were recorded) writes it itself (its
@@ -538,6 +543,7 @@ impl DeploymentRecord {
             recorded_at: Utc::now().rfc3339(),
             identity,
             kubernetes: None,
+            vm_hosts: Vec::new(),
             data_kept_by: None,
             pending_run: None,
             infra_only: false,
@@ -867,6 +873,41 @@ pub fn infra_applied(state: &StateDir, stack: &str, env: &str, target: &str) -> 
                 return Ok(false);
             }
             Some("provision") | Some("apply") if succeeded(e, &applied) => return Ok(true),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a `destroy` run already applied the destroy plan (`<target>/infra-destroy-apply`
+/// succeeded) since the latest provision of `target`, even though post-apply state verification
+/// (`tofu state list`, BST-6303) failed. A retry can then verify the empty state directly instead
+/// of tripping BST-6302 on a zero-deletion plan.
+pub fn infra_destroy_applied(
+    state: &StateDir,
+    stack: &str,
+    env: &str,
+    target: &str,
+) -> Result<bool> {
+    let applied = format!("{target}/infra-apply");
+    let destroy_applied = format!("{target}/infra-destroy-apply");
+    let destroyed = format!("{target}/infra-destroy");
+    let succeeded = |e: &Value, id: &str| {
+        e.get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps.iter().any(|s| {
+                    s.get("id").and_then(Value::as_str) == Some(id)
+                        && s.get("status").and_then(Value::as_str) == Some("succeeded")
+                })
+            })
+    };
+    for e in read_history(state, stack, env)?.iter().rev() {
+        let str_of = |k: &str| e.get(k).and_then(Value::as_str);
+        match str_of("command") {
+            Some("destroy") if succeeded(e, &destroyed) => return Ok(false),
+            Some("destroy") if succeeded(e, &destroy_applied) => return Ok(true),
+            Some("provision") | Some("apply") if succeeded(e, &applied) => return Ok(false),
             _ => {}
         }
     }

@@ -5,7 +5,10 @@
 # pipeline artifact. Main: plan, then deployment jobs targeting Azure DevOps Environments
 # `ferrum-staging` and `ferrum-production`. Approvals and checks (required approvers, branch control =
 # refs/heads/main, business hours, exclusive lock) are configured ON THE ENVIRONMENT
-# (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them.
+# (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them. To prevent a
+# newer staging run from superseding staging promotion history while an earlier run waits for
+# production approval, serialize main pipeline runs (Exclusive Lock on a shared pipeline resource or
+# agent pool with `lockBehavior: sequential`) or point `--state-dir` at shared storage.
 #
 # Azure access uses an Azure Resource Manager service connection with workload identity federation
 # (no client secret), in the deployment jobs only: the plan job uses no service connection

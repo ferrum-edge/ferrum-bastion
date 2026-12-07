@@ -967,27 +967,53 @@ fn cmd_deploy(
             Exit::Success,
         ));
     }
-    // Before `render_deployed` replaces application files, capture any legacy Kubernetes render
-    // inventory (for targets without a DeploymentRecord or whose record has no kubernetes block)
-    // so releases and Secrets from the previous render are merged into the new record.
+    // Before `render_deployed` replaces application files, capture any legacy render inventory
+    // and identity (for targets without a DeploymentRecord or whose record lacks kubernetes while
+    // a legacy app render exists) and persist it durably to the target's DeploymentRecord. That
+    // way, even if `render_deployed` fails partway through a multi-target environment after
+    // overwriting an earlier target's render directory, its legacy inventory and identity remain
+    // safely on disk.
     let mut legacy_k8s: BTreeMap<String, state::KubernetesRecord> = BTreeMap::new();
     if mode != Mode::Provision {
         for tc in &tcs {
             if !acts_on(mode, &tc.target) {
                 continue;
             }
-            let Some(l) = &tc.layout else {
+            let has_app = render::has_application_render(&tc.dir);
+            let has_infra = render::has_infra_render(&tc.dir);
+            if !has_app && !has_infra {
                 continue;
-            };
+            }
             let prev = state::DeploymentRecord::load(&p.state, &stack, &env, &tc.target.name)?;
-            let needs_legacy = prev
-                .as_ref()
-                .is_none_or(|r| r.kubernetes.is_none() && render::has_application_render(&tc.dir));
-            if needs_legacy
-                && render::has_application_render(&tc.dir)
-                && let Some(inv) = render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)?
+            let inv = if has_app
+                && prev.as_ref().is_none_or(|r| r.kubernetes.is_none())
+                && let Some(l) = &tc.layout
             {
-                legacy_k8s.insert(tc.target.name.clone(), inv);
+                render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)?
+            } else {
+                None
+            };
+            if let Some(i) = inv.clone() {
+                legacy_k8s.insert(tc.target.name.clone(), i);
+            }
+            match prev {
+                None => {
+                    if let Some(legacy_id) = render::recorded_identity(&tc.dir) {
+                        let mut rec =
+                            state::DeploymentRecord::new(&run, &tc.target.name, legacy_id);
+                        rec.kubernetes = inv;
+                        rec.infra_only = !has_app;
+                        rec.pending_run = Some(run.run_id.clone());
+                        rec.save(&p.state)?;
+                    }
+                }
+                Some(mut rec) if rec.kubernetes.is_none() && inv.is_some() => {
+                    rec.identity = effective_record_identity(&rec, &tc.dir);
+                    rec.kubernetes = inv;
+                    rec.infra_only = false;
+                    rec.save(&p.state)?;
+                }
+                _ => {}
             }
         }
     }
@@ -1196,16 +1222,19 @@ fn record_attempts(
             previous.as_ref(),
             legacy_k8s.get(&t.name),
         )?;
+        let vm_hosts = merged_vm_hosts(t, previous.as_ref());
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
                 kubernetes,
+                vm_hosts,
                 infra_only,
                 ..prev
             },
             _ => {
                 let mut r = state::DeploymentRecord::new(run, &t.name, identity);
                 r.kubernetes = kubernetes;
+                r.vm_hosts = vm_hosts;
                 r.infra_only = infra_only;
                 r
             }
@@ -1214,6 +1243,22 @@ fn record_attempts(
         record.save(&p.state)?;
     }
     Ok(())
+}
+
+/// Union of previously recorded VM hostnames and any inline `vm.hosts` names declared by `t`.
+fn merged_vm_hosts(
+    t: &crate::model::Target,
+    previous: Option<&state::DeploymentRecord>,
+) -> Vec<String> {
+    let mut set: std::collections::BTreeSet<String> = previous
+        .map(|r| r.vm_hosts.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Some(vm) = &t.vm {
+        for h in &vm.hosts {
+            set.insert(h.name.clone());
+        }
+    }
+    set.into_iter().collect()
 }
 
 /// Compute `(identity, kubernetes, infra_only)` for a target's [`state::DeploymentRecord`].
@@ -1350,8 +1395,10 @@ fn record_deployments(
             previous.as_ref(),
             legacy_k8s.get(&t.name),
         )?;
+        let vm_hosts = merged_vm_hosts(t, previous.as_ref());
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
+        record.vm_hosts = vm_hosts;
         record.infra_only = infra_only;
         // A provision deploys no application: data a destroy kept is still only kept data.
         if mode == Mode::Provision {
@@ -2531,13 +2578,14 @@ fn cmd_destroy(
     }
     .into();
     run.finished_at = Some(Utc::now().rfc3339());
-    // Which infrastructure this destroy removed, also when it is partial or failed as a whole.
+    // Which infrastructure this destroy removed (and whether tofu apply of the destroy plan
+    // succeeded even if post-apply state verification failed), also when partial or failed.
     run.steps = infra
         .into_iter()
-        .map(|(target, status)| state::StepRecord {
-            id: format!("{target}/infra-destroy"),
+        .map(|(target, action, status)| state::StepRecord {
+            id: format!("{target}/{action}"),
             target,
-            action: "infra-destroy".into(),
+            action: action.into(),
             status,
             attempts: 1,
             started_at: None,
@@ -2883,9 +2931,10 @@ fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
 struct Actions<'a> {
     ex: &'a Executor<'a>,
     list: Vec<Value>,
-    /// Outcome of each target's infrastructure destroy (`<target>/infra-destroy` in the
-    /// history, which [`state::infra_applied`] reads).
-    infra: Vec<(String, StepStatus)>,
+    /// Outcome of each target's infrastructure destroy steps (`<target>/infra-destroy-apply`
+    /// and `<target>/infra-destroy` in the history, which [`state::infra_applied`] and
+    /// [`state::infra_destroy_applied`] read).
+    infra: Vec<(String, &'static str, StepStatus)>,
     /// What the application teardown of each target left in place although it is still there
     /// (not Bastion's, or its ownership or origin unreadable): (target, what). Deleting the
     /// namespace would delete it, and it may still run on, or use, the target's managed
@@ -2934,7 +2983,8 @@ impl Actions<'_> {
 
     /// A failed infrastructure destroy of `target`.
     fn infra_failed(&mut self, target: &str, action: String, e: BastionError) {
-        self.infra.push((target.to_string(), StepStatus::Failed));
+        self.infra
+            .push((target.to_string(), "infra-destroy", StepStatus::Failed));
         self.act(target, action, Err(e));
     }
 
@@ -3027,32 +3077,10 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
         siblings.push((name, ctx_name, ns.to_string(), uid));
     }
 
-    // Probe UIDs for any selected target that shares a namespace with another selected target
-    // or with a deployed sibling; resolve missing sibling UIDs from their kube contexts too.
-    let probe_context_uid =
-        |ctx_name: &str, kubeconfig: Option<&str>| -> std::result::Result<String, String> {
-            let mut argv: Vec<String> = vec!["--context".into(), ctx_name.to_string()];
-            if let Some(kc) = kubeconfig {
-                argv.extend(["--kubeconfig".into(), kc.to_string()]);
-            }
-            argv.extend(CLUSTER_UID.iter().map(|s| s.to_string()));
-            let spec = CommandSpec::new("kubectl", argv).timeout(Duration::from_secs(30));
-            let o = ex.probe_pub(&spec).map_err(|e| e.message)?;
-            if o.timed_out || !o.success() {
-                let why = o.stderr.trim();
-                return Err(if why.is_empty() {
-                    "kubectl get namespace kube-system failed".to_string()
-                } else {
-                    ex.redactor.redact(why)
-                });
-            }
-            let uid = o.stdout.trim();
-            if uid.is_empty() || uid.chars().any(char::is_whitespace) {
-                return Err("kubectl get namespace kube-system printed no uid".into());
-            }
-            Ok(uid.to_string())
-        };
-
+    // Probe UIDs for selected targets that share a namespace with another selected target or with
+    // an unselected sibling. Unselected siblings are cleared as distinct ONLY by their recorded
+    // deployment-time `clusterUid` (a live probe of a sibling's context could have been repointed
+    // to another cluster while its workloads remain on the original cluster).
     let mut selected_uids: BTreeMap<String, std::result::Result<String, String>> = BTreeMap::new();
     for tc in &k8s_tcs {
         let Some(l) = &tc.layout else {
@@ -3074,36 +3102,11 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
         return Ok(());
     }
 
-    // Resolve any missing sibling UIDs in namespaces under contention.
-    for (sname, sctx, sns, suid) in &mut siblings {
-        if suid.is_some()
-            || !k8s_tcs
-                .iter()
-                .any(|tc| tc.layout.as_ref().is_some_and(|l| l.namespace == *sns))
-        {
-            continue;
-        }
-        let stack_target = p.eff.env.targets.iter().find(|t| t.name == *sname);
-        let kubeconfig = stack_target
-            .and_then(|t| t.kubernetes.as_ref())
-            .and_then(|k| k.kubeconfig.as_deref());
-        let ctx_to_probe = if !sctx.is_empty() {
-            sctx.as_str()
-        } else if let Some(c) = stack_target
-            .and_then(|t| t.kubernetes.as_ref())
-            .map(|k| k.context.as_str())
-        {
-            c
-        } else {
-            continue;
-        };
-        if let Ok(got) = probe_context_uid(ctx_to_probe, kubeconfig) {
-            *suid = Some(got);
-        }
-    }
-
-    // Check selected vs selected, and selected vs every same-namespace sibling (fail-closed
-    // when either UID is unresolved, because Helm/PVC selectors identify stack/env only).
+    // 1. Selected vs selected: refuse when both cluster UIDs are readable and equal. When either
+    //    UID cannot be read (namespace-scoped RBAC), allow the run because both targets are
+    //    selected for destruction in this run.
+    // 2. Selected vs unselected sibling: fail closed unless the selected target's live UID AND
+    //    the sibling's deployment-time recorded `clusterUid` are both known and distinct.
     for (i, tc_a) in k8s_tcs.iter().enumerate() {
         let Some(la) = &tc_a.layout else {
             continue;
@@ -3119,34 +3122,16 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
                 continue;
             }
             let res_b = selected_uids.get(&tc_b.target.name);
-            match (res_a, res_b) {
-                (Ok(ua), Some(Ok(ub))) if ua != ub => {}
-                (Ok(ua), Some(Ok(_))) => {
-                    return Err(BastionError::policy(
-                        "BST-5210",
-                        format!(
-                            "targets {} (kube context {}) and {} (kube context {}) reach the same namespace {} of the same cluster (its kube-system namespace has uid {ua}): a destroy of either would remove the other's releases; nothing was removed",
-                            tc_a.target.name,
-                            la.context,
-                            tc_b.target.name,
-                            lb.context,
-                            la.namespace
-                        ),
-                    ));
-                }
-                _ => {
-                    return Err(BastionError::policy(
-                        "BST-5210",
-                        format!(
-                            "targets {} (kube context {}) and {} (kube context {}) both use namespace {}, and whether they reach the same cluster cannot be established (kube-system uid unreadable): refusing destroy so neither removes the other's releases; nothing was removed",
-                            tc_a.target.name,
-                            la.context,
-                            tc_b.target.name,
-                            lb.context,
-                            la.namespace
-                        ),
-                    ));
-                }
+            if let (Ok(ua), Some(Ok(ub))) = (res_a, res_b)
+                && ua == ub
+            {
+                return Err(BastionError::policy(
+                    "BST-5210",
+                    format!(
+                        "targets {} (kube context {}) and {} (kube context {}) reach the same namespace {} of the same cluster (its kube-system namespace has uid {ua}): a destroy of either would remove the other's releases; nothing was removed",
+                        tc_a.target.name, la.context, tc_b.target.name, lb.context, la.namespace
+                    ),
+                ));
             }
         }
         for (sname, sctx, sns, suid) in &siblings {
@@ -3168,17 +3153,31 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
                         p.state.deployment_record_file(stack, env, sname).display()
                     )));
                 }
-                _ => {
+                (_, None) => {
                     return Err(BastionError::policy(
                         "BST-5210",
                         format!(
-                            "target {} (kube context {}) uses namespace {}, which sibling target {sname} (kube context {sctx}) also has deployment evidence for, and whether they reach the same cluster cannot be established (kube-system uid unreadable): refusing destroy so {sname}'s releases and claims are not removed; nothing was removed",
+                            "target {} (kube context {}) uses namespace {}, which unselected sibling {sname} (kube context {sctx}) also has deployment evidence for without a recorded cluster uid: refusing targeted destroy so {sname}'s releases and claims are not removed; nothing was removed",
                             tc_a.target.name, la.context, la.namespace
                         ),
                     )
                     .with_hint(format!(
-                        "grant get on namespace kube-system so Bastion can distinguish the clusters, or destroy {sname} first; if {sname} no longer runs there, remove {}",
+                        "destroy both targets together (--target {} --target {sname}, or omit --target to destroy the whole environment), or redeploy {sname} with get on namespace kube-system to bind its cluster; if {sname} no longer runs there, remove {}",
+                        tc_a.target.name,
                         p.state.deployment_record_file(stack, env, sname).display()
+                    )));
+                }
+                (Err(_), Some(_)) => {
+                    return Err(BastionError::policy(
+                        "BST-5210",
+                        format!(
+                            "target {} (kube context {}) uses namespace {}, which unselected sibling {sname} (kube context {sctx}) also uses, and {}'s cluster uid cannot be read: refusing targeted destroy so {sname}'s releases and claims are not removed; nothing was removed",
+                            tc_a.target.name, la.context, la.namespace, tc_a.target.name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "grant get on namespace kube-system for {}, or destroy both targets together (--target {} --target {sname}, or omit --target)",
+                        la.context, tc_a.target.name
                     )));
                 }
             }
@@ -3196,7 +3195,7 @@ pub fn destroy_targets(
     tcs: &[TargetCtx],
     delete_data: bool,
     allow_protected: bool,
-) -> (Vec<Value>, Vec<(String, StepStatus)>) {
+) -> (Vec<Value>, Vec<(String, &'static str, StepStatus)>) {
     let mut a = Actions {
         ex,
         list: Vec::new(),
@@ -3274,21 +3273,38 @@ pub fn destroy_targets(
                             extra.push(("bastion_remove_protected", "true"));
                         }
                         let spec = tc.ansible_with(ex.ctx, render::vm::REMOVE_PLAYBOOK, &extra);
+                        let expected: std::collections::BTreeSet<String> =
+                            merged_vm_hosts(t, rec.as_ref()).into_iter().collect();
                         let r = ex.run(&spec).and_then(|o| {
-                            if exec::ansible_recap_hosts(&o.stdout) == 0 {
-                                Err(BastionError::failure(
+                            let completed = exec::ansible_completed_hosts(&o.stdout, "remove");
+                            if completed.is_empty() {
+                                return Err(BastionError::failure(
                                     "BST-6015",
                                     format!(
-                                        "ansible-playbook {} exited 0 but ran on no Ferrum hosts (no non-localhost host in PLAY RECAP): refusing to treat a zero-host removal as succeeded",
+                                        "ansible-playbook {} exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry): refusing to treat removal as succeeded",
                                         render::vm::REMOVE_PLAYBOOK
                                     ),
                                 )
                                 .with_hint(
-                                    "check that the inventory defines hosts in the Ferrum groups (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus) and rerun destroy",
-                                ))
-                            } else {
-                                Ok(())
+                                    "check that the inventory defines hosts in the Ferrum groups and that no Ansible tag/limit filter skipped removal, then rerun destroy",
+                                ));
                             }
+                            let missing: Vec<String> =
+                                expected.difference(&completed).cloned().collect();
+                            if !missing.is_empty() {
+                                return Err(BastionError::failure(
+                                    "BST-6015",
+                                    format!(
+                                        "ansible-playbook {} did not remove recorded VM host(s) {}: refusing to treat partial VM removal as succeeded",
+                                        render::vm::REMOVE_PLAYBOOK,
+                                        missing.join(", ")
+                                    ),
+                                )
+                                .with_hint(
+                                    "restore the missing host(s) in the inventory so remove.yml tears them down (or remove retired host(s) from the target record), then rerun destroy",
+                                ));
+                            }
+                            Ok(())
                         });
                         a.act(&t.name, spec.display(), r);
                     }
@@ -3305,7 +3321,8 @@ pub fn destroy_targets(
             let left = a.kept(&t.name);
             let not_destroyed = format!("infrastructure ({}): not destroyed", infra.provider);
             if a.failed(&t.name) > failed_before {
-                a.infra.push((t.name.clone(), StepStatus::Skipped));
+                a.infra
+                    .push((t.name.clone(), "infra-destroy", StepStatus::Skipped));
                 a.skip(
                     &t.name,
                     not_destroyed,
@@ -3315,7 +3332,8 @@ pub fn destroy_targets(
                     ),
                 );
             } else if !left.is_empty() {
-                a.infra.push((t.name.clone(), StepStatus::Skipped));
+                a.infra
+                    .push((t.name.clone(), "infra-destroy", StepStatus::Skipped));
                 a.act(
                     &t.name,
                     not_destroyed,
@@ -3378,6 +3396,14 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
             return;
         }
     };
+    let destroy_applied =
+        match state::infra_destroy_applied(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), &t.name) {
+            Ok(x) => x,
+            Err(e) => {
+                a.infra_failed(&t.name, action, e);
+                return;
+            }
+        };
     if !render::infra::remote_backend(infra) {
         let state_file = dir.join(render::infra::local_state_path(infra));
         if !state_file.is_file() && applied {
@@ -3397,6 +3423,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         }
     }
     let init = tc.tofu(&["init", "-input=false"]);
+    let mut apply_succeeded = false;
     let r = init
         .map(|i| ex.run(&i).map(|_| ()))
         .unwrap_or(Ok(()))
@@ -3412,7 +3439,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
             )
         })
         .and_then(|deleted| {
-            if deleted == 0 && applied {
+            if deleted == 0 && applied && !destroy_applied {
                 Err(BastionError::failure(
                     "BST-6302",
                     format!(
@@ -3424,10 +3451,21 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
                     "check that infrastructure.backend selects the state the target was provisioned with; if its resources were removed outside Bastion, provision the target again and destroy it",
                 ))
             } else {
-                Ok(())
+                Ok(deleted)
             }
         })
-        .and_then(|_| ex.run(&ap).map(|_| ()))
+        .and_then(|deleted| {
+            // If a prior destroy already ran `tofu apply` and only failed post-apply state
+            // verification (BST-6303), skip re-applying an empty plan and proceed directly to
+            // `tofu state list`.
+            if deleted == 0 && destroy_applied {
+                Ok(())
+            } else {
+                ex.run(&ap).map(|_| {
+                    apply_succeeded = true;
+                })
+            }
+        })
         // Verify that managed state is actually empty after `tofu apply` of the destroy plan:
         // a partial destroy (for example from a filtered plan or failed resource removal) must
         // never delete local state or the render directory.
@@ -3486,12 +3524,16 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         });
     // Spent or refused, the saved plan can hold sensitive values: remove it.
     let _ = std::fs::remove_file(dir.join(&plan_file));
+    if apply_succeeded {
+        a.infra
+            .push((t.name.clone(), "infra-destroy-apply", StepStatus::Succeeded));
+    }
     let status = if r.is_ok() {
         StepStatus::Succeeded
     } else {
         StepStatus::Failed
     };
-    a.infra.push((t.name.clone(), status));
+    a.infra.push((t.name.clone(), "infra-destroy", status));
     a.act(&t.name, action, r);
 }
 

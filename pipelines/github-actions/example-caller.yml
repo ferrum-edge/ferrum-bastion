@@ -24,6 +24,12 @@ on:
 
 permissions: {}
 
+# Serialize push-to-main releases so a newer staging deploy cannot supersede staging promotion
+# evidence while an earlier run is waiting for production approval.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'ferrum-bastion-release' || format('ferrum-bastion-pr-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: false
+
 jobs:
   plan-staging:
     if: ${{ github.event_name == 'pull_request' }}

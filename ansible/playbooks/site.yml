@@ -69,3 +69,12 @@
   hosts: ferrum_nexus
   roles:
     - role: ferrum_nexus
+
+- name: Record completed Ferrum deploy hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Emit completion marker for each converged host
+      ansible.builtin.debug:
+        msg: "BASTION_PLAYBOOK_COMPLETE playbook=site host={{ inventory_hostname }}"

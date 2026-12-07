@@ -55,11 +55,78 @@ const COMPOSE_PS: &str = r#"{"Service":"edge","State":"running","Health":"health
 {"Service":"postgres","State":"running","Health":"healthy","Image":"p"}
 {"Service":"foundry","State":"running","Health":"healthy","Image":"f"}"#;
 
-const ANSIBLE_RECAP: &str = "PLAY RECAP *********************************************************************\ngw-1                       : ok=5    changed=1    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0\n";
+fn ansible_output(playbook: &str, hosts: &[&str]) -> String {
+    let mut s = String::new();
+    for h in hosts {
+        s.push_str(&format!(
+            "ok: [{h}] => {{\n  \"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook={playbook} host={h}\"\n}}\n"
+        ));
+    }
+    s.push_str(
+        "PLAY RECAP *********************************************************************\n",
+    );
+    for h in hosts {
+        s.push_str(&format!(
+            "{h:<26} : ok=5    changed=1    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0\n"
+        ));
+    }
+    s
+}
+
+/// Extract hostnames listed under `hosts:` blocks of a YAML Ansible inventory file.
+fn inventory_hosts(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut hosts_indent: Option<usize> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if let Some(hi) = hosts_indent {
+            if indent <= hi {
+                hosts_indent = None;
+            } else if indent == hi + 2
+                && let Some((name, _)) = trimmed.split_once(':')
+            {
+                let name = name.trim();
+                if !name.is_empty() && !out.contains(&name.to_string()) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        if trimmed == "hosts:" {
+            hosts_indent = Some(indent);
+        }
+    }
+    out
+}
 
 fn vm_fake() -> FakeRunner {
     let fake = FakeRunner::new();
-    fake.ok(&["ansible-playbook"], ANSIBLE_RECAP);
+    fake.on_fn(&["ansible-playbook"], |spec| {
+        let argv = spec.argv();
+        let pb = argv
+            .iter()
+            .find_map(|a| {
+                a.strip_prefix("playbooks/")
+                    .and_then(|s| s.strip_suffix(".yml"))
+            })
+            .unwrap_or("site");
+        let inv = argv
+            .windows(2)
+            .find_map(|w| (w[0] == "-i").then(|| w[1].as_str()));
+        let parsed = inv.map(inventory_hosts).unwrap_or_default();
+        let hosts: Vec<&str> = if parsed.is_empty() {
+            vec!["gw-1", "gw-2", "gw-3"]
+        } else {
+            parsed.iter().map(String::as_str).collect()
+        };
+        CommandOutput::ok(&ansible_output(pb, &hosts))
+    });
     fake
 }
 
@@ -183,6 +250,8 @@ struct Cluster {
     /// Who wrote a Secret, by name: (names of its ExternalSecret owners, cert-manager's
     /// `certificate-name` annotation).
     origins: BTreeMap<String, (String, String)>,
+    /// Stored `.data` map for Kubernetes Secrets (base64 values, keyed by Secret name).
+    secret_data: BTreeMap<String, Value>,
     lease: Option<Value>,
     /// The uid of the cluster's kube-system namespace, when it is not [`KUBE_SYSTEM_UID`];
     /// [`FORBIDDEN`] makes reading it fail.
@@ -296,6 +365,9 @@ fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
     if c.objects.contains_key(&(kind.clone(), name.clone())) {
         return CommandOutput::failed(1, "Error from server (AlreadyExists): already exists");
     }
+    if kind == "secret" && v.get("data").is_some_and(Value::is_object) {
+        c.secret_data.insert(name.clone(), v["data"].clone());
+    }
     c.objects
         .insert((kind, name), v["metadata"]["labels"].to_string());
     CommandOutput::ok("created")
@@ -379,6 +451,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         {
             let (es, cert) = c.origins.get(name).cloned().unwrap_or_default();
             CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}\t{SECRET_RV}"))
+        } else if kind == "secret" && argv.iter().any(|a| a == "jsonpath={.data}") {
+            CommandOutput::ok(
+                &c.secret_data
+                    .get(name)
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "{}".into()),
+            )
         } else if argv
             .iter()
             .any(|a| a.starts_with("jsonpath={.metadata.name}"))
@@ -482,10 +561,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
     fake.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
         let v = stdin_json(spec);
         if let (Some(kind), Some(name)) = (v["kind"].as_str(), v["metadata"]["name"].as_str()) {
-            c.lock().unwrap().objects.insert(
-                (kind.to_ascii_lowercase(), name.to_string()),
-                v["metadata"]["labels"].to_string(),
-            );
+            let mut c = c.lock().unwrap();
+            let k = kind.to_ascii_lowercase();
+            if k == "secret" && v.get("data").is_some_and(Value::is_object) {
+                c.secret_data.insert(name.to_string(), v["data"].clone());
+            }
+            c.objects
+                .insert((k, name.to_string()), v["metadata"]["labels"].to_string());
         }
         CommandOutput::ok("applied")
     });
@@ -502,9 +584,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             if kind == "namespace" {
                 c.objects.clear();
                 c.owners.clear();
+                c.secret_data.clear();
                 c.lease = None;
             } else {
                 let base = kind.split('.').next().unwrap_or(&kind).to_string();
+                if base == "secret" {
+                    c.secret_data.remove(name);
+                }
                 c.objects.remove(&(kind.clone(), name.clone()));
                 c.objects.remove(&(base, name.clone()));
             }
@@ -663,6 +749,24 @@ fn kubernetes_existing_secrets_are_kept_and_live_lease_blocks() {
     let cluster = Shared::default();
     object(&cluster, "secret", "ferrum-edge-credentials", OWNED);
     object(&cluster, "secret", "ferrum-postgres-credentials", OWNED);
+    {
+        use base64::Engine as _;
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+        let mut c = cluster.lock().unwrap();
+        c.secret_data.insert(
+            "ferrum-edge-credentials".into(),
+            json!({
+                "admin-jwt-secret": b("existing-admin-jwt-secret-0123456789abcdef"),
+                "basic-auth-hmac-secret": b("existing-basic-auth-hmac-0123456789abcdef"),
+                "metrics-bearer-token": b("existing-metrics-bearer-0123456789abcdef"),
+                "admin-jwt-viewer-secret": b("existing-viewer-jwt-secret-0123456789abcdef"),
+            }),
+        );
+        c.secret_data.insert(
+            "ferrum-postgres-credentials".into(),
+            json!({"postgres-password": b("existing-postgres-password-0123456789abcdef")}),
+        );
+    }
     let fake = k8s_fake_on(&cluster);
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -6582,10 +6686,18 @@ fn resume_refuses_changed_edge_resources_or_missing_render_digest() {
     // First run succeeds on dc1 and fails on dc2 (wave 1 has both targets).
     let fake = FakeRunner::new();
     fake.on_fn(&["ansible-playbook"], |spec| {
-        if spec.argv().iter().any(|a| a.ends_with("dc2/inventory.yml")) {
+        let argv = spec.argv();
+        let pb = argv
+            .iter()
+            .find_map(|a| {
+                a.strip_prefix("playbooks/")
+                    .and_then(|s| s.strip_suffix(".yml"))
+            })
+            .unwrap_or("site");
+        if argv.iter().any(|a| a.ends_with("dc2/inventory.yml")) {
             CommandOutput::failed(1, "ssh failed")
         } else {
-            CommandOutput::ok(ANSIBLE_RECAP)
+            CommandOutput::ok(&ansible_output(pb, &["gw-1", "gw-2"]))
         }
     });
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
@@ -7024,7 +7136,9 @@ fn destroy_refuses_same_namespace_sibling_without_cluster_uid_or_when_unresolved
     );
     assert_eq!(code, 0, "{doc:#}");
 
-    // Case 1: both contexts resolve to the same cluster UID -> destroy --target eu-west-b refused (BST-5210).
+    // Case 1 (Round-8 Sol F1): sibling `eu-west` has no deployment-time `clusterUid` binding ->
+    // even if a live probe of `staging-eu-west` returns a DIFFERENT UID (repointed context!),
+    // targeted `destroy --target eu-west-b` MUST refuse with BST-5210.
     let destroy_b = [
         "destroy",
         "--env",
@@ -7035,45 +7149,120 @@ fn destroy_refuses_same_namespace_sibling_without_cluster_uid_or_when_unresolved
         "staging",
         "--delete-data",
     ];
-    let fake_same = k8s_fake_on(&cluster);
-    fake_same.ok(
-        &["kubectl", "get", "namespace", "kube-system"],
-        "same-cluster-uid",
-    );
-    let (code, doc) = f.json(&fake_same, &destroy_b);
-    assert_eq!(code, 5, "{doc:#}");
-    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
-    assert!(
-        find(&fake_same.calls(), &["helm", "uninstall"]).is_empty(),
-        "must not uninstall releases when sibling shares cluster+namespace"
-    );
-
-    // Case 2: sibling has only a legacy render (no DeploymentRecord) and its UID cannot be read -> fail closed (BST-5210).
-    std::fs::remove_file(&rec_a_path).unwrap();
-    let fake_unres = k8s_fake_on(&cluster);
-    fake_unres.on_fn(&["kubectl", "get", "namespace", "kube-system"], |spec| {
-        if spec.argv().iter().any(|a| a == "staging-eu-west-alias") {
-            CommandOutput::ok("uid-b")
-        } else {
-            CommandOutput::failed(1, "forbidden")
-        }
-    });
-    let (code, doc) = f.json(&fake_unres, &destroy_b);
-    assert_eq!(code, 5, "{doc:#}");
-    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
-    assert!(find(&fake_unres.calls(), &["helm", "uninstall"]).is_empty());
-
-    // Case 3: both contexts resolve to DIFFERENT cluster UIDs -> targeted destroy of eu-west-b succeeds.
-    let fake_diff = k8s_fake_on(&cluster);
-    fake_diff.on_fn(&["kubectl", "get", "namespace", "kube-system"], |spec| {
+    let fake_repointed = k8s_fake_on(&cluster);
+    fake_repointed.on_fn(&["kubectl", "get", "namespace", "kube-system"], |spec| {
         if spec.argv().iter().any(|a| a == "staging-eu-west-alias") {
             CommandOutput::ok("same-cluster-uid")
         } else {
-            CommandOutput::ok("different-cluster-uid")
+            CommandOutput::ok("repointed-other-cluster-uid")
         }
     });
+    let (code, doc) = f.json(&fake_repointed, &destroy_b);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(
+        find(&fake_repointed.calls(), &["helm", "uninstall"]).is_empty(),
+        "repointed context must not clear an unbound sibling"
+    );
+
+    // Case 2: sibling has only a legacy render (no DeploymentRecord) -> targeted destroy refuses (BST-5210).
+    std::fs::remove_file(&rec_a_path).unwrap();
+    let fake_legacy = k8s_fake_on(&cluster);
+    fake_legacy.ok(
+        &["kubectl", "get", "namespace", "kube-system"],
+        "same-cluster-uid",
+    );
+    let (code, doc) = f.json(&fake_legacy, &destroy_b);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(find(&fake_legacy.calls(), &["helm", "uninstall"]).is_empty());
+
+    // Case 3: once sibling `eu-west` has a deployment-time recorded `clusterUid` that is DISTINCT
+    // from `eu-west-b`, targeted `destroy --target eu-west-b` succeeds.
+    let fake_bind_a = k8s_fake_on(&cluster);
+    fake_bind_a.ok(
+        &["kubectl", "get", "namespace", "kube-system"],
+        "distinct-cluster-uid-a",
+    );
+    let (code, doc) = f.json(
+        &fake_bind_a,
+        &["deploy", "--env", "staging", "--target", "eu-west"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let fake_diff = k8s_fake_on(&cluster);
+    fake_diff.ok(
+        &["kubectl", "get", "namespace", "kube-system"],
+        "same-cluster-uid",
+    );
     let (code, doc) = f.json(&fake_diff, &destroy_b);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_diff.lines());
+}
+
+/// Round-8 Opus F1: Two Kubernetes targets in the same namespace on different contexts deployed
+/// with namespace-scoped credentials (unreadable `kube-system` UID) can still be destroyed via a
+/// whole-environment `destroy` (both targets selected), while targeted destroy of one refuses with
+/// BST-5210 and an actionable hint to select both targets together.
+#[test]
+fn whole_environment_destroy_succeeds_for_same_namespace_targets_with_unreadable_cluster_uid() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n",
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n        - name: eu-west-b\n          type: kubernetes\n          kubernetes:\n            context: staging-eu-west-b\n            namespace: ferrum\n            serviceType: LoadBalancer\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let forbid_uid = || {
+        let fake = k8s_fake_on(&cluster);
+        fake.fail(
+            &["kubectl", "get", "namespace", "kube-system"],
+            1,
+            "Error from server (Forbidden): namespaces \"kube-system\" is forbidden",
+        );
+        fake
+    };
+    let (code, doc) = f.json(
+        &forbid_uid(),
+        &["deploy", "--env", "staging", "--max-parallel", "1"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Targeted destroy of one target refuses with BST-5210 and hints selecting both targets.
+    let (code, doc) = f.json(
+        &forbid_uid(),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "eu-west",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(
+        doc.to_string()
+            .contains("--target eu-west --target eu-west-b"),
+        "{doc:#}"
+    );
+
+    // Whole-environment destroy selects both targets and succeeds cleanly.
+    let (code, doc) = f.json(
+        &forbid_uid(),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
 }
 
 /// Round-7 Sol F2: A previously miswritten `infraOnly: true` DeploymentRecord coexisting with a
@@ -7290,7 +7479,11 @@ fn empty_vm_inventory_fails_verify_and_blocks_infra_teardown() {
     fake_ver.ok(&["ansible-playbook"], empty_recap);
     let (code, doc) = f.json(&fake_ver, &["verify", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
-    assert!(doc.to_string().contains("no Ferrum hosts"), "{doc:#}");
+    assert!(
+        doc.to_string()
+            .contains("without completing on any Ferrum host"),
+        "{doc:#}"
+    );
 
     // Destroy fails with BST-6015 when remove.yml exits 0 with zero matched Ferrum hosts,
     // skips tofu completely, and preserves the DeploymentRecord and render dir.
@@ -7495,5 +7688,366 @@ fn legacy_k8s_redeploy_dropping_postgres_retains_inventory_for_destroy() {
             .any(|l| l.contains("delete pvc") && l.contains("ferrum-postgres")),
         "destroy did not delete legacy ferrum-postgres PVCs: {:#?}",
         fake_des.lines()
+    );
+}
+
+/// Round-8 Sol F2: An Ansible run that only gathers facts (`ok=1`, no `BASTION_PLAYBOOK_COMPLETE`
+/// marker — e.g. from an inherited tag filter) fails `deploy`, `verify`, and `destroy` (BST-6015)
+/// and blocks managed-infrastructure teardown.
+#[test]
+fn ansible_fact_gathering_only_recap_cannot_authorize_infra_teardown() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n",
+    );
+    f.lock();
+
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    let facts_only = "PLAY [Check] ***\nTASK [Gathering Facts] ***\nok: [gw-1]\nPLAY RECAP *********************************************************************\ngw-1                       : ok=1    changed=0    unreachable=0    failed=0\n";
+    let fake_des = FakeRunner::new();
+    fake_des.ok(&["ansible-playbook"], facts_only);
+    fake_des.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(
+        &fake_des,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+    assert!(
+        fake_des.calls().iter().all(|c| c.program != "tofu"),
+        "tofu must not run when remove.yml did not emit completion marker: {:#?}",
+        fake_des.lines()
+    );
+}
+
+/// Round-8 Sol F3: Deploy records the resolved VM inventory hostnames in `DeploymentRecord.vmHosts`;
+/// if an external inventory later shrinks (losing `gw-1`), `verify` fails and `destroy` refuses
+/// with BST-6015 naming `gw-1` before touching managed infrastructure. Restoring `gw-1` lets
+/// `destroy` remove both hosts and tear down managed infrastructure.
+#[test]
+fn shrunk_external_vm_inventory_blocks_verify_and_infra_teardown() {
+    let f = Fixture::new("aws-vm-fleet");
+    let inv = f.dir.join("inventory.yml");
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            inventoryFile: inventory.yml\n",
+    );
+    f.lock();
+
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let rec_path = f.state().join("deployments/shop/staging/eu-west-1.json");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert_eq!(rec["vmHosts"], json!(["gw-1", "gw-2"]), "{rec:#}");
+
+    // Shrink the external inventory to only gw-2.
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+
+    let (code, doc) = f.json(&vm_fake(), &["verify", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("gw-1"), "{doc:#}");
+
+    let fake_shrunk = vm_fake();
+    fake_shrunk.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(
+        &fake_shrunk,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+    assert!(doc.to_string().contains("gw-1"), "{doc:#}");
+    assert!(
+        fake_shrunk.calls().iter().all(|c| c.program != "tofu"),
+        "tofu must not run while gw-1 was skipped: {:#?}",
+        fake_shrunk.lines()
+    );
+    assert!(rec_path.is_file());
+
+    // Restore gw-1 in the external inventory -> destroy covers both hosts and tears down infra.
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+    let fake_full = vm_fake();
+    fake_full.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_full.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f.json(
+        &fake_full,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake_full.calls(), &["tofu", "apply"]).len(), 1);
+    assert!(!rec_path.exists());
+}
+
+/// Round-8 Sol F4: On a fresh runner (no local `.bastion/secrets/`), Kubernetes `deploy` recovers
+/// existing generated credentials from owned cluster Secrets before writing mixed-source or
+/// dependent Secrets so Edge and Foundry never split `edgeAdminJwt`, and fails closed with
+/// BST-6113 if existing owned Secrets already diverge.
+#[test]
+fn fresh_k8s_runner_reuses_generated_credentials_across_mixed_secrets_and_detects_divergence() {
+    let f = k8s_fixture();
+    let tp_file = f.dir.join("trusted-proxy.secret");
+    std::fs::write(&tp_file, "trusted-proxy-secret-v1-0123456789abcdef").unwrap();
+    // Make `foundryTrustedProxy` file-sourced (mixed with generated `edgeAdminJwt` inside
+    // `ferrum-foundry-credentials`), while `ferrum-edge-credentials` remains all-generated.
+    edit_stack(
+        &f,
+        "  secrets:\n",
+        &format!(
+            "  secrets:\n    foundryTrustedProxy: {{file: {}}}\n",
+            tp_file.display()
+        ),
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let edge_jwt_1 =
+        cluster.lock().unwrap().secret_data["ferrum-edge-credentials"]["admin-jwt-secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let foundry_jwt_1 =
+        cluster.lock().unwrap().secret_data["ferrum-foundry-credentials"]["jwt-secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_eq!(edge_jwt_1, foundry_jwt_1);
+
+    // Simulate a fresh hosted CI runner: delete local `.bastion/secrets/` and rotate the external
+    // `foundryTrustedProxySecret`, then redeploy.
+    std::fs::remove_dir_all(f.state().join("secrets")).unwrap();
+    std::fs::write(&tp_file, "trusted-proxy-secret-v2-0123456789abcdef").unwrap();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let edge_jwt_2 =
+        cluster.lock().unwrap().secret_data["ferrum-edge-credentials"]["admin-jwt-secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let foundry_jwt_2 =
+        cluster.lock().unwrap().secret_data["ferrum-foundry-credentials"]["jwt-secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_eq!(edge_jwt_2, edge_jwt_1);
+    assert_eq!(
+        foundry_jwt_2, edge_jwt_1,
+        "fresh runner split edgeAdminJwt between ferrum-edge-credentials and ferrum-foundry-credentials"
+    );
+
+    // If two owned Secrets in the cluster already disagree on `edgeAdminJwt`, deploy fails closed
+    // with BST-6113 before updating any Secret.
+    {
+        use base64::Engine as _;
+        let bad = base64::engine::general_purpose::STANDARD
+            .encode("divergent-jwt-secret-value-0123456789abcdef");
+        cluster
+            .lock()
+            .unwrap()
+            .secret_data
+            .get_mut("ferrum-foundry-credentials")
+            .unwrap()["jwt-secret"] = json!(bad);
+    }
+    let fake_div = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake_div, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        find(&fake_div.calls(), &["kubectl", "apply", "-f", "-"]).is_empty(),
+        "must not update any Secret when existing owned copies disagree"
+    );
+}
+
+/// Round-8 Sol F5: When upgrading a legacy two-target Kubernetes state directory (no
+/// DeploymentRecord), each target's legacy inventory is persisted to its DeploymentRecord BEFORE
+/// `render_deployed` replaces files, so a render failure on target 2 cannot lose target 1's
+/// legacy `ferrum-postgres` inventory.
+#[test]
+fn legacy_k8s_inventory_survives_render_failure_on_second_target() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n",
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n        - name: us-east\n          type: kubernetes\n          kubernetes:\n            context: staging-us-east\n            namespace: ferrum-us\n            serviceType: LoadBalancer\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &["deploy", "--env", "staging", "--max-parallel", "1"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    // Remove target 1's DeploymentRecord to simulate a legacy state directory.
+    let rec1 = f.state().join("deployments/shop/staging/eu-west.json");
+    std::fs::remove_file(&rec1).unwrap();
+
+    // Switch to file mode (dropping Postgres) and make target 2's render dir a regular file so
+    // `render_deployed` succeeds on target 1 (replacing its render!) and fails on target 2.
+    let res = f.dir.join("resources.yaml");
+    std::fs::write(
+        &res,
+        "version: \"1\"\nresource_counts: {proxies: 0, consumers: 0, plugin_configs: 0, upstreams: 0}\nproxies: []\nconsumers: []\nplugin_configs: []\nupstreams: []\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "    edge:\n      admin:\n",
+        &format!(
+            "    edge:\n      mode: file\n      configFile: {}\n      admin:\n",
+            res.display()
+        ),
+    );
+    edit_stack(&f, "    foundry:\n", "    foundry:\n      enabled: false\n");
+    edit_stack(&f, "    nexus:\n", "    nexus:\n      enabled: false\n");
+    f.lock();
+
+    let dir2 = f.state().join("deployed/shop/staging/us-east");
+    std::fs::remove_dir_all(&dir2).unwrap();
+    std::fs::write(&dir2, "blocking file to fail render_deployed on target 2").unwrap();
+
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        rec1.is_file(),
+        "target 1's legacy DeploymentRecord was not persisted before render_deployed"
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&rec1).unwrap()).unwrap();
+    assert!(
+        saved["kubernetes"]["helmReleases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "ferrum-postgres"),
+        "target 1 lost legacy ferrum-postgres inventory when target 2 failed to render: {saved:#}"
+    );
+}
+
+/// Round-8 Sol F6: If `tofu apply` of the destroy plan succeeds and post-apply `tofu state list`
+/// fails transiently (BST-6303), retrying `destroy` against the now-empty state verifies via
+/// `tofu state list` and completes cleanly instead of wedging on BST-6302.
+#[test]
+fn retry_destroy_after_transient_post_apply_state_list_error_completes_cleanly() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+
+    let fake_prov = fleet_fake("Plan: 2 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(
+        &fake_prov,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--yes",
+            "--allow-experimental",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let deployed = f.state().join("deployed/shop/staging/eu-west-1");
+    let tfstate = deployed.join("infrastructure/blueprints/aws-vm-fleet/terraform.tfstate");
+    std::fs::write(&tfstate, r#"{"version":4}"#).unwrap();
+
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    // First destroy: `tofu apply` succeeds, then `tofu state list` fails transiently (BST-6303).
+    let fake_transient = FakeRunner::new();
+    fake_transient.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_transient.fail(&["tofu", "state", "list"], 1, "temporary backend timeout");
+    let (code, doc) = f.json(&fake_transient, &destroy);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6303"), "{doc:#}");
+    assert!(tfstate.is_file());
+
+    // Retry: resources are already gone, so the destroy plan now deletes 0 resources, and
+    // `tofu state list` succeeds with empty stdout -> MUST succeed (not BST-6302!).
+    let empty_destroy_plan = json!({
+        "prior_state": {"values": {"outputs": {"labels": {"value": {
+            "managed-by": "ferrum-bastion",
+            "bastion-stack": "shop",
+            "bastion-environment": "staging",
+            "bastion-target": "eu-west-1",
+        }}}}},
+        "resource_changes": []
+    })
+    .to_string();
+    let fake_retry = FakeRunner::new();
+    fake_retry.ok(&["tofu", "show", "-json"], &empty_destroy_plan);
+    fake_retry.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f.json(&fake_retry, &destroy);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_retry.lines());
+    assert!(
+        find(&fake_retry.calls(), &["tofu", "apply"]).is_empty(),
+        "retry of an already-applied empty plan should verify state without re-running apply"
+    );
+    assert!(!tfstate.exists());
+    assert!(
+        !f.state()
+            .join("deployments/shop/staging/eu-west-1.json")
+            .exists()
     );
 }

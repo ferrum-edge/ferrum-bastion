@@ -92,3 +92,12 @@
         name: ferrum_host
         tasks_from: remove.yml
       when: ferrum_host_remove_runs | default(false) | bool
+
+- name: Record completed Ferrum remove hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Emit completion marker for each removed host
+      ansible.builtin.debug:
+        msg: "BASTION_PLAYBOOK_COMPLETE playbook=remove host={{ inventory_hostname }}"

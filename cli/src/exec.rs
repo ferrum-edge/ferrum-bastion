@@ -15,7 +15,7 @@ use crate::util::{Utc, create_dir_mode, parse_rfc3339, write_atomic};
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -117,18 +117,30 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Count hosts that actually ran Ferrum plays in Ansible's `PLAY RECAP` output (at least one
-/// `ok=` task on a non-`localhost` host, or more than one `ok=` task on `localhost` so the
-/// single-task localhost inventory guard alone does not count). Ansible exits 0 when every play
-/// matches zero hosts (`skipping: no hosts matched`), so requiring at least one matched Ferrum
-/// host prevents an empty external inventory from passing `deploy`/`verify` or allowing `destroy`
-/// to delete backing managed infrastructure.
-pub fn ansible_recap_hosts(stdout: &str) -> usize {
+/// Parse hosts that completed a Bastion lifecycle playbook (`site`, `verify`, or `remove`).
+/// Requires BOTH:
+/// 1. An untagged `BASTION_PLAYBOOK_COMPLETE playbook=<playbook> host=<host>` marker emitted by
+///    the playbook's final play (prevents inherited tag filters or `Gathering Facts`-only runs
+///    from looking like a succeeded lifecycle run), AND
+/// 2. A clean `PLAY RECAP` line for `<host>` with `ok > 0`, `failed=0`, and `unreachable=0`.
+pub fn ansible_completed_hosts(stdout: &str, playbook: &str) -> BTreeSet<String> {
     let clean = strip_ansi(stdout);
+    let mut recap_ok = BTreeSet::new();
+    let mut marked = BTreeSet::new();
     let mut in_recap = false;
-    let mut hosts = 0usize;
+    let needle = format!("BASTION_PLAYBOOK_COMPLETE playbook={playbook} host=");
     for line in clean.lines() {
         let trimmed = line.trim();
+        if let Some(idx) = trimmed.find(&needle) {
+            let rest = &trimmed[idx + needle.len()..];
+            let host: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                .collect();
+            if !host.is_empty() {
+                marked.insert(host);
+            }
+        }
         if trimmed.starts_with("PLAY RECAP") {
             in_recap = true;
             continue;
@@ -143,16 +155,21 @@ pub fn ansible_recap_hosts(stdout: &str) -> usize {
         if host.is_empty() {
             continue;
         }
-        let ok = stats
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("ok="))
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0);
-        if (host != "localhost" && ok > 0) || (host == "localhost" && ok > 1) {
-            hosts += 1;
+        let stat = |k: &str| {
+            stats
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix(k))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        let ok = stat("ok=");
+        let failed = stat("failed=");
+        let unreachable = stat("unreachable=");
+        if ok > 0 && failed == 0 && unreachable == 0 {
+            recap_ok.insert(host.to_string());
         }
     }
-    hosts
+    marked.intersection(&recap_ok).cloned().collect()
 }
 
 /// Discovered types that are never listed: Events (records about other objects, which are
@@ -745,13 +762,33 @@ impl<'a> Executor<'a> {
                     spec = spec.env(&k, v.expose());
                 }
                 let o = self.run(&spec)?;
-                if ansible_recap_hosts(&o.stdout) == 0 {
+                let completed = ansible_completed_hosts(&o.stdout, "site");
+                if completed.is_empty() {
                     return Err(BastionError::failure(
                         "BST-6015",
-                        "playbook site.yml exited 0 but ran on no Ferrum hosts (no matched host in PLAY RECAP)",
+                        "playbook site.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)",
                     ));
                 }
-                Ok("playbook site.yml completed".into())
+                // Durably merge the converged inventory hosts into the target's DeploymentRecord
+                // so verify and destroy require every deployed host to be covered.
+                if let Some(mut rec) = crate::state::DeploymentRecord::load(
+                    self.ctx.state,
+                    self.ctx.stack(),
+                    self.ctx.env(),
+                    &tc.target.name,
+                )? {
+                    for h in &completed {
+                        if !rec.vm_hosts.contains(h) {
+                            rec.vm_hosts.push(h.clone());
+                        }
+                    }
+                    rec.vm_hosts.sort();
+                    rec.save(self.ctx.state)?;
+                }
+                Ok(format!(
+                    "playbook site.yml completed ({} host(s))",
+                    completed.len()
+                ))
             }
         };
         done.map(StepOutcome::Done)
@@ -1707,11 +1744,18 @@ impl<'a> Executor<'a> {
         lay: &kubernetes::Layout,
         secret: &str,
         src: &KeySource,
+        recovered: &BTreeMap<String, SecretValue>,
     ) -> Result<(SecretValue, bool)> {
         let eff = self.ctx.eff;
         let generated = |n: &str| matches!(eff.secrets.get(n), Some(SecretRef::Generate(_)));
         Ok(match src {
-            KeySource::Secret(n) => (self.resolver.secret(eff, n)?, generated(n)),
+            KeySource::Secret(n) => {
+                if let Some(v) = recovered.get(*n) {
+                    (v.clone(), generated(n))
+                } else {
+                    (self.resolver.secret(eff, n)?, generated(n))
+                }
+            }
             KeySource::DatabaseUrl(db) => (self.resolver.database_url(eff, db)?, false),
             KeySource::ManagedDatabaseUrl { .. } => {
                 let database = if secret == "ferrum-nexus-db" {
@@ -1719,7 +1763,11 @@ impl<'a> Executor<'a> {
                 } else {
                     "ferrum"
                 };
-                let pw = self.resolver.secret(eff, secretplan::POSTGRES_PASSWORD)?;
+                let pw = if let Some(v) = recovered.get(secretplan::POSTGRES_PASSWORD) {
+                    v.clone()
+                } else {
+                    self.resolver.secret(eff, secretplan::POSTGRES_PASSWORD)?
+                };
                 let url = SecretValue::new(kubernetes::managed_db_url(
                     &lay.namespace,
                     database,
@@ -1730,6 +1778,151 @@ impl<'a> Executor<'a> {
             }
             KeySource::Literal(l) => (SecretValue::new(l.clone()), true),
         })
+    }
+
+    /// Recover Bastion-generated secret values from existing owned Secrets in the cluster before
+    /// creating or updating any Secret. This prevents a fresh runner (without `.bastion/secrets/`)
+    /// from keeping an all-generated Secret (e.g. `ferrum-edge-credentials`) while writing a
+    /// newly generated value into a mixed-source or newly added dependent Secret (e.g.
+    /// `ferrum-foundry-credentials`). Fails closed with BST-6113 if an owned Secret cannot be
+    /// read, is missing an expected generated key, or disagrees with another owned Secret.
+    fn recover_generated_k8s_secrets(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+    ) -> Result<BTreeMap<String, SecretValue>> {
+        let eff = self.ctx.eff;
+        let ns = lay.namespace.as_str();
+        let gen_name_for = |src: &KeySource| -> Option<&'static str> {
+            match src {
+                KeySource::Secret(n)
+                    if matches!(eff.secrets.get(*n), Some(SecretRef::Generate(_))) =>
+                {
+                    Some(*n)
+                }
+                KeySource::ManagedDatabaseUrl { .. }
+                    if matches!(
+                        eff.secrets.get(secretplan::POSTGRES_PASSWORD),
+                        Some(SecretRef::Generate(_))
+                    ) =>
+                {
+                    Some(secretplan::POSTGRES_PASSWORD)
+                }
+                _ => None,
+            }
+        };
+        let mut found: BTreeMap<String, (SecretValue, String)> = BTreeMap::new();
+        for s in &lay.secrets {
+            if s.mode != K8sSecretMode::Managed {
+                continue;
+            }
+            let gen_keys: Vec<(&str, &KeySource, &'static str)> = s
+                .keys
+                .iter()
+                .filter_map(|k| gen_name_for(&k.source).map(|gn| (k.key, &k.source, gn)))
+                .collect();
+            if gen_keys.is_empty() {
+                continue;
+            }
+            match self.live_owner(tc, "secret", s.name)? {
+                LiveOwner::Absent => continue,
+                LiveOwner::Foreign(d) => return Err(self.foreign_secret(ns, s.name, &d)),
+                LiveOwner::Ours => {}
+            }
+            let spec = tc.kubectl(&["get", "secret", s.name, "-o", "jsonpath={.data}"]);
+            let o = self.probe(&spec)?;
+            if o.timed_out || !o.success() {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "could not read owned Secret {ns}/{} to reuse its generated credentials: {}",
+                        s.name,
+                        self.redactor.redact(o.stderr.trim())
+                    ),
+                ));
+            }
+            let map: serde_json::Map<String, Value> =
+                serde_json::from_str(o.stdout.trim()).map_err(|_| {
+                    BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "owned Secret {ns}/{} returned unreadable .data; refusing to update Secrets",
+                            s.name
+                        ),
+                    )
+                })?;
+            for (k_name, src, gen_name) in gen_keys {
+                let raw_b64 = map.get(k_name).and_then(Value::as_str).ok_or_else(|| {
+                    BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "owned Secret {ns}/{} is missing expected key {k_name} for generated secret {gen_name}; refusing to update Secrets",
+                            s.name
+                        ),
+                    )
+                })?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(raw_b64)
+                    .map_err(|_| {
+                        BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "owned Secret {ns}/{}/{k_name} is not valid base64; refusing to update Secrets",
+                                s.name
+                            ),
+                        )
+                    })?;
+                let raw_val = String::from_utf8(bytes).map_err(|_| {
+                    BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "owned Secret {ns}/{}/{k_name} is not valid UTF-8; refusing to update Secrets",
+                            s.name
+                        ),
+                    )
+                })?;
+                let raw_sv = SecretValue::new(raw_val.clone());
+                self.redactor.add_secret(&raw_sv);
+                let val = match src {
+                    KeySource::ManagedDatabaseUrl { .. } => {
+                        let pw = raw_val
+                            .strip_prefix("postgres://postgres:")
+                            .and_then(|rest| rest.split_once('@').map(|(pw, _)| pw))
+                            .filter(|pw| !pw.is_empty())
+                            .ok_or_else(|| {
+                                BastionError::failure(
+                                    "BST-6113",
+                                    format!(
+                                        "owned Secret {ns}/{}/{k_name} does not match managed database URL format; refusing to update Secrets",
+                                        s.name
+                                    ),
+                                )
+                            })?;
+                        let sv = SecretValue::new(pw.to_string());
+                        self.redactor.add_secret(&sv);
+                        sv
+                    }
+                    _ => raw_sv,
+                };
+                let loc = format!("{ns}/{}/{k_name}", s.name);
+                if let Some((prev_val, prev_loc)) = found.get(gen_name) {
+                    if prev_val.expose() != val.expose() {
+                        return Err(BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "owned Secrets {prev_loc} and {loc} disagree on generated secret {gen_name}; refusing to update Secrets while existing copies diverge"
+                            ),
+                        )
+                        .with_hint(
+                            "align or delete the divergent Secret in the namespace and rerun deploy",
+                        ));
+                    }
+                } else {
+                    found.insert(gen_name.to_string(), (val, loc));
+                }
+            }
+        }
+        Ok(found.into_iter().map(|(k, (v, _))| (k, v)).collect())
     }
 
     fn secret_manifest(
@@ -1846,6 +2039,7 @@ impl<'a> Executor<'a> {
     pub fn k8s_secrets(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
+        let recovered = self.recover_generated_k8s_secrets(tc, lay)?;
         let mut created = Vec::new();
         let mut kept = Vec::new();
         let mut record = |written: bool, name: &str| {
@@ -1861,7 +2055,7 @@ impl<'a> Executor<'a> {
                     let mut data = Vec::new();
                     let mut all_generated = true;
                     for k in &s.keys {
-                        let (v, g) = self.key_value(lay, s.name, &k.source)?;
+                        let (v, g) = self.key_value(lay, s.name, &k.source, &recovered)?;
                         all_generated &= g;
                         data.push((k.key.to_string(), v));
                     }
@@ -2397,12 +2591,33 @@ impl<'a> Executor<'a> {
                     ));
                 }
                 let o = self.probe(&tc.ansible(self.ctx, render::vm::VERIFY_PLAYBOOK))?;
+                let completed = ansible_completed_hosts(&o.stdout, "verify");
+                let mut expected: BTreeSet<String> = tc
+                    .target
+                    .vm
+                    .as_ref()
+                    .map(|v| v.hosts.iter().map(|h| h.name.clone()).collect())
+                    .unwrap_or_default();
+                if let Some(rec) = crate::state::DeploymentRecord::load(
+                    self.ctx.state,
+                    self.ctx.stack(),
+                    self.ctx.env(),
+                    &tc.target.name,
+                )? {
+                    expected.extend(rec.vm_hosts);
+                }
+                let missing: Vec<String> = expected.difference(&completed).cloned().collect();
                 check(
                     "playbook verify.yml",
                     if !o.success() {
                         Err(tail(&self.redactor, &o.stdout, 5))
-                    } else if ansible_recap_hosts(&o.stdout) == 0 {
-                        Err("ansible-playbook exited 0 but ran on no Ferrum hosts (no non-localhost host in PLAY RECAP)".into())
+                    } else if completed.is_empty() {
+                        Err("ansible-playbook verify.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)".into())
+                    } else if !missing.is_empty() {
+                        Err(format!(
+                            "playbook verify.yml did not cover recorded VM host(s): {}",
+                            missing.join(", ")
+                        ))
                     } else {
                         Ok("passed".into())
                     },
@@ -3883,37 +4098,44 @@ mod tests {
     }
 
     #[test]
-    fn ansible_recap_hosts_requires_matched_ferrum_host() {
-        assert_eq!(ansible_recap_hosts(""), 0);
-        assert_eq!(
-            ansible_recap_hosts("PLAY [Check] ***\nskipping: no hosts matched\nPLAY RECAP ***\n"),
-            0
+    fn ansible_completed_hosts_requires_marker_and_clean_recap() {
+        assert!(ansible_completed_hosts("", "remove").is_empty());
+        assert!(
+            ansible_completed_hosts(
+                "PLAY [Check] ***\nskipping: no hosts matched\nPLAY RECAP ***\n",
+                "remove"
+            )
+            .is_empty()
         );
-        // Only the single-task localhost inventory guard ran: zero Ferrum hosts.
-        assert_eq!(
-            ansible_recap_hosts(
-                "PLAY RECAP ***\nlocalhost : ok=1 changed=0 unreachable=0 failed=0 skipped=0\n"
-            ),
-            0
+        // Fact-gathering only (e.g. inherited ANSIBLE_RUN_TAGS): recap has ok=1 but no marker.
+        assert!(
+            ansible_completed_hosts(
+                "PLAY RECAP ***\ngw-1 : ok=1 changed=0 unreachable=0 failed=0\n",
+                "remove"
+            )
+            .is_empty()
         );
-        // A real remote host ran.
-        assert_eq!(
-            ansible_recap_hosts(
-                "PLAY RECAP ***\nlocalhost : ok=1 changed=0\ngw-1 : ok=6 changed=1 unreachable=0 failed=0\n"
-            ),
-            1
+        // Wrong playbook name in marker does not count.
+        assert!(
+            ansible_completed_hosts(
+                "msg: BASTION_PLAYBOOK_COMPLETE playbook=verify host=gw-1\nPLAY RECAP ***\ngw-1 : ok=3 changed=0 unreachable=0 failed=0\n",
+                "remove"
+            )
+            .is_empty()
         );
-        // ANSI color escapes in PLAY RECAP still parse accurately.
-        assert_eq!(
-            ansible_recap_hosts(
-                "PLAY RECAP ***\n\x1b[0;32mlocalhost\x1b[0m : \x1b[0;32mok=1\x1b[0m changed=0\n\x1b[0;32mgw-1\x1b[0m : \x1b[0;32mok=4\x1b[0m \x1b[0;33mchanged=1\x1b[0m\n"
-            ),
-            1
+        // Failed host in PLAY RECAP does not count even if marker appeared.
+        assert!(
+            ansible_completed_hosts(
+                "msg: BASTION_PLAYBOOK_COMPLETE playbook=remove host=gw-1\nPLAY RECAP ***\ngw-1 : ok=3 changed=0 unreachable=0 failed=1\n",
+                "remove"
+            )
+            .is_empty()
         );
-        // A localhost-targeted Ferrum host runs more than the 1-task guard.
+        // Real host with marker + clean recap (including ANSI color escapes).
+        let out = "ok: [gw-1] => {\n  \"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=remove host=gw-1\"\n}\nPLAY RECAP ***\n\x1b[0;32mgw-1\x1b[0m : \x1b[0;32mok=4\x1b[0m \x1b[0;33mchanged=1\x1b[0m unreachable=0 failed=0\n";
         assert_eq!(
-            ansible_recap_hosts("PLAY RECAP ***\nlocalhost : ok=5 changed=1\n"),
-            1
+            ansible_completed_hosts(out, "remove"),
+            BTreeSet::from(["gw-1".to_string()])
         );
     }
 }

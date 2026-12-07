@@ -126,7 +126,9 @@ plan:production:
 deploy:staging:
   extends: .deploy
   needs: ["pin-guard", "plan:staging"]
-  resource_group: ferrum-bastion-staging
+  # Shared across staging and production so a newer staging deploy cannot supersede promotion
+  # evidence while an earlier production job awaits manual approval.
+  resource_group: ferrum-bastion-release
   environment:
     name: staging
     deployment_tier: staging
@@ -144,7 +146,7 @@ deploy:staging:
 deploy:production:
   extends: .deploy
   needs: ["pin-guard", "plan:production", "deploy:staging"]
-  resource_group: ferrum-bastion-production
+  resource_group: ferrum-bastion-release
   environment:
     name: production
     deployment_tier: production
