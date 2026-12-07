@@ -50,7 +50,8 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `FERRUM_EDGE_MODE` | `file` or `database` | `file` |
 | `FERRUM_EDGE_NAMESPACE` | Edge `FERRUM_NAMESPACE` | `ferrum` |
 | `FERRUM_EDGE_LOG_LEVEL` | Edge `FERRUM_LOG_LEVEL` | `warn` |
-| `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` / `FERRUM_EDGE_ADMIN_PORT` | published host ports | `8000` / `8443` / `9000` |
+| `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` | proxy ports, identical on host and in the container (Edge listens on them; HTTP/3 `Alt-Svc` advertises `FERRUM_PROXY_HTTPS_PORT`, so the public and listener ports must match) | `8000` / `8443` |
+| `FERRUM_EDGE_ADMIN_PORT` | host port for the admin API, always bound to 127.0.0.1 (container port 9000) | `9000` |
 | `FERRUM_EDGE_ENABLE_HTTP3` | `true` publishes UDP on the HTTPS port as well | `false` |
 | `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document (file mode) | `./config/resources.yaml` |
 | `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | — / `3000` |
