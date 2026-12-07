@@ -5269,6 +5269,18 @@ fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
 }
 
 /// The `identity` of a deployed render (`bastion.render.json`).
+/// The names of the Helm releases a deployment record holds.
+fn release_names(record: &Value) -> Vec<String> {
+    record["kubernetes"]["helmReleases"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn deployed_identity(f: &Fixture, stack: &str, env: &str, target: &str) -> Value {
     let text = std::fs::read_to_string(f.state().join(format!(
         "deployed/{stack}/{env}/{target}/bastion.render.json"
@@ -5373,8 +5385,9 @@ fn destroy_refuses_when_the_stack_no_longer_names_what_was_deployed() {
 }
 
 /// The deployed identity is that of the last successful deployment of each target: a deployment
-/// that fails (at its preflight or at any step) leaves the record of what runs in place, so
-/// destroy still compares the stack with what runs, and acts on it.
+/// that fails (at its preflight or at any step) keeps what the record says of it, and adds itself
+/// as the record's pending run, so destroy still compares the stack with what runs, and acts on
+/// it.
 #[test]
 fn a_failed_deployment_keeps_the_record_of_what_runs() {
     let f = Fixture::new("local-compose");
@@ -5405,6 +5418,13 @@ fn a_failed_deployment_keeps_the_record_of_what_runs() {
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
     assert_ne!(code, 0, "{doc:#}");
     assert_eq!(record(&f)["runId"], deployed_run);
+    assert!(doc["runId"].is_string(), "{doc:#}");
+    assert_eq!(record(&f)["pendingRun"], doc["runId"], "{:#}", record(&f));
+    let (_, status) = f.json(&FakeRunner::new(), &["status", "--env", "dev"]);
+    assert_eq!(
+        status["targets"][0]["pendingRun"], doc["runId"],
+        "{status:#}"
+    );
 
     // Another project name: deploy refuses before touching anything, since the new project
     // would run beside the recorded one and the record would forget it.
@@ -5474,19 +5494,28 @@ fn a_failed_deployment_keeps_the_record_of_what_runs() {
     let fake = FakeRunner::new();
     fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
     assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
-    // The next successful deployment replaces it: nothing is only kept data any more.
+    // The next successful deployment replaces it: nothing is only kept data any more, and no
+    // run is pending.
     assert!(record(&f).get("dataKeptBy").is_none(), "{:#}", record(&f));
-    let before = std::fs::read_to_string(&record_file).unwrap();
+    assert!(record(&f).get("pendingRun").is_none(), "{:#}", record(&f));
+    let deployed_run = record(&f)["runId"].clone();
     let fake = FakeRunner::new();
     fake.fail(&["ps", "--all", "--format", "json"], 1, "cannot connect");
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
     assert_ne!(code, 0, "{doc:#}");
-    assert_eq!(std::fs::read_to_string(&record_file).unwrap(), before);
+    assert!(record_file.is_file());
+    assert_eq!(record(&f)["runId"], deployed_run);
+    assert_eq!(
+        record(&f)["identity"],
+        json!({"composeProject": "demo_dev"})
+    );
+    assert!(doc["runId"].is_string(), "{doc:#}");
+    assert_eq!(record(&f)["pendingRun"], doc["runId"], "{:#}", record(&f));
 }
 
-/// A first deployment that fails after installing something leaves no record, only its render:
-/// a deployment under other names is refused before it overwrites that render (BST-5207), so
-/// what the attempt installed is not orphaned.
+/// A first deployment records what it sets out to deploy before its first step (marked as
+/// pending): when it fails after installing something, a deployment under other names is
+/// refused (BST-5207), so what the attempt installed is not orphaned.
 #[test]
 fn a_failed_first_deployment_is_not_overwritten_under_other_names() {
     let f = k8s_fixture();
@@ -5502,10 +5531,26 @@ fn a_failed_first_deployment_is_not_overwritten_under_other_names() {
         "{:#?}",
         fake.lines()
     );
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.state().join("deployments/shop/staging/eu-west.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["runId"], doc["runId"], "{record:#}");
+    assert!(doc["runId"].is_string(), "{doc:#}");
+    assert_eq!(record["pendingRun"], doc["runId"], "{record:#}");
+    assert_eq!(record["identity"]["namespace"], "ferrum", "{record:#}");
+    assert_eq!(record["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID);
+    let releases = release_names(&record);
     assert!(
-        !f.state()
-            .join("deployments/shop/staging/eu-west.json")
-            .exists()
+        [
+            "ferrum-postgres",
+            "ferrum-edge",
+            "ferrum-foundry",
+            "ferrum-nexus"
+        ]
+        .iter()
+        .all(|r| releases.contains(&r.to_string())),
+        "{record:#}"
     );
     edit_stack(
         &f,
@@ -5530,14 +5575,27 @@ fn a_failed_first_deployment_is_not_overwritten_under_other_names() {
         "ferrum"
     );
 
-    // Compose, failed at its preflight: refused too; the hint names the render to remove when
-    // the attempt created nothing, after which the deployment under the new name proceeds.
+    // Compose, failed at its preflight: refused too; the hint names the record and the render to
+    // remove when the attempt created nothing, after which the deployment under the new name
+    // proceeds.
     let f = Fixture::new("local-compose");
     f.lock();
-    let fake = FakeRunner::new();
-    fake.fail(&["ps", "--all", "--format", "json"], 1, "cannot connect");
-    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
-    assert_ne!(code, 0, "{doc:#}");
+    // Twice: the record of attempts names the last one.
+    let mut last = Value::Null;
+    for _ in 0..2 {
+        let fake = FakeRunner::new();
+        fake.fail(&["ps", "--all", "--format", "json"], 1, "cannot connect");
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        assert_ne!(code, 0, "{doc:#}");
+        last = doc["runId"].clone();
+    }
+    let record: Value = serde_json::from_str(
+        &std::fs::read_to_string(f.state().join("deployments/demo/dev/local.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(last.is_string());
+    assert_eq!(record["runId"], last, "{record:#}");
+    assert_eq!(record["pendingRun"], last, "{record:#}");
     edit_stack(
         &f,
         "          compose:\n",
@@ -5549,11 +5607,19 @@ fn a_failed_first_deployment_is_not_overwritten_under_other_names() {
     assert_eq!(code, 5, "{doc:#}");
     let text = doc.to_string();
     assert!(
-        text.contains("BST-5207") && text.contains("composeProject=demo_dev"),
+        text.contains("BST-5207")
+            && text.contains("no deployment of target local has succeeded")
+            && text.contains(last.as_str().unwrap_or_default())
+            && text.contains("composeProject=demo_dev"),
         "{doc:#}"
     );
-    assert!(text.contains("deployed/demo/dev/local"), "{doc:#}");
+    assert!(
+        text.contains("deployments/demo/dev/local.json")
+            && text.contains("deployed/demo/dev/local"),
+        "{doc:#}"
+    );
     assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    std::fs::remove_file(f.state().join("deployments/demo/dev/local.json")).unwrap();
     std::fs::remove_dir_all(f.state().join("deployed/demo/dev/local")).unwrap();
     let fake = FakeRunner::new();
     fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
@@ -5565,10 +5631,11 @@ fn a_failed_first_deployment_is_not_overwritten_under_other_names() {
     );
 }
 
-/// A first deployment that failed after starting something has no record; a destroy without
-/// --delete-data of it writes one from the deployed render (which goes), so the volumes it kept
-/// stay tracked: a deployment under another project is refused, and destroy --delete-data with
-/// the stack as deployed removes them.
+/// A first deployment that failed after starting something leaves the record of its attempt; a
+/// destroy without --delete-data of it marks that record as the data it kept (the render goes),
+/// so the volumes stay tracked: a deployment under another project is refused, and destroy
+/// --delete-data with the stack as deployed removes them. A state directory written before
+/// attempts were recorded has only the render: the destroy writes the record from it.
 #[test]
 fn data_kept_from_a_failed_first_deployment_stays_tracked() {
     let f = Fixture::new("local-compose");
@@ -5579,7 +5646,10 @@ fn data_kept_from_a_failed_first_deployment_stays_tracked() {
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
     assert_ne!(code, 0, "{doc:#}");
     let record_file = f.state().join("deployments/demo/dev/local.json");
-    assert!(!record_file.exists());
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+    assert!(doc["runId"].is_string(), "{doc:#}");
+    assert_eq!(record["pendingRun"], doc["runId"], "{record:#}");
     let fake = FakeRunner::new();
     fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
     let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
@@ -5587,6 +5657,7 @@ fn data_kept_from_a_failed_first_deployment_stays_tracked() {
     let record: Value =
         serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
     assert_eq!(record["dataKeptBy"], doc["runId"], "{record:#}");
+    assert!(record.get("pendingRun").is_none(), "{record:#}");
     assert_eq!(record["identity"], json!({"composeProject": "demo_dev"}));
     assert!(!f.state().join("deployed/demo/dev").exists());
 
@@ -5631,6 +5702,25 @@ fn data_kept_from_a_failed_first_deployment_stays_tracked() {
     assert!(down[0].argv().iter().any(|a| a == "demo_dev"));
     assert!(!record_file.exists());
 
+    // Only the render of the failed attempt (an older state directory): the destroy writes the
+    // record from it.
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(&["docker", "up"], 1, "boom");
+    assert_ne!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    let record_file = f.state().join("deployments/demo/dev/local.json");
+    std::fs::remove_file(&record_file).unwrap();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+    assert_eq!(record["dataKeptBy"], doc["runId"], "{record:#}");
+    assert_eq!(record["identity"], json!({"composeProject": "demo_dev"}));
+
     // A destroy that had to render the target itself (nothing deployed from this state
     // directory for it) records nothing.
     let f = Fixture::new("local-compose");
@@ -5645,6 +5735,336 @@ fn data_kept_from_a_failed_first_deployment_stays_tracked() {
     let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(!f.state().join("deployments/demo/dev/local.json").exists());
+}
+
+/// The record a first deployment writes before its first step names the cluster it went to: when
+/// the deployment fails and the context then reaches another cluster, a deployment there is
+/// refused (BST-5207) and a destroy finds nothing to report success on (BST-5206); neither
+/// changes anything.
+#[test]
+fn a_failed_first_deployment_is_bound_to_its_cluster() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(&["helm", "upgrade", "ferrum-foundry"], 1, "boom");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let record_file = f.state().join("deployments/shop/staging/eu-west.json");
+    let before = std::fs::read_to_string(&record_file).unwrap();
+    let record: Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(record["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID);
+
+    cluster.lock().unwrap().kube_system_uid = Some("uid-kube-system-b".into());
+    let says = "now selects another one (uid uid-kube-system-b)";
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5207") && text.contains(KUBE_SYSTEM_UID) && text.contains(says),
+        "{doc:#}"
+    );
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 1, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5206") && text.contains(says), "{doc:#}");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(&record_file).unwrap(), before);
+    assert!(f.state().join("deployed/shop/staging/eu-west").is_dir());
+}
+
+/// What a deployment may install is recorded before its first step and added to what earlier
+/// runs recorded in the same place: the in-namespace PostgreSQL a failed first attempt
+/// installed stays recorded after the stack drops it, through a later successful deployment, so
+/// destroy --delete-data still removes its release and its claims.
+#[test]
+fn a_failed_attempt_records_what_it_may_have_installed() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(&["helm", "upgrade", "ferrum-foundry"], 1, "boom");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        fake.lines()
+            .iter()
+            .any(|l| l.contains("upgrade") && l.contains("ferrum-postgres")),
+        "{:#?}",
+        fake.lines()
+    );
+    // The stack drops its in-namespace PostgreSQL (referenced databases), names unchanged.
+    edit_stack(
+        &f,
+        "      # Evaluation PostgreSQL in the namespace (profile default: databases managed).\n",
+        "      overrides:\n        databases:\n          edge:\n            engine: postgres\n            ownership: referenced\n            url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: staging/ferrum/edge-db-url}}\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: staging/ferrum/nexus-db-url}}\n",
+    );
+    f.lock();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let record_file = f.state().join("deployments/shop/staging/eu-west.json");
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+    assert!(record.get("pendingRun").is_none(), "{record:#}");
+    assert!(
+        release_names(&record).contains(&"ferrum-postgres".to_string()),
+        "{record:#}"
+    );
+
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "list"], |_| {
+        CommandOutput::ok(r#"[{"name":"ferrum-postgres"},{"name":"ferrum-edge"}]"#)
+    });
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    assert!(
+        find(&calls, &["helm", "uninstall"])
+            .iter()
+            .any(|c| c.argv().iter().any(|a| a == "ferrum-postgres")),
+        "{:#?}",
+        fake.lines()
+    );
+    let pvc = find(&calls, &["delete", "pvc"]);
+    assert_eq!(pvc.len(), 1, "{:#?}", fake.lines());
+    assert_pvc_selector(&pvc[0].argv());
+    assert!(!record_file.exists());
+}
+
+/// A destroy without --delete-data keeps the record bound to the cluster and adds to it what
+/// the deployed render installs: a record that names no cluster (an older build, or one whose
+/// deployment could not read it) gets the uid read now, and the releases a record misses (an
+/// older build's record of a deployment a later attempt extended) are added, so the later
+/// destroy --delete-data acts on the right cluster and finds every claim.
+#[test]
+fn data_kept_by_a_destroy_is_recorded_with_its_cluster_and_releases() {
+    let f = k8s_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    let record_file = f.state().join("deployments/shop/staging/eu-west.json");
+    let record = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap()
+    };
+    let mut r = record();
+    r["kubernetes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clusterUid");
+    let releases = r["kubernetes"]["helmReleases"].as_array_mut().unwrap();
+    releases.retain(|x| x["name"] != "ferrum-postgres");
+    std::fs::write(&record_file, r.to_string()).unwrap();
+    let keep: Vec<&str> = DESTROY
+        .iter()
+        .copied()
+        .filter(|a| *a != "--delete-data")
+        .collect();
+    let (code, doc) = f.json(&fake, &keep);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(record()["dataKeptBy"], doc["runId"], "{:#}", record());
+    assert_eq!(record()["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID);
+    assert!(
+        release_names(&record()).contains(&"ferrum-postgres".to_string()),
+        "{:#}",
+        record()
+    );
+    // Another cluster behind the context: the data destroy is refused.
+    cluster.lock().unwrap().kube_system_uid = Some("uid-kube-system-b".into());
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5206"), "{doc:#}");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    assert!(record_file.is_file());
+
+    // Without a record (a state directory written before attempts were recorded), the record
+    // the destroy writes from the render names the cluster as well.
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(&["helm", "upgrade", "ferrum-foundry"], 1, "boom");
+    assert_ne!(f.json(&fake, &["deploy", "--env", "staging"]).0, 0);
+    let record_file = f.state().join("deployments/shop/staging/eu-west.json");
+    std::fs::remove_file(&record_file).unwrap();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &keep);
+    assert_eq!(code, 0, "{doc:#}");
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+    assert_eq!(r["dataKeptBy"], doc["runId"], "{r:#}");
+    assert_eq!(r["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID, "{r:#}");
+}
+
+/// Two targets whose kube contexts are two names for one cluster must not share a namespace
+/// (BST-5210): they would install the same releases and a destroy of either would remove the
+/// other's. Validation cannot see it (the context names differ); the deploy's cluster check
+/// refuses it before any change, for the selected targets and against the record of a target
+/// outside a --target selection.
+#[test]
+fn targets_on_one_cluster_do_not_share_a_namespace() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    edit_stack(
+        &f,
+        "            serviceType: LoadBalancer\n    - name: production\n",
+        "            serviceType: LoadBalancer\n        - name: eu-west-alias\n          type: kubernetes\n          kubernetes:\n            context: staging-eu-west-admin\n            namespace: ferrum\n            serviceType: LoadBalancer\n    - name: production\n",
+    );
+    f.lock();
+    // Against eu-west's record.
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fake,
+        &["deploy", "--env", "staging", "--target", "eu-west-alias"],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5210")
+            && text.contains("targets eu-west-alias (kube context staging-eu-west-admin) and eu-west (kube context staging-eu-west)")
+            && text.contains(KUBE_SYSTEM_UID)
+            && text.contains("deployments/shop/staging/eu-west.json"),
+        "{doc:#}"
+    );
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    assert!(
+        !f.state()
+            .join("deployments/shop/staging/eu-west-alias.json")
+            .exists()
+    );
+    // Both selected.
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    // Its own namespace: no conflict.
+    edit_stack(
+        &f,
+        "            context: staging-eu-west-admin\n            namespace: ferrum\n",
+        "            context: staging-eu-west-admin\n            namespace: ferrum-b\n",
+    );
+    f.lock();
+    let fake = k8s_fake_on(&cluster);
+    let (_, doc) = f.json(
+        &fake,
+        &["deploy", "--env", "staging", "--target", "eu-west-alias"],
+    );
+    assert!(!doc.to_string().contains("BST-5210"), "{doc:#}");
+}
+
+/// `provision` acts only on targets with managed infrastructure: it neither renders nor records
+/// another target, so a target it does not deploy never reads as deployed (status) nor blocks a
+/// destroy of the environment once the stack drops it (BST-5206); the record a destroy that kept
+/// data left stays as it was.
+#[test]
+fn provision_leaves_targets_without_infrastructure_alone() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "      targets:\n        - name: eu-west-1\n",
+        "      targets:\n        - name: dc1\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n        - name: eu-west-1\n",
+    );
+    f.lock();
+    let root = f.state().join("deployed/shop/staging");
+    let records = f.state().join("deployments/shop/staging");
+    let provision = [
+        "provision",
+        "--env",
+        "staging",
+        "--yes",
+        "--allow-experimental",
+    ];
+    let fake = fleet_fake("Plan: 12 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &provision);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(root.join("eu-west-1/bastion.render.json").is_file());
+    assert!(records.join("eu-west-1.json").is_file());
+    assert!(!root.join("dc1").exists());
+    assert!(!records.join("dc1.json").exists());
+    let deployed = |name: &str| -> Value {
+        let (_, doc) = f.json(&FakeRunner::new(), &["status", "--env", "staging"]);
+        doc["targets"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["name"] == name))
+            .cloned()
+            .unwrap_or_else(|| panic!("{doc:#}"))
+    };
+    assert_eq!(deployed("dc1")["deployed"], false);
+
+    // dc1 deployed, then destroyed keeping its data: a provision renders nothing for it and
+    // leaves its record as the destroy left it.
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &["deploy", "--env", "staging", "--target", "dc1"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "dc1",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let kept_by = doc["runId"].clone();
+    assert!(!root.join("dc1").exists());
+    let kept = std::fs::read_to_string(records.join("dc1.json")).unwrap();
+    let fake = fleet_fake("Plan: 0 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &provision);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(!root.join("dc1").exists());
+    assert_eq!(
+        std::fs::read_to_string(records.join("dc1.json")).unwrap(),
+        kept
+    );
+    let dc1 = deployed("dc1");
+    assert_eq!(dc1["deployed"], false, "{dc1:#}");
+    assert_eq!(dc1["dataKeptBy"], kept_by, "{dc1:#}");
+
+    // Its data removed and the target dropped from the stack: after another provision, the
+    // environment's destroy is not refused for dc1.
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "dc1",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!records.join("dc1.json").exists());
+    edit_stack(
+        &f,
+        "        - name: dc1\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n",
+        "",
+    );
+    f.lock();
+    let fake = fleet_fake("Plan: 0 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &provision);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let fake = FakeRunner::new();
+    let (_, doc) = f.json(
+        &fake,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert!(!doc.to_string().contains("BST-5206"), "{doc:#}");
 }
 
 /// Without a deployed render and without a deployment in the history (another stack or
