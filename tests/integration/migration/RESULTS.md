@@ -71,7 +71,12 @@ space-safe plan normalization, and GitLab `started_at` filtering): **exit 0, 41 
 `ferrum-postgres-credentials` and `ferrum-nexus-key-marker` retention, authoritative last-host
 retirement, `site.yml` full-host coverage, legacy Ansible `roles/` refresh, interpolated local
 backend paths, and stack-dir-resolved `kubernetes.kubeconfig`): **exit 0, 41 PASS,
-`failures: 0`**, 27 s.
+`failures: 0`**, 27 s. Re-run 2026-12-07T14:37Z with the release build of commit `f77cc8f`
+(round-14 `vmHostsRetired` persistence across follow-up destroys, legacy `ferrum-nexus-key-marker`
+backfill and missing-key cluster probes, `--delete-data` preservation on PVC delete failure or
+referenced external Nexus DB, managed-DB URL fallback preservation, rendered Kubernetes `README.md`
+`--kubeconfig`, and portable parent-relative `kubeconfig` in `plan`): **exit 0, 41 PASS,
+`failures: 0`**, 32 s.
 
 ## Cases
 
