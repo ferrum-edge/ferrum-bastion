@@ -57,7 +57,11 @@ hardening): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T12:10Z w
 build of commit `5468053` (round-10 VM `--limit` pinning, `host_id` machine-identity binding,
 last-host retirement, K8s managed-key tracking, backend-bound `infra-destroy-apply`, plan state-dir
 normalization, GitLab Deployments API freshness and Terraform plan fixes): **exit 0, 41 PASS,
-`failures: 0`**, 32 s.
+`failures: 0`**, 32 s. Re-run 2026-12-07T12:46Z with the release build of commit `e0c0697`
+(round-11 `--accept-vm-host-id` adoption, pre-mutation `identify.yml` and `bastion_allowed_hosts`
+guards, inline VM teardown/retire hardening, absent-Secret `BST-6113`, `backend.tf`-hashed
+`infra-destroy-apply`, Compose `renderDigest` state-dir normalization, and GitLab executed-status
+filtering): **exit 0, 41 PASS, `failures: 0`**, 28 s.
 
 ## Cases
 
