@@ -37,6 +37,7 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 4 | 2026-12-07T00:28:08Z | `tests/e2e/kubernetes/run.sh` (independent rerun by the integrating reviewer) | PASS | 29 passed, 0 failed | 129 s |
 | 5 | 2026-12-07T00:43:16Z | `make e2e-kind` (with the HTTP/3 release and assertions) | PASS | 34 passed, 0 failed | 142 s |
 | 6 | 2026-12-07T00:46:53Z | `tests/e2e/kubernetes/run.sh` (independent rerun by the integrating reviewer, includes the HTTP/3 release) | PASS | 34 passed, 0 failed | 137 s |
+| 7 | 2026-12-07T01:42:12Z | `tests/e2e/kubernetes/run.sh` (image loading moved to the shared `lib-images.sh`) | PASS | 34 passed, 0 failed | 136 s |
 
 ### Phase timings (seconds)
 
