@@ -38,7 +38,9 @@ commit `a5aae83` (Compose ownership checks before `up` and `down`): **exit 0, 41
 Re-run 2026-12-07T06:02Z with the release build of commit `6bfc463` (deployment records; Compose
 networks and volumes matched by name): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run
 2026-12-07T06:55Z with the release build of commit `a0652bd` (Compose configured only from
-`bastion.env`; records kept for kept data): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+`bastion.env`; records kept for kept data): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run
+2026-12-07T07:58Z with the release build of commit `0b9c50f` (deployment records written before
+the first step; run start journaled): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
