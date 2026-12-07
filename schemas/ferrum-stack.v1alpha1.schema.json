@@ -161,7 +161,7 @@
             },
             "frontendTls": {"$ref": "#/$defs/tlsSource"},
             "grpcTls": {"$ref": "#/$defs/tlsSource"},
-            "backendAllowIps": {"enum": ["public", "private", "all"], "description": "FERRUM_BACKEND_ALLOW_IPS"},
+            "backendAllowIps": {"enum": ["public", "private", "both"], "description": "FERRUM_BACKEND_ALLOW_IPS (Edge default both)"},
             "env": {
               "type": "object",
               "description": "Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected.",
@@ -275,6 +275,7 @@
       "additionalProperties": false,
       "properties": {
         "edgeAdminJwt": {"$ref": "#/$defs/secretRef"},
+        "edgeAdminJwtViewer": {"$ref": "#/$defs/secretRef", "description": "FERRUM_ADMIN_JWT_VIEWER_SECRET: optional viewer-capped HS256 key for read-only clients such as GitForgeOps drift detection; must differ from edgeAdminJwt and edgeCpDpJwt"},
         "edgeCpDpJwt": {"$ref": "#/$defs/secretRef"},
         "edgeBasicAuthHmac": {"$ref": "#/$defs/secretRef"},
         "edgeMetricsBearer": {"$ref": "#/$defs/secretRef"},
