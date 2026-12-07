@@ -5,7 +5,9 @@
 # Bakes an Amazon Machine Image with Ferrum Edge installed from the sha256-verified release binary
 # and the canonical systemd unit (vm/systemd/ferrum-edge.service). The service is enabled but not
 # configured: /etc/ferrum/ferrum-edge.env and the resources document are written at boot (for
-# example with vm/cloud-init/ferrum-edge.yaml minus its install script) or by the Ansible bundle.
+# example with vm/cloud-init/ferrum-edge.yaml minus its install script) or by the Ansible bundle,
+# whose first site.yml run needs -e bastion_adopt_host=true (the installed unit and binary count as
+# an existing installation on a host without an ownership record).
 #
 #   packer init vm/packer && packer build -var arch=x86_64 vm/packer
 packer {

@@ -37,7 +37,7 @@ commands are not advertised; running them is a usage error (exit 2).
 | `init` | implemented | Writes a commented starter stack and resources file per target type. Unit and CLI tests (`cli/tests/cli.rs`). |
 | `doctor` | implemented | Checks local tool versions against catalog minimums. The tool list is fixed in code (`cmd_doctor`): a catalog minimum of a tool not in that list (for example `ferrum-migrate`) is not checked. Executor test `doctor_compares_tool_versions_with_the_catalog_minimums` (fake runner). |
 | `validate` | implemented | JSON Schema, precedence merge, semantic rules (BST-xxxx codes, `cli/README.md`). Unit tests per rule. |
-| `lock` (`--check`) | implemented | Writes or checks `ferrum-stack.lock`; a stale lock exits 3. Refuses a suite change outside the new suite's `upgradeFrom` (BST-2004) and a downgrade (BST-2005) without touching the lock, and reports a newer current suite (ADR-0012). CLI tests, both e2e suites; the suite rules by unit tests and a two-suite catalog built from fake upstream releases (no real second suite exists). |
+| `lock` (`--check`) | implemented | Writes or checks `ferrum-stack.lock`; a stale lock exits 3. Refuses a suite change outside the new suite's `upgradeFrom` (BST-2004) and a downgrade (BST-2005, checked before `upgradeFrom`) without touching the lock, and reports a newer current suite (ADR-0012). CLI tests, both e2e suites; the suite rules by unit tests and a two-suite catalog built from fake upstream releases (no real second suite exists). |
 | `render` | implemented | Deterministic parameter files per target; golden tests under `cli/tests/`. |
 | `plan` (`-o json`) | implemented | Ordered steps, waves, ownership, `lockDigest` and `renderDigest`; portable across checkouts. CLI tests. |
 | `provision` | implemented, **not exercised against a real cloud** | Runs `tofu`/`terraform` `init`, `plan -out`, `apply <plan>` after confirmation. Tested only with a fake runner. See [Real-cloud qualification](#real-cloud-qualification). |
@@ -59,8 +59,9 @@ commands are not advertised; running them is a usage error (exit 2).
 
 Global behaviour: `--non-interactive` (implied by `CI=true` or no TTY), `-o json` (one JSON object per
 command), exit codes 0–6 (and 130 after a second interrupt), per-command timeouts, bounded target
-concurrency (`--max-parallel`), deployment history and resumable runs (`--resume <run-id>`), and
-redaction of secret values in all captured tool output.
+concurrency (`--max-parallel`), deployment history and resumable runs (`--resume <run-id>`, bound
+to the run's lock, command and targets), and redaction of secret values in all captured tool
+output.
 
 ## Targets and infrastructure providers
 
@@ -71,7 +72,7 @@ From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with 
 |---|---|---|---|
 | Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy). | Nexus through the CLI; the production overlay. |
 | Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
-| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories; the in-container steps were added after the last recorded run). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
+| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files (any product role's configured paths) or a running or installed Ferrum unit is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories and fixture unit states; the in-container steps were added after the last recorded run). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
 | AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
 | Azure | experimental | Same as AWS. | Any real apply. |
 | Google Cloud | experimental | Same as AWS. | Any real apply. |

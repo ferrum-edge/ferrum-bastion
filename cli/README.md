@@ -53,8 +53,8 @@ Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (n
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
 `--force-unlock` (take over a Kubernetes Lease of a dead run; `destroy` has no such flag and never
 takes over a live Lease), `--resume <run-id>` (skip the
-succeeded steps of a failed run with the same lock; infrastructure is planned and gated again
-unless its apply succeeded), `--allow-load-test`,
+succeeded steps of a failed run with the same lock, command and target selection, BST-5012;
+infrastructure is planned and gated again unless its apply succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
 apply a saved plan that destroys or replaces resources, or whose summary cannot be read; BST-5105).
@@ -146,7 +146,7 @@ With `-o json` every command prints exactly one JSON object to stdout with
 | `LockResult` | lock |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
 | `Plan` | plan |
-| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
 | `StatusReport` | status |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
 | `DiffReport` | diff |
@@ -372,7 +372,7 @@ Rules worth knowing:
 
 | Code | Rule |
 |---|---|
-| BST-2004 / 2005 | `lock`: the new suite does not list the locked suite in `upgradeFrom` / the stack names an older suite than the lock (downgrade); exit 3, lock unchanged (ADR-0012) |
+| BST-2004 / 2005 | `lock`: the new suite is not newer than the locked suite or does not list it in `upgradeFrom` / the stack names an older suite than the lock (downgrade, refused even if that suite lists the locked one in `upgradeFrom`); exit 3, lock unchanged (ADR-0012) |
 | BST-2010 / 2011 | profile status (ADR-0009): `planned`/`unsupported` is an error (exit 3), `experimental` a warning |
 | BST-3009 / 3012 | Edge `backendAllowIps` and Nexus `allowPrivateUpstreams` must agree (Nexus publishes only with public-only Edge egress or the private opt-in) |
 | BST-3013 | `products.edge.http3` needs frontend TLS (Edge starts no HTTPS/QUIC listener without it) |
@@ -383,10 +383,10 @@ Rules worth knowing:
 | BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets |
 | BST-3063 | two compose targets would share a Compose project (`compose.projectName`, default `<stack>_<env>`, the name `deploy` passes) |
 | BST-3064 | cp-dp mode is not offered on compose |
-| BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
+| BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`; a Kubernetes data plane, or a VM data plane with inline hosts, needs control-plane hosts inline in `vm.hosts`, since Bastion does not read a `vm.inventoryFile`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
 | BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
-| BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix) |
+| BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix), as OpenTofu resolves it in the default workspace Bastion uses: an s3 `workspace_key_prefix` does not make two states distinct |
 | BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
 | BST-3077 / 3078 | cp-dp gRPC TLS on Kubernetes: data-plane pods mount a CA-only Secret (`grpcTls.caKubernetesSecret` for `cert-manager`, and for `existing` with a Kubernetes control plane, which also needs `kubernetesSecret`) / `caKubernetesSecret` is grpcTls-only, not for `generated`, and never the server Secret |
 | BST-3086 / 3087 | Foundry OIDC on Kubernetes: `redirectUrl` is `https://<host>/oauth2/callback` and `emailDomains` is not empty / a generated `foundryOidcCookieSecret` length oauth2-proxy accepts (omit `length`: 32 characters) |

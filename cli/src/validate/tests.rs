@@ -600,6 +600,32 @@ fn cp_dp_kubernetes_dp_needs_reachable_cp() {
     assert!(has(&errors(p), "BST-3066"));
 }
 
+/// Data planes Bastion configures get their CP gRPC URLs from inline control-plane hosts: a VM
+/// control plane defined only by `vm.inventoryFile` gives Bastion nothing to derive.
+#[test]
+fn cp_dp_data_planes_need_control_plane_urls_bastion_can_derive() {
+    let cp_inline = json!({"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}});
+    let cp_file = json!({"name": "cp", "type": "vm", "role": "control-plane", "vm": {"inventoryFile": "cp.yml"}});
+    let k8s_dp = json!({"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}});
+    let vm_dp_inline = json!({"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [{"name": "dp1", "address": "10.0.1.1"}]}});
+    let vm_dp_file = json!({"name": "dp", "type": "vm", "role": "data-plane", "vm": {"inventoryFile": "dp.yml"}});
+    let codes = |cp: &Value, dp: &Value| {
+        let mut p = cpdp(false, "disabled");
+        p["spec"]["profile"] = json!("distributed");
+        p["spec"]["environments"][0]["targets"] = json!([cp, dp]);
+        errors(p)
+    };
+    // Inline control-plane hosts: the URLs are derived for both kinds of data plane.
+    assert!(!has(&codes(&cp_inline, &k8s_dp), "BST-3072"));
+    assert!(!has(&codes(&cp_inline, &vm_dp_inline), "BST-3072"));
+    // An inventory-file control plane: a Kubernetes data plane cannot read it ...
+    assert!(has(&codes(&cp_file, &k8s_dp), "BST-3072"));
+    // ... nor can a VM data plane whose inventory Bastion generates ...
+    assert!(has(&codes(&cp_file, &vm_dp_inline), "BST-3072"));
+    // ... while a VM data plane with its own inventory file sets the URLs there.
+    assert!(!has(&codes(&cp_file, &vm_dp_file), "BST-3072"));
+}
+
 /// cp-dp on one Kubernetes target (role all) with the given grpcTls source.
 fn k8s_cpdp(grpc: Value) -> Value {
     let mut p = cpdp(false, "generated");
@@ -1000,6 +1026,41 @@ fn two_targets_never_share_a_remote_state() {
     assert!(has(&e, "BST-3025"), "{e:?}");
     let e = errors(stack("shop/staging/a.tfstate", "shop/prod/a.tfstate"));
     assert!(!has(&e, "BST-3025"), "{e:?}");
+    // Bastion runs OpenTofu in the default workspace, where the s3 backend ignores
+    // workspace_key_prefix: the same bucket and key is the same state.
+    let mut s = stack("shop/a.tfstate", "shop/a.tfstate");
+    s["spec"]["environments"][0]["targets"][0]["infrastructure"]["backend"]["config"]["workspace_key_prefix"] =
+        json!("staging");
+    s["spec"]["environments"][1]["targets"][0]["infrastructure"]["backend"]["config"]["workspace_key_prefix"] =
+        json!("prod");
+    assert!(has(&errors(s), "BST-3025"));
+}
+
+#[test]
+fn remote_state_locations_follow_the_default_workspace() {
+    use crate::model::Backend;
+    use crate::render::infra::remote_state_location;
+    let loc = |kind: &str, config: serde_json::Value| {
+        let b: Backend = serde_json::from_value(json!({"type": kind, "config": config})).unwrap();
+        remote_state_location(&b)
+    };
+    assert_eq!(
+        loc(
+            "s3",
+            json!({"bucket": "b", "key": "k", "workspace_key_prefix": "w"})
+        ),
+        loc("s3", json!({"bucket": "b", "key": "k"}))
+    );
+    // the gcs backend trims and adds the slashes around prefix itself
+    assert_eq!(
+        loc("gcs", json!({"bucket": "b", "prefix": "/shop/a/"})),
+        loc("gcs", json!({"bucket": "b", "prefix": "shop/a"}))
+    );
+    assert_ne!(
+        loc("gcs", json!({"bucket": "b", "prefix": "shop/a"})),
+        loc("gcs", json!({"bucket": "b", "prefix": "shop/b"}))
+    );
+    assert_eq!(loc("local", json!({"path": "x"})), None);
 }
 
 #[test]

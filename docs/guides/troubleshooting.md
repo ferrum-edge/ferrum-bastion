@@ -78,8 +78,9 @@ suites` lists the suites your build has.
 
 A stack moves from the suite its lock names to a newer suite only when the newer suite lists it in
 `upgradeFrom` (`ferrum-bastion -o json catalog suites`). BST-2004 means there is no in-place path:
-go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock:
-a rollback after a forward-only migration is a restore of the pre-upgrade backup, not a re-lock.
+go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock,
+whatever that suite's `upgradeFrom` lists: a rollback after a forward-only migration is a
+restore of the pre-upgrade backup, not a re-lock.
 The lock is left as it was. If no environment of the stack has ever run the suite in the lock,
 delete `ferrum-stack.lock` and lock again. See [upgrading](upgrading.md).
 
@@ -276,12 +277,17 @@ Three kinds of step run again even if they succeeded: the Kubernetes ownership p
 Lease, and the infrastructure `init`/`plan` of a target whose apply has not succeeded yet. A
 resumed `provision` or `apply` therefore gates the plan it is about to apply, never the plan
 the first attempt saved.
-`ferrum-bastion history --env <env>` lists finished runs if you lost the output. Resuming has two
+`ferrum-bastion history --env <env>` lists finished runs if you lost the output. A run started with
+`--target` prints its targets in that line: a resume must repeat them. Resuming has these
 conditions:
 
 - the run must exist in the state directory (`no run ...`, BST-5010);
 - it must belong to the same stack and environment (BST-5012, exit 2) and the lockfile must not
-  have changed since (BST-5012, exit 3, hint `start a new run instead of resuming`).
+  have changed since (BST-5012, exit 3, hint `start a new run instead of resuming`);
+- it must be resumed with the command that started it (`run ... is a deploy run`) and select the
+  same targets: repeat its `--target` flags, or give none for a run started without them
+  (`run ... selected the targets [...]`; BST-5012, exit 2). A resumed run records its steps
+  under its own command and targets, which promotion evidence relies on.
 
 ### Exit 4: some targets succeeded, some failed
 
@@ -479,7 +485,7 @@ one is still there after that, it is named and the namespace is kept. Run destro
 |---|---|---|
 | BST-5101 | deploying needs confirmation | pass `--confirm <env>`, or type the environment name at the prompt |
 | BST-5102 | outside the maintenance window | wait for the window, or pass `--ignore-maintenance-window` |
-| BST-5103 | promotion: a target of the source environment has no successful, verified deployment with this lock (the message names each target) | deploy the same lock to every target of the `promotesFrom` environment first, from the same state directory |
+| BST-5103 | promotion: a target of the source environment has no successful, verified deployment with this lock: none recorded, another lock, or a run that does not record the target's own deployment and verify steps as succeeded (the message names each target) | deploy the same lock to every target of the `promotesFrom` environment first, from the same state directory |
 | BST-4003 | `--update-lock` | run `ferrum-bastion lock` and commit the change |
 | BST-5104 | infrastructure apply needs confirmation (outside protected environments, after the plan; a protected environment asks before the plan, BST-5101) | review the plan, then pass `--yes` (or `--confirm <env>`) |
 | BST-5105 | the saved infrastructure plan destroys or replaces resources | review the plan, then confirm interactively or pass `--allow-destroy` (current source) |

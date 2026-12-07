@@ -7,10 +7,12 @@
 # Teardown runs unconditionally after the deploy steps (also on failure, timeout or cancellation),
 # and a separate dispatch with mode=teardown removes a run whose runner died.
 #
-# Time budget (minutes): every step before teardown has its own timeout, and the job timeout is
-# their sum plus teardown's, so teardown always gets its full 45 minutes and fresh credentials:
-#   build 20 + tools 5 + prepare 10 + deploy ttl + probe 20 + teardown credentials 5 + teardown 45
-#   + record 5 + upload 5 = ttl + 115; the job allows ttl + 120.
+# Time budget (minutes): every step of the qualify job has its own timeout, and the job timeout
+# is their sum plus a margin, so however long the earlier steps take, teardown always gets its full
+# 45 minutes and fresh credentials:
+#   checkout 5 + toolchain 10 + build 20 + tools 5 + credentials 5 (one provider step runs)
+#   + prepare 10 + deploy ttl + probe 20 + teardown credentials 5 + teardown 45 + record 5
+#   + upload 5 = ttl + 140; the job allows ttl + 145 (the margin covers runner overhead).
 name: Cloud qualification
 
 on:
@@ -96,7 +98,7 @@ jobs:
             # The first AWS session covers prepare (10), deploy (ttl) and probe (20), plus margin;
             # teardown gets a session of its own.
             echo "session_seconds=$(( (QUAL_TTL_MINUTES + 45) * 60 ))"
-            echo "job_timeout=$(( QUAL_TTL_MINUTES + 120 ))"
+            echo "job_timeout=$(( QUAL_TTL_MINUTES + 145 ))"
           } >>"$GITHUB_OUTPUT"
 
   qualify:
@@ -120,9 +122,11 @@ jobs:
       CI: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch of 2026-03-27; upstream publishes no vX.Y.Z tags
+        timeout-minutes: 10
       - name: Build ferrum-bastion at this commit
         timeout-minutes: 20
         run: make cli-build
@@ -132,6 +136,7 @@ jobs:
 
       - name: AWS credentials (OIDC)
         if: inputs.provider == 'aws'
+        timeout-minutes: 5
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.BASTION_QUAL_AWS_ROLE_ARN }}
@@ -141,6 +146,7 @@ jobs:
           role-session-name: ${{ needs.authorize.outputs.label }}
       - name: Google Cloud credentials (OIDC, workload identity federation)
         if: inputs.provider == 'gcp'
+        timeout-minutes: 5
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.BASTION_QUAL_GCP_WORKLOAD_IDENTITY_PROVIDER }}
@@ -148,6 +154,7 @@ jobs:
           project_id: ${{ vars.BASTION_QUAL_GCP_PROJECT_ID }}
       - name: Azure credentials (OIDC through the azurerm provider and backend)
         if: inputs.provider == 'azure'
+        timeout-minutes: 5
         env:
           CLIENT_ID: ${{ vars.BASTION_QUAL_AZURE_CLIENT_ID }}
           TENANT_ID: ${{ vars.BASTION_QUAL_AZURE_TENANT_ID }}

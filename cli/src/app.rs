@@ -606,7 +606,7 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
     }
     if let Some(src) = &p.eff.env.promotes_from {
         // Evidence covers every target of the source environment (a `--target` subset is not
-        // enough), each with a succeeded deployment, verification included, under this lock.
+        // enough), each with succeeded application and verify steps of its own under this lock.
         let digest = p.lock.digest();
         let source = load::effective(&p.loaded, &p.catalog, src)?;
         let targets: Vec<String> = source.env.targets.iter().map(|t| t.name.clone()).collect();
@@ -621,6 +621,9 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
                     state::PromotionGap::OtherLock(t, d) => {
                         format!("target {t} was last deployed successfully with lock {d}")
                     }
+                    state::PromotionGap::Unverified(t, run) => format!(
+                        "the last successful run covering target {t} ({run}) records no succeeded deployment and verification of it"
+                    ),
                 })
                 .collect();
             return Err(BastionError::policy(
@@ -711,7 +714,8 @@ fn run_doc(run: &RunRecord, extra: Value) -> Value {
     v
 }
 
-fn run_human(run: &RunRecord) -> String {
+/// `limited`: the run was started with `--target`, which a resume must repeat.
+fn run_human(run: &RunRecord, limited: bool) -> String {
     let mut h = format!(
         "run {} ({} {}/{}): {}\n",
         run.run_id, run.command, run.stack, run.environment, run.status
@@ -730,8 +734,16 @@ fn run_human(run: &RunRecord) -> String {
         ));
     }
     if run.status != "succeeded" {
+        let targets: String = if limited {
+            run.targets
+                .iter()
+                .map(|t| format!(" --target {t}"))
+                .collect()
+        } else {
+            String::new()
+        };
         h.push_str(&format!(
-            "resume with: ferrum-bastion {} --env {} --resume {}\n",
+            "resume with: ferrum-bastion {} --env {}{targets} --resume {}\n",
             run.command, run.environment, run.run_id
         ));
     }
@@ -762,6 +774,7 @@ fn cmd_deploy(
             h.run_id, h.pid, h.host
         ));
     }
+    let selected: Vec<String> = s.selected(&p.eff).iter().map(|t| t.name.clone()).collect();
     let run = match &flags.resume {
         Some(id) => {
             let r = RunRecord::load(&p.state, id)?;
@@ -782,9 +795,44 @@ fn cmd_deploy(
                 )
                 .with_hint("start a new run instead of resuming"));
             }
+            // A resumed run records its steps and targets under the saved command: another
+            // command or target selection would credit steps the run never planned.
+            if r.command != mode.name() {
+                return Err(BastionError::usage(
+                    "BST-5012",
+                    format!(
+                        "run {id} is a {} run; it cannot be resumed with {}",
+                        r.command,
+                        mode.name()
+                    ),
+                )
+                .with_hint(format!(
+                    "resume it with ferrum-bastion {} --resume {id}, or start a new run",
+                    r.command
+                )));
+            }
+            let mut had = r.targets.clone();
+            had.sort();
+            let mut want = selected.clone();
+            want.sort();
+            if had != want {
+                return Err(BastionError::usage(
+                    "BST-5012",
+                    format!(
+                        "run {id} selected the targets [{}]; this invocation selects [{}]",
+                        had.join(", "),
+                        want.join(", ")
+                    ),
+                )
+                .with_hint("resume with the run's own --target selection, or start a new run"));
+            }
             r
         }
-        None => RunRecord::new(&run_id, mode.name(), &stack, &env, &p.lock.digest()),
+        None => {
+            let mut r = RunRecord::new(&run_id, mode.name(), &stack, &env, &p.lock.digest());
+            r.targets = selected;
+            r
+        }
     };
     let (root, rdiags) = render_deployed(s, &p)?;
     for d in &rdiags {
@@ -1132,7 +1180,7 @@ fn opts_clone(o: &RunOptions) -> RunOptions {
 }
 
 fn finish(
-    _s: &Session,
+    s: &Session,
     p: &Prepared,
     run: RunRecord,
     exit: Exit,
@@ -1145,7 +1193,7 @@ fn finish(
         &run.environment,
         &state::history_entry(&run, &targets),
     )?;
-    let human = run_human(&run);
+    let human = run_human(&run, !s.g().targets.is_empty());
     let doc = run_doc(
         &run,
         json!({"stateDir": p.state.root.display().to_string()}),

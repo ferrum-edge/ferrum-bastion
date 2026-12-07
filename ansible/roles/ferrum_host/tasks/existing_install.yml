@@ -2,13 +2,23 @@
 # The host must not already hold a Ferrum install that Bastion did not make: recording it as
 # managed would let a later remove.yml with bastion_remove_data=true delete its data. What is
 # checked is listed in defaults/main.yml. Read-only, so it also runs in check mode.
-# tests/integration/ansible/existing-install.yml exercises it against fixture directories.
+# tests/integration/ansible/existing-install.yml exercises it against fixture directories and
+# fixture unit states (ferrum_host_service_facts, which replaces the host's service facts there).
 - name: List entries in the Ferrum configuration and data directories
   ansible.builtin.find:
     paths: "{{ ferrum_host_install_dirs }}"
     file_type: any
     hidden: true
   register: ferrum_host_existing_entries
+
+- name: Look for the files the product roles install or remove outside those directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop: "{{ ferrum_host_install_files }}"
+  register: ferrum_host_existing_files
 
 - name: Read markers of data kept by an earlier removal
   ansible.builtin.slurp:
@@ -45,19 +55,31 @@
 - name: Collect what belongs to an installation Bastion did not record
   ansible.builtin.set_fact:
     ferrum_host_found: >-
-      {{ (ferrum_host_existing_entries.files | default([]) | map(attribute='path')
-          | reject('search', ferrum_host_kept_regex) | list)
-         + (['ferrum-edge.service (running)']
-            if ansible_facts.services | default({}) | dict2items
-               | selectattr('key', 'equalto', 'ferrum-edge.service')
-               | selectattr('value.state', 'equalto', 'running') | list | length > 0 else [])
-         + (ferrum_host_existing_containers.stdout_lines | default([])
-            | select('in', ferrum_host_container_names) | map('regex_replace', '^', 'container ') | list) }}
+      {{ ((ferrum_host_existing_entries.files | default([]) | map(attribute='path')
+           | reject('search', ferrum_host_kept_regex) | list)
+          + (ferrum_host_existing_files.results | default([])
+             | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+             | map(attribute='item') | list)
+          + ferrum_host_existing_units
+          + (ferrum_host_existing_containers.stdout_lines | default([])
+             | select('in', ferrum_host_container_names) | map('regex_replace', '^', 'container ') | list))
+         | unique | list }}
   vars:
     # Entries directly inside a kept data directory (find does not recurse), or nothing.
     ferrum_host_kept_regex: >-
       {{ ('^(' ~ (ferrum_host_kept_dirs | map('regex_escape') | join('|')) ~ ')/[^/]+$')
          if ferrum_host_kept_dirs | length > 0 else '^$' }}
+    # A unit that runs, or is installed in any state: systemd reports a unit without a unit
+    # file as not-found. service_facts gives each unit a state and, under systemd, a status.
+    ferrum_host_existing_units: >-
+      {%- set units = [] -%}
+      {%- for name, unit in (ferrum_host_service_facts | default(ansible_facts.services | default({}))).items()
+          if name in ferrum_host_unit_names -%}
+      {%- if unit.state | default('unknown') == 'running' or unit.status | default('unknown') != 'not-found' -%}
+      {%- set _ = units.append(name ~ ' (' ~ unit.state | default('unknown') ~ ', ' ~ unit.status | default('unknown') ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ units }}
 
 - name: Refuse to record an existing Ferrum installation as managed
   ansible.builtin.assert:

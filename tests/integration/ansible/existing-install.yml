@@ -1,6 +1,7 @@
 # Logic test of ferrum_host's existing-installation check (roles/ferrum_host/tasks/existing_install.yml)
-# on the controller: no target host, no Docker, read-only. run.sh points the checked directories at
-# fixture directories under fixture_root and expects success or refusal per scenario.
+# on the controller: no target host, no Docker, read-only. run.sh points the checked directories and
+# files at fixtures under fixture_root, passes unit states as fixture_services (the controller's own
+# units never count), and expects success or refusal per scenario.
 #   ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, existing-install.yml -e fixture_root=DIR
 - name: Check a fixture host for an existing Ferrum installation
   hosts: localhost
@@ -14,6 +15,14 @@
     ferrum_host_data_dirs:
       - "{{ fixture_root }}/var-lib-ferrum"
       - "{{ fixture_root }}/var-lib-ferrum-nexus"
+    # A custom ferrum_edge_config_dir next to the record's directory.
+    ferrum_host_product_config_dirs:
+      - "{{ fixture_root }}/etc-ferrum"
+      - "{{ fixture_root }}/etc-ferrum-edge"
+    ferrum_host_install_files:
+      - "{{ fixture_root }}/usr-local-bin/ferrum-edge"
+      - "{{ fixture_root }}/etc-systemd-system/ferrum-edge.service"
+    ferrum_host_service_facts: "{{ fixture_services | default({}) }}"
     # A name no real container on the controller has: containers are checked by name only.
     ferrum_host_container_names: [bastion-it-no-such-container]
   tasks:

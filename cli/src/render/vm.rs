@@ -451,11 +451,21 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
             &format!("{gv}/ferrum_cp/bastion.yml"),
             &json!({"ferrum_edge_mode": "cp"}),
         )?);
+        // Without inline control-plane hosts there is nothing to derive: an external inventory
+        // sets ferrum_edge_cp_grpc_urls itself, and an empty value here would override it
+        // (playbook group_vars take precedence over inventory variables).
+        let mut dp = json!({"ferrum_edge_mode": "dp"});
+        let urls = cp_grpc_urls(eff);
+        if !urls.is_empty()
+            && let Some(o) = dp.as_object_mut()
+        {
+            o.insert("ferrum_edge_cp_grpc_urls".into(), json!(urls.join(",")));
+        }
         files.push(yaml_file(
             ctx,
             &t.name,
             &format!("{gv}/ferrum_dp/bastion.yml"),
-            &json!({"ferrum_edge_mode": "dp", "ferrum_edge_cp_grpc_urls": cp_grpc_urls(eff).join(",")}),
+            &dp,
         )?);
     }
     let inv = vm

@@ -83,3 +83,64 @@ fn data_planes_never_mount_the_control_plane_key() {
         grpc(Some("cp-tls"), Some("cp-tls"))
     );
 }
+
+/// `group_vars/ferrum_dp/bastion.yml` of the first target of a cp-dp stack with `targets`.
+fn vm_dp_group_vars(targets: Value) -> String {
+    let doc = json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "demo", "organization": "acme"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": "distributed",
+            "products": {"edge": {"mode": "cp-dp", "database": "edge", "grpcTls": {"mode": "disabled"}}},
+            "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
+            "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}},
+            "environments": [{"name": "dev", "targets": targets}]
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hosts.yml"), "all: {}\n").unwrap();
+    let path = dir.path().join("ferrum-stack.yaml");
+    let loaded = parse_document(&serde_norway::to_string(&doc).unwrap(), &path).unwrap();
+    let catalog = Catalog::load().unwrap();
+    let eff = effective(&loaded, &catalog, "dev").unwrap();
+    let lock = crate::lock::compute(&loaded, &catalog).unwrap();
+    let state = crate::state::StateDir::new(dir.path().join(".state"));
+    let ctx = super::Context {
+        loaded: &loaded,
+        catalog: &catalog,
+        eff: &eff,
+        lock: &lock,
+        state: &state,
+    };
+    let (files, _, _) = super::vm::render(&ctx, &eff.env.targets[0]).unwrap();
+    let file = files
+        .iter()
+        .find(|f| f.path.ends_with("group_vars/ferrum_dp/bastion.yml"))
+        .unwrap_or_else(|| panic!("no ferrum_dp group vars"));
+    String::from_utf8(file.contents.clone()).unwrap()
+}
+
+/// Bastion writes the data planes' CP gRPC URLs only when it can derive them from inline
+/// control-plane hosts. An external inventory sets them itself, and an empty generated value
+/// (playbook group_vars) would override it and fail the ferrum_edge role's input check.
+#[test]
+fn vm_data_planes_get_cp_urls_only_when_bastion_can_derive_them() {
+    let inline = vm_dp_group_vars(json!([
+        {"name": "fleet", "type": "vm", "role": "all", "vm": {"hosts": [
+            {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+            {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+        ]}}
+    ]));
+    assert!(inline.contains("ferrum_edge_mode: dp"), "{inline}");
+    assert!(
+        inline.contains("ferrum_edge_cp_grpc_urls: http://10.0.0.1:50051"),
+        "{inline}"
+    );
+    let external = vm_dp_group_vars(json!([
+        {"name": "fleet", "type": "vm", "role": "all", "vm": {"inventoryFile": "hosts.yml"}}
+    ]));
+    assert!(external.contains("ferrum_edge_mode: dp"), "{external}");
+    assert!(!external.contains("ferrum_edge_cp_grpc_urls"), "{external}");
+}

@@ -320,7 +320,7 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
                     .path(format!(
                         "/spec/environments/{i}/targets/{j}/infrastructure/backend/config"
                     ))
-                    .hint("give each target its own key (s3, azurerm) or prefix (gcs)"),
+                    .hint("give each target its own key (s3, azurerm) or prefix (gcs); Bastion runs OpenTofu in the default workspace, where workspace_key_prefix does not apply"),
                 );
             } else {
                 states.push((e.name.clone(), t.name.clone(), loc));
@@ -855,17 +855,20 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 );
             }
             // DP reachability of a CP (cross-cluster CP endpoints are not expressible in v1alpha1).
+            // Bastion derives CP gRPC URLs from inline `vm.hosts` only: the hosts of a
+            // `vm.inventoryFile` are read by Ansible, never by Bastion.
+            let vm_cp = eff
+                .env
+                .targets
+                .iter()
+                .any(|c| c.runs_cp() && c.kind == TargetType::Vm);
+            let derivable = !crate::render::vm::cp_grpc_urls(eff).is_empty();
             for t in eff
                 .env
                 .targets
                 .iter()
                 .filter(|t| t.runs_dp() && !t.runs_cp())
             {
-                let vm_cp = eff
-                    .env
-                    .targets
-                    .iter()
-                    .any(|c| c.runs_cp() && c.kind == TargetType::Vm);
                 if t.kind == TargetType::Vm && !vm_cp {
                     push(
                         Diagnostic::error(
@@ -875,6 +878,21 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                         )
                         .target(&t.name)
                         .hint("add a vm target with role control-plane (or all)"),
+                    );
+                }
+                // A VM data plane with inline hosts gets its CP URLs only from Bastion's generated
+                // group variables; one with its own inventory file can set them there.
+                let inline_vm_dp = t.kind == TargetType::Vm
+                    && t.vm.as_ref().is_some_and(|v| v.inventory_file.is_none());
+                if vm_cp && !derivable && (inline_vm_dp || t.kind == TargetType::Kubernetes) {
+                    push(
+                        Diagnostic::error(
+                            "BST-3072",
+                            Category::Validation,
+                            "this data-plane target has no control-plane endpoint Bastion can derive: its VM control planes list no inline vm.hosts in group ferrum_cp (Bastion does not read a vm.inventoryFile)",
+                        )
+                        .target(&t.name)
+                        .hint("list the control-plane hosts inline under vm.hosts of the control-plane target (group ferrum_cp), or give this data plane a vm.inventoryFile that sets ferrum_edge_cp_grpc_urls (VM targets only)"),
                     );
                 }
                 if t.kind == TargetType::Kubernetes

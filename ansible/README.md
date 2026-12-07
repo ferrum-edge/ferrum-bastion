@@ -124,14 +124,19 @@ A secret that is unset on a later run is removed from the secrets file (the file
   once from the bundle (the CLI does not pass this flag); the units of the other stack's install
   are then converged to this stack's settings.
   A host **without** a record is also refused, before any change, when it already holds a Ferrum
-  installation Bastion did not record: any entry in `/etc/ferrum`, `/var/lib/ferrum` or
-  `/var/lib/ferrum-nexus` (`ferrum_host_install_dirs`), a running `ferrum-edge.service`, or a
-  `ferrum-foundry`/`ferrum-nexus` container. Recording such a host as `managed` would let a later
-  `remove.yml -e bastion_remove_data=true` delete data Bastion never owned. Empty directories and
-  an installed but unconfigured unit (the Packer image) pass. Data kept by this stack's own
+  installation Bastion did not record: any entry in `/etc/ferrum`, a product role's configuration
+  directory (`ferrum_edge_config_dir`, `ferrum_foundry_config_dir`, `ferrum_nexus_config_dir` as
+  set in the inventory), `/var/lib/ferrum` or `/var/lib/ferrum-nexus` (`ferrum_host_install_dirs`);
+  a file the product roles install or remove elsewhere (the Edge binary, the resources document,
+  the download cache, the `ferrum-*.service` unit files: `ferrum_host_install_files`); a
+  `ferrum-edge`, `ferrum-foundry` or `ferrum-nexus` unit that runs or is installed in any state,
+  stopped or disabled included; or a `ferrum-foundry`/`ferrum-nexus` container. Recording such a
+  host as `managed` would let a later `remove.yml` (with `bastion_remove_data=true` for data)
+  delete files Bastion never owned. Empty directories pass. Data kept by this stack's own
   `remove.yml` carries a `.bastion-kept.json` marker naming the stack and environment and is taken
-  back without the flag (the marker is deleted once the record is written); anything else, including
-  a host set up by the standalone cloud-init user data, needs `-e bastion_adopt_host=true` once.
+  back without the flag (the marker is deleted once the record is written); anything else,
+  including a host built from the Packer image (its unit is installed and enabled) or set up by the
+  standalone cloud-init user data, needs `-e bastion_adopt_host=true` once.
 - **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
   Hosts whose `/etc/ferrum/bastion.json` does not record this stack and environment as `managed`
   are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless

@@ -299,6 +299,10 @@ pub struct RunRecord {
     pub finished_at: Option<String>,
     pub status: String,
     pub steps: Vec<StepRecord>,
+    /// The targets a `deploy`, `provision` or `apply` run selected: `--resume` must select the
+    /// same ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
 }
 
 impl RunRecord {
@@ -315,6 +319,7 @@ impl RunRecord {
             finished_at: None,
             status: "running".to_string(),
             steps: Vec::new(),
+            targets: Vec::new(),
         }
     }
 
@@ -571,13 +576,17 @@ pub enum PromotionGap {
     NeverDeployed(String),
     /// The target's latest succeeded deployment used another lock (digest given).
     OtherLock(String, String),
+    /// The target's latest succeeded `deploy`/`apply` (run id given) does not record that the
+    /// target's application steps and its verify step succeeded.
+    Unverified(String, String),
 }
 
 /// Promotion evidence (`promotesFrom`): for every target of the source environment, the
-/// latest succeeded `deploy` or `apply` that covered it must have used `digest`. A succeeded run
-/// includes its passing verify step (a skipped or failed verification makes a run partial or
-/// failed), and a run limited with `--target` covers only the targets it ran. Returns the
-/// targets that lack evidence; empty means the promotion may proceed.
+/// latest succeeded `deploy` or `apply` that covered it must have used `digest` and must record
+/// that the target's own application steps and its `<target>/verify` step succeeded (the
+/// command and target list of a run are not evidence by themselves). A run limited with
+/// `--target` covers only the targets it ran. Returns the targets that lack evidence; empty
+/// means the promotion may proceed.
 pub fn promotion_gaps(
     state: &StateDir,
     stack: &str,
@@ -598,13 +607,45 @@ pub fn promotion_gaps(
                     .and_then(Value::as_array)
                     .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target.as_str())))
         });
-        match latest.and_then(|e| e.get("lockDigest").and_then(Value::as_str)) {
-            Some(d) if d == digest => {}
+        let Some(latest) = latest else {
+            gaps.push(PromotionGap::NeverDeployed(target.clone()));
+            continue;
+        };
+        match latest.get("lockDigest").and_then(Value::as_str) {
+            Some(d) if d == digest => {
+                if !deployed_and_verified(latest, target) {
+                    let run = latest.get("runId").and_then(Value::as_str).unwrap_or("?");
+                    gaps.push(PromotionGap::Unverified(target.clone(), run.to_string()));
+                }
+            }
             Some(d) => gaps.push(PromotionGap::OtherLock(target.clone(), d.to_string())),
             None => gaps.push(PromotionGap::NeverDeployed(target.clone())),
         }
     }
     Ok(gaps)
+}
+
+/// Whether a history entry records, for `target`, a succeeded application step (neither an
+/// `infra-*` step nor `verify`), a succeeded `<target>/verify` step, and no step of the target
+/// that did not succeed.
+fn deployed_and_verified(entry: &Value, target: &str) -> bool {
+    let prefix = format!("{target}/");
+    let Some(steps) = entry.get("steps").and_then(Value::as_array) else {
+        return false;
+    };
+    let mine: Vec<(&str, bool)> = steps
+        .iter()
+        .filter_map(|s| {
+            let own = s.get("id").and_then(Value::as_str)?.strip_prefix(&prefix)?;
+            let ok = s.get("status").and_then(Value::as_str) == Some("succeeded");
+            Some((own, ok))
+        })
+        .collect();
+    mine.iter().all(|(_, ok)| *ok)
+        && mine.iter().any(|(id, _)| *id == "verify")
+        && mine
+            .iter()
+            .any(|(id, _)| *id != "verify" && !id.starts_with("infra-"))
 }
 
 /// Whether the history of an environment records a succeeded infrastructure apply of `target`
@@ -807,22 +848,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::new(dir.path());
         let mut run = RunRecord::new("20261206T000000Z-abc123", "deploy", "s", "dev", "sha256:x");
-        run.steps.push(StepRecord {
-            id: "a".into(),
-            target: "t".into(),
-            action: "x".into(),
-            status: StepStatus::Succeeded,
-            attempts: 1,
-            started_at: None,
-            finished_at: None,
-            message: None,
-            code: None,
-            exit: None,
-        });
+        run.targets = vec!["t".into()];
+        for id in ["t/deploy", "t/verify"] {
+            run.steps.push(step(id, StepStatus::Succeeded));
+        }
         run.status = "succeeded".into();
         run.save(&state).unwrap();
         let back = RunRecord::load(&state, &run.run_id).unwrap();
         assert_eq!(back, run);
+        assert_eq!(back.targets, ["t"]);
         assert!(RunRecord::load(&state, "../etc").is_err());
         append_history(&state, "s", "dev", &history_entry(&run, &["t".into()])).unwrap();
         let both = ["t".to_string(), "u".to_string()];
@@ -848,5 +882,84 @@ mod tests {
                 .mode();
             assert_eq!(m & 0o777, 0o600);
         }
+    }
+
+    fn step(id: &str, status: StepStatus) -> StepRecord {
+        StepRecord {
+            id: id.into(),
+            target: id.split('/').next().unwrap_or_default().into(),
+            action: "x".into(),
+            status,
+            attempts: 1,
+            started_at: None,
+            finished_at: None,
+            message: None,
+            code: None,
+            exit: None,
+        }
+    }
+
+    #[test]
+    fn promotion_credits_only_a_deployed_and_verified_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let record = |id: &str, command: &str, steps: &[&str]| {
+            let mut run = RunRecord::new(id, command, "s", "staging", "sha256:x");
+            for st in steps {
+                run.steps.push(step(st, StepStatus::Succeeded));
+            }
+            run.status = "succeeded".into();
+            let targets = ["a".to_string(), "b".to_string()];
+            append_history(&state, "s", "staging", &history_entry(&run, &targets)).unwrap();
+        };
+        let gaps = |targets: &[&str]| {
+            let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+            promotion_gaps(&state, "s", "staging", &targets, "sha256:x").unwrap()
+        };
+        // An `apply` that, for b, records only infrastructure steps (what a resume under
+        // `provision` used to leave) credits a but not b.
+        record(
+            "r1",
+            "apply",
+            &[
+                "a/infra-apply",
+                "a/deploy",
+                "a/verify",
+                "b/infra-init",
+                "b/infra-plan",
+                "b/infra-apply",
+            ],
+        );
+        assert_eq!(
+            gaps(&["a", "b"]),
+            vec![PromotionGap::Unverified("b".into(), "r1".into())]
+        );
+        // Deployed without a verify step, or verified without an application step: no evidence.
+        record("r2", "deploy", &["a/deploy", "a/verify", "b/deploy"]);
+        assert_eq!(
+            gaps(&["b"]),
+            vec![PromotionGap::Unverified("b".into(), "r2".into())]
+        );
+        record("r3", "deploy", &["a/deploy", "a/verify", "b/verify"]);
+        assert_eq!(
+            gaps(&["b"]),
+            vec![PromotionGap::Unverified("b".into(), "r3".into())]
+        );
+        record(
+            "r4",
+            "deploy",
+            &["a/deploy", "a/verify", "b/deploy", "b/verify"],
+        );
+        assert!(gaps(&["a", "b"]).is_empty());
+        // A target whose step did not succeed is not evidence, even in a run marked succeeded.
+        let mut run = RunRecord::new("r5", "deploy", "s", "staging", "sha256:x");
+        run.steps.push(step("b/deploy", StepStatus::Succeeded));
+        run.steps.push(step("b/verify", StepStatus::Skipped));
+        run.status = "succeeded".into();
+        append_history(&state, "s", "staging", &history_entry(&run, &["b".into()])).unwrap();
+        assert_eq!(
+            gaps(&["b"]),
+            vec![PromotionGap::Unverified("b".into(), "r5".into())]
+        );
     }
 }
