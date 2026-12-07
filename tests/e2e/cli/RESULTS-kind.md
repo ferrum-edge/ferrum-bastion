@@ -1,0 +1,26 @@
+# CLI end-to-end results (kind)
+
+Written by `tests/e2e/cli/kind.sh` on every run (real measurements; never edited by hand).
+Every change to the cluster is made by the `ferrum-bastion` binary; kubectl only observes.
+
+| Field | Value |
+|---|---|
+| Date (UTC) | 2026-12-07T03:17:29Z |
+| Overall | PASS |
+| Host | Darwin 27.2.0 arm64 |
+| kind | kind v0.32.0 go1.26.3 darwin/arm64 |
+| Node image | `kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5` |
+| Helm | v4.2.0+g0646808 |
+| ferrum-bastion | ferrum-bastion 0.1.0 |
+| Bastion commit | 0b5f4660790b |
+| Suite / lock digest | 2026.12.0 / `sha256:c1320c2e8e231edd09002de4e340674efc16ed5f7e4dfc5d90edcd9ba5a69256` |
+| Nexus image | `docker.io/ferrum-bastion/nexus@sha256:d13f41e698ea555b6c48e4f92862d04977e8a14aebddb2f6dd58c7b59407ee36` (built from the catalog-pinned commit) |
+
+| # | Scenario | Result | Wall clock (s) | Checks |
+|---|---|---|---|---|
+| 1 | deploy through the CLI (Edge database + admin TLS + HTTP/3, Foundry, Nexus, PostgreSQL) | PASS | 33.5 | cluster + image import 33.5s (not included); validate; lock; lock --check; plan -o json; deploy exit 0; all pods Ready; releases: ferrum-edge ferrum-foundry ferrum-nexus ferrum-postgres ; verify ok: release ferrum-postgres=ok; ferrum-edge health (ferrum-edge health)=ok; ferrum-foundry /api/health/ready=ok; ferrum-nexus /api/health (status ok)=ok; anvil acceptance=skipped; status: ferrum-edge=deployed ferrum-foundry=deployed ferrum-nexus=deployed ferrum-postgres=deployed |
+| 2 | in-cluster HTTP/3 and admin TLS | PASS | 3.9 | ferrum-edge-ferrum-gateway publishes 443/TCP+UDP; FERRUM_PROXY_HTTPS_PORT=443; QUIC Version Negotiation from ferrum-edge-ferrum-gateway:443/udp lists v1 (0a1a2a3a,00000001,ff00001d,ff00001e,ff00001f,ff000020,ff000021,ff000022); admin /health 200 from a Foundry pod over TLS verified with CA Secret ferrum-edge-admin-tls (keys: ca.crt,tls.crt,tls.key; CA private key discarded after issuance, no key files under .bastion) |
+| 3 | idempotency: second `deploy` | PASS | 3.4 | same pod UIDs before and after (5 pods) |
+| 4 | drift: Foundry scaled to 0 by hand | PASS | 7.1 | --fail-on-drift clean (exit 0); after scale: exit 1, drifted: deployment ferrum-foundry: replicas 0, rendered 1; deploy repairs; clean again |
+| 5 | secret hygiene | PASS | 0.1 | 20 Secrets, none with last-applied-configuration; no generated value in CLI output, lockfile, rendered files, run records or history |
+| 6 | destroy | PASS | 69.4 | no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [], Lease removed, PVCs kept (1); --delete-data: PVCs 0, namespace gone |

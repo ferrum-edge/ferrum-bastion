@@ -23,6 +23,10 @@ the catalog holds a single suite release, so no upgrade between real releases ca
 A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --check` is not counted
 as evidence of a working deployment anywhere in this document.
 
+Every `partial` status below rests on results files under `tests/` and on the dated record
+[qualification/2026-12-07-local.md](qualification/2026-12-07-local.md) (commit `0b5f466`, one arm64
+workstation, no cloud).
+
 ## CLI commands
 
 `ferrum-bastion --help` lists exactly the commands below that are not marked *absent*. Absent

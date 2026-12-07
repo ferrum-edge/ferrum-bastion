@@ -38,28 +38,29 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 5 | 2026-12-07T00:43:16Z | `make e2e-kind` (with the HTTP/3 release and assertions) | PASS | 34 passed, 0 failed | 142 s |
 | 6 | 2026-12-07T00:46:53Z | `tests/e2e/kubernetes/run.sh` (independent rerun by the integrating reviewer, includes the HTTP/3 release) | PASS | 34 passed, 0 failed | 137 s |
 | 7 | 2026-12-07T01:42:12Z | `tests/e2e/kubernetes/run.sh` (image loading moved to the shared `lib-images.sh`) | PASS | 34 passed, 0 failed | 136 s |
+| 8 | 2026-12-07T03:19:07Z | `tests/e2e/kubernetes/run.sh` at commit `0b5f466` (the `bastion-postgres` claim template carries `commonLabels`) | PASS | 34 passed, 0 failed | 136 s |
 
 ### Phase timings (seconds)
 
-| Phase | Run 1 | Run 2 | Run 3 | Run 5 |
-|---|---|---|---|---|
-| preflight (tools, digest drift, vendored-chart verification) | 0 | 0 | 0 | 1 |
-| create-cluster | 24 | 24 | 25 | 24 |
-| load-images (4 images) | 10 | 10 | 10 | 10 |
-| namespace-and-secrets (Secrets + admin CA/cert; run 5 also the frontend cert) | 1 | 0 | 1 | 0 |
-| install-postgres (`--wait`) | 8 | 9 | 7 | 8 |
-| install-edge (2 replicas, `--wait`) | 6 | 6 | 6 | 6 |
-| install-foundry-nexus (parallel, `--wait`) | 6 | 6 | 6 | 7 |
-| test-fixtures (backend + client pod) | 1 | 1 | 1 | 1 |
-| install-edge-http3 (1 replica, `--wait`) | - | - | - | 6 |
-| assert-ready | 1 | 1 | 1 | 1 |
-| assert-edge | 8 | 8 | 8 | 12 |
-| assert-http3 | - | - | - | 0 |
-| assert-foundry | 0 | 0 | 0 | 1 |
-| assert-nexus | 2 | 2 | 2 | 2 |
-| noop-upgrade (4 releases, run 5: 5 releases; + 15 s settle) | 16 | 16 | 16 | 16 |
-| uninstall (fixtures, 4 releases, run 5: 5 releases; leftovers check) | 46 | 46 | 45 | 46 |
-| delete-cluster | 1 | 1 | 1 | 1 |
+| Phase | Run 1 | Run 2 | Run 3 | Run 5 | Run 8 |
+|---|---|---|---|---|---|
+| preflight (tools, digest drift, vendored-chart verification) | 0 | 0 | 0 | 1 | 1 |
+| create-cluster | 24 | 24 | 25 | 24 | 24 |
+| load-images (4 images) | 10 | 10 | 10 | 10 | 10 |
+| namespace-and-secrets (Secrets + admin CA/cert; runs 5 and 8 also the frontend cert) | 1 | 0 | 1 | 0 | 0 |
+| install-postgres (`--wait`) | 8 | 9 | 7 | 8 | 9 |
+| install-edge (2 replicas, `--wait`) | 6 | 6 | 6 | 6 | 6 |
+| install-foundry-nexus (parallel, `--wait`) | 6 | 6 | 6 | 7 | 6 |
+| test-fixtures (backend + client pod) | 1 | 1 | 1 | 1 | 1 |
+| install-edge-http3 (1 replica, `--wait`) | - | - | - | 6 | 6 |
+| assert-ready | 1 | 1 | 1 | 1 | 1 |
+| assert-edge | 8 | 8 | 8 | 12 | 6 |
+| assert-http3 | - | - | - | 0 | 0 |
+| assert-foundry | 0 | 0 | 0 | 1 | 1 |
+| assert-nexus | 2 | 2 | 2 | 2 | 2 |
+| noop-upgrade (4 releases, runs 5 and 8: 5 releases; + 15 s settle) | 16 | 16 | 16 | 16 | 16 |
+| uninstall (fixtures, 4 releases, runs 5 and 8: 5 releases; leftovers check) | 46 | 46 | 45 | 46 | 46 |
+| delete-cluster | 1 | 1 | 1 | 1 | 1 |
 
 ### Assertions
 

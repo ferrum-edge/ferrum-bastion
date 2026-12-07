@@ -15,6 +15,9 @@ All notable changes to this project are documented here. The format follows
 - Documentation: README, step-by-step guides (`docs/guides/`), measured end-to-end timings
   (`docs/benchmarks.md`), the implementation-status page (`docs/STATUS.md`), secret handling
   (`docs/security/secrets.md`) and hardening (`docs/security/hardening.md`).
+- The first dated qualification record, `docs/qualification/2026-12-07-local.md`: every local suite
+  run at one commit (CLI on kind and Compose, both bundles, migration onboarding, the Ansible role).
+  It backs the `partial` statuses; no cloud run is recorded.
 - Canonical systemd unit for Ferrum Edge on Linux hosts.
 - Migration onboarding (`integrations/migration/onboard.sh`) can deploy the step-5 evaluation with
   `ferrum-bastion` when the converted settings are expressible in `ferrum-stack.yaml`; listener ports and

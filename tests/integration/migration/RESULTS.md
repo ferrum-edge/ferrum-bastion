@@ -31,7 +31,9 @@ Result: **exit 0, 33 PASS, `failures: 0`**, about 26 s (cases A-I). Re-run 2026-
 (`BASTION_BIN` = the ferrum-bastion 0.1.0 release build of this branch): **exit 0, 41 PASS, `failures: 0`**, 31.5 s. The trap removed every container and network it
 created (checked with `docker ps -a` and `docker network ls` afterwards). The suite was re-run at
 2026-12-07T00:29Z, after the cutover-plan wording about the GitForgeOps hand-off changed, with identical
-results.
+results. Final re-run 2026-12-07T03:18Z with `BASTION_BIN` = the release build of Bastion commit
+`0b5f466`: **exit 0, 41 PASS, `failures: 0`**, 31 s; afterwards `docker ps -a` and `docker network ls`
+showed no container or network of the run.
 
 ## Cases
 
