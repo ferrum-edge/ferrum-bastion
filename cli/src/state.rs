@@ -443,10 +443,24 @@ pub struct DeploymentRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vm_host_ids: BTreeMap<String, String>,
     /// Non-secret SHA-256 fingerprint (`"sha256:<hex>"`) of `NEXUS_SECRET_KEY` deployed for a
-    /// non-Kubernetes target (Compose or VM), retained across data-keeping destroys so a redeploy
+    /// non-Kubernetes target (Compose or VM), retained across data-keeping destroys (and across
+    /// `--delete-data` destroys when Nexus used a referenced external database) so a redeploy
     /// or recovery never silently replaces the master encryption key against existing Nexus data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nexus_key_fingerprint: Option<String>,
+    /// Nexus database storage mode(s) deployed on a non-Kubernetes target (Compose or VM), e.g.
+    /// `"sqlite"`, `"managed-postgres"`, `"referenced"`, or `"unknown-legacy"`. Retained across
+    /// stack edits and destroys so `--delete-data` knows when referenced database data survives
+    /// local volume or host teardown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nexus_storages: Vec<String>,
+    /// True once a Compose target has completed `docker compose up` with Bastion-managed
+    /// PostgreSQL (`postgres` profile). Combined with `nexus_key_fingerprint.is_none()` and empty
+    /// `nexus_storages`, this lets first-time Nexus enablement prove (together with a live
+    /// database table check) that an existing `<project>_postgres-data` volume belongs to Edge
+    /// alone and has never held Nexus data.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compose_postgres_created: bool,
     /// True when a target's recorded VM hosts were all explicitly retired via `--retire-vm-host`
     /// during a data-keeping destroy, making the resulting empty `vm_hosts` set authoritative so
     /// a follow-up destroy never falls back to an external inventory that may hold another
@@ -680,11 +694,35 @@ impl DeploymentRecord {
             vm_hosts: Vec::new(),
             vm_host_ids: BTreeMap::new(),
             nexus_key_fingerprint: None,
+            nexus_storages: Vec::new(),
+            compose_postgres_created: false,
             vm_hosts_retired: false,
             data_kept_by: None,
             pending_run: None,
             infra_only: false,
         }
+    }
+
+    /// Record a non-Kubernetes Nexus storage mode (`"sqlite"`, `"managed-postgres"`,
+    /// `"referenced"`, or `"unknown-legacy"`) without losing prior modes.
+    pub fn add_nexus_storage(&mut self, mode: &str) {
+        if !self.nexus_storages.iter().any(|s| s == mode) {
+            self.nexus_storages.push(mode.to_string());
+        }
+    }
+
+    /// True when a non-Kubernetes target holds a recorded `NEXUS_SECRET_KEY` fingerprint whose
+    /// database data survives local `--delete-data` teardown (referenced external database, or
+    /// unknown/legacy storage history).
+    pub fn retains_nexus_key_after_delete_data(&self) -> bool {
+        if self.nexus_key_fingerprint.is_none() {
+            return false;
+        }
+        self.nexus_storages.is_empty()
+            || self
+                .nexus_storages
+                .iter()
+                .any(|s| s == "referenced" || s == "unknown-legacy")
     }
 
     /// The record of `target`; `None` when there is none. A record that cannot be read is an

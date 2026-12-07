@@ -338,6 +338,19 @@ impl<'a> Resolver<'a> {
             ));
         }
         self.redactor.add_secret(&value);
+        if name == crate::secretplan::NEXUS_SECRET_KEY && value.expose().chars().count() < 32 {
+            // The length only, never the value.
+            return Err(BastionError::usage(
+                "BST-6112",
+                format!(
+                    "{what} is too short for NEXUS_SECRET_KEY: Ferrum Nexus requires at least 32 characters (got {})",
+                    value.expose().chars().count()
+                ),
+            )
+            .with_hint(
+                "supply a NEXUS_SECRET_KEY of at least 32 characters (or use `generate: {}`, which generates 64 characters)",
+            ));
+        }
         if name == crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET
             && !crate::secretplan::oauth2_proxy_cookie_secret_ok(value.expose())
         {

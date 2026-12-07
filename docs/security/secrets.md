@@ -68,18 +68,23 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
 - **Rotation**: Bastion does not rotate secrets. Rotate in the source store, then run `deploy`.
   - On Kubernetes, Secrets fed from external references are re-applied on every deployment.
     Secrets whose values Bastion generated are created only once.
-  - **Nexus master key (`nexusSecretKey`)**: Nexus uses `nexusSecretKey` to encrypt persisted
-    settings, so the general source-store rotation procedure does **not** apply to it; replacing
-    the key in place renders existing Nexus settings unreadable. Across Kubernetes, Compose, and
-    Linux VM (Ansible) deployments, `deploy` validates the resolved `nexusSecretKey` against the
-    target's established key fingerprints (Kubernetes: `ferrum-nexus-key-marker`,
-    `DeploymentRecord`, and live `ferrum-nexus-credentials` while Nexus exists; Compose: existing
-    `nexus.env`, `DeploymentRecord`, and existing Compose Nexus containers/volumes; Linux VMs:
-    `DeploymentRecord`, installed `ferrum-nexus.secrets.env`, and the retained
-    `.bastion-nexus-key.sha256` marker in Nexus's data directory) and fails closed (`BST-6113` in
-    the CLI; task failure in `ferrum_nexus`) before overwriting credentials or restarting Nexus.
-    Migrating `nexusSecretKey` from `generate` to an external store is permitted when the exact
-    existing key value is supplied.
+  - **Nexus master key (`nexusSecretKey`)**: Nexus uses `nexusSecretKey` (minimum 32 characters,
+    validated before any Secret, env file, or fingerprint is written — `BST-6112` in the CLI and
+    pre-write assertion in `ferrum_nexus`) to encrypt persisted settings, so the general
+    source-store rotation procedure does **not** apply to it; replacing the key in place renders
+    existing Nexus settings unreadable. Across Kubernetes, Compose, and Linux VM (Ansible)
+    deployments, `deploy` validates the resolved `nexusSecretKey` — including migrations to a
+    customer-managed (`kubernetes:`) Secret or back to `generate` — against the target's
+    established key fingerprints (Kubernetes: `ferrum-nexus-key-marker`, `DeploymentRecord`
+    generated and external fingerprints, and live `ferrum-nexus-credentials` while Nexus exists;
+    Compose: existing `nexus.env`, `DeploymentRecord`, and existing Compose Nexus service
+    containers/volumes; Linux VMs: `DeploymentRecord`, installed `ferrum-nexus.secrets.env`, and
+    the retained `.bastion-nexus-key.sha256` marker in Nexus's data directory) and fails closed
+    (`BST-6113` in the CLI; task failure in `ferrum_nexus`) before overwriting credentials or
+    restarting Nexus. When Nexus uses a referenced external database, Bastion retains the target's
+    key fingerprint across `destroy --delete-data` so a rebuild cannot silently bind a different
+    key to surviving encrypted data. Migrating `nexusSecretKey` from `generate` to an external
+    store or `kubernetes:` Secret is permitted when the exact existing key value is supplied.
   - **Bastion-managed PostgreSQL (`postgresPassword`)**: the official PostgreSQL container image
     only applies `POSTGRES_PASSWORD` when initializing an empty `PGDATA` volume; changing the
     Secret or env file alone does not update existing database role passwords inside PostgreSQL. To

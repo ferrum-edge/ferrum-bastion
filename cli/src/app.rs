@@ -1331,6 +1331,13 @@ fn record_attempts(
         let nexus_key_fingerprint = previous
             .as_ref()
             .and_then(|r| r.nexus_key_fingerprint.clone());
+        let nexus_storages = previous
+            .as_ref()
+            .map(|r| r.nexus_storages.clone())
+            .unwrap_or_default();
+        let compose_postgres_created = previous
+            .as_ref()
+            .is_some_and(|r| r.compose_postgres_created);
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
@@ -1338,6 +1345,8 @@ fn record_attempts(
                 vm_hosts,
                 vm_host_ids,
                 nexus_key_fingerprint,
+                nexus_storages,
+                compose_postgres_created,
                 infra_only,
                 ..prev
             },
@@ -1347,6 +1356,8 @@ fn record_attempts(
                 r.vm_hosts = vm_hosts;
                 r.vm_host_ids = vm_host_ids;
                 r.nexus_key_fingerprint = nexus_key_fingerprint;
+                r.nexus_storages = nexus_storages;
+                r.compose_postgres_created = compose_postgres_created;
                 r.infra_only = infra_only;
                 r
             }
@@ -1681,11 +1692,20 @@ fn record_deployments(
         let nexus_key_fingerprint = previous
             .as_ref()
             .and_then(|r| r.nexus_key_fingerprint.clone());
+        let nexus_storages = previous
+            .as_ref()
+            .map(|r| r.nexus_storages.clone())
+            .unwrap_or_default();
+        let compose_postgres_created = previous
+            .as_ref()
+            .is_some_and(|r| r.compose_postgres_created);
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
         record.vm_hosts = vm_hosts;
         record.vm_host_ids = vm_host_ids;
         record.nexus_key_fingerprint = nexus_key_fingerprint;
+        record.nexus_storages = nexus_storages;
+        record.compose_postgres_created = compose_postgres_created;
         record.vm_hosts_retired = if mode == Mode::Provision {
             previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
         } else {
@@ -2979,7 +2999,12 @@ fn cmd_destroy(
         {
             continue;
         }
-        let data_survived_delete = delete_data && kept_k8s_data.contains(name);
+        let non_k8s_nexus_data_survived = delete_data
+            && tc.target.kind != TargetType::Kubernetes
+            && state::DeploymentRecord::load(&p.state, &stack, &env, name)?
+                .is_some_and(|r| r.retains_nexus_key_after_delete_data());
+        let data_survived_delete =
+            delete_data && (kept_k8s_data.contains(name) || non_k8s_nexus_data_survived);
         if delete_data && !data_survived_delete {
             let f = p.state.deployment_record_file(&stack, &env, name);
             match std::fs::remove_file(&f) {
@@ -2997,7 +3022,34 @@ fn cmd_destroy(
                 retire_vm_host,
                 observed_vm_host_ids.get(name),
                 kept_k8s_secrets.get(name),
+                non_k8s_nexus_data_survived,
             )?;
+        }
+        if delete_data && tc.target.kind == TargetType::Compose {
+            // Remove `.bastion/secrets/<stack>/<env>/nexus.env` once no other Compose target in
+            // this environment still holds a live deployment record, so a clean rebuild after
+            // `--delete-data` is never blocked by a stale `nexus.env` (referenced external DBs
+            // stay protected via the retained `DeploymentRecord.nexusKeyFingerprint`).
+            let other_compose_active = p
+                .eff
+                .env
+                .targets
+                .iter()
+                .filter(|other| other.kind == TargetType::Compose && other.name != name)
+                .any(|other| {
+                    state::DeploymentRecord::load(&p.state, &stack, &env, &other.name)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                });
+            if !other_compose_active {
+                let nexus_env = render::compose::secrets_dir(ex.ctx).join("nexus.env");
+                match std::fs::remove_file(&nexus_env) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(BastionError::io(nexus_env.display(), e)),
+                }
+            }
         }
         remove_deployed_render(&root.join(name))?;
         if tc.dir != root.join(name) {
@@ -3044,6 +3096,7 @@ fn record_kept_data(
     retire_vm_host: &[String],
     observed_vm_host_ids: Option<&BTreeMap<String, String>>,
     kept_k8s_secrets: Option<&std::collections::BTreeSet<String>>,
+    delete_data_non_k8s: bool,
 ) -> Result<()> {
     let t = &tc.target;
     let (stack, env) = (run.stack.as_str(), run.environment.as_str());
@@ -3142,20 +3195,30 @@ fn record_kept_data(
             });
         }
     }
-    if !retire_vm_host.is_empty() {
-        let had_hosts = !record.vm_hosts.is_empty();
-        record.vm_hosts.retain(|h| !retire_vm_host.contains(h));
-        for h in retire_vm_host {
-            record.vm_host_ids.remove(h);
+    if delete_data_non_k8s {
+        // Local VM hosts / Compose volumes were removed by `--delete-data`, and only external
+        // referenced Nexus database data survives: clear destroyed host/volume bindings while
+        // preserving `nexus_key_fingerprint` and `nexus_storages`.
+        record.vm_hosts.clear();
+        record.vm_host_ids.clear();
+        record.vm_hosts_retired = false;
+        record.compose_postgres_created = false;
+    } else {
+        if !retire_vm_host.is_empty() {
+            let had_hosts = !record.vm_hosts.is_empty();
+            record.vm_hosts.retain(|h| !retire_vm_host.contains(h));
+            for h in retire_vm_host {
+                record.vm_host_ids.remove(h);
+            }
+            if had_hosts && record.vm_hosts.is_empty() {
+                record.vm_hosts_retired = true;
+            }
         }
-        if had_hosts && record.vm_hosts.is_empty() {
-            record.vm_hosts_retired = true;
-        }
-    }
-    if let Some(observed) = observed_vm_host_ids {
-        for (h, id) in observed {
-            if !retire_vm_host.contains(h) {
-                record.vm_host_ids.insert(h.clone(), id.clone());
+        if let Some(observed) = observed_vm_host_ids {
+            for (h, id) in observed {
+                if !retire_vm_host.contains(h) {
+                    record.vm_host_ids.insert(h.clone(), id.clone());
+                }
             }
         }
     }

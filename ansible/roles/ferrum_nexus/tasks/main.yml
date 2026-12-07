@@ -30,6 +30,20 @@
     fail_msg: "Ferrum Nexus needs {{ ferrum_nexus_missing_secrets | join(', ') }} in the controller environment."
     quiet: true
 
+- name: Measure NEXUS_SECRET_KEY length
+  ansible.builtin.set_fact:
+    ferrum_nexus_secret_key_length: >-
+      {{ lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_nexus_secret_env_names['NEXUS_SECRET_KEY'], default='') | length | int }}
+  no_log: true
+
+- name: Require NEXUS_SECRET_KEY to be at least 32 characters
+  ansible.builtin.assert:
+    that: (ferrum_nexus_secret_key_length | int) >= 32
+    fail_msg: >-
+      BASTION_SECRET_{{ ferrum_nexus_secret_env_names['NEXUS_SECRET_KEY'] }} (NEXUS_SECRET_KEY)
+      must be at least 32 characters long (got {{ ferrum_nexus_secret_key_length }}).
+    quiet: true
+
 - name: Check the container runtime
   ansible.builtin.stat:
     path: "{{ ferrum_nexus_runtime_bin }}"

@@ -752,6 +752,59 @@ pub fn compose_resource_names(dir: &Path, project: &str) -> Result<BTreeSet<Stri
     Ok(names)
 }
 
+/// Classify Nexus's configured database storage mode for a non-Kubernetes target (Compose or VM):
+/// `"referenced"`, `"managed-postgres"`, or `"sqlite"`, returning `None` when Nexus is disabled
+/// or `target` is Kubernetes.
+pub fn non_k8s_nexus_storage_mode(
+    eff: &crate::model::Effective,
+    target: &crate::model::Target,
+) -> Option<&'static str> {
+    if !eff.nexus_enabled() || target.kind == TargetType::Kubernetes {
+        return None;
+    }
+    let Some(db_key) = eff.products.nexus.database.as_deref() else {
+        return Some("sqlite");
+    };
+    match eff.databases.get(db_key) {
+        Some(d) if d.ownership == crate::model::Ownership::Referenced => Some("referenced"),
+        Some(d) if d.engine == crate::model::DbEngine::Sqlite => Some("sqlite"),
+        Some(d)
+            if d.ownership == crate::model::Ownership::Managed
+                && d.engine == crate::model::DbEngine::Postgres =>
+        {
+            Some("managed-postgres")
+        }
+        _ => Some("referenced"),
+    }
+}
+
+/// Return the recorded managed-PostgreSQL PVC creation UID when `prev_k8s` proves this state
+/// directory previously deployed managed PostgreSQL on this target and has NEVER deployed Nexus
+/// (`ferrum-nexus-credentials` keys, generated/external `nexusSecretKey` fingerprint, or recorded
+/// Nexus storage). Shared by both generated-mode recovery and external `nexusSecretKey` guards so
+/// first-time Nexus enablement on an existing Edge + managed-PostgreSQL cluster can verify live
+/// ownership, PVC UID equality, and `pg_database` catalog absence.
+fn known_pg_without_nexus_pvc_uid(
+    prev_k8s: Option<&crate::state::KubernetesRecord>,
+) -> Option<String> {
+    prev_k8s.and_then(|k| {
+        let has_pg = k
+            .secret_fingerprints
+            .contains_key(secretplan::POSTGRES_PASSWORD)
+            || k.secret_keys.contains_key("ferrum-postgres-credentials");
+        let has_nexus = k.secret_keys.contains_key("ferrum-nexus-credentials")
+            || k.secret_fingerprints
+                .contains_key(secretplan::NEXUS_SECRET_KEY)
+            || k.external_nexus_key_fingerprint.is_some()
+            || !k.all_nexus_storages().is_empty();
+        if has_pg && !has_nexus {
+            k.postgres_pvc_uid.clone()
+        } else {
+            None
+        }
+    })
+}
+
 /// Classify Nexus's configured Kubernetes database storage mode (`"referenced"`,
 /// `"managed-postgres"`, or `"sqlite"`), returning `None` when Nexus is not in `lay`.
 /// Inspects only Nexus's own database and `ferrum-nexus-db` Secret — never whether Edge or
@@ -951,6 +1004,17 @@ impl<'a> Executor<'a> {
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
                 self.run(&tc.compose_up())?;
+                if compose::profiles(self.ctx.eff).contains(&"postgres")
+                    && let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                {
+                    rec.compose_postgres_created = true;
+                    rec.save(self.ctx.state)?;
+                }
                 Ok(format!(
                     "compose project {} is up",
                     compose::project_name(self.ctx.eff, &tc.target)
@@ -1206,6 +1270,24 @@ impl<'a> Executor<'a> {
                 );
                 let vm_env = self.vm_env()?;
                 let vm_nexus_fp = self.verify_vm_nexus_secret_key(tc, &vm_env)?;
+                let vm_nexus_st = non_k8s_nexus_storage_mode(self.ctx.eff, &tc.target);
+                // Persist the validated Nexus key fingerprint and storage mode right before
+                // `site.yml` runs so even a partial playbook failure after Nexus starts keeps the
+                // target's key binding and referenced-DB retention intact.
+                if let Some(fp) = vm_nexus_fp.as_deref()
+                    && let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                {
+                    rec.nexus_key_fingerprint = Some(fp.to_string());
+                    if let Some(st) = vm_nexus_st {
+                        rec.add_nexus_storage(st);
+                    }
+                    rec.save(self.ctx.state)?;
+                }
                 for (k, v) in vm_env {
                     spec = spec.env(&k, v.expose());
                 }
@@ -1274,6 +1356,9 @@ impl<'a> Executor<'a> {
                     rec.vm_hosts.sort();
                     if let Some(fp) = vm_nexus_fp {
                         rec.nexus_key_fingerprint = Some(fp);
+                    }
+                    if let Some(st) = vm_nexus_st {
+                        rec.add_nexus_storage(st);
                     }
                     rec.save(self.ctx.state)?;
                 }
@@ -1425,10 +1510,14 @@ impl<'a> Executor<'a> {
         Ok(None)
     }
 
-    /// Return `Ok(true)` iff Docker already holds an existing Nexus container or Nexus data volume
-    /// for Compose target `tc`'s project (failing closed with `BST-6113` if Docker cannot be
-    /// queried). Used to prevent a fresh/empty state directory from silently writing a different
-    /// `NEXUS_SECRET_KEY` against an existing Compose Nexus deployment.
+    /// Return `Ok(true)` iff Docker already holds an existing Nexus service container or Nexus
+    /// data volume for Compose target `tc`'s project (failing closed with `BST-6113` if Docker or
+    /// PostgreSQL cannot be queried). Containers are matched by exact Compose service label
+    /// (`com.docker.compose.service=nexus`), never by substring on the project-prefixed name. An
+    /// existing `<project>_postgres-data` volume is allowed on first-time Nexus enablement ONLY
+    /// when `DeploymentRecord` proves this state directory deployed managed PostgreSQL without
+    /// Nexus (`compose_postgres_created && nexus_key_fingerprint.is_none() && nexus_storages.is_empty()`)
+    /// AND any running `postgres` container confirms the `nexus` database has no user tables.
     fn compose_nexus_prior_use(&self, tc: &TargetCtx) -> Result<bool> {
         let project = compose::project_name(self.ctx.eff, &tc.target);
         let nexus_vol = format!("{project}_nexus-data");
@@ -1441,36 +1530,158 @@ impl<'a> Executor<'a> {
             .database
             .as_deref()
             .is_some_and(|k| compose::is_managed_postgres(self.ctx.eff, k));
-        for (kind, args) in compose_listings(&project) {
-            if kind != "container" && kind != "volume" {
+        let nexus_ps = CommandSpec::new(
+            "docker",
+            [
+                "ps",
+                "--all",
+                "--filter",
+                &format!("label=com.docker.compose.project={project}"),
+                "--filter",
+                "label=com.docker.compose.service=nexus",
+                "--format",
+                "{{.Names}}",
+            ],
+        )
+        .timeout(COMPOSE_LISTING_TIMEOUT);
+        let ps_out = self.run_read(&nexus_ps).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not inspect existing Compose nexus containers for project {project} before writing nexus.env: {}",
+                    e.message
+                ),
+            )
+        })?;
+        if ps_out.stdout.lines().any(|l| !l.trim().is_empty()) {
+            return Ok(true);
+        }
+        let vol_spec = CommandSpec::new("docker", ["volume", "ls", "--format", "{{.Name}}"])
+            .timeout(COMPOSE_LISTING_TIMEOUT);
+        let vol_out = self.run_read(&vol_spec).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not inspect existing Compose volumes for project {project} before writing nexus.env: {}",
+                    e.message
+                ),
+            )
+        })?;
+        let mut saw_pg_vol = false;
+        for line in vol_out.stdout.lines() {
+            let name = line.split('\t').next().unwrap_or("").trim();
+            if name.is_empty() {
                 continue;
             }
-            let spec = CommandSpec::new("docker", args).timeout(COMPOSE_LISTING_TIMEOUT);
-            let out = self.run_read(&spec).map_err(|e| {
-                BastionError::failure(
-                    "BST-6113",
-                    format!(
-                        "could not inspect existing Compose {kind}s for project {project} before writing nexus.env: {}",
-                        e.message
-                    ),
-                )
-            })?;
-            for line in out.stdout.lines() {
-                let name = line.split('\t').next().unwrap_or("").trim();
-                if name.is_empty() {
-                    continue;
-                }
-                if kind == "container" && name.contains("nexus") {
-                    return Ok(true);
-                }
-                if kind == "volume"
-                    && (name == nexus_vol || (nexus_uses_compose_pg && name == pg_vol))
-                {
-                    return Ok(true);
-                }
+            if name == nexus_vol {
+                return Ok(true);
+            }
+            if nexus_uses_compose_pg && name == pg_vol {
+                saw_pg_vol = true;
             }
         }
-        Ok(false)
+        if !saw_pg_vol {
+            return Ok(false);
+        }
+        let known_pg_without_nexus = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )?
+        .is_some_and(|r| {
+            r.compose_postgres_created
+                && r.nexus_key_fingerprint.is_none()
+                && r.nexus_storages.is_empty()
+        });
+        if !known_pg_without_nexus {
+            return Ok(true);
+        }
+        // If the project's managed PostgreSQL container is running, affirmatively confirm that
+        // the `nexus` database either does not exist or contains zero user tables (`postgres-init`
+        // creates the empty `nexus` database on every `postgres`-profile `up`).
+        let pg_ps = CommandSpec::new(
+            "docker",
+            [
+                "ps",
+                "--filter",
+                &format!("label=com.docker.compose.project={project}"),
+                "--filter",
+                "label=com.docker.compose.service=postgres",
+                "--filter",
+                "status=running",
+                "--format",
+                "{{.ID}}",
+            ],
+        )
+        .timeout(COMPOSE_LISTING_TIMEOUT);
+        let pg_ps_out = self.run_read(&pg_ps).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not inspect running Compose postgres container for project {project}: {}",
+                    e.message
+                ),
+            )
+        })?;
+        let Some(pg_cid) = pg_ps_out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        else {
+            return Ok(false);
+        };
+        let db_sql = format!(
+            "SELECT 1 FROM pg_database WHERE datname = '{}'",
+            compose::NEXUS_DB_NAME
+        );
+        let db_check = CommandSpec::new(
+            "docker",
+            [
+                "exec", pg_cid, "psql", "-X", "-U", "ferrum", "-d", "postgres", "-tAc", &db_sql,
+            ],
+        )
+        .timeout(COMPOSE_LISTING_TIMEOUT);
+        let db_out = self.run_read(&db_check).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not inspect Compose PostgreSQL databases for project {project} before initializing Nexus: {}",
+                    e.message
+                ),
+            )
+        })?;
+        if db_out.stdout.trim() != "1" {
+            return Ok(false);
+        }
+        let tbl_check = CommandSpec::new(
+            "docker",
+            [
+                "exec",
+                pg_cid,
+                "psql",
+                "-X",
+                "-U",
+                "ferrum",
+                "-d",
+                compose::NEXUS_DB_NAME,
+                "-tAc",
+                "SELECT 1 FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') LIMIT 1",
+            ],
+        )
+        .timeout(COMPOSE_LISTING_TIMEOUT);
+        let tbl_out = self.run_read(&tbl_check).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not inspect Compose PostgreSQL tables in database {} for project {project} before initializing Nexus: {}",
+                    compose::NEXUS_DB_NAME,
+                    e.message
+                ),
+            )
+        })?;
+        Ok(!tbl_out.stdout.trim().is_empty())
     }
 
     /// Verify incoming `BASTION_SECRET_NEXUS_SECRET_KEY` for a VM target against any retained
@@ -1667,6 +1878,9 @@ impl<'a> Executor<'a> {
             )?
         {
             rec.nexus_key_fingerprint = Some(fp);
+            if let Some(st) = non_k8s_nexus_storage_mode(eff, &tc.target) {
+                rec.add_nexus_storage(st);
+            }
             rec.save(self.ctx.state)?;
         }
         Ok(format!(
@@ -2598,27 +2812,10 @@ impl<'a> Executor<'a> {
             &tc.target.name,
         )?
         .and_then(|r| r.kubernetes);
-        // If this state directory already completed `k8s_secrets` + `ferrum-postgres` for managed
-        // PostgreSQL on this target (`postgres_pvc_uid` recorded alongside `postgresPassword`
-        // fingerprint or `ferrum-postgres-credentials` keys) and has NEVER recorded deployed Nexus
-        // Secrets (`ferrum-nexus-credentials` keys or `nexusSecretKey` fingerprint), carry the
-        // recorded PVC UID forward so `nexus_prior_use_in_cluster` can verify live cluster
-        // ownership, UID equality, and `BASTION_DATABASES` before allowing first-time Nexus key
-        // initialization.
-        let known_pg_without_nexus_pvc_uid = prev_k8s.as_ref().and_then(|k| {
-            let has_pg = k
-                .secret_fingerprints
-                .contains_key(secretplan::POSTGRES_PASSWORD)
-                || k.secret_keys.contains_key("ferrum-postgres-credentials");
-            let has_nexus = k.secret_keys.contains_key("ferrum-nexus-credentials")
-                || k.secret_fingerprints
-                    .contains_key(secretplan::NEXUS_SECRET_KEY);
-            if has_pg && !has_nexus {
-                k.postgres_pvc_uid.clone()
-            } else {
-                None
-            }
-        });
+        let known_pg_without_nexus_pvc_uid = known_pg_without_nexus_pvc_uid(prev_k8s.as_ref());
+        let recorded_ext_nexus_fp = prev_k8s
+            .as_ref()
+            .and_then(|k| k.external_nexus_key_fingerprint.clone());
         let (recorded_keys, recorded_fps): (
             BTreeMap<String, Vec<String>>,
             BTreeMap<String, String>,
@@ -2922,6 +3119,20 @@ impl<'a> Executor<'a> {
                     "restore the ferrum-nexus-credentials Secret matching the Nexus database, or delete the mismatched Secret to recover from the state directory that deployed this target",
                 ));
             }
+            if let Some(exp) = recorded_ext_nexus_fp.as_deref()
+                && exp != live_fp
+            {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "owned Secret {live_loc} holds a nexusSecretKey that does not match the previously deployed external key fingerprint recorded in the deployment record for target {}; refusing to accept the mismatched Secret or overwrite the recorded recovery fingerprint",
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "restore the ferrum-nexus-credentials Secret matching the Nexus database, or supply the original nexusSecretKey value",
+                ));
+            }
         }
         for (secret_name, k_name, gen_name, prev_deployed) in missing_entries {
             if prev_deployed && !found.contains_key(gen_name) {
@@ -2946,6 +3157,9 @@ impl<'a> Executor<'a> {
                                 fps.push(fp);
                             }
                             if let Some(fp) = recorded_fps.get(gen_name).map(String::as_str) {
+                                fps.push(fp);
+                            }
+                            if let Some(fp) = recorded_ext_nexus_fp.as_deref() {
                                 fps.push(fp);
                             }
                             fps
@@ -3481,6 +3695,7 @@ impl<'a> Executor<'a> {
                 "supply the existing nexusSecretKey value; rotating nexusSecretKey breaks decryption of existing Nexus settings",
             ));
         }
+        let known_pg_uid = known_pg_without_nexus_pvc_uid(prev_k8s.as_ref());
         let has_trusted_fp =
             marker_fp.is_some() || gen_record_fp.is_some() || ext_record_fp.is_some();
         let rec_deployed_secret_key = prev_k8s.as_ref().is_some_and(|k| {
@@ -3546,7 +3761,12 @@ impl<'a> Executor<'a> {
                     if live_fp != incoming_fp
                         && (has_trusted_fp
                             || rec_deployed_secret_key
-                            || self.nexus_prior_use_in_cluster(tc, ns, lay, None)?)
+                            || self.nexus_prior_use_in_cluster(
+                                tc,
+                                ns,
+                                lay,
+                                known_pg_uid.as_deref(),
+                            )?)
                     {
                         return Err(BastionError::failure(
                             "BST-6113",
@@ -3561,7 +3781,7 @@ impl<'a> Executor<'a> {
                     }
                 } else if !has_trusted_fp
                     && (rec_deployed_secret_key
-                        || self.nexus_prior_use_in_cluster(tc, ns, lay, None)?)
+                        || self.nexus_prior_use_in_cluster(tc, ns, lay, known_pg_uid.as_deref())?)
                 {
                     return Err(BastionError::failure(
                         "BST-6113",
@@ -3577,7 +3797,7 @@ impl<'a> Executor<'a> {
             LiveOwner::Absent => {
                 if !has_trusted_fp
                     && (rec_deployed_secret_key
-                        || self.nexus_prior_use_in_cluster(tc, ns, lay, None)?)
+                        || self.nexus_prior_use_in_cluster(tc, ns, lay, known_pg_uid.as_deref())?)
                 {
                     return Err(BastionError::failure(
                         "BST-6113",
@@ -3590,6 +3810,172 @@ impl<'a> Executor<'a> {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// When switching Nexus credentials to a customer-managed (`kubernetes:`) Secret, verify its
+    /// `secret-key` against any established target-bound fingerprints (`ferrum-nexus-key-marker`,
+    /// `DeploymentRecord`, and live owned `ferrum-nexus-credentials` when migrating away from it)
+    /// BEFORE upgrading Nexus. Fails closed with `BST-6113` if `secret-key` is unreadable,
+    /// missing, malformed, or disagrees with any established fingerprint.
+    fn verify_adopted_nexus_secret_key(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        secret_name: &str,
+    ) -> Result<()> {
+        let mut expected_fps: Vec<String> = Vec::new();
+        if let Some(fp) = self.nexus_key_marker_fingerprint(tc, ns)? {
+            expected_fps.push(fp);
+        }
+        if let Some(prev_k8s) = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )?
+        .and_then(|r| r.kubernetes)
+        {
+            if let Some(fp) = prev_k8s
+                .secret_fingerprints
+                .get(secretplan::NEXUS_SECRET_KEY)
+            {
+                expected_fps.push(fp.clone());
+            }
+            if let Some(fp) = prev_k8s.external_nexus_key_fingerprint {
+                expected_fps.push(fp);
+            }
+        }
+        if secret_name != "ferrum-nexus-credentials"
+            && matches!(
+                self.live_owner(tc, "secret", "ferrum-nexus-credentials")?,
+                LiveOwner::Ours
+            )
+        {
+            let spec = tc
+                .kubectl(&[
+                    "get",
+                    "secret",
+                    "ferrum-nexus-credentials",
+                    "-o",
+                    "jsonpath={.data.secret-key}",
+                ])
+                .sensitive();
+            let out = self.probe(&spec)?;
+            if out.timed_out || !out.success() {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "could not read owned Secret {ns}/ferrum-nexus-credentials before switching to adopted Secret {ns}/{secret_name}: {}",
+                        self.redactor.redact(out.stderr.trim())
+                    ),
+                ));
+            }
+            let raw_b64 = out.stdout.trim();
+            if !raw_b64.is_empty() {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(raw_b64)
+                    .map_err(|_| {
+                        BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "owned Secret {ns}/ferrum-nexus-credentials/secret-key is not valid base64; refusing to switch to adopted Secret {ns}/{secret_name}"
+                            ),
+                        )
+                    })?;
+                let live_key = String::from_utf8(bytes).map_err(|_| {
+                    BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "owned Secret {ns}/ferrum-nexus-credentials/secret-key is not valid UTF-8; refusing to switch to adopted Secret {ns}/{secret_name}"
+                        ),
+                    )
+                })?;
+                if !live_key.is_empty() {
+                    let sv = SecretValue::new(live_key);
+                    self.redactor.add_secret(&sv);
+                    expected_fps.push(format!(
+                        "sha256:{}",
+                        crate::util::sha256_hex(sv.expose().as_bytes())
+                    ));
+                }
+            }
+        }
+        if expected_fps.is_empty() {
+            return Ok(());
+        }
+        let spec = tc
+            .kubectl(&[
+                "get",
+                "secret",
+                secret_name,
+                "-o",
+                "jsonpath={.data.secret-key}",
+            ])
+            .sensitive();
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read secret-key from adopted Secret {ns}/{secret_name} to verify it against the previously bound Nexus master encryption key: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let raw_b64 = out.stdout.trim();
+        if raw_b64.is_empty() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "adopted Secret {ns}/{secret_name} is missing secret-key; refusing to switch Nexus away from its previously bound master encryption key"
+                ),
+            )
+            .with_hint(
+                "populate secret-key in the adopted Secret with the original NEXUS_SECRET_KEY value",
+            ));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .map_err(|_| {
+                BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "adopted Secret {ns}/{secret_name}/secret-key is not valid base64; refusing to switch Nexus credentials"
+                    ),
+                )
+            })?;
+        let adopted_key = String::from_utf8(bytes).map_err(|_| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "adopted Secret {ns}/{secret_name}/secret-key is not valid UTF-8; refusing to switch Nexus credentials"
+                ),
+            )
+        })?;
+        if adopted_key.is_empty() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "adopted Secret {ns}/{secret_name}/secret-key is empty; refusing to switch Nexus credentials"
+                ),
+            ));
+        }
+        let sv = SecretValue::new(adopted_key);
+        self.redactor.add_secret(&sv);
+        let adopted_fp = format!("sha256:{}", crate::util::sha256_hex(sv.expose().as_bytes()));
+        if expected_fps.iter().any(|exp| exp != &adopted_fp) {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to switch Nexus to adopted Secret {ns}/{secret_name}: its secret-key does not match the previously bound Nexus master encryption key for target {}",
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "populate the adopted Secret's secret-key with the original NEXUS_SECRET_KEY value; replacing it breaks decryption of existing Nexus settings",
+            ));
         }
         Ok(())
     }
@@ -4245,6 +4631,9 @@ impl<'a> Executor<'a> {
                                 s.name
                             ),
                         ));
+                    }
+                    if s.name == "ferrum-nexus-credentials" {
+                        self.verify_adopted_nexus_secret_key(tc, ns, n)?;
                     }
                     record(false, n);
                 }
