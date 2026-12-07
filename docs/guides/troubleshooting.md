@@ -459,6 +459,13 @@ would reach the first. To move a target:
 If the old deployment no longer exists (removed by hand, or a kube context only renamed), remove
 the record file the hint names, then deploy.
 
+A destroy without `--delete-data` keeps the target's data (Compose volumes, PersistentVolumeClaims
+and a namespace Bastion created, VM data directories) and keeps its record, which then says
+`holds data that destroy run ... kept`. Deploying under other names would leave that data with
+nothing that tracks it. Run `destroy --delete-data` with the stack as it was deployed to remove
+the data, then deploy the new names; or, to keep the data where it is without Bastion tracking
+it, remove the record file.
+
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and
@@ -491,8 +498,10 @@ The same code refuses:
 - a destroy of the whole environment while the state directory holds a deployment of a target
   the stack no longer has: destroy that target with the stack as it was, or pass `--target` for
   the others. If that deployment is gone, remove its record and its deployed directory. A target
-  that a destroy (targeted or not) removed without a failed action leaves neither behind, so
-  retiring a target is: `destroy --target <name>`, then remove it from the stack.
+  that a destroy (targeted or not) removed without a failed action leaves no deployed directory,
+  and with `--delete-data` no record, so retiring a target is: `destroy --target <name>
+  --delete-data`, then remove it from the stack. Without `--delete-data` its record stays for the
+  data it kept, and this check names the target until that data is removed (or its record is).
 
 ### `deployment record ... cannot be read` (BST-5013, exit 1)
 

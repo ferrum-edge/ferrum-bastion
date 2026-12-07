@@ -1124,8 +1124,27 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
         let infra_moved = mode != Mode::Deploy
             && infra(&record.identity).is_some()
             && infra(&record.identity) != infra(&current);
-        if app_moved || infra_moved {
-            return Err(BastionError::policy(
+        if !(app_moved || infra_moved) {
+            continue;
+        }
+        let file = p.state.deployment_record_file(stack, env, &t.name);
+        let e = match &record.data_kept_by {
+            Some(d) => BastionError::policy(
+                "BST-5207",
+                format!(
+                    "target {} holds data that destroy run {d} kept at {}, but the stack now names {}: {} would start a new deployment beside that data and leave it with nothing that tracks it; nothing was changed",
+                    t.name,
+                    show_identity(&record.identity),
+                    show_identity(&current),
+                    mode.name()
+                ),
+            )
+            .with_hint(format!(
+                "remove the kept data first (destroy --delete-data with the stack as it was deployed), then {} the new names; to leave that data in place untracked, remove {}",
+                mode.name(),
+                file.display()
+            )),
+            None => BastionError::policy(
                 "BST-5207",
                 format!(
                     "target {} runs at {} (run {}), but the stack now names {}: {} would start a second deployment and leave the first running with nothing that tracks it; nothing was changed",
@@ -1139,11 +1158,10 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
             .with_hint(format!(
                 "destroy the target first with the stack as it was deployed, then {} the new names; if that deployment no longer exists, remove {}",
                 mode.name(),
-                p.state
-                    .deployment_record_file(stack, env, &t.name)
-                    .display()
-            )));
-        }
+                file.display()
+            )),
+        };
+        return Err(e);
     }
     Ok(())
 }
@@ -1327,6 +1345,13 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
         let t = &tc.target;
         let mut entry =
             json!({"name": t.name, "type": t.kind.as_str(), "deployed": tc.dir.is_dir()});
+        // Data a destroy without --delete-data kept (the application itself is gone).
+        if !tc.dir.is_dir()
+            && let Ok(Some(r)) = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)
+            && let Some(d) = r.data_kept_by
+        {
+            entry["dataKeptBy"] = json!(d);
+        }
         if tc.dir.is_dir() {
             match t.kind {
                 TargetType::Compose => {
@@ -1859,11 +1884,15 @@ fn cmd_destroy(
     // whose render a later, failed deployment wrote for other names than its deployment record
     // (the stack names the recorded ones: checked above). Otherwise the directory is what was
     // deployed, and is kept as it is.
+    let mut rendered_here: Vec<String> = Vec::new();
     for t in s.selected(&p.eff) {
         let dir = root.join(&t.name);
         let stale = dir.is_dir()
             && state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?.is_some()
             && render::recorded_identity(&dir) != Some(render::identity(&p.eff, t));
+        if !dir.is_dir() {
+            rendered_here.push(t.name.clone());
+        }
         if !dir.is_dir() || stale {
             render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
         }
@@ -1921,26 +1950,34 @@ fn cmd_destroy(
         .collect();
     let names: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
     state::append_history(&p.state, &stack, &env, &state::history_entry(&run, &names))?;
-    if failed == 0 && s.g().targets.is_empty() {
-        let _ = std::fs::remove_dir_all(&root);
-    }
-    // A target this destroy removed without a failure no longer runs what its record names or
-    // what its deployed render holds: both go, so a later destroy, status, drift or diff never
-    // takes the render for a running deployment (a whole-environment destroy would otherwise
-    // refuse it as a target the stack no longer has, BST-5206).
-    for name in &names {
-        if !actions
+    // A target this destroy removed without a failure no longer runs what its deployed render
+    // holds: the render goes, so a later destroy, status, drift or diff never takes it for a
+    // running deployment (a whole-environment destroy would otherwise refuse it as a target the
+    // stack no longer has, BST-5206). Its record goes with `--delete-data`; without it the
+    // record stays, marked as describing the data this destroy kept, which a later
+    // `destroy --delete-data` finds through it.
+    for tc in &tcs {
+        let name = tc.target.name.as_str();
+        if actions
             .iter()
-            .any(|a| a["target"] == name.as_str() && a["status"] == "failed")
+            .any(|a| a["target"] == name && a["status"] == "failed")
         {
+            continue;
+        }
+        if delete_data {
             let f = p.state.deployment_record_file(&stack, &env, name);
             match std::fs::remove_file(&f) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(BastionError::io(f.display(), e)),
             }
-            remove_deployed_render(&root.join(name))?;
+        } else {
+            record_kept_data(&ex, &p, &run, tc, rendered_here.iter().any(|n| n == name))?;
         }
+        remove_deployed_render(&tc.dir)?;
+    }
+    if failed == 0 && s.g().targets.is_empty() {
+        let _ = std::fs::remove_dir_all(&root);
     }
     // An environment none of whose targets keeps a render.
     let _ = std::fs::remove_dir(&root);
@@ -1959,6 +1996,37 @@ fn cmd_destroy(
         human,
         exit,
     ))
+}
+
+/// After a destroy without `--delete-data` removed the application of `tc`: its record stays,
+/// marked as the data this destroy kept, so the later `destroy --delete-data` that removes the
+/// data still finds what held it (the releases of the PersistentVolumeClaims, a namespace
+/// Bastion created), whatever the stack names by then. A target without a record (no
+/// deployment of it succeeded) gets one from its deployed render, which is what the failed
+/// attempt deployed and is about to go; unless this destroy rendered the target itself
+/// (nothing was deployed from this state directory).
+fn record_kept_data(
+    ex: &Executor,
+    p: &Prepared,
+    run: &RunRecord,
+    tc: &TargetCtx,
+    rendered_here: bool,
+) -> Result<()> {
+    let t = &tc.target;
+    let (stack, env) = (run.stack.as_str(), run.environment.as_str());
+    let mut record = match state::DeploymentRecord::load(&p.state, stack, env, &t.name)? {
+        Some(r) => r,
+        None if rendered_here => return Ok(()),
+        None => {
+            let identity =
+                render::recorded_identity(&tc.dir).unwrap_or_else(|| render::identity(&p.eff, t));
+            let mut r = state::DeploymentRecord::new(run, &t.name, identity);
+            r.kubernetes = kubernetes_record(ex, tc)?;
+            r
+        }
+    };
+    record.data_kept_by = Some(run.run_id.clone());
+    record.save(&p.state)
 }
 
 /// Remove the deployed render of a destroyed target (absent already: nothing to do).
@@ -2004,13 +2072,16 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
         // target succeeded), the render of the last attempt.
         let (recorded, source) = match state::DeploymentRecord::load(&p.state, stack, env, &t.name)?
         {
-            Some(r) => (
-                r.identity,
-                format!(
-                    "the record of its last successful deployment, run {}",
-                    r.run_id
-                ),
-            ),
+            Some(r) => {
+                let source = match &r.data_kept_by {
+                    Some(d) => format!("the record of the data destroy run {d} kept"),
+                    None => format!(
+                        "the record of its last successful deployment, run {}",
+                        r.run_id
+                    ),
+                };
+                (r.identity, source)
+            }
             None if dir.is_dir() => match render::recorded_identity(&dir) {
                 Some(i) => (i, "the render of its last deployment attempt".to_string()),
                 None => {
@@ -2065,12 +2136,12 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
             return Err(BastionError::policy(
                 "BST-5206",
                 format!(
-                    "{stack}/{env} has a deployment of {} that the stack no longer has: destroying the environment would remove its record and leave the deployment running; nothing was removed",
+                    "{stack}/{env} has a deployment (or data a destroy kept) of {} that the stack no longer has: destroying the environment would leave it with nothing that tracks it; nothing was removed",
                     gone.join(", ")
                 ),
             )
             .with_hint(format!(
-                "destroy them first with the stack as it was deployed, or pass --target for the targets the stack still has; if they no longer exist, remove their records under {} and their directories under {}",
+                "destroy them first with the stack as it was deployed (with --delete-data to remove kept data), or pass --target for the targets the stack still has; if they no longer exist, remove their records under {} and their directories under {}",
                 p.state.deployments_dir(stack, env).display(),
                 root.display()
             )));
@@ -2080,8 +2151,9 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
 }
 
 /// Something must have been deployed from this state directory for a destroy to report
-/// anything but failure: a deployed render of a selected target, or a deployment (`deploy`,
-/// `apply` or `provision`, succeeded or partial) in the history (BST-7002, nothing removed).
+/// anything but failure: a deployed render or a deployment record (data an earlier destroy
+/// kept included) of a selected target, or a deployment (`deploy`, `apply` or `provision`,
+/// succeeded or partial) in the history (BST-7002, nothing removed).
 /// Managed infrastructure in a remote state backend is the exception: it is destroyed from any
 /// state directory (a fresh CI runner tearing down what another one provisioned), because the
 /// destroy plan's owner check (BST-5204, BST-5205) establishes that the state is this stack
@@ -2092,7 +2164,11 @@ fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
     let (stack, env) = (ctx.stack(), ctx.env());
     let root = p.state.deployed_dir(stack, env);
     let selected = s.selected(&p.eff);
-    if !selected.iter().any(|t| root.join(&t.name).is_dir()) {
+    let recorded = state::recorded_targets(&p.state, stack, env)?;
+    if !selected
+        .iter()
+        .any(|t| root.join(&t.name).is_dir() || recorded.contains(&t.name))
+    {
         let deployed = state::read_history(&p.state, stack, env)?.iter().any(|e| {
             matches!(
                 e.get("command").and_then(Value::as_str),
