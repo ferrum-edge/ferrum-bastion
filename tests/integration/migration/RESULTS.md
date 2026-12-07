@@ -61,7 +61,12 @@ normalization, GitLab Deployments API freshness and Terraform plan fixes): **exi
 (round-11 `--accept-vm-host-id` adoption, pre-mutation `identify.yml` and `bastion_allowed_hosts`
 guards, inline VM teardown/retire hardening, absent-Secret `BST-6113`, `backend.tf`-hashed
 `infra-destroy-apply`, Compose `renderDigest` state-dir normalization, and GitLab executed-status
-filtering): **exit 0, 41 PASS, `failures: 0`**, 28 s.
+filtering): **exit 0, 41 PASS, `failures: 0`**, 28 s. Re-run 2026-12-07T13:27Z with the release
+build of commit `11f3b72` (round-12 safe `--accept-vm-host-id` persistence, guarded `remove.yml`
+refresh and strict external-inventory destroy pinning, fresh-runner Nexus prior-use `BST-6113` and
+data-keeping `ferrum-nexus-credentials` retention, effective `backend.tf` local-state check,
+space-safe plan normalization, and GitLab `started_at` filtering): **exit 0, 41 PASS,
+`failures: 0`**, 28 s.
 
 ## Cases
 
