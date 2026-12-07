@@ -76,7 +76,13 @@ backend paths, and stack-dir-resolved `kubernetes.kubeconfig`): **exit 0, 41 PAS
 backfill and missing-key cluster probes, `--delete-data` preservation on PVC delete failure or
 referenced external Nexus DB, managed-DB URL fallback preservation, rendered Kubernetes `README.md`
 `--kubeconfig`, and portable parent-relative `kubeconfig` in `plan`): **exit 0, 41 PASS,
-`failures: 0`**, 32 s.
+`failures: 0`**, 32 s. Re-run 2026-12-07T15:20Z with the release build of commit `4983594`
+(round-15 `nexusStorage` persistence across dropped Nexus, non-blocking referenced-DB keep on
+managed database blueprints, target-bound local key recovery via marker SHA-256 fingerprint and
+per-target `DeploymentRecord`, post-delete unowned PVC verification, primary Postgres Secret
+non-empty password check, `vmHostsRetired` preserved across `provision`, standalone Kubernetes
+`uninstall.sh`, portable parent-relative VM inventory paths, and GitLab token header file): **exit
+0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
