@@ -84,6 +84,11 @@ backend.
   - an explicit deny of admin ports and SSH (priority 1000), which beats `default-allow-*` rules.
 - Updates create a new instance template, and the MIG replaces instances proactively (surge
   equal to the zone count, zero unavailable).
+- The optional Cloud DNS record (`terraform/modules/gcp/dns`, in an **existing** managed zone) is
+  a `google_dns_record_set`, which is authoritative for its name and type: an A record set named
+  `dns_record_name` that already exists is replaced on apply, and destroy deletes it. Bastion does
+  not check the zone first, so the blueprint refuses `dns_managed_zone` without
+  `dns_record_replaces_existing = true`. Bastion never creates or modifies the zone itself.
 
 ## Cloud SQL (gcp-cloudsql-postgres)
 

@@ -18,6 +18,17 @@ variable "record_name" {
   }
 }
 
+variable "replaces_existing" {
+  description = "Acknowledges that an existing A record set named record_name in the zone is replaced on apply and deleted on destroy (google_dns_record_set is authoritative). Must be true."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = var.replaces_existing
+    error_message = "replaces_existing must be true: google_dns_record_set replaces an existing A record set named record_name on apply and deletes it on destroy. Use a name nothing else serves, or one this stack may take over."
+  }
+}
+
 variable "addresses" {
   description = "IPv4 addresses for the A record (the load balancer address)."
   type        = list(string)
