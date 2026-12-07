@@ -66,7 +66,12 @@ build of commit `11f3b72` (round-12 safe `--accept-vm-host-id` persistence, guar
 refresh and strict external-inventory destroy pinning, fresh-runner Nexus prior-use `BST-6113` and
 data-keeping `ferrum-nexus-credentials` retention, effective `backend.tf` local-state check,
 space-safe plan normalization, and GitLab `started_at` filtering): **exit 0, 41 PASS,
-`failures: 0`**, 28 s.
+`failures: 0`**, 28 s. Re-run 2026-12-07T13:57Z with the release build of commit `1142c82`
+(round-13 real `--state-dir` Nexus build-record lookup in `plan`, data-keeping
+`ferrum-postgres-credentials` and `ferrum-nexus-key-marker` retention, authoritative last-host
+retirement, `site.yml` full-host coverage, legacy Ansible `roles/` refresh, interpolated local
+backend paths, and stack-dir-resolved `kubernetes.kubeconfig`): **exit 0, 41 PASS,
+`failures: 0`**, 27 s.
 
 ## Cases
 
