@@ -2188,3 +2188,89 @@ fn build_nexus_never_prompts_for_git_credentials() {
         Some("0")
     );
 }
+
+#[test]
+fn diff_compares_a_fresh_render_with_the_last_deployment() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let (code, doc) = f.json(&FakeRunner::new(), &["diff", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "DiffReport");
+    assert_eq!(doc["targets"][0]["deployed"], false, "{doc:#}");
+
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["diff", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["hasChanges"], false, "{doc:#}");
+    assert!(
+        fake.calls().is_empty(),
+        "diff runs no tool: {:#?}",
+        fake.lines()
+    );
+
+    // A deployed file that no longer matches the render is named, with a unified diff.
+    let compose = f.state().join("deployed/demo/dev/local/compose.yaml");
+    let mut text = std::fs::read_to_string(&compose).unwrap();
+    text.push_str("# edited after the deployment\n");
+    std::fs::write(&compose, text).unwrap();
+    let (code, doc) = f.json(&FakeRunner::new(), &["diff", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["hasChanges"], true, "{doc:#}");
+    assert_eq!(
+        doc["targets"][0]["changed"],
+        json!(["compose.yaml"]),
+        "{doc:#}"
+    );
+    let d = doc["targets"][0]["diff"].as_str().unwrap();
+    assert!(d.contains("-# edited after the deployment"), "{d}");
+}
+
+#[test]
+fn doctor_compares_tool_versions_with_the_catalog_minimums() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let row = |doc: &Value, tool: &str| -> Value {
+        doc["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tool"] == tool)
+            .cloned()
+            .unwrap()
+    };
+    // A Docker Engine below the catalog minimum (25.0) fails a stack with a Compose target.
+    let fake = FakeRunner::new();
+    fake.ok(&["docker", "version", "--format"], "24.0.9\n");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    assert_eq!(doc["kind"], "DoctorReport");
+    let docker = row(&doc, "docker");
+    assert_eq!(docker["version"], "24.0.9", "{doc:#}");
+    assert_eq!(docker["minimum"], "25.0", "{doc:#}");
+    assert_eq!(docker["required"], true, "{doc:#}");
+    assert_eq!(docker["ok"], false, "{doc:#}");
+    // An Engine at or above the minimum passes; helm is not required by this stack.
+    let fake = FakeRunner::new();
+    fake.ok(&["docker", "version", "--format"], "29.5.2\n");
+    fake.missing("helm");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(row(&doc, "docker")["ok"], true, "{doc:#}");
+    let helm = row(&doc, "helm");
+    assert_eq!(helm["found"], false, "{doc:#}");
+    assert_eq!(helm["required"], false, "{doc:#}");
+    assert_eq!(doc["compose"], "docker compose", "{doc:#}");
+    // An unreachable Engine (`docker version` fails) is not usable.
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["docker", "version", "--format"],
+        1,
+        "Cannot connect to the Docker daemon",
+    );
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    assert_eq!(row(&doc, "docker")["ok"], false, "{doc:#}");
+}

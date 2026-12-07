@@ -22,6 +22,11 @@ All notable changes to this project are documented here. The format follows
   `ferrum-bastion destroy`. Covered by tests/integration/migration case J.
 - CLI end-to-end tests against real Docker Compose (`make e2e-cli-compose`) and a throwaway kind cluster
   (`make e2e-cli-kind`): deploy, verify, idempotency, drift, secret-leak scan, HTTP/3 (QUIC) and destroy.
+  Their results files record the Bastion commit (with `+local changes` when the tree differed from
+  it) and the suite release and lock digest of the stack under test. The kind test also runs
+  `lock --check` and `status`.
+- CLI tests for `diff` (a fresh render against the last deployed render) and `doctor` (tool versions
+  against the catalog minimums, an unreachable Docker Engine).
 
 ### Changed
 

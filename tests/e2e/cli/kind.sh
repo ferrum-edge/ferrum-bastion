@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Real end-to-end test of the ferrum-bastion CLI against a throwaway kind cluster. Every change to
 # the cluster goes through the CLI (deploy, destroy); kubectl is used only to observe. Scenarios:
-#   1. validate, lock, plan; deploy Edge (database mode, admin TLS generated, HTTP/3 + generated
-#      frontend TLS), Foundry (static auth, evaluation), Nexus (catalog-pinned build) and the
-#      evaluation PostgreSQL into namespace `ferrum`; every pod Ready; verify ok
+#   1. validate, lock, lock --check, plan; deploy Edge (database mode, admin TLS generated, HTTP/3 +
+#      generated frontend TLS), Foundry (static auth, evaluation), Nexus (catalog-pinned build) and
+#      the evaluation PostgreSQL into namespace `ferrum`; every pod Ready; verify ok; status lists
+#      every Helm release as deployed
 #   2. in-cluster checks: Edge Service publishes TCP+UDP 443 == FERRUM_PROXY_HTTPS_PORT; a QUIC
 #      datagram to the Service UDP port gets a Version Negotiation reply listing v1; Edge admin API
 #      answers over TLS verified with the generated CA
@@ -195,6 +196,7 @@ log "scenario 1: deploy"
 t0="$(now)"
 run validate 0 validate
 run lock 0 lock
+run lock-check 0 lock --check
 run plan 0 plan --env dev -o json
 [ "$(json_get "$WORK/out/plan.out" 'd["kind"]')" = Plan ] || die "plan kind"
 lock_digest="$(grep -m1 '^  suite:' "$WORK/stack/ferrum-stack.yaml" | awk '{print $2}' | tr -d '"') / \`$(json_get "$WORK/out/plan.out" 'd["lockDigest"]')\`"
@@ -206,9 +208,13 @@ releases="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q | s
 run verify 0 verify --env dev -o json
 [ "$(json_get "$WORK/out/verify.out" 'd["ok"]')" = True ] || die "verify not ok"
 checks="$(json_get "$WORK/out/verify.out" '"; ".join(c["name"] + "=" + ("skipped" if c.get("skipped") else "ok" if c["ok"] else "FAIL") for c in d["checks"])')"
+run status 0 status --env dev -o json
+status_releases="$(json_get "$WORK/out/status.out" '" ".join(sorted(r["name"] + "=" + r["status"] for t in d["targets"] for r in t.get("releases", [])))')"
+[ "$(json_get "$WORK/out/status.out" '" ".join(sorted(r["name"] for t in d["targets"] for r in t.get("releases", []) if r["status"] == "deployed"))') " = "$releases" ] \
+  || die "status does not list every release as deployed: $status_releases (helm: $releases)"
 t1="$(now)"
 record 1 "deploy through the CLI (Edge database + admin TLS + HTTP/3, Foundry, Nexus, PostgreSQL)" PASS "$(elapsed "$t0" "$t1")" \
-  "cluster + image import ${t_cluster}s (not included); validate; lock; plan -o json; deploy exit 0; all pods Ready; releases: $releases; verify ok: $checks"
+  "cluster + image import ${t_cluster}s (not included); validate; lock; lock --check; plan -o json; deploy exit 0; all pods Ready; releases: $releases; verify ok: $checks; status: $status_releases"
 
 log "scenario 2: in-cluster HTTP/3 and admin TLS"
 t0="$(now)"
