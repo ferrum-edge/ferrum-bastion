@@ -65,6 +65,11 @@ variables {
   }
   admin_ssh_public_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC9ETMDEkKHSLLrWhW4Mbrj7ZRDHVhQAxY5C3s0bTVwj/sXPXf9eAZSnq5+LwJXoykP9mNlBXoNwApqB6KeFH2ZjEpzqm9c9AQvGuLe1DAUsNn/lffCyWif7Gb2H/YC3Vw8oVgOA4l0dISPryHDf0wrtsWkG+aBcNuJIOz++UsYPaPsYb6vywUFSfaXP0+jtPeKTxpC/4jIuti1BBZKTgPF0+w0owX7NvlA69/ES5HdOWCfeiKxTTJdwB+fT0bB1XAQzmCbBLngKHBLao3e1/UuqUTC5vA5WTHr1fqBF5U5iuwA8UP9tG4u91HDUv1Dk2nFrSZAQq6ifEi9w/bcH4eB ferrum-bastion-test-only" # test-only key; private half discarded
   proxy_ingress_cidrs  = ["0.0.0.0/0"]
+  # Frontend TLS for the HTTPS listener (enable_https_listener defaults to true).
+  edge_env = {
+    FERRUM_FRONTEND_TLS_CERT_PATH = "/etc/ferrum/tls/edge.crt"
+    FERRUM_FRONTEND_TLS_KEY_PATH  = "/etc/ferrum/tls/edge.key"
+  }
   tags = {
     "managed-by"          = "ferrum-bastion"
     "bastion-stack"       = "demo"
@@ -86,12 +91,12 @@ run "defaults_are_closed" {
   }
 
   assert {
-    condition     = azurerm_lb_rule.http.protocol == "Tcp" && azurerm_lb_rule.https.protocol == "Tcp" && azurerm_lb_rule.https.frontend_port == 443 && azurerm_lb_rule.https.backend_port == 443
+    condition     = azurerm_lb_rule.http[0].protocol == "Tcp" && azurerm_lb_rule.https[0].protocol == "Tcp" && azurerm_lb_rule.https[0].frontend_port == 443 && azurerm_lb_rule.https[0].backend_port == 443
     error_message = "TCP 80/443 rules must exist without port translation"
   }
 
   assert {
-    condition     = !azurerm_lb_rule.http.floating_ip_enabled && !azurerm_lb_rule.https.floating_ip_enabled
+    condition     = !azurerm_lb_rule.http[0].floating_ip_enabled && !azurerm_lb_rule.https[0].floating_ip_enabled
     error_message = "floating IP must be off"
   }
 
@@ -177,6 +182,7 @@ run "http3_opens_udp_only_when_enabled" {
 
   variables {
     enable_http3 = true
+    edge_env     = {}
     key_vault_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-ferrum-test"
     edge_secrets = {
       FERRUM_FRONTEND_TLS_CERT_SOURCE = "edge-tls-cert"
@@ -214,6 +220,126 @@ run "http3_without_tls_is_refused" {
 
   variables {
     enable_http3 = true
+    edge_env     = {}
+  }
+
+  expect_failures = [azurerm_linux_virtual_machine_scale_set.edge]
+}
+
+# ---- listener toggles: only enabled listeners get LB rules, NSG ports and endpoints ----------
+
+run "both_listeners_are_wired_by_default" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  assert {
+    condition     = length(azurerm_lb_rule.http) == 1 && length(azurerm_lb_rule.https) == 1 && toset(azurerm_network_security_rule.proxy_tcp[0].destination_port_ranges) == toset(["80", "443"]) && azurerm_lb_probe.proxy.port == 80
+    error_message = "defaults: TCP 80 and 443 LB rules and NSG ports, probe on 80"
+  }
+
+  assert {
+    condition     = [for e in output.gateway_endpoints : e.name] == ["http", "https"]
+    error_message = "defaults: http and https endpoints"
+  }
+}
+
+run "https_listener_without_tls_is_refused" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  variables {
+    edge_env = {}
+  }
+
+  expect_failures = [azurerm_linux_virtual_machine_scale_set.edge]
+}
+
+run "http_only_has_no_https_rules_or_endpoint" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  variables {
+    enable_https_listener = false
+    edge_env              = {}
+  }
+
+  assert {
+    condition     = length(azurerm_lb_rule.http) == 1 && length(azurerm_lb_rule.https) == 0 && length(azurerm_lb_rule.http3) == 0 && toset(azurerm_network_security_rule.proxy_tcp[0].destination_port_ranges) == toset(["80"]) && azurerm_lb_probe.proxy.port == 80
+    error_message = "HTTP only: one TCP 80 LB rule and NSG port, no HTTPS/UDP rules"
+  }
+
+  assert {
+    condition     = [for e in output.gateway_endpoints : "${e.name} ${e.address}:${e.port}/${e.protocol}"] == ["http 203.0.113.10:80/TCP"]
+    error_message = "HTTP only: the https endpoint must not be published"
+  }
+
+  assert {
+    condition     = strcontains(base64decode(one([for f in yamldecode(module.cloud_init.user_data).write_files : f.content if f.path == "/etc/ferrum/ferrum-edge.env"])), "FERRUM_PROXY_HTTPS_PORT=\"0\"")
+    error_message = "HTTP only: the Edge HTTPS listener must be off (port 0)"
+  }
+}
+
+run "https_only_has_no_http_rules_or_endpoint" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  variables {
+    enable_http_listener = false
+  }
+
+  assert {
+    condition     = length(azurerm_lb_rule.http) == 0 && length(azurerm_lb_rule.https) == 1 && toset(azurerm_network_security_rule.proxy_tcp[0].destination_port_ranges) == toset(["443"]) && azurerm_lb_probe.proxy.port == 443
+    error_message = "HTTPS only: one TCP 443 LB rule and NSG port, probe on 443"
+  }
+
+  assert {
+    condition     = [for e in output.gateway_endpoints : e.name] == ["https"]
+    error_message = "HTTPS only: the http endpoint must not be published"
+  }
+
+  assert {
+    condition     = strcontains(base64decode(one([for f in yamldecode(module.cloud_init.user_data).write_files : f.content if f.path == "/etc/ferrum/ferrum-edge.env"])), "FERRUM_PROXY_HTTP_PORT=\"0\"") && strcontains(base64decode(data.cloudinit_config.edge.rendered), "net.ipv4.ip_unprivileged_port_start=443")
+    error_message = "HTTPS only: the Edge HTTP listener must be off (port 0) and the low-port floor follows 443"
+  }
+}
+
+run "no_listener_is_refused" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  variables {
+    enable_http_listener  = false
+    enable_https_listener = false
+  }
+
+  expect_failures = [azurerm_linux_virtual_machine_scale_set.edge]
+}
+
+run "http3_without_https_listener_is_refused" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  variables {
+    enable_http3          = true
+    enable_https_listener = false
   }
 
   expect_failures = [azurerm_linux_virtual_machine_scale_set.edge]
@@ -341,6 +467,20 @@ run "admin_catch_all_is_rejected" {
 
   variables {
     admin_ingress_cidrs = ["0.0.0.0/0"]
+  }
+
+  expect_failures = [var.admin_ingress_cidrs]
+}
+
+run "rejects_admin_cidrs_wider_than_slash_8_or_slash_32" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/azure/edge-vmss-fleet"
+  }
+
+  variables {
+    admin_ingress_cidrs = ["10.0.0.0/24", "2001:db8::/16"]
   }
 
   expect_failures = [var.admin_ingress_cidrs]

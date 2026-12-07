@@ -45,4 +45,5 @@ spec:
               admin_ssh_public_key: "@SSH_PUBLIC_KEY@"
               load_balancer_type: public
               proxy_ingress_cidrs: ["@CLIENT_CIDR@"]
+              enable_https_listener: false
               mode: file

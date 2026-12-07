@@ -36,4 +36,5 @@ spec:
               machine_type: e2-small
               target_size: 1
               proxy_ingress_cidrs: ["@CLIENT_CIDR@"]
+              enable_https_listener: false
               mode: file

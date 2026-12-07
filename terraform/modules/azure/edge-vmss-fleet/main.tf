@@ -36,8 +36,9 @@ locals {
   edge_env = merge(
     var.edge_env,
     {
-      FERRUM_PROXY_HTTP_PORT  = tostring(var.http_port)
-      FERRUM_PROXY_HTTPS_PORT = tostring(var.https_port)
+      # Port 0 disables a listener (docs/configuration.md:12-13).
+      FERRUM_PROXY_HTTP_PORT  = var.enable_http_listener ? tostring(var.http_port) : "0"
+      FERRUM_PROXY_HTTPS_PORT = var.enable_https_listener ? tostring(var.https_port) : "0"
     },
     local.admin_exposed ? {
       FERRUM_ADMIN_BIND_ADDRESS  = "0.0.0.0"
@@ -56,8 +57,15 @@ locals {
     length([for k in local.all_setting_names : k if can(regex("^FERRUM_FRONTEND_TLS_KEY_(PATH|SOURCE)$", k))]) > 0
   )
 
+  # ---- Listeners: only enabled ones get an LB rule, an NSG port and a gateway endpoint --------
+  proxy_tcp_ports = concat(
+    var.enable_http_listener ? [var.http_port] : [],
+    var.enable_https_listener ? [var.https_port] : [],
+  )
+  http3_enabled = var.enable_http3 && var.enable_https_listener
+
   # ---- Host additions (merged into the common cloud-init document) ---------------------------
-  low_port_floor = min(var.http_port, var.https_port)
+  low_port_floor = length(local.proxy_tcp_ports) > 0 ? min(local.proxy_tcp_ports...) : 1024
   needs_low_port = local.low_port_floor < 1024
 
   helper_config = {
@@ -192,8 +200,10 @@ resource "azurerm_network_security_group" "edge" {
 }
 
 resource "azurerm_network_security_rule" "proxy_tcp" {
+  count = length(local.proxy_tcp_ports) > 0 ? 1 : 0
+
   name                        = "allow-ferrum-proxy-tcp"
-  description                 = "Clients to the Edge HTTP/HTTPS listeners (load-balanced traffic keeps the client source IP)."
+  description                 = "Clients to the enabled Edge HTTP/HTTPS listeners (load-balanced traffic keeps the client source IP)."
   network_security_group_name = azurerm_network_security_group.edge.name
   resource_group_name         = var.resource_group_name
   priority                    = var.nsg_priority_base
@@ -203,11 +213,27 @@ resource "azurerm_network_security_rule" "proxy_tcp" {
   source_address_prefixes     = var.proxy_ingress_cidrs
   source_port_range           = "*"
   destination_address_prefix  = "*"
-  destination_port_ranges     = [tostring(var.http_port), tostring(var.https_port)]
+  destination_port_ranges     = [for p in local.proxy_tcp_ports : tostring(p)]
+}
+
+# The rules below gained count with enable_http_listener/enable_https_listener; keep existing state.
+moved {
+  from = azurerm_network_security_rule.proxy_tcp
+  to   = azurerm_network_security_rule.proxy_tcp[0]
+}
+
+moved {
+  from = azurerm_lb_rule.http
+  to   = azurerm_lb_rule.http[0]
+}
+
+moved {
+  from = azurerm_lb_rule.https
+  to   = azurerm_lb_rule.https[0]
 }
 
 resource "azurerm_network_security_rule" "proxy_udp" {
-  count = var.enable_http3 ? 1 : 0
+  count = local.http3_enabled ? 1 : 0
 
   name                        = "allow-ferrum-http3-udp"
   description                 = "Clients to the Edge HTTP/3 (QUIC) listener on the HTTPS port."
@@ -325,18 +351,20 @@ resource "azurerm_lb_backend_address_pool" "edge" {
 }
 
 # The LB probe comes from 168.63.129.16 and cannot reach the loopback-only admin API, so it
-# checks that the proxy HTTP listener accepts connections. Readiness (/health) is enforced
+# checks that a proxy listener accepts connections (HTTP when enabled, otherwise HTTPS). Readiness (/health) is enforced
 # in-guest by the Application Health extension, which drives rolling upgrades and repairs.
 resource "azurerm_lb_probe" "proxy" {
   name                = "edge-proxy-tcp"
   loadbalancer_id     = azurerm_lb.edge.id
   protocol            = "Tcp"
-  port                = var.http_port
+  port                = var.enable_http_listener ? var.http_port : var.https_port
   interval_in_seconds = 5
   number_of_probes    = 2
 }
 
 resource "azurerm_lb_rule" "http" {
+  count = var.enable_http_listener ? 1 : 0
+
   name                           = "edge-http-tcp"
   loadbalancer_id                = azurerm_lb.edge.id
   frontend_ip_configuration_name = local.lb_frontend_name
@@ -352,6 +380,8 @@ resource "azurerm_lb_rule" "http" {
 }
 
 resource "azurerm_lb_rule" "https" {
+  count = var.enable_https_listener ? 1 : 0
+
   name                           = "edge-https-tcp"
   loadbalancer_id                = azurerm_lb.edge.id
   frontend_ip_configuration_name = local.lb_frontend_name
@@ -370,7 +400,7 @@ resource "azurerm_lb_rule" "https" {
 # SourceIP affinity keeps a client's QUIC flows on one instance across source-port rebinding;
 # QUIC connection migration to a new client IP is not preserved across instances.
 resource "azurerm_lb_rule" "http3" {
-  count = var.enable_http3 ? 1 : 0
+  count = local.http3_enabled ? 1 : 0
 
   name                           = "edge-http3-udp"
   loadbalancer_id                = azurerm_lb.edge.id
@@ -403,7 +433,7 @@ module "cloud_init" {
   # ferrum-edge-azure-secrets.py); secrets arrive as _FILE paths in env instead.
   secret_env     = {}
   resources_yaml = var.resources_yaml
-  enable_http3   = var.enable_http3
+  enable_http3   = local.http3_enabled
   stack_name     = var.stack_name
   environment    = var.environment
 }
@@ -549,6 +579,18 @@ resource "azurerm_linux_virtual_machine_scale_set" "edge" {
     precondition {
       condition     = var.mode != "dp" || (contains(keys(var.edge_secrets), "FERRUM_ADMIN_JWT_SECRET") && contains(keys(var.edge_secrets), "FERRUM_CP_DP_GRPC_JWT_SECRET") && contains(keys(var.edge_env), "FERRUM_DP_CP_GRPC_URLS"))
       error_message = "dp mode needs FERRUM_ADMIN_JWT_SECRET and FERRUM_CP_DP_GRPC_JWT_SECRET in edge_secrets and FERRUM_DP_CP_GRPC_URLS in edge_env."
+    }
+    precondition {
+      condition     = var.enable_http_listener || var.enable_https_listener
+      error_message = "Enable at least one of enable_http_listener and enable_https_listener."
+    }
+    precondition {
+      condition     = !var.enable_https_listener || var.mode == "dp" || local.has_frontend_tls
+      error_message = "enable_https_listener needs frontend TLS: FERRUM_FRONTEND_TLS_CERT_(PATH|SOURCE) and FERRUM_FRONTEND_TLS_KEY_(PATH|SOURCE) in edge_secrets or edge_env (not checked in dp mode). Edge binds the HTTPS port only with a cert and key (docs/configuration.md:12-13); otherwise set enable_https_listener = false."
+    }
+    precondition {
+      condition     = !var.enable_http3 || var.enable_https_listener
+      error_message = "enable_http3 requires enable_https_listener (QUIC runs on the HTTPS port, docs/http3.md:32-50)."
     }
     precondition {
       condition     = !var.enable_http3 || local.has_frontend_tls

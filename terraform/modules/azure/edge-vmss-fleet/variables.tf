@@ -99,7 +99,7 @@ variable "resources_yaml" {
 }
 
 variable "enable_http3" {
-  description = "Open UDP on the HTTPS port end to end (LB rule, NSG rule) and enable FERRUM_ENABLE_HTTP3. Requires frontend TLS material."
+  description = "Open UDP on the HTTPS port end to end (LB rule, NSG rule) and enable FERRUM_ENABLE_HTTP3. Requires enable_https_listener and frontend TLS material."
   type        = bool
   default     = false
 }
@@ -340,9 +340,12 @@ variable "admin_ingress_cidrs" {
   type        = list(string)
   default     = []
 
+  # Prefixes shorter than /8 (IPv4) or /32 (IPv6) are refused as a guard against accidental world
+  # exposure (Edge also treats /0 as no allowlist, upstream src/config/env_config.rs:6701-6711).
+  # Not a security boundary: private ranges such as 10.0.0.0/8 stay usable.
   validation {
-    condition     = alltrue([for c in var.admin_ingress_cidrs : can(cidrhost(c, 0)) && !endswith(c, "/0")])
-    error_message = "admin_ingress_cidrs must be CIDRs without a /0 catch-all (Edge treats /0 as no allowlist, upstream src/config/env_config.rs:6701-6711)."
+    condition     = alltrue([for c in var.admin_ingress_cidrs : can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (length(regexall(":", c)) > 0 ? 32 : 8)])
+    error_message = "admin_ingress_cidrs must be CIDRs with a prefix of at least /8 (IPv4) or /32 (IPv6); a /0 catch-all is refused (Edge treats /0 as no allowlist, upstream src/config/env_config.rs:6701-6711)."
   }
 }
 
@@ -358,8 +361,8 @@ variable "ssh_ingress_cidrs" {
   default     = []
 
   validation {
-    condition     = alltrue([for c in var.ssh_ingress_cidrs : can(cidrhost(c, 0)) && !endswith(c, "/0")])
-    error_message = "ssh_ingress_cidrs must be CIDRs and must not be a catch-all."
+    condition     = alltrue([for c in var.ssh_ingress_cidrs : can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (length(regexall(":", c)) > 0 ? 32 : 8)])
+    error_message = "ssh_ingress_cidrs must be CIDRs with a prefix of at least /8 (IPv4) or /32 (IPv6) (guard against accidental world exposure)."
   }
 }
 
@@ -373,6 +376,18 @@ variable "https_port" {
   description = "Public HTTPS port (TCP, and UDP for HTTP/3). Edge listens on it directly: HTTP/3 Alt-Svc advertises FERRUM_PROXY_HTTPS_PORT, so the public and listener ports must match."
   type        = number
   default     = 443
+}
+
+variable "enable_http_listener" {
+  description = "LB rule and NSG port for TCP http_port -> Edge plaintext proxy on the same port. false sets FERRUM_PROXY_HTTP_PORT=0 (listener off)."
+  type        = bool
+  default     = true
+}
+
+variable "enable_https_listener" {
+  description = "LB rule and NSG port for TCP https_port -> Edge TLS proxy on the same port (TLS passthrough: certificates live in Edge). Requires FERRUM_FRONTEND_TLS_CERT_*/KEY_* in edge_env or edge_secrets except in dp mode. false sets FERRUM_PROXY_HTTPS_PORT=0."
+  type        = bool
+  default     = true
 }
 
 variable "load_balancer_type" {

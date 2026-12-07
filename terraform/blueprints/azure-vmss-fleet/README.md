@@ -88,8 +88,14 @@ The plan fails before anything is created when these are missing.
   `FERRUM_PROXY_HTTPS_PORT` (upstream `docs/http3.md`). A port-translating balancer would advertise
   the wrong port. A sysctl (`net.ipv4.ip_unprivileged_port_start = 80`) lets the unprivileged
   `ferrum` user bind 80/443. It applies host-wide, which is acceptable on a single-purpose host.
+- Only enabled listeners get a load balancer rule, an NSG port and a `gateway_endpoints` entry.
+  `enable_https_listener` (default `true`) needs frontend TLS settings
+  (`FERRUM_FRONTEND_TLS_CERT_*` and `FERRUM_FRONTEND_TLS_KEY_*` in `edge_env` or `edge_secrets`;
+  not checked in dp mode), because Edge binds the HTTPS port only with a certificate and key
+  (upstream `docs/configuration.md:12-13`). Without them the plan fails; set
+  `enable_https_listener = false` for an HTTP-only fleet. A disabled listener gets port `0`.
 - The NSG on the NICs allows:
-  - proxy TCP from `proxy_ingress_cidrs` (required; there is no implicit `0.0.0.0/0`);
+  - proxy TCP on the enabled listener ports from `proxy_ingress_cidrs` (required; there is no implicit `0.0.0.0/0`);
   - UDP on the HTTPS port only when `enable_http3`;
   - admin ports only from `admin_ingress_cidrs`, and SSH only from `ssh_ingress_cidrs`.
   Explicit Deny rules for admin ports and SSH sit below the allows and override Azure's default
@@ -97,8 +103,11 @@ The plan fails before anything is created when these are missing.
 - The admin API stays on loopback by default (`FERRUM_ADMIN_BIND_ADDRESS` default `127.0.0.1`,
   upstream `docs/configuration.md:178`). `admin_ingress_cidrs` binds it on all interfaces with
   `FERRUM_ADMIN_ALLOWED_CIDRS = 127.0.0.1/32,<cidrs>` (`:179`). Loopback stays in the list for the
-  local health probe. A `/0` entry is rejected, because Edge treats it as "no allowlist".
-- The load balancer probe is a TCP connect on `http_port`. The Application Health extension
+  local health probe. A `/0` entry is rejected, because Edge treats it as "no allowlist", and so
+  is any prefix shorter than `/8` (IPv4) or `/32` (IPv6), in `admin_ingress_cidrs` and
+  `ssh_ingress_cidrs`: a guard against accidental exposure, not a security boundary.
+- The load balancer probe is a TCP connect on `http_port` (on `https_port` when
+  `enable_http_listener = false`). The Application Health extension
   probes `http://localhost:9000/health` inside the guest. That drives rolling upgrades and
   automatic instance repair without exposing the admin listener.
 
@@ -141,7 +150,7 @@ range, or use Azure Bastion. Port 22 is denied by default.
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |
 | `ferrum_edge_version` | `string` | required | Ferrum Edge release version, for example 1.0.1. |
 | `ferrum_edge_binary_sha256` | `map(string)` | required | Release binary sha256 per architecture (x86_64, aarch64) from the lockfile. |
-| `enable_http3` | `bool` | `false` | Open UDP on the HTTPS port end to end (LB rule, NSG rule, FERRUM_ENABLE_HTTP3). |
+| `enable_http3` | `bool` | `false` | Open UDP on the HTTPS port end to end (LB rule, NSG rule, FERRUM_ENABLE_HTTP3). Needs enable_https_listener and frontend TLS. |
 | `subscription_id` | `string` | `null` | Subscription ID (null uses ARM_SUBSCRIPTION_ID or the Azure CLI context). |
 | `resource_group_name` | `string` | required | Resource group for the fleet. Existing unless create_resource_group is true. |
 | `create_resource_group` | `bool` | `false` | Create resource_group_name (greenfield). Default false: brownfield first. |
@@ -175,6 +184,8 @@ range, or use Azure Bastion. Port 22 is denied by default.
 | `ssh_ingress_cidrs` | `list(string)` | `[]` | CIDRs allowed to SSH (empty = denied). |
 | `http_port` | `number` | `80` | Public HTTP port (Edge listens on it directly). |
 | `https_port` | `number` | `443` | Public HTTPS (and HTTP/3) port (Edge listens on it directly). |
+| `enable_http_listener` | `bool` | `true` | LB rule and NSG port for TCP http_port -> Edge on the same port. false sets FERRUM_PROXY_HTTP_PORT=0. |
+| `enable_https_listener` | `bool` | `true` | LB rule and NSG port for TCP https_port -> Edge on the same port, TLS passthrough (needs frontend TLS settings in edge_env/edge_secrets except in dp mode). false sets FERRUM_PROXY_HTTPS_PORT=0. |
 | `load_balancer_type` | `string` | `"public"` | public or internal. |
 | `internal_frontend_ip` | `string` | `null` | Static private frontend IP for an internal load balancer. |
 | `dns_zone_name` | `string` | `null` | Existing Azure DNS zone for an A record (null = no record). |

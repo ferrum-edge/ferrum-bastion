@@ -64,9 +64,15 @@ secrets on hosts, so:
 
 - Instances have no public IPs. Egress goes through a NAT gateway (created subnet) or the
   customer's egress, and outbound SNAT on the load balancer is off.
+- `enable_http_listener` and `enable_https_listener` (both default `true`) choose the proxy
+  listeners. Only enabled ones get a load balancer rule, an NSG port and a `gateway_endpoints`
+  entry; a disabled one gets port `0`. The HTTPS listener needs frontend TLS settings
+  (`FERRUM_FRONTEND_TLS_CERT_*`/`KEY_*` in `edge_env` or `edge_secrets`; not checked in dp mode),
+  and `enable_http3` needs the HTTPS listener.
 - The NSG on the NICs:
-  - allows the proxy ports from `proxy_ingress_cidrs`, and UDP only with `enable_http3`;
-  - allows admin and SSH only from explicit CIDRs (`/0` is rejected);
+  - allows the enabled proxy ports from `proxy_ingress_cidrs`, and UDP only with `enable_http3`;
+  - allows admin and SSH only from explicit CIDRs (prefixes shorter than `/8` IPv4 or `/32` IPv6,
+    including `/0`, are rejected: a guard against accidental exposure, not a security boundary);
   - explicitly denies admin (9000/9443) and SSH below the allows, overriding `AllowVnetInBound`.
 - The admin API stays on loopback unless `admin_ingress_cidrs` is set. Then
   `FERRUM_ADMIN_ALLOWED_CIDRS` (`docs/configuration.md:179`) keeps `127.0.0.1/32` for the local

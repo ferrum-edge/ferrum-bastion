@@ -22,7 +22,7 @@ What the stack creates:
 | Resource | Details |
 |---|---|
 | Security group | The proxy ports from `ProxyIngressCidr`: TCP `HttpPort` and `HttpsPort` (80/443 in the example), plus UDP `HttpsPort` with HTTP/3. No SSH and no admin port. |
-| IAM role and instance profile | `AmazonSSMManagedInstanceCore`, plus `secretsmanager:GetSecretValue` on exactly `SecretArns` and `kms:Decrypt` through Secrets Manager on `SecretKmsKeyArns` |
+| IAM role and instance profile | Session Manager only (inline policy: `ssm:UpdateInstanceInformation` and the four `ssmmessages` channel actions AWS documents as the minimum; not `AmazonSSMManagedInstanceCore`, which also allows `ssm:GetParameter(s)` on every parameter), plus `secretsmanager:GetSecretValue` on exactly `SecretArns` and `kms:Decrypt` through Secrets Manager on `SecretKmsKeyArns`. Both lists accept full ARNs only (CloudFormation `AllowedPattern`, checked per element): `*` or a partial ARN is refused |
 | Launch template | IMDSv2 required (hop limit 1), encrypted gp3 root volume, detailed monitoring, the rendered user data |
 | EC2 instance | In an **existing** VPC and subnet, with no public IP by default |
 
@@ -61,7 +61,10 @@ cloud-native/aws/render.sh /secure/workdir/edge.tfvars /secure/workdir/edge-sing
 ```
 
 Take the checksums from `catalog/products/edge.yaml` (or the release's `.sha256` files).
-`render.sh` refuses to render when:
+`render.sh` reads `edge.tfvars` only as a variable definitions file (`tofu console -var-file`):
+literal values for edge-cloud-init's own variables, nothing else. It refuses to render when:
+- the file is not plain variable assignments (blocks, function calls such as `file()`, references)
+  or assigns a name edge-cloud-init does not declare
 - edge-cloud-init rejects the inputs (a secret value in `env`, a base variable together with its
   suffix, or a malformed reference)
 - the mode is missing a required reference

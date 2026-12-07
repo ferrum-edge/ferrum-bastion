@@ -49,13 +49,24 @@ fail to start: the systemd unit restarts them and the ASG replaces them. Bootstr
 `min_size = desired_capacity = 0`, populate the secret, then scale up (see the aws-vm-fleet
 blueprint README).
 
-**TLS.** `rds.force_ssl = 1` refuses plaintext. With `FERRUM_DB_TLS_MODE=require` the connection
-is encrypted but the server is not verified. For `verify-full`:
-- Store the regional RDS CA bundle (from `https://truststore.pki.rds.amazonaws.com/<region>/<region>-bundle.pem`)
-  in a secret.
-- Set `FERRUM_DB_TLS_CA_CERT_SOURCE=aws://<that secret>` (docs/configuration.md:372-374). That CA
-  replaces the public root store.
-- The aws-vm-fleet blueprint wires this through `database_ca_bundle_secret_arn`.
+**Known limitation: database TLS.** `rds.force_ssl = 1` refuses plaintext. With
+`FERRUM_DB_TLS_MODE=require` (the aws-vm-fleet blueprint's default) the connection is encrypted
+but the server is not verified. It is the default because RDS certificates chain to the Amazon
+RDS CAs, which are not in Edge's bundled public roots (upstream docs/configuration.md "Database
+TLS": `verify-full` without a configured CA uses the public roots). To verify the server:
+
+```sh
+region=eu-west-1
+curl -fsSL "https://truststore.pki.rds.amazonaws.com/$region/$region-bundle.pem" -o rds-ca-bundle.pem
+aws secretsmanager create-secret --name ferrum/rds-ca-bundle --secret-string file://rds-ca-bundle.pem
+```
+
+- aws-vm-fleet blueprint: set `database_ca_bundle_secret_arn` to that secret's ARN. The blueprint
+  sets `FERRUM_DB_TLS_MODE=verify-full` and `FERRUM_DB_TLS_CA_CERT_SOURCE=aws://<arn>` and grants
+  the instance role read on the secret.
+- Elsewhere: set `FERRUM_DB_TLS_MODE=verify-full` and `FERRUM_DB_TLS_CA_CERT_SOURCE=aws://<arn>`
+  (docs/configuration.md:372-374) and allow `secretsmanager:GetSecretValue` on the secret. That CA
+  replaces the public root store, and the URL host must be the instance endpoint (`address`).
 
 ## Inputs and outputs
 

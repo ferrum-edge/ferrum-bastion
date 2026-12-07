@@ -176,8 +176,17 @@ run "secure_defaults" {
 
   # Least-privilege IAM.
   assert {
-    condition     = endswith(aws_iam_role_policy_attachment.ssm[0].policy_arn, ":iam::aws:policy/AmazonSSMManagedInstanceCore")
-    error_message = "SSM managed policy must be attached"
+    condition = (
+      length(aws_iam_role_policy.ssm) == 1 &&
+      data.aws_iam_policy_document.ssm[0].statement[0].actions == toset([
+        "ssm:UpdateInstanceInformation",
+        "ssmmessages:CreateControlChannel",
+        "ssmmessages:CreateDataChannel",
+        "ssmmessages:OpenControlChannel",
+        "ssmmessages:OpenDataChannel",
+      ])
+    )
+    error_message = "Session Manager must be granted by the minimal inline policy only (no AmazonSSMManagedInstanceCore, no ssm:GetParameter)"
   }
 
   assert {
@@ -429,6 +438,38 @@ run "rejects_catch_all_admin_cidr" {
   }
 
   expect_failures = [var.admin_ingress_cidrs]
+}
+
+run "rejects_admin_and_ssh_cidrs_wider_than_slash_8" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/edge-vm-fleet"
+  }
+
+  variables {
+    admin_ingress_cidrs = ["10.0.0.0/7"]
+    ssh_ingress_cidrs   = ["0.0.0.0/1"]
+  }
+
+  expect_failures = [var.admin_ingress_cidrs, var.ssh_ingress_cidrs]
+}
+
+run "accepts_slash_8_admin_cidr" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/edge-vm-fleet"
+  }
+
+  variables {
+    admin_ingress_cidrs = ["10.0.0.0/8"]
+  }
+
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.admin) == 2
+    error_message = "a /8 operator range is accepted (one rule per admin port)"
+  }
 }
 
 run "x86_instance_type_selects_x86_asset" {

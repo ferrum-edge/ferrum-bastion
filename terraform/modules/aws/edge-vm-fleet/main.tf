@@ -2,8 +2,10 @@
 #
 # Security decisions (README.md, docs/providers/aws.md):
 # - IMDSv2 required (hop limit 1), encrypted gp3 root volume, no public IP, no SSH key, no SSH rule.
-# - Session Manager via AmazonSSMManagedInstanceCore; secretsmanager:GetSecretValue only on the
-#   declared secret ARNs, kms:Decrypt only on declared CMKs and only via Secrets Manager.
+# - Session Manager through an inline policy with only the actions AWS documents for it
+#   (not AmazonSSMManagedInstanceCore, which also grants ssm:GetParameter(s) on every parameter);
+#   secretsmanager:GetSecretValue only on the declared secret ARNs, kms:Decrypt only on declared
+#   CMKs and only via Secrets Manager.
 # - Admin API stays on 127.0.0.1 by default; NLB health checks are TCP on the proxy ports.
 #   health_check_mode = "admin-http" or admin_ingress_cidrs opt into a non-loopback admin bind
 #   restricted by FERRUM_ADMIN_ALLOWED_CIDRS (docs/configuration.md:145-172) and security groups.
@@ -318,10 +320,32 @@ resource "aws_iam_role" "instance" {
   tags                 = var.tags
 }
 
-resource "aws_iam_role_policy_attachment" "ssm" {
-  count      = var.enable_ssm ? 1 : 0
-  role       = aws_iam_role.instance.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+# Minimal Session Manager instance permissions, as documented by AWS ("Create a custom IAM role for
+# Session Manager", minimal permissions policy): the SSM Agent heartbeat plus the ssmmessages
+# session channels. No ec2messages (SSM Agent 3.3.40.0+ uses ssmmessages; Regions launched since
+# 2024 support only ssmmessages), no ssm:GetParameter(s), no State Manager or Run Command document
+# access. ssmmessages actions take no resource-level restriction, hence "*".
+data "aws_iam_policy_document" "ssm" {
+  count = var.enable_ssm ? 1 : 0
+
+  statement {
+    sid = "SessionManagerOnly"
+    actions = [
+      "ssm:UpdateInstanceInformation",
+      "ssmmessages:CreateControlChannel",
+      "ssmmessages:CreateDataChannel",
+      "ssmmessages:OpenControlChannel",
+      "ssmmessages:OpenDataChannel",
+    ]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "ssm" {
+  count  = var.enable_ssm ? 1 : 0
+  name   = "ferrum-edge-session-manager"
+  role   = aws_iam_role.instance.id
+  policy = data.aws_iam_policy_document.ssm[0].json
 }
 
 resource "aws_iam_role_policy_attachment" "additional" {

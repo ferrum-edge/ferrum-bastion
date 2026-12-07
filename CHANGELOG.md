@@ -19,6 +19,16 @@ All notable changes to this project are documented here. The format follows
 - CLI end-to-end tests against real Docker Compose (`make e2e-cli-compose`) and a throwaway kind cluster
   (`make e2e-cli-kind`): deploy, verify, idempotency, drift, secret-leak scan, HTTP/3 (QUIC) and destroy.
 
+### Changed
+
+- Azure `edge-vmss-fleet`/`azure-vmss-fleet` and GCP `edge-mig-fleet`/`gcp-mig-fleet` gain
+  `enable_http_listener` and `enable_https_listener` (default `true`, as in the AWS fleet). Only enabled
+  listeners get load balancer rules or forwarding-rule ports, NSG/firewall ports and `gateway_endpoints`
+  entries (`http3` needs the HTTPS listener and `enable_http3`); a disabled listener gets port `0`. The
+  plan now fails when the HTTPS listener is enabled without `FERRUM_FRONTEND_TLS_CERT_*`/`KEY_*` (except
+  in dp mode), instead of publishing an HTTPS endpoint Edge never binds: add frontend TLS settings or set
+  `enable_https_listener = false`.
+
 ### Security
 
 - Ansible `ferrum_host` reads `/etc/ferrum/bastion.json` before changing a host and refuses one recorded

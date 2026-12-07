@@ -53,7 +53,8 @@ backend.
 - **Compute Engine (MIG blueprint, gcloud VM).** ADC comes from the attached service account
   through the metadata server. The fleet's dedicated service account gets
   `roles/secretmanager.secretAccessor` on each declared secret, never project-wide. Only
-  references are written to the host.
+  references are written to the host. `existing_service_account_email` refuses the Compute Engine
+  and App Engine default service accounts, which may hold the project Editor role.
 - **GKE.** Workload Identity Federation for GKE serves ADC to pods, so `_GCP` works without
   keys. Grant the accessor role on each secret to the Kubernetes service account's principal, or
   to a Google service account that the KSA impersonates (chart:
@@ -70,10 +71,16 @@ backend.
 - Instances have no external IPs and run Shielded VM. OS Login is on, project-wide SSH keys are
   blocked and the serial port is off. Egress uses Cloud NAT, and Secret Manager is reached
   through Private Google Access.
+- `enable_http_listener` and `enable_https_listener` (both default `true`) choose the proxy
+  listeners. Only enabled ones get a forwarding-rule port, a firewall port and a
+  `gateway_endpoints` entry; a disabled one gets port `0`. The HTTPS listener needs frontend TLS
+  settings (`FERRUM_FRONTEND_TLS_CERT_*`/`KEY_*` in `edge_env` or `edge_secrets`; not checked in
+  dp mode), and `enable_http3` needs the HTTPS listener.
 - Firewall rules target the fleet **service account**:
-  - proxy ports from `proxy_ingress_cidrs` (required), and UDP only with `enable_http3`;
-  - the health-check ranges to the HTTP port only;
-  - admin ports from explicit CIDRs (`/0` rejected), and SSH only from IAP when enabled;
+  - the enabled proxy ports from `proxy_ingress_cidrs` (required), and UDP only with `enable_http3`;
+  - the health-check ranges to the health-checked port only (HTTP, or HTTPS when HTTP is off);
+  - admin ports from explicit CIDRs (prefixes shorter than `/8` IPv4 or `/32` IPv6, including
+    `/0`, rejected), and SSH only from IAP when enabled;
   - an explicit deny of admin ports and SSH (priority 1000), which beats `default-allow-*` rules.
 - Updates create a new instance template, and the MIG replaces instances proactively (surge
   equal to the zone count, zero unavailable).

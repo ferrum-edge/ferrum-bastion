@@ -71,13 +71,15 @@ module "fleet" {
   encryption_at_host_enabled   = var.encryption_at_host_enabled
   disk_encryption_set_id       = var.disk_encryption_set_id
 
-  proxy_ingress_cidrs  = var.proxy_ingress_cidrs
-  admin_ingress_cidrs  = var.admin_ingress_cidrs
-  ssh_ingress_cidrs    = var.ssh_ingress_cidrs
-  http_port            = var.http_port
-  https_port           = var.https_port
-  load_balancer_type   = var.load_balancer_type
-  internal_frontend_ip = var.internal_frontend_ip
+  proxy_ingress_cidrs   = var.proxy_ingress_cidrs
+  admin_ingress_cidrs   = var.admin_ingress_cidrs
+  ssh_ingress_cidrs     = var.ssh_ingress_cidrs
+  http_port             = var.http_port
+  https_port            = var.https_port
+  enable_http_listener  = var.enable_http_listener
+  enable_https_listener = var.enable_https_listener
+  load_balancer_type    = var.load_balancer_type
+  internal_frontend_ip  = var.internal_frontend_ip
 }
 
 module "dns" {

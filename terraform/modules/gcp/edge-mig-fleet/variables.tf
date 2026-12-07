@@ -92,7 +92,7 @@ variable "resources_yaml" {
 }
 
 variable "enable_http3" {
-  description = "Add a UDP forwarding rule on the HTTPS port (same IP), a UDP backend service and a UDP firewall rule, and enable FERRUM_ENABLE_HTTP3. Requires frontend TLS material."
+  description = "Add a UDP forwarding rule on the HTTPS port (same IP), a UDP backend service and a UDP firewall rule, and enable FERRUM_ENABLE_HTTP3. Requires enable_https_listener and frontend TLS material."
   type        = bool
   default     = false
 }
@@ -165,9 +165,22 @@ variable "edge_secrets" {
 }
 
 variable "existing_service_account_email" {
-  description = "Use an existing service account instead of creating a dedicated one."
+  description = "Use an existing service account instead of creating a dedicated one. The Compute Engine and App Engine default service accounts are refused: they may hold the project Editor role (automatic grant unless the iam.automaticIamGrantsForDefaultServiceAccounts organization policy is enforced)."
   type        = string
   default     = null
+
+  # Default service accounts: PROJECT_NUMBER-compute@developer.gserviceaccount.com and
+  # PROJECT_ID@appspot.gserviceaccount.com (Google Cloud IAM docs, "Service account types").
+  # Depending on organization policy they are granted Editor on the project, which every Edge
+  # instance would then hold through its metadata server.
+  validation {
+    condition = var.existing_service_account_email == null || try(
+      !endswith(lower(var.existing_service_account_email), "-compute@developer.gserviceaccount.com") &&
+      !endswith(lower(var.existing_service_account_email), "@appspot.gserviceaccount.com"),
+      false
+    )
+    error_message = "existing_service_account_email must not be the Compute Engine (-compute@developer.gserviceaccount.com) or App Engine (@appspot.gserviceaccount.com) default service account: they may hold the project Editor role. Use a dedicated service account (or null to create one)."
+  }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -247,9 +260,12 @@ variable "admin_ingress_cidrs" {
   type        = list(string)
   default     = []
 
+  # Prefixes shorter than /8 (IPv4) or /32 (IPv6) are refused as a guard against accidental world
+  # exposure (Edge also treats /0 as no allowlist, upstream src/config/env_config.rs:6701-6711).
+  # Not a security boundary: private ranges such as 10.0.0.0/8 stay usable.
   validation {
-    condition     = alltrue([for c in var.admin_ingress_cidrs : can(cidrhost(c, 0)) && !endswith(c, "/0")])
-    error_message = "admin_ingress_cidrs must be CIDRs without a /0 catch-all (Edge treats /0 as no allowlist, upstream src/config/env_config.rs:6701-6711)."
+    condition     = alltrue([for c in var.admin_ingress_cidrs : can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (length(regexall(":", c)) > 0 ? 32 : 8)])
+    error_message = "admin_ingress_cidrs must be CIDRs with a prefix of at least /8 (IPv4) or /32 (IPv6); a /0 catch-all is refused (Edge treats /0 as no allowlist, upstream src/config/env_config.rs:6701-6711)."
   }
 }
 
@@ -275,6 +291,18 @@ variable "https_port" {
   description = "Public HTTPS port (TCP, and UDP for HTTP/3). Edge listens on it directly; HTTP/3 Alt-Svc advertises FERRUM_PROXY_HTTPS_PORT."
   type        = number
   default     = 443
+}
+
+variable "enable_http_listener" {
+  description = "Forwarding-rule and firewall port for TCP http_port -> Edge plaintext proxy on the same port. false sets FERRUM_PROXY_HTTP_PORT=0 (listener off); health checks then use https_port."
+  type        = bool
+  default     = true
+}
+
+variable "enable_https_listener" {
+  description = "Forwarding-rule and firewall port for TCP https_port -> Edge TLS proxy on the same port (TLS passthrough: certificates live in Edge). Requires FERRUM_FRONTEND_TLS_CERT_*/KEY_* in edge_env or edge_secrets except in dp mode. false sets FERRUM_PROXY_HTTPS_PORT=0."
+  type        = bool
+  default     = true
 }
 
 variable "network_tier" {

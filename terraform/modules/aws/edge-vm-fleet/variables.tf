@@ -74,9 +74,12 @@ variable "admin_ingress_cidrs" {
   type        = list(string)
   default     = []
 
+  # Prefixes shorter than /8 are refused as a guard against accidental world exposure (Edge also
+  # treats /0 as no allowlist, src/config/env_config.rs:6701-6711). Not a security boundary:
+  # private ranges such as 10.0.0.0/8 stay usable; keep the list to your operator networks.
   validation {
-    condition     = alltrue([for c in var.admin_ingress_cidrs : can(cidrnetmask(c)) && !endswith(c, "/0")])
-    error_message = "admin_ingress_cidrs must contain IPv4 CIDRs and no /0 catch-all (Edge treats /0 as no allowlist, src/config/env_config.rs:6701-6711)."
+    condition     = alltrue([for c in var.admin_ingress_cidrs : can(cidrnetmask(c)) && try(tonumber(split("/", c)[1]), 0) >= 8])
+    error_message = "admin_ingress_cidrs must contain IPv4 CIDRs with a prefix of /8 or longer (no /0 catch-all: Edge treats /0 as no allowlist, src/config/env_config.rs:6701-6711)."
   }
 }
 
@@ -86,8 +89,8 @@ variable "ssh_ingress_cidrs" {
   default     = []
 
   validation {
-    condition     = alltrue([for c in var.ssh_ingress_cidrs : can(cidrnetmask(c)) && !endswith(c, "/0")])
-    error_message = "ssh_ingress_cidrs must contain IPv4 CIDRs and no /0."
+    condition     = alltrue([for c in var.ssh_ingress_cidrs : can(cidrnetmask(c)) && try(tonumber(split("/", c)[1]), 0) >= 8])
+    error_message = "ssh_ingress_cidrs must contain IPv4 CIDRs with a prefix of /8 or longer (guard against accidental world exposure)."
   }
 }
 
@@ -301,7 +304,7 @@ variable "wait_for_capacity_timeout" {
 # --- IAM --------------------------------------------------------------------------------------
 
 variable "enable_ssm" {
-  description = "Attach AmazonSSMManagedInstanceCore so Session Manager (shell and port forwarding) and the Ansible aws_ssm connection work without SSH."
+  description = "Grant the instance role the minimal Session Manager permissions (ssm:UpdateInstanceInformation and the four ssmmessages channel actions; not AmazonSSMManagedInstanceCore) so Session Manager shell, port forwarding and the Ansible aws_ssm connection work without SSH."
   type        = bool
   default     = true
 }

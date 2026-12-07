@@ -38,7 +38,7 @@ variable "ferrum_edge_binary_sha256" {
 }
 
 variable "enable_http3" {
-  description = "Open UDP on the HTTPS port end to end (LB rule, NSG rule, FERRUM_ENABLE_HTTP3)."
+  description = "Open UDP on the HTTPS port end to end (LB rule, NSG rule, FERRUM_ENABLE_HTTP3). Needs enable_https_listener and frontend TLS."
   type        = bool
   default     = false
 }
@@ -256,6 +256,18 @@ variable "https_port" {
   description = "Public HTTPS (and HTTP/3) port (Edge listens on it directly)."
   type        = number
   default     = 443
+}
+
+variable "enable_http_listener" {
+  description = "LB rule and NSG port for TCP http_port -> Edge on the same port. false sets FERRUM_PROXY_HTTP_PORT=0."
+  type        = bool
+  default     = true
+}
+
+variable "enable_https_listener" {
+  description = "LB rule and NSG port for TCP https_port -> Edge on the same port, TLS passthrough (needs frontend TLS settings in edge_env/edge_secrets except in dp mode). false sets FERRUM_PROXY_HTTPS_PORT=0."
+  type        = bool
+  default     = true
 }
 
 variable "load_balancer_type" {

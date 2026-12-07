@@ -45,8 +45,9 @@ locals {
   edge_env = merge(
     var.edge_env,
     {
-      FERRUM_PROXY_HTTP_PORT  = tostring(var.http_port)
-      FERRUM_PROXY_HTTPS_PORT = tostring(var.https_port)
+      # Port 0 disables a listener (docs/configuration.md:12-13).
+      FERRUM_PROXY_HTTP_PORT  = var.enable_http_listener ? tostring(var.http_port) : "0"
+      FERRUM_PROXY_HTTPS_PORT = var.enable_https_listener ? tostring(var.https_port) : "0"
     },
     local.admin_exposed ? {
       FERRUM_ADMIN_BIND_ADDRESS  = "0.0.0.0"
@@ -67,8 +68,17 @@ locals {
     length([for k in local.all_setting_names : k if can(regex("^FERRUM_FRONTEND_TLS_KEY_(PATH|SOURCE)$", k))]) > 0
   )
 
+  # ---- Listeners: only enabled ones get a forwarding-rule port, a firewall port and an endpoint
+  proxy_tcp_ports = concat(
+    var.enable_http_listener ? [var.http_port] : [],
+    var.enable_https_listener ? [var.https_port] : [],
+  )
+  http3_enabled = var.enable_http3 && var.enable_https_listener
+  # Health checks connect to the HTTP listener, or to the HTTPS listener when HTTP is off.
+  health_check_port = var.enable_http_listener ? var.http_port : var.https_port
+
   # ---- Host additions merged into the common cloud-init document ------------------------------
-  low_port_floor = min(var.http_port, var.https_port)
+  low_port_floor = length(local.proxy_tcp_ports) > 0 ? min(local.proxy_tcp_ports...) : 1024
   needs_low_port = local.low_port_floor < 1024
 
   gcp_write_files = concat(
@@ -141,7 +151,7 @@ module "cloud_init" {
   env                 = local.edge_env
   secret_env          = local.secret_env
   resources_yaml      = var.resources_yaml
-  enable_http3        = var.enable_http3
+  enable_http3        = local.http3_enabled
   stack_name          = var.stack_name
   environment         = var.environment
 }
@@ -231,6 +241,18 @@ resource "google_compute_instance_template" "edge" {
       error_message = "The selected mode is missing required settings: ${join(", ", module.cloud_init.missing_required_settings)}."
     }
     precondition {
+      condition     = var.enable_http_listener || var.enable_https_listener
+      error_message = "Enable at least one of enable_http_listener and enable_https_listener."
+    }
+    precondition {
+      condition     = !var.enable_https_listener || var.mode == "dp" || local.has_frontend_tls
+      error_message = "enable_https_listener needs frontend TLS: FERRUM_FRONTEND_TLS_CERT_(PATH|SOURCE) and FERRUM_FRONTEND_TLS_KEY_(PATH|SOURCE) in edge_secrets or edge_env (not checked in dp mode). Edge binds the HTTPS port only with a cert and key (docs/configuration.md:12-13); otherwise set enable_https_listener = false."
+    }
+    precondition {
+      condition     = !var.enable_http3 || var.enable_https_listener
+      error_message = "enable_http3 requires enable_https_listener (QUIC runs on the HTTPS port, docs/http3.md:32-50)."
+    }
+    precondition {
       condition     = !var.enable_http3 || local.has_frontend_tls
       error_message = "enable_http3 needs frontend TLS material: FERRUM_FRONTEND_TLS_CERT_(PATH|SOURCE) and FERRUM_FRONTEND_TLS_KEY_(PATH|SOURCE) in edge_secrets or edge_env (docs/http3.md:47-50)."
     }
@@ -246,7 +268,7 @@ resource "google_compute_instance_template" "edge" {
 }
 
 # The load balancer and the managed instance group cannot reach the loopback-only admin API, so
-# both health checks open a TCP connection to the proxy HTTP listener. Readiness semantics
+# both health checks open a TCP connection to a proxy listener (HTTP, or HTTPS when HTTP is off). Readiness semantics
 # (/health returning 503 while draining or DP-stale) are therefore not visible to GCP; see
 # docs/providers/gcp.md for the trade-off and the opt-in alternative.
 resource "google_compute_region_health_check" "lb" {
@@ -259,7 +281,7 @@ resource "google_compute_region_health_check" "lb" {
   unhealthy_threshold = 2
 
   tcp_health_check {
-    port = var.http_port
+    port = local.health_check_port
   }
 
   log_config {
@@ -277,7 +299,7 @@ resource "google_compute_region_health_check" "autohealing" {
   unhealthy_threshold = 3
 
   tcp_health_check {
-    port = var.http_port
+    port = local.health_check_port
   }
 
   log_config {
@@ -300,14 +322,20 @@ resource "google_compute_region_instance_group_manager" "edge" {
     instance_template = google_compute_instance_template.edge.id
   }
 
-  named_port {
-    name = "http"
-    port = var.http_port
+  dynamic "named_port" {
+    for_each = var.enable_http_listener ? [var.http_port] : []
+    content {
+      name = "http"
+      port = named_port.value
+    }
   }
 
-  named_port {
-    name = "https"
-    port = var.https_port
+  dynamic "named_port" {
+    for_each = var.enable_https_listener ? [var.https_port] : []
+    content {
+      name = "https"
+      port = named_port.value
+    }
   }
 
   auto_healing_policies {
@@ -366,7 +394,7 @@ resource "google_compute_region_backend_service" "tcp" {
 # flows on one instance across source-port rebinding; QUIC connection migration to a new client
 # IP is not preserved across instances.
 resource "google_compute_region_backend_service" "udp" {
-  count = var.enable_http3 ? 1 : 0
+  count = local.http3_enabled ? 1 : 0
 
   project                         = var.project_id
   region                          = var.region
@@ -389,20 +417,34 @@ resource "google_compute_region_backend_service" "udp" {
 }
 
 resource "google_compute_forwarding_rule" "tcp" {
+  count = length(local.proxy_tcp_ports) > 0 ? 1 : 0
+
   project               = var.project_id
   region                = var.region
   name                  = "${var.name_prefix}-edge-tcp"
   ip_address            = google_compute_address.edge.address
   ip_protocol           = "TCP"
-  ports                 = [tostring(var.http_port), tostring(var.https_port)]
+  ports                 = [for p in local.proxy_tcp_ports : tostring(p)]
   backend_service       = google_compute_region_backend_service.tcp.id
   load_balancing_scheme = "EXTERNAL"
   network_tier          = var.network_tier
   labels                = local.labels
 }
 
+# The TCP forwarding rule and the proxy firewall gained count with enable_http_listener and
+# enable_https_listener; keep existing state.
+moved {
+  from = google_compute_forwarding_rule.tcp
+  to   = google_compute_forwarding_rule.tcp[0]
+}
+
+moved {
+  from = google_compute_firewall.proxy
+  to   = google_compute_firewall.proxy[0]
+}
+
 resource "google_compute_forwarding_rule" "udp" {
-  count = var.enable_http3 ? 1 : 0
+  count = local.http3_enabled ? 1 : 0
 
   project               = var.project_id
   region                = var.region
@@ -420,10 +462,14 @@ resource "google_compute_forwarding_rule" "udp" {
 # Firewall (targets the fleet service account, not network tags)
 # ---------------------------------------------------------------------------------------------
 
+# Exists only with an enabled listener (a firewall rule needs an allow block, and a tcp allow
+# without ports would open every port).
 resource "google_compute_firewall" "proxy" {
+  count = length(local.proxy_tcp_ports) > 0 ? 1 : 0
+
   project                 = var.project_id
   name                    = "${var.name_prefix}-edge-proxy"
-  description             = "Clients to the Edge proxy listeners (passthrough NLB keeps client source IPs)."
+  description             = "Clients to the enabled Edge proxy listeners (passthrough NLB keeps client source IPs)."
   network                 = var.network_self_link
   direction               = "INGRESS"
   priority                = var.firewall_priority
@@ -432,11 +478,11 @@ resource "google_compute_firewall" "proxy" {
 
   allow {
     protocol = "tcp"
-    ports    = [tostring(var.http_port), tostring(var.https_port)]
+    ports    = [for p in local.proxy_tcp_ports : tostring(p)]
   }
 
   dynamic "allow" {
-    for_each = var.enable_http3 ? [1] : []
+    for_each = local.http3_enabled ? [1] : []
     content {
       protocol = "udp"
       ports    = [tostring(var.https_port)]
@@ -451,7 +497,7 @@ resource "google_compute_firewall" "proxy" {
 resource "google_compute_firewall" "health_checks" {
   project                 = var.project_id
   name                    = "${var.name_prefix}-edge-hc"
-  description             = "Google health checkers to the proxy HTTP port only."
+  description             = "Google health checkers to the health-checked proxy port only."
   network                 = var.network_self_link
   direction               = "INGRESS"
   priority                = var.firewall_priority
@@ -460,7 +506,7 @@ resource "google_compute_firewall" "health_checks" {
 
   allow {
     protocol = "tcp"
-    ports    = [tostring(var.http_port)]
+    ports    = [tostring(local.health_check_port)]
   }
 
   log_config {

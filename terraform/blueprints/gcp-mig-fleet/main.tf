@@ -55,11 +55,13 @@ module "fleet" {
   distribution_zones             = var.distribution_zones
   wait_for_instances             = var.wait_for_instances
 
-  proxy_ingress_cidrs = var.proxy_ingress_cidrs
-  admin_ingress_cidrs = var.admin_ingress_cidrs
-  enable_iap_ssh      = var.enable_iap_ssh
-  http_port           = var.http_port
-  https_port          = var.https_port
+  proxy_ingress_cidrs   = var.proxy_ingress_cidrs
+  admin_ingress_cidrs   = var.admin_ingress_cidrs
+  enable_iap_ssh        = var.enable_iap_ssh
+  http_port             = var.http_port
+  https_port            = var.https_port
+  enable_http_listener  = var.enable_http_listener
+  enable_https_listener = var.enable_https_listener
 }
 
 module "dns" {

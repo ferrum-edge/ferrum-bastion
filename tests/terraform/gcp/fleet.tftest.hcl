@@ -42,6 +42,11 @@ variables {
     aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
   }
   proxy_ingress_cidrs = ["0.0.0.0/0"]
+  # Frontend TLS for the HTTPS listener (enable_https_listener defaults to true).
+  edge_env = {
+    FERRUM_FRONTEND_TLS_CERT_PATH = "/etc/ferrum/tls/edge.crt"
+    FERRUM_FRONTEND_TLS_KEY_PATH  = "/etc/ferrum/tls/edge.key"
+  }
   labels = {
     "managed-by"          = "ferrum-bastion"
     "bastion-stack"       = "demo"
@@ -63,12 +68,12 @@ run "defaults_are_closed" {
   }
 
   assert {
-    condition     = length([for a in google_compute_firewall.proxy.allow : a if a.protocol == "udp"]) == 0
+    condition     = length([for a in google_compute_firewall.proxy[0].allow : a if a.protocol == "udp"]) == 0
     error_message = "the proxy firewall must not allow UDP without enable_http3"
   }
 
   assert {
-    condition     = google_compute_forwarding_rule.tcp.ip_protocol == "TCP" && toset(google_compute_forwarding_rule.tcp.ports) == toset(["80", "443"])
+    condition     = google_compute_forwarding_rule.tcp[0].ip_protocol == "TCP" && toset(google_compute_forwarding_rule.tcp[0].ports) == toset(["80", "443"])
     error_message = "TCP 80/443 forwarding expected"
   }
 
@@ -79,7 +84,7 @@ run "defaults_are_closed" {
   }
 
   assert {
-    condition     = toset(one(google_compute_firewall.deny_admin_ssh.deny).ports) == toset(["9000", "9443", "22"]) && google_compute_firewall.deny_admin_ssh.priority > google_compute_firewall.proxy.priority && google_compute_firewall.deny_admin_ssh.source_ranges == toset(["0.0.0.0/0"])
+    condition     = toset(one(google_compute_firewall.deny_admin_ssh.deny).ports) == toset(["9000", "9443", "22"]) && google_compute_firewall.deny_admin_ssh.priority > google_compute_firewall.proxy[0].priority && google_compute_firewall.deny_admin_ssh.source_ranges == toset(["0.0.0.0/0"])
     error_message = "admin ports and SSH must be explicitly denied below the allow rules"
   }
 
@@ -118,7 +123,7 @@ run "defaults_are_closed" {
 
   # Labels applied.
   assert {
-    condition     = google_compute_instance_template.edge.labels["managed-by"] == "ferrum-bastion" && google_compute_address.edge.labels["bastion-stack"] == "demo" && google_compute_forwarding_rule.tcp.labels["bastion-environment"] == "prod"
+    condition     = google_compute_instance_template.edge.labels["managed-by"] == "ferrum-bastion" && google_compute_address.edge.labels["bastion-stack"] == "demo" && google_compute_forwarding_rule.tcp[0].labels["bastion-environment"] == "prod"
     error_message = "ownership labels must be applied"
   }
 
@@ -139,6 +144,7 @@ run "http3_opens_udp_only_when_enabled" {
 
   variables {
     enable_http3 = true
+    edge_env     = {}
     edge_secrets = {
       FERRUM_FRONTEND_TLS_CERT_SOURCE = { secret = "edge-tls-cert" }
       FERRUM_FRONTEND_TLS_KEY_SOURCE  = { secret = "edge-tls-key" }
@@ -151,7 +157,7 @@ run "http3_opens_udp_only_when_enabled" {
   }
 
   assert {
-    condition     = google_compute_forwarding_rule.udp[0].ip_address == google_compute_forwarding_rule.tcp.ip_address && google_compute_forwarding_rule.tcp.ip_address == "203.0.113.20"
+    condition     = google_compute_forwarding_rule.udp[0].ip_address == google_compute_forwarding_rule.tcp[0].ip_address && google_compute_forwarding_rule.tcp[0].ip_address == "203.0.113.20"
     error_message = "TCP and UDP must share one address (Alt-Svc same-origin)"
   }
 
@@ -161,7 +167,7 @@ run "http3_opens_udp_only_when_enabled" {
   }
 
   assert {
-    condition     = toset(flatten([for a in google_compute_firewall.proxy.allow : a.ports if a.protocol == "udp"])) == toset(["443"])
+    condition     = toset(flatten([for a in google_compute_firewall.proxy[0].allow : a.ports if a.protocol == "udp"])) == toset(["443"])
     error_message = "firewall must allow UDP 443 with enable_http3"
   }
 
@@ -190,6 +196,136 @@ run "http3_without_tls_is_refused" {
 
   variables {
     enable_http3 = true
+    edge_env     = {}
+  }
+
+  expect_failures = [google_compute_instance_template.edge]
+}
+
+# ---- listener toggles: only enabled listeners get forwarding-rule/firewall ports and endpoints
+
+run "both_listeners_are_wired_by_default" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  assert {
+    condition     = toset(flatten([for a in google_compute_firewall.proxy[0].allow : a.ports if a.protocol == "tcp"])) == toset(["80", "443"]) && one(google_compute_region_health_check.lb.tcp_health_check).port == 80 && one(google_compute_region_health_check.autohealing.tcp_health_check).port == 80
+    error_message = "defaults: firewall TCP 80 and 443, health checks on 80"
+  }
+
+  assert {
+    condition     = [for e in output.gateway_endpoints : e.name] == ["http", "https"]
+    error_message = "defaults: http and https endpoints"
+  }
+}
+
+run "https_listener_without_tls_is_refused" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    edge_env = {}
+  }
+
+  expect_failures = [google_compute_instance_template.edge]
+}
+
+run "http_only_has_no_https_ports_or_endpoint" {
+  command = apply
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    enable_https_listener = false
+    edge_env              = {}
+  }
+
+  assert {
+    condition     = toset(google_compute_forwarding_rule.tcp[0].ports) == toset(["80"]) && length(google_compute_forwarding_rule.udp) == 0
+    error_message = "HTTP only: the TCP forwarding rule carries port 80 only"
+  }
+
+  assert {
+    condition     = toset(flatten([for a in google_compute_firewall.proxy[0].allow : a.ports if a.protocol == "tcp"])) == toset(["80"]) && length([for a in google_compute_firewall.proxy[0].allow : a if a.protocol == "udp"]) == 0
+    error_message = "HTTP only: the proxy firewall opens TCP 80 only"
+  }
+
+  assert {
+    condition     = [for e in output.gateway_endpoints : "${e.name} ${e.address}:${e.port}/${e.protocol}"] == ["http 203.0.113.20:80/TCP"]
+    error_message = "HTTP only: the https endpoint must not be published"
+  }
+
+  assert {
+    condition     = strcontains(base64decode(one([for f in yamldecode(module.cloud_init.user_data).write_files : f.content if f.path == "/etc/ferrum/ferrum-edge.env"])), "FERRUM_PROXY_HTTPS_PORT=\"0\"")
+    error_message = "HTTP only: the Edge HTTPS listener must be off (port 0)"
+  }
+}
+
+run "https_only_has_no_http_ports_or_endpoint" {
+  command = apply
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    enable_http_listener = false
+  }
+
+  assert {
+    condition     = toset(google_compute_forwarding_rule.tcp[0].ports) == toset(["443"]) && toset(flatten([for a in google_compute_firewall.proxy[0].allow : a.ports if a.protocol == "tcp"])) == toset(["443"])
+    error_message = "HTTPS only: forwarding rule and firewall carry TCP 443 only"
+  }
+
+  assert {
+    condition     = one(google_compute_region_health_check.lb.tcp_health_check).port == 443 && one(google_compute_region_health_check.autohealing.tcp_health_check).port == 443 && toset(one(google_compute_firewall.health_checks.allow).ports) == toset(["443"])
+    error_message = "HTTPS only: health checks and their firewall move to 443"
+  }
+
+  assert {
+    condition     = [for e in output.gateway_endpoints : e.name] == ["https"]
+    error_message = "HTTPS only: the http endpoint must not be published"
+  }
+
+  assert {
+    condition     = strcontains(base64decode(one([for f in yamldecode(module.cloud_init.user_data).write_files : f.content if f.path == "/etc/ferrum/ferrum-edge.env"])), "FERRUM_PROXY_HTTP_PORT=\"0\"") && strcontains(data.cloudinit_config.edge.rendered, "net.ipv4.ip_unprivileged_port_start=443")
+    error_message = "HTTPS only: the Edge HTTP listener must be off (port 0) and the low-port floor follows 443"
+  }
+}
+
+run "no_listener_is_refused" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    enable_http_listener  = false
+    enable_https_listener = false
+  }
+
+  expect_failures = [google_compute_instance_template.edge]
+}
+
+run "http3_without_https_listener_is_refused" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    enable_http3          = true
+    enable_https_listener = false
   }
 
   expect_failures = [google_compute_instance_template.edge]
@@ -302,6 +438,34 @@ run "admin_catch_all_is_rejected" {
   }
 
   expect_failures = [var.admin_ingress_cidrs]
+}
+
+run "rejects_admin_cidrs_wider_than_slash_8_or_slash_32" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    admin_ingress_cidrs = ["10.0.0.0/24", "0.0.0.0/1"]
+  }
+
+  expect_failures = [var.admin_ingress_cidrs]
+}
+
+run "rejects_default_compute_service_account" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/edge-mig-fleet"
+  }
+
+  variables {
+    existing_service_account_email = "123456789012-compute@developer.gserviceaccount.com"
+  }
+
+  expect_failures = [var.existing_service_account_email]
 }
 
 run "labels_are_sanitized" {

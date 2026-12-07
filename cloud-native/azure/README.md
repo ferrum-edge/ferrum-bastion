@@ -71,6 +71,11 @@ az deployment group create -g rg-demo-edge --template-file main.bicep --paramete
 curl -fsS http://<privateIpAddress>/ -o /dev/null -w '%{http_code}\n'
 ```
 
+`key_vault_uri` must be a Key Vault host, `https://<vault-name>.vault.azure.net` without a path:
+the VM sends its managed-identity token there, so `render.sh` refuses any other host. The helper
+requests tokens for `https://vault.azure.net`, so vaults in other Azure clouds (`.vault.azure.cn`,
+`.vault.usgovcloudapi.net`) are refused by this render.
+
 `secretNames` must list the Key Vault secret **names** used in `edge_secrets` (without a
 `/<version>` suffix). The two lists are separate inputs because the custom data is rendered before
 deployment. The helper fails closed (Edge does not start) if a secret is missing or not readable.

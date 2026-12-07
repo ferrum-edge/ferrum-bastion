@@ -200,6 +200,7 @@ run "blueprint_fleet_brownfield_and_contract_outputs" {
       aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
     }
     enable_http3                  = false
+    enable_https_listener         = false # no frontend TLS in this example
     existing_network_self_link    = "https://www.googleapis.com/compute/v1/projects/ferrum-test/global/networks/corp"
     existing_subnetwork_self_link = "https://www.googleapis.com/compute/v1/projects/ferrum-test/regions/europe-west1/subnetworks/edge"
     proxy_ingress_cidrs           = ["0.0.0.0/0"]
@@ -216,8 +217,8 @@ run "blueprint_fleet_brownfield_and_contract_outputs" {
   }
 
   assert {
-    condition     = length(output.gateway_endpoints) == 2 && alltrue([for e in output.gateway_endpoints : e.protocol == "TCP" && e.address == "203.0.113.20"])
-    error_message = "gateway_endpoints: TCP 80/443 only without HTTP/3"
+    condition     = [for e in output.gateway_endpoints : "${e.name} ${e.address}:${e.port}/${e.protocol}"] == ["http 203.0.113.20:80/TCP"]
+    error_message = "gateway_endpoints: only the enabled HTTP listener (no HTTPS, no HTTP/3)"
   }
 
   assert {

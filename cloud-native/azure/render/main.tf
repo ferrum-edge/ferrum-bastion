@@ -57,6 +57,14 @@ variable "key_vault_uri" {
   description = "https://<vault>.vault.azure.net (the VM's identity reads only edge_secrets from it)."
   type        = string
   default     = ""
+
+  # The VM sends its managed-identity access token to this host, so only Key Vault data-plane hosts
+  # are accepted (DNS suffixes from Microsoft Learn, "Azure Key Vault keys, secrets, and
+  # certificates overview": .vault.azure.net, .vault.azure.cn, .vault.usgovcloudapi.net).
+  validation {
+    condition     = var.key_vault_uri == "" || can(regex("^https://[a-z0-9-]{3,24}\\.vault\\.(azure\\.net|azure\\.cn|usgovcloudapi\\.net)/?$", lower(var.key_vault_uri)))
+    error_message = "key_vault_uri must be a Key Vault URI: https://<vault-name>.vault.azure.net (or .vault.azure.cn / .vault.usgovcloudapi.net), without a path."
+  }
 }
 
 variable "edge_secrets" {
@@ -74,7 +82,7 @@ locals {
   # render.sh copies the fleet module's files/ and edge-cloud-init next to this file.
   helper_src = "${path.module}/files"
   secret_dir = "/run/ferrum-secrets"
-  vault_uri  = trimsuffix(var.key_vault_uri, "/")
+  vault_uri  = trimsuffix(lower(var.key_vault_uri), "/")
 
   env = merge(
     var.env,
@@ -93,7 +101,9 @@ locals {
     [for k in local.required[var.mode] : "${k} (edge_secrets)" if !contains(keys(var.edge_secrets), k)],
     var.mode == "database" && !contains(keys(var.env), "FERRUM_DB_TYPE") ? ["FERRUM_DB_TYPE (env)"] : [],
     var.mode == "dp" && !contains(keys(var.env), "FERRUM_DP_CP_GRPC_URLS") ? ["FERRUM_DP_CP_GRPC_URLS (env)"] : [],
-    length(var.edge_secrets) > 0 && !startswith(local.vault_uri, "https://") ? ["key_vault_uri (https://<vault>.vault.azure.net)"] : [],
+    length(var.edge_secrets) > 0 && local.vault_uri == "" ? ["key_vault_uri (https://<vault>.vault.azure.net)"] : [],
+    # The helper requests tokens for https://vault.azure.net (Azure public cloud) only.
+    local.vault_uri != "" && !endswith(local.vault_uri, ".vault.azure.net") ? ["key_vault_uri: this render supports Azure public cloud vaults (*.vault.azure.net) only"] : [],
     [for k, v in var.edge_secrets : "${k}: invalid secret name" if !can(regex("^[0-9A-Za-z-]{1,127}(/[0-9a-f]{32})?$", v))],
   )
 

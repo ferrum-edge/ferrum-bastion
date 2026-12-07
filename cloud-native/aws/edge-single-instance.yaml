@@ -95,10 +95,15 @@ Parameters:
     Type: CommaDelimitedList
     Description: Full Secrets Manager ARNs referenced by *_AWS settings and aws:// sources. The instance may read only these.
     Default: ""
+    # Applied to each list element. No wildcards: "*" or a partial ARN would widen GetSecretValue.
+    AllowedPattern: "^(arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+)?$"
+    ConstraintDescription: each value must be a full Secrets Manager secret ARN (no wildcards)
   SecretKmsKeyArns:
     Type: CommaDelimitedList
     Description: Customer managed KMS key ARNs that encrypt those secrets (kms:Decrypt through Secrets Manager only).
     Default: ""
+    AllowedPattern: "^(arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+)?$"
+    ConstraintDescription: each value must be a full KMS key ARN (no wildcards or aliases)
 
 Rules:
   SubnetInVpc:
@@ -170,7 +175,7 @@ Resources:
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: Ferrum Edge instance role (SSM access, read-only on declared secrets)
+      Description: Ferrum Edge instance role (Session Manager only, read-only on declared secrets)
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -178,11 +183,26 @@ Resources:
             Principal:
               Service: !Sub "ec2.${AWS::URLSuffix}"
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
-      Policies: !If
-        - HasSecrets
-        - - PolicyName: read-declared-secrets
+      Policies:
+        # The minimal Session Manager instance permissions AWS documents ("Create a custom IAM role
+        # for Session Manager"), instead of AmazonSSMManagedInstanceCore, which also allows
+        # ssm:GetParameter(s) on every parameter. ssmmessages actions take no resource restriction.
+        - PolicyName: session-manager
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SessionManagerOnly
+                Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+        - !If
+          - HasSecrets
+          - PolicyName: read-declared-secrets
             PolicyDocument:
               Version: "2012-10-17"
               Statement:
@@ -200,7 +220,7 @@ Resources:
                       StringEquals:
                         kms:ViaService: !Sub "secretsmanager.${AWS::Region}.${AWS::URLSuffix}"
                   - !Ref AWS::NoValue
-        - !Ref AWS::NoValue
+          - !Ref AWS::NoValue
       Tags:
         - { Key: managed-by, Value: ferrum-bastion }
         - { Key: bastion-stack, Value: !Ref BastionStack }

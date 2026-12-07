@@ -66,6 +66,50 @@ import {
   plans** (OpenTofu/Terraform >= 1.11). `deletion_policy = ABANDON` leaves the role in place on
   destroy, because owned objects would block `DROP ROLE`.
 
+## Known limitations
+
+**Database TLS is `require` on the fleet by default** (`gcp-mig-fleet` `database_tls_mode`):
+encrypted, server not verified. `verify-full` cannot pass because the URL host is the private IP.
+`verify-ca` checks the chain and validity without the hostname (upstream docs/configuration.md
+"Database TLS") and works with this blueprint's server CA. To turn it on, in `gcp-mig-fleet`:
+
+```hcl
+database_tls_mode    = "verify-ca"
+database_ca_cert_pem = <gcp-cloudsql-postgres output server_ca_cert_pem>
+```
+
+The CA is exclusive (it replaces the public roots). When Cloud SQL rotates its server CA, add the
+new CA first, re-apply the fleet with the new `server_ca_cert_pem`, then complete the rotation.
+
+**The Edge user is a member of `cloudsqlsuperuser`.** Every built-in user created through the Cloud
+SQL API joins that role and gets `CREATEROLE` and `CREATEDB` (Cloud SQL docs, "About PostgreSQL
+users"). The module accepts this so that the generated password stays out of state. To run Edge as a
+plain role instead:
+
+1. Set `create_edge_user = false` and apply. The module then creates neither the user nor the
+   `database_url_secret_id` secret.
+2. Set a password for the `postgres` user (prompted, not on the command line):
+   `gcloud sql users set-password postgres --instance=<instance> --prompt-for-password`.
+3. From a host in the VPC (`tofu output -raw server_ca_cert_pem > server-ca.pem`):
+
+   ```sh
+   psql "host=<private_ip_address> dbname=ferrum user=postgres sslmode=verify-ca sslrootcert=server-ca.pem"
+   ```
+
+   ```sql
+   CREATE ROLE ferrum_edge LOGIN;
+   \password ferrum_edge
+   GRANT CONNECT, TEMPORARY ON DATABASE ferrum TO ferrum_edge;
+   GRANT USAGE, CREATE ON SCHEMA public TO ferrum_edge;
+   ```
+
+   Roles created with `psql` do not join `cloudsqlsuperuser`. Edge creates its tables at first
+   start, so test the grants in a non-production instance first.
+4. Store the URL (`postgres://ferrum_edge:<percent-encoded password>@<private_ip_address>:5432/ferrum`)
+   without putting it in argv or shell history: `gcloud secrets create ferrum-edge-db-url
+   --replication-policy=automatic --data-file=-`, paste the URL, then press Ctrl-D.
+5. Pass `{project, secret = "ferrum-edge-db-url"}` to `gcp-mig-fleet` as `edge_secrets.FERRUM_DB_URL`.
+
 ## Rotation
 
 Bump `edge_password_version`. Terraform sets a new password and writes a new secret version.

@@ -20,7 +20,7 @@ the opt-in procedure.
 | `aws_lb` (network) | Internal by default, with its own security group. Cross-zone load balancing is on. |
 | `aws_lb_target_group` / `aws_lb_listener` | `http_port`/TCP → the same port on the instances (default 80). `https_port`/TCP → the same port (default 443), or TCP_UDP on both sides with `enable_http3`. No port translation. Client IPs are preserved. Deregistration delay is 120 s, with connection termination. |
 | Security groups | **lb**: the client CIDRs. **fleet**: the client CIDRs plus the NLB security group on the proxy ports (instance targets see the real client IP). **admin**: no rules unless `admin_ingress_cidrs` is set. |
-| IAM role and instance profile | `AmazonSSMManagedInstanceCore` (optional). An inline policy grants `secretsmanager:GetSecretValue` on exactly `secret_arns`, plus `kms:Decrypt` on `secret_kms_key_arns` only through Secrets Manager in this region. Optional permissions boundary. |
+| IAM role and instance profile | Session Manager (optional, `enable_ssm`): an inline policy with only `ssm:UpdateInstanceInformation` and `ssmmessages:CreateControlChannel`/`CreateDataChannel`/`OpenControlChannel`/`OpenDataChannel`, the minimal set AWS documents for Session Manager (not `AmazonSSMManagedInstanceCore`, which also allows `ssm:GetParameter(s)` on every parameter). An inline policy grants `secretsmanager:GetSecretValue` on exactly `secret_arns`, plus `kms:Decrypt` on `secret_kms_key_arns` only through Secrets Manager in this region. Optional permissions boundary. |
 
 Launch template settings:
 - IMDSv2 required, hop limit 1, instance metadata tags off.
@@ -96,8 +96,11 @@ so this matters mostly for slow database-mode startups.
 The module sets `FERRUM_ADMIN_BIND_ADDRESS` and `FERRUM_ADMIN_ALLOWED_CIDRS` itself and refuses
 them in `edge_env`.
 
-`admin_ingress_cidrs` (empty by default) is the only way to open 9000/9443 to operators; `/0` is
-rejected. The recommended path is SSM port forwarding:
+`admin_ingress_cidrs` (empty by default) is the only way to open 9000/9443 to operators.
+Prefixes shorter than `/8` (including `/0`) are rejected, in `admin_ingress_cidrs` and
+`ssh_ingress_cidrs`. That bound guards against accidental world exposure; it is not a security
+boundary (`10.0.0.0/8` is accepted), so list only your operator networks. The recommended path is
+SSM port forwarding:
 
 ```sh
 aws ssm start-session --target i-0123456789abcdef0 \
@@ -137,8 +140,8 @@ edge-cloud-init):
 | `lb_subnet_ids` | `list(string)` | required | Subnets for the Network Load Balancer (public subnets when lb_internal = false). One per AZ. |
 | `lb_internal` | `bool` | `true` | Create an internal NLB (default). Set false for an internet-facing NLB in public subnets. |
 | `proxy_ingress_cidrs` | `list(string)` | required | Client IPv4 CIDRs allowed to reach the proxy listeners (NLB security group and, because NLB preserves client IPs for instance targets, the instance security group). Required: there is no implicit 0.0.0.0/0. |
-| `admin_ingress_cidrs` | `list(string)` | `[]` | IPv4 CIDRs allowed to reach the admin API (9000/9443). Empty by default: the admin API stays on loopback and is reached with SSM Session Manager port forwarding. Setting this binds admin to 0.0.0.0 with FERRUM_ADMIN_ALLOWED_CIDRS restricted to these CIDRs plus loopback. |
-| `ssh_ingress_cidrs` | `list(string)` | `[]` | IPv4 CIDRs allowed to SSH (22). Empty by default; prefer Session Manager. |
+| `admin_ingress_cidrs` | `list(string)` | `[]` | IPv4 CIDRs allowed to reach the admin API (9000/9443). Empty by default: the admin API stays on loopback and is reached with SSM Session Manager port forwarding. Setting this binds admin to 0.0.0.0 with FERRUM_ADMIN_ALLOWED_CIDRS restricted to these CIDRs plus loopback. Prefixes shorter than /8 are rejected. |
+| `ssh_ingress_cidrs` | `list(string)` | `[]` | IPv4 CIDRs allowed to SSH (22). Empty by default; prefer Session Manager. Prefixes shorter than /8 are rejected. |
 | `egress_cidrs` | `list(string)` | `["0.0.0.0/0"]` | IPv4 CIDRs instances may connect to (upstreams, release download, Secrets Manager, SSM, database). A gateway proxies to arbitrary upstreams, so the default is unrestricted; narrow it when upstreams and endpoints are known. |
 | `associate_public_ip_address` | `bool` | `false` | Give instances public IPv4 addresses. Off by default; instances live in private subnets behind the NLB. |
 | `http_port` | `number` | `80` | Public HTTP port. The NLB listener, the target group and Edge (FERRUM_PROXY_HTTP_PORT) all use it: there is no port translation. |
@@ -166,7 +169,7 @@ edge-cloud-init):
 | `health_check_grace_period` | `number` | `300` | Seconds after launch before health checks count (covers boot, the ~100-120 MB binary download and startup). |
 | `instance_warmup` | `number` | `120` | Seconds an instance refresh waits after a new instance is healthy before continuing. |
 | `wait_for_capacity_timeout` | `string` | `"15m"` | How long apply waits for healthy capacity ("0" disables waiting). |
-| `enable_ssm` | `bool` | `true` | Attach AmazonSSMManagedInstanceCore so Session Manager (shell and port forwarding) and the Ansible aws_ssm connection work without SSH. |
+| `enable_ssm` | `bool` | `true` | Grant the instance role the minimal Session Manager permissions (ssm:UpdateInstanceInformation and the four ssmmessages channel actions; not AmazonSSMManagedInstanceCore) so Session Manager shell, port forwarding and the Ansible aws_ssm connection work without SSH. |
 | `secret_arns` | `list(string)` | `[]` | Full ARNs of the Secrets Manager secrets Edge may read (secretsmanager:GetSecretValue is granted on exactly these). Every ARN referenced by edge_secret_env or an aws:// source in edge_env must be listed. |
 | `secret_kms_key_arns` | `list(string)` | `[]` | Customer-managed KMS key ARNs that encrypt those secrets; kms:Decrypt is granted only via Secrets Manager in this region. Not needed for the aws/secretsmanager key. |
 | `iam_permissions_boundary_arn` | `string` | `null` | Optional permissions boundary for the instance role. |

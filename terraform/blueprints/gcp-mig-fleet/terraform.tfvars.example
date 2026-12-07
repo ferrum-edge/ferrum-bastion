@@ -33,9 +33,13 @@ edge_secrets = {
 database_tls_mode = "require" # or verify-ca with database_ca_cert_pem
 
 # --- Exposure ---
-proxy_ingress_cidrs = ["0.0.0.0/0"] # deliberate: public gateway
-admin_ingress_cidrs = []            # admin API stays on loopback
-enable_iap_ssh      = false
+# Only enabled listeners get a forwarding-rule port, a firewall port and a gateway endpoint. The
+# HTTPS listener needs the frontend TLS secrets above; set enable_https_listener = false for HTTP only.
+enable_http_listener  = true
+enable_https_listener = true
+proxy_ingress_cidrs   = ["0.0.0.0/0"] # deliberate: public gateway
+admin_ingress_cidrs   = []            # admin API stays on loopback
+enable_iap_ssh        = false
 
 # --- Instances ---
 machine_type       = "e2-standard-2"

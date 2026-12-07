@@ -27,14 +27,21 @@ key_vault_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGrou
 edge_secrets = {
   FERRUM_DB_URL           = "ferrum-edge-db-url" # azure-postgres-flexible output database_url_secret_name
   FERRUM_ADMIN_JWT_SECRET = "ferrum-admin-jwt"
+  # Frontend TLS (PEM) for the HTTPS listener; Edge reads <NAME>_FILE as inline PEM.
+  FERRUM_FRONTEND_TLS_CERT_SOURCE = "ferrum-edge-tls-cert"
+  FERRUM_FRONTEND_TLS_KEY_SOURCE  = "ferrum-edge-tls-key"
 }
 database_tls_mode = "verify-full"
 
 # --- Exposure ---
-load_balancer_type  = "public"
-proxy_ingress_cidrs = ["0.0.0.0/0"] # deliberate: public gateway
-admin_ingress_cidrs = []            # admin API stays on loopback
-ssh_ingress_cidrs   = []            # port 22 denied
+# Only enabled listeners get an LB rule, an NSG port and a gateway endpoint. The HTTPS listener
+# needs the frontend TLS secrets above; set enable_https_listener = false for HTTP only.
+enable_http_listener  = true
+enable_https_listener = true
+load_balancer_type    = "public"
+proxy_ingress_cidrs   = ["0.0.0.0/0"] # deliberate: public gateway
+admin_ingress_cidrs   = []            # admin API stays on loopback
+ssh_ingress_cidrs     = []            # port 22 denied
 
 # --- Instances ---
 vm_sku               = "Standard_D2s_v5"

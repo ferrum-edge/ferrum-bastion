@@ -37,7 +37,7 @@ overridden. `name_prefix` is limited to 24 characters, because the service accou
 |---|---|---|
 | VPC and subnetwork | `existing_network_self_link`, `existing_subnetwork_self_link` | Creates no network resource. The subnetwork needs egress (Cloud NAT) for the binary download; Private Google Access is enough for Secret Manager. |
 | A VPC only | `existing_network_self_link` | Adds a subnetwork (Private Google Access, flow logs) and Cloud NAT for it |
-| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret |
+| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret. The Compute Engine (`-compute@developer.gserviceaccount.com`) and App Engine (`@appspot.gserviceaccount.com`) default service accounts are refused: they may hold the project Editor role |
 | Secrets in another project | `edge_secrets = { X = { secret = "...", project = "..." } }` | Binds the accessor role in that project, on that secret only |
 | A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`) | Adds one A record |
 | Nothing | (defaults) | Creates a custom-mode VPC, a /24 subnetwork and Cloud NAT |
@@ -74,10 +74,18 @@ are missing.
 - Instances have no external IPs: the template has no `access_config`. Shielded VM is on, IP
   forwarding is off. Metadata enables OS Login, blocks project-wide SSH keys and disables the
   serial port.
+- Only enabled listeners (`enable_http_listener`, `enable_https_listener`, both default `true`)
+  get a forwarding-rule port, a firewall port and a `gateway_endpoints` entry; a disabled one gets
+  port `0`. `enable_https_listener` needs frontend TLS settings (`FERRUM_FRONTEND_TLS_CERT_*` and
+  `FERRUM_FRONTEND_TLS_KEY_*` in `edge_env` or `edge_secrets`; not checked in dp mode), because
+  Edge binds the HTTPS port only with a certificate and key (upstream
+  `docs/configuration.md:12-13`). Without them the plan fails; set `enable_https_listener = false`
+  for an HTTP-only fleet.
 - Firewall rules target the fleet service account, not network tags:
-  - proxy TCP from `proxy_ingress_cidrs` (required);
+  - proxy TCP on the enabled listener ports from `proxy_ingress_cidrs` (required);
   - UDP 443 only with `enable_http3`;
-  - Google health-check ranges to `http_port` only;
+  - Google health-check ranges to the health-checked port only (`http_port`, or `https_port`
+    when `enable_http_listener = false`);
   - admin ports from `admin_ingress_cidrs`, and SSH from IAP (35.235.240.0/20) only with
     `enable_iap_ssh`.
   An explicit deny for admin ports and SSH (priority 1000) overrides brownfield rules such as
@@ -86,10 +94,10 @@ are missing.
   HTTP/3 `Alt-Svc` advertises `FERRUM_PROXY_HTTPS_PORT`. A sysctl lowers
   `ip_unprivileged_port_start` to 80 host-wide.
 - The admin API stays on loopback unless `admin_ingress_cidrs` is set. The behaviour is the same
-  as in the Azure blueprint (`FERRUM_ADMIN_ALLOWED_CIDRS` keeps `127.0.0.1/32`; `/0` is
-  rejected).
+  as in the Azure blueprint (`FERRUM_ADMIN_ALLOWED_CIDRS` keeps `127.0.0.1/32`; prefixes shorter
+  than `/8` IPv4 or `/32` IPv6, including `/0`, are rejected).
 - **Health-check trade-off.** The load balancer and autohealing checks are TCP connects to
-  `http_port`. GCP cannot reach the loopback-only admin `/health`, so readiness (503 while
+  `http_port` (`https_port` when `enable_http_listener = false`). GCP cannot reach the loopback-only admin `/health`, so readiness (503 while
   draining or DP-stale) is not visible to it. A process that accepts connections but is not
   ready keeps receiving traffic. The opt-in alternative is to expose admin to the health-check
   ranges with HTTP checks on `/health`. That is not wired in this blueprint; see
@@ -140,7 +148,7 @@ and updates replace instances.
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |
 | `ferrum_edge_version` | `string` | required | Ferrum Edge release version, for example 1.0.1. |
 | `ferrum_edge_binary_sha256` | `map(string)` | required | Release binary sha256 per architecture (x86_64, aarch64) from the lockfile. |
-| `enable_http3` | `bool` | `false` | Open UDP on the HTTPS port end to end (UDP forwarding rule on the same IP, firewall, FERRUM_ENABLE_HTTP3). |
+| `enable_http3` | `bool` | `false` | Open UDP on the HTTPS port end to end (UDP forwarding rule on the same IP, firewall, FERRUM_ENABLE_HTTP3). Needs enable_https_listener and frontend TLS. |
 | `project_id` | `string` | required | Project for every resource. |
 | `name_prefix` | `string` | `null` | Resource name prefix, 1-24 characters starting with a letter (null = <stack_name>-<environment>, truncated). |
 | `existing_network_self_link` | `string` | `null` | Existing VPC (null creates one). |
@@ -155,7 +163,7 @@ and updates replace instances.
 | `edge_secrets` | `map(...)` | `{}` | Edge base variable -> {secret, project (default project_id), version (default latest)} in Secret Manager. |
 | `database_tls_mode` | `string` | `"require"` | FERRUM_DB_TLS_MODE in database mode (require, or verify-ca with database_ca_cert_pem). |
 | `database_ca_cert_pem` | `string` | `null` | Cloud SQL server CA (gcp-cloudsql-postgres output server_ca_cert_pem) for verify-ca. |
-| `existing_service_account_email` | `string` | `null` | Existing service account for the fleet (null creates a dedicated one). |
+| `existing_service_account_email` | `string` | `null` | Existing service account for the fleet (null creates a dedicated one). Default Compute Engine/App Engine service accounts are refused. |
 | `machine_type` | `string` | `"e2-standard-2"` | Machine type. |
 | `source_image` | `string` | see variables.tf | Boot image with cloud-init (Ubuntu 24.04 LTS by default). |
 | `boot_disk_kms_key_self_link` | `string` | `null` | Cloud KMS key for CMEK boot disks (null = Google-managed). |
@@ -167,6 +175,8 @@ and updates replace instances.
 | `enable_iap_ssh` | `bool` | `false` | Allow SSH from IAP TCP forwarding only. |
 | `http_port` | `number` | `80` | Public HTTP port (Edge listens on it directly; passthrough NLB). |
 | `https_port` | `number` | `443` | Public HTTPS (and HTTP/3) port (Edge listens on it directly). |
+| `enable_http_listener` | `bool` | `true` | Forwarding-rule and firewall port for TCP http_port -> Edge on the same port. false sets FERRUM_PROXY_HTTP_PORT=0; health checks then use https_port. |
+| `enable_https_listener` | `bool` | `true` | Forwarding-rule and firewall port for TCP https_port -> Edge on the same port, TLS passthrough (needs frontend TLS settings in edge_env/edge_secrets except in dp mode). false sets FERRUM_PROXY_HTTPS_PORT=0. |
 | `dns_managed_zone` | `string` | `null` | Existing Cloud DNS managed zone name for an A record (null = no record). |
 | `dns_project_id` | `string` | `null` | Project of the managed zone (null = project_id). |
 | `dns_record_name` | `string` | `null` | Fully qualified record name with trailing dot. |

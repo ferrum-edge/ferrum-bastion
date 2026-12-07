@@ -63,7 +63,9 @@ Details are in `terraform/modules/aws/edge-vm-fleet/README.md`. Key decisions:
   `terraform/modules/common/edge-cloud-init`). Amazon Linux 2023 meets the glibc ≥ 2.34 floor.
   Graviton (`c7g.large`) is the default.
 - **Hardening.** IMDSv2 required (hop limit 1), encrypted gp3, no public IP, no SSH key. Access
-  is through Session Manager (`AmazonSSMManagedInstanceCore`).
+  is through Session Manager, granted by an inline policy with only the actions AWS documents for
+  it (`ssm:UpdateInstanceInformation` and the four `ssmmessages` channel actions), not
+  `AmazonSSMManagedInstanceCore` (which also allows `ssm:GetParameter(s)` on every parameter).
 - **Ports.** `http_port`/`https_port` (default 80/443) are used by the NLB listener, the target
   group and Edge alike (`FERRUM_PROXY_HTTP_PORT`/`FERRUM_PROXY_HTTPS_PORT`, module-owned). There is
   no translation, for the Alt-Svc reason above.
@@ -73,7 +75,7 @@ Details are in `terraform/modules/aws/edge-vm-fleet/README.md`. Key decisions:
   - The opt-in `health_check_mode = "admin-http"` checks `GET /health` on 9000 for true readiness.
     It binds admin to `0.0.0.0` with `FERRUM_ADMIN_ALLOWED_CIDRS` = loopback plus the NLB subnets,
     and allows 9000 only from the NLB security group.
-  - `admin_ingress_cidrs` opens admin to operator CIDRs (never `/0`).
+  - `admin_ingress_cidrs` opens admin to operator CIDRs (prefix `/8` or longer; never `/0`).
 - **Rollouts.** ASG instance refresh at 100 % minimum healthy, with auto rollback. A 120 s
   deregistration delay covers Edge's drain (30 s default, 78 s worst case).
 

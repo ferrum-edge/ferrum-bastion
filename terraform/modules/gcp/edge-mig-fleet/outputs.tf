@@ -4,13 +4,11 @@ output "load_balancer_address" {
 }
 
 output "gateway_endpoints" {
-  description = "Render-contract gateway endpoints: list of {name, address, port, protocol}."
+  description = "Render-contract gateway endpoints of the enabled listeners: list of {name, address, port, protocol}."
   value = concat(
-    [
-      { name = "http", address = google_compute_address.edge.address, port = var.http_port, protocol = "TCP" },
-      { name = "https", address = google_compute_address.edge.address, port = var.https_port, protocol = "TCP" },
-    ],
-    var.enable_http3 ? [{ name = "http3", address = google_compute_address.edge.address, port = var.https_port, protocol = "UDP" }] : [],
+    var.enable_http_listener ? [{ name = "http", address = google_compute_address.edge.address, port = var.http_port, protocol = "TCP" }] : [],
+    var.enable_https_listener ? [{ name = "https", address = google_compute_address.edge.address, port = var.https_port, protocol = "TCP" }] : [],
+    local.http3_enabled ? [{ name = "http3", address = google_compute_address.edge.address, port = var.https_port, protocol = "UDP" }] : [],
   )
 }
 
