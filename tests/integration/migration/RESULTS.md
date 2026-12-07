@@ -53,7 +53,11 @@ durable legacy record upgrade, post-destroy retry and CI release serialization):
 `failures: 0`**, 32 s. Re-run 2026-12-07T11:30Z with the release build of commit `3f94852` (round-9
 VM host retirement, pre-deploy external-inventory recording, Ansible role coverage, K8s generated-key
 additions, immediate identity-bound `infra-destroy-apply`, pipeline freshness checks and Terraform
-hardening): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+hardening): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T12:10Z with the release
+build of commit `5468053` (round-10 VM `--limit` pinning, `host_id` machine-identity binding,
+last-host retirement, K8s managed-key tracking, backend-bound `infra-destroy-apply`, plan state-dir
+normalization, GitLab Deployments API freshness and Terraform plan fixes): **exit 0, 41 PASS,
+`failures: 0`**, 32 s.
 
 ## Cases
 
