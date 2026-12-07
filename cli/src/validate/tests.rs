@@ -310,11 +310,45 @@ fn nexus_rules() {
     assert!(!has(&errors(p.clone()), "BST-3009"));
     p["spec"]["products"]["edge"]["backendAllowIps"] = json!("public");
     assert!(has(&warnings(p.clone()), "BST-3012"));
-    // compose: the bundle decides (no error), but the stack is told
+    // compose renders both settings too; unset allowPrivateUpstreams is the bundle's evaluation
+    // default true there, so the default stack passes and Edge `both` is consistent.
     let mut p = nexus_patch();
+    assert!(!has(&errors(p.clone()), "BST-3009"));
+    assert!(!has(&warnings(p.clone()), "BST-3096"));
     p["spec"]["products"]["edge"]["backendAllowIps"] = json!("both");
     assert!(!has(&errors(p.clone()), "BST-3009"));
+    assert!(!has(&warnings(p.clone()), "BST-3096"));
+    // compose, Nexus private upstreams off: Edge must be public-only (was a BST-3096 warning)
+    p["spec"]["products"]["nexus"]["allowPrivateUpstreams"] = json!(false);
+    assert!(has(&errors(p.clone()), "BST-3009"));
+    p["spec"]["products"]["edge"]["backendAllowIps"] = json!("public");
+    assert!(!has(&errors(p.clone()), "BST-3009"));
+    assert!(!has(&warnings(p.clone()), "BST-3012"));
+    assert!(!has(&warnings(p.clone()), "BST-3096"));
+    // compose, Edge public with Nexus left at the bundle default (true): the reverse mismatch
+    p["spec"]["products"]["nexus"]
+        .as_object_mut()
+        .unwrap()
+        .remove("allowPrivateUpstreams");
+    assert!(has(&warnings(p.clone()), "BST-3012"));
+    // products.edge.env is still not applied on compose
+    p["spec"]["products"]["edge"]["env"] = json!({"FERRUM_LOG_FORMAT": "json"});
     assert!(has(&warnings(p), "BST-3096"));
+    // compose and kubernetes together: unset is false on kubernetes, so Edge `both` is refused there
+    let mut p = nexus_patch();
+    let both_targets = json!([{"name": "dev", "targets": [
+        {"name": "c", "type": "compose"},
+        {"name": "k", "type": "kubernetes", "kubernetes": {"context": "kind-dev", "namespace": "ferrum"}}]}]);
+    p["spec"]["environments"] = both_targets;
+    p["spec"]["products"]["edge"]
+        .as_object_mut()
+        .unwrap()
+        .remove("backendAllowIps");
+    assert!(has(&errors(p.clone()), "BST-3009"));
+    // ... and Edge public suits kubernetes but not the compose default
+    p["spec"]["products"]["edge"]["backendAllowIps"] = json!("public");
+    assert!(!has(&errors(p.clone()), "BST-3009"));
+    assert!(has(&warnings(p), "BST-3012"));
     // basic auth HMAC and secret key are required
     let f = fixture(nexus_patch());
     let mut l = f.loaded.clone();

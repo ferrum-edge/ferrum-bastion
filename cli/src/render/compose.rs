@@ -188,6 +188,10 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
             c.ports.admin.unwrap_or(9000).to_string(),
         );
         set("FERRUM_EDGE_ENABLE_HTTP3", edge.http3().to_string());
+        // Edge FERRUM_BACKEND_ALLOW_IPS; unset keeps the bundle default (`both`, Edge's own).
+        if let Some(ips) = &edge.backend_allow_ips {
+            set("FERRUM_EDGE_BACKEND_ALLOW_IPS", ips.clone());
+        }
         if edge.mode() == EdgeMode::File
             && let Some(p) = ctx.edge_config_path()
         {
@@ -216,6 +220,10 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
                 .unwrap_or_else(|| format!("http://127.0.0.1:{port}")),
         );
         set("FERRUM_NEXUS_DB_DRIVER", nexus_driver(eff).into());
+        // Nexus NEXUS_ALLOW_PRIVATE_UPSTREAMS; unset keeps the bundle's evaluation default `true`.
+        if let Some(allow) = eff.products.nexus.allow_private_upstreams {
+            set("FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS", allow.to_string());
+        }
     }
     if uses_managed_postgres(eff) || eff.edge_enabled() {
         // edge-init (always) and postgres share this image.

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Offline test of the helpers the real-cloud qualification runner (tests/qualification/cloud/run.sh)
+# uses after a billable deploy: the probe's endpoint extraction and the teardown's empty-state check.
+# A bug here only shows up after cloud resources exist, so it is tested without any cloud.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+run="$repo/tests/qualification/cloud/run.sh"
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/bastion-qual-helpers.XXXXXX")
+trap 'rm -rf -- "$tmpdir"' EXIT
+fail=0
+
+expect() { # name expected actual
+  if [[ "$2" == "$3" ]]; then
+    echo "ok: $1"
+  else
+    printf 'FAIL: %s\n  expected: %q\n  actual:   %q\n' "$1" "$2" "$3" >&2
+    fail=1
+  fi
+}
+
+# Outputs as ferrum-bastion records them (tofu output values, render contract section 5).
+cat >"$tmpdir/fleet.json" <<'JSON'
+{
+  "gateway_endpoints": [
+    {"name": "http", "address": "bq-1-nlb.elb.eu-west-1.amazonaws.com", "port": 80, "protocol": "tcp"},
+    {"name": "https", "address": "bq-1-nlb.elb.eu-west-1.amazonaws.com", "port": 443, "protocol": "tcp"},
+    {"name": "http", "address": "2001:db8::10", "port": 8000, "protocol": "tcp"}
+  ],
+  "database_url_secret_ref": {"sensitive": true}
+}
+JSON
+expect "endpoints: http entries only, IPv6 bracketed" \
+  "$(printf '%s\n' 'bq-1-nlb.elb.eu-west-1.amazonaws.com:80' '[2001:db8::10]:8000')" \
+  "$("$run" endpoints "$tmpdir/fleet.json")"
+
+echo '{"gateway_endpoints": []}' >"$tmpdir/none.json"
+expect "endpoints: none reported" "" "$("$run" endpoints "$tmpdir/none.json")"
+
+if "$run" endpoints "$tmpdir/missing.json" >/dev/null 2>&1; then
+  echo "FAIL: endpoints: a missing outputs file must fail" >&2
+  fail=1
+else
+  echo "ok: endpoints: missing outputs file fails"
+fi
+
+# `tofu show -json` documents: one with managed and data resources in a child module, one empty.
+cat >"$tmpdir/state.json" <<'JSON'
+{
+  "format_version": "1.0",
+  "values": {
+    "root_module": {
+      "resources": [{"address": "random_id.suffix", "mode": "managed"}],
+      "child_modules": [{
+        "address": "module.fleet",
+        "resources": [
+          {"address": "module.fleet.aws_lb.this", "mode": "managed"},
+          {"address": "module.fleet.data.aws_ami.al2023", "mode": "data"}
+        ]
+      }]
+    }
+  }
+}
+JSON
+expect "state-addresses: managed resources, child modules included" \
+  "$(printf '%s\n' 'random_id.suffix' 'module.fleet.aws_lb.this')" \
+  "$("$run" state-addresses "$tmpdir/state.json")"
+
+echo '{"format_version": "1.0"}' >"$tmpdir/empty-state.json"
+expect "state-addresses: empty state" "" "$("$run" state-addresses "$tmpdir/empty-state.json")"
+
+exit "$fail"

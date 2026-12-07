@@ -3,7 +3,8 @@
 # binary-method Edge role into an Ubuntu 24.04 container that runs systemd as PID 1.
 #
 #   tests/integration/ansible/run.sh                # static checks + converge
-#   tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check
+#   tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check and
+#                                                    # the controller-only existing-install check
 #
 # Needs: docker, python3, ansible-core >= 2.17, ansible-lint, yamllint and the community.docker
 # collection (docker connection plugin). BASTION_IT_COLLECTIONS_PATH is passed to Ansible as
@@ -118,6 +119,46 @@ for playbook in "$bundle"/playbooks/*.yml; do
     >>"$work/syntax.log" 2>&1 || { cat "$work/syntax.log" >&2; die "syntax-check $(basename "$playbook")"; }
 done
 record "ansible-playbook --syntax-check (5 playbooks)" pass "$(elapsed "$t0" "$(now)")"
+
+# ferrum_host's existing-installation check, on the controller against fixture directories (no
+# target, no Docker): a host without an ownership record is refused when it already holds Ferrum
+# files, unless the data was kept by this stack's own removal or bastion_adopt_host is set.
+t0=$(now)
+fx="$work/existing-install"
+existing() { # existing <name> <pass|refuse> [ansible-playbook args...]
+  local name=$1 expect=$2 rc=0
+  shift 2
+  ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/existing-install.yml" \
+    -e "fixture_root=$fx" "$@" >"$work/existing-$name.log" 2>&1 || rc=$?
+  if [[ "$expect" == pass && $rc -ne 0 ]]; then
+    tail -30 "$work/existing-$name.log" >&2
+    die "existing-install $name: expected success, got exit $rc"
+  fi
+  if [[ "$expect" == refuse ]] && { [[ $rc -eq 0 ]] || ! grep -q 'bastion_adopt_host=true' "$work/existing-$name.log"; }; then
+    tail -30 "$work/existing-$name.log" >&2
+    die "existing-install $name: expected a refusal naming bastion_adopt_host"
+  fi
+}
+reset_fixture() { rm -rf -- "$fx"; mkdir -p "$fx/etc-ferrum" "$fx/var-lib-ferrum"; }
+kept_marker() { # kept_marker <stack> <environment>: what ferrum_host's remove.yml writes into kept data
+  printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "%s"}\n' \
+    "$2" "$1" >"$fx/var-lib-ferrum/.bastion-kept.json"
+}
+reset_fixture
+existing empty pass # empty directories, as on a fresh host or a Packer-built image
+touch "$fx/etc-ferrum/ferrum-edge.env"
+existing standalone-config refuse
+grep -qF "$fx/etc-ferrum/ferrum-edge.env" "$work/existing-standalone-config.log" || die "the refusal does not name the file it found"
+existing standalone-config-adopt pass -e bastion_adopt_host=true
+reset_fixture
+touch "$fx/var-lib-ferrum/ferrum.db"
+existing standalone-data refuse
+kept_marker it ansible
+existing kept-by-this-stack pass
+kept_marker other-stack ansible
+existing kept-by-other-stack refuse
+record "ferrum_host on a host without a record: refuses existing config or data (also another stack's kept data), takes back its own kept data, adopts with bastion_adopt_host=true (6 scenarios on the controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
 
 if [[ $static_only -eq 1 ]]; then
   status="PASS (static only)"
@@ -333,6 +374,35 @@ in_target test -d /var/lib/ferrum || die "remove.yml deleted data without bastio
 [[ "$(in_target systemctl show -p LoadState --value ferrum-edge.service)" == "not-found" ]] || die "unit still loaded"
 record "remove.yml -e bastion_remove_confirm=ansible (files, unit, ownership record gone; /var/lib/ferrum kept)" \
   "pass (changed=$play_changed)" "$play_seconds"
+in_target python3 -c '
+import json
+m = json.load(open("/var/lib/ferrum/.bastion-kept.json"))
+assert (m["kind"], m["stack"], m["environment"]) == ("KeptData", "it", "ansible"), m
+' || die "remove.yml did not mark the kept data as this stack's"
+
+# 7b. A host without a record that holds a Ferrum install Bastion did not make is refused before any
+# change: here a standalone configuration file next to the kept data.
+in_target sh -c 'mkdir -p /etc/ferrum && echo "FERRUM_MODE=file" > /etc/ferrum/ferrum-edge.env'
+play site-standalone fail site.yml
+grep -q '/etc/ferrum/ferrum-edge.env' "$work/site-standalone.log" || die "the standalone install was not refused by ferrum_host"
+[[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed on a host with an unrecorded install"
+in_target test ! -e /etc/ferrum/bastion.json || die "site.yml recorded an unrecorded install as managed"
+record "site.yml refuses a host without a record that holds an unrecorded Ferrum install (changed=0, no record written)" \
+  pass "$play_seconds"
+
+# 7c. Data kept by this stack's own removal is taken back without bastion_adopt_host; then remove
+# again (data kept) so step 8 starts from the same host state.
+in_target rm -rf /etc/ferrum
+play site-kept 0 site.yml
+in_target test ! -e /var/lib/ferrum/.bastion-kept.json || die "site.yml left the kept-data marker"
+in_target python3 -c '
+import json
+r = json.load(open("/etc/ferrum/bastion.json"))
+assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
+' || die "site.yml did not record the host after taking back its kept data"
+record "site.yml takes back data kept by this stack's removal (marker removed, host recorded)" "pass (changed=$play_changed)" "$play_seconds"
+play remove-2 0 remove.yml -e bastion_remove_confirm=ansible
+in_target test ! -e /etc/ferrum || die "second remove.yml left /etc/ferrum"
 
 # 8. Standalone cloud-init user data (no Ansible roles): schema, then write_files + runcmd.
 t0=$(now)

@@ -6,6 +6,11 @@
 # environment. Credentials are short-lived OIDC tokens; no long-lived cloud secret is stored.
 # Teardown runs unconditionally after the deploy steps (also on failure, timeout or cancellation),
 # and a separate dispatch with mode=teardown removes a run whose runner died.
+#
+# Time budget (minutes): every step before teardown has its own timeout, and the job timeout is
+# their sum plus teardown's, so teardown always gets its full 45 minutes and fresh credentials:
+#   build 20 + tools 5 + prepare 10 + deploy ttl + probe 20 + teardown credentials 5 + teardown 45
+#   + record 5 + upload 5 = ttl + 115; the job allows ttl + 120.
 name: Cloud qualification
 
 on:
@@ -88,8 +93,10 @@ jobs:
           QUAL_RUN_LABEL="$label" tests/qualification/cloud/run.sh authorize
           {
             echo "label=$label"
+            # The first AWS session covers prepare (10), deploy (ttl) and probe (20), plus margin;
+            # teardown gets a session of its own.
             echo "session_seconds=$(( (QUAL_TTL_MINUTES + 45) * 60 ))"
-            echo "job_timeout=$(( QUAL_TTL_MINUTES + 60 ))"
+            echo "job_timeout=$(( QUAL_TTL_MINUTES + 120 ))"
           } >>"$GITHUB_OUTPUT"
 
   qualify:
@@ -117,8 +124,10 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch of 2026-03-27; upstream publishes no vX.Y.Z tags
       - name: Build ferrum-bastion at this commit
+        timeout-minutes: 20
         run: make cli-build
       - name: Install pinned tofu (sha256-verified)
+        timeout-minutes: 5
         run: scripts/ci/install-tools.sh tofu
 
       - name: AWS credentials (OIDC)
@@ -152,6 +161,7 @@ jobs:
           } >>"$GITHUB_ENV"
 
       - name: Prepare the stack
+        timeout-minutes: 10
         env:
           QUAL_STATE_BUCKET: ${{ inputs.provider == 'aws' && vars.BASTION_QUAL_AWS_STATE_BUCKET || vars.BASTION_QUAL_GCP_STATE_BUCKET }}
           QUAL_STATE_REGION: ${{ vars.BASTION_QUAL_AWS_STATE_REGION }}
@@ -170,15 +180,30 @@ jobs:
         timeout-minutes: 20
         run: tests/qualification/cloud/run.sh probe
 
+      # Fresh credentials for teardown, so a long deploy or probe cannot leave it with an expired
+      # session. GCP (workload identity federation) and Azure (ARM_USE_OIDC) mint new tokens from
+      # the job's OIDC token on demand and need no refresh step.
+      - name: AWS credentials for teardown (fresh OIDC session)
+        if: always() && inputs.provider == 'aws'
+        timeout-minutes: 5
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.BASTION_QUAL_AWS_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.BASTION_QUAL_AWS_ACCOUNT_ID }}
+          aws-region: ${{ inputs.region }}
+          role-duration-seconds: 3600
+          role-session-name: ${{ needs.authorize.outputs.label }}-teardown
       - name: Teardown (always)
         if: always()
         timeout-minutes: 45
         run: tests/qualification/cloud/run.sh teardown
       - name: Write the qualification record
         if: always()
+        timeout-minutes: 5
         run: tests/qualification/cloud/run.sh record
       - name: Upload evidence (redacted CLI output, plan, record)
         if: always()
+        timeout-minutes: 5
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cloud-qualification-${{ needs.authorize.outputs.label }}

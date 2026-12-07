@@ -241,6 +241,31 @@ run "postgres_without_admin_path_is_refused" {
   expect_failures = [azurerm_postgresql_flexible_server.this]
 }
 
+# Unprotected (deletion_protection = false): no lock, and the module applies and is destroyed by
+# the test's own cleanup. The protected case, where destroy must fail, is
+# tests/terraform/azure/deletion-guard (run by run.sh, which expects that suite to fail).
+run "postgres_unprotected_has_no_lock_and_destroys" {
+  command = apply
+
+  module {
+    source = "../../../terraform/modules/azure/postgres-flexible"
+  }
+
+  variables {
+    name                = "demo-dev-ferrum"
+    resource_group_name = "rg-ferrum"
+    location            = "westeurope"
+    delegated_subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/corp/subnets/postgres"
+    key_vault_id        = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-ferrum-test"
+    deletion_protection = false
+  }
+
+  assert {
+    condition     = length(azurerm_management_lock.server) == 0
+    error_message = "deletion_protection = false must not create the lock"
+  }
+}
+
 # ---- blueprints -------------------------------------------------------------------------------
 
 run "blueprint_fleet_brownfield_and_contract_outputs" {

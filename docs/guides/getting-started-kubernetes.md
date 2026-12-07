@@ -342,6 +342,13 @@ Before you use them:
   `chart` and `valuesFiles`.
 - Never point two tools at one release. Once Argo CD or Flux owns a release, stop running
   `ferrum-bastion deploy`, `deploy.sh` or `helm` against it.
+- Give every environment its own destination: copy each environment's Kubernetes target from the
+  stack (its cluster, as registered in Argo CD, and its `kubernetes.namespace`). Release names are
+  fixed, so two environments in one cluster and namespace would manage the same objects, and
+  staging's automated sync would overwrite production. The Argo CD examples use
+  `https://staging.k8s.example.com` and `https://prod.k8s.example.com` with namespace `ferrum`; the
+  `AppProject` admits exactly those two destinations. `tests/e2e/kubernetes/static.sh` refuses a
+  shared destination.
 - Secrets stay out of Git and must exist before the first sync. Use `externalSecret` references
   (their `ExternalSecret` objects are in `manifests/`), SOPS with Flux, or your own process. The CLI
   creates Secrets only as part of `deploy`, which also installs the releases. With

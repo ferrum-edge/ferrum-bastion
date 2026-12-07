@@ -114,10 +114,12 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 | `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` | Edge proxy ports, published N:N (the same number on the host and in the container) | `8000` / `8443` |
 | `FERRUM_EDGE_ADMIN_PORT` | published host port of the admin API (loopback only; container port 9000) | `9000` |
 | `FERRUM_EDGE_ENABLE_HTTP3` | Edge `FERRUM_ENABLE_HTTP3`; UDP is published only by `compose.http3.yaml` | `false` |
+| `FERRUM_EDGE_BACKEND_ALLOW_IPS` | Edge `FERRUM_BACKEND_ALLOW_IPS` backend egress mode: `both`, `private` or `public` (ferrum-edge v1.0.1 `docs/configuration.md:1084`) | `both`; `public` with `compose.production.yaml` |
 | `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document | `./config/resources.yaml` |
 | `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | none / `3000` |
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin (`NEXUS_PUBLIC_URL`) | none / `8787` / `http://127.0.0.1:8787` |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` (volume `nexus-data`) or `postgres` (`NEXUS_DB_URL` in `nexus.env`) | `sqlite` |
+| `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS` (ferrum-nexus v1.0.0 `server/src/config/index.ts:703`, Nexus default `false`). With `false`, Nexus publishes only while Edge allows public backends only (`FERRUM_EDGE_BACKEND_ALLOW_IPS=public`) | `true` (evaluation); `false` with `compose.production.yaml` |
 | `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:f2f98726…` |
 
 Product settings this bundle fixes, with their upstream source, are commented inline in
@@ -140,8 +142,9 @@ Product settings this bundle fixes, with their upstream source, are commented in
   `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true`, `FERRUM_SECURE_COOKIES=false` and
   `FERRUM_JWT_NAMESPACES=<namespace>`. **Evaluation only** (label
   `com.ferrumedge.bastion.evaluation-only=true`).
-- Nexus (base file) runs `NEXUS_COOKIE_SECURE=false`, `FERRUM_ADMIN_ALLOW_INSECURE_HTTP=true` and
-  `NEXUS_ALLOW_PRIVATE_UPSTREAMS=true`. **Evaluation only.** Exactly one Nexus instance: never scale it.
+- Nexus (base file) runs `NEXUS_COOKIE_SECURE=false`, `FERRUM_ADMIN_ALLOW_INSECURE_HTTP=true` and,
+  unless `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` says otherwise, `NEXUS_ALLOW_PRIVATE_UPSTREAMS=true`.
+  **Evaluation only.** Exactly one Nexus instance: never scale it.
 
 ## Security posture
 
@@ -182,8 +185,9 @@ Adds `proxy` (nginx, the only service on `:443`; keep `FERRUM_EDGE_HTTPS_PORT` o
 bind address, or Docker refuses the second publish) and `oauth2-proxy` (OIDC). Foundry switches to
 `trusted-proxy` auth with Secure cookies and HSTS; Foundry and Nexus lose their host ports; Nexus
 gets Secure cookies, `NEXUS_TRUSTED_PROXIES=<subnet>` and `NEXUS_ALLOW_PRIVATE_UPSTREAMS=false`,
-and Edge gets `FERRUM_BACKEND_ALLOW_IPS=public` (Nexus's public-only guarantee; read the comment in
-the overlay if Edge must reach private backends). Additional files in `BASTION_SECRETS_DIR`:
+and Edge gets `FERRUM_BACKEND_ALLOW_IPS=public` (Nexus's public-only guarantee). Both are defaults:
+explicit `FERRUM_EDGE_BACKEND_ALLOW_IPS` / `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` in `bastion.env`
+win; read the comment in the overlay if Edge must reach private backends. Additional files in `BASTION_SECRETS_DIR`:
 
 ```bash
 TPS="$(openssl rand -hex 32)"

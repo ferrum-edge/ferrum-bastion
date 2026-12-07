@@ -46,6 +46,11 @@
     - ferrum_host_record_stat.stat.exists
     - ferrum_host_adopt | bool
 
+# No record yet: refuse a host that already holds a Ferrum installation Bastion did not make.
+- name: Look for an existing Ferrum installation on a host without an ownership record
+  ansible.builtin.include_tasks: existing_install.yml
+  when: not ferrum_host_record_stat.stat.exists
+
 - name: Install base packages (Debian family)
   ansible.builtin.apt:
     name: "{{ ferrum_host_packages_debian + (['systemd-timesyncd'] if ferrum_host_time_sync else []) }}"
@@ -100,3 +105,10 @@
     owner: root
     group: root
     mode: "0644"
+
+# The record now covers the data a previous removal kept; its marker has done its job.
+- name: Remove markers of data kept by an earlier removal
+  ansible.builtin.file:
+    path: "{{ item }}/{{ ferrum_host_kept_marker }}"
+    state: absent
+  loop: "{{ ferrum_host_data_dirs }}"

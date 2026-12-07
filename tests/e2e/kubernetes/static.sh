@@ -8,12 +8,14 @@
 #   4. negative renders: unsafe or unbootable values must be refused, and HTTP/3 port mismatches
 #      must be flagged;
 #   5. kustomize base is current and every overlay builds -> kubeconform;
-#   6. kubernetes/manifests and gitops examples -> kubeconform.
+#   6. kubernetes/manifests and gitops examples -> kubeconform; Argo CD destinations are one per
+#      environment and admitted by the AppProject (check-gitops-destinations.py, needs PyYAML).
 # CRDs (ServiceMonitor, HTTPRoute, ExternalSecret, Argo CD, Flux, ...) are validated against the
 # datreeio CRDs-catalog schemas; nothing is skipped with -ignore-missing-schemas.
 # A successful render is NOT a deployment test (tests/e2e/kubernetes/run.sh is).
 #
-# Requirements: helm, kubeconform, kubectl (kustomize). Network access for the first kubeconform
+# Requirements: helm, kubeconform, kubectl (kustomize), python3 with PyYAML (PYTHON overrides the
+# interpreter). Network access for the first kubeconform
 # run (schemas are cached in tests/e2e/kubernetes/.work/static/kubeconform-cache).
 set -euo pipefail
 
@@ -248,6 +250,14 @@ kubeconform_dir kustomize "$OUT/kustomize"
 # 6. Plain manifests and GitOps examples --------------------------------------------------------------
 kubeconform_dir manifests "$K8S/manifests"
 kubeconform_dir gitops "$ROOT/gitops/argocd" "$ROOT/gitops/flux"
+# Each Argo CD environment needs its own destination (fixed release names), admitted by the AppProject.
+if "${PYTHON:-python3}" "$ROOT/tests/e2e/kubernetes/check-gitops-destinations.py" "$ROOT/gitops/argocd" \
+    >"$OUT/gitops-destinations.log" 2>&1; then
+  ok "Argo CD destinations: one per environment, all in the AppProject"
+else
+  bad "Argo CD destinations (see $OUT/gitops-destinations.log)"
+  sed 's/^/      /' "$OUT/gitops-destinations.log" | head -20
+fi
 
 echo
 echo "static: $CHECKS checks, $FAILURES failed (outputs in $OUT)"

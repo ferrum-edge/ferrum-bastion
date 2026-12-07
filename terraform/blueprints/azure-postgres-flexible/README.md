@@ -46,9 +46,13 @@ import {
   VNet and resolve the private DNS zone can connect.
 - `require_secure_transport = on` and `ssl_min_protocol_version = TLSv1.2`. Connection and
   checkpoint logging is on.
-- A `CanNotDelete` management lock is on by default (`deletion_protection`). `tofu destroy`
-  fails until you apply `deletion_protection = false`. The Key Vault provider features keep
-  soft-deleted secrets: they are recovered, not purged, on destroy.
+- A `CanNotDelete` management lock is on by default (`deletion_protection`). The lock sits in
+  the same state as the server, so it carries `prevent_destroy`: any plan that would delete it
+  fails before anything changes. That covers `tofu destroy`, `ferrum-bastion destroy
+  --delete-data` and setting `deletion_protection = false` on an existing server. Removing the
+  protection is a separate step outside Terraform ([below](#removing-deletion-protection)).
+  The Key Vault provider features keep soft-deleted secrets: they are recovered, not purged, on
+  destroy.
 - The administrator password comes from an ephemeral `random_password`. It reaches the server
   (`administrator_password_wo`) and Key Vault (`value_wo`) only through write-only arguments, so
   **it is never in Terraform state or plans**. Bump `administrator_password_version` to rotate
@@ -96,6 +100,28 @@ On the fleet, use `database_tls_mode = "verify-full"` (the default). The URL hos
 whether Edge's bundled public roots validate the Azure certificate chain at runtime. If they do
 not, supply the CA through `FERRUM_DB_TLS_CA_CERT_SOURCE` (upstream `docs/configuration.md:374`).
 
+## Removing deletion protection
+
+Destroying a protected server takes two separate steps. The first can be reviewed on its own,
+and the second fails until the first is done.
+
+1. Remove the lock, outside a destroy. Use an identity allowed to delete management locks
+   (`Microsoft.Authorization/locks/delete`, for example Owner or User Access Administrator):
+
+   ```bash
+   # In terraform.tfvars (or the stack's blueprint variables): deletion_protection = false
+   tofu state rm 'module.postgres.azurerm_management_lock.server[0]'
+   az lock list --resource-group <server resource group> --output table   # find <name>-do-not-delete
+   az lock delete --ids <lock id>
+   tofu plan    # must show no change for the lock
+   ```
+
+   Forgetting `deletion_protection = false` makes the next plan create the lock again. Skipping
+   `az lock delete` leaves the lock in Azure, which then refuses to delete the server.
+2. Destroy: `tofu destroy`, or `ferrum-bastion destroy --env <env> --delete-data` for a stack
+   target. Take a backup first if the data matters: the destroy deletes the server and its
+   database.
+
 ## Protocol limitations
 
 - PostgreSQL wire protocol on 5432 over TLS 1.2+, reachable only from linked VNets.
@@ -132,7 +158,7 @@ not, supply the CA through `FERRUM_DB_TLS_CA_CERT_SOURCE` (upstream `docs/config
 | `standby_availability_zone` | `string` | `null` | Standby zone for ZoneRedundant HA. |
 | `backup_retention_days` | `number` | `14` | Point-in-time restore window (7-35 days). |
 | `geo_redundant_backup_enabled` | `bool` | `false` | Geo-redundant backups (immutable after creation). |
-| `deletion_protection` | `bool` | `true` | CanNotDelete management lock on the server. |
+| `deletion_protection` | `bool` | `true` | CanNotDelete management lock on the server, guarded by `prevent_destroy`: destroy fails until the lock is removed out of band ([Removing deletion protection](#removing-deletion-protection)). `false` only skips creating it. |
 | `entra_administrator` | `object(...)` | `null` | Entra principal {object_id, principal_name, principal_type} made server administrator. |
 | `password_auth_enabled` | `bool` | `true` | Password authentication (required for Ferrum Edge, which has no Entra token support upstream). |
 | `administrator_login` | `string` | `"ferrumadmin"` | Password administrator login. |

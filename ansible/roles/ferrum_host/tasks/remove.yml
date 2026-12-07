@@ -12,6 +12,38 @@
     path: "{{ ferrum_host_config_dir }}/bastion.json"
     state: absent
 
+# Data kept by this removal (bastion_remove_data=false) is marked as this stack's, so a later
+# site.yml for the same stack and environment takes it back without bastion_adopt_host. Any other
+# data on a host without an ownership record is refused (tasks/main.yml).
+- name: Find the data directories this removal keeps
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ ferrum_host_data_dirs }}"
+  register: ferrum_host_data_dir_stats
+  when: not (bastion_remove_data | default(false) | bool)
+
+- name: Mark kept data as this stack's
+  ansible.builtin.copy:
+    dest: "{{ item.item }}/{{ ferrum_host_kept_marker }}"
+    content: "{{ ferrum_host_kept_record | to_nice_json(indent=2, sort_keys=true) }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ ferrum_host_data_dir_stats.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  vars:
+    ferrum_host_kept_record:
+      apiVersion: bastion.ferrumedge.com/v1alpha1
+      kind: KeptData
+      managedBy: ferrum-bastion
+      stack: "{{ bastion_stack }}"
+      environment: "{{ bastion_environment }}"
+  when:
+    - not (bastion_remove_data | default(false) | bool)
+    - item.stat is defined
+    - item.stat.isdir | default(false)
+
 - name: Find what is left in the configuration directory
   ansible.builtin.find:
     paths: "{{ ferrum_host_config_dir }}"

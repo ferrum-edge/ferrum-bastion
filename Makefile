@@ -115,8 +115,9 @@ test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn
 	tests/terraform/gcp/run.sh
 
 .PHONY: test-unit
-test-unit: ## Fast repository invariants and the suite-release tool's tests (no network)
+test-unit: ## Fast repository invariants, offline helper tests and the suite-release tool's tests (no network, no Docker)
 	tests/unit/systemd_unit_parity.sh
+	tests/unit/qualification_helpers.sh
 	$(PYTHON) -m unittest discover -s tests/unit -p 'test_*.py'
 
 .PHONY: test-ansible

@@ -1,0 +1,82 @@
+# Existing-installation check for a host WITHOUT an ownership record (included from main.yml).
+# The host must not already hold a Ferrum install that Bastion did not make: recording it as
+# managed would let a later remove.yml with bastion_remove_data=true delete its data. What is
+# checked is listed in defaults/main.yml. Read-only, so it also runs in check mode.
+# tests/integration/ansible/existing-install.yml exercises it against fixture directories.
+- name: List entries in the Ferrum configuration and data directories
+  ansible.builtin.find:
+    paths: "{{ ferrum_host_install_dirs }}"
+    file_type: any
+    hidden: true
+  register: ferrum_host_existing_entries
+
+- name: Read markers of data kept by an earlier removal
+  ansible.builtin.slurp:
+    src: "{{ item }}/{{ ferrum_host_kept_marker }}"
+  loop: "{{ ferrum_host_data_dirs }}"
+  register: ferrum_host_kept_markers
+  failed_when: false
+
+- name: Read the service states
+  ansible.builtin.service_facts:
+
+- name: List containers (when docker is installed)
+  ansible.builtin.command: docker ps --all --format "{{ '{{' }}.Names{{ '}}' }}"
+  register: ferrum_host_existing_containers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Start with no kept data directories
+  ansible.builtin.set_fact:
+    ferrum_host_kept_dirs: []
+
+- name: Note data directories this stack's own removal kept
+  ansible.builtin.set_fact:
+    ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [item.item | regex_replace('/+$', '')] }}"
+  loop: "{{ ferrum_host_kept_markers.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - item.content is defined
+    - (item.content | b64decode | from_json).stack | default('') == bastion_stack
+    - (item.content | b64decode | from_json).environment | default('') == bastion_environment
+
+- name: Collect what belongs to an installation Bastion did not record
+  ansible.builtin.set_fact:
+    ferrum_host_found: >-
+      {{ (ferrum_host_existing_entries.files | default([]) | map(attribute='path')
+          | reject('search', ferrum_host_kept_regex) | list)
+         + (['ferrum-edge.service (running)']
+            if ansible_facts.services | default({}) | dict2items
+               | selectattr('key', 'equalto', 'ferrum-edge.service')
+               | selectattr('value.state', 'equalto', 'running') | list | length > 0 else [])
+         + (ferrum_host_existing_containers.stdout_lines | default([])
+            | select('in', ferrum_host_container_names) | map('regex_replace', '^', 'container ') | list) }}
+  vars:
+    # Entries directly inside a kept data directory (find does not recurse), or nothing.
+    ferrum_host_kept_regex: >-
+      {{ ('^(' ~ (ferrum_host_kept_dirs | map('regex_escape') | join('|')) ~ ')/[^/]+$')
+         if ferrum_host_kept_dirs | length > 0 else '^$' }}
+
+- name: Refuse to record an existing Ferrum installation as managed
+  ansible.builtin.assert:
+    that:
+      - ferrum_host_found | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }} has no {{ ferrum_host_config_dir }}/bastion.json but already holds a Ferrum
+      installation that Bastion did not record: {{ ferrum_host_found[:10] | join(', ') }}{{ ' …' if ferrum_host_found | length > 10 else '' }}.
+      Refusing to take it over: recording it as managed would let a later remove.yml with
+      bastion_remove_data=true delete its data. If this stack should own it, re-run once with
+      -e bastion_adopt_host=true.
+    quiet: true
+  when: not (ferrum_host_adopt | bool)
+
+- name: Report the adopted installation
+  ansible.builtin.debug:
+    msg: >-
+      bastion_adopt_host=true: recording {{ inventory_hostname }} for {{ bastion_stack }}/{{ bastion_environment }}
+      with its existing installation ({{ ferrum_host_found[:10] | join(', ') }})
+  when:
+    - ferrum_host_adopt | bool
+    - ferrum_host_found | length > 0

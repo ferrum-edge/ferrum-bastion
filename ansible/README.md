@@ -68,7 +68,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | `ferrum_foundry_image` | catalog digest | Foundry image |
 | `ferrum_nexus_image` | — (required) | Nexus image; Nexus publishes none |
 | `bastion_lock_digest` | — | Optional: recorded as `lockDigest` in `bastion.json` |
-| `bastion_adopt_host` | `false` | Pass once as `-e bastion_adopt_host=true` to take over a host recorded for another stack or environment (see Operations); the CLI never sets it |
+| `bastion_adopt_host` | `false` | Pass once as `-e bastion_adopt_host=true` to take over a host recorded for another stack or environment, or a host without a record that already holds a Ferrum installation (see Operations); the CLI never sets it |
 
 Role defaults (`roles/*/defaults/main.yml`) document everything else, for example
 `ferrum_foundry_admin_url`, `ferrum_foundry_auth_mode`, `ferrum_nexus_public_url` (required),
@@ -123,10 +123,20 @@ A secret that is unset on a later run is removed from the secrets file (the file
   host to this stack deliberately, run `ansible-playbook playbooks/site.yml -e bastion_adopt_host=true`
   once from the bundle (the CLI does not pass this flag); the units of the other stack's install
   are then converged to this stack's settings.
+  A host **without** a record is also refused, before any change, when it already holds a Ferrum
+  installation Bastion did not record: any entry in `/etc/ferrum`, `/var/lib/ferrum` or
+  `/var/lib/ferrum-nexus` (`ferrum_host_install_dirs`), a running `ferrum-edge.service`, or a
+  `ferrum-foundry`/`ferrum-nexus` container. Recording such a host as `managed` would let a later
+  `remove.yml -e bastion_remove_data=true` delete data Bastion never owned. Empty directories and
+  an installed but unconfigured unit (the Packer image) pass. Data kept by this stack's own
+  `remove.yml` carries a `.bastion-kept.json` marker naming the stack and environment and is taken
+  back without the flag (the marker is deleted once the record is written); anything else, including
+  a host set up by the standalone cloud-init user data, needs `-e bastion_adopt_host=true` once.
 - **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
   Hosts whose `/etc/ferrum/bastion.json` does not record this stack and environment as `managed`
   are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless
-  `-e bastion_remove_data=true`. Set `bastion_environment_protected: true` to also require
+  `-e bastion_remove_data=true`; kept data directories get a `.bastion-kept.json` marker so that
+  this stack and environment can take them back (see Ownership). Set `bastion_environment_protected: true` to also require
   `-e bastion_remove_protected=true`. Kernel settings stay in effect until reboot; images and the
   container runtime are kept.
 - **Drift.** `ansible-playbook playbooks/drift.yml --check --diff` (same `BASTION_SECRET_*` as

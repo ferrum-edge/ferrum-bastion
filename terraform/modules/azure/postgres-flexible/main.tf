@@ -181,13 +181,22 @@ resource "azurerm_postgresql_flexible_server_database" "ferrum" {
   collation = "en_US.utf8"
 }
 
+# Deletion protection. The lock lives in the same state as the server, so a plain destroy would
+# delete the lock first and then the server. prevent_destroy stops that: every plan that would
+# delete the lock (a destroy, or deletion_protection = false) fails before anything changes.
+# Removing protection is a separate, deliberate step outside Terraform (blueprint README,
+# "Removing deletion protection").
 resource "azurerm_management_lock" "server" {
   count = var.deletion_protection ? 1 : 0
 
   name       = "${var.name}-do-not-delete"
   scope      = azurerm_postgresql_flexible_server.this.id
   lock_level = "CanNotDelete"
-  notes      = "Ferrum Bastion deletion protection: remove explicitly (deletion_protection = false) before destroying data."
+  notes      = "Ferrum Bastion deletion protection: remove it on purpose (state rm, then az lock delete) before destroying data."
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---- Key Vault: values sent write-only, never stored in state -------------------------------

@@ -69,6 +69,9 @@ services:
       FERRUM_LOG_LEVEL: ${FERRUM_EDGE_LOG_LEVEL:-warn}
       # HTTP/3 needs frontend TLS material as well (docs/http3.md:32-50); UDP is published by compose.http3.yaml.
       FERRUM_ENABLE_HTTP3: ${FERRUM_EDGE_ENABLE_HTTP3:-false}
+      # Backend egress mode: both | private | public (ferrum-edge v1.0.1 docs/configuration.md:1084,
+      # default both). Nexus with NEXUS_ALLOW_PRIVATE_UPSTREAMS=false needs public.
+      FERRUM_BACKEND_ALLOW_IPS: ${FERRUM_EDGE_BACKEND_ALLOW_IPS:-both}
       # Edge listens on the same port numbers it is published on (N:N below). Its HTTP/3
       # advertisement is `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (docs/http3.md:41-45), so a
       # container port that differs from the host port would send clients to the wrong UDP port.
@@ -264,9 +267,11 @@ services:
       FERRUM_ADMIN_ALLOW_INSECURE_HTTP: "true"
       # Must equal the Edge namespace (Nexus default is `nexus`, Edge default `ferrum`; docs/operations.md:326-345).
       FERRUM_NAMESPACE: ${FERRUM_EDGE_NAMESPACE:-ferrum}
-      # Evaluation: let providers publish private/internal upstreams; Edge keeps its default
-      # FERRUM_BACKEND_ALLOW_IPS=both. Production overlay restores the public-only guarantee.
-      NEXUS_ALLOW_PRIVATE_UPSTREAMS: "true"
+      # Whether API upstreams may be private/internal (ferrum-nexus v1.0.0 server/src/config/index.ts:703,
+      # Nexus default false). Evaluation default true, matching Edge's default FERRUM_BACKEND_ALLOW_IPS=both;
+      # with false, Nexus publishes only while Edge allows public backends only
+      # (FERRUM_EDGE_BACKEND_ALLOW_IPS=public). The production overlay defaults to false.
+      NEXUS_ALLOW_PRIVATE_UPSTREAMS: ${FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS:-true}
     # NEXUS_SECRET_KEY, FERRUM_ADMIN_JWT_SECRET (= Edge's), NEXUS_BOOTSTRAP_TOKEN, NEXUS_DB_URL (postgres).
     env_file:
       - path: ${BASTION_SECRETS_DIR}/nexus.env

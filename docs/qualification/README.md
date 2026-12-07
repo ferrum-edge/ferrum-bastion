@@ -60,8 +60,14 @@ provider can be called more than `partial`.
   - AWS: one `t4g.small`, one NAT gateway, one internet-facing NLB.
   - Azure: one `Standard_B2s`, a NAT gateway, one public load balancer, a resource group created for the run.
   - Google Cloud: one `e2-small`, Cloud NAT, one passthrough network load balancer.
-- The deploy phase has a hard step timeout (`ttl_minutes`). The job has `ttl_minutes + 60`, which
-  leaves room for teardown.
+- The deploy phase has a hard step timeout (`ttl_minutes`), and every other step before teardown
+  has its own timeout (build 20, prepare 10, probe 20 minutes). The job timeout, `ttl_minutes + 120`,
+  is the sum of all step timeouts plus a margin, so teardown always gets its full 45 minutes, however
+  long the earlier steps took.
+- Teardown runs with fresh credentials. On AWS it assumes the role again for a one-hour session
+  right before teardown, so an expired deploy session cannot stop the cleanup. Google Cloud
+  (workload identity federation) and Azure (`ARM_USE_OIDC`) obtain new tokens from the job's OIDC
+  token when they need them.
 - One run per provider at a time (workflow concurrency group). A running qualification is never
   cancelled automatically.
 - Every resource carries `managed-by=ferrum-bastion`, `bastion-stack=<label>`,
@@ -72,8 +78,8 @@ provider can be called more than `partial`.
 - Set a budget alarm on the qualification account, subscription or project. Bastion cannot do this
   for you.
 
-Costs are whatever your provider charges for those resources for at most `ttl_minutes + 45`
-minutes. This repository quotes no prices.
+Costs are whatever your provider charges for those resources for at most `ttl_minutes + 65`
+minutes (deploy, then at most 20 minutes of probing and 45 minutes of teardown). This repository quotes no prices.
 
 ### One-time setup (repository administrators)
 
@@ -92,7 +98,8 @@ Use a dedicated sandbox account, subscription or project with nothing else in it
 3. Configure OIDC trust for GitHub Actions. Restrict it to this repository **and** the
    `cloud-qualification` environment (subject `repo:<org>/<repo>:environment:cloud-qualification`).
    - AWS: an IAM role trusted by the `token.actions.githubusercontent.com` OIDC provider. Set its
-     maximum session duration to at least 3 hours (the workflow asks for `ttl + 45` minutes).
+     maximum session duration to at least 3 hours. The workflow asks for `ttl + 45` minutes for
+     prepare, deploy and probe, then for a separate one-hour session for teardown.
    - Azure: an app registration or user-assigned identity with a federated credential. Give it
      rights on the sandbox subscription and `Storage Blob Data Contributor` on the state container.
    - Google Cloud: a workload identity pool and provider with an attribute condition on the repository

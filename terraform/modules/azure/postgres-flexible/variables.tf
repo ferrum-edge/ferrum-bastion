@@ -126,7 +126,7 @@ variable "database_name" {
 }
 
 variable "deletion_protection" {
-  description = "Put a CanNotDelete management lock on the server (Azure's deletion protection). Removing it is an explicit, separate change."
+  description = "Put a CanNotDelete management lock on the server (Azure's deletion protection). The lock has prevent_destroy: once created, no plan may delete it, so turning this off later needs the out-of-band removal in the blueprint README; false only skips creating it."
   type        = bool
   default     = true
 }

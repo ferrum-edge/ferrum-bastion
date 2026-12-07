@@ -2,7 +2,7 @@
 
 ```bash
 tests/integration/ansible/run.sh                # static checks + real converge (Docker, network)
-tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check only
+tests/integration/ansible/run.sh --static-only  # static checks and the existing-install check (no Docker target)
 ```
 
 Needs Docker, Python 3, ansible-core 2.17+, ansible-lint, yamllint and the `community.docker`
@@ -18,7 +18,12 @@ PID 1, run as a privileged container and reached with the `community.docker.dock
 It stands in for a VM; the playbooks run unchanged from `ansible/`.
 
 1. `yamllint` (ansible/, vm/, this directory), `ansible-lint --offline --strict --profile production`
-   in `ansible/`, `ansible-playbook --syntax-check` of all five playbooks.
+   in `ansible/`, `ansible-playbook --syntax-check` of all five playbooks. Then
+   `existing-install.yml` runs `ferrum_host`'s check for a host without an ownership record on the
+   controller, against fixture directories (no target, no Docker): empty directories pass; a
+   configuration file or a data file is refused with a message naming it and `bastion_adopt_host`;
+   `-e bastion_adopt_host=true` passes; data marked as kept by this stack passes, and data marked
+   for another stack is refused.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,
@@ -38,7 +43,10 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 7. `upgrade.yml` at the same version: health-gated, `changed=0`.
 8. `remove.yml` without confirmation refuses before any removal play; with
    `-e bastion_remove_confirm=ansible` it removes binary, unit, env files, resources, tuning files,
-   download cache and the ownership record and keeps `/var/lib/ferrum`.
+   download cache and the ownership record and keeps `/var/lib/ferrum`, marked with
+   `.bastion-kept.json` for this stack. A standalone `/etc/ferrum/ferrum-edge.env` is then written:
+   `site.yml` refuses the host without a record (`changed=0`, no record written). Without it,
+   `site.yml` takes the kept data back (marker removed, host recorded), and `remove.yml` runs again.
 9. `vm/cloud-init/ferrum-edge.yaml`: `cloud-init schema` (Ubuntu 24.04 cloud-init, unprivileged
    container), then its `packages`, `write_files` and `runcmd` applied by `cloud-init-apply.yml`: download and
    sha256 check, unit active, `/health` 200.
@@ -61,6 +69,9 @@ Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorde
 
 Not proven (lint, argument specs and syntax-check only):
 
+- Added after the last recorded run, not yet run in the container: the refusal of a host without a
+  record that holds an unrecorded install, and the take-back of this stack's kept data (step 8).
+  The controller-only existing-install scenarios of step 1 have run and pass.
 - `ferrum_edge` container method, `ferrum_container_runtime`, `ferrum_foundry`, `ferrum_nexus`
   (Docker-in-Docker inside the systemd container was not attempted).
 - Edge database, cp and dp modes; `ferrum_edge_secret_refs` (native references); x86_64; Debian,
