@@ -128,6 +128,162 @@ pub fn managed_secret_names(lay: &kubernetes::Layout) -> Vec<String> {
     names
 }
 
+/// What Bastion reads of a Secret that a controller writes for one of its rendered objects:
+/// its name, labels, the names of its ExternalSecret owners and cert-manager's
+/// `certificate-name` annotation. Never its data, never another annotation
+/// (`last-applied-configuration` can hold values).
+pub const PRODUCED_SECRET_FIELDS: &str = r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}{"\t"}{.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}{"\t"}{.metadata.annotations.cert-manager\.io/certificate-name}"#;
+
+/// One object of a rendered manifest that Bastion applies with `kubectl` (an ExternalSecret or
+/// a cert-manager Certificate of `manifests/`).
+#[derive(Debug, Clone)]
+pub struct RenderedObject {
+    /// `ExternalSecret`, `Certificate`, ...
+    pub kind: String,
+    /// The type as kubectl takes it: `<kind>.<group>` (`externalsecret.external-secrets.io`),
+    /// or the lowercase kind for the core group.
+    pub resource: String,
+    pub name: String,
+    /// The Secret its controller writes: `spec.target.name` of an ExternalSecret (its own name
+    /// when unset), `spec.secretName` of a Certificate.
+    pub produces: Option<String>,
+    pub doc: Value,
+}
+
+impl RenderedObject {
+    pub fn display(&self, ns: &str) -> String {
+        format!("{} {ns}/{}", self.kind, self.name)
+    }
+}
+
+/// The objects of a rendered multi-document manifest (`---` separators, header comments) of
+/// namespace `ns`. A document without kind, apiVersion or name, or for another namespace, is
+/// an error (BST-6014): what is applied or deleted is never guessed.
+pub fn parse_rendered_objects(text: &str, ns: &str, file: &str) -> Result<Vec<RenderedObject>> {
+    let bad = |why: String| BastionError::failure("BST-6014", format!("{file}: {why}"));
+    let mut docs = vec![String::new()];
+    for line in text.lines() {
+        if line.trim_end() == "---" {
+            docs.push(String::new());
+        } else if let Some(d) = docs.last_mut() {
+            d.push_str(line);
+            d.push('\n');
+        }
+    }
+    let mut objects = Vec::new();
+    for d in docs {
+        let doc = crate::util::parse_yaml(&d, file).map_err(|e| bad(e.message))?;
+        if doc.is_null() {
+            continue;
+        }
+        let field = |p: &str| doc.pointer(p).and_then(Value::as_str).unwrap_or("");
+        let (kind, api, name) = (
+            field("/kind"),
+            field("/apiVersion"),
+            field("/metadata/name"),
+        );
+        if kind.is_empty() || api.is_empty() || name.is_empty() {
+            return Err(bad(
+                "a document lacks kind, apiVersion or metadata.name".into()
+            ));
+        }
+        let at = field("/metadata/namespace");
+        if !at.is_empty() && at != ns {
+            return Err(bad(format!(
+                "{kind} {name} is for namespace {at}, not {ns}"
+            )));
+        }
+        let resource = match api.split_once('/') {
+            Some((group, _)) => format!("{}.{group}", kind.to_ascii_lowercase()),
+            None => kind.to_ascii_lowercase(),
+        };
+        let produces = match kind {
+            "ExternalSecret" => Some(
+                doc.pointer("/spec/target/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name)
+                    .to_string(),
+            ),
+            "Certificate" => doc
+                .pointer("/spec/secretName")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            _ => None,
+        };
+        objects.push(RenderedObject {
+            kind: kind.to_string(),
+            resource,
+            name: name.to_string(),
+            produces,
+            doc: doc.clone(),
+        });
+    }
+    Ok(objects)
+}
+
+/// Who wrote a Secret that a rendered object's controller writes, from
+/// [`PRODUCED_SECRET_FIELDS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretOrigin {
+    Absent,
+    /// Carries this stack environment's ownership labels.
+    Ours,
+    /// Exists without them: the ExternalSecrets that own it and the Certificate cert-manager
+    /// issued it for (empty when none).
+    Other {
+        external_secrets: Vec<String>,
+        certificate: String,
+    },
+}
+
+impl SecretOrigin {
+    /// Written by `o`'s controller for `o` (by ExternalSecret owner name or cert-manager's
+    /// certificate-name annotation).
+    pub fn written_for(&self, o: &RenderedObject) -> bool {
+        match self {
+            SecretOrigin::Other {
+                external_secrets,
+                certificate,
+            } => match o.kind.as_str() {
+                "ExternalSecret" => external_secrets.contains(&o.name),
+                "Certificate" => *certificate == o.name,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Parse the output of `kubectl get secret <name> --ignore-not-found -o` [`PRODUCED_SECRET_FIELDS`].
+pub fn parse_secret_origin(
+    eff: &crate::model::Effective,
+    name: &str,
+    stdout: &str,
+) -> Result<SecretOrigin> {
+    let text = stdout.trim_end_matches(['\n', '\r']);
+    if text.trim().is_empty() {
+        return Ok(SecretOrigin::Absent);
+    }
+    let f: Vec<&str> = text.split('\t').collect();
+    if f.len() != 4 {
+        return Err(BastionError::failure(
+            "BST-6011",
+            format!(
+                "cannot read the origin of Secret {name}: expected 4 fields, got {}",
+                f.len()
+            ),
+        ));
+    }
+    let head = format!("{}\t{}", f[0], f[1]);
+    if parse_live_owner(eff, "secret", name, &head)? == LiveOwner::Ours {
+        return Ok(SecretOrigin::Ours);
+    }
+    Ok(SecretOrigin::Other {
+        external_secrets: f[2].split_whitespace().map(str::to_string).collect(),
+        certificate: f[3].trim().to_string(),
+    })
+}
+
 pub struct Executor<'a> {
     pub ctx: &'a Context<'a>,
     pub runner: &'a dyn Runner,
@@ -309,21 +465,7 @@ impl<'a> Executor<'a> {
             StepKind::K8sNamespace => self.k8s_namespace(tc),
             StepKind::K8sLease => self.k8s_lease(tc),
             StepKind::K8sSecrets => self.k8s_secrets(tc),
-            StepKind::K8sManifests => {
-                let l = tc
-                    .layout
-                    .as_ref()
-                    .ok_or_else(|| BastionError::failure("BST-6010", "no layout"))?;
-                let files: Vec<String> = l
-                    .manifests
-                    .iter()
-                    .filter(|m| !m.ends_with("namespace.yaml"))
-                    .map(|m| tc.dir.join(m).display().to_string())
-                    .collect();
-                let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-                self.run(&tc.kubectl_apply(&refs))?;
-                Ok("manifests applied".into())
-            }
+            StepKind::K8sManifests => self.k8s_manifests(tc),
             StepKind::K8sConfig => self.k8s_config(tc),
             StepKind::K8sRelease(name) => {
                 let l = tc
@@ -555,9 +697,11 @@ impl<'a> Executor<'a> {
     }
 
     /// Ownership of a live object, read from its name and labels only (never Secret data):
-    /// absent, labelled for this stack environment, or anything else.
+    /// absent, labelled for this stack environment, or anything else. A type the API server
+    /// does not have (the custom resource of a controller that is not installed) holds no
+    /// object: absent.
     pub fn live_owner(&self, tc: &TargetCtx, kind: &str, name: &str) -> Result<LiveOwner> {
-        let out = self.run_read(&tc.kubectl(&[
+        let out = self.read_tolerating_missing_type(&tc.kubectl(&[
             "get",
             kind,
             name,
@@ -565,7 +709,143 @@ impl<'a> Executor<'a> {
             "-o",
             r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}"#,
         ]))?;
-        parse_live_owner(self.ctx.eff, kind, name, &out.stdout)
+        match out {
+            Some(out) => parse_live_owner(self.ctx.eff, kind, name, &out.stdout),
+            None => Ok(LiveOwner::Absent),
+        }
+    }
+
+    /// [`Executor::run_read`], except that a type the API server does not have is `None`.
+    fn read_tolerating_missing_type(&self, spec: &CommandSpec) -> Result<Option<CommandOutput>> {
+        let first = self.probe(spec)?;
+        if !first.timed_out && first.success() {
+            return Ok(Some(first));
+        }
+        if !first.timed_out && missing_resource_type(&first.stderr) {
+            return Ok(None);
+        }
+        self.run_read(spec).map(Some)
+    }
+
+    /// Who wrote the Secret `name` (labels, ExternalSecret owners, cert-manager annotation;
+    /// never its data).
+    pub fn secret_origin(&self, tc: &TargetCtx, name: &str) -> Result<SecretOrigin> {
+        let out = self.run_read(&tc.kubectl(&[
+            "get",
+            "secret",
+            name,
+            "--ignore-not-found",
+            "-o",
+            PRODUCED_SECRET_FIELDS,
+        ]))?;
+        parse_secret_origin(self.ctx.eff, name, &out.stdout)
+    }
+
+    /// The objects of the rendered manifests `files` (relative to the target directory),
+    /// without the namespace manifest.
+    pub fn rendered_objects(
+        &self,
+        tc: &TargetCtx,
+        files: &[String],
+    ) -> Result<Vec<RenderedObject>> {
+        let lay = self.layout(tc)?;
+        let mut objects = Vec::new();
+        for f in files.iter().filter(|f| !f.ends_with("namespace.yaml")) {
+            let path = tc.dir.join(f);
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| BastionError::io(path.display(), e))?;
+            objects.extend(parse_rendered_objects(&text, &lay.namespace, f)?);
+        }
+        Ok(objects)
+    }
+
+    /// The manifests of `manifests/` in the target directory as rendered (what a deployment of
+    /// this directory applied), without the namespace manifest; none when there is no such
+    /// directory.
+    pub fn deployed_manifests(&self, tc: &TargetCtx) -> Result<Vec<String>> {
+        let dir = tc.dir.join("manifests");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|e| BastionError::io(dir.display(), e))?;
+        let mut files = Vec::new();
+        for e in entries {
+            let e = e.map_err(|e| BastionError::io(dir.display(), e))?;
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".yaml") && name != "namespace.yaml" {
+                files.push(format!("manifests/{name}"));
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Ownership check of a rendered object before it is applied: one without this stack
+    /// environment's labels is refused (BST-5305), and so is a Secret its controller would
+    /// write that Bastion did not create and that controller did not write for this very
+    /// object (BST-5306): the External Secrets Operator and cert-manager overwrite a
+    /// same-named Secret (the former then deletes it along with the ExternalSecret).
+    pub fn check_rendered(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        o: &RenderedObject,
+    ) -> Result<LiveOwner> {
+        let owner = self.live_owner(tc, &o.resource, &o.name)?;
+        if let LiveOwner::Foreign(d) = &owner {
+            return Err(self.foreign_rendered(ns, o, d));
+        }
+        let Some(secret) = &o.produces else {
+            return Ok(owner);
+        };
+        let origin = self.secret_origin(tc, secret)?;
+        if let SecretOrigin::Other {
+            external_secrets,
+            certificate,
+        } = &origin
+            && !(owner == LiveOwner::Ours && origin.written_for(o))
+        {
+            let mut by = Vec::new();
+            if !external_secrets.is_empty() {
+                by.push(format!(
+                    "owned by ExternalSecret {}",
+                    external_secrets.join(", ")
+                ));
+            }
+            if !certificate.is_empty() {
+                by.push(format!("issued for Certificate {certificate}"));
+            }
+            if by.is_empty() {
+                by.push("no Bastion ownership labels".into());
+            } else if owner == LiveOwner::Absent {
+                by.push(format!("{} does not exist", o.display(ns)));
+            }
+            return Err(self.foreign_produced(ns, o, secret, &by.join("; ")));
+        }
+        Ok(owner)
+    }
+
+    /// Apply the rendered ExternalSecrets and Certificates (`manifests/`), each only after
+    /// [`Executor::check_rendered`]: created when absent (`kubectl create`, so a concurrent
+    /// creator makes it fail), server-side applied when it carries this stack environment's
+    /// ownership labels, never written otherwise.
+    pub fn k8s_manifests(&self, tc: &TargetCtx) -> Result<String> {
+        let lay = self.layout(tc)?;
+        let ns = lay.namespace.as_str();
+        let objects = self.rendered_objects(tc, &lay.manifests)?;
+        let mut done = Vec::new();
+        for o in &objects {
+            self.check_rendered(tc, ns, o)?;
+            self.put_owned(
+                tc,
+                (&o.resource, &o.name, &o.display(ns)),
+                o.doc.to_string().into_bytes(),
+                true,
+                &|d| self.foreign_rendered(ns, o, d),
+            )?;
+            done.push(format!("{} {}", o.kind, o.name));
+        }
+        Ok(format!("applied {}", done.join(", ")))
     }
 
     fn not_ours(&self, code: &str, what: &str, detail: &str, hint: &str) -> BastionError {
@@ -607,6 +887,45 @@ impl<'a> Executor<'a> {
         )
     }
 
+    fn foreign_rendered(&self, ns: &str, o: &RenderedObject, detail: &str) -> BastionError {
+        self.not_ours(
+            "BST-5305",
+            &o.display(ns),
+            detail,
+            &format!(
+                "Bastion never overwrites or adopts a {} it did not create: remove or rename that object, or deploy to another namespace",
+                o.kind
+            ),
+        )
+    }
+
+    fn foreign_produced(
+        &self,
+        ns: &str,
+        o: &RenderedObject,
+        secret: &str,
+        detail: &str,
+    ) -> BastionError {
+        BastionError::policy(
+            "BST-5306",
+            format!(
+                "Secret {ns}/{secret}, which {} writes, exists and was neither created by Bastion for {}/{} nor written for that {} ({detail})",
+                o.display(ns),
+                self.ctx.stack(),
+                self.ctx.env(),
+                o.kind
+            ),
+        )
+        .with_hint(format!(
+            "Bastion never hands a Secret it did not create to a controller (the {} would overwrite it): remove or rename that Secret, or deploy to another namespace",
+            if o.kind == "Certificate" {
+                "cert-manager"
+            } else {
+                "External Secrets Operator"
+            }
+        ))
+    }
+
     fn foreign_release(&self, tc: &TargetCtx, ns: &str, name: &str) -> BastionError {
         self.not_ours(
             "BST-5302",
@@ -618,9 +937,10 @@ impl<'a> Executor<'a> {
 
     /// Ownership preflight of a Kubernetes target (read-only), before its first change to the
     /// cluster: the namespace when Bastion creates it (BST-5301), every Helm release of the
-    /// layout (BST-5302), every Secret Bastion manages (BST-5303) and the Edge resources
-    /// ConfigMap (BST-5304). The checks of the later steps stay: they catch objects created
-    /// between this preflight and the step.
+    /// layout (BST-5302), every Secret Bastion manages (BST-5303), the Edge resources
+    /// ConfigMap (BST-5304), and the rendered ExternalSecrets and Certificates (BST-5305) with
+    /// the Secrets their controllers write (BST-5306). The checks of the later steps stay: they
+    /// catch objects created between this preflight and the step.
     pub fn k8s_preflight(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -661,6 +981,20 @@ impl<'a> Executor<'a> {
                 return Err(self.foreign_config_map(ns, &d));
             }
             checked.push_str(&format!(", ConfigMap {}", kubernetes::CONFIG_MAP));
+        }
+        let objects = self.rendered_objects(tc, &lay.manifests)?;
+        for o in &objects {
+            self.check_rendered(tc, ns, o)?;
+        }
+        if !objects.is_empty() {
+            let names: Vec<String> = objects
+                .iter()
+                .map(|o| format!("{} {}", o.kind, o.name))
+                .collect();
+            checked.push_str(&format!(
+                ", {} and the Secrets they write",
+                names.join(", ")
+            ));
         }
         Ok(format!(
             "no object of another owner in namespace {ns} ({checked} checked)"
@@ -2267,6 +2601,12 @@ fn already_exists(stderr: &str) -> bool {
     stderr.contains("AlreadyExists") || stderr.contains("already exists")
 }
 
+/// kubectl's answer for a type the API server does not have (a custom resource whose
+/// definition is not installed).
+fn missing_resource_type(stderr: &str) -> bool {
+    stderr.contains("doesn't have a resource type")
+}
+
 fn is_conflict(stderr: &str) -> bool {
     stderr.contains("(Conflict)") || stderr.contains("the object has been modified")
 }
@@ -2525,6 +2865,57 @@ mod tests {
         ] {
             let e = parse_namespaced_resources(bad).unwrap_err();
             assert_eq!(e.code, "BST-6013", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rendered_objects_and_who_wrote_their_secrets() {
+        let text = "# Generated by ferrum-bastion\n---\napiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n  name: db\n  namespace: ferrum\nspec:\n  target:\n    name: db-url\n---\napiVersion: cert-manager.io/v1\nkind: Certificate\nmetadata:\n  name: admin-tls\n  namespace: ferrum\nspec:\n  secretName: admin-tls\n---\napiVersion: external-secrets.io/v1\nkind: ExternalSecret\nmetadata:\n  name: nexus-db\n";
+        let o = parse_rendered_objects(text, "ferrum", "m.yaml").unwrap();
+        let got: Vec<(&str, &str, Option<&str>)> = o
+            .iter()
+            .map(|o| (o.resource.as_str(), o.name.as_str(), o.produces.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("externalsecret.external-secrets.io", "db", Some("db-url")),
+                (
+                    "certificate.cert-manager.io",
+                    "admin-tls",
+                    Some("admin-tls")
+                ),
+                (
+                    "externalsecret.external-secrets.io",
+                    "nexus-db",
+                    Some("nexus-db")
+                ),
+            ]
+        );
+        assert_eq!(o[0].display("ferrum"), "ExternalSecret ferrum/db");
+
+        let written = |es: &[&str], cert: &str| SecretOrigin::Other {
+            external_secrets: es.iter().map(|s| s.to_string()).collect(),
+            certificate: cert.into(),
+        };
+        assert!(written(&["db"], "").written_for(&o[0]));
+        assert!(!written(&["legacy"], "").written_for(&o[0]));
+        assert!(!written(&[], "db").written_for(&o[0]));
+        assert!(written(&[], "admin-tls").written_for(&o[1]));
+        assert!(!written(&["admin-tls"], "").written_for(&o[1]));
+        assert!(!SecretOrigin::Ours.written_for(&o[1]));
+
+        // Another namespace, a document without a name, invalid YAML: never guessed.
+        for bad in [
+            text.replace(
+                "name: admin-tls\n  namespace: ferrum",
+                "name: admin-tls\n  namespace: other",
+            ),
+            "---\napiVersion: v1\nkind: Secret\nmetadata: {}\n".into(),
+            "---\nkind: [\n".into(),
+        ] {
+            let e = parse_rendered_objects(&bad, "ferrum", "m.yaml").unwrap_err();
+            assert_eq!(e.code, "BST-6014", "{bad}");
         }
     }
 

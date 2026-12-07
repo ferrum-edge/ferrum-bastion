@@ -68,16 +68,25 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   verify reads `compose ps` health. HTTP/3 selects `COMPOSE_FILE=compose.yaml:compose.http3.yaml`.
 - **kubernetes**: every `kubectl`/`helm` call names `--context`/`--kube-context`. First a
   read-only ownership preflight (step `preflight`): the namespace (when Bastion creates it), every
-  Helm release of the target, every Secret Bastion manages and the Edge resources ConfigMap; any
-  of them that exists without this stack environment's ownership labels refuses the deployment
-  before anything is changed (BST-5301, BST-5302, BST-5303, BST-5304). Each later step checks its
-  objects again (they may appear in between). Then the namespace
+  Helm release of the target, every Secret Bastion manages, the Edge resources ConfigMap, and the
+  ExternalSecrets and cert-manager Certificates of `manifests/`; any of them that exists without
+  this stack environment's ownership labels refuses the deployment before anything is changed
+  (BST-5301, BST-5302, BST-5303, BST-5304, BST-5305). So does a Secret that one of those
+  ExternalSecrets or Certificates would write (its `spec.target.name` or `spec.secretName`) when
+  it exists, lacks the labels, and its controller did not write it for Bastion's object (an
+  owner reference to that ExternalSecret, or cert-manager's `cert-manager.io/certificate-name`
+  annotation naming that Certificate): the External Secrets Operator or cert-manager would
+  overwrite it (BST-5306; only the Secret's name, labels, ExternalSecret owner names and that
+  annotation are read). Each later step checks its objects again (they may appear in between).
+  Then the namespace
   (created when absent, updated only when it carries this stack environment's ownership labels,
   otherwise refused, BST-5301), a coordination Lease (`bastion.<stack>.<env>`, see below), Secrets
   (generated-only Secrets with `kubectl create -f -` if absent, others with
   `kubectl apply --server-side -f -`; manifests on stdin, never client-side apply; a same-named
-  Secret without the ownership labels is never overwritten or adopted, BST-5303), extra
-  manifests, the file-mode resources ConfigMap `ferrum-edge-resources` (created when absent,
+  Secret without the ownership labels is never overwritten or adopted, BST-5303), the objects of
+  `manifests/` one by one (checked again as in the preflight, then `kubectl create -f -` when
+  absent or `kubectl apply --server-side -f -` when they carry the labels; never a blind apply of
+  the files), the file-mode resources ConfigMap `ferrum-edge-resources` (created when absent,
   updated only when it carries the ownership labels; one managed by hand or by GitForgeOps is
   never overwritten or adopted, BST-5304), then
   `helm upgrade --install --labels <ownership labels> --wait --timeout` in
@@ -253,7 +262,11 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   if an uninstall fails, the target's PVCs, Secrets, ConfigMap and namespace stay, because the
   release's pods may still use them), deletes PVCs only of owned `ferrum-postgres`/`ferrum-nexus` releases, and deletes Secrets and
   the ConfigMap by name only after reading their labels; a release or object without them is
-  reported `skipped` and left in place.
+  reported `skipped` and left in place. Before those Secrets, it deletes the ExternalSecrets and
+  Certificates of the rendered `manifests/` that carry the labels, then the Secret each one's
+  controller wrote for it (read before the object goes: owned by that ExternalSecret, or issued
+  by cert-manager for that Certificate; a Secret of that name written otherwise, and a foreign
+  ExternalSecret or Certificate, are `skipped` and keep the namespace).
 - `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
   fresh listing finds no object without this stack environment's ownership labels. The listing
@@ -316,9 +329,11 @@ Rules worth knowing:
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
-| BST-5301 / 5302 / 5303 / 5304 | a namespace, Helm release, Secret or the Edge resources ConfigMap (`ferrum-edge-resources`) of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
+| BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
+| BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it) |
+| BST-6014 | a rendered manifest of `manifests/` cannot be read as Kubernetes objects of the target's namespace (edited by hand?): render again |
 | BST-6301 | infrastructure destroy found no state although a provision succeeded |
 
 ## Kubernetes conventions

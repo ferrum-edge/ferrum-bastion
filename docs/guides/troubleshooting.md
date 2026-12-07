@@ -311,6 +311,8 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5302 | a Helm release with the same name | uninstall or rename that release, or deploy to another namespace. Adopting existing releases is not implemented |
 | BST-5303 | a Secret with the same name | remove or rename that Secret, or deploy to another namespace |
 | BST-5304 | the file-mode resources ConfigMap `ferrum-edge-resources` | remove or rename that ConfigMap (GitForgeOps or another tool may manage it), or deploy to another namespace |
+| BST-5305 | an ExternalSecret or cert-manager Certificate of `manifests/` with the same name | remove or rename that object, or deploy to another namespace |
+| BST-5306 | a Secret with the name a rendered ExternalSecret (`spec.target.name`) or Certificate (`spec.secretName`) writes, which that controller did not write for Bastion's object (no owner reference to that ExternalSecret, no `cert-manager.io/certificate-name` annotation naming that Certificate); the External Secrets Operator or cert-manager would overwrite it | remove or rename that Secret, or deploy to another namespace. If it was written for Bastion's ExternalSecret and that ExternalSecret was just deleted, wait for the garbage collector and deploy again |
 
 The `preflight` step runs these checks before anything is changed. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a

@@ -100,12 +100,16 @@ Ownership (section 7) on Kubernetes:
 - Secrets, the file-mode ConfigMap and the coordination Lease `bastion.<stack>.<environment>`
   carry the labels; a same-named Secret or ConfigMap without them is never overwritten or adopted.
 - The CLI's first step for a Kubernetes target, `preflight`, is read-only: it checks the namespace,
-  every release, every managed Secret and the ConfigMap for the labels before anything changes
-  (BST-5301 to BST-5304). The Lease is renewed before every later step.
+  every release, every managed Secret, the ConfigMap and the ExternalSecrets and Certificates of
+  `manifests/` for the labels before anything changes (BST-5301 to BST-5305), and refuses a
+  Secret one of those would write that its controller did not write for Bastion's object
+  (BST-5306). The objects of `manifests/` are then created or updated one by one with the same
+  checks, never applied blindly. The Lease is renewed before every later step.
 - `destroy` takes the Lease, then removes only releases returned by
   `helm list --selector <ownership labels>` that belong to the layout (nothing at all when that
   listing fails), PVCs only of such `ferrum-postgres`/`ferrum-nexus` releases, and other objects
-  (Secrets, ConfigMap, namespace) by name after reading their labels. A namespace is deleted
+  (the ExternalSecrets and Certificates of `manifests/` with the Secrets their controllers wrote
+  for them, Secrets, ConfigMap, namespace) by name after reading their labels. A namespace is deleted
   (`--delete-data`) only when nothing without the labels remains in it.
 
 ### 3.1 `ferrum-gateway` (upstream) keys the CLI sets

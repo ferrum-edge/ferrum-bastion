@@ -1802,8 +1802,9 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
 }
 
 /// Kubernetes destroy: only objects that carry this stack environment's ownership labels
-/// (Helm releases listed by `--selector`, Secrets, the ConfigMap and a namespace Bastion
-/// created) are removed; anything else is reported `skipped` and left in place. The destroy
+/// (Helm releases listed by `--selector`, the ExternalSecrets and Certificates of `manifests/`
+/// with the Secrets their controllers wrote for them, Secrets, the ConfigMap and a namespace
+/// Bastion created) are removed; anything else is reported `skipped` and left in place. The destroy
 /// holds the coordination Lease like a deployment (BST-5002 when another run holds it), renews
 /// it before each change and releases it at the end (a deleted namespace takes it along).
 fn destroy_kubernetes(
@@ -1970,6 +1971,9 @@ fn destroy_kubernetes_locked(
             );
         }
     }
+    if !destroy_rendered_objects(a, tc, &l.namespace, &mut kept) {
+        return false;
+    }
     let mut objects: Vec<(&str, String)> = exec::managed_secret_names(l)
         .into_iter()
         .map(|n| ("secret", n))
@@ -2013,6 +2017,118 @@ fn destroy_kubernetes_locked(
         return destroy_namespace(a, tc, &l.namespace, &kept);
     }
     false
+}
+
+/// Remove the ExternalSecrets and Certificates of the rendered `manifests/` (what a deployment
+/// of the target directory applied) before the other Secrets, so their controllers stop
+/// writing: each only when it carries this stack environment's ownership labels, then the
+/// Secret its controller wrote for it (read before the object goes; an ExternalSecret's also
+/// goes by garbage collection, cert-manager leaves a Certificate's behind). Anything else is
+/// reported `skipped` and added to `kept`. Returns false when the Lease was lost.
+fn destroy_rendered_objects(
+    a: &mut Actions,
+    tc: &TargetCtx,
+    ns: &str,
+    kept: &mut Vec<String>,
+) -> bool {
+    let ex = a.ex;
+    let name = tc.target.name.as_str();
+    let objects = match ex
+        .deployed_manifests(tc)
+        .and_then(|files| ex.rendered_objects(tc, &files))
+    {
+        Ok(o) => o,
+        Err(e) => {
+            a.act(
+                name,
+                "ExternalSecrets and Certificates of manifests/: nothing of them was removed"
+                    .into(),
+                Err(e),
+            );
+            kept.push("the objects of manifests/ (unreadable)".into());
+            return true;
+        }
+    };
+    for o in &objects {
+        let what = o.display(ns);
+        let owner = match ex.live_owner(tc, &o.resource, &o.name) {
+            Ok(x) => x,
+            Err(e) => {
+                a.act(name, format!("{what} (ownership)"), Err(e));
+                kept.push(format!("{what} (ownership unreadable)"));
+                continue;
+            }
+        };
+        if let exec::LiveOwner::Foreign(d) = &owner {
+            a.skip(
+                name,
+                what.clone(),
+                format!("not created by Bastion for this stack environment ({d}): left in place"),
+            );
+            kept.push(what);
+            continue;
+        }
+        let ours = owner == exec::LiveOwner::Ours;
+        // Who wrote its Secret, read while the object still exists.
+        let origin = match &o.produces {
+            None => None,
+            Some(s) => match ex.secret_origin(tc, s) {
+                Ok(x) => Some((s.as_str(), x)),
+                Err(e) => {
+                    a.act(name, format!("Secret {ns}/{s} (origin)"), Err(e));
+                    kept.push(format!("secret {s} (origin unreadable)"));
+                    None
+                }
+            },
+        };
+        if ours {
+            if !renew_lease(a, tc) {
+                return false;
+            }
+            // A failed delete leaves the object, and the Secret it keeps writing, in place.
+            if !a.run(
+                name,
+                &tc.kubectl(&["delete", &o.resource, &o.name, "--ignore-not-found"]),
+            ) {
+                continue;
+            }
+        }
+        let Some((secret, origin)) = origin else {
+            continue;
+        };
+        let written = origin.written_for(o);
+        let delete = match origin {
+            exec::SecretOrigin::Absent => false,
+            exec::SecretOrigin::Ours => true,
+            _ if ours && written => true,
+            // Owned by an ExternalSecret that is gone: the garbage collector removes it.
+            _ if written && o.kind == "ExternalSecret" => false,
+            _ => {
+                a.skip(
+                    name,
+                    format!("Secret {secret}"),
+                    if written {
+                        format!("issued for {what}, which no longer exists, so who wrote it cannot be verified: left in place")
+                    } else {
+                        format!("neither created by Bastion for this stack environment nor written for {what}: left in place")
+                    },
+                );
+                kept.push(format!("secret {secret}"));
+                false
+            }
+        };
+        if !delete {
+            continue;
+        }
+        if !renew_lease(a, tc) {
+            return false;
+        }
+        a.run(
+            name,
+            &tc.kubectl(&["delete", "secret", secret, "--ignore-not-found"]),
+        );
+    }
+    true
 }
 
 /// At most `n` entries of `items`, then how many more.

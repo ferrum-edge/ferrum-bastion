@@ -172,6 +172,9 @@ struct Cluster {
     /// Owner uids (`metadata.ownerReferences[*].uid`) of a stored object; every object's uid is
     /// `uid-<kind>-<name>`.
     owners: BTreeMap<(String, String), Vec<String>>,
+    /// Who wrote a Secret, by name: (names of its ExternalSecret owners, cert-manager's
+    /// `certificate-name` annotation).
+    origins: BTreeMap<String, (String, String)>,
     lease: Option<Value>,
 }
 
@@ -247,6 +250,7 @@ fn kind_name(kind: &str) -> String {
         "endpointslice" => "EndpointSlice".into(),
         "controllerrevision" => "ControllerRevision".into(),
         "externalsecret" => "ExternalSecret".into(),
+        "certificate" => "Certificate".into(),
         k => {
             let mut c = k.chars();
             c.next()
@@ -335,14 +339,22 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 .as_ref()
                 .map(|l| l["metadata"]["labels"].to_string())
         } else {
+            let base = kind.split('.').next().unwrap_or(kind);
             c.objects
                 .get(&(kind.to_string(), name.to_string()))
+                .or_else(|| c.objects.get(&(base.to_string(), name.to_string())))
                 .cloned()
         };
         let Some(labels) = labels else {
             return CommandOutput::ok("");
         };
         if argv
+            .iter()
+            .any(|a| a == ferrum_bastion::exec::PRODUCED_SECRET_FIELDS)
+        {
+            let (es, cert) = c.origins.get(name).cloned().unwrap_or_default();
+            CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}"))
+        } else if argv
             .iter()
             .any(|a| a.starts_with("jsonpath={.metadata.name}"))
         {
@@ -422,7 +434,9 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 c.owners.clear();
                 c.lease = None;
             } else {
+                let base = kind.split('.').next().unwrap_or(&kind).to_string();
                 c.objects.remove(&(kind.clone(), name.clone()));
+                c.objects.remove(&(base, name.clone()));
             }
         }
         CommandOutput::ok("deleted")
@@ -2608,4 +2622,343 @@ fn doctor_compares_tool_versions_with_the_catalog_minimums() {
     let (code, doc) = f.json(&fake, &["doctor"]);
     assert_eq!(code, 6, "{doc:#}");
     assert_eq!(row(&doc, "docker")["ok"], false, "{doc:#}");
+}
+
+/// The kubernetes-api-management fixture with controller-written Secrets in staging: the Edge
+/// database URL from the External Secrets Operator (ExternalSecret `ferrum-edge-db`) and the
+/// admin TLS certificate from cert-manager (Certificate `ferrum-edge-admin-tls`).
+fn k8s_controller_fixture() -> Fixture {
+    let f = k8s_fixture();
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let stack = stack
+        .replace(
+            "tls: {mode: generated}",
+            "tls: {mode: cert-manager, issuerRef: {name: ferrum-ca, kind: ClusterIssuer}}",
+        )
+        .replace(
+            "    - name: staging\n",
+            "    - name: staging\n      overrides:\n        databases:\n          edge:\n            engine: postgres\n            ownership: referenced\n            url: {externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/ferrum/edge-db-url}}\n",
+        );
+    std::fs::write(f.stack(), stack).unwrap();
+    f.lock();
+    f
+}
+
+/// A Secret written by a controller (no Bastion labels) for an ExternalSecret owner `es` or a
+/// Certificate `cert`.
+fn written_secret(cluster: &Shared, name: &str, es: &str, cert: &str) {
+    object(
+        cluster,
+        "secret",
+        name,
+        r#"{"app":"written-by-a-controller"}"#,
+    );
+    let mut c = cluster.lock().unwrap();
+    c.origins.insert(name.into(), (es.into(), cert.into()));
+    if !es.is_empty() {
+        c.owners.insert(
+            ("secret".into(), name.into()),
+            vec![uid("externalsecret", es)],
+        );
+    }
+}
+
+/// The ExternalSecrets and Certificates of `manifests/` are checked by the preflight and created
+/// (then updated) one by one with their ownership checked, never applied blindly from the files;
+/// the Secrets their controllers write are read by origin only (never their data).
+#[test]
+fn kubernetes_deploy_checks_and_applies_external_secrets_and_certificates() {
+    let f = k8s_controller_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    let created: Vec<(String, String)> = find(&calls, &["kubectl", "create", "-f", "-"])
+        .iter()
+        .map(|c| {
+            let v = stdin_json(c);
+            (
+                v["kind"].as_str().unwrap_or("").to_string(),
+                v["metadata"]["name"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    for want in [
+        ("ExternalSecret", "ferrum-edge-db"),
+        ("Certificate", "ferrum-edge-admin-tls"),
+    ] {
+        assert!(
+            created.iter().any(|(k, n)| k == want.0 && n == want.1),
+            "{want:?} not created: {created:?}"
+        );
+    }
+    // Not from the files with a blind apply.
+    assert!(
+        calls.iter().all(|c| !c
+            .argv()
+            .iter()
+            .any(|a| a.ends_with("external-secrets.yaml") || a.ends_with("certificates.yaml"))),
+        "{:#?}",
+        fake.lines()
+    );
+    // The Secrets the controllers write were checked (by origin only, never their data).
+    for secret in ["ferrum-edge-db", "ferrum-edge-admin-tls"] {
+        assert!(
+            !find(
+                &calls,
+                &[
+                    "get",
+                    "secret",
+                    secret,
+                    ferrum_bastion::exec::PRODUCED_SECRET_FIELDS
+                ]
+            )
+            .is_empty(),
+            "{secret} not checked: {:#?}",
+            fake.lines()
+        );
+    }
+    assert!(find(&calls, &["get", "secret", "-o", "json"]).is_empty());
+    assert!(find(&calls, &["get", "secret", "-o", "yaml"]).is_empty());
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            c.objects
+                .contains_key(&("externalsecret".into(), "ferrum-edge-db".into()))
+        );
+        assert!(
+            c.objects
+                .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
+        );
+    }
+
+    // The controllers wrote their Secrets: a second deployment updates Bastion's objects
+    // (server-side apply of each one) and accepts the Secrets written for them.
+    written_secret(&cluster, "ferrum-edge-db", "ferrum-edge-db", "");
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let applied: Vec<String> = find(&fake.calls(), &["kubectl", "apply", "-f", "-"])
+        .iter()
+        .map(|c| stdin_json(c)["kind"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(applied.iter().any(|k| k == "ExternalSecret"), "{applied:?}");
+    assert!(applied.iter().any(|k| k == "Certificate"), "{applied:?}");
+    // The namespace exists now, so the preflight checked them (and their Secrets) first.
+    let preflight = doc["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|st| st["id"] == "eu-west/preflight")
+        .map(|st| st["message"].to_string())
+        .unwrap_or_default();
+    assert!(
+        preflight.contains("ExternalSecret ferrum-edge-db")
+            && preflight.contains("Certificate ferrum-edge-admin-tls"),
+        "{doc:#}"
+    );
+}
+
+/// An ExternalSecret or Certificate of the same name without the ownership labels, and a Secret
+/// a controller would write that Bastion did not create and that controller did not write for
+/// Bastion's object, refuse the deployment in the preflight: nothing is changed.
+#[test]
+fn kubernetes_deploy_refuses_foreign_external_secrets_certificates_and_their_secrets() {
+    let f = k8s_controller_fixture();
+    let fresh = || {
+        let cluster = Shared::default();
+        object(&cluster, "namespace", "ferrum", OWNED);
+        cluster
+    };
+    for (kind, name) in [
+        ("externalsecret", "ferrum-edge-db"),
+        ("certificate", "ferrum-edge-admin-tls"),
+    ] {
+        let cluster = fresh();
+        object(&cluster, kind, name, r#"{"team":"payments"}"#);
+        let fake = k8s_fake_on(&cluster);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 5, "{doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-5305"), "{doc:#}");
+        assert!(
+            text.contains(&format!("{} ferrum/{name}", kind_name(kind))),
+            "{doc:#}"
+        );
+        assert_eq!(mutations(&fake), Vec::<String>::new());
+        assert_eq!(
+            cluster.lock().unwrap().objects[&(kind.to_string(), name.to_string())],
+            r#"{"team":"payments"}"#
+        );
+    }
+    // A customer's Secret with the name the ExternalSecret would write (the operator would
+    // overwrite it, then delete it along with the ExternalSecret), one written for another
+    // ExternalSecret, and one cert-manager issued for another Certificate.
+    for (secret, es, cert, why) in [
+        ("ferrum-edge-db", "", "", "no Bastion ownership labels"),
+        (
+            "ferrum-edge-db",
+            "legacy-db",
+            "",
+            "owned by ExternalSecret legacy-db",
+        ),
+        (
+            "ferrum-edge-admin-tls",
+            "",
+            "team-admin-tls",
+            "issued for Certificate team-admin-tls",
+        ),
+    ] {
+        let cluster = fresh();
+        written_secret(&cluster, secret, es, cert);
+        let fake = k8s_fake_on(&cluster);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 5, "{doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-5306"), "{doc:#}");
+        assert!(text.contains(why), "{why}: {doc:#}");
+        assert_eq!(mutations(&fake), Vec::<String>::new());
+    }
+    // A Secret written for Bastion's own ExternalSecret is fine.
+    let cluster = fresh();
+    object(&cluster, "externalsecret", "ferrum-edge-db", OWNED);
+    written_secret(&cluster, "ferrum-edge-db", "ferrum-edge-db", "");
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // A same-named ExternalSecret appearing after the preflight is refused by the manifests
+    // step, and not written.
+    let cluster = fresh();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let out = create_from_stdin(&c, spec);
+        if stdin_json(spec)["kind"] == "Lease" {
+            c.lock().unwrap().objects.insert(
+                ("externalsecret".into(), "ferrum-edge-db".into()),
+                r#"{"team":"payments"}"#.into(),
+            );
+        }
+        out
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5305"), "{doc:#}");
+    assert_eq!(
+        cluster.lock().unwrap().objects
+            [&("externalsecret".to_string(), "ferrum-edge-db".to_string())],
+        r#"{"team":"payments"}"#
+    );
+}
+
+/// Destroy removes Bastion's ExternalSecrets and Certificates (before the other Secrets) and the
+/// Secrets their controllers wrote for them, so the namespace can go; a foreign one, or a Secret
+/// not written for Bastion's object, is left in place and keeps the namespace.
+#[test]
+fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
+    let f = k8s_controller_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(&cluster, "ferrum-edge-db", "ferrum-edge-db", "");
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let lines = fake.lines();
+    let at = |what: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no {what}: {lines:#?}"))
+    };
+    let es = at("delete externalsecret.external-secrets.io ferrum-edge-db");
+    let cert = at("delete certificate.cert-manager.io ferrum-edge-admin-tls");
+    let tls = at("delete secret ferrum-edge-admin-tls");
+    let managed = at("delete secret --ignore-not-found ferrum-edge-credentials");
+    let ns = at("delete namespace ferrum");
+    assert!(es < managed && cert < tls && tls < ns, "{lines:#?}");
+    assert!(cluster.lock().unwrap().objects.is_empty(), "{doc:#}");
+
+    // Someone else's Certificate of the same name: left in place with its Secret; the namespace
+    // is kept. The ExternalSecret is still removed.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    object(
+        &cluster,
+        "certificate",
+        "ferrum-edge-admin-tls",
+        r#"{"team":"payments"}"#,
+    );
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    assert!(find(&calls, &["delete", "certificate.cert-manager.io"]).is_empty());
+    assert!(find(&calls, &["delete", "secret", "ferrum-edge-admin-tls"]).is_empty());
+    assert_eq!(
+        find(
+            &calls,
+            &[
+                "delete",
+                "externalsecret.external-secrets.io",
+                "ferrum-edge-db"
+            ]
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        action(&doc, "Certificate ferrum/ferrum-edge-admin-tls")["status"],
+        "skipped"
+    );
+    assert!(find(&calls, &["delete", "namespace"]).is_empty());
+    assert_eq!(action(&doc, "namespace ferrum")["status"], "skipped");
+
+    // Bastion's Certificate, but a Secret of that name cert-manager did not issue for it: the
+    // Certificate goes, the Secret stays, and so does the namespace.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(&cluster, "ferrum-edge-admin-tls", "", "");
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    assert_eq!(
+        find(
+            &calls,
+            &[
+                "delete",
+                "certificate.cert-manager.io",
+                "ferrum-edge-admin-tls"
+            ]
+        )
+        .len(),
+        1
+    );
+    assert!(find(&calls, &["delete", "secret", "ferrum-edge-admin-tls"]).is_empty());
+    assert_eq!(
+        action(&doc, "Secret ferrum-edge-admin-tls")["status"],
+        "skipped"
+    );
+    assert!(find(&calls, &["delete", "namespace"]).is_empty());
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-edge-admin-tls".into()))
+    );
 }

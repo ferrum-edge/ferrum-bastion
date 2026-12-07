@@ -355,13 +355,19 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
         }
         TargetType::Kubernetes => {
             if let Some(l) = &tc.layout {
+                let extra: Vec<&str> = l
+                    .manifests
+                    .iter()
+                    .filter(|m| !m.ends_with("namespace.yaml"))
+                    .map(String::as_str)
+                    .collect();
                 v.push(step(
                     t,
                     "preflight",
                     "check-ownership",
                     "kubectl",
                     format!(
-                        "read-only, before any change: the ownership labels of {}the Helm releases ({}), every Secret Bastion manages{}; one that exists without this stack environment's ownership labels refuses the deployment (BST-5301/5302/5303/5304)",
+                        "read-only, before any change: the ownership labels of {}the Helm releases ({}), every Secret Bastion manages{}; one that exists without this stack environment's ownership labels refuses the deployment (BST-5301/5302/5303/5304){}",
                         if l.create_namespace {
                             format!("namespace {}, ", l.namespace)
                         } else {
@@ -372,6 +378,14 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                             format!(" and ConfigMap {}", kubernetes::CONFIG_MAP)
                         } else {
                             String::new()
+                        },
+                        if extra.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; so does an ExternalSecret or Certificate of {} without them (BST-5305), or a Secret one of them writes that exists and that neither Bastion created nor its controller wrote for that object (BST-5306)",
+                                extra.join(", ")
+                            )
                         },
                     ),
                     StepKind::K8sPreflight,
@@ -426,19 +440,18 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                         StepKind::K8sSecrets,
                     ));
                 }
-                let extra: Vec<&String> = l
-                    .manifests
-                    .iter()
-                    .filter(|m| !m.ends_with("namespace.yaml"))
-                    .collect();
                 if !extra.is_empty() {
-                    let files: Vec<&str> = extra.iter().map(|m| m.as_str()).collect();
                     v.push(step(
                         t,
                         "manifests",
                         "apply",
                         "kubectl",
-                        tc.kubectl_apply(&files).display(),
+                        format!(
+                            "each object of {}: {} when absent, {} only when it carries this stack environment's ownership labels; checked again as in the preflight (BST-5305/5306)",
+                            extra.join(", "),
+                            tc.kubectl(&["create", "-f", "-"]).display(),
+                            tc.kubectl_apply(&["-"]).display()
+                        ),
                         StepKind::K8sManifests,
                     ));
                 }
