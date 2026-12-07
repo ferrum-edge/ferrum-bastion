@@ -7,6 +7,7 @@
 # time limit. Running it by hand requires the same authorization phrase.
 #
 # Usage: run.sh authorize | prepare | deploy | probe | teardown | record
+#        run.sh endpoints <outputs.json> | state-addresses <tofu show -json file>   (offline helpers)
 #
 # Environment (all non-secret identifiers; credentials come from the ambient OIDC session):
 #   QUAL_PROVIDER        aws | azure | gcp
@@ -56,6 +57,35 @@ step() {
 }
 
 bastion() { (cd "$WORK" && "$BASTION" "$@"); }
+
+# http_endpoints FILE: one host:port line per "http" entry of a blueprint outputs file (the
+# gateway_endpoints list of the render contract, section 5). IPv6 addresses are bracketed.
+http_endpoints() {
+  python3 -I -c '
+import json, sys
+for e in json.load(open(sys.argv[1])).get("gateway_endpoints", []):
+    if e.get("name") == "http":
+        address, port = str(e["address"]), int(e["port"])
+        host = "[" + address + "]" if ":" in address else address
+        print(host + ":" + str(port))
+' "$1"
+}
+
+# state_addresses FILE: the address of every managed resource in a `tofu show -json` document,
+# child modules included.
+state_addresses() {
+  python3 -I -c '
+import json, sys
+def walk(m):
+    for r in m.get("resources", []):
+        if r.get("mode") == "managed":
+            yield r["address"]
+    for c in m.get("child_modules", []):
+        yield from walk(c)
+doc = json.load(open(sys.argv[1]))
+print("\n".join(walk(doc.get("values", {}).get("root_module", {}))))
+' "$1"
+}
 
 cmd_authorize() {
   check_inputs
@@ -143,12 +173,7 @@ cmd_probe() {
   outputs=$(find "$WORK/.bastion/outputs" -name 'fleet.json' -print -quit 2>/dev/null || true)
   [ -n "$outputs" ] || die "no blueprint outputs (provision did not finish)"
   local endpoints
-  endpoints=$(python3 -I -c '
-import json, sys
-for e in json.load(open(sys.argv[1])).get("gateway_endpoints", []):
-    if e.get("name") == "http":
-        print(f"{e[\"address\"]}:{e[\"port\"]}")
-' "$outputs")
+  endpoints=$(http_endpoints "$outputs") || die "cannot read gateway endpoints from $outputs"
   [ -n "$endpoints" ] || die "the blueprint reported no HTTP gateway endpoint"
   local ep code deadline ok=1
   : >"$WORK/probe.txt"
@@ -184,17 +209,7 @@ cmd_teardown() {
   tofu -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 || die "tofu init for the state check failed (see state-init.log)"
   tofu -chdir="$wd" show -json >"$WORK/state-after-destroy.json" 2>"$WORK/state-show.err" \
     || die "tofu show failed for the state check (see state-show.err)"
-  left=$(python3 -I -c '
-import json, sys
-def walk(m):
-    for r in m.get("resources", []):
-        if r.get("mode") == "managed":
-            yield r["address"]
-    for c in m.get("child_modules", []):
-        yield from walk(c)
-doc = json.load(open(sys.argv[1]))
-print("\n".join(walk(doc.get("values", {}).get("root_module", {}))))
-' "$WORK/state-after-destroy.json")
+  left=$(state_addresses "$WORK/state-after-destroy.json") || die "cannot read the state document for the state check"
   # The state document can hold resource attributes; keep only the addresses.
   rm -f "$WORK/state-after-destroy.json"
   if [ -n "$left" ]; then
@@ -240,5 +255,8 @@ case "${1:-}" in
   probe) cmd_probe ;;
   teardown) cmd_teardown ;;
   record) cmd_record ;;
+  # Offline helpers (no cloud access), exercised by tests/unit/qualification_helpers.sh.
+  endpoints) [ "$#" -eq 2 ] || { echo "usage: $0 endpoints <outputs.json>" >&2; exit 2; }; http_endpoints "$2" ;;
+  state-addresses) [ "$#" -eq 2 ] || { echo "usage: $0 state-addresses <tofu show -json file>" >&2; exit 2; }; state_addresses "$2" ;;
   *) echo "usage: $0 authorize|prepare|deploy|probe|teardown|record" >&2; exit 2 ;;
 esac

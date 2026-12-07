@@ -106,8 +106,9 @@ test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn
 	tests/terraform/gcp/run.sh
 
 .PHONY: test-unit
-test-unit: ## Fast repository invariants (systemd unit copies are byte-identical)
+test-unit: ## Fast repository invariants and offline helper tests (no Docker, no cloud)
 	tests/unit/systemd_unit_parity.sh
+	tests/unit/qualification_helpers.sh
 
 .PHONY: test-ansible
 test-ansible: ## Converge, drift, upgrade and remove against a systemd container (Docker required)
