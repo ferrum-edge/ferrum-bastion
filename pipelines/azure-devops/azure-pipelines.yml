@@ -8,20 +8,20 @@
 # (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them.
 #
 # Azure access uses an Azure Resource Manager service connection with workload identity federation
-# (no client secret). Marketplace/built-in task versions (AzureCLI@2, ...) cannot be pinned to a
+# (no client secret), in the deployment jobs only: the plan job uses no service connection
+# (`ferrum-bastion plan` calls no cloud or cluster API), so a pull request's own scripts never run
+# with Azure credentials. Marketplace/built-in task versions (AzureCLI@2, ...) cannot be pinned to a
 # commit SHA in Azure DevOps; pin the agent image or use self-hosted agents if you need that control.
 # Bastion never writes gateway resources (ADR-0005).
 #
 # Required variables (non-secret; variable group `ferrum-bastion`): BASTION_VERSION, BASTION_ASSET,
 # BASTION_SHA256, BASTION_AKS_RESOURCE_GROUP, BASTION_STAGING_AKS_CLUSTER, BASTION_PRODUCTION_AKS_CLUSTER.
 # Service connections are authorized when the pipeline is compiled, so their names are parameters,
-# not variable-group variables. Use a read-only identity for plans and grant the deploy connection
-# only to this pipeline.
+# not variable-group variables. Grant the deploy connection only to this pipeline and add the same
+# approvals and branch control to the service connection (Project settings > Service connections >
+# Approvals and checks).
 
 parameters:
-  - name: serviceConnectionPlan
-    type: string
-    default: ferrum-bastion-plan
   - name: serviceConnectionDeploy
     type: string
     default: ferrum-bastion-deploy
@@ -66,19 +66,9 @@ stages:
               BASTION_VERSION: $(BASTION_VERSION)
               BASTION_ASSET: $(BASTION_ASSET)
               BASTION_SHA256: $(BASTION_SHA256)
-          - task: AzureCLI@2
-            displayName: Plan (read-only service connection)
-            inputs:
-              azureSubscription: ${{ parameters.serviceConnectionPlan }}
-              scriptType: bash
-              scriptLocation: inlineScript
-              addSpnToEnvironment: true
-              inlineScript: |
-                set -euo pipefail
-                # OIDC for OpenTofu's azurerm provider; the federated token is short-lived.
-                export ARM_USE_OIDC=true ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" \
-                  ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
-                bash ci/ferrum-bastion/bastion-plan.sh "$(Build.ArtifactStagingDirectory)/plan.json"
+          # No service connection: plans run for every pull request, with the pull request's scripts.
+          - bash: bash ci/ferrum-bastion/bastion-plan.sh "$(Build.ArtifactStagingDirectory)/plan.json"
+            displayName: Validate, lock check, plan (no cloud identity)
           - publish: $(Build.ArtifactStagingDirectory)/plan.json
             artifact: bastion-plan-$(BASTION_ENV)
 

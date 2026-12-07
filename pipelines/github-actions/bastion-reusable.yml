@@ -10,8 +10,11 @@
 #                  `environment`: its required reviewers approve before the job starts, and the job
 #                  refuses to deploy if a fresh plan differs from the approved plan.json.
 #
-# Cloud access uses OpenID Connect only; no long-lived cloud key is read. Jobs that log in to a cloud
-# are separate from jobs that do not, so `id-token: write` is granted only where a token is requested.
+# The plan job never logs in to a cloud and has no `id-token` permission: `ferrum-bastion plan`
+# renders and orders steps locally and calls no cloud or cluster API, so a pull request's own
+# scripts never run with cloud credentials. Cloud access (OpenID Connect only; no long-lived cloud
+# key is read) happens only in the deploy job, after the GitHub Environment's approval; `deploy` and
+# `deploy-cloud` are separate jobs so `id-token: write` is granted only where a token is requested.
 # Bastion never writes gateway resources (ADR-0005): gateway configuration changes go through
 # GitForgeOps' own workflows, not this one.
 #
@@ -35,7 +38,7 @@ on:
         type: string
         default: "."
       cloud:
-        description: Cloud to log in to with OIDC (none, aws, azure, gcp).
+        description: Cloud the deploy job logs in to with OIDC (none, aws, azure, gcp). The plan job never logs in.
         type: string
         default: none
       bastion-version:
@@ -106,7 +109,6 @@ env:
 
 jobs:
   plan:
-    if: ${{ inputs.cloud == 'none' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -117,46 +119,6 @@ jobs:
           persist-credentials: false
       - name: Install ferrum-bastion (pinned, sha256-verified)
         run: bash ci/ferrum-bastion/install-ferrum-bastion.sh
-      - name: Validate, check lock, plan
-        run: bash ci/ferrum-bastion/bastion-plan.sh plan.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: bastion-plan-${{ inputs.environment }}
-          path: plan.json
-          retention-days: 30
-
-  plan-cloud:
-    if: ${{ inputs.cloud != 'none' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install ferrum-bastion (pinned, sha256-verified)
-        run: bash ci/ferrum-bastion/install-ferrum-bastion.sh
-      - if: ${{ inputs.cloud == 'aws' }}
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
-        with:
-          role-to-assume: ${{ inputs.aws-role-to-assume }}
-          aws-region: ${{ inputs.aws-region }}
-      - if: ${{ inputs.cloud == 'azure' }}
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
-        with:
-          client-id: ${{ inputs.azure-client-id }}
-          tenant-id: ${{ inputs.azure-tenant-id }}
-          subscription-id: ${{ inputs.azure-subscription-id }}
-      - if: ${{ inputs.cloud == 'gcp' }}
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
-        with:
-          workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
-          service_account: ${{ inputs.gcp-service-account }}
-      - name: Cluster access
-        if: ${{ inputs.cluster-login != 'none' }}
-        run: bash ci/ferrum-bastion/cluster-login.sh
       - name: Validate, check lock, plan
         run: bash ci/ferrum-bastion/bastion-plan.sh plan.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -191,7 +153,7 @@ jobs:
 
   deploy-cloud:
     if: ${{ inputs.deploy && inputs.cloud != 'none' }}
-    needs: [plan-cloud]
+    needs: [plan]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     environment: ${{ inputs.environment }}

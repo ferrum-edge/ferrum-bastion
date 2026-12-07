@@ -5,7 +5,7 @@ follows the same model:
 
 | Event | What runs | Approval |
 |---|---|---|
-| Pull / merge request | `ferrum-bastion validate`, `lock --check`, `plan --env <env> -o json` per environment; plan JSON kept as an artifact | none (read-only) |
+| Pull / merge request | `ferrum-bastion validate`, `lock --check`, `plan --env <env> -o json` per environment; plan JSON kept as an artifact | none (no cloud identity, no cluster access) |
 | Merge to `main` | plan, then **deploy** per environment in order (staging, then production), then `verify` | human approval before each deploy, enforced by the CI platform's environment feature |
 
 The deploy step re-plans with the same lockfile and **refuses to deploy if the plan differs from the
@@ -66,16 +66,21 @@ be a raw executable or a `.tar.gz` containing exactly one `ferrum-bastion` file.
 
 ## Identity and secrets
 
-- **No long-lived cloud keys.** Clouds are reached with OIDC federation:
+- **No long-lived cloud keys.** Clouds are reached with OIDC federation, in deploy jobs only:
   GitHub `id-token: write` + `aws-actions/configure-aws-credentials` / `azure/login` /
   `google-github-actions/auth`; GitLab `id_tokens:`; Azure DevOps workload identity federation
   service connections; Jenkins agent workload identity (IRSA, AKS/GKE workload identity).
-- Use **two cloud identities**: a read-only one for plans (they run for every pull request) and a
-  deploy one whose trust is restricted to the protected environment. GitHub subject claims:
-  `repo:<owner>/<repo>:pull_request` for PR plans, `repo:<owner>/<repo>:environment:<env>` for deploy
-  jobs. GitLab: restrict on `project_path`, `ref`, `ref_protected`, `environment`,
-  `environment_protected`. GitHub does not issue OIDC tokens to pull requests from forks; plans that
-  need cloud access only run for same-repository branches.
+- **Plans get no cloud identity.** `ferrum-bastion plan` validates, renders and orders steps
+  locally; it calls no cloud or cluster API. Plan jobs run the pull request's own copy of
+  `ci/ferrum-bastion/*.sh`, so none of the templates gives them an OIDC token, a service
+  connection, a cluster login or a credential binding (GitHub: `contents: read` only). Keep it that
+  way when you adapt a template.
+- **One deploy identity per environment**, whose trust is restricted to the approved deploy job:
+  GitHub subject `repo:<owner>/<repo>:environment:<env>` (issued only to jobs bound to that
+  environment, after its reviewers approve); GitLab claims `project_path`, `ref`, `ref_protected`,
+  `environment`, `environment_protected`; Azure DevOps: approvals and branch control on both the
+  Environment and the deploy service connection; Jenkins: workload identity only on the agents
+  that run deploy stages.
 - **Stack secrets are not CI secrets.** `ferrum-bastion` resolves `secretRef`s itself at deploy time
   (ADR-0006: `aws`, `azure`, `gcp`, `vault`, `externalSecret`, `kubernetes`, ...). Prefer those over
   `env:` references, so no gateway JWT key or database password passes through the CI system.
@@ -89,9 +94,9 @@ be a raw executable or a `.tar.gz` containing exactly one `ferrum-bastion` file.
 
 | Platform | Variables |
 |---|---|
-| GitHub Actions | repository/environment variables `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `BASTION_AWS_REGION`, `BASTION_AWS_PLAN_ROLE_ARN`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (example uses AWS; for Azure pass `azure-client-id`, `azure-tenant-id`, `azure-subscription-id`; for GCP `gcp-workload-identity-provider`, `gcp-service-account`). GitHub Environments `staging`, `production`. No GitHub secrets. |
-| GitLab CI | CI/CD variables `BASTION_CI_IMAGE` (digest-pinned), `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `AWS_REGION`, `BASTION_AWS_PLAN_ROLE_ARN`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (or `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` / `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`). Protected environments `staging`, `production`. |
-| Azure DevOps | variable group `ferrum-bastion`: `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `BASTION_AKS_RESOURCE_GROUP`, `BASTION_STAGING_AKS_CLUSTER`, `BASTION_PRODUCTION_AKS_CLUSTER`; pipeline parameters `serviceConnectionPlan`, `serviceConnectionDeploy` (workload identity federation); Environments `ferrum-staging`, `ferrum-production`. |
+| GitHub Actions | repository/environment variables `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `BASTION_AWS_REGION`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (example uses AWS; deploy jobs only; for Azure pass `azure-client-id`, `azure-tenant-id`, `azure-subscription-id`; for GCP `gcp-workload-identity-provider`, `gcp-service-account`). GitHub Environments `staging`, `production`. No GitHub secrets. |
+| GitLab CI | CI/CD variables `BASTION_CI_IMAGE` (digest-pinned), `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `AWS_REGION`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (or `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` / `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`). Protected environments `staging`, `production`. |
+| Azure DevOps | variable group `ferrum-bastion`: `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `BASTION_AKS_RESOURCE_GROUP`, `BASTION_STAGING_AKS_CLUSTER`, `BASTION_PRODUCTION_AKS_CLUSTER`; pipeline parameter `serviceConnectionDeploy` (workload identity federation; deployment jobs only); Environments `ferrum-staging`, `ferrum-production`. |
 | Jenkins | job/folder environment `BASTION_CI_IMAGE` (digest-pinned), `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`; Secret-file credentials `ferrum-bastion-kubeconfig-staging`, `ferrum-bastion-kubeconfig-production` (kubernetes targets only); approver group `ferrum-deployers`. |
 
 ## Approval model per platform

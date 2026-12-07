@@ -1,19 +1,21 @@
 # Ferrum Bastion pipeline for GitLab CI (template). Copy to .gitlab-ci.yml in the repository holding
 # ferrum-stack.yaml / ferrum-stack.lock, and copy pipelines/scripts/*.sh to ci/ferrum-bastion/.
 #
-# Merge requests: validate + lock --check + plan (plan.json kept as an artifact). No deploy.
+# Merge requests: validate + lock --check + plan (plan.json kept as an artifact). No deploy and no
+# cloud identity: plan jobs request no ID token (`ferrum-bastion plan` calls no cloud or cluster API),
+# so a merge request's own scripts never run with cloud credentials.
 # Default branch: plan, then a MANUAL deploy job per environment. Protect the environments
 # (Settings > CI/CD > Protected environments: "Allowed to deploy" and, on Premium/Ultimate,
 # "Required approvals") so only approvers can start or approve the deploy job; protect the default
 # branch so only reviewed merges reach it.
 #
-# Cloud access uses GitLab OIDC ID tokens (`id_tokens`); no long-lived cloud key is stored in CI/CD
-# variables. Bastion never writes gateway resources (ADR-0005).
+# Cloud access uses GitLab OIDC ID tokens (`id_tokens`), in deploy jobs only; no long-lived cloud
+# key is stored in CI/CD variables. Bastion never writes gateway resources (ADR-0005).
 #
 # Required CI/CD variables (non-secret): BASTION_CI_IMAGE (digest-pinned image providing bash, curl,
 # jq, kubectl/helm/tofu/ansible as your targets need and the cloud CLIs), BASTION_VERSION,
-# BASTION_ASSET, BASTION_SHA256, and per cloud: BASTION_AWS_PLAN_ROLE_ARN + BASTION_AWS_DEPLOY_ROLE_ARN +
-# AWS_REGION | AZURE_CLIENT_ID + AZURE_TENANT_ID + AZURE_SUBSCRIPTION_ID | GCP_WORKLOAD_IDENTITY_PROVIDER +
+# BASTION_ASSET, BASTION_SHA256, and per cloud: BASTION_AWS_DEPLOY_ROLE_ARN + AWS_REGION |
+# AZURE_CLIENT_ID + AZURE_TENANT_ID + AZURE_SUBSCRIPTION_ID | GCP_WORKLOAD_IDENTITY_PROVIDER +
 # GCP_SERVICE_ACCOUNT. This example wires AWS; switch `.aws-oidc` / `*aws-oidc-login` to the Azure or
 # GCP templates below for those clouds. Restrict the deploy role's trust policy to this project, the
 # default branch and protected environments (ID token claims `project_path`, `ref`, `ref_protected`,
@@ -45,7 +47,8 @@ pin-guard:
     - export PATH="$HOME/.local/bin:$PATH"
     - bash ci/ferrum-bastion/install-ferrum-bastion.sh
 
-# OIDC login templates. Each job extends exactly one (or none for compose/vm-only stacks).
+# OIDC login templates for deploy jobs. Each deploy job extends exactly one (or none for
+# compose/vm-only stacks); plan jobs extend none.
 .aws-oidc:
   id_tokens:
     AWS_ID_TOKEN:
@@ -85,12 +88,11 @@ pin-guard:
   - gcloud auth login --cred-file="$GOOGLE_APPLICATION_CREDENTIALS" --quiet
 
 # ---- plans ---------------------------------------------------------------------------------------
+# No ID token and no cloud login: plans run for every merge request, with the merge request's scripts.
 .plan:
-  extends: [.bastion, .aws-oidc]
+  extends: [.bastion]
   stage: plan
   script:
-    - export AWS_ROLE_ARN="$BASTION_AWS_PLAN_ROLE_ARN"   # read-only role: plans run for every merge request
-    - *aws-oidc-login
     - bash ci/ferrum-bastion/bastion-plan.sh "plan-$BASTION_ENV.json"
   artifacts:
     paths: ["plan-$BASTION_ENV.json"]

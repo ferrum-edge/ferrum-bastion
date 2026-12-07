@@ -9,7 +9,9 @@
 //
 // Credentials: Jenkins credentials of type "Secret file" bound with withCredentials, only in the
 // deploy stages. Prefer workload identity of the agent (IRSA, AKS/GKE workload identity) to any stored
-// cloud key. Bastion resolves stack secret references itself at deploy time (ADR-0006).
+// cloud key, and give it only to the agents that run the deploy stages: the Plan stage runs a change
+// request's own scripts and needs no cloud identity (`ferrum-bastion plan` calls no cloud or cluster
+// API). Bastion resolves stack secret references itself at deploy time (ADR-0006).
 // Bastion never writes gateway resources (ADR-0005).
 //
 // Set by an administrator as job or folder environment variables: BASTION_CI_IMAGE (digest-pinned
