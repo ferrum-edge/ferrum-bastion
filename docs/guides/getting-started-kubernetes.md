@@ -127,6 +127,12 @@ generated frontend certificate covers only the in-cluster Service names, `localh
 `frontendTls: {mode: existing, kubernetesSecret: <your kubernetes.io/tls Secret>}`.
 `frontendTls.mode: cert-manager` is refused at render time (BST-4104).
 
+In `cp-dp` mode the Edge chart mounts the whole gRPC trust Secret into data-plane pods, so they
+never mount the control plane's certificate Secret. `grpcTls.mode: generated` creates the CA-only
+Secret `ferrum-cp-grpc-ca` for you. With `cert-manager`, or `existing` on a Kubernetes control
+plane, create a Secret holding only `ca.crt` and name it in `grpcTls.caKubernetesSecret`
+(BST-3077, BST-3078).
+
 Foundry OIDC on Kubernetes needs `redirectUrl` (`https://<public host>/oauth2/callback`) and at
 least one entry in `emailDomains` (`["*"]` accepts any user your identity provider
 authenticates); validation refuses the stack otherwise (BST-3086). Every signed-in user gets

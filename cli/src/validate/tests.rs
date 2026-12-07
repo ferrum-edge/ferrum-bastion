@@ -547,6 +547,80 @@ fn cp_dp_kubernetes_dp_needs_reachable_cp() {
     assert!(has(&errors(p), "BST-3066"));
 }
 
+/// cp-dp on one Kubernetes target (role all) with the given grpcTls source.
+fn k8s_cpdp(grpc: Value) -> Value {
+    let mut p = cpdp(false, "generated");
+    p["spec"]["profile"] = json!("distributed");
+    p["spec"]["products"]["edge"]["grpcTls"] = grpc;
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "eks", "type": "kubernetes", "role": "all", "kubernetes": {"context": "a", "namespace": "ferrum"}}
+    ]);
+    p
+}
+
+#[test]
+fn kubernetes_data_planes_get_a_ca_only_grpc_secret() {
+    let issuer = json!({"name": "ca"});
+    let grpc_codes = |grpc: Value| -> Vec<String> {
+        errors(k8s_cpdp(grpc))
+            .into_iter()
+            .filter(|c| c == "BST-3077" || c == "BST-3078")
+            .collect()
+    };
+    assert!(grpc_codes(json!({"mode": "generated"})).is_empty());
+    // cert-manager writes the key into the Certificate's Secret: a CA-only Secret is required.
+    let cm = |ca: Option<&str>| {
+        let mut g = json!({"mode": "cert-manager", "issuerRef": issuer});
+        if let Some(ca) = ca {
+            g["caKubernetesSecret"] = json!(ca);
+        }
+        grpc_codes(g)
+    };
+    assert_eq!(cm(None), ["BST-3077"]);
+    assert!(cm(Some("ferrum-cp-grpc-ca-only")).is_empty());
+    assert_eq!(cm(Some("ferrum-cp-grpc-tls")), ["BST-3078"]);
+    // existing on a Kubernetes control plane: kubernetesSecret holds the server key.
+    let ex = |server: Option<&str>, ca: Option<&str>| {
+        let mut g = json!({"mode": "existing"});
+        if let Some(s) = server {
+            g["kubernetesSecret"] = json!(s);
+        }
+        if let Some(ca) = ca {
+            g["caKubernetesSecret"] = json!(ca);
+        }
+        grpc_codes(g)
+    };
+    assert_eq!(ex(None, Some("cp-ca")), ["BST-3077"]);
+    assert_eq!(ex(Some("cp-tls"), None), ["BST-3077"]);
+    assert_eq!(ex(Some("cp-tls"), Some("cp-tls")), ["BST-3078"]);
+    assert!(ex(Some("cp-tls"), Some("cp-ca")).is_empty());
+    // generated mode creates its own CA-only Secret.
+    assert_eq!(
+        grpc_codes(json!({"mode": "generated", "caKubernetesSecret": "cp-ca"})),
+        ["BST-3078"]
+    );
+    // grpcTls only.
+    let mut p = k8s_cpdp(json!({"mode": "generated"}));
+    p["spec"]["products"]["edge"]["frontendTls"] =
+        json!({"mode": "existing", "kubernetesSecret": "fe", "caKubernetesSecret": "fe-ca"});
+    assert!(has(&errors(p), "BST-3078"));
+    // A Kubernetes data plane of a VM control plane: kubernetesSecret is the CA-only Secret.
+    let mut p = cpdp(false, "existing");
+    p["spec"]["profile"] = json!("distributed");
+    p["spec"]["products"]["edge"]["grpcTls"] = json!({"mode": "existing",
+        "certFile": "cp.crt", "keyFile": {"env": "CP_KEY"}, "caFile": "ca.crt", "kubernetesSecret": "cp-ca"});
+    p["spec"]["environments"][0]["targets"][1] = json!(
+        {"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}}
+    );
+    let e = errors(p.clone());
+    assert!(!has(&e, "BST-3077") && !has(&e, "BST-3078"), "{e:?}");
+    p["spec"]["products"]["edge"]["grpcTls"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kubernetesSecret");
+    assert!(has(&errors(p), "BST-3077"));
+}
+
 #[test]
 fn rollout_waves() {
     let mut p = cpdp(false, "generated");

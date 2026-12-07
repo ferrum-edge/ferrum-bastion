@@ -881,6 +881,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             ));
         }
         frontend_tls_rules(eff, &mut push);
+        grpc_tls_kubernetes_rules(eff, &mut push);
     }
 
     // --- Foundry ----------------------------------------------------------------------------
@@ -1497,6 +1498,112 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
 
 fn has_type(eff: &Effective, t: TargetType) -> bool {
     eff.env.targets.iter().any(|x| x.kind == t)
+}
+
+/// CP/DP gRPC TLS Secrets on Kubernetes. The vendored Edge chart mounts the whole
+/// `tls.dpGrpc` Secret into data-plane pods, so data planes get a CA-only Secret and never the
+/// control plane's server key (`render::kubernetes::grpc_tls`, render contract section 3.1).
+fn grpc_tls_kubernetes_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let edge = &eff.products.edge;
+    let pp = "/spec/products/edge/grpcTls";
+    let misplaced = [
+        (
+            "/spec/products/edge/frontendTls",
+            edge.frontend_tls.as_ref(),
+        ),
+        (
+            "/spec/products/edge/admin/tls",
+            edge.admin.as_ref().and_then(|a| a.tls.as_ref()),
+        ),
+    ];
+    for (path, src) in misplaced {
+        if src.is_some_and(|s| s.ca_kubernetes_secret.is_some()) {
+            push(
+                Diagnostic::error(
+                    "BST-3078",
+                    Category::Validation,
+                    "caKubernetesSecret applies to products.edge.grpcTls only",
+                )
+                .path(format!("{path}/caKubernetesSecret")),
+            );
+        }
+    }
+    if edge.mode() != EdgeMode::CpDp {
+        return;
+    }
+    let mode = edge.grpc_tls_mode();
+    let src = edge.grpc_tls.as_ref();
+    let server = src.and_then(|s| s.kubernetes_secret.as_deref());
+    let ca = src.and_then(|s| s.ca_kubernetes_secret.as_deref());
+    let k8s = |cp: bool| {
+        eff.env
+            .targets
+            .iter()
+            .any(|t| t.kind == TargetType::Kubernetes && if cp { t.runs_cp() } else { t.runs_dp() })
+    };
+    let (k8s_cp, k8s_dp) = (k8s(true), k8s(false));
+    if let Some(ca) = ca {
+        if !matches!(mode, TlsMode::Existing | TlsMode::CertManager) {
+            push(
+                Diagnostic::error(
+                    "BST-3078",
+                    Category::Validation,
+                    "grpcTls.caKubernetesSecret applies to mode existing or cert-manager (generated mode creates its own CA-only Secret)",
+                )
+                .path(format!("{pp}/caKubernetesSecret")),
+            );
+        }
+        let server_secret = match mode {
+            TlsMode::CertManager => Some(crate::render::kubernetes::GRPC_TLS_SECRET),
+            TlsMode::Existing if k8s_cp => server,
+            _ => None,
+        };
+        if server_secret == Some(ca) {
+            push(
+                Diagnostic::error(
+                    "BST-3078",
+                    Category::Validation,
+                    "grpcTls.caKubernetesSecret names the control plane's server certificate Secret, whose private key data-plane pods would mount",
+                )
+                .path(format!("{pp}/caKubernetesSecret"))
+                .hint("create a separate Secret holding only ca.crt"),
+            );
+        }
+    }
+    if mode == TlsMode::Existing && k8s_cp && server.is_none() {
+        push(
+            Diagnostic::error(
+                "BST-3077",
+                Category::Validation,
+                "grpcTls mode existing needs kubernetesSecret (the control plane's kubernetes.io/tls server Secret) on a kubernetes control-plane target",
+            )
+            .path(format!("{pp}/kubernetesSecret")),
+        );
+    }
+    let dp_ca_missing = ca.is_none()
+        && match mode {
+            TlsMode::CertManager => true,
+            TlsMode::Existing => k8s_cp || server.is_none(),
+            _ => false,
+        };
+    if k8s_dp && dp_ca_missing {
+        let why = if mode == TlsMode::CertManager {
+            "cert-manager writes the private key into the Certificate's Secret"
+        } else if k8s_cp {
+            "kubernetesSecret holds the control plane's private key"
+        } else {
+            "no trust Secret is set"
+        };
+        push(
+            Diagnostic::error(
+                "BST-3077",
+                Category::Validation,
+                format!("kubernetes data-plane pods mount their whole gRPC trust Secret and need a CA-only one: {why}"),
+            )
+            .path(format!("{pp}/caKubernetesSecret"))
+            .hint("set products.edge.grpcTls.caKubernetesSecret to a Secret holding only ca.crt (or use grpcTls.mode generated)"),
+        );
+    }
 }
 
 /// Foundry OIDC on Kubernetes: the ferrum-foundry bridge chart refuses (at `helm upgrade`) an

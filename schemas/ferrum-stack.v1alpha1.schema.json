@@ -110,6 +110,7 @@
       "properties": {
         "mode": {"enum": ["disabled", "generated", "existing", "cert-manager"]},
         "kubernetesSecret": {"type": "string", "description": "existing kubernetes.io/tls Secret (kubernetes targets)"},
+        "caKubernetesSecret": {"type": "string", "minLength": 1, "description": "grpcTls only (kubernetes targets): CA-only Secret with key ca.crt and no private key, mounted by data-plane pods to trust the control plane. Required for mode cert-manager, and for mode existing when a kubernetes target runs the control plane, because the Edge chart mounts the whole trust Secret into data-plane pods."},
         "certFile": {"type": "string"},
         "keyFile": {"$ref": "#/$defs/secretRef"},
         "caFile": {"type": "string"},

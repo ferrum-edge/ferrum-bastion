@@ -215,6 +215,9 @@ pub struct TlsSource {
     pub mode: TlsMode,
     #[serde(default)]
     pub kubernetes_secret: Option<String>,
+    /// grpcTls only: the CA-only Secret (`ca.crt`) Kubernetes data-plane pods mount.
+    #[serde(default)]
+    pub ca_kubernetes_secret: Option<String>,
     #[serde(default)]
     pub cert_file: Option<String>,
     #[serde(default)]
