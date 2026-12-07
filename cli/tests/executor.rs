@@ -14344,3 +14344,288 @@ fn mismatched_live_nexus_secret_refused_with_bst_6113_and_preserves_fingerprints
         "recovered secret-key must equal the original key"
     );
 }
+
+/// Round-23 Sol F1: On a pre-marker legacy cluster (no `ferrum-nexus-key-marker`, owned
+/// `ferrum-nexus` release and owned `ferrum-nexus-credentials`), a fresh runner that records a
+/// pending SQLite deploy attempt and fails before `k8s_secrets` must still trigger
+/// `unknown-legacy` marker backfill and preserve `ferrum-nexus-credentials` on
+/// `destroy --delete-data`.
+#[test]
+fn failed_fresh_runner_sqlite_deploy_on_pre_marker_cluster_preserves_key_on_destroy() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: sqlite\n            ownership: managed\n",
+    );
+    f.lock();
+
+    let existing_key = "pre-marker-referenced-nexus-key-32bytes";
+    let existing_key_b64 =
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, existing_key);
+    let cluster = Shared::default();
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .insert(("namespace".into(), "ferrum".into()), OWNED.into());
+        c.objects.insert(
+            ("secret".into(), "ferrum-nexus-credentials".into()),
+            OWNED.into(),
+        );
+        c.secret_data.insert(
+            "ferrum-nexus-credentials".into(),
+            json!({"secret-key": existing_key_b64}),
+        );
+    }
+
+    // Fresh runner attempts SQLite deploy and fails at preflight `helm list` before `k8s_secrets`.
+    let fake_fail = k8s_fake_on(&cluster);
+    fake_fail.on_fn(&["helm", "list"], |_| CommandOutput {
+        status: Some(1),
+        stdout: String::new(),
+        stderr: "Error: Kubernetes cluster unreachable".into(),
+        timed_out: false,
+        duration_ms: 0,
+    });
+    let (code, doc) = f.json(&fake_fail, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+
+    // Helm recovers and reports the legacy owned `ferrum-nexus` release. `destroy --delete-data`
+    // must backfill `ferrum-nexus-key-marker` with `unknown-legacy` and preserve credentials.
+    let fake_destroy = k8s_fake_on(&cluster);
+    fake_destroy.on_fn(&["helm", "list"], |spec| {
+        let argv = spec.argv();
+        let filter = after(&argv, "--filter", 1);
+        let mut matched = Vec::new();
+        for rel in ["ferrum-nexus", "ferrum-edge"] {
+            if filter.is_empty() || filter.contains(rel) {
+                matched.push(json!({"name": rel}));
+            }
+        }
+        CommandOutput::ok(&Value::Array(matched).to_string())
+    });
+    let (code, doc) = f.json(
+        &fake_destroy,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "pre-marker destroy after failed fresh-runner deploy must preserve ferrum-nexus-credentials"
+    );
+    assert!(
+        c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "pre-marker destroy after failed fresh-runner deploy must backfill ferrum-nexus-key-marker"
+    );
+    assert_eq!(
+        c.cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("unknown-legacy"),
+        "backfilled marker must record unknown-legacy"
+    );
+}
+
+/// Round-23 Opus F1 + Sol F2: Redeploying an unchanged SQLite Nexus stack from a fresh CI runner
+/// when an owned `ferrum-nexus-key-marker` already records `storage: sqlite` must keep
+/// `storage: sqlite` (NEVER escalating to `unknown-legacy`), so a later `destroy --delete-data`
+/// cleanly deletes the PVC, credentials Secret, marker, and Bastion-created namespace.
+#[test]
+fn fresh_runner_redeploy_with_typed_sqlite_marker_allows_clean_delete_data() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n",
+        "            namespace: ferrum\n            createNamespace: true\n",
+    );
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: sqlite\n            ownership: managed\n",
+    );
+    f.lock();
+
+    // Run 1 (runner A): deploys SQLite Nexus -> marker records `storage: sqlite`.
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("sqlite")
+    );
+
+    // Run 2 (fresh runner B: empty state directory, no DeploymentRecord): redeploys the unchanged
+    // SQLite stack. The marker already has authoritative `storage: sqlite` and MUST stay `sqlite`.
+    let fresh_state = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = common::run_args(
+        &k8s_fake_on(&cluster),
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("sqlite"),
+        "fresh runner redeploy must NOT escalate an existing storage: sqlite marker to unknown-legacy"
+    );
+
+    // `destroy --delete-data` from runner B must remove credentials, marker, and namespace cleanly.
+    let (code, stdout, stderr) = common::run_args(
+        &k8s_fake_on(&cluster),
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "destroy".into(),
+            "--env".into(),
+            "staging".into(),
+            "--delete-data".into(),
+            "--confirm".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        !c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "clean SQLite --delete-data must delete ferrum-nexus-credentials"
+    );
+    assert!(
+        !c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "clean SQLite --delete-data must delete ferrum-nexus-key-marker"
+    );
+    assert!(
+        !c.objects
+            .contains_key(&("namespace".into(), "ferrum".into())),
+        "clean SQLite --delete-data must delete Bastion-created namespace"
+    );
+}
+
+/// Round-23 Sol F3: When `ferrum-nexus-credentials` is missing and local recovery runs, Bastion
+/// MUST verify agreement with EVERY present target-bound fingerprint (both
+/// `ferrum-nexus-key-marker` and `DeploymentRecord.kubernetes.secretFingerprints`), refusing with
+/// BST-6113 if an older restored marker + local key conflicts with the current DeploymentRecord.
+#[test]
+fn local_recovery_refuses_when_marker_and_record_fingerprints_disagree() {
+    let f = k8s_fixture();
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let state = ferrum_bastion::state::StateDir::new(f.state());
+    let current_rec_fp =
+        ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap()
+            .kubernetes
+            .unwrap()
+            .secret_fingerprints
+            .get("nexusSecretKey")
+            .cloned()
+            .unwrap();
+
+    // Simulate DR: `ferrum-nexus-credentials` is missing; operator restored an older marker and
+    // older local generated.env key, while `DeploymentRecord` still has `current_rec_fp`.
+    let older_key = "older-dr-nexus-secret-key-value-32-bytes";
+    let older_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(older_key.as_bytes())
+    );
+    assert_ne!(older_fp, current_rec_fp);
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .remove(&("secret".into(), "ferrum-nexus-credentials".into()));
+        c.secret_data.remove("ferrum-nexus-credentials");
+        c.cm_data.insert(
+            "ferrum-nexus-key-marker".into(),
+            json!({"fingerprint": older_fp, "storage": "managed-postgres"}),
+        );
+    }
+    let gen_env = f.state().join("secrets/shop/staging/generated.env");
+    let text = std::fs::read_to_string(&gen_env).unwrap();
+    let replaced: String = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("nexusSecretKey=") {
+                format!("nexusSecretKey='{older_key}'")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&gen_env, replaced).unwrap();
+
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "conflicting marker vs DeploymentRecord fingerprints must fail with BST-6113: {doc:#}"
+    );
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "ferrum-nexus-credentials must NOT be recreated with a conflicting key"
+    );
+    let rec_after =
+        ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        rec_after
+            .kubernetes
+            .as_ref()
+            .and_then(|k| k.secret_fingerprints.get("nexusSecretKey"))
+            .map(String::as_str),
+        Some(current_rec_fp.as_str()),
+        "DeploymentRecord fingerprint must remain preserved on conflict"
+    );
+}

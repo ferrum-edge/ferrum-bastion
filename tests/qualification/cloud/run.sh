@@ -181,8 +181,12 @@ cmd_probe() {
     deadline=$(( $(date +%s) + 900 ))
     code=000
     while [ "$(date +%s)" -lt "$deadline" ]; do
-      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$ep/bastion-qualification-probe" || true)
-      [ "$code" != 000 ] && break
+      curl_rc=0
+      code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "http://$ep/bastion-qualification-probe" 2>/dev/null) || curl_rc=$?
+      if [ "$curl_rc" -eq 0 ] && [ -n "$code" ] && [ "$code" != 000 ]; then
+        break
+      fi
+      code=000
       sleep 15
     done
     printf 'http://%s/bastion-qualification-probe -> HTTP %s\n' "$ep" "$code" | tee -a "$WORK/probe.txt" >&2

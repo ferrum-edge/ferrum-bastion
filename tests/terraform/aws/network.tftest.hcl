@@ -206,3 +206,43 @@ run "pinned_availability_zones_skip_the_lookup" {
     error_message = "explicit zones must be used as given, without a lookup"
   }
 }
+
+run "refuses_cidr_too_small_for_public_subnets" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/network-lookup-or-create"
+  }
+
+  variables {
+    cidr_block            = "10.42.0.0/17"
+    az_count              = 3
+    create_public_subnets = true
+  }
+
+  expect_failures = [aws_vpc.this]
+}
+
+run "accepts_cidr_17_when_private_only" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/network-lookup-or-create"
+  }
+
+  variables {
+    cidr_block            = "10.42.0.0/17"
+    az_count              = 3
+    create_public_subnets = false
+    nat_gateway_mode      = "none"
+  }
+
+  assert {
+    condition = (
+      length(aws_subnet.private) == 3 &&
+      length(aws_subnet.public) == 0 &&
+      aws_subnet.private[0].cidr_block == "10.42.0.0/20"
+    )
+    error_message = "private-only /17 VPC must allocate 3 private /20 subnets without computing public CIDRs"
+  }
+}

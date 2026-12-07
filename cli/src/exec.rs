@@ -2598,7 +2598,7 @@ impl<'a> Executor<'a> {
                         self.redactor.add_secret(&sv);
                         let actual_fp =
                             format!("sha256:{}", crate::util::sha256_hex(sv.expose().as_bytes()));
-                        let expected_fp = if gen_name == secretplan::NEXUS_SECRET_KEY {
+                        let expected_fps: Vec<&str> = if gen_name == secretplan::NEXUS_SECRET_KEY {
                             let marker_fp = match &cached_marker_fp {
                                 Some(fp) => fp.as_deref(),
                                 None => {
@@ -2607,25 +2607,36 @@ impl<'a> Executor<'a> {
                                     cached_marker_fp.as_ref().and_then(|o| o.as_deref())
                                 }
                             };
-                            marker_fp.or_else(|| recorded_fps.get(gen_name).map(String::as_str))
-                        } else {
-                            recorded_fps.get(gen_name).map(String::as_str)
-                        };
-                        match expected_fp {
-                            Some(exp) if exp == actual_fp => true,
-                            Some(_) => {
-                                return Err(BastionError::failure(
-                                    "BST-6113",
-                                    format!(
-                                        "local generated secret {gen_name} in this state directory does not match the fingerprint recorded for target {}: refusing to replace {ns}/{secret_name}/{k_name} with another target's credential",
-                                        tc.target.name
-                                    ),
-                                )
-                                .with_hint(
-                                    "restore the missing Secret from backup, or run from the state directory that deployed this target",
-                                ));
+                            let mut fps = Vec::new();
+                            if let Some(fp) = marker_fp {
+                                fps.push(fp);
                             }
-                            None => false,
+                            if let Some(fp) = recorded_fps.get(gen_name).map(String::as_str) {
+                                fps.push(fp);
+                            }
+                            fps
+                        } else {
+                            recorded_fps
+                                .get(gen_name)
+                                .map(String::as_str)
+                                .into_iter()
+                                .collect()
+                        };
+                        if expected_fps.is_empty() {
+                            false
+                        } else if expected_fps.iter().all(|exp| *exp == actual_fp) {
+                            true
+                        } else {
+                            return Err(BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "local generated secret {gen_name} in this state directory does not match every fingerprint recorded for target {}: refusing to replace {ns}/{secret_name}/{k_name} with a conflicting credential",
+                                    tc.target.name
+                                ),
+                            )
+                            .with_hint(
+                                "restore the missing Secret from backup, or run from the state directory that deployed this target",
+                            ));
                         }
                     }
                 };
@@ -3219,9 +3230,12 @@ impl<'a> Executor<'a> {
     /// `ns` so even a fresh CI runner or a second `destroy --delete-data` after a stack edit
     /// detects prior Nexus encryption-key initialization, verifies local recovery keys against the
     /// target's SHA-256 fingerprint, and remembers referenced external Nexus database storage.
-    /// When `preserve_existing_unknown` is true and an owned marker already exists in the cluster
-    /// without a `storage` field (a pre-storage legacy marker), its prior storage is treated as
-    /// `"unknown-legacy"` rather than overwritten with a weaker mode such as `"sqlite"`.
+    /// When `preserve_existing_unknown` is true and no owned marker records a `storage` field yet,
+    /// either an existing storage-less marker (`marker_exists`) OR a recovered existing live Nexus
+    /// key on a pre-marker cluster (`recovered_existing_key`) is treated as `"unknown-legacy"`
+    /// before merging. When the owned marker already records an explicit `storage` value (such as
+    /// `"sqlite"` or `"managed-postgres"`), that cluster history is authoritative and is never
+    /// escalated to `"unknown-legacy"`.
     pub fn ensure_nexus_key_marker(
         &self,
         tc: &TargetCtx,
@@ -3229,6 +3243,7 @@ impl<'a> Executor<'a> {
         fingerprint: Option<&str>,
         storage: Option<&str>,
         preserve_existing_unknown: bool,
+        recovered_existing_key: bool,
     ) -> Result<(bool, Option<String>)> {
         let marker_exists = matches!(
             self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM)?,
@@ -3241,7 +3256,9 @@ impl<'a> Executor<'a> {
         };
         let effective_existing_storage = match existing_storage.as_deref() {
             Some(s) => Some(s),
-            None if marker_exists && preserve_existing_unknown => Some("unknown-legacy"),
+            None if (marker_exists || recovered_existing_key) && preserve_existing_unknown => {
+                Some("unknown-legacy")
+            }
             None => None,
         };
         if let (Some(existing), Some(incoming)) = (existing_fp.as_deref(), fingerprint)
@@ -3438,7 +3455,15 @@ impl<'a> Executor<'a> {
                                         .any(|k| matches!(k.source, KeySource::DatabaseUrl(_)))
                             }) {
                             "referenced"
-                        } else if lay.releases.iter().any(|r| r.product == "postgres") {
+                        } else if self.ctx.eff.nexus_database().is_some_and(|(_, d)| {
+                            d.engine == crate::model::DbEngine::Postgres
+                                && d.ownership == crate::model::Ownership::Managed
+                        }) || lay.secrets.iter().any(|sec| {
+                            sec.name == "ferrum-nexus-db"
+                                && sec.keys.iter().any(|k| {
+                                    matches!(k.source, KeySource::ManagedDatabaseUrl { .. })
+                                })
+                        }) {
                             "managed-postgres"
                         } else {
                             "sqlite"
@@ -3456,23 +3481,13 @@ impl<'a> Executor<'a> {
                                 effective_storage = prev_st.as_str();
                             }
                         }
-                        // Recovering `nexusSecretKey` from an existing cluster Secret on a
-                        // pre-marker cluster without established prior local storage proves prior
-                        // Nexus use on an unknown backend: initialize the marker with
-                        // `unknown-legacy` (unless current storage is already stronger, i.e.
-                        // `referenced`) rather than stamping legacy data as `sqlite`.
-                        if recovered.contains_key(secretplan::NEXUS_SECRET_KEY)
-                            && !has_trusted_prior_nexus_storage
-                            && rank("unknown-legacy") > rank(effective_storage)
-                        {
-                            effective_storage = "unknown-legacy";
-                        }
                         let (_, merged_st) = self.ensure_nexus_key_marker(
                             tc,
                             ns,
                             fp.as_deref(),
                             Some(effective_storage),
                             !has_trusted_prior_nexus_storage,
+                            recovered.contains_key(secretplan::NEXUS_SECRET_KEY),
                         )?;
                         recorded_marker_storage = merged_st;
                     }

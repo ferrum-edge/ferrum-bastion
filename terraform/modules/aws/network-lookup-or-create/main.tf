@@ -14,11 +14,14 @@ locals {
   az_count  = length(var.availability_zones) > 0 ? length(var.availability_zones) : var.az_count
   azs       = !local.create ? [] : local.az_lookup ? slice(sort(data.aws_availability_zones.available[0].names), 0, local.az_count) : var.availability_zones
 
-  private_cidrs = [for i in range(local.az_count) : cidrsubnet(var.cidr_block, 20 - tonumber(split("/", var.cidr_block)[1]), i)]
-  public_cidrs  = [for i in range(local.az_count) : cidrsubnet(var.cidr_block, 20 - tonumber(split("/", var.cidr_block)[1]), i + 8)]
-
+  cidr_prefix   = tonumber(split("/", var.cidr_block)[1])
+  subnet_slots  = pow(2, 20 - local.cidr_prefix)
   create_public = local.create && var.create_public_subnets
-  nat_count     = !local.create || !local.create_public ? 0 : var.nat_gateway_mode == "single" ? 1 : var.nat_gateway_mode == "per_az" ? local.az_count : 0
+
+  private_cidrs = local.create && local.subnet_slots >= local.az_count ? [for i in range(local.az_count) : cidrsubnet(var.cidr_block, 20 - local.cidr_prefix, i)] : []
+  public_cidrs  = local.create_public && local.subnet_slots >= local.az_count + 8 ? [for i in range(local.az_count) : cidrsubnet(var.cidr_block, 20 - local.cidr_prefix, i + 8)] : []
+
+  nat_count = !local.create || !local.create_public ? 0 : var.nat_gateway_mode == "single" ? 1 : var.nat_gateway_mode == "per_az" ? local.az_count : 0
 
   endpoint_services = ["secretsmanager", "ssm", "ssmmessages", "ec2messages", "kms"]
 }
@@ -94,6 +97,10 @@ resource "aws_vpc" "this" {
       condition     = length(var.private_subnet_ids) == 0 && length(var.public_subnet_ids) == 0
       error_message = "Subnet IDs were given without vpc_id; set vpc_id to use an existing network."
     }
+    precondition {
+      condition     = local.create_public ? local.subnet_slots >= local.az_count + 8 : local.subnet_slots >= local.az_count
+      error_message = local.create_public ? "cidr_block (${var.cidr_block}, ${local.subnet_slots} /20 slots) cannot fit ${local.az_count} public /20 subnets starting at offset 8; use a /16 or larger CIDR when create_public_subnets is true." : "cidr_block (${var.cidr_block}, ${local.subnet_slots} /20 slots) cannot fit ${local.az_count} private /20 subnets; use a larger CIDR (at least /19 for 2 AZs, /18 for 3-4 AZs, /17 for 5-6 AZs)."
+    }
   }
 }
 
@@ -108,7 +115,7 @@ resource "aws_subnet" "private" {
   count = local.create ? local.az_count : 0
 
   vpc_id                  = aws_vpc.this[0].id
-  cidr_block              = local.private_cidrs[count.index]
+  cidr_block              = try(local.private_cidrs[count.index], null)
   availability_zone       = local.azs[count.index]
   map_public_ip_on_launch = false
 
@@ -119,7 +126,7 @@ resource "aws_subnet" "public" {
   count = local.create_public ? local.az_count : 0
 
   vpc_id                  = aws_vpc.this[0].id
-  cidr_block              = local.public_cidrs[count.index]
+  cidr_block              = try(local.public_cidrs[count.index], null)
   availability_zone       = local.azs[count.index]
   map_public_ip_on_launch = false # NLB and NAT use their own addresses; instances never get public IPs
 

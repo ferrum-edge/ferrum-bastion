@@ -35,7 +35,7 @@ should create the VPC with the community module and pass `vpc_id` and the subnet
 | `vpc_id` | `string` | `null` | Existing VPC ID. When set, nothing is created: the module only looks up the VPC and the subnets below (ownership: referenced). |
 | `private_subnet_ids` | `list(string)` | `[]` | Existing private subnet IDs for instances and databases (required with vpc_id). |
 | `public_subnet_ids` | `list(string)` | `[]` | Existing public subnet IDs for an internet-facing load balancer (optional with vpc_id). |
-| `cidr_block` | `string` | `"10.42.0.0/16"` | IPv4 CIDR of a created VPC. Private subnets take /20s from the bottom, public subnets from offset 8. |
+| `cidr_block` | `string` | `"10.42.0.0/16"` | IPv4 CIDR of a created VPC. Private subnets take /20s from the bottom, public subnets from offset 8 (needs `/16` or larger when `create_public_subnets` is true; private-only needs at least `/19` for 2 AZs, `/18` for 3-4 AZs, `/17` for 5-6 AZs). |
 | `az_count` | `number` | `3` | Number of availability zones for a created VPC. |
 | `availability_zones` | `list(string)` | `[]` | Availability zone names for a created VPC (pins the set; overrides az_count). Empty: the first az_count zones that need no opt-in, sorted by name. |
 | `create_public_subnets` | `bool` | `true` | Create public subnets and an internet gateway (needed for an internet-facing load balancer and NAT). |

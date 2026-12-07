@@ -52,13 +52,13 @@ variable "public_subnet_ids" {
 # --- Greenfield: minimal VPC, only when vpc_id is null ---------------------------------------
 
 variable "cidr_block" {
-  description = "IPv4 CIDR of a created VPC. Private subnets take /20s from the bottom, public subnets from offset 8."
+  description = "IPv4 CIDR of a created VPC. Private subnets take /20s from the bottom, public subnets from offset 8 (needs /16 or larger when create_public_subnets is true; private-only needs at least /19 for 2 AZs, /18 for 3-4 AZs, /17 for 5-6 AZs)."
   type        = string
   default     = "10.42.0.0/16"
 
   validation {
-    condition     = can(cidrnetmask(var.cidr_block)) && tonumber(split("/", var.cidr_block)[1]) <= 20
-    error_message = "cidr_block must be a valid IPv4 CIDR of /20 or larger."
+    condition     = can(cidrnetmask(var.cidr_block)) && tonumber(split("/", var.cidr_block)[1]) <= 19
+    error_message = "cidr_block must be a valid IPv4 CIDR of /19 or larger (and /16 or larger when create_public_subnets is true)."
   }
 }
 
