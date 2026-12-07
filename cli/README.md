@@ -256,12 +256,19 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   reported `skipped` and left in place.
 - `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
-  fresh listing (`kubectl get deployments,statefulsets,daemonsets,replicasets,pods,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts,jobs,cronjobs,ingresses`,
-  names, labels, types and deletion timestamps only) finds no object without this stack
-  environment's ownership labels. Kubernetes-created defaults (`kube-root-ca.crt`, the `default`
-  ServiceAccount and its legacy `default-token-*` Secret) and objects already being deleted do not
-  count. Otherwise the namespace is reported `skipped`, naming what remains; a listing that fails
-  or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable).
+  fresh listing finds no object without this stack environment's ownership labels. The listing
+  covers every namespaced resource type the API server can list
+  (`kubectl api-resources --verbs=list --namespaced -o name`: RBAC objects, NetworkPolicies and
+  custom resources included), except Events and the virtual `*.metrics.k8s.io` types; it reads
+  names, uids, labels, owner uids, types and deletion timestamps only. Kubernetes-created
+  defaults (`kube-root-ca.crt`, the `default` ServiceAccount and its legacy `default-token-*`
+  Secret) and objects already being deleted do not count. A dependent
+  (`metadata.ownerReferences`) whose owner is listed too is judged by its owner; a dependent
+  whose owner is gone, and an `Endpoints` object without its Service, are left for the garbage
+  collector: destroy re-lists every 3 s for up to 30 s, and counts them if they remain.
+  Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
+  fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
+  empty).
 - Infrastructure destroy with local state (no remote `infrastructure.backend`) whose state file
   is missing although the history records a succeeded provision reports `failed` (BST-6301:
   resources may still exist) instead of planning against empty state. Protected environments

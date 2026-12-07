@@ -80,9 +80,35 @@ pub enum StepOutcome {
     Skipped(String),
 }
 
-/// Kinds listed in a namespace Bastion created before it is deleted (`destroy --delete-data`):
-/// anything of these kinds without this stack environment's ownership labels keeps it.
-pub const NAMESPACE_CHECK_KINDS: &str = "deployments,statefulsets,daemonsets,replicasets,pods,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts,jobs,cronjobs,ingresses";
+/// Discovery of the resource types listed in a namespace Bastion created before it is deleted
+/// (`destroy --delete-data`): every namespaced type the API server can list, custom resources
+/// included. Anything of those types without this stack environment's ownership labels keeps
+/// the namespace.
+pub const NAMESPACE_DISCOVERY: &[&str] = &[
+    "api-resources",
+    "--verbs=list",
+    "--namespaced",
+    "-o",
+    "name",
+];
+
+/// The listing of one namespace's objects: kind, name, uid, deletion timestamp, `type` (Secrets),
+/// owner uids and labels. Never Secret data.
+pub const NAMESPACE_LISTING: &str = r#"jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.type}{"\t"}{.metadata.ownerReferences[*].uid}{"\t"}{.metadata.labels}{"\n"}{end}"#;
+
+/// Discovered types that are never listed: Events (records about other objects, which are
+/// listed themselves) and the virtual metrics API (`*.metrics.k8s.io`, read-only views of pods).
+pub fn ignored_namespace_resource(resource: &str) -> bool {
+    resource == "events"
+        || resource == "events.events.k8s.io"
+        || resource.ends_with(".metrics.k8s.io")
+}
+
+/// How long `destroy --delete-data` waits for the garbage collector to remove objects whose
+/// owner it just deleted (ReplicaSets and Pods of a Deployment, ControllerRevisions, EndpointSlices
+/// and Endpoints of a Service) before it gives up and keeps the namespace.
+pub const NAMESPACE_GC_WAIT: Duration = Duration::from_secs(30);
+const NAMESPACE_GC_POLL: Duration = Duration::from_secs(3);
 
 /// Names of the Secrets Bastion creates in a target's namespace: managed credential Secrets and
 /// generated TLS material (with its CA-only Secret).
@@ -1289,21 +1315,49 @@ impl<'a> Executor<'a> {
         ))
     }
 
-    /// Objects of the common namespaced kinds ([`NAMESPACE_CHECK_KINDS`]) in the target's
-    /// namespace that do not carry this stack environment's ownership labels, as `kind/name`.
+    /// Every namespaced resource type the API server can list ([`NAMESPACE_DISCOVERY`]), minus
+    /// [`ignored_namespace_resource`]. A discovery that fails (an RBAC refusal, an aggregated
+    /// API that does not answer) or that returns nothing usable is an error: what is in the
+    /// namespace would otherwise be guessed.
+    pub fn namespaced_resources(&self, tc: &TargetCtx) -> Result<Vec<String>> {
+        let out = self.run_read(&tc.kubectl(NAMESPACE_DISCOVERY))?;
+        parse_namespaced_resources(&out.stdout)
+    }
+
+    /// Objects in the target's namespace, of every listable namespaced type (custom resources
+    /// included), that do not carry this stack environment's ownership labels, as `kind/name`.
     /// Kubernetes-created defaults (the `kube-root-ca.crt` ConfigMap, the `default`
-    /// ServiceAccount and its legacy `default-token-*` Secret) and objects already being deleted
-    /// are not counted. Only names, labels, types and deletion timestamps are read (never Secret
-    /// data). A listing that fails or cannot be parsed is an error: the namespace is then kept.
+    /// ServiceAccount and its legacy `default-token-*` Secret), objects already being deleted and
+    /// dependents whose owner is listed too (the owner is judged instead) are not counted.
+    /// Dependents whose owner is gone (the garbage collector has not removed them yet) are waited
+    /// for, up to [`NAMESPACE_GC_WAIT`], and counted when they remain. Only names, uids, labels,
+    /// owner uids, types and deletion timestamps are read (never Secret data). A discovery or
+    /// listing that fails or cannot be parsed is an error: the namespace is then kept.
     pub fn foreign_objects(&self, tc: &TargetCtx) -> Result<Vec<String>> {
-        let spec = tc.kubectl(&[
-            "get",
-            NAMESPACE_CHECK_KINDS,
-            "-o",
-            r#"jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.type}{"\t"}{.metadata.labels}{"\n"}{end}"#,
-        ]);
-        let out = self.run_read(&spec)?;
-        parse_namespace_objects(self.ctx.eff, &out.stdout)
+        let resources = self.namespaced_resources(tc)?.join(",");
+        let spec = tc.kubectl(&["get", &resources, "-o", NAMESPACE_LISTING]);
+        let deadline = std::time::Instant::now() + NAMESPACE_GC_WAIT;
+        loop {
+            let out = self.run_read(&spec)?;
+            let listing = parse_namespace_objects(self.ctx.eff, &out.stdout)?;
+            if !listing.foreign.is_empty()
+                || listing.pending.is_empty()
+                || std::time::Instant::now() >= deadline
+            {
+                let mut left = listing.foreign;
+                left.extend(
+                    listing.pending.into_iter().map(|p| {
+                        format!("{p} (its owner is gone but it was not garbage-collected)")
+                    }),
+                );
+                return Ok(left);
+            }
+            (self.log)(&format!(
+                "waiting for the garbage collector to remove {}",
+                listing.pending.join(", ")
+            ));
+            std::thread::sleep(NAMESPACE_GC_POLL);
+        }
     }
 
     /// Drift of a release's workloads (read-only): the Deployments and StatefulSets of
@@ -2056,21 +2110,76 @@ pub fn parse_live_owner(
     }))
 }
 
-/// Parse the listing of [`Executor::foreign_objects`] (one `kind\tname\tdeletionTimestamp\ttype\tlabels`
-/// line per object) into the `kind/name` of objects without this stack environment's ownership
-/// labels. Any line that does not have that shape is an error (BST-6013): what is in the
-/// namespace is never guessed.
-pub fn parse_namespace_objects(eff: &crate::model::Effective, text: &str) -> Result<Vec<String>> {
+/// Parse `kubectl api-resources --verbs=list --namespaced -o name` (one `plural[.group]` per
+/// line) into the types to list, without [`ignored_namespace_resource`]. A line that is not a
+/// resource name, or an empty result, is an error (BST-6013).
+pub fn parse_namespaced_resources(text: &str) -> Result<Vec<String>> {
+    let bad = |why: String| {
+        BastionError::failure(
+            "BST-6013",
+            format!("the resource types of the namespace could not be discovered: {why}"),
+        )
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let valid = line.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && line
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+        if !valid {
+            return Err(bad(format!("unexpected line '{line}'")));
+        }
+        if !ignored_namespace_resource(line) && !out.iter().any(|r| r == line) {
+            out.push(line.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err(bad(
+            "the API server listed no namespaced resource type".into()
+        ));
+    }
+    Ok(out)
+}
+
+/// The objects of a namespace listing that keep the namespace, as `kind/name`: `foreign` (no
+/// ownership labels of this stack environment) and `pending` (dependents of an owner that is
+/// gone, which the garbage collector should remove shortly).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NamespaceObjects {
+    pub foreign: Vec<String>,
+    pub pending: Vec<String>,
+}
+
+/// Parse the listing of [`Executor::foreign_objects`] ([`NAMESPACE_LISTING`]: one
+/// `kind\tname\tuid\tdeletionTimestamp\ttype\townerUids\tlabels` line per object). Objects
+/// with this stack environment's ownership labels, Kubernetes-created defaults and objects being
+/// deleted do not count. An object with an owner (`metadata.ownerReferences`) that is listed too
+/// is judged by that owner; one whose owners are all absent is `pending` (its owner was just
+/// deleted, or is cluster-scoped: it counts if it stays). An `Endpoints` object belongs to the
+/// Service of the same name: it does not count when that Service is listed and is `pending`
+/// otherwise (the endpoints controller removes it after its Service). Any line that does not have
+/// the listing's shape is an error (BST-6013): what is in the namespace is never guessed.
+pub fn parse_namespace_objects(
+    eff: &crate::model::Effective,
+    text: &str,
+) -> Result<NamespaceObjects> {
     let bad = |why: String| {
         BastionError::failure(
             "BST-6013",
             format!("the objects in the namespace could not be listed: {why}"),
         )
     };
-    let mut out = Vec::new();
+    struct Obj<'t> {
+        kind: &'t str,
+        name: &'t str,
+        owners: Vec<&'t str>,
+        counts: bool,
+    }
+    let mut objs = Vec::new();
+    let mut uids = std::collections::BTreeSet::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
-        let [kind, name, deleting, kind_type, labels] = f.as_slice() else {
+        let [kind, name, uid, deleting, kind_type, owners, labels] = f.as_slice() else {
             return Err(bad(format!("unexpected line '{}'", line.trim())));
         };
         let (kind, name) = (kind.trim(), name.trim());
@@ -2086,16 +2195,42 @@ pub fn parse_namespace_objects(eff: &crate::model::Effective, text: &str) -> Res
         if !labels.is_object() {
             return Err(bad(format!("labels of {kind} {name} are not an object")));
         }
+        if !uid.trim().is_empty() {
+            uids.insert(uid.trim());
+        }
         let default = matches!(
             (kind, name),
             ("ConfigMap", "kube-root-ca.crt") | ("ServiceAccount", "default")
         ) || (kind == "Secret"
             && kind_type.trim() == "kubernetes.io/service-account-token"
             && name.starts_with("default-token-"));
-        if default || !deleting.trim().is_empty() || render::owns(eff, &labels) {
-            continue;
+        let counts = !(default || !deleting.trim().is_empty() || render::owns(eff, &labels));
+        objs.push(Obj {
+            kind,
+            name,
+            owners: owners.split_whitespace().collect(),
+            counts,
+        });
+    }
+    let services: std::collections::BTreeSet<&str> = objs
+        .iter()
+        .filter(|o| o.kind == "Service")
+        .map(|o| o.name)
+        .collect();
+    let mut out = NamespaceObjects::default();
+    for o in objs.iter().filter(|o| o.counts) {
+        let id = format!("{}/{}", o.kind.to_ascii_lowercase(), o.name);
+        if !o.owners.is_empty() {
+            if !o.owners.iter().any(|u| uids.contains(u)) {
+                out.pending.push(id);
+            }
+        } else if o.kind == "Endpoints" {
+            if !services.contains(o.name) {
+                out.pending.push(id);
+            }
+        } else {
+            out.foreign.push(id);
         }
-        out.push(format!("{}/{name}", kind.to_ascii_lowercase()));
     }
     Ok(out)
 }
@@ -2364,6 +2499,33 @@ mod tests {
         let l = parse_lease(r#"{"metadata":{"resourceVersion":"1"},"spec":{"holderIdentity":"run-a","renewTime":"garbage"}}"#)
             .unwrap_or_else(|| panic!("lease"));
         assert!(l.held_by_other("run-b", i64::MAX / 2));
+    }
+
+    #[test]
+    fn namespaced_resource_discovery_fails_closed() {
+        let types = parse_namespaced_resources(
+            "configmaps\nevents\nsecrets\ndeployments.apps\nevents.events.k8s.io\npods.metrics.k8s.io\nroles.rbac.authorization.k8s.io\nsecrets\n",
+        )
+        .unwrap();
+        assert_eq!(
+            types,
+            [
+                "configmaps",
+                "secrets",
+                "deployments.apps",
+                "roles.rbac.authorization.k8s.io"
+            ]
+        );
+        for bad in [
+            "",
+            "\n\n",
+            "events\n",
+            "pods\n<html>",
+            "pods\nNAME SHORTNAMES",
+        ] {
+            let e = parse_namespaced_resources(bad).unwrap_err();
+            assert_eq!(e.code, "BST-6013", "{bad:?}");
+        }
     }
 
     #[test]

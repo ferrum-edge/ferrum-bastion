@@ -169,7 +169,41 @@ const OWNED: &str = r#"{"bastion.ferrumedge.com/environment":"staging","bastion.
 #[derive(Default)]
 struct Cluster {
     objects: BTreeMap<(String, String), String>,
+    /// Owner uids (`metadata.ownerReferences[*].uid`) of a stored object; every object's uid is
+    /// `uid-<kind>-<name>`.
+    owners: BTreeMap<(String, String), Vec<String>>,
     lease: Option<Value>,
+}
+
+/// What `kubectl api-resources --verbs=list --namespaced -o name` prints on a cluster with
+/// cert-manager and External Secrets Operator installed (and the metrics API).
+const DISCOVERY: &str = "bindings\nconfigmaps\nendpoints\nevents\nlimitranges\npersistentvolumeclaims\npods\npodtemplates\nreplicationcontrollers\nresourcequotas\nsecrets\nserviceaccounts\nservices\ncontrollerrevisions.apps\ndaemonsets.apps\ndeployments.apps\nreplicasets.apps\nstatefulsets.apps\nhorizontalpodautoscalers.autoscaling\ncronjobs.batch\njobs.batch\ncertificaterequests.cert-manager.io\ncertificates.cert-manager.io\nleases.coordination.k8s.io\nendpointslices.discovery.k8s.io\nevents.events.k8s.io\nexternalsecrets.external-secrets.io\nsecretstores.external-secrets.io\npods.metrics.k8s.io\ningresses.networking.k8s.io\nnetworkpolicies.networking.k8s.io\npoddisruptionbudgets.policy\nrolebindings.rbac.authorization.k8s.io\nroles.rbac.authorization.k8s.io\ncsistoragecapacities.storage.k8s.io\n";
+
+/// The plural resource name of a stored (lowercase, singular) kind.
+fn plural(kind: &str) -> String {
+    let base = kind.split('.').next().unwrap_or(kind);
+    if base == "endpoints" {
+        base.to_string()
+    } else if let Some(stem) = base.strip_suffix('y') {
+        format!("{stem}ies")
+    } else if base.ends_with('s') {
+        format!("{base}es")
+    } else {
+        format!("{base}s")
+    }
+}
+
+fn uid(kind: &str, name: &str) -> String {
+    format!("uid-{}-{name}", kind.split('.').next().unwrap_or(kind))
+}
+
+/// `object` owned (ownerReferences) by `owners` (uids, see [`uid`]).
+fn owned_by(cluster: &Shared, kind: &str, name: &str, owners: &[String]) {
+    cluster
+        .lock()
+        .unwrap()
+        .owners
+        .insert((kind.into(), name.into()), owners.to_vec());
 }
 
 type Shared = Arc<Mutex<Cluster>>;
@@ -202,11 +236,17 @@ fn lease_json(holder: &str, renew: &str, rv: &str) -> Value {
 
 /// The Kubernetes kind of a stored (lowercase) kind.
 fn kind_name(kind: &str) -> String {
-    match kind {
+    match kind.split('.').next().unwrap_or(kind) {
         "configmap" => "ConfigMap".into(),
         "serviceaccount" => "ServiceAccount".into(),
         "persistentvolumeclaim" => "PersistentVolumeClaim".into(),
         "statefulset" => "StatefulSet".into(),
+        "replicaset" => "ReplicaSet".into(),
+        "networkpolicy" => "NetworkPolicy".into(),
+        "rolebinding" => "RoleBinding".into(),
+        "endpointslice" => "EndpointSlice".into(),
+        "controllerrevision" => "ControllerRevision".into(),
+        "externalsecret" => "ExternalSecret".into(),
         k => {
             let mut c = k.chars();
             c.next()
@@ -249,21 +289,39 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         let argv = spec.argv();
         let (kind, name) = (after(&argv, "get", 1), after(&argv, "get", 2));
         let c = c.lock().unwrap();
-        // The objects of several kinds (`kubectl get a,b,c -o jsonpath=...`), one line each.
+        // The objects of several resource types (`kubectl get a,b.group,c -o jsonpath=...`), one
+        // line each in the shape of exec::NAMESPACE_LISTING.
         if kind.contains(',') && name == "-o" {
-            let kinds: Vec<&str> = kind.split(',').collect();
+            let types: Vec<&str> = kind
+                .split(',')
+                .map(|r| r.split('.').next().unwrap_or(r))
+                .collect();
             let mut out = String::new();
             for ((k, n), labels) in &c.objects {
-                if kinds.contains(&format!("{k}s").as_str())
-                    || kinds.contains(&format!("{k}es").as_str())
-                {
+                if k != "namespace" && types.contains(&plural(k).as_str()) {
                     let labels = if labels == "null" {
                         ""
                     } else {
                         labels.as_str()
                     };
-                    out.push_str(&format!("{}\t{n}\t\t\t{labels}\n", kind_name(k)));
+                    let owners = c
+                        .owners
+                        .get(&(k.clone(), n.clone()))
+                        .map(|o| o.join(" "))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "{}\t{n}\t{}\t\t\t{owners}\t{labels}\n",
+                        kind_name(k),
+                        uid(k, n)
+                    ));
                 }
+            }
+            if let Some(l) = c.lease.as_ref().filter(|_| types.contains(&"leases")) {
+                out.push_str(&format!(
+                    "Lease\t{}\tuid-lease\t\t\t\t{}\n",
+                    l["metadata"]["name"].as_str().unwrap_or(""),
+                    l["metadata"]["labels"]
+                ));
             }
             return CommandOutput::ok(&out);
         }
@@ -295,6 +353,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             CommandOutput::ok("")
         }
     });
+    fake.ok(&["kubectl", "api-resources"], DISCOVERY);
     // The namespace manifest (`create -f <file>`): labelled like everything Bastion creates.
     let c = cluster.clone();
     fake.on_fn(&["kubectl", "create", "-f"], move |spec| {
@@ -360,6 +419,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         for name in argv.iter().skip(i + 2).filter(|a| !a.starts_with('-')) {
             if kind == "namespace" {
                 c.objects.clear();
+                c.owners.clear();
                 c.lease = None;
             } else {
                 c.objects.remove(&(kind.clone(), name.clone()));
@@ -1303,13 +1363,30 @@ fn kubernetes_destroy_keeps_a_namespace_holding_other_objects() {
             .objects
             .contains_key(&("deployment".into(), "other-app".into()))
     );
-    // Only names, labels, types and deletion timestamps were read: never Secret data.
-    let listing = find(
-        &calls,
-        &["get", ferrum_bastion::exec::NAMESPACE_CHECK_KINDS],
-    );
+    // Every listable namespaced type the API server reports was listed (custom resources
+    // included), except Events and the virtual metrics API; only names, uids, labels, owner
+    // uids, types and deletion timestamps were read: never Secret data.
+    assert_eq!(find(&calls, &["kubectl", "api-resources"]).len(), 1);
+    let listing = find(&calls, &["get", ferrum_bastion::exec::NAMESPACE_LISTING]);
     assert_eq!(listing.len(), 1);
-    assert!(listing[0].argv().iter().all(|a| a != "json" && a != "yaml"));
+    let argv = listing[0].argv();
+    assert!(argv.iter().all(|a| a != "json" && a != "yaml"), "{argv:?}");
+    let types: Vec<&str> = argv[argv.iter().position(|a| a == "get").unwrap() + 1]
+        .split(',')
+        .collect();
+    for t in [
+        "roles.rbac.authorization.k8s.io",
+        "networkpolicies.networking.k8s.io",
+        "externalsecrets.external-secrets.io",
+        "certificates.cert-manager.io",
+        "leases.coordination.k8s.io",
+        "secrets",
+    ] {
+        assert!(types.contains(&t), "{t} not listed: {types:?}");
+    }
+    for t in ["events", "events.events.k8s.io", "pods.metrics.k8s.io"] {
+        assert!(!types.contains(&t), "{t} listed: {types:?}");
+    }
 
     // Without it, the namespace is deleted (defaults and Bastion's own objects do not count).
     cluster
@@ -1328,11 +1405,7 @@ fn kubernetes_destroy_keeps_a_namespace_holding_other_objects() {
     // The objects cannot be listed (RBAC): the namespace is kept and the destroy fails closed.
     let (_, fake) = deployed_cluster(&f, &[]);
     fake.fail(
-        &[
-            "kubectl",
-            "get",
-            ferrum_bastion::exec::NAMESPACE_CHECK_KINDS,
-        ],
+        &["kubectl", "get", ferrum_bastion::exec::NAMESPACE_LISTING],
         1,
         "Error from server (Forbidden): daemonsets.apps is forbidden",
     );
@@ -1356,17 +1429,164 @@ fn kubernetes_destroy_keeps_a_namespace_holding_other_objects() {
     // An unparsable listing is no better.
     let (_, fake) = deployed_cluster(&f, &[]);
     fake.ok(
-        &[
-            "kubectl",
-            "get",
-            ferrum_bastion::exec::NAMESPACE_CHECK_KINDS,
-        ],
+        &["kubectl", "get", ferrum_bastion::exec::NAMESPACE_LISTING],
         "<html>proxy error</html>",
     );
     let (code, doc) = f.json(&fake, DESTROY);
     assert_eq!(code, 4, "{doc:#}");
     assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
     assert!(find(&fake.calls(), &["delete", "namespace"]).is_empty());
+
+    // The resource types cannot be discovered (an aggregated API that does not answer): the
+    // namespace is kept, and nothing is listed from a guessed set of types.
+    let (_, fake) = deployed_cluster(&f, &[]);
+    fake.fail(
+        &["kubectl", "api-resources"],
+        1,
+        "error: unable to retrieve the complete list of server APIs: custom.metrics.k8s.io/v1beta1: the server is currently unable to handle the request",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 4, "{doc:#}");
+    assert!(find(&fake.calls(), &["delete", "namespace"]).is_empty());
+    assert!(
+        find(
+            &fake.calls(),
+            &["get", ferrum_bastion::exec::NAMESPACE_LISTING]
+        )
+        .is_empty()
+    );
+    // A discovery that lists nothing is no better.
+    let (_, fake) = deployed_cluster(&f, &[]);
+    fake.ok(&["kubectl", "api-resources"], "");
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 4, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
+    assert!(find(&fake.calls(), &["delete", "namespace"]).is_empty());
+}
+
+/// Objects of kinds a fixed list would miss (RBAC, NetworkPolicies, custom resources) keep the
+/// namespace too.
+#[test]
+fn kubernetes_destroy_keeps_a_namespace_holding_rbac_policies_or_custom_resources() {
+    let f = k8s_fixture();
+    for (kind, name) in [
+        ("role", "operator-read"),
+        ("rolebinding", "operator-read"),
+        ("networkpolicy", "deny-all"),
+        ("secretstore.external-secrets.io", "team-vault"),
+    ] {
+        let (cluster, fake) = deployed_cluster(&f, &[]);
+        object(&cluster, kind, name, r#"{"team":"payments"}"#);
+        let (code, doc) = f.json(&fake, DESTROY);
+        assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+        assert!(
+            find(&fake.calls(), &["delete", "namespace"]).is_empty(),
+            "{kind}: {:#?}",
+            fake.lines()
+        );
+        let ns = action(&doc, "namespace ferrum");
+        assert_eq!(ns["status"], "skipped", "{doc:#}");
+        let why = ns["detail"].as_str().unwrap();
+        let shown = kind.split('.').next().unwrap();
+        assert!(why.contains(&format!("{shown}/{name}")), "{why}");
+        assert!(
+            cluster
+                .lock()
+                .unwrap()
+                .objects
+                .contains_key(&(kind.into(), name.into()))
+        );
+    }
+}
+
+/// Dependents are judged by their owner: a foreign Deployment's ReplicaSet is not reported on its
+/// own, and dependents whose owner Bastion just deleted (garbage collection still pending) are
+/// waited for instead of keeping the namespace.
+#[test]
+fn kubernetes_destroy_judges_dependents_by_their_owner() {
+    let f = k8s_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    object(
+        &cluster,
+        "deployment",
+        "other-app",
+        r#"{"team":"payments"}"#,
+    );
+    object(
+        &cluster,
+        "replicaset",
+        "other-app-5d4f",
+        r#"{"app":"other"}"#,
+    );
+    owned_by(
+        &cluster,
+        "replicaset",
+        "other-app-5d4f",
+        &[uid("deployment", "other-app")],
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+    let why = action(&doc, "namespace ferrum")["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(why.contains("deployment/other-app"), "{why}");
+    assert!(!why.contains("replicaset/"), "{why}");
+
+    // A ReplicaSet and an Endpoints object left behind by Bastion's own (deleted) Deployment and
+    // Service: the garbage collector removes them while destroy waits; then the namespace goes.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    object(
+        &cluster,
+        "replicaset",
+        "ferrum-foundry-7c9",
+        r#"{"app":"foundry"}"#,
+    );
+    owned_by(
+        &cluster,
+        "replicaset",
+        "ferrum-foundry-7c9",
+        &[uid("deployment", "ferrum-foundry")],
+    );
+    object(
+        &cluster,
+        "endpoints",
+        "ferrum-foundry",
+        r#"{"app":"foundry"}"#,
+    );
+    let c = cluster.clone();
+    let listings = Arc::new(Mutex::new(0));
+    let n = listings.clone();
+    fake.on_fn(
+        &["kubectl", "get", ferrum_bastion::exec::NAMESPACE_LISTING],
+        move |spec| {
+            let mut n = n.lock().unwrap();
+            *n += 1;
+            let mut cl = c.lock().unwrap();
+            let pending = cl
+                .objects
+                .keys()
+                .filter(|(k, _)| k == "replicaset" || k == "endpoints")
+                .count();
+            let out = if pending > 0 {
+                "ReplicaSet\tferrum-foundry-7c9\tuid-rs\t\t\tuid-deployment-ferrum-foundry\t{\"app\":\"foundry\"}\nEndpoints\tferrum-foundry\tuid-ep\t\t\t\t{\"app\":\"foundry\"}\n"
+            } else {
+                ""
+            };
+            // The garbage collector catches up after the first listing.
+            cl.objects.retain(|(k, _), _| k != "replicaset" && k != "endpoints");
+            let _ = spec;
+            CommandOutput::ok(out)
+        },
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(*listings.lock().unwrap(), 2, "{:#?}", fake.lines());
+    assert_eq!(
+        find(&fake.calls(), &["delete", "namespace", "ferrum"]).len(),
+        1,
+        "{doc:#}"
+    );
 }
 
 /// When release ownership cannot be listed, destroy removes nothing at all: Secrets, the

@@ -336,6 +336,26 @@ before it asks for confirmation or removes anything, in any environment. Pass `-
 destroy the blueprint, or `--target <name>` to destroy only targets without managed
 infrastructure. Infrastructure with `ownership: existing` is never touched.
 
+### `namespace <ns>: left in place, its remaining objects could not be listed`
+
+Before `destroy --delete-data` deletes a namespace Bastion created, it lists every object in it,
+of every namespaced resource type the API server reports (`kubectl api-resources --verbs=list
+--namespaced`), and keeps the namespace when any object lacks the stack environment's labels. If
+the discovery or one of those listings fails, it cannot know what the namespace holds, so it keeps
+the namespace and reports the target `failed` (exit 4); everything else of the target was already
+removed. Common causes:
+
+- the deploying identity may not `list` some resource type in that namespace (custom resources
+  included): grant `list` on all of them in that namespace, or delete the namespace yourself after
+  checking it;
+- an aggregated API is registered but does not answer (`unable to retrieve the complete list of
+  server APIs`): fix or remove that APIService (`kubectl get apiservices`), then run destroy
+  again.
+
+Objects whose owner was just deleted (ReplicaSets, Pods, ControllerRevisions, EndpointSlices and
+Endpoints of Bastion's own workloads) are left to the garbage collector for up to 30 seconds; if
+one is still there after that, it is named and the namespace is kept. Run destroy again.
+
 ## Protected environments (exit 5)
 
 | Code | Refusal | What to do |
