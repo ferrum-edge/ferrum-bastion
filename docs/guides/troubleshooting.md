@@ -344,7 +344,9 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5306 | a Secret with the name a rendered ExternalSecret (`spec.target.name`) or Certificate (`spec.secretName`) writes, which that controller did not write for Bastion's object (no owner reference to that ExternalSecret, no `cert-manager.io/certificate-name` annotation naming that Certificate); the External Secrets Operator or cert-manager would overwrite it | remove or rename that Secret, or deploy to another namespace. If it was written for Bastion's ExternalSecret and that ExternalSecret was just deleted, wait for the garbage collector and deploy again |
 | BST-5308 | the coordination Lease `bastion.<stack>.<env>` | another controller or tool uses that name: check it, then remove or rename it yourself, or deploy to another namespace. `--force-unlock` does not take it over |
 
-The `preflight` step runs these checks before anything is changed. `destroy` leaves objects
+The `preflight` step runs these checks before anything is changed. The rendered `deploy.sh`
+checks the namespace, ExternalSecrets, Certificates and the Secrets those write in the same way
+and stops with the same messages (BST-5305, BST-5306) before changing anything. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
 namespace Bastion created when that namespace still holds any object without the labels, because
 deleting the namespace would delete them.

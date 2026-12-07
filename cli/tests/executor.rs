@@ -3601,6 +3601,239 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
     );
 }
 
+/// A fake `kubectl` for the rendered `deploy.sh`: objects are files
+/// `$FAKE_STATE/objects/<resource>/<name>` holding what the script's jsonpath prints; `create -f
+/// <file>` creates the objects listed in `$FAKE_STATE/on-create/<file name>` (`resource name
+/// content` per line), AlreadyExists for one that exists. Every call is logged.
+const FAKE_KUBECTL: &str = r#"#!/usr/bin/env bash
+set -u
+printf '%s\n' "$*" >>"$FAKE_STATE/log"
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --context|--kubeconfig|-n|--namespace) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+case "${args[0]}" in
+  get)
+    f="$FAKE_STATE/objects/${args[1]}/${args[2]}"
+    if [ -f "$f" ]; then printf '%s' "$(cat "$f")"; fi
+    ;;
+  create)
+    list="$FAKE_STATE/on-create/$(basename "${args[2]}")"
+    status=0
+    if [ -f "$list" ]; then
+      while read -r resource name content; do
+        f="$FAKE_STATE/objects/$resource/$name"
+        if [ -f "$f" ]; then
+          echo "Error from server (AlreadyExists): $resource \"$name\" already exists" >&2
+          status=1
+        else
+          mkdir -p "$(dirname "$f")"
+          printf '%s' "$content" >"$f"
+        fi
+      done <"$list"
+    fi
+    exit "$status"
+    ;;
+esac
+exit 0
+"#;
+
+/// The standalone `deploy.sh` checks ExternalSecrets, Certificates and the Secrets their
+/// controllers write as `ferrum-bastion deploy` does: it never takes one over, creates absent
+/// ones (create-only), checks again, and only then applies.
+#[test]
+fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
+    let f = k8s_controller_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.ends_with("deploy.sh") && p.contains("staging"))
+        .map(|p| f.dir.join(p))
+        .unwrap();
+    let text = std::fs::read_to_string(&script).unwrap();
+    assert!(
+        text.contains("check_owned Certificate certificate.cert-manager.io ferrum-edge-admin-tls ferrum-edge-admin-tls\n")
+            && text.contains("check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db\n"),
+        "{text}"
+    );
+
+    let owned = |name: &str| format!("{name}|shop/staging/managed");
+    let run = |objects: &[(&str, &str, String)], on_create: &[(&str, &str, &str, String)]| {
+        let state = tempfile::tempdir().unwrap();
+        let bin = state.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("kubectl", FAKE_KUBECTL),
+            (
+                "helm",
+                "#!/usr/bin/env bash\nprintf 'helm %s\\n' \"$*\" >>\"$FAKE_STATE/log\"\n",
+            ),
+        ] {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (resource, name, content) in objects {
+            let d = state.path().join("objects").join(resource);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(name), content).unwrap();
+        }
+        let oc = state.path().join("on-create");
+        std::fs::create_dir_all(&oc).unwrap();
+        for (file, resource, name, content) in on_create {
+            let p = oc.join(file);
+            let mut s = std::fs::read_to_string(&p).unwrap_or_default();
+            s.push_str(&format!("{resource} {name} {content}\n"));
+            std::fs::write(p, s).unwrap();
+        }
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .env("FAKE_STATE", state.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(state.path().join("log")).unwrap_or_default();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+            log,
+        )
+    };
+    let es = "externalsecret.external-secrets.io";
+    let cert = "certificate.cert-manager.io";
+    let creates = [
+        (
+            "external-secrets.yaml",
+            es,
+            "ferrum-edge-db",
+            owned("ferrum-edge-db"),
+        ),
+        (
+            "certificates.yaml",
+            cert,
+            "ferrum-edge-admin-tls",
+            owned("ferrum-edge-admin-tls"),
+        ),
+    ];
+    let changes = |log: &str| {
+        log.lines()
+            .filter(|l| l.starts_with("helm") || l.contains("create -f") || l.contains("apply "))
+            .count()
+    };
+
+    // Nothing there yet: created (create-only), checked again, then applied.
+    let (ok, err, log) = run(&[], &creates);
+    assert!(ok, "{err}\n{log}");
+    let at = |what: &str| {
+        log.lines()
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no {what}: {log}"))
+    };
+    assert!(
+        at("get certificate.cert-manager.io ferrum-edge-admin-tls")
+            < at("create -f manifests/certificates.yaml")
+            && at("create -f manifests/certificates.yaml")
+                < at(
+                    "apply --server-side --field-manager=ferrum-bastion --force-conflicts -f manifests/certificates.yaml"
+                ),
+        "{log}"
+    );
+
+    // Bastion's own objects and the Secrets their controllers wrote for them: accepted.
+    let (ok, err, log) = run(
+        &[
+            (es, "ferrum-edge-db", owned("ferrum-edge-db")),
+            (
+                cert,
+                "ferrum-edge-admin-tls",
+                owned("ferrum-edge-admin-tls"),
+            ),
+            (
+                "secret",
+                "ferrum-edge-db",
+                "ferrum-edge-db|//|ferrum-edge-db|".into(),
+            ),
+            (
+                "secret",
+                "ferrum-edge-admin-tls",
+                "ferrum-edge-admin-tls|//||ferrum-edge-admin-tls".into(),
+            ),
+        ],
+        &creates,
+    );
+    assert!(ok, "{err}\n{log}");
+
+    // Refused before anything is changed: a foreign ExternalSecret, a foreign Certificate, a
+    // Secret cert-manager issued for another Certificate, and one written for Bastion's
+    // Certificate while that Certificate does not exist.
+    for (objects, why) in [
+        (
+            vec![(
+                es,
+                "ferrum-edge-db",
+                "ferrum-edge-db|other/staging/managed".to_string(),
+            )],
+            "ExternalSecret ferrum/ferrum-edge-db exists and was not created by Bastion for shop/staging (BST-5305)",
+        ),
+        (
+            vec![(
+                cert,
+                "ferrum-edge-admin-tls",
+                "ferrum-edge-admin-tls|//".to_string(),
+            )],
+            "Certificate ferrum/ferrum-edge-admin-tls exists and was not created by Bastion",
+        ),
+        (
+            vec![
+                (
+                    cert,
+                    "ferrum-edge-admin-tls",
+                    owned("ferrum-edge-admin-tls"),
+                ),
+                (
+                    "secret",
+                    "ferrum-edge-admin-tls",
+                    "ferrum-edge-admin-tls|//||team-tls".to_string(),
+                ),
+            ],
+            "Secret ferrum/ferrum-edge-admin-tls, which Certificate ferrum/ferrum-edge-admin-tls writes, exists and was neither created by Bastion for shop/staging nor written for that Certificate (BST-5306)",
+        ),
+        (
+            vec![(
+                "secret",
+                "ferrum-edge-admin-tls",
+                "ferrum-edge-admin-tls|//||ferrum-edge-admin-tls".to_string(),
+            )],
+            "(BST-5306)",
+        ),
+    ] {
+        let (ok, err, log) = run(&objects, &creates);
+        assert!(!ok, "{why}: {log}");
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!(changes(&log), 0, "{why}: {log}");
+    }
+
+    // Absent when checked, but someone else's by the time it is created: AlreadyExists, then
+    // the second check refuses it, and nothing is applied.
+    let mut racing = creates.to_vec();
+    racing[0].3 = "ferrum-edge-db|other/staging/managed".into();
+    let (ok, err, log) = run(&[], &racing);
+    assert!(!ok, "{log}");
+    assert!(err.contains("(BST-5305)"), "{err}");
+    assert!(
+        !log.contains("apply --server-side --field-manager=ferrum-bastion --force-conflicts -f manifests/external-secrets.yaml"),
+        "{log}"
+    );
+    assert!(!log.contains("helm"), "{log}");
+}
+
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
 /// project: name, Compose project, Bastion stack, environment and ownership labels.
 fn compose_objects(fake: &FakeRunner, containers: &str, networks: &str, volumes: &str) {
