@@ -309,6 +309,7 @@
     "backup": {
       "type": "object",
       "additionalProperties": false,
+      "description": "Reserved. Bastion does not run backups; validate refuses enabled: true (BST-3022, ADR-0011).",
       "properties": {
         "enabled": {"type": "boolean"},
         "schedule": {"type": "string"},
@@ -386,10 +387,11 @@
         "ownership": {"enum": ["managed", "existing"], "description": "managed: Bastion provisions through the blueprint; existing: infrastructure is referenced only"},
         "blueprint": {"type": "string", "pattern": "^[a-z0-9-]+$"},
         "tool": {"enum": ["tofu", "terraform"]},
-        "variables": {"type": "object", "description": "provider-native blueprint inputs, passed through unchanged"},
+        "variables": {"type": "object", "description": "provider-native blueprint inputs, passed through unchanged; never the common variables (render contract section 5) and, on a vm target whose blueprint installs Edge, Bastion sets the Edge mode variable from products.edge.mode (a different value is an error) and resources_yaml from the content of products.edge.configFile in file mode"},
         "backend": {
           "type": "object",
           "additionalProperties": false,
+          "description": "state backend (backend.tf); protected environments need a remote one (s3, azurerm or gcs)",
           "required": ["type"],
           "properties": {
             "type": {"enum": ["local", "s3", "azurerm", "gcs"]},

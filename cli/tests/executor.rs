@@ -7,10 +7,12 @@
 mod common;
 
 use common::Fixture;
-use ferrum_bastion::runner::{CommandSpec, FakeRunner};
-use serde_json::Value;
+use ferrum_bastion::runner::{CommandOutput, CommandSpec, FakeRunner};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
@@ -101,8 +103,8 @@ fn compose_deploy_writes_secret_files_and_runs_compose() {
     assert!(argv.iter().any(|a| a == "--env-file"), "{argv:?}");
     assert!(argv.iter().any(|a| a == "--wait-timeout"), "{argv:?}");
     assert!(
-        argv.iter().any(|a| a == "demo-dev"),
-        "explicit project name: {argv:?}"
+        argv.iter().any(|a| a == "demo_dev"),
+        "explicit project name <stack>_<env>: {argv:?}"
     );
     // History and run record exist; rendered output holds no secret values.
     assert!(f.state().join("history").exists() || f.state().join("history.jsonl").exists());
@@ -156,12 +158,224 @@ fn k8s_fixture() -> Fixture {
     f
 }
 
-fn k8s_fake() -> FakeRunner {
+/// Ownership labels of shop/staging (render contract section 7).
+const OWNED: &str = r#"{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}"#;
+
+/// A minimal stateful API server behind the fake kubectl: objects (kind, name) -> labels JSON,
+/// and the coordination Lease (a JSON object with metadata.resourceVersion).
+#[derive(Default)]
+struct Cluster {
+    objects: BTreeMap<(String, String), String>,
+    lease: Option<Value>,
+}
+
+type Shared = Arc<Mutex<Cluster>>;
+
+fn after<'a>(argv: &'a [String], token: &str, n: usize) -> &'a str {
+    argv.iter()
+        .position(|a| a == token)
+        .and_then(|i| argv.get(i + n))
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
+fn stdin_json(spec: &CommandSpec) -> Value {
+    serde_json::from_slice(spec.stdin.as_deref().unwrap_or_default()).unwrap_or(Value::Null)
+}
+
+/// `cluster` with every object the fixture's staging deployment would create, labelled `labels`.
+fn object(cluster: &Shared, kind: &str, name: &str, labels: &str) {
+    cluster
+        .lock()
+        .unwrap()
+        .objects
+        .insert((kind.into(), name.into()), labels.into());
+}
+
+fn lease_json(holder: &str, renew: &str, rv: &str) -> Value {
+    json!({"metadata": {"name": "bastion.shop.staging", "resourceVersion": rv, "labels": serde_json::from_str::<Value>(OWNED).unwrap()},
+           "spec": {"holderIdentity": holder, "renewTime": renew, "leaseDurationSeconds": 600}})
+}
+
+/// The Kubernetes kind of a stored (lowercase) kind.
+fn kind_name(kind: &str) -> String {
+    match kind {
+        "configmap" => "ConfigMap".into(),
+        "serviceaccount" => "ServiceAccount".into(),
+        "persistentvolumeclaim" => "PersistentVolumeClaim".into(),
+        "statefulset" => "StatefulSet".into(),
+        k => {
+            let mut c = k.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// `kubectl create -f -` against the fake cluster: AlreadyExists for an existing object.
+fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
+    let v = stdin_json(spec);
+    let mut c = c.lock().unwrap();
+    let kind = v["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+    let name = v["metadata"]["name"].as_str().unwrap_or("").to_string();
+    if kind == "lease" {
+        if c.lease.is_some() {
+            return CommandOutput::failed(
+                1,
+                "Error from server (AlreadyExists): leases already exists",
+            );
+        }
+        let mut l = v.clone();
+        l["metadata"]["resourceVersion"] = json!("1");
+        c.lease = Some(l);
+        return CommandOutput::ok("lease created");
+    }
+    if c.objects.contains_key(&(kind.clone(), name.clone())) {
+        return CommandOutput::failed(1, "Error from server (AlreadyExists): already exists");
+    }
+    c.objects
+        .insert((kind, name), v["metadata"]["labels"].to_string());
+    CommandOutput::ok("created")
+}
+
+fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
     let fake = FakeRunner::new();
-    fake.ok(&["kubectl", "get", "lease"], "");
-    fake.ok(&["kubectl", "get", "secret"], "");
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "get"], move |spec| {
+        let argv = spec.argv();
+        let (kind, name) = (after(&argv, "get", 1), after(&argv, "get", 2));
+        let c = c.lock().unwrap();
+        // The objects of several kinds (`kubectl get a,b,c -o jsonpath=...`), one line each.
+        if kind.contains(',') && name == "-o" {
+            let kinds: Vec<&str> = kind.split(',').collect();
+            let mut out = String::new();
+            for ((k, n), labels) in &c.objects {
+                if kinds.contains(&format!("{k}s").as_str())
+                    || kinds.contains(&format!("{k}es").as_str())
+                {
+                    let labels = if labels == "null" {
+                        ""
+                    } else {
+                        labels.as_str()
+                    };
+                    out.push_str(&format!("{}\t{n}\t\t\t{labels}\n", kind_name(k)));
+                }
+            }
+            return CommandOutput::ok(&out);
+        }
+        let labels = if kind == "lease" {
+            if argv.iter().any(|a| a == "json") {
+                return CommandOutput::ok(
+                    &c.lease.as_ref().map(Value::to_string).unwrap_or_default(),
+                );
+            }
+            c.lease
+                .as_ref()
+                .map(|l| l["metadata"]["labels"].to_string())
+        } else {
+            c.objects
+                .get(&(kind.to_string(), name.to_string()))
+                .cloned()
+        };
+        let Some(labels) = labels else {
+            return CommandOutput::ok("");
+        };
+        if argv
+            .iter()
+            .any(|a| a.starts_with("jsonpath={.metadata.name}"))
+        {
+            CommandOutput::ok(&format!("{name}\t{labels}"))
+        } else if argv.iter().any(|a| a == "name") {
+            CommandOutput::ok(&format!("{kind}/{name}"))
+        } else {
+            CommandOutput::ok("")
+        }
+    });
+    // The namespace manifest (`create -f <file>`): labelled like everything Bastion creates.
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f"], move |spec| {
+        let argv = spec.argv();
+        let ns = after(&argv, "--namespace", 1).to_string();
+        let mut c = c.lock().unwrap();
+        if c.objects.contains_key(&("namespace".into(), ns.clone())) {
+            return CommandOutput::failed(
+                1,
+                "Error from server (AlreadyExists): namespaces already exists",
+            );
+        }
+        c.objects.insert(("namespace".into(), ns), OWNED.into());
+        CommandOutput::ok("namespace created")
+    });
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        create_from_stdin(&c, spec)
+    });
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "replace", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        let mut c = c.lock().unwrap();
+        let Some(cur) = c.lease.clone() else {
+            return CommandOutput::failed(1, "Error from server (NotFound): leases not found");
+        };
+        if cur["metadata"]["resourceVersion"] != v["metadata"]["resourceVersion"] {
+            return CommandOutput::failed(
+                1,
+                "Error from server (Conflict): the object has been modified",
+            );
+        }
+        let rv: u64 = cur["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        let mut l = v.clone();
+        l["metadata"]["resourceVersion"] = json!((rv + 1).to_string());
+        c.lease = Some(l);
+        CommandOutput::ok("replaced")
+    });
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        if let (Some(kind), Some(name)) = (v["kind"].as_str(), v["metadata"]["name"].as_str()) {
+            c.lock().unwrap().objects.insert(
+                (kind.to_ascii_lowercase(), name.to_string()),
+                v["metadata"]["labels"].to_string(),
+            );
+        }
+        CommandOutput::ok("applied")
+    });
+    // `kubectl delete <kind> <name>...` (by name; a namespace takes its objects along).
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "delete"], move |spec| {
+        let argv = spec.argv();
+        let Some(i) = argv.iter().position(|a| a == "delete") else {
+            return CommandOutput::ok("");
+        };
+        let kind = argv.get(i + 1).cloned().unwrap_or_default();
+        let mut c = c.lock().unwrap();
+        for name in argv.iter().skip(i + 2).filter(|a| !a.starts_with('-')) {
+            if kind == "namespace" {
+                c.objects.clear();
+                c.lease = None;
+            } else {
+                c.objects.remove(&(kind.clone(), name.clone()));
+            }
+        }
+        CommandOutput::ok("deleted")
+    });
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "delete", "lease"], move |_| {
+        c.lock().unwrap().lease = None;
+        CommandOutput::ok("deleted")
+    });
+    fake.ok(&["helm", "list"], "[]");
     fake.ok(&["helm", "status"], r#"{"info":{"status":"deployed"}}"#);
     fake
+}
+
+fn k8s_fake() -> FakeRunner {
+    k8s_fake_on(&Shared::default())
 }
 
 #[test]
@@ -255,8 +469,16 @@ fn kubernetes_deploy_secrets_via_stdin_and_ordered_releases() {
             "ferrum-nexus"
         ]
     );
-    // Lease taken and released.
-    assert!(!find(&calls, &["delete", "lease"]).is_empty());
+    // Lease taken and released; the release also runs after an operator interrupt.
+    let released = find(&calls, &["delete", "lease"]);
+    assert!(!released.is_empty());
+    assert!(released.iter().all(|c| c.after_interrupt));
+    // Taking the Lease is an ordinary command: an interrupt stops it.
+    assert!(
+        find(&calls, &["create", "-f", "-"])
+            .iter()
+            .all(|c| !c.after_interrupt)
+    );
     // Verification runs inside the pods.
     assert!(
         !find(
@@ -277,27 +499,921 @@ fn kubernetes_deploy_secrets_via_stdin_and_ordered_releases() {
 #[test]
 fn kubernetes_existing_secrets_are_kept_and_live_lease_blocks() {
     let f = k8s_fixture();
-    // Generated Secrets that already exist are kept (create-if-absent).
-    let fake = k8s_fake();
-    fake.fail(
-        &["kubectl", "create", "-f", "-"],
-        1,
-        "Error from server (AlreadyExists): secrets already exists",
-    );
+    // Generated Secrets that already exist with this stack environment's labels are kept.
+    let cluster = Shared::default();
+    object(&cluster, "secret", "ferrum-edge-credentials", OWNED);
+    object(&cluster, "secret", "ferrum-postgres-credentials", OWNED);
+    let fake = k8s_fake_on(&cluster);
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
-    assert!(doc.to_string().contains("kept existing"), "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("kept existing: [ferrum-edge-credentials"),
+        "{doc:#}"
+    );
+    assert!(
+        find(&fake.calls(), &["create", "-f", "-"])
+            .iter()
+            .all(|c| stdin_json(c)["metadata"]["name"] != "ferrum-edge-credentials"),
+        "an existing generated Secret was recreated"
+    );
 
     // A live Lease held by another run refuses the deployment.
-    let fake = k8s_fake();
-    fake.ok(
-        &["kubectl", "get", "lease"],
-        r#"{"spec":{"holderIdentity":"run-other","renewTime":"2999-01-01T00:00:00.000000Z","leaseDurationSeconds":600}}"#,
-    );
+    let cluster = Shared::default();
+    cluster.lock().unwrap().lease =
+        Some(lease_json("run-other", "2999-01-01T00:00:00.000000Z", "7"));
+    let fake = k8s_fake_on(&cluster);
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
     assert!(doc.to_string().contains("BST-5002"), "{doc:#}");
     assert!(find(&fake.calls(), &["helm", "upgrade"]).is_empty());
+    assert!(find(&fake.calls(), &["delete", "lease"]).is_empty());
+}
+
+#[test]
+fn kubernetes_lease_is_taken_atomically() {
+    let f = k8s_fixture();
+    let upgrades = |fake: &FakeRunner| find(&fake.calls(), &["helm", "upgrade"]).len();
+
+    // An expired Lease of another run is replaced with the observed resourceVersion; released
+    // after a fresh read shows this run still holds it.
+    let cluster = Shared::default();
+    cluster.lock().unwrap().lease = Some(lease_json("run-old", "2000-01-01T00:00:00.000000Z", "7"));
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    let replaced = find(&calls, &["replace", "-f", "-"]);
+    assert_eq!(stdin_json(replaced[0])["metadata"]["resourceVersion"], "7");
+    assert!(
+        find(&calls, &["create", "-f", "-"])
+            .iter()
+            .all(|c| stdin_json(c)["kind"] != "Lease")
+    );
+    assert!(
+        doc.to_string().contains("taken over from run run-old"),
+        "{doc:#}"
+    );
+    assert_eq!(find(&calls, &["delete", "lease"]).len(), 1);
+    // Renewed before every later step (secrets, 4 releases, verify) with the resourceVersion it
+    // last observed, keeping its holder and acquireTime.
+    let run_id = doc["runId"].as_str().unwrap();
+    assert_eq!(replaced.len(), 1 + 6, "{:#?}", fake.lines());
+    for (i, r) in replaced.iter().enumerate() {
+        let l = stdin_json(r);
+        assert_eq!(l["spec"]["holderIdentity"], run_id);
+        assert_eq!(l["metadata"]["resourceVersion"], (7 + i).to_string());
+        assert_eq!(
+            l["spec"]["acquireTime"],
+            stdin_json(replaced[0])["spec"]["acquireTime"]
+        );
+    }
+
+    // Someone else took the Lease (expired, or --force-unlock) while this run deployed: the run
+    // stops before its next step (Lease lost) and leaves that Lease in place.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["helm", "upgrade"], move |_| {
+        c.lock().unwrap().lease =
+            Some(lease_json("run-thief", "2999-01-01T00:00:00.000000Z", "99"));
+        CommandOutput::ok("")
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 1, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5002"), "{doc:#}");
+    assert!(
+        text.contains("lost: it is held by run run-thief"),
+        "{doc:#}"
+    );
+    assert_eq!(upgrades(&fake), 1, "{:#?}", fake.lines());
+    assert!(find(&fake.calls(), &["delete", "lease"]).is_empty());
+    assert_eq!(
+        cluster.lock().unwrap().lease.as_ref().unwrap()["spec"]["holderIdentity"],
+        "run-thief"
+    );
+
+    // A renewal that loses a race (Conflict on the resourceVersion) stops the run as well.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(
+        &["kubectl", "replace", "-f", "-"],
+        1,
+        "Error from server (Conflict): Operation cannot be fulfilled on leases: the object has been modified",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(
+        doc.to_string().contains("lost: it changed concurrently"),
+        "{doc:#}"
+    );
+    assert!(
+        find(&fake.calls(), &["kubectl", "create", "-f", "-"])
+            .iter()
+            .all(|c| stdin_json(c)["kind"] == "Lease")
+    );
+    assert_eq!(upgrades(&fake), 0);
+
+    // Lost the create race (AlreadyExists, then another run's live Lease): refused.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        if stdin_json(spec)["kind"] == "Lease" {
+            c.lock().unwrap().lease =
+                Some(lease_json("run-winner", "2999-01-01T00:00:00.000000Z", "3"));
+            return CommandOutput::failed(
+                1,
+                "Error from server (AlreadyExists): leases already exists",
+            );
+        }
+        CommandOutput::ok("created")
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5002"), "{doc:#}");
+    assert!(doc.to_string().contains("run-winner"), "{doc:#}");
+    assert_eq!(upgrades(&fake), 0);
+
+    // Lost the replace race (Conflict on the resourceVersion): refused.
+    let cluster = Shared::default();
+    cluster.lock().unwrap().lease = Some(lease_json("run-old", "2000-01-01T00:00:00.000000Z", "7"));
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(
+        &["kubectl", "replace", "-f", "-"],
+        1,
+        "Error from server (Conflict): Operation cannot be fulfilled on leases: the object has been modified",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5002"), "{doc:#}");
+    assert_eq!(upgrades(&fake), 0);
+
+    // A Lease that cannot be parsed is never treated as free.
+    let fake = k8s_fake();
+    fake.ok(&["kubectl", "get", "lease"], "{\"spec\": not json");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5003"), "{doc:#}");
+    assert_eq!(upgrades(&fake), 0);
+    assert!(find(&fake.calls(), &["delete", "lease"]).is_empty());
+}
+
+/// The Lease step can fail (timeout, interrupt) after `kubectl create` succeeded server-side: the
+/// release still runs, holder-checked, and is not stopped by the interrupt.
+#[test]
+fn kubernetes_lease_is_released_when_its_step_fails_after_the_create() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let created = create_from_stdin(&c, spec);
+        if stdin_json(spec)["kind"] == "Lease" {
+            // Created on the server, but the client gave up waiting.
+            return CommandOutput {
+                status: None,
+                timed_out: true,
+                ..Default::default()
+            };
+        }
+        created
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6004"), "{doc:#}");
+    let calls = fake.calls();
+    let create = calls
+        .iter()
+        .position(|c| c.stdin.is_some() && stdin_json(c)["kind"] == "Lease")
+        .unwrap();
+    let release: Vec<&CommandSpec> = calls[create + 1..]
+        .iter()
+        .filter(|c| c.argv().iter().any(|a| a == "lease"))
+        .collect();
+    let verbs: Vec<&str> = release
+        .iter()
+        .map(|c| {
+            if c.argv().iter().any(|a| a == "get") {
+                "get"
+            } else {
+                "delete"
+            }
+        })
+        .collect();
+    assert_eq!(verbs, ["get", "delete"], "{:#?}", fake.lines());
+    assert!(release.iter().all(|c| c.after_interrupt), "{release:#?}");
+    assert!(cluster.lock().unwrap().lease.is_none());
+    assert!(find(&calls, &["helm", "upgrade"]).is_empty());
+}
+
+/// Command lines that change the cluster.
+fn mutations(fake: &FakeRunner) -> Vec<String> {
+    fake.calls()
+        .iter()
+        .filter(|c| {
+            c.argv().iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "create" | "apply" | "replace" | "upgrade" | "delete" | "uninstall"
+                )
+            })
+        })
+        .map(CommandSpec::display)
+        .collect()
+}
+
+#[test]
+fn kubernetes_never_takes_over_foreign_objects() {
+    let f = k8s_fixture();
+    // An existing namespace without this stack environment's labels: refused before anything.
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", r#"{"team":"payments"}"#);
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5301"), "{doc:#}");
+    assert!(
+        doc.to_string().contains("createNamespace: false"),
+        "{doc:#}"
+    );
+    // Found by the read-only preflight: nothing at all was changed.
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    assert_eq!(doc["steps"][0]["id"], "eu-west/preflight", "{doc:#}");
+    assert_eq!(doc["steps"][0]["status"], "failed", "{doc:#}");
+
+    // Bastion's own namespace is updated (server-side apply), not created.
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", OWNED);
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    assert!(calls.iter().any(|c| {
+        c.program == "kubectl"
+            && c.argv().iter().any(|a| a == "apply")
+            && c.argv()
+                .iter()
+                .any(|a| a.ends_with("manifests/namespace.yaml"))
+    }));
+    assert!(calls.iter().all(|c| {
+        !c.argv().iter().any(|a| a == "create")
+            || !c
+                .argv()
+                .iter()
+                .any(|a| a.ends_with("manifests/namespace.yaml"))
+    }));
+    // Every release carries the ownership labels.
+    for c in find(&calls, &["helm", "upgrade"]) {
+        let argv = c.argv();
+        assert!(
+            argv.windows(2).any(|w| w[0] == "--labels"
+                && w[1] == "bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop"),
+            "{argv:?}"
+        );
+    }
+
+    // A same-named release Bastion did not install is not adopted.
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", OWNED);
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "list"], |spec| {
+        let argv = spec.argv();
+        // Any `--filter` expression that names it (the preflight lists every release at once).
+        let edge = after(&argv, "--filter", 1).contains("ferrum-edge");
+        let owned = argv.iter().any(|a| a == "--selector");
+        CommandOutput::ok(if edge && !owned {
+            r#"[{"name":"ferrum-edge"}]"#
+        } else {
+            "[]"
+        })
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5302"), "{doc:#}");
+    assert!(
+        text.contains("adopting existing releases is not implemented"),
+        "{doc:#}"
+    );
+    assert!(
+        find(
+            &fake.calls(),
+            &["helm", "upgrade", "--install", "ferrum-edge"]
+        )
+        .is_empty()
+    );
+    // Refused by the preflight, before the namespace, the Lease or any Secret was written.
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+
+    // A release with the labels is Bastion's own: upgraded.
+    let fake = k8s_fake();
+    fake.on_fn(&["helm", "list"], |spec| {
+        let edge = after(&spec.argv(), "--filter", 1).contains("ferrum-edge");
+        CommandOutput::ok(if edge {
+            r#"[{"name":"ferrum-edge"}]"#
+        } else {
+            "[]"
+        })
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // A same-named Secret without the labels is neither overwritten nor adopted.
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", OWNED);
+    object(&cluster, "secret", "ferrum-edge-credentials", "{}");
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5303"), "{doc:#}");
+    assert!(fake.calls().iter().all(|c| c.stdin.as_ref().is_none()
+        || stdin_json(c)["metadata"]["name"] != "ferrum-edge-credentials"));
+    assert!(find(&fake.calls(), &["helm", "upgrade"]).is_empty());
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+
+    // A same-named Secret appearing after the preflight is still refused by the Secrets step.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let out = create_from_stdin(&c, spec);
+        if stdin_json(spec)["kind"] == "Lease" {
+            c.lock().unwrap().objects.insert(
+                ("secret".into(), "ferrum-edge-credentials".into()),
+                "{}".into(),
+            );
+        }
+        out
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5303"), "{doc:#}");
+    assert_eq!(
+        cluster.lock().unwrap().objects
+            [&("secret".to_string(), "ferrum-edge-credentials".to_string())],
+        "{}"
+    );
+}
+
+/// A file-mode Kubernetes stack (shop/staging): Edge reads its resources document from the
+/// `ferrum-edge-resources` ConfigMap.
+fn k8s_file_mode_fixture() -> Fixture {
+    let f = Fixture::new("local-compose");
+    std::fs::write(
+        f.stack(),
+        r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata: {name: shop, organization: example}
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+  environments:
+    - name: staging
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes: {context: staging-eu-west, namespace: ferrum}
+"#,
+    )
+    .unwrap();
+    f.lock();
+    f
+}
+
+#[test]
+fn kubernetes_never_takes_over_a_foreign_resources_config_map() {
+    let f = k8s_file_mode_fixture();
+    let cm = ("configmap".to_string(), "ferrum-edge-resources".to_string());
+    // Absent: created with the ownership labels; Bastion's own: updated (server-side apply).
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(cluster.lock().unwrap().objects[&cm], OWNED);
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|c| c.argv().iter().any(|a| a == "apply")
+                && c.stdin.is_some()
+                && stdin_json(c)["kind"] == "ConfigMap"),
+        "{:#?}",
+        fake.lines()
+    );
+
+    // Managed by someone else (by hand, GitForgeOps): refused before anything is changed.
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", OWNED);
+    object(
+        &cluster,
+        "configmap",
+        "ferrum-edge-resources",
+        r#"{"app.kubernetes.io/managed-by":"gitforgeops"}"#,
+    );
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5304"), "{doc:#}");
+    assert!(
+        text.contains("never overwrites or adopts a ConfigMap"),
+        "{doc:#}"
+    );
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+
+    // Created by someone else after the preflight: the ConfigMap step refuses it too, and
+    // neither writes it nor adds Bastion's labels to it.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let out = create_from_stdin(&c, spec);
+        if stdin_json(spec)["kind"] == "Lease" {
+            c.lock().unwrap().objects.insert(
+                ("configmap".into(), "ferrum-edge-resources".into()),
+                r#"{"team":"edge"}"#.into(),
+            );
+        }
+        out
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5304"), "{doc:#}");
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|c| c.stdin.is_none() || stdin_json(c)["kind"] != "ConfigMap"),
+        "{:#?}",
+        fake.lines()
+    );
+    assert_eq!(cluster.lock().unwrap().objects[&cm], r#"{"team":"edge"}"#);
+    assert!(find(&fake.calls(), &["helm", "upgrade"]).is_empty());
+}
+
+const DESTROY: &[&str] = &[
+    "destroy",
+    "--env",
+    "staging",
+    "--confirm",
+    "staging",
+    "--delete-data",
+];
+
+/// A deployed shop/staging cluster (namespace, Lease released, Secrets) and a fake for it whose
+/// `helm list` reports ferrum-postgres and ferrum-edge as Bastion's and `foreign` as installed
+/// by someone else.
+fn deployed_cluster(f: &Fixture, foreign: &[&str]) -> (Shared, FakeRunner) {
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = k8s_fake_on(&cluster);
+    let present: Vec<String> = ["ferrum-postgres", "ferrum-edge"]
+        .iter()
+        .chain(foreign)
+        .map(|n| format!(r#"{{"name":"{n}"}}"#))
+        .collect();
+    let present = format!("[{}]", present.join(","));
+    fake.on_fn(&["helm", "list"], move |spec| {
+        let owned = spec.argv().iter().any(|a| a == "--selector");
+        CommandOutput::ok(if owned {
+            r#"[{"name":"ferrum-postgres"},{"name":"ferrum-edge"}]"#
+        } else {
+            &present
+        })
+    });
+    (cluster, fake)
+}
+
+fn action<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    doc["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["action"] == name)
+        .unwrap_or_else(|| panic!("no action {name}: {doc:#}"))
+}
+
+#[test]
+fn kubernetes_destroy_removes_only_what_bastion_owns() {
+    let f = k8s_fixture();
+    // ferrum-foundry is a same-named release without the labels.
+    let (cluster, fake) = deployed_cluster(&f, &["ferrum-foundry"]);
+    // Someone replaced one Secret with their own.
+    object(
+        &cluster,
+        "secret",
+        "ferrum-nexus-credentials",
+        r#"{"team":"nexus"}"#,
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    let uninstalled: Vec<String> = find(&calls, &["helm", "uninstall"])
+        .iter()
+        .map(|c| c.args[1].clone())
+        .collect();
+    assert_eq!(
+        uninstalled,
+        ["ferrum-edge", "ferrum-postgres"],
+        "{:#?}",
+        fake.lines()
+    );
+    assert_eq!(
+        action(&doc, "helm release ferrum-foundry")["status"],
+        "skipped"
+    );
+    // PVCs only of the owned data-bearing release.
+    let pvc = find(&calls, &["delete", "pvc"]);
+    assert_eq!(pvc.len(), 1);
+    assert!(
+        pvc[0]
+            .argv()
+            .iter()
+            .any(|a| a == "app.kubernetes.io/instance in (ferrum-postgres)")
+    );
+    // Secrets deleted by name, the foreign one left in place.
+    let secrets = find(&calls, &["delete", "secret"]);
+    assert_eq!(secrets.len(), 1);
+    let argv = secrets[0].argv();
+    assert!(
+        argv.iter().any(|a| a == "ferrum-edge-credentials"),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.iter().any(|a| a == "ferrum-nexus-credentials"),
+        "{argv:?}"
+    );
+    assert!(!argv.iter().any(|a| a == "-l"), "{argv:?}");
+    assert_eq!(
+        action(&doc, "secret ferrum-nexus-credentials")["status"],
+        "skipped"
+    );
+    // The namespace would take the foreign release and Secret with it: left in place.
+    assert!(
+        find(&calls, &["delete", "namespace"]).is_empty(),
+        "{:#?}",
+        fake.lines()
+    );
+    let ns = action(&doc, "namespace ferrum");
+    assert_eq!(ns["status"], "skipped", "{doc:#}");
+    let why = ns["detail"].as_str().unwrap();
+    assert!(why.contains("helm release ferrum-foundry"), "{why}");
+    assert!(why.contains("secret ferrum-nexus-credentials"), "{why}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("namespace".into(), "ferrum".into()))
+    );
+    assert!(
+        c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into()))
+    );
+    // The Lease this destroy took is released (holder-checked, also after an interrupt).
+    assert!(c.lease.is_none());
+    let released = find(&calls, &["delete", "lease"]);
+    assert_eq!(released.len(), 1);
+    assert!(released[0].after_interrupt);
+}
+
+/// destroy takes the coordination Lease before it changes anything, as its own run, and a live
+/// Lease of another run (a deployment in progress) refuses it.
+#[test]
+fn kubernetes_destroy_holds_the_lease() {
+    let f = k8s_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    let first_change = calls
+        .iter()
+        .position(|c| {
+            c.argv()
+                .iter()
+                .any(|a| matches!(a.as_str(), "create" | "replace" | "delete" | "uninstall"))
+        })
+        .unwrap();
+    let lease = stdin_json(&calls[first_change]);
+    assert_eq!(lease["kind"], "Lease", "{:#?}", fake.lines());
+    assert_eq!(lease["spec"]["holderIdentity"], doc["runId"]);
+    // Renewed before each removal.
+    assert!(
+        find(&calls, &["replace", "-f", "-"]).len() >= 3,
+        "{:#?}",
+        fake.lines()
+    );
+    // Clean namespace: deleted, and the Lease goes with it.
+    assert_eq!(find(&calls, &["delete", "namespace", "ferrum"]).len(), 1);
+    assert!(find(&calls, &["delete", "lease"]).is_empty());
+    assert!(cluster.lock().unwrap().lease.is_none());
+
+    // A live deployment holds the Lease: nothing is removed.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    cluster.lock().unwrap().lease =
+        Some(lease_json("run-other", "2999-01-01T00:00:00.000000Z", "4"));
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5002"), "{doc:#}");
+    assert!(text.contains("run-other"), "{doc:#}");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+
+    // Another run takes the (expired) Lease while destroy runs: it stops before the next
+    // removal and leaves that run's Lease in place.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    let c = cluster.clone();
+    fake.on_fn(&["helm", "uninstall"], move |_| {
+        c.lock().unwrap().lease =
+            Some(lease_json("run-thief", "2999-01-01T00:00:00.000000Z", "50"));
+        CommandOutput::ok("")
+    });
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string()
+            .contains("lost: it is held by run run-thief"),
+        "{doc:#}"
+    );
+    let calls = fake.calls();
+    assert_eq!(find(&calls, &["helm", "uninstall"]).len(), 1);
+    assert!(find(&calls, &["delete", "secret"]).is_empty());
+    assert!(find(&calls, &["delete", "namespace"]).is_empty());
+    assert!(find(&calls, &["delete", "lease"]).is_empty());
+
+    // No namespace: nothing to lock or remove, and no error.
+    let fake = k8s_fake();
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(action(&doc, "namespace ferrum")["status"], "skipped");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+}
+
+/// --delete-data deletes the namespace Bastion created only when nothing of another owner is
+/// left in it; Kubernetes-created defaults do not count, and a listing that fails keeps it.
+#[test]
+fn kubernetes_destroy_keeps_a_namespace_holding_other_objects() {
+    let f = k8s_fixture();
+    // Someone else's Deployment in the namespace (and the Kubernetes defaults).
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    object(
+        &cluster,
+        "deployment",
+        "other-app",
+        r#"{"team":"payments"}"#,
+    );
+    object(&cluster, "configmap", "kube-root-ca.crt", "{}");
+    object(&cluster, "serviceaccount", "default", "{}");
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    // Bastion's own objects went; the namespace stayed, naming what holds it.
+    assert_eq!(find(&calls, &["helm", "uninstall"]).len(), 2);
+    assert_eq!(find(&calls, &["delete", "secret"]).len(), 1);
+    assert!(find(&calls, &["delete", "namespace"]).is_empty());
+    let ns = action(&doc, "namespace ferrum");
+    assert_eq!(ns["status"], "skipped", "{doc:#}");
+    let why = ns["detail"].as_str().unwrap();
+    assert!(why.contains("deployment/other-app"), "{why}");
+    assert!(
+        !why.contains("kube-root-ca.crt") && !why.contains("serviceaccount/default"),
+        "{why}"
+    );
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("deployment".into(), "other-app".into()))
+    );
+    // Only names, labels, types and deletion timestamps were read: never Secret data.
+    let listing = find(
+        &calls,
+        &["get", ferrum_bastion::exec::NAMESPACE_CHECK_KINDS],
+    );
+    assert_eq!(listing.len(), 1);
+    assert!(listing[0].argv().iter().all(|a| a != "json" && a != "yaml"));
+
+    // Without it, the namespace is deleted (defaults and Bastion's own objects do not count).
+    cluster
+        .lock()
+        .unwrap()
+        .objects
+        .remove(&("deployment".into(), "other-app".into()));
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        find(&fake.calls(), &["delete", "namespace", "ferrum"]).len(),
+        1
+    );
+
+    // The objects cannot be listed (RBAC): the namespace is kept and the destroy fails closed.
+    let (_, fake) = deployed_cluster(&f, &[]);
+    fake.fail(
+        &[
+            "kubectl",
+            "get",
+            ferrum_bastion::exec::NAMESPACE_CHECK_KINDS,
+        ],
+        1,
+        "Error from server (Forbidden): daemonsets.apps is forbidden",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 4, "{doc:#}");
+    assert!(find(&fake.calls(), &["delete", "namespace"]).is_empty());
+    let failed: Vec<&Value> = doc["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["status"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{doc:#}");
+    assert!(
+        failed[0]["action"]
+            .as_str()
+            .unwrap()
+            .contains("namespace ferrum: left in place"),
+        "{doc:#}"
+    );
+    // An unparsable listing is no better.
+    let (_, fake) = deployed_cluster(&f, &[]);
+    fake.ok(
+        &[
+            "kubectl",
+            "get",
+            ferrum_bastion::exec::NAMESPACE_CHECK_KINDS,
+        ],
+        "<html>proxy error</html>",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 4, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
+    assert!(find(&fake.calls(), &["delete", "namespace"]).is_empty());
+}
+
+/// When release ownership cannot be listed, destroy removes nothing at all: Secrets, the
+/// ConfigMap and the namespace are still used by the installed releases.
+#[test]
+fn kubernetes_destroy_removes_nothing_when_helm_list_fails() {
+    let f = k8s_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    fake.fail(
+        &["helm", "list"],
+        1,
+        "Error: Kubernetes cluster unreachable",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("nothing was removed"), "{doc:#}");
+    let removals: Vec<String> = mutations(&fake)
+        .into_iter()
+        .filter(|l| {
+            !l.contains(" lease ") && !l.contains("create -f -") && !l.contains("replace -f -")
+        })
+        .collect();
+    assert_eq!(removals, Vec::<String>::new());
+    // Only this destroy's own Lease was taken and released.
+    assert!(cluster.lock().unwrap().lease.is_none());
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("namespace".into(), "ferrum".into()))
+    );
+}
+
+#[test]
+fn kubernetes_drift_names_hand_edited_workloads() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let image = "ghcr.io/ferrum-edge/ferrum-foundry@sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let fake = k8s_fake_on(&cluster);
+    fake.ok(
+        &["helm", "get", "manifest", "ferrum-foundry"],
+        &format!("---\n# Source: x/service.yaml\napiVersion: v1\nkind: Service\nmetadata:\n  name: ferrum-foundry\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ferrum-foundry\nspec:\n  replicas: 1\n  template:\n    spec:\n      containers:\n        - name: foundry\n          image: {image}\n"),
+    );
+    fake.ok(
+        &["helm", "get", "manifest", "ferrum-nexus"],
+        &format!("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ferrum-nexus\nspec:\n  replicas: 1\n  template:\n    spec:\n      containers:\n        - name: nexus\n          image: {image}\n"),
+    );
+    let live = |replicas: u64| {
+        json!({"items": [{"kind": "Deployment", "metadata": {"name": "ferrum-foundry"},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": [{"name": "foundry", "image": image}]}}}}]})
+        .to_string()
+    };
+    fake.ok(
+        &["kubectl", "get", "deployments,statefulsets"],
+        r#"{"items": []}"#,
+    );
+    fake.ok(
+        &[
+            "kubectl",
+            "get",
+            "deployments,statefulsets",
+            "-l",
+            "app.kubernetes.io/instance=ferrum-foundry",
+        ],
+        &live(0),
+    );
+    let (code, doc) = f.json(&fake, &["drift", "--env", "staging", "--fail-on-drift"]);
+    assert_eq!(code, 1, "{doc:#}");
+    let items = doc["items"].as_array().unwrap();
+    let item = |res: &str| {
+        items
+            .iter()
+            .find(|i| i["resource"] == res)
+            .cloned()
+            .unwrap_or_else(|| panic!("{res}: {doc:#}"))
+    };
+    assert_eq!(item("deployment ferrum-foundry")["status"], "drifted");
+    assert_eq!(
+        item("deployment ferrum-foundry")["detail"],
+        "replicas 0, rendered 1"
+    );
+    assert_eq!(item("deployment ferrum-nexus")["status"], "drifted");
+    assert!(
+        item("deployment ferrum-nexus")["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("missing")
+    );
+    // Read-only: nothing is applied, scaled or deleted.
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|c| !c.argv().iter().any(|a| matches!(
+                a.as_str(),
+                "apply" | "scale" | "delete" | "upgrade" | "create" | "replace"
+            )))
+    );
+
+    let fake = k8s_fake_on(&cluster);
+    fake.ok(
+        &["helm", "get", "manifest", "ferrum-foundry"],
+        &format!("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: ferrum-foundry\nspec:\n  replicas: 1\n  template:\n    spec:\n      containers:\n        - name: foundry\n          image: {image}\n"),
+    );
+    fake.ok(&["kubectl", "get", "deployments,statefulsets"], &live(1));
+    let (_, out, _) = f.run(&fake, &["drift", "--env", "staging"]);
+    assert!(
+        out.lines()
+            .any(|l| l.contains("deployment ferrum-foundry") && l.contains("in-sync")),
+        "{out}"
+    );
+}
+
+#[test]
+fn secret_values_never_reach_output_untrimmed_or_encoded() {
+    use base64::Engine as _;
+    let f = k8s_fixture();
+    // Surrounding whitespace is part of the value (only the trailing newline is dropped).
+    std::fs::write(
+        f.dir.join("oidc.secret"),
+        "  untrimmed-secret-0123456789  \n",
+    )
+    .unwrap();
+    let value = "  untrimmed-secret-0123456789  ";
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let echoed = format!(
+        "Error from server: admission webhook denied {value:?} (data {}, {})",
+        b64(value),
+        b64(value.trim())
+    );
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let encoded = [b64(value), b64(value.trim())];
+    // The Secret that carries the value is refused, echoing it back.
+    fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let manifest =
+            String::from_utf8_lossy(spec.stdin.as_deref().unwrap_or_default()).to_string();
+        if encoded.iter().any(|e| manifest.contains(e.as_str())) {
+            CommandOutput::failed(1, &echoed)
+        } else {
+            create_from_stdin(&cluster, spec)
+        }
+    });
+    for format in [&["-o", "json"][..], &[][..]] {
+        let mut args = vec!["deploy", "--env", "staging"];
+        args.extend(format);
+        let (code, out, err) = f.run(&fake, &args);
+        assert_ne!(code, 0, "{out}{err}");
+        let all = format!("{out}{err}");
+        assert!(all.contains("BST-6004"), "{all}");
+        for needle in [
+            "untrimmed-secret-0123456789",
+            &b64(value),
+            &b64(value.trim()),
+        ] {
+            assert!(!all.contains(needle), "{needle} leaked:\n{all}");
+        }
+    }
 }
 
 #[test]
@@ -336,6 +1452,41 @@ fn vm_deploy_passes_secrets_through_the_environment_only() {
     for v in &values {
         assert!(!doc.to_string().contains(v.as_str()));
     }
+    // ansible-playbook runs without a terminal: ssh fails instead of prompting (host keys are
+    // still checked), through --ssh-extra-args so an inventory ansible_ssh_common_args stays.
+    for c in calls.iter().filter(|c| c.program == "ansible-playbook") {
+        let argv = c.argv();
+        assert!(
+            argv.iter()
+                .any(|a| a == "--ssh-extra-args=-o BatchMode=yes"),
+            "{argv:?}"
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.starts_with("--ssh-common-args") || a.contains("StrictHostKeyChecking")),
+            "{argv:?}"
+        );
+    }
+
+    // drift: VM hosts are not inspected. With --fail-on-drift that fails closed.
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["notChecked"], 1, "{doc:#}");
+    let (code, doc) = f.json(&fake, &["drift", "--env", "staging", "--fail-on-drift"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(doc["drifted"], false, "{doc:#}");
+    assert!(
+        doc["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 item(s) could not be checked and may have drifted: dc1 hosts"),
+        "{doc:#}"
+    );
+    let (code, out, _) = f.run(&fake, &["drift", "--env", "staging", "--fail-on-drift"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("could not be checked"), "{out}");
 
     // destroy forwards the explicit confirmations to remove.yml as extra vars.
     let fake = FakeRunner::new();
@@ -355,6 +1506,11 @@ fn vm_deploy_passes_secrets_through_the_environment_only() {
     let remove = find(&calls, &["ansible-playbook", "playbooks/remove.yml"]);
     assert_eq!(remove.len(), 1);
     let argv = remove[0].argv();
+    assert!(
+        argv.iter()
+            .any(|a| a == "--ssh-extra-args=-o BatchMode=yes"),
+        "{argv:?}"
+    );
     assert!(
         argv.windows(2)
             .any(|w| w[0] == "-e" && w[1] == "bastion_remove_confirm=staging"),
@@ -426,11 +1582,418 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     }
     // No Ansible for a blueprint-installed fleet.
     assert!(calls.iter().all(|c| c.program != "ansible-playbook"));
-    // The blueprint outputs drive verify.
-    let (code, doc) = f.json(&FakeRunner::new(), &["verify", "--env", "staging"]);
+    // The blueprint outputs drive verify: each gateway endpoint is probed.
+    let fake = FakeRunner::new();
+    fake.ok(&["curl"], "404");
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(doc["kind"], "VerifyReport");
-    assert!(doc.to_string().contains("nlb.example.internal"), "{doc:#}");
+    let check = &doc["checks"][0];
+    assert_eq!(
+        check["name"], "endpoint http nlb.example.internal:80",
+        "{doc:#}"
+    );
+    assert_eq!(check["ok"], true, "{doc:#}");
+    assert_eq!(
+        check["detail"], "http://nlb.example.internal:80/: HTTP 404",
+        "{doc:#}"
+    );
+    let calls = fake.calls();
+    let curl = find(&calls, &["curl"]);
+    assert_eq!(curl.len(), 1);
+    assert_eq!(
+        curl[0].argv().last().map(String::as_str),
+        Some("http://nlb.example.internal:80/")
+    );
+    // No answer behind the internal NLB: skipped with the reason, never passed. With no check
+    // passed the target is not verified: status skipped, never ok (exit 4).
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["curl"],
+        28,
+        "curl: (28) Connection timed out after 10001 milliseconds",
+    );
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging"]);
+    assert_eq!(code, 4, "{doc:#}");
+    let check = &doc["checks"][0];
+    assert_eq!(check["ok"], false, "{doc:#}");
+    assert_eq!(check["skipped"], true, "{doc:#}");
+    assert!(
+        check["detail"].as_str().unwrap().contains("internal NLB"),
+        "{doc:#}"
+    );
+    assert_eq!(doc["ok"], false, "{doc:#}");
+    assert_eq!(doc["status"], "skipped", "{doc:#}");
+    assert_eq!(doc["unverified"][0]["target"], "eu-west-1", "{doc:#}");
+    assert!(
+        doc["unverified"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("not verified: no check passed"),
+        "{doc:#}"
+    );
+    let (code, out, _) = f.run(&fake, &["verify", "--env", "staging"]);
+    assert_eq!(code, 4, "{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("SKIP")
+            && l.contains("verification")
+            && l.contains("not verified")),
+        "{out}"
+    );
+    assert!(!out.lines().any(|l| l.starts_with("ok")), "{out}");
+
+    // The same in a deployment: the verify step is skipped, the run is not succeeded (partial,
+    // exit 4), and the summary never reads ok.
+    let fake = fleet_fake("Plan: 0 to add, 0 to change, 0 to destroy.\n");
+    fake.fail(
+        &["curl"],
+        28,
+        "curl: (28) Connection timed out after 10001 milliseconds",
+    );
+    let (code, doc) = f.json(&fake, &["apply", "--env", "staging", "--yes"]);
+    assert_eq!(code, 4, "{doc:#}");
+    assert_eq!(doc["status"], "partial", "{doc:#}");
+    let verify = doc["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|st| st["id"] == "eu-west-1/verify")
+        .unwrap();
+    assert_eq!(verify["status"], "skipped", "{doc:#}");
+    assert!(
+        verify["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("not verified"),
+        "{doc:#}"
+    );
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(out.contains(": partial"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.contains("skipped") && l.contains("eu-west-1/verify")),
+        "{out}"
+    );
+    assert!(
+        err.contains("[eu-west-1/verify] SKIPPED: not verified"),
+        "{err}"
+    );
+    assert!(!err.contains("[eu-west-1/verify] ok"), "{err}");
+}
+
+fn edit_stack(f: &Fixture, from: &str, to: &str) {
+    let text = std::fs::read_to_string(f.stack()).unwrap();
+    assert!(text.contains(from), "{from} not in the stack");
+    std::fs::write(f.stack(), text.replacen(from, to, 1)).unwrap();
+}
+
+const S3_BACKEND: &str = "            backend:
+              type: s3
+              config:
+                bucket: example-tofu-state
+                key: ferrum/shop/staging/eu-west-1.tfstate
+                region: eu-west-1
+                encrypt: true
+                use_lockfile: true
+";
+
+const FLEET_OUTPUTS: &str = r#"{"gateway_endpoints":{"sensitive":false,"value":[{"name":"http","address":"nlb.example.internal","port":80,"protocol":"tcp"}]}}"#;
+
+fn fleet_fake(plan: &str) -> FakeRunner {
+    let fake = FakeRunner::new();
+    fake.ok(&["tofu", "plan"], plan);
+    fake.ok(&["tofu", "output", "-json"], FLEET_OUTPUTS);
+    fake
+}
+
+#[test]
+fn destroy_without_state_does_not_report_success() {
+    // Local state (no backend) that is gone although a provision succeeded (threat model T11).
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(&f, S3_BACKEND, "");
+    f.lock();
+    let plan = "Plan: 3 to add, 0 to change, 0 to destroy.\n";
+    let (code, doc) = f.json(
+        &fleet_fake(plan),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(
+        &fake,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-6301"), "{doc:#}");
+    assert!(text.contains("resources may still exist"), "{doc:#}");
+    assert!(
+        fake.calls().iter().all(|c| c.program != "tofu"),
+        "{:#?}",
+        fake.lines()
+    );
+    // With the state file in place the destroy plan runs.
+    let wd = f
+        .state()
+        .join("deployed/shop/staging/eu-west-1/infrastructure/blueprints/aws-vm-fleet");
+    assert!(wd.is_dir(), "{}", wd.display());
+    std::fs::write(wd.join("terraform.tfstate"), "{}").unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(
+        &fake,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!find(&fake.calls(), &["tofu", "plan", "-destroy"]).is_empty());
+}
+
+#[test]
+fn protected_infrastructure_gates_experimental_components_and_destroying_plans() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      protected: true\n",
+    );
+    // Protected environments refuse generated secrets on vm targets (BST-3031).
+    edit_stack(
+        &f,
+        "  environments:\n",
+        "  secrets:\n    edgeAdminJwt: {env: SHOP_ADMIN_JWT}\n    edgeBasicAuthHmac: {env: SHOP_BASIC_AUTH_HMAC}\n    edgeMetricsBearer: {env: SHOP_METRICS_BEARER}\n  environments:\n",
+    );
+    f.lock();
+    let destroys = "Plan: 1 to add, 0 to change, 1 to destroy.\n";
+    let base = ["provision", "--env", "staging", "--confirm", "staging"];
+    let with = |extra: &[&'static str]| -> Vec<&'static str> {
+        base.iter().copied().chain(extra.iter().copied()).collect()
+    };
+    // The aws provider (and its blueprint) is experimental (ADR-0009).
+    let fake = fleet_fake(destroys);
+    let (code, doc) = f.json(&fake, &with(&[]));
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5106"), "{doc:#}");
+    assert!(doc.to_string().contains("--allow-experimental"), "{doc:#}");
+    assert!(fake.calls().iter().all(|c| c.program != "tofu"));
+    // A saved plan that destroys is not applied without --allow-destroy.
+    let fake = fleet_fake(destroys);
+    let (code, doc) = f.json(&fake, &with(&["--allow-experimental"]));
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5105"), "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "plan"]).len() == 1);
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // An unreadable plan summary counts as destroying.
+    let fake = fleet_fake("something unexpected\n");
+    let (code, doc) = f.json(&fake, &with(&["--allow-experimental"]));
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5105"), "{doc:#}");
+    // Both flags: applied.
+    let fake = fleet_fake(destroys);
+    let (code, doc) = f.json(&fake, &with(&["--allow-experimental", "--allow-destroy"]));
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+    // Nothing destroyed: the environment confirmation is enough.
+    let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &with(&["--allow-experimental"]));
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
+#[test]
+fn protected_deploy_refuses_an_experimental_profile() {
+    let f = Fixture::new("distributed-fleet");
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(
+        &fake,
+        &["deploy", "--env", "production", "--confirm", "production"],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5106"), "{doc:#}");
+    assert!(text.contains("profile distributed"), "{doc:#}");
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|c| c.program != "helm" && c.program != "kubectl")
+    );
+}
+
+/// Render `env` and return the blueprint's tfvars of the first target.
+fn fleet_tfvars(f: &Fixture, env: &str, blueprint: &str) -> Value {
+    let out = f.root().join("rendered");
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &["render", "--env", env, "--out", &out.display().to_string()],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let dir = Path::new(doc["targets"][0]["dir"].as_str().unwrap()).join(format!(
+        "infrastructure/blueprints/{blueprint}/bastion.auto.tfvars.json"
+    ));
+    serde_json::from_str(&std::fs::read_to_string(&dir).unwrap()).unwrap()
+}
+
+#[test]
+fn blueprint_fleets_receive_the_edge_mode_and_resources_document() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let resources = std::fs::read_to_string(f.dir.join("gateway/resources.yaml")).unwrap();
+    let v = fleet_tfvars(&f, "staging", "aws-vm-fleet");
+    assert_eq!(v["edge_mode"], "file");
+    assert_eq!(v["resources_yaml"], resources.as_str());
+    assert!(v.get("mode").is_none());
+
+    // azure-vmss-fleet names the variable `mode`.
+    let f = Fixture::new("aws-vm-fleet");
+    std::fs::write(
+        f.stack(),
+        r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata: {name: shop, organization: example}
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+  environments:
+    - name: staging
+      targets:
+        - name: westeurope
+          type: vm
+          region: westeurope
+          infrastructure:
+            provider: azure
+            ownership: managed
+            blueprint: azure-vmss-fleet
+            variables: {resource_group_name: rg-shop}
+"#,
+    )
+    .unwrap();
+    f.lock();
+    let v = fleet_tfvars(&f, "staging", "azure-vmss-fleet");
+    assert_eq!(v["mode"], "file");
+    assert_eq!(v["resources_yaml"], resources.as_str());
+    assert_eq!(v["resource_group_name"], "rg-shop");
+    assert!(v.get("edge_mode").is_none());
+
+    // A second resources document is refused before anything is rendered.
+    edit_stack(
+        &f,
+        "{resource_group_name: rg-shop}",
+        "{resource_group_name: rg-shop, resources_yaml: \"x\"}",
+    );
+    let (code, doc) = f.json(&FakeRunner::new(), &["validate"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3019"), "{doc:#}");
+}
+
+#[test]
+fn blueprint_verify_probes_each_gateway_endpoint() {
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("curl not installed: skipped");
+        return;
+    }
+    use std::io::{Read, Write};
+    // Any complete HTTP response proves the endpoint answers.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let _ = conn.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let _ = conn.read(&mut buf);
+            let _ = conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(&f, "lb_internal: true", "lb_internal: false");
+    f.lock();
+    let outputs = json!({"gateway_endpoints": {"sensitive": false, "value": [
+        {"name": "http", "address": "127.0.0.1", "port": open, "protocol": "tcp"},
+        {"name": "admin", "address": "127.0.0.1", "port": open, "protocol": "tcp"},
+        {"name": "https", "address": "127.0.0.1", "port": closed, "protocol": "tcp"},
+        {"name": "http3", "address": "127.0.0.1", "port": 443, "protocol": "udp"}
+    ]}});
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "plan"],
+        "Plan: 3 to add, 0 to change, 0 to destroy.\n",
+    );
+    fake.ok(&["tofu", "output", "-json"], &outputs.to_string());
+    let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let verify = |f: &Fixture| -> (u8, Value) {
+        use clap::Parser as _;
+        let mut args = f.args(&["verify", "--env", "staging"]);
+        args.extend(["-o".into(), "json".into()]);
+        let cli = ferrum_bastion::cli::Cli::try_parse_from(&args).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let prompt = |_: &str| -> Option<String> { None };
+        let code = ferrum_bastion::app::run(
+            &cli,
+            &ferrum_bastion::runner::SystemRunner,
+            &mut out,
+            &mut err,
+            false,
+            &prompt,
+        );
+        (code, serde_json::from_slice(&out).unwrap())
+    };
+    let (code, doc) = verify(&f);
+    let checks = doc["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 4, "{doc:#}");
+    let by = |name: &str| {
+        checks
+            .iter()
+            .find(|c| c["name"].as_str().unwrap().starts_with(name))
+            .unwrap()
+    };
+    assert_eq!(by("endpoint http ")["ok"], true, "{doc:#}");
+    assert!(
+        by("endpoint http ")["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("HTTP 404"),
+        "{doc:#}"
+    );
+    assert_eq!(by("endpoint admin ")["ok"], true, "{doc:#}");
+    assert_eq!(by("endpoint https ")["ok"], false, "{doc:#}");
+    assert_ne!(by("endpoint https ")["skipped"], true, "{doc:#}");
+    assert_eq!(by("endpoint http3 ")["skipped"], true, "{doc:#}");
+    assert_eq!(code, 1, "{doc:#}");
+
+    // Behind an internal load balancer an unreachable endpoint is skipped with the reason.
+    edit_stack(&f, "lb_internal: false", "lb_internal: true");
+    let (code, doc) = verify(&f);
+    let https = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"].as_str().unwrap().starts_with("endpoint https "))
+        .cloned()
+        .unwrap();
+    assert_eq!(https["ok"], false, "{doc:#}");
+    assert_eq!(https["skipped"], true, "{doc:#}");
+    assert!(
+        https["detail"]
+            .as_str()
+            .unwrap()
+            .contains("verify from inside the network"),
+        "{doc:#}"
+    );
+    assert_eq!(code, 0, "{doc:#}");
 }
 
 #[test]
@@ -549,4 +2112,25 @@ fn compose_http3_writes_frontend_tls_to_the_secret_file() {
     let inner: String = body.lines().nth(1).unwrap().to_string();
     assert_not_in_argv(&fake.calls(), std::slice::from_ref(&inner));
     assert!(!doc.to_string().contains(&inner));
+}
+
+/// `build nexus` runs git without a terminal: credential prompts are disabled so a private
+/// repository fails at once instead of hanging until the timeout.
+#[test]
+fn build_nexus_never_prompts_for_git_credentials() {
+    let f = Fixture::new("local-compose");
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["bash"],
+        r#"{"image":"ferrum-bastion/nexus:x","id":"sha256:01","reference":"ferrum-bastion/nexus@sha256:01"}"#,
+    );
+    let (code, doc) = f.json(&fake, &["build", "nexus"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    let bash = find(&calls, &["bash"]);
+    assert_eq!(bash.len(), 1);
+    assert_eq!(
+        bash[0].env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+        Some("0")
+    );
 }

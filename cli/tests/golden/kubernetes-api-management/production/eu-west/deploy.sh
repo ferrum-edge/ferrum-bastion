@@ -14,6 +14,6 @@ helm() { command helm --kube-context "$CONTEXT" "$@"; }
 # Server-side apply only: client-side apply copies objects into an annotation.
 apply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts "$@"; }
 apply -f manifests/external-secrets.yaml
-helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --wait --timeout "$HELM_TIMEOUT"
-helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --wait --timeout "$HELM_TIMEOUT"
-helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"

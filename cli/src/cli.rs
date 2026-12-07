@@ -99,6 +99,10 @@ pub struct DeployFlags {
     /// Allow the Anvil load test (also needs products.anvil.load.enabled).
     #[arg(long)]
     pub allow_load_test: bool,
+    /// Protected environments: allow experimental components (ADR-0009: the stack's profile,
+    /// a selected target type, or an infrastructure provider/blueprint being applied).
+    #[arg(long)]
+    pub allow_experimental: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -175,6 +179,9 @@ pub enum Command {
         /// Apply without prompting (non-protected environments only).
         #[arg(long)]
         yes: bool,
+        /// Protected environments: apply a saved plan that destroys or replaces resources.
+        #[arg(long)]
+        allow_destroy: bool,
     },
     /// Deploy the environment (secrets, database, Edge, Foundry, Nexus, verify).
     Deploy {
@@ -188,10 +195,13 @@ pub enum Command {
         /// Apply infrastructure without prompting (non-protected environments only).
         #[arg(long)]
         yes: bool,
+        /// Protected environments: apply a saved plan that destroys or replaces resources.
+        #[arg(long)]
+        allow_destroy: bool,
     },
     /// Show what is deployed.
     Status {
-        /// Write a Markdown summary to <state>/summaries/<stack>-<env>.md.
+        /// Write a Markdown summary to <state>/summaries/<stack>/<env>.md.
         #[arg(long)]
         summary: bool,
     },
@@ -217,7 +227,8 @@ pub enum Command {
         /// Required in addition to the confirmation for protected environments.
         #[arg(long)]
         allow_protected: bool,
-        /// Also delete data: Compose volumes, PersistentVolumeClaims, a Bastion-created namespace.
+        /// Also delete data: Compose volumes, PersistentVolumeClaims of Bastion-owned releases, a
+        /// namespace Bastion created (ownership labels checked).
         #[arg(long)]
         delete_data: bool,
     },

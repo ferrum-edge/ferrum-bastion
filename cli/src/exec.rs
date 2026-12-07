@@ -48,6 +48,60 @@ impl Check {
     }
 }
 
+/// Why a target's checks verify nothing: none failed and none passed (every check had to be
+/// skipped, for example every endpoint of a fleet behind an internal load balancer). `None` when
+/// a check passed or failed. Such a target is reported not verified (`skipped`), never `ok`.
+pub fn unverified(checks: &[Check]) -> Option<String> {
+    if checks.iter().any(|c| c.ok || c.failed()) {
+        return None;
+    }
+    let skipped: Vec<String> = checks
+        .iter()
+        .filter(|c| c.skipped)
+        .map(|c| format!("{} ({})", c.name, c.detail))
+        .collect();
+    Some(if skipped.is_empty() {
+        "not verified: no check ran".to_string()
+    } else {
+        format!(
+            "not verified: no check passed; skipped: {}",
+            skipped.join("; ")
+        )
+    })
+}
+
+/// What a step that did not fail reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// The step did its work.
+    Done(String),
+    /// The step could not do its work from this machine (a verification in which no check
+    /// passed): recorded `skipped` with the reason, never as succeeded.
+    Skipped(String),
+}
+
+/// Kinds listed in a namespace Bastion created before it is deleted (`destroy --delete-data`):
+/// anything of these kinds without this stack environment's ownership labels keeps it.
+pub const NAMESPACE_CHECK_KINDS: &str = "deployments,statefulsets,daemonsets,replicasets,pods,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts,jobs,cronjobs,ingresses";
+
+/// Names of the Secrets Bastion creates in a target's namespace: managed credential Secrets and
+/// generated TLS material (with its CA-only Secret).
+pub fn managed_secret_names(lay: &kubernetes::Layout) -> Vec<String> {
+    let mut names: Vec<String> = lay
+        .secrets
+        .iter()
+        .filter(|x| x.mode == K8sSecretMode::Managed)
+        .map(|x| x.name.to_string())
+        .collect();
+    for g in &lay.generated_tls {
+        names.push(g.name.clone());
+        if let Some(ca) = &g.ca_secret {
+            names.push(ca.clone());
+        }
+    }
+    names
+}
+
 pub struct Executor<'a> {
     pub ctx: &'a Context<'a>,
     pub runner: &'a dyn Runner,
@@ -59,24 +113,35 @@ pub struct Executor<'a> {
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
-/// Last `n` lines of tool output, redacted.
-fn tail(redactor: &Redactor, text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+/// Last `n` lines of tool output, redacted. Redaction runs on the whole text first, so a
+/// secret spanning several lines (a PEM key) is matched before the text is cut.
+pub fn tail(redactor: &Redactor, text: &str, n: usize) -> String {
+    let redacted = redactor.redact(text);
+    let lines: Vec<&str> = redacted.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(n);
-    redactor.redact(&lines[start..].join("\n"))
+    lines[start..].join("\n")
+}
+
+/// Name of the coordination Lease of a stack environment: `bastion.<stack>.<env>`. Stack and
+/// environment are DNS labels (no dots), so distinct pairs never share a Lease.
+pub fn lease_name(stack: &str, env: &str) -> String {
+    format!("bastion.{stack}.{env}")
 }
 
 /// Detect the compose CLI: `docker compose` (plugin) or the standalone `docker-compose`.
 pub fn detect_compose(runner: &dyn Runner) -> Result<Vec<String>> {
+    // An operator interrupt during a probe stops the run; it is not "Compose is missing".
+    let interrupted = |e: RunError| BastionError::failure("BST-6005", e.to_string());
     let probe = CommandSpec::new("docker", ["compose", "version"]).timeout(Duration::from_secs(20));
-    if let Ok(o) = runner.run(&probe)
-        && o.success()
-    {
-        return Ok(vec!["docker".into(), "compose".into()]);
+    match runner.run(&probe) {
+        Ok(o) if o.success() => return Ok(vec!["docker".into(), "compose".into()]),
+        Err(e @ RunError::Interrupted(_)) => return Err(interrupted(e)),
+        _ => {}
     }
     let probe = CommandSpec::new("docker-compose", ["version"]).timeout(Duration::from_secs(20));
     match runner.run(&probe) {
         Ok(o) if o.success() => Ok(vec!["docker-compose".into()]),
+        Err(e @ RunError::Interrupted(_)) => Err(interrupted(e)),
         _ => Err(BastionError::missing(
             "BST-6001",
             "Docker Compose v2 is required (`docker compose` plugin or `docker-compose`) but was not found",
@@ -100,6 +165,7 @@ impl<'a> Executor<'a> {
                 ),
             ),
             RunError::Io(m) => BastionError::failure("BST-6002", format!("{}: {m}", spec.program)),
+            e @ RunError::Interrupted(_) => BastionError::failure("BST-6005", e.to_string()),
         })?;
         if out.timed_out {
             return Err(BastionError::failure(
@@ -150,7 +216,11 @@ impl<'a> Executor<'a> {
         for attempt in 0..3 {
             match self.run(spec) {
                 Ok(o) => return Ok(o),
-                Err(e) if e.exit == crate::error::Exit::MissingDependency => return Err(e),
+                Err(e)
+                    if e.exit == crate::error::Exit::MissingDependency || e.code == "BST-6005" =>
+                {
+                    return Err(e);
+                }
                 Err(e) => {
                     last = Some(e);
                     if attempt < 2 {
@@ -173,11 +243,13 @@ impl<'a> Executor<'a> {
                 BastionError::missing("BST-6000", format!("{p} is required but not installed"))
             }
             RunError::Io(m) => BastionError::failure("BST-6002", m),
+            e @ RunError::Interrupted(_) => BastionError::failure("BST-6005", e.to_string()),
         })
     }
 
-    pub fn run_step(&self, tc: &TargetCtx, s: &Step) -> Result<String> {
-        match &s.kind {
+    pub fn run_step(&self, tc: &TargetCtx, s: &Step) -> Result<StepOutcome> {
+        let done: Result<String> = match &s.kind {
+            StepKind::Verify => return self.verify_step(tc),
             StepKind::InfraInit | StepKind::InfraPlan | StepKind::InfraApply => {
                 self.infra_step(tc, &s.kind)
             }
@@ -189,16 +261,8 @@ impl<'a> Executor<'a> {
                     compose::project_name(self.ctx.eff, &tc.target)
                 ))
             }
-            StepKind::K8sNamespace => {
-                self.run(
-                    &tc.kubectl_apply(&[&tc
-                        .dir
-                        .join("manifests/namespace.yaml")
-                        .display()
-                        .to_string()]),
-                )?;
-                Ok("namespace applied".into())
-            }
+            StepKind::K8sPreflight => self.k8s_preflight(tc),
+            StepKind::K8sNamespace => self.k8s_namespace(tc),
             StepKind::K8sLease => self.k8s_lease(tc),
             StepKind::K8sSecrets => self.k8s_secrets(tc),
             StepKind::K8sManifests => {
@@ -225,6 +289,7 @@ impl<'a> Executor<'a> {
                 let rel = l.releases.iter().find(|r| &r.name == name).ok_or_else(|| {
                     BastionError::failure("BST-6010", format!("unknown release {name}"))
                 })?;
+                self.check_release_owner(tc, l, name)?;
                 self.run(&tc.helm_upgrade(rel))?;
                 Ok(format!("release {name} deployed"))
             }
@@ -246,39 +311,38 @@ impl<'a> Executor<'a> {
                 self.run(&spec)?;
                 Ok("playbook site.yml completed".into())
             }
-            StepKind::Verify => {
-                let checks = self.verify_target(tc)?;
-                let failed: Vec<&Check> = checks.iter().filter(|c| c.failed()).collect();
-                let skipped: Vec<&Check> = checks.iter().filter(|c| c.skipped).collect();
-                if failed.is_empty() {
-                    let passed = checks.iter().filter(|c| c.ok).count();
-                    if skipped.is_empty() {
-                        Ok(format!("{passed} checks passed"))
-                    } else {
-                        Ok(format!(
-                            "{passed} checks passed; skipped: {}",
-                            skipped
-                                .iter()
-                                .map(|c| format!("{} ({})", c.name, c.detail))
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        ))
-                    }
-                } else {
-                    Err(BastionError::failure(
-                        "BST-7001",
-                        format!(
-                            "verification failed: {}",
-                            failed
-                                .iter()
-                                .map(|c| format!("{} ({})", c.name, c.detail))
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        ),
-                    ))
-                }
-            }
+        };
+        done.map(StepOutcome::Done)
+    }
+
+    /// The verify step: failed when a check failed (BST-7001); `skipped` (not verified, never
+    /// succeeded) when no check passed and none failed, so a deployment whose every check had to
+    /// be skipped does not read as verified.
+    fn verify_step(&self, tc: &TargetCtx) -> Result<StepOutcome> {
+        let checks = self.verify_target(tc)?;
+        let list = |cs: &[&Check]| {
+            cs.iter()
+                .map(|c| format!("{} ({})", c.name, c.detail))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let failed: Vec<&Check> = checks.iter().filter(|c| c.failed()).collect();
+        if !failed.is_empty() {
+            return Err(BastionError::failure(
+                "BST-7001",
+                format!("verification failed: {}", list(&failed)),
+            ));
         }
+        if let Some(why) = unverified(&checks) {
+            return Ok(StepOutcome::Skipped(why));
+        }
+        let skipped: Vec<&Check> = checks.iter().filter(|c| c.skipped).collect();
+        let passed = checks.iter().filter(|c| c.ok).count();
+        Ok(StepOutcome::Done(if skipped.is_empty() {
+            format!("{passed} checks passed")
+        } else {
+            format!("{passed} checks passed; skipped: {}", list(&skipped))
+        }))
     }
 
     // --- compose ---------------------------------------------------------------------------
@@ -443,69 +507,459 @@ impl<'a> Executor<'a> {
     }
 
     pub fn lease_name(&self) -> String {
-        format!("bastion-{}-{}", self.ctx.stack(), self.ctx.env())
+        lease_name(self.ctx.stack(), self.ctx.env())
     }
 
-    /// Acquire the coordination Lease (cluster-side deployment lock).
-    pub fn k8s_lease(&self, tc: &TargetCtx) -> Result<String> {
+    /// Ownership of a live object, read from its name and labels only (never Secret data):
+    /// absent, labelled for this stack environment, or anything else.
+    pub fn live_owner(&self, tc: &TargetCtx, kind: &str, name: &str) -> Result<LiveOwner> {
+        let out = self.run_read(&tc.kubectl(&[
+            "get",
+            kind,
+            name,
+            "--ignore-not-found",
+            "-o",
+            r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}"#,
+        ]))?;
+        parse_live_owner(self.ctx.eff, kind, name, &out.stdout)
+    }
+
+    fn not_ours(&self, code: &str, what: &str, detail: &str, hint: &str) -> BastionError {
+        BastionError::policy(
+            code,
+            format!(
+                "{what} exists and was not created by Bastion for {}/{} ({detail})",
+                self.ctx.stack(),
+                self.ctx.env()
+            ),
+        )
+        .with_hint(hint.to_string())
+    }
+
+    fn foreign_namespace(&self, ns: &str, detail: &str) -> BastionError {
+        self.not_ours(
+            "BST-5301",
+            &format!("namespace {ns}"),
+            detail,
+            "Bastion never takes over a namespace it did not create: set `kubernetes.createNamespace: false` on this target to deploy into the existing namespace (Bastion then never modifies or deletes the namespace object), or choose another namespace",
+        )
+    }
+
+    fn foreign_secret(&self, ns: &str, name: &str, detail: &str) -> BastionError {
+        self.not_ours(
+            "BST-5303",
+            &format!("Secret {ns}/{name}"),
+            detail,
+            "Bastion never overwrites or adopts a Secret it did not create: remove or rename that Secret, or deploy to another namespace",
+        )
+    }
+
+    fn foreign_config_map(&self, ns: &str, detail: &str) -> BastionError {
+        self.not_ours(
+            "BST-5304",
+            &format!("ConfigMap {ns}/{}", kubernetes::CONFIG_MAP),
+            detail,
+            "Bastion never overwrites or adopts a ConfigMap it did not create (for example one managed by hand or by GitForgeOps): remove or rename that ConfigMap, or deploy to another namespace",
+        )
+    }
+
+    fn foreign_release(&self, tc: &TargetCtx, ns: &str, name: &str) -> BastionError {
+        self.not_ours(
+            "BST-5302",
+            &format!("Helm release {ns}/{name}"),
+            &format!("it lacks the release labels {}", tc.owner_selector),
+            "adopting existing releases is not implemented: uninstall or rename that release, or deploy this target to another namespace",
+        )
+    }
+
+    /// Ownership preflight of a Kubernetes target (read-only), before its first change to the
+    /// cluster: the namespace when Bastion creates it (BST-5301), every Helm release of the
+    /// layout (BST-5302), every Secret Bastion manages (BST-5303) and the Edge resources
+    /// ConfigMap (BST-5304). The checks of the later steps stay: they catch objects created
+    /// between this preflight and the step.
+    pub fn k8s_preflight(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
-        let name = self.lease_name();
-        let get = tc.kubectl(&["get", "lease", &name, "--ignore-not-found", "-o", "json"]);
-        let out = self.run_read(&get)?;
-        if !out.stdout.trim().is_empty() {
-            let v: Value = serde_json::from_str(&out.stdout).unwrap_or(Value::Null);
-            let holder = v
-                .pointer("/spec/holderIdentity")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let renew = v
-                .pointer("/spec/renewTime")
-                .and_then(Value::as_str)
-                .and_then(parse_rfc3339);
-            let dur = v
-                .pointer("/spec/leaseDurationSeconds")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let now = Utc::now().epoch_seconds;
-            let live =
-                !holder.is_empty() && holder != self.run_id && renew.is_some_and(|r| r + dur > now);
-            if live && !self.force_unlock {
-                return Err(BastionError::failure(
-                    "BST-5002",
-                    format!(
-                        "Lease {}/{name} is held by run {holder} (context {})",
-                        lay.namespace, lay.context
-                    ),
-                )
-                .with_hint(
-                    "wait for that deployment, or pass --force-unlock if it is known to be dead",
-                ));
+        let ns = lay.namespace.as_str();
+        if lay.create_namespace {
+            match self.live_owner(tc, "namespace", ns)? {
+                LiveOwner::Foreign(d) => return Err(self.foreign_namespace(ns, &d)),
+                LiveOwner::Absent => {
+                    return Ok(format!(
+                        "namespace {ns} does not exist yet: nothing can conflict"
+                    ));
+                }
+                LiveOwner::Ours => {}
             }
         }
-        let now = Utc::now();
-        let secs = tc
-            .timeout
-            .as_secs()
-            .saturating_mul(lay.releases.len().max(1) as u64 + 2)
-            .max(300);
-        let lease = json!({
-            "apiVersion": "coordination.k8s.io/v1",
-            "kind": "Lease",
-            "metadata": {"name": name, "namespace": lay.namespace, "labels": render::k8s_labels(self.ctx.eff)},
-            "spec": {"holderIdentity": self.run_id, "leaseDurationSeconds": secs, "acquireTime": now.micro_time(), "renewTime": now.micro_time()},
-        });
-        self.run(
-            &tc.kubectl_apply(&["-"])
-                .stdin(lease.to_string().into_bytes()),
-        )?;
-        Ok(format!("Lease {name} held by run {}", self.run_id))
+        let names: Vec<&str> = lay.releases.iter().map(|r| r.name.as_str()).collect();
+        if !names.is_empty() {
+            let filter = exact_filter(&names);
+            let present = self.helm_releases(tc, &filter, false)?;
+            let owned = self.helm_releases(tc, &filter, true)?;
+            if let Some(name) = names
+                .iter()
+                .find(|n| present.iter().any(|p| p == *n) && !owned.iter().any(|o| o == *n))
+            {
+                return Err(self.foreign_release(tc, ns, name));
+            }
+        }
+        let secrets = managed_secret_names(lay);
+        for name in &secrets {
+            if let LiveOwner::Foreign(d) = self.live_owner(tc, "secret", name)? {
+                return Err(self.foreign_secret(ns, name, &d));
+            }
+        }
+        let mut checked = format!("{} Helm releases, {} Secrets", names.len(), secrets.len());
+        if lay.config_file.is_some() {
+            if let LiveOwner::Foreign(d) =
+                self.live_owner(tc, "configmap", kubernetes::CONFIG_MAP)?
+            {
+                return Err(self.foreign_config_map(ns, &d));
+            }
+            checked.push_str(&format!(", ConfigMap {}", kubernetes::CONFIG_MAP));
+        }
+        Ok(format!(
+            "no object of another owner in namespace {ns} ({checked} checked)"
+        ))
     }
 
-    pub fn k8s_release_lease(&self, tc: &TargetCtx) {
+    fn command_failed(&self, spec: &CommandSpec, out: &CommandOutput) -> BastionError {
+        BastionError::failure(
+            "BST-6004",
+            format!(
+                "{} failed: {}",
+                spec.display(),
+                tail(&self.redactor, &out.stderr, 10)
+            ),
+        )
+    }
+
+    /// Create the namespace when absent; update it only when it carries this stack
+    /// environment's ownership labels. Any other namespace is refused (BST-5301).
+    pub fn k8s_namespace(&self, tc: &TargetCtx) -> Result<String> {
+        let lay = self.layout(tc)?;
+        let ns = lay.namespace.as_str();
+        let file = tc
+            .dir
+            .join("manifests/namespace.yaml")
+            .display()
+            .to_string();
+        let update = || -> Result<String> {
+            self.run(&tc.kubectl_apply(&[&file]))?;
+            Ok(format!("namespace {ns} (created by Bastion) updated"))
+        };
+        match self.live_owner(tc, "namespace", ns)? {
+            LiveOwner::Ours => update(),
+            LiveOwner::Foreign(d) => Err(self.foreign_namespace(ns, &d)),
+            LiveOwner::Absent => {
+                let spec = tc.kubectl(&["create", "-f", &file]);
+                let out = self.probe(&spec)?;
+                if out.success() {
+                    return Ok(format!("namespace {ns} created"));
+                }
+                if !already_exists(&out.stderr) {
+                    return Err(self.command_failed(&spec, &out));
+                }
+                // Created concurrently: decide on what is there now.
+                match self.live_owner(tc, "namespace", ns)? {
+                    LiveOwner::Ours => update(),
+                    LiveOwner::Foreign(d) => Err(self.foreign_namespace(ns, &d)),
+                    LiveOwner::Absent => Err(BastionError::failure(
+                        "BST-6011",
+                        format!("namespace {ns} was created and removed concurrently; retry"),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Names of the Helm releases of this target's namespace matching `filter` (a regular
+    /// expression), optionally only those labelled for this stack environment. Every release
+    /// state is listed (Helm 3 and 4 both lack a single "all" flag). Output that is not a JSON
+    /// release list is an error: release ownership is never guessed.
+    pub fn helm_releases(
+        &self,
+        tc: &TargetCtx,
+        filter: &str,
+        owned_only: bool,
+    ) -> Result<Vec<String>> {
+        let mut args = vec![
+            "list",
+            "--deployed",
+            "--failed",
+            "--pending",
+            "--uninstalling",
+            "--uninstalled",
+            "--filter",
+            filter,
+            "--output",
+            "json",
+        ];
+        if owned_only {
+            args.extend(["--selector", tc.owner_selector.as_str()]);
+        }
+        let spec = tc.helm(&args);
+        let out = self.run_read(&spec)?;
+        parse_helm_list(&out.stdout).ok_or_else(|| {
+            BastionError::failure(
+                "BST-6012",
+                format!(
+                    "{} printed no JSON release list; release ownership cannot be established",
+                    spec.display()
+                ),
+            )
+        })
+    }
+
+    /// Refuse to upgrade a same-named release Bastion did not install (BST-5302): `helm upgrade
+    /// --install` would otherwise silently take it over.
+    fn check_release_owner(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+        name: &str,
+    ) -> Result<()> {
+        let filter = exact_filter(&[name]);
+        if !self
+            .helm_releases(tc, &filter, false)?
+            .iter()
+            .any(|n| n == name)
+        {
+            return Ok(());
+        }
+        if self
+            .helm_releases(tc, &filter, true)?
+            .iter()
+            .any(|n| n == name)
+        {
+            return Ok(());
+        }
+        Err(self.foreign_release(tc, &lay.namespace, name))
+    }
+
+    fn read_lease(&self, tc: &TargetCtx, ns: &str, name: &str) -> Result<Option<LeaseState>> {
+        self.read_lease_spec(
+            ns,
+            name,
+            tc.kubectl(&["get", "lease", name, "--ignore-not-found", "-o", "json"]),
+        )
+    }
+
+    fn read_lease_spec(
+        &self,
+        ns: &str,
+        name: &str,
+        spec: CommandSpec,
+    ) -> Result<Option<LeaseState>> {
+        let out = self.run_read(&spec)?;
+        if out.stdout.trim().is_empty() {
+            return Ok(None);
+        }
+        parse_lease(&out.stdout).map(Some).ok_or_else(|| {
+            BastionError::failure(
+                "BST-5003",
+                format!(
+                    "Lease {ns}/{name} could not be read (not a Lease with metadata.resourceVersion); it is not treated as free"
+                ),
+            )
+            .with_hint("inspect it with kubectl; delete it by hand only if no deployment is running")
+        })
+    }
+
+    /// The run holding the Lease when it is live and held by another run.
+    pub fn lease_blocker(&self, tc: &TargetCtx) -> Result<Option<String>> {
+        let lay = self.layout(tc)?;
+        Ok(self
+            .read_lease(tc, &lay.namespace, &self.lease_name())?
+            .filter(|l| l.held_by_other(&self.run_id, Utc::now().epoch_seconds))
+            .map(|l| l.holder))
+    }
+
+    fn lease_doc(&self, ns: &str, name: &str, secs: u64, prev: Option<&LeaseState>) -> Vec<u8> {
+        let now = Utc::now().micro_time();
+        let mut meta =
+            json!({"name": name, "namespace": ns, "labels": render::k8s_labels(self.ctx.eff)});
+        let mut transitions = 0;
+        let mut acquired = now.clone();
+        if let Some(p) = prev {
+            meta["resourceVersion"] = json!(p.resource_version);
+            transitions = p.transitions + i64::from(p.holder != self.run_id);
+            // A renewal keeps the time this run acquired the Lease.
+            if p.holder == self.run_id
+                && let Some(a) = &p.acquire_time
+            {
+                acquired = a.clone();
+            }
+        }
+        json!({
+            "apiVersion": "coordination.k8s.io/v1",
+            "kind": "Lease",
+            "metadata": meta,
+            "spec": {"holderIdentity": self.run_id, "leaseDurationSeconds": secs, "acquireTime": acquired, "renewTime": now, "leaseTransitions": transitions},
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    /// Lease duration: long enough for the longest single step of a target (a Helm release
+    /// waits up to the timeout; verification probes every release), since the Lease is renewed
+    /// before each step.
+    fn lease_secs(tc: &TargetCtx, lay: &kubernetes::Layout) -> u64 {
+        tc.timeout
+            .as_secs()
+            .saturating_mul(lay.releases.len().max(1) as u64 + 2)
+            .max(300)
+    }
+
+    /// Acquire the coordination Lease (cluster-side deployment lock) atomically: a new Lease
+    /// with `kubectl create` (AlreadyExists: someone else got there first, re-read), an expired
+    /// one (or any with `--force-unlock`) with `kubectl replace` carrying the observed
+    /// `resourceVersion`, so a concurrent taker makes exactly one of the two fail (BST-5002).
+    pub fn k8s_lease(&self, tc: &TargetCtx) -> Result<String> {
+        let lay = self.layout(tc)?;
+        let ns = lay.namespace.as_str();
         let name = self.lease_name();
-        let _ = self
-            .runner
-            .run(&tc.kubectl(&["delete", "lease", &name, "--ignore-not-found"]));
+        let secs = Self::lease_secs(tc, lay);
+        let held = |holder: &str| {
+            BastionError::failure(
+                "BST-5002",
+                format!(
+                    "Lease {ns}/{name} is held by run {holder} (context {})",
+                    lay.context
+                ),
+            )
+            .with_hint("wait for that deployment, or pass --force-unlock if it is known to be dead")
+        };
+        for _ in 0..3 {
+            match self.read_lease(tc, ns, &name)? {
+                None => {
+                    let spec = tc
+                        .kubectl(&["create", "-f", "-"])
+                        .stdin(self.lease_doc(ns, &name, secs, None));
+                    let out = self.probe(&spec)?;
+                    if out.success() {
+                        return Ok(format!("Lease {name} held by run {}", self.run_id));
+                    }
+                    if !already_exists(&out.stderr) {
+                        return Err(self.command_failed(&spec, &out));
+                    }
+                }
+                Some(l) => {
+                    if l.held_by_other(&self.run_id, Utc::now().epoch_seconds) && !self.force_unlock
+                    {
+                        return Err(held(&l.holder));
+                    }
+                    let spec = tc.kubectl(&["replace", "-f", "-"]).stdin(self.lease_doc(
+                        ns,
+                        &name,
+                        secs,
+                        Some(&l),
+                    ));
+                    let out = self.probe(&spec)?;
+                    if out.success() {
+                        let how = if l.holder.is_empty() || l.holder == self.run_id {
+                            String::new()
+                        } else {
+                            format!(" (taken over from run {})", l.holder)
+                        };
+                        return Ok(format!("Lease {name} held by run {}{how}", self.run_id));
+                    }
+                    if is_conflict(&out.stderr) {
+                        return Err(held("another run that updated it concurrently"));
+                    }
+                    if !is_not_found(&out.stderr) {
+                        return Err(self.command_failed(&spec, &out));
+                    }
+                }
+            }
+        }
+        Err(held("another run (the Lease changed concurrently)"))
+    }
+
+    /// Renew the Lease before a step: re-read it and, when this run still holds it, `kubectl
+    /// replace` it with the observed `resourceVersion` and a new renewTime. A Lease this run no
+    /// longer holds (another run took it after it expired, or with `--force-unlock`), that is
+    /// gone, or that changed concurrently (Conflict) stops the run before the step (BST-5002,
+    /// "Lease lost"): another run may be changing the cluster.
+    pub fn k8s_renew_lease(&self, tc: &TargetCtx) -> Result<()> {
+        let lay = self.layout(tc)?;
+        let ns = lay.namespace.as_str();
+        let name = self.lease_name();
+        let lost = |why: &str| {
+            BastionError::failure(
+                "BST-5002",
+                format!(
+                    "Lease {ns}/{name} lost: {why}; run {} stopped before its next change",
+                    self.run_id
+                ),
+            )
+            .with_hint("another run took this stack environment's Lease (after it expired, or with --force-unlock) and may be changing the cluster: check that run before deploying or destroying again")
+        };
+        let l = match self.read_lease(tc, ns, &name)? {
+            None => return Err(lost("it no longer exists")),
+            Some(l) if l.holder != self.run_id => {
+                return Err(lost(&format!(
+                    "it is held by {}",
+                    if l.holder.is_empty() {
+                        "no run".to_string()
+                    } else {
+                        format!("run {}", l.holder)
+                    }
+                )));
+            }
+            Some(l) => l,
+        };
+        let spec = tc.kubectl(&["replace", "-f", "-"]).stdin(self.lease_doc(
+            ns,
+            &name,
+            Self::lease_secs(tc, lay),
+            Some(&l),
+        ));
+        let out = self.probe(&spec)?;
+        if out.success() {
+            return Ok(());
+        }
+        if is_conflict(&out.stderr) || is_not_found(&out.stderr) {
+            return Err(lost("it changed concurrently"));
+        }
+        Err(self.command_failed(&spec, &out))
+    }
+
+    /// Release the Lease: deleted only when a fresh read shows this run still holds it. Returns
+    /// whether it was deleted (`false`: absent, or held by another run and left in place).
+    pub fn k8s_release_lease(&self, tc: &TargetCtx) -> Result<bool> {
+        let name = self.lease_name();
+        let ns = tc
+            .layout
+            .as_ref()
+            .map(|l| l.namespace.clone())
+            .unwrap_or_default();
+        // Runs after an operator interrupt too, so an interrupted deployment does not leave the
+        // Lease blocking the next one until it expires.
+        let cleanup = |args: &[&str]| {
+            tc.kubectl(args)
+                .timeout(Duration::from_secs(30))
+                .after_interrupt()
+        };
+        let get = cleanup(&["get", "lease", &name, "--ignore-not-found", "-o", "json"]);
+        let res = match self.read_lease_spec(&ns, &name, get) {
+            Ok(Some(l)) if l.holder == self.run_id => self
+                .run(&cleanup(&["delete", "lease", &name, "--ignore-not-found"]))
+                .map(|_| true),
+            Ok(Some(l)) => {
+                (self.log)(&format!(
+                    "Lease {name} is held by run {}, not {}: left in place",
+                    l.holder, self.run_id
+                ));
+                Ok(false)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &res {
+            (self.log)(&format!("Lease {name} not released: {}", e.message));
+        }
+        res
     }
 
     fn key_value(
@@ -560,24 +1014,17 @@ impl<'a> Executor<'a> {
         .into_bytes()
     }
 
-    /// `kubectl create -f -`, treating AlreadyExists as "kept".
+    /// `kubectl create -f -`; false on AlreadyExists.
     fn create_if_absent(&self, tc: &TargetCtx, manifest: Vec<u8>) -> Result<bool> {
         let spec = tc.kubectl(&["create", "-f", "-"]).stdin(manifest);
         let out = self.probe(&spec)?;
         if out.success() {
             return Ok(true);
         }
-        if out.stderr.contains("AlreadyExists") || out.stderr.contains("already exists") {
+        if already_exists(&out.stderr) {
             return Ok(false);
         }
-        Err(BastionError::failure(
-            "BST-6004",
-            format!(
-                "{} failed: {}",
-                spec.display(),
-                tail(&self.redactor, &out.stderr, 10)
-            ),
-        ))
+        Err(self.command_failed(&spec, &out))
     }
 
     fn secret_exists(&self, tc: &TargetCtx, name: &str) -> Result<bool> {
@@ -592,13 +1039,82 @@ impl<'a> Executor<'a> {
         Ok(!out.stdout.trim().is_empty())
     }
 
+    /// Create a Bastion-managed Secret when absent; when it exists and carries this stack
+    /// environment's ownership labels, re-apply it if `update`, else keep it. A same-named
+    /// Secret without those labels is never overwritten or adopted (BST-5303). Returns
+    /// whether the Secret was written.
+    fn put_secret(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        name: &str,
+        manifest: Vec<u8>,
+        update: bool,
+    ) -> Result<bool> {
+        self.put_owned(
+            tc,
+            ("secret", name, &format!("Secret {ns}/{name}")),
+            manifest,
+            update,
+            &|d| self.foreign_secret(ns, name, d),
+        )
+    }
+
+    /// Create an object Bastion manages when absent (`kubectl create`, so a concurrent creator
+    /// makes it fail instead of being overwritten); when it exists with this stack environment's
+    /// ownership labels, server-side apply it if `update`, else keep it. An object without those
+    /// labels is refused with `foreign` and never written. `what` is (kind, name, display name).
+    /// Returns whether the object was written.
+    fn put_owned(
+        &self,
+        tc: &TargetCtx,
+        what: (&str, &str, &str),
+        manifest: Vec<u8>,
+        update: bool,
+        foreign: &dyn Fn(&str) -> BastionError,
+    ) -> Result<bool> {
+        let (kind, name, display) = what;
+        let ours = |m: Vec<u8>| -> Result<bool> {
+            if update {
+                self.run(&tc.kubectl_apply(&["-"]).stdin(m))?;
+            }
+            Ok(update)
+        };
+        match self.live_owner(tc, kind, name)? {
+            LiveOwner::Foreign(d) => Err(foreign(&d)),
+            LiveOwner::Ours => ours(manifest),
+            LiveOwner::Absent => {
+                if self.create_if_absent(tc, manifest.clone())? {
+                    return Ok(true);
+                }
+                match self.live_owner(tc, kind, name)? {
+                    LiveOwner::Foreign(d) => Err(foreign(&d)),
+                    LiveOwner::Ours => ours(manifest),
+                    LiveOwner::Absent => Err(BastionError::failure(
+                        "BST-6011",
+                        format!("{display} was created and removed concurrently; retry"),
+                    )),
+                }
+            }
+        }
+    }
+
     /// Create the Bastion-managed Secrets (contract 3.4) and generated TLS material. Secrets
     /// whose values are all Bastion-generated are created only if absent; Secrets fed from
-    /// external references are applied (updated) on every deployment.
+    /// external references are applied (updated) on every deployment. Only Secrets carrying
+    /// this stack environment's ownership labels are ever updated or kept.
     pub fn k8s_secrets(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
+        let ns = lay.namespace.as_str();
         let mut created = Vec::new();
         let mut kept = Vec::new();
+        let mut record = |written: bool, name: &str| {
+            if written {
+                created.push(name.to_string());
+            } else {
+                kept.push(name.to_string());
+            }
+        };
         for s in &lay.secrets {
             match &s.mode {
                 K8sSecretMode::Managed => {
@@ -609,39 +1125,71 @@ impl<'a> Executor<'a> {
                         all_generated &= g;
                         data.push((k.key.to_string(), v));
                     }
-                    let manifest = self.secret_manifest(&lay.namespace, s.name, "Opaque", &data);
-                    if all_generated {
-                        if self.create_if_absent(tc, manifest)? {
-                            created.push(s.name.to_string());
-                        } else {
-                            kept.push(s.name.to_string());
-                        }
-                    } else {
-                        self.run(&tc.kubectl_apply(&["-"]).stdin(manifest))?;
-                        created.push(s.name.to_string());
-                    }
+                    let manifest = self.secret_manifest(ns, s.name, "Opaque", &data);
+                    record(
+                        self.put_secret(tc, ns, s.name, manifest, !all_generated)?,
+                        s.name,
+                    );
                 }
                 K8sSecretMode::Adopted(n) => {
                     if !self.secret_exists(tc, n)? {
                         return Err(BastionError::usage(
                             "BST-6110",
                             format!(
-                                "Secret {n} (referenced for {}) does not exist in namespace {}",
-                                s.name, lay.namespace
+                                "Secret {n} (referenced for {}) does not exist in namespace {ns}",
+                                s.name
                             ),
                         ));
                     }
-                    kept.push(n.clone());
+                    record(false, n);
                 }
                 K8sSecretMode::External => {}
             }
         }
         for g in &lay.generated_tls {
-            if self.secret_exists(tc, &g.name)? {
-                kept.push(g.name.clone());
-                if let Some(ca) = &g.ca_secret
-                    && !self.secret_exists(tc, ca)?
-                {
+            // Refuse before generating anything when either name belongs to someone else.
+            let tls_owner = self.live_owner(tc, "secret", &g.name)?;
+            if let LiveOwner::Foreign(d) = &tls_owner {
+                return Err(self.foreign_secret(ns, &g.name, d));
+            }
+            let ca_owner = match &g.ca_secret {
+                Some(ca) => Some((ca, self.live_owner(tc, "secret", ca)?)),
+                None => None,
+            };
+            if let Some((ca, LiveOwner::Foreign(d))) = &ca_owner {
+                return Err(self.foreign_secret(ns, ca, d));
+            }
+            let mut fresh_ca = None;
+            if tls_owner == LiveOwner::Absent {
+                let tls = crate::tls::generate(&g.common_name, &g.sans)?;
+                self.redactor.add_secret(&tls.key_pem);
+                let data = vec![
+                    (
+                        "tls.crt".to_string(),
+                        SecretValue::new(tls.cert_pem.clone()),
+                    ),
+                    ("tls.key".to_string(), tls.key_pem.clone()),
+                    ("ca.crt".to_string(), SecretValue::new(tls.ca_pem.clone())),
+                ];
+                let manifest = self.secret_manifest(ns, &g.name, "kubernetes.io/tls", &data);
+                let written = self.put_secret(tc, ns, &g.name, manifest, false)?;
+                if written {
+                    fresh_ca = Some(tls.ca_pem.clone());
+                }
+                record(written, &g.name);
+            } else {
+                record(false, &g.name);
+            }
+            let Some((ca, owner)) = ca_owner else {
+                continue;
+            };
+            if owner == LiveOwner::Ours && fresh_ca.is_none() {
+                record(false, ca);
+                continue;
+            }
+            let ca_pem = match fresh_ca {
+                Some(p) => p,
+                None => {
                     let out = self.run_read(&tc.kubectl(&[
                         "get",
                         "secret",
@@ -654,47 +1202,18 @@ impl<'a> Executor<'a> {
                         .map_err(|e| {
                             BastionError::failure("BST-6201", format!("{}: ca.crt: {e}", g.name))
                         })?;
-                    let ca_pem = SecretValue::new(String::from_utf8_lossy(&pem).into_owned());
-                    self.create_if_absent(
-                        tc,
-                        self.secret_manifest(
-                            &lay.namespace,
-                            ca,
-                            "Opaque",
-                            &[("ca.crt".into(), ca_pem)],
-                        ),
-                    )?;
-                    created.push(ca.clone());
+                    String::from_utf8_lossy(&pem).into_owned()
                 }
-                continue;
-            }
-            let tls = crate::tls::generate(&g.common_name, &g.sans)?;
-            self.redactor.add_secret(&tls.key_pem);
-            let data = vec![
-                (
-                    "tls.crt".to_string(),
-                    SecretValue::new(tls.cert_pem.clone()),
-                ),
-                ("tls.key".to_string(), tls.key_pem.clone()),
-                ("ca.crt".to_string(), SecretValue::new(tls.ca_pem.clone())),
-            ];
-            self.create_if_absent(
-                tc,
-                self.secret_manifest(&lay.namespace, &g.name, "kubernetes.io/tls", &data),
-            )?;
-            created.push(g.name.clone());
-            if let Some(ca) = &g.ca_secret {
-                self.create_if_absent(
-                    tc,
-                    self.secret_manifest(
-                        &lay.namespace,
-                        ca,
-                        "Opaque",
-                        &[("ca.crt".into(), SecretValue::new(tls.ca_pem.clone()))],
-                    ),
-                )?;
-                created.push(ca.clone());
-            }
+            };
+            let manifest = self.secret_manifest(
+                ns,
+                ca,
+                "Opaque",
+                &[("ca.crt".into(), SecretValue::new(ca_pem))],
+            );
+            // A freshly generated chain replaces a CA Secret of ours from an earlier chain.
+            let update = owner == LiveOwner::Ours;
+            record(self.put_secret(tc, ns, ca, manifest, update)?, ca);
         }
         Ok(format!(
             "Secrets created/updated: [{}]; kept existing: [{}]",
@@ -703,25 +1222,136 @@ impl<'a> Executor<'a> {
         ))
     }
 
+    /// The Edge file-mode resources ConfigMap: created when absent, updated only when it carries
+    /// this stack environment's ownership labels; one without them (managed by hand or by
+    /// GitForgeOps) is never overwritten or adopted (BST-5304).
     pub fn k8s_config(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let Some(path) = &lay.config_file else {
             return Ok("no file-mode configuration".into());
         };
+        let ns = lay.namespace.as_str();
         let text =
             std::fs::read_to_string(path).map_err(|e| BastionError::io(path.display(), e))?;
         let cm = json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
-            "metadata": {"name": kubernetes::CONFIG_MAP, "namespace": lay.namespace, "labels": render::k8s_labels(self.ctx.eff)},
+            "metadata": {"name": kubernetes::CONFIG_MAP, "namespace": ns, "labels": render::k8s_labels(self.ctx.eff)},
             "data": {"config.yaml": text},
         });
-        self.run(&tc.kubectl_apply(&["-"]).stdin(cm.to_string().into_bytes()))?;
+        self.put_owned(
+            tc,
+            (
+                "configmap",
+                kubernetes::CONFIG_MAP,
+                &format!("ConfigMap {ns}/{}", kubernetes::CONFIG_MAP),
+            ),
+            cm.to_string().into_bytes(),
+            true,
+            &|d| self.foreign_config_map(ns, d),
+        )?;
         Ok(format!(
             "ConfigMap {} from {}",
             kubernetes::CONFIG_MAP,
             path.display()
         ))
+    }
+
+    /// Objects of the common namespaced kinds ([`NAMESPACE_CHECK_KINDS`]) in the target's
+    /// namespace that do not carry this stack environment's ownership labels, as `kind/name`.
+    /// Kubernetes-created defaults (the `kube-root-ca.crt` ConfigMap, the `default`
+    /// ServiceAccount and its legacy `default-token-*` Secret) and objects already being deleted
+    /// are not counted. Only names, labels, types and deletion timestamps are read (never Secret
+    /// data). A listing that fails or cannot be parsed is an error: the namespace is then kept.
+    pub fn foreign_objects(&self, tc: &TargetCtx) -> Result<Vec<String>> {
+        let spec = tc.kubectl(&[
+            "get",
+            NAMESPACE_CHECK_KINDS,
+            "-o",
+            r#"jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.type}{"\t"}{.metadata.labels}{"\n"}{end}"#,
+        ]);
+        let out = self.run_read(&spec)?;
+        parse_namespace_objects(self.ctx.eff, &out.stdout)
+    }
+
+    /// Drift of a release's workloads (read-only): the Deployments and StatefulSets of
+    /// `helm get manifest` (what was rendered for the release) against the live ones selected
+    /// with `app.kubernetes.io/instance=<release>`: missing workloads, `spec.replicas` and
+    /// container images. Items: (resource, status, detail).
+    pub fn workload_drift(
+        &self,
+        tc: &TargetCtx,
+        release: &str,
+    ) -> Result<Vec<(String, &'static str, String)>> {
+        let manifest = self.run_read(&tc.helm(&["get", "manifest", release]))?;
+        let rendered = rendered_workloads(&manifest.stdout)?;
+        let selector = format!("app.kubernetes.io/instance={release}");
+        let live = self.run_read(&tc.kubectl(&[
+            "get",
+            "deployments,statefulsets",
+            "-l",
+            &selector,
+            "-o",
+            "json",
+        ]))?;
+        let live: Value = serde_json::from_str(live.stdout.trim()).map_err(|e| {
+            BastionError::failure(
+                "BST-6013",
+                format!("kubectl get deployments,statefulsets printed no JSON list: {e}"),
+            )
+        })?;
+        let items = live
+            .get("items")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for w in rendered {
+            let resource = format!("{} {}", w.kind.to_ascii_lowercase(), w.name);
+            let Some(l) = items.iter().find(|i| {
+                i.get("kind").and_then(Value::as_str) == Some(w.kind.as_str())
+                    && i.pointer("/metadata/name").and_then(Value::as_str) == Some(w.name.as_str())
+            }) else {
+                out.push((
+                    resource,
+                    "drifted",
+                    format!("missing (rendered by release {release})"),
+                ));
+                continue;
+            };
+            let lw = workload_of(l);
+            let mut diffs = Vec::new();
+            if let Some(want) = w.replicas {
+                let have = lw.replicas.unwrap_or(1);
+                if have != want {
+                    diffs.push(format!("replicas {have}, rendered {want}"));
+                }
+            }
+            for (c, image) in &w.containers {
+                match lw.containers.iter().find(|(n, _)| n == c) {
+                    None => diffs.push(format!("container {c} missing")),
+                    Some((_, live_image)) if live_image != image => diffs.push(format!(
+                        "container {c} image {live_image}, rendered {image}"
+                    )),
+                    Some(_) => {}
+                }
+            }
+            if diffs.is_empty() {
+                out.push((
+                    resource,
+                    "in-sync",
+                    format!(
+                        "{}images match",
+                        w.replicas
+                            .map(|r| format!("replicas {r}, "))
+                            .unwrap_or_default()
+                    ),
+                ));
+            } else {
+                out.push((resource, "drifted", diffs.join("; ")));
+            }
+        }
+        Ok(out)
     }
 
     // --- vm ----------------------------------------------------------------------------------
@@ -786,11 +1416,9 @@ impl<'a> Executor<'a> {
     }
 
     pub fn outputs_file(&self, target: &str) -> PathBuf {
-        self.ctx.state.root.join("outputs").join(format!(
-            "{}-{}-{target}.json",
-            self.ctx.stack(),
-            self.ctx.env()
-        ))
+        self.ctx
+            .state
+            .outputs_file(self.ctx.stack(), self.ctx.env(), target)
     }
 
     // --- verification ------------------------------------------------------------------------
@@ -948,29 +1576,27 @@ impl<'a> Executor<'a> {
             }
             TargetType::Vm if render::vm::blueprint_installed(t) => {
                 let p = self.outputs_file(&t.name);
-                let endpoints = std::fs::read_to_string(&p)
-                    .ok()
-                    .and_then(|x| serde_json::from_str::<Value>(&x).ok())
-                    .and_then(|v| v.get("gateway_endpoints").cloned())
-                    .and_then(|e| e.as_array().cloned())
-                    .unwrap_or_default();
-                check(
-                    "blueprint gateway_endpoints",
-                    if endpoints.is_empty() {
+                let endpoints = gateway_endpoints(&p);
+                if endpoints.is_empty() {
+                    check(
+                        "blueprint gateway_endpoints",
                         Err(format!(
                             "no gateway_endpoints in {} (run provision first)",
                             p.display()
-                        ))
-                    } else {
-                        Ok(endpoints
-                            .iter()
-                            .map(|e| {
-                                format!("{}:{}", e["address"].as_str().unwrap_or("?"), e["port"])
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", "))
-                    },
-                );
+                        )),
+                    );
+                }
+                let internal = internal_lb(t);
+                for e in &endpoints {
+                    let (ok, skipped, detail) = self.probe_endpoint(e, internal.as_deref())?;
+                    checks.push(Check {
+                        target: t.name.clone(),
+                        name: format!("endpoint {} {}:{}", e.name, e.address, e.port),
+                        ok,
+                        skipped,
+                        detail: self.redactor.redact(&detail),
+                    });
+                }
             }
             TargetType::Vm => {
                 if !tc.dir.join(render::vm::VERIFY_PLAYBOOK).is_file() {
@@ -1011,6 +1637,75 @@ impl<'a> Executor<'a> {
         Ok(checks)
     }
 
+    /// Probe one blueprint gateway endpoint from this machine: an HTTP(S) request with curl
+    /// for the `http` / `https` endpoints (any complete HTTP response counts: a 404 still
+    /// proves Edge answers; the certificate is not verified), a TCP connect for other TCP
+    /// endpoints. UDP (HTTP/3) is not probed. A failure behind an internal load balancer is
+    /// reported skipped with the reason, never passed. Returns (ok, skipped, detail).
+    fn probe_endpoint(&self, e: &Endpoint, internal: Option<&str>) -> Result<(bool, bool, String)> {
+        if e.udp() {
+            return Ok((
+                false,
+                true,
+                format!(
+                    "UDP endpoint ({}): not probed, Bastion has no QUIC client",
+                    e.protocol
+                ),
+            ));
+        }
+        let result: std::result::Result<String, String> = match e.name.as_str() {
+            "http" | "https" => {
+                let url = e.url(&e.name);
+                let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                let mut args = vec![
+                    "--silent",
+                    "--show-error",
+                    "--output",
+                    null,
+                    "--write-out",
+                    "%{http_code}",
+                    "--connect-timeout",
+                    "10",
+                    "--max-time",
+                    "20",
+                ];
+                if e.name == "https" {
+                    args.push("--insecure");
+                }
+                args.push(url.as_str());
+                let spec = CommandSpec::new("curl", args).timeout(Duration::from_secs(30));
+                let o = self.probe(&spec)?;
+                let code = o.stdout.trim();
+                if o.success() && code.len() == 3 && code != "000" {
+                    Ok(format!("{url}: HTTP {code}"))
+                } else {
+                    let why = tail(&self.redactor, &o.stderr, 2);
+                    Err(format!(
+                        "{url}: no HTTP response{}",
+                        if why.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({why})")
+                        }
+                    ))
+                }
+            }
+            _ => tcp_connect(&e.address, e.port, Duration::from_secs(10))
+                .map(|a| format!("TCP connect to {a} succeeded")),
+        };
+        Ok(match (result, internal) {
+            (Ok(d), _) => (true, false, d),
+            (Err(d), Some(why)) => (
+                false,
+                true,
+                format!(
+                    "not reachable from this machine: {why}; verify from inside the network ({d})"
+                ),
+            ),
+            (Err(d), None) => (false, false, d),
+        })
+    }
+
     /// Gateway proxy base URL reachable from this machine, when there is one.
     pub fn proxy_url(&self, tc: &TargetCtx) -> Option<String> {
         let t = &tc.target;
@@ -1027,6 +1722,13 @@ impl<'a> Executor<'a> {
                     "http://{host}:{}",
                     c.ports.proxy_http.unwrap_or(8000)
                 ))
+            }
+            // The first `http` endpoint of the blueprint's load balancer.
+            TargetType::Vm if render::vm::blueprint_installed(t) => {
+                gateway_endpoints(&self.outputs_file(&t.name))
+                    .into_iter()
+                    .find(|e| e.name == "http" && !e.udp())
+                    .map(|e| e.url("http"))
             }
             TargetType::Vm => {
                 t.vm.as_ref()
@@ -1111,6 +1813,356 @@ impl<'a> Executor<'a> {
     }
 }
 
+/// One `gateway_endpoints` entry of a blueprint (render contract section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub protocol: String,
+}
+
+impl Endpoint {
+    pub fn udp(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case("udp")
+    }
+
+    pub fn url(&self, scheme: &str) -> String {
+        let host = if self.address.contains(':') {
+            format!("[{}]", self.address)
+        } else {
+            self.address.clone()
+        };
+        format!("{scheme}://{host}:{}/", self.port)
+    }
+}
+
+/// `gateway_endpoints` of a recorded outputs file (entries without address or port skipped).
+pub fn gateway_endpoints(outputs: &Path) -> Vec<Endpoint> {
+    std::fs::read_to_string(outputs)
+        .ok()
+        .and_then(|x| serde_json::from_str::<Value>(&x).ok())
+        .and_then(|v| {
+            v.get("gateway_endpoints")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| {
+            Some(Endpoint {
+                name: e
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                address: e.get("address").and_then(Value::as_str)?.to_string(),
+                port: u16::try_from(e.get("port").and_then(Value::as_u64)?).ok()?,
+                protocol: e
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tcp")
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Why a blueprint's load balancer is internal (not reachable from outside its network) by
+/// configuration: aws-vm-fleet `lb_internal` (default true), azure-vmss-fleet
+/// `load_balancer_type: internal`.
+pub fn internal_lb(t: &crate::model::Target) -> Option<String> {
+    let infra = t.managed_infra()?;
+    let var = |k: &str| infra.variables.as_ref().and_then(|v| v.get(k));
+    match infra.blueprint.as_deref()? {
+        "aws-vm-fleet" if var("lb_internal").and_then(Value::as_bool) != Some(false) => {
+            Some("internal NLB (infrastructure.variables.lb_internal, default true)".into())
+        }
+        "azure-vmss-fleet"
+            if var("load_balancer_type").and_then(Value::as_str) == Some("internal") =>
+        {
+            Some("internal load balancer (infrastructure.variables.load_balancer_type)".into())
+        }
+        _ => None,
+    }
+}
+
+/// TCP connect to `address:port` (first resolved address that accepts).
+fn tcp_connect(address: &str, port: u16, timeout: Duration) -> std::result::Result<String, String> {
+    use std::net::ToSocketAddrs;
+    let addrs = (address, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("{address}:{port}: cannot resolve: {e}"))?;
+    let mut last = format!("{address}:{port}: no address");
+    for a in addrs {
+        match std::net::TcpStream::connect_timeout(&a, timeout) {
+            Ok(_) => return Ok(a.to_string()),
+            Err(e) => last = format!("TCP connect to {a} failed: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// A Deployment or StatefulSet: kind, name, `spec.replicas` (absent when an autoscaler owns
+/// it) and (container, image) of every container and init container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workload {
+    pub kind: String,
+    pub name: String,
+    pub replicas: Option<i64>,
+    pub containers: Vec<(String, String)>,
+}
+
+fn workload_of(v: &Value) -> Workload {
+    let mut containers = Vec::new();
+    for key in ["containers", "initContainers"] {
+        for c in v
+            .pointer(&format!("/spec/template/spec/{key}"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(n), Some(i)) = (
+                c.get("name").and_then(Value::as_str),
+                c.get("image").and_then(Value::as_str),
+            ) {
+                containers.push((n.to_string(), i.to_string()));
+            }
+        }
+    }
+    Workload {
+        kind: v
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        name: v
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        replicas: v.pointer("/spec/replicas").and_then(Value::as_i64),
+        containers,
+    }
+}
+
+/// Deployments and StatefulSets of a `helm get manifest` (multi-document YAML).
+pub fn rendered_workloads(manifest: &str) -> Result<Vec<Workload>> {
+    let mut docs: Vec<String> = vec![String::new()];
+    for line in manifest.lines() {
+        if line.trim_end() == "---" {
+            docs.push(String::new());
+        } else if let Some(d) = docs.last_mut() {
+            d.push_str(line);
+            d.push('\n');
+        }
+    }
+    let mut out = Vec::new();
+    for d in docs.iter().filter(|d| !d.trim().is_empty()) {
+        let v = crate::util::parse_yaml(d, "helm get manifest")?;
+        if matches!(
+            v.get("kind").and_then(Value::as_str),
+            Some("Deployment") | Some("StatefulSet")
+        ) {
+            out.push(workload_of(&v));
+        }
+    }
+    Ok(out)
+}
+
+/// Ownership of a live Kubernetes object (see [`Executor::live_owner`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveOwner {
+    Absent,
+    /// Carries this stack environment's three ownership labels.
+    Ours,
+    /// Exists without them; the detail names the Bastion labels it has, if any.
+    Foreign(String),
+}
+
+/// Parse `kubectl get <kind> <name> --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.labels}`.
+pub fn parse_live_owner(
+    eff: &crate::model::Effective,
+    kind: &str,
+    name: &str,
+    stdout: &str,
+) -> Result<LiveOwner> {
+    let text = stdout.trim_end_matches(['\n', '\r']);
+    if text.trim().is_empty() {
+        return Ok(LiveOwner::Absent);
+    }
+    let bad = |why: String| {
+        BastionError::failure(
+            "BST-6011",
+            format!("cannot read the labels of {kind} {name}: {why}"),
+        )
+    };
+    let (found, labels) = text.split_once('\t').unwrap_or((text, ""));
+    if found.trim() != name {
+        return Err(bad(format!("unexpected output '{}'", found.trim())));
+    }
+    let labels: Value = if labels.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(labels.trim()).map_err(|e| bad(e.to_string()))?
+    };
+    let Some(map) = labels.as_object() else {
+        return Err(bad("labels are not an object".into()));
+    };
+    if render::owns(eff, &labels) {
+        return Ok(LiveOwner::Ours);
+    }
+    let ours: Vec<String> = map
+        .iter()
+        .filter(|(k, _)| k.starts_with("bastion.ferrumedge.com/"))
+        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
+        .collect();
+    Ok(LiveOwner::Foreign(if ours.is_empty() {
+        "no Bastion ownership labels".into()
+    } else {
+        format!("labels {}", ours.join(", "))
+    }))
+}
+
+/// Parse the listing of [`Executor::foreign_objects`] (one `kind\tname\tdeletionTimestamp\ttype\tlabels`
+/// line per object) into the `kind/name` of objects without this stack environment's ownership
+/// labels. Any line that does not have that shape is an error (BST-6013): what is in the
+/// namespace is never guessed.
+pub fn parse_namespace_objects(eff: &crate::model::Effective, text: &str) -> Result<Vec<String>> {
+    let bad = |why: String| {
+        BastionError::failure(
+            "BST-6013",
+            format!("the objects in the namespace could not be listed: {why}"),
+        )
+    };
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [kind, name, deleting, kind_type, labels] = f.as_slice() else {
+            return Err(bad(format!("unexpected line '{}'", line.trim())));
+        };
+        let (kind, name) = (kind.trim(), name.trim());
+        if kind.is_empty() || name.is_empty() {
+            return Err(bad(format!("unexpected line '{}'", line.trim())));
+        }
+        let labels: Value = if labels.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(labels.trim())
+                .map_err(|e| bad(format!("labels of {kind} {name}: {e}")))?
+        };
+        if !labels.is_object() {
+            return Err(bad(format!("labels of {kind} {name} are not an object")));
+        }
+        let default = matches!(
+            (kind, name),
+            ("ConfigMap", "kube-root-ca.crt") | ("ServiceAccount", "default")
+        ) || (kind == "Secret"
+            && kind_type.trim() == "kubernetes.io/service-account-token"
+            && name.starts_with("default-token-"));
+        if default || !deleting.trim().is_empty() || render::owns(eff, &labels) {
+            continue;
+        }
+        out.push(format!("{}/{name}", kind.to_ascii_lowercase()));
+    }
+    Ok(out)
+}
+
+/// Names in `helm list -o json` output; `None` when it is not a JSON release list.
+pub fn parse_helm_list(text: &str) -> Option<Vec<String>> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    v.as_array()?
+        .iter()
+        .map(|r| r.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// Anchored `helm list --filter` expression matching exactly `names`.
+pub fn exact_filter(names: &[&str]) -> String {
+    let escaped: Vec<String> = names
+        .iter()
+        .map(|n| {
+            n.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_string()
+                    } else {
+                        format!("\\{c}")
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    format!("^({})$", escaped.join("|"))
+}
+
+fn already_exists(stderr: &str) -> bool {
+    stderr.contains("AlreadyExists") || stderr.contains("already exists")
+}
+
+fn is_conflict(stderr: &str) -> bool {
+    stderr.contains("(Conflict)") || stderr.contains("the object has been modified")
+}
+
+fn is_not_found(stderr: &str) -> bool {
+    stderr.contains("(NotFound)") || stderr.contains("not found")
+}
+
+/// The fields of a coordination Lease Bastion needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseState {
+    pub holder: String,
+    pub renew: Option<i64>,
+    pub duration: i64,
+    pub resource_version: String,
+    pub transitions: i64,
+    /// `spec.acquireTime` as written (kept when the holder renews the Lease).
+    pub acquire_time: Option<String>,
+}
+
+impl LeaseState {
+    /// Held by another run and not expired. A holder without a readable renewTime counts as
+    /// live (fail closed; `--force-unlock` takes it over).
+    pub fn held_by_other(&self, run_id: &str, now: i64) -> bool {
+        !self.holder.is_empty()
+            && self.holder != run_id
+            && self.renew.is_none_or(|r| r + self.duration > now)
+    }
+}
+
+/// Parse `kubectl get lease -o json`; `None` unless it has a `metadata.resourceVersion`.
+pub fn parse_lease(text: &str) -> Option<LeaseState> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let rv = v.pointer("/metadata/resourceVersion")?.as_str()?;
+    if rv.is_empty() {
+        return None;
+    }
+    Some(LeaseState {
+        holder: v
+            .pointer("/spec/holderIdentity")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        renew: v
+            .pointer("/spec/renewTime")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339),
+        duration: v
+            .pointer("/spec/leaseDurationSeconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        resource_version: rv.to_string(),
+        transitions: v
+            .pointer("/spec/leaseTransitions")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        acquire_time: v
+            .pointer("/spec/acquireTime")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
 /// `Plan: X to add, Y to change, Z to destroy.` line of a tofu/terraform plan.
 pub fn plan_summary(stdout: &str) -> String {
     stdout
@@ -1119,6 +2171,18 @@ pub fn plan_summary(stdout: &str) -> String {
         .find(|l| l.contains("Plan:") || l.contains("No changes."))
         .map(|l| l.trim().to_string())
         .unwrap_or_else(|| "plan written".into())
+}
+
+/// Whether a plan summary line (as produced by [`plan_summary`]) could be read: a `Plan:` line
+/// with a destroy count, or `No changes.`.
+pub fn plan_summary_known(summary: &str) -> bool {
+    summary.contains("No changes.")
+        || (summary.contains("Plan:")
+            && summary
+                .split("to destroy")
+                .next()
+                .and_then(|s| s.rsplit(',').next())
+                .is_some_and(|s| s.trim().parse::<u64>().is_ok()))
 }
 
 /// Whether a plan summary destroys anything.
@@ -1212,3 +2276,104 @@ pub const FOUNDRY_READY_JS: &str = "(async()=>{const u='http://127.0.0.1:'+(proc
 /// unverified backend egress, which blocks publishing), so the top-level status must be `ok`.
 /// Retried for up to ~60 s.
 pub const NEXUS_HEALTH_JS: &str = "(async()=>{const u='http://127.0.0.1:'+(process.env.NEXUS_PORT||8787)+'/api/health';let last='';for(let i=0;i<20;i++){try{const r=await fetch(u,{signal:AbortSignal.timeout(5000)});let j={};try{j=JSON.parse(await r.text())}catch(e){}last='http '+r.status+' status '+j.status+(j.reason?' reason '+j.reason:'');if(r.status===200&&j.status==='ok'){console.log(last);process.exit(0)}}catch(e){last='error '+((e.cause&&e.cause.code)||e.message)}await new Promise(s=>setTimeout(s,3000))}console.log(last);process.exit(1)})()";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{FakeResponse, FakeRunner};
+
+    #[test]
+    fn compose_detection_reports_an_interrupt_not_a_missing_tool() {
+        let f = FakeRunner::new();
+        f.on(&["docker", "compose", "version"], FakeResponse::Interrupted);
+        let e = detect_compose(&f)
+            .err()
+            .unwrap_or_else(|| panic!("expected an error"));
+        assert_eq!(e.code, "BST-6005");
+        // The fallback probe is not run after an interrupt.
+        assert_eq!(f.calls().len(), 1);
+
+        let f = FakeRunner::new();
+        f.fail(&["docker", "compose", "version"], 1, "unknown command");
+        f.missing("docker-compose");
+        let e = detect_compose(&f)
+            .err()
+            .unwrap_or_else(|| panic!("expected an error"));
+        assert_eq!(e.code, "BST-6001");
+    }
+
+    #[test]
+    fn tail_redacts_before_cutting() {
+        let r = Redactor::new();
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nline-two-of-the-key-material-xyz\n-----END PRIVATE KEY-----";
+        r.add(key);
+        // Cutting first would keep the last two lines of the key, which alone match nothing.
+        let t = tail(&r, &format!("error: bad input\n{key}\n"), 2);
+        assert!(!t.contains("key-material"), "{t}");
+        assert!(!t.contains("END PRIVATE KEY"), "{t}");
+        assert!(t.starts_with("error: bad input"), "{t}");
+    }
+
+    #[test]
+    fn lease_parsing_fails_closed() {
+        assert_eq!(parse_lease("not json"), None);
+        // No resourceVersion: an atomic replace is impossible, so it is not a usable Lease.
+        assert_eq!(parse_lease(r#"{"spec":{"holderIdentity":"a"}}"#), None);
+        let l = parse_lease(
+            r#"{"metadata":{"resourceVersion":"7"},"spec":{"holderIdentity":"run-a","renewTime":"2026-01-01T00:00:00.000000Z","leaseDurationSeconds":60}}"#,
+        )
+        .unwrap_or_else(|| panic!("lease"));
+        assert_eq!(l.resource_version, "7");
+        let renew = l.renew.unwrap_or_default();
+        assert!(l.held_by_other("run-b", renew + 59));
+        assert!(!l.held_by_other("run-b", renew + 61));
+        assert!(!l.held_by_other("run-a", renew));
+        // Unreadable renewTime: live (fail closed).
+        let l = parse_lease(r#"{"metadata":{"resourceVersion":"1"},"spec":{"holderIdentity":"run-a","renewTime":"garbage"}}"#)
+            .unwrap_or_else(|| panic!("lease"));
+        assert!(l.held_by_other("run-b", i64::MAX / 2));
+    }
+
+    #[test]
+    fn helm_filters_and_lists() {
+        assert_eq!(
+            exact_filter(&["ferrum-edge", "a.b"]),
+            "^(ferrum-edge|a\\.b)$"
+        );
+        assert_eq!(
+            parse_helm_list(r#"[{"name":"a"},{"name":"b"}]"#),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(parse_helm_list("[]"), Some(vec![]));
+        assert_eq!(
+            parse_helm_list("Error: kubernetes cluster unreachable"),
+            None
+        );
+        assert_eq!(parse_helm_list(r#"[{"chart":"x"}]"#), None);
+    }
+
+    #[test]
+    fn plan_summaries() {
+        assert!(plan_destroys("Plan: 1 to add, 0 to change, 2 to destroy."));
+        assert!(!plan_destroys("Plan: 1 to add, 0 to change, 0 to destroy."));
+        assert!(plan_summary_known("No changes."));
+        assert!(plan_summary_known(
+            "Plan: 1 to add, 0 to change, 0 to destroy."
+        ));
+        assert!(!plan_summary_known("plan written"));
+    }
+
+    #[test]
+    fn rendered_workloads_from_a_manifest() {
+        let m = "---\n# Source: c/templates/svc.yaml\napiVersion: v1\nkind: Service\nmetadata:\n  name: s\n---\napiVersion: apps/v1\nkind: StatefulSet\nmetadata:\n  name: db\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: pg\n          image: postgres@sha256:00\n";
+        let w = rendered_workloads(m).unwrap_or_default();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].kind, "StatefulSet");
+        assert_eq!(w[0].name, "db");
+        assert_eq!(w[0].replicas, Some(2));
+        assert_eq!(
+            w[0].containers,
+            vec![("pg".to_string(), "postgres@sha256:00".to_string())]
+        );
+    }
+}

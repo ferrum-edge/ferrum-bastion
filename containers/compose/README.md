@@ -23,7 +23,7 @@ multi-arch). Run every command from this directory: relative paths in `COMPOSE_F
 
 ```bash
 cd containers/compose
-SECRETS=/etc/ferrum-bastion/demo-dev          # any absolute path OUTSIDE the rendered/ tree
+SECRETS=/etc/ferrum-bastion/demo/dev          # any absolute path OUTSIDE the rendered/ tree
 sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$SECRETS"
 umask 077
 
@@ -66,7 +66,7 @@ BASTION_ENVIRONMENT=dev
 BASTION_SECRETS_DIR=$SECRETS
 BASTION_STACK=demo
 COMPOSE_PROFILES=edge,postgres,foundry,nexus
-COMPOSE_PROJECT_NAME=demo-dev
+COMPOSE_PROJECT_NAME=demo_dev
 FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
 FERRUM_EDGE_MODE=database
 FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
@@ -100,7 +100,7 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `COMPOSE_PROJECT_NAME` | `<stack>-<environment>` | required |
+| `COMPOSE_PROJECT_NAME` | the CLI sets `<stack>_<environment>` (or `compose.projectName`) | required |
 | `COMPOSE_PROFILES` | comma list of `edge`, `postgres`, `foundry`, `nexus` | `edge` (Compose itself has no default: set it) |
 | `COMPOSE_FILE` | optional overlays, e.g. `compose.yaml:compose.http3.yaml` | `compose.yaml` |
 | `BASTION_SECRETS_DIR` | absolute directory holding `edge.env`, `postgres.env`, `foundry.env`, `nexus.env` | required |

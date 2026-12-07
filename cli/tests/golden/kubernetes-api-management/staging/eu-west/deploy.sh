@@ -13,8 +13,14 @@ helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
 # Server-side apply only: client-side apply copies objects into an annotation.
 apply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts "$@"; }
+# Never take over a namespace this stack environment did not create.
+owner=$(kubectl get namespace "$NAMESPACE" --ignore-not-found -o 'jsonpath={.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}')
+if [ -n "$owner" ] && [ "$owner" != shop/staging/managed ]; then
+  echo "namespace $NAMESPACE exists and was not created for shop/staging; set kubernetes.createNamespace: false" >&2
+  exit 1
+fi
 apply -f manifests/namespace.yaml
-helm upgrade --install ferrum-postgres helm/charts/bastion-postgres --namespace "$NAMESPACE" -f values/ferrum-postgres.yaml --wait --timeout "$HELM_TIMEOUT"
-helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --wait --timeout "$HELM_TIMEOUT"
-helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --wait --timeout "$HELM_TIMEOUT"
-helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-postgres helm/charts/bastion-postgres --namespace "$NAMESPACE" -f values/ferrum-postgres.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"

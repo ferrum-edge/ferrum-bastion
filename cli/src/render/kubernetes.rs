@@ -952,6 +952,15 @@ fn deploy_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
         .unwrap_or_default();
     s.push_str(&format!("kubectl() {{ command kubectl --context \"$CONTEXT\"{kc} \"$@\"; }}\nhelm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"));
     s.push_str("# Server-side apply only: client-side apply copies objects into an annotation.\napply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts \"$@\"; }\n");
+    let owner = super::owner_selector(ctx.eff);
+    if lay.create_namespace {
+        s.push_str(&format!(
+            "# Never take over a namespace this stack environment did not create.\nowner=$(kubectl get namespace \"$NAMESPACE\" --ignore-not-found -o 'jsonpath={{.metadata.labels.bastion\\.ferrumedge\\.com/stack}}/{{.metadata.labels.bastion\\.ferrumedge\\.com/environment}}/{{.metadata.labels.bastion\\.ferrumedge\\.com/ownership}}')\nif [ -n \"$owner\" ] && [ \"$owner\" != {} ]; then\n  echo \"namespace $NAMESPACE exists and was not created for {}/{}; set kubernetes.createNamespace: false\" >&2\n  exit 1\nfi\n",
+            sq(&format!("{}/{}/managed", ctx.stack(), ctx.env())),
+            ctx.stack(),
+            ctx.env()
+        ));
+    }
     for m in &lay.manifests {
         s.push_str(&format!("apply -f {m}\n"));
     }
@@ -962,8 +971,8 @@ fn deploy_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
     }
     for r in &lay.releases {
         s.push_str(&format!(
-            "helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --wait --timeout \"$HELM_TIMEOUT\"\n",
-            r.name, r.chart, r.values
+            "helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --labels {} --wait --timeout \"$HELM_TIMEOUT\"\n",
+            r.name, r.chart, r.values, sq(&owner)
         ));
     }
     s

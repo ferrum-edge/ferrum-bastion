@@ -44,21 +44,40 @@ pub struct Redactor {
 /// secret Bastion generates or requires is at least 16 characters.
 const MIN_LEN: usize = 6;
 
+/// Lines of a multi-line value shorter than this are not registered on their own (a short
+/// line, like the tail of a PEM body, would mangle unrelated output).
+const MIN_LINE_LEN: usize = 16;
+
 impl Redactor {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Register a value, its trimmed form and the base64 encodings of both (Secret manifests
+    /// encode the value exactly as resolved, trailing newline included). A multi-line value
+    /// (a PEM key, a certificate bundled with its key) also registers each of its lines,
+    /// trimmed, of at least [`MIN_LINE_LEN`] characters, except PEM armor lines (`-----...`):
+    /// raw tool output may render it indented, with CRLF line ends or JSON-escaped (`\n`), and
+    /// then the value as a whole never matches.
     pub fn add(&self, value: &str) {
         let v = value.trim();
         if v.len() < MIN_LEN {
             return;
         }
+        let b64 = |x: &str| base64::engine::general_purpose::STANDARD.encode(x.as_bytes());
         let mut set = self.values.lock().unwrap_or_else(|e| e.into_inner());
         set.insert(v.to_string());
-        set.insert(base64::engine::general_purpose::STANDARD.encode(v.as_bytes()));
-        if v != value && value.len() >= MIN_LEN {
+        set.insert(b64(v));
+        if v != value {
             set.insert(value.to_string());
+            set.insert(b64(value));
+        }
+        if v.contains('\n') {
+            for line in v.lines().map(str::trim) {
+                if line.len() >= MIN_LINE_LEN && !line.starts_with("-----") {
+                    set.insert(line.to_string());
+                }
+            }
         }
     }
 
@@ -78,6 +97,23 @@ impl Redactor {
             }
         }
         out
+    }
+
+    /// Redact every string (and object key) of a JSON document.
+    pub fn redact_value(&self, v: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match v {
+            Value::String(s) => Value::String(self.redact(s)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|i| self.redact_value(i)).collect())
+            }
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, x)| (self.redact(k), self.redact_value(x)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -103,6 +139,68 @@ mod tests {
         assert!(!out.contains("s3cr3t"));
         assert!(!out.contains(&b64));
         assert_eq!(out.matches(REDACTED).count(), 2);
+    }
+
+    #[test]
+    fn untrimmed_values_and_their_base64_are_redacted() {
+        let r = Redactor::new();
+        r.add("file-secret-0123456789\n");
+        let enc = |x: &str| base64::engine::general_purpose::STANDARD.encode(x);
+        let text = format!(
+            "{} {} {}",
+            enc("file-secret-0123456789\n"),
+            enc("file-secret-0123456789"),
+            "file-secret-0123456789"
+        );
+        let out = r.redact(&text);
+        assert_eq!(out, format!("{REDACTED} {REDACTED} {REDACTED}"));
+    }
+
+    #[test]
+    fn json_strings_with_escapes_are_redacted() {
+        let r = Redactor::new();
+        r.add("-----BEGIN PRIVATE KEY-----\nabcdefghijkl\n-----END PRIVATE KEY-----\n");
+        let v = serde_json::json!({"detail": ["key: -----BEGIN PRIVATE KEY-----\nabcdefghijkl\n-----END PRIVATE KEY-----\n"]});
+        let out = serde_json::to_string(&r.redact_value(&v)).unwrap();
+        assert!(!out.contains("abcdefghijkl"), "{out}");
+    }
+
+    /// A multi-line value rendered differently than registered (indented in YAML, CRLF line
+    /// ends, JSON-escaped `\n` in raw tool output) is still redacted line by line; PEM armor
+    /// and short lines are not registered on their own.
+    #[test]
+    fn multi_line_values_are_redacted_in_any_rendering() {
+        let body = [
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+            "q2VfS0dFPmCEsI+y1kXo3wJbXl5WnB0xv6bTq8dR9a1u2fQYzHk",
+            "shortline",
+        ];
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            body.join("\n")
+        );
+        let r = Redactor::new();
+        r.add(&key);
+        let indented = format!(
+            "data:\n  tls.key: |\n    {}\n",
+            key.lines().collect::<Vec<_>>().join("\n    ")
+        );
+        let crlf = key.replace('\n', "\r\n");
+        let escaped = serde_json::to_string(&key).unwrap();
+        assert!(escaped.contains("\\n"), "{escaped}");
+        for text in [indented, crlf, escaped] {
+            let out = r.redact(&format!("error: {text} rejected"));
+            for line in &body[..2] {
+                assert!(!out.contains(line), "{line} leaked:\n{out}");
+            }
+            // Armor lines are public framing and stay readable; short lines are not registered.
+            assert!(out.contains("BEGIN PRIVATE KEY"), "{out}");
+            assert!(out.contains("shortline"), "{out}");
+        }
+        // Single-line values register nothing more.
+        let r = Redactor::new();
+        r.add("single-line-secret-value");
+        assert_eq!(r.len(), 2);
     }
 
     #[test]

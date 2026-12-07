@@ -226,7 +226,7 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
                 Diagnostic::error(
                     "BST-2010",
                     Category::Compatibility,
-                    format!("profile '{}' has status '{}' and cannot be deployed", spec.profile, p.metadata.status),
+                    format!("profile '{}' has status '{}' (ADR-0009) and cannot be deployed", spec.profile, p.metadata.status),
                 )
                 .path("/spec/profile")
                 .hint(p.spec.limitations.first().cloned().unwrap_or_else(|| "choose another profile".into())),
@@ -416,6 +416,53 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     }
                 }
             }
+            // A blueprint that installs Edge takes its mode and file-mode resources document
+            // from products.edge (render contract section 5).
+            if let Some(b) = crate::render::infra::edge_binding(eff, t) {
+                let vars = infra
+                    .variables
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object);
+                let set = |k: &str| vars.and_then(|v| v.get(k));
+                let res = crate::render::infra::RESOURCES_VARIABLE;
+                if b.resources && set(res).is_some() {
+                    push(
+                        Diagnostic::error(
+                            "BST-3019",
+                            Category::Validation,
+                            format!("infrastructure.variables.{res} and products.edge.configFile both supply the Edge resources document"),
+                        )
+                        .target(&t.name)
+                        .path(format!("{ip}/variables/{res}"))
+                        .hint(format!("remove infrastructure.variables.{res}: Bastion passes the content of products.edge.configFile as {res}")),
+                    );
+                }
+                let mode = eff.products.edge.mode().as_str();
+                let mv = b.mode_variable;
+                match (b.mode, set(mv)) {
+                    (None, _) => push(
+                        Diagnostic::error(
+                            "BST-3021",
+                            Category::Validation,
+                            format!("blueprint {} installs Edge as file, database or dp only; it cannot run this {} target in {mode} mode", infra.blueprint.as_deref().unwrap_or_default(), t.role().as_str()),
+                        )
+                        .target(&t.name)
+                        .path(format!("{tp}/role"))
+                        .hint("give the blueprint-installed target role: data-plane, or run the control plane on another target"),
+                    ),
+                    (Some(want), Some(v)) if v.as_str() != Some(want) => push(
+                        Diagnostic::error(
+                            "BST-3021",
+                            Category::Validation,
+                            format!("infrastructure.variables.{mv} is {v}, but products.edge.mode {mode} needs {want:?}"),
+                        )
+                        .target(&t.name)
+                        .path(format!("{ip}/variables/{mv}"))
+                        .hint(format!("remove infrastructure.variables.{mv}: Bastion sets it from products.edge.mode")),
+                    ),
+                    _ => {}
+                }
+            }
             if infra.ownership == InfraOwnership::Managed && infra.blueprint.is_none() {
                 push(
                     Diagnostic::error(
@@ -425,6 +472,21 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     )
                     .target(&t.name)
                     .path(format!("{ip}/blueprint")),
+                );
+            }
+            if infra.ownership == InfraOwnership::Managed
+                && protected
+                && !crate::render::infra::remote_backend(infra)
+            {
+                push(
+                    Diagnostic::error(
+                        "BST-3094",
+                        Category::Validation,
+                        "managed infrastructure in a protected environment needs a remote state backend: local state lives in the Bastion state directory, which CI workspaces discard, so the next provision would create a second copy and destroy would find nothing to remove",
+                    )
+                    .target(&t.name)
+                    .path(format!("{ip}/backend"))
+                    .hint("declare infrastructure.backend with type s3, azurerm or gcs (threat model T11)"),
                 );
             }
         }
@@ -580,11 +642,8 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     for t in &eff.env.targets {
         match t.kind {
             TargetType::Compose => {
-                let p = t
-                    .compose
-                    .as_ref()
-                    .and_then(|c| c.project_name.clone())
-                    .unwrap_or_else(|| format!("{}-{}", eff.stack(), env));
+                // The name `deploy` passes to Compose (`<stack>_<env>` unless projectName).
+                let p = crate::render::compose::project_name(eff, t);
                 if let Some(other) = projects.insert(p.clone(), t.name.clone()) {
                     push(
                         Diagnostic::error(
@@ -1238,6 +1297,77 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         }
     }
 
+    // --- values Ansible renders ---------------------------------------------------------------
+    // Ansible templates every inventory and group_vars value on the controller, so a Jinja
+    // expression in a stack value would run there (lookup('pipe', ...), or copy a
+    // BASTION_SECRET_* variable into a non-secret file). Refused wherever the VM render can
+    // carry it (BST-3018).
+    let ansible_targets: Vec<(usize, &crate::model::Target)> = eff
+        .env
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.kind == TargetType::Vm && !crate::render::vm::blueprint_installed(t))
+        .collect();
+    if !ansible_targets.is_empty() {
+        let mut docs: Vec<(String, serde_json::Value, Option<&str>)> = vec![
+            (
+                "/spec/products".into(),
+                serde_json::to_value(&eff.products).unwrap_or_default(),
+                None,
+            ),
+            (
+                "/spec/secrets".into(),
+                serde_json::to_value(&eff.secrets).unwrap_or_default(),
+                None,
+            ),
+            (
+                "/spec/databases".into(),
+                serde_json::to_value(&eff.databases).unwrap_or_default(),
+                None,
+            ),
+        ];
+        for (ti, t) in &ansible_targets {
+            docs.push((
+                format!("{envp}/targets/{ti}/vm"),
+                serde_json::to_value(&t.vm).unwrap_or_default(),
+                Some(t.name.as_str()),
+            ));
+        }
+        for (base, doc, target) in docs {
+            let mut found = Vec::new();
+            jinja_paths(&doc, &base, &mut found);
+            for path in found {
+                let mut d = Diagnostic::error(
+                    "BST-3018",
+                    Category::Validation,
+                    "this value reaches the Ansible inventory or group_vars and contains a Jinja delimiter ({{, {% or {#), which Ansible would evaluate on the controller",
+                )
+                .path(path)
+                .hint("remove the delimiter; Bastion renders stack values for Ansible verbatim and never templates them");
+                if let Some(t) = target {
+                    d = d.target(t);
+                }
+                push(d);
+            }
+        }
+    }
+
+    // --- backup (ADR-0011) -------------------------------------------------------------------------
+    // Accepted by the schema for forward compatibility, but nothing implements it: refuse rather
+    // than let the setting look effective.
+    if eff.backup.enabled == Some(true) {
+        push(
+            Diagnostic::error(
+                "BST-3022",
+                Category::Validation,
+                "spec.backup.enabled is true, but Bastion does not schedule, run or restore backups",
+            )
+            .path("/spec/backup/enabled")
+            .hint("use the database service's own backups (managed snapshots or pg_dump) and Edge's admin API `GET /backup`; remove spec.backup or set `enabled: false` (ADR-0011)"),
+        );
+    }
+
     // --- informational --------------------------------------------------------------------------
     if let Some(p) = profile {
         for (product, enabled) in [
@@ -1257,6 +1387,33 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         }
     }
     out
+}
+
+/// Whether text holds a Jinja delimiter (`{{`, `{%` or `{#`).
+pub fn has_jinja(text: &str) -> bool {
+    ["{{", "{%", "{#"].iter().any(|d| text.contains(d))
+}
+
+/// JSON pointers (below `base`) of every string or key of `v` holding a Jinja delimiter.
+fn jinja_paths(v: &serde_json::Value, base: &str, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) if has_jinja(s) => out.push(base.to_string()),
+        serde_json::Value::Array(items) => {
+            for (i, x) in items.iter().enumerate() {
+                jinja_paths(x, &format!("{base}/{i}"), out);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                let p = format!("{base}/{}", crate::util::escape_pointer(k));
+                if has_jinja(k) {
+                    out.push(p.clone());
+                }
+                jinja_paths(x, &p, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Frontend (proxy listener) TLS and HTTP/3. Edge starts its HTTPS and QUIC listeners only with

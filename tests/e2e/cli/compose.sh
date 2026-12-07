@@ -76,6 +76,8 @@ finish() {
     echo "| Host | $(uname -sr) $(uname -m); Docker server $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null || echo unknown) |"
     echo "| Docker | $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo unknown) |"
     echo "| ferrum-bastion | $("$bin" --version 2>/dev/null || echo unknown) |"
+    echo "| Bastion commit | $(source_commit) |"
+    echo "| Stack A suite / lock digest | ${lock_a:-not reached} |"
     echo "| Anvil | ${anvil_version:-not used} |"
     echo
     echo "| # | Scenario | Result | Wall clock (s) | Checks |"
@@ -98,6 +100,13 @@ run() {
 }
 
 json_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {"d": d}))' "$@"; }
+# The commit the binary was built from, marked "+local changes" when the working tree differs.
+source_commit() {
+  local c
+  c="$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  git -C "$repo_root" diff --quiet HEAD -- 2>/dev/null || c="$c +local changes"
+  echo "$c"
+}
 
 ids() { docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$1" | sort; }
 
@@ -105,7 +114,7 @@ ids() { docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$1" 
 mkdir -p "$work/a"
 cp -R "$repo_root/examples/local-compose/." "$work/a/"
 cd "$work/a"
-project=demo-dev
+project=demo_dev
 
 log "scenario 1: validate, lock, plan, deploy, verify, status"
 t0="$(now)"
@@ -115,6 +124,7 @@ run lock 0 lock
 run lock-check 0 lock --check
 run plan 0 plan --env dev -o json
 [ "$(json_get "$work/out/plan.out" 'd["kind"]')" = Plan ] || fail "plan -o json kind is not Plan"
+lock_a="$(grep -m1 '^  suite:' ferrum-stack.yaml | awk '{print $2}' | tr -d '"') / \`$(json_get "$work/out/plan.out" 'd["lockDigest"]')\`"
 run deploy-1 0 deploy --env dev --non-interactive
 run verify 0 verify --env dev -o json
 [ "$(json_get "$work/out/verify.out" 'd["kind"], d["ok"]')" = "('VerifyReport', True)" ] || fail "verify did not report ok"
@@ -264,7 +274,7 @@ consumers: []
 plugin_configs: []
 upstreams: []
 EOF
-project=h3demo-dev
+project=h3demo_dev
 run b-validate 0 validate
 run b-lock 0 lock
 run b-deploy 0 deploy --env dev --non-interactive

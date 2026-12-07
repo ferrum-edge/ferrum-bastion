@@ -2,15 +2,19 @@
 //!
 //! ```text
 //! .bastion/
-//!   secrets/<stack>/<env>/      0700; generated.env + per-service env files (0600)
-//!   locks/<stack>-<env>.lock    deployment lock (OS advisory lock + holder record)
-//!   runs/<run-id>.json          resumable deployment runs (no secret values)
-//!   history/<stack>-<env>.jsonl one JSON object per finished run
-//!   deployed/<stack>-<env>/     copy of the rendered output last deployed (for diff/drift)
-//!   summaries/<stack>-<env>.md  `status --summary` output
-//!   builds/nexus-<version>.json local Nexus image build records
-//!   run/                        short-lived runtime material, deleted after use
+//!   secrets/<stack>/<env>/        0700; generated.env + per-service env files (0600)
+//!   locks/<stack>/<env>.lock      deployment lock (OS advisory lock + holder record)
+//!   runs/<run-id>.json            resumable deployment runs (no secret values)
+//!   history/<stack>/<env>.jsonl   one JSON object per finished run
+//!   deployed/<stack>/<env>/       copy of the rendered output last deployed (for diff/drift)
+//!   outputs/<stack>/<env>/<target>.json  blueprint outputs (no sensitive values)
+//!   summaries/<stack>/<env>.md    `status --summary` output
+//!   builds/nexus-<version>.json   local Nexus image build records
+//!   run/                          short-lived runtime material, deleted after use
 //! ```
+//!
+//! Stack and environment are separate path components: both are DNS labels, so `shop` +
+//! `prod-eu` and `shop-prod` + `eu` never share a lock, history or deployed directory.
 
 use crate::error::{BastionError, Exit, Result};
 use crate::load::LoadedStack;
@@ -50,7 +54,10 @@ impl StateDir {
         self.root.join("secrets").join(stack).join(env)
     }
     pub fn lock_file(&self, stack: &str, env: &str) -> PathBuf {
-        self.root.join("locks").join(format!("{stack}-{env}.lock"))
+        self.root
+            .join("locks")
+            .join(stack)
+            .join(format!("{env}.lock"))
     }
     pub fn runs_dir(&self) -> PathBuf {
         self.root.join("runs")
@@ -61,15 +68,24 @@ impl StateDir {
     pub fn history_file(&self, stack: &str, env: &str) -> PathBuf {
         self.root
             .join("history")
-            .join(format!("{stack}-{env}.jsonl"))
+            .join(stack)
+            .join(format!("{env}.jsonl"))
     }
     pub fn deployed_dir(&self, stack: &str, env: &str) -> PathBuf {
-        self.root.join("deployed").join(format!("{stack}-{env}"))
+        self.root.join("deployed").join(stack).join(env)
     }
     pub fn summary_file(&self, stack: &str, env: &str) -> PathBuf {
         self.root
             .join("summaries")
-            .join(format!("{stack}-{env}.md"))
+            .join(stack)
+            .join(format!("{env}.md"))
+    }
+    pub fn outputs_file(&self, stack: &str, env: &str, target: &str) -> PathBuf {
+        self.root
+            .join("outputs")
+            .join(stack)
+            .join(env)
+            .join(format!("{target}.json"))
     }
     pub fn builds_dir(&self) -> PathBuf {
         self.root.join("builds")
@@ -336,7 +352,7 @@ impl RunRecord {
     }
 }
 
-/// Append one line to `history/<stack>-<env>.jsonl`.
+/// Append one line to `history/<stack>/<env>.jsonl`.
 pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -> Result<()> {
     let p = state.history_file(stack, env);
     if let Some(parent) = p.parent() {
@@ -386,6 +402,26 @@ pub fn last_successful_lock(state: &StateDir, stack: &str, env: &str) -> Result<
         }))
 }
 
+/// Whether the history of an environment records a succeeded infrastructure apply of `target`
+/// (a `provision` or `apply` run whose `<target>/infra-apply` step succeeded).
+pub fn infra_applied(state: &StateDir, stack: &str, env: &str, target: &str) -> Result<bool> {
+    let step = format!("{target}/infra-apply");
+    Ok(read_history(state, stack, env)?.iter().any(|e| {
+        matches!(
+            e.get("command").and_then(Value::as_str),
+            Some("provision") | Some("apply")
+        ) && e
+            .get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps.iter().any(|s| {
+                    s.get("id").and_then(Value::as_str) == Some(step.as_str())
+                        && s.get("status").and_then(Value::as_str) == Some("succeeded")
+                })
+            })
+    }))
+}
+
 pub fn history_entry(run: &RunRecord, targets: &[String]) -> Value {
     json!({
         "apiVersion": API_VERSION,
@@ -420,6 +456,32 @@ mod tests {
         drop(lock);
         let again = DeployLock::acquire(&state, "s", "dev", &holder("r3", "deploy")).unwrap();
         assert!(again.recovered.is_none());
+    }
+
+    #[test]
+    fn stack_and_environment_never_collide() {
+        let state = StateDir::new("/s");
+        // `shop` + `prod-eu` and `shop-prod` + `eu` used to share `shop-prod-eu`.
+        let a = ("shop", "prod-eu");
+        let b = ("shop-prod", "eu");
+        assert_ne!(state.lock_file(a.0, a.1), state.lock_file(b.0, b.1));
+        assert_ne!(state.history_file(a.0, a.1), state.history_file(b.0, b.1));
+        assert_ne!(state.deployed_dir(a.0, a.1), state.deployed_dir(b.0, b.1));
+        assert_ne!(state.summary_file(a.0, a.1), state.summary_file(b.0, b.1));
+        assert_ne!(
+            state.outputs_file(a.0, a.1, "t"),
+            state.outputs_file(b.0, b.1, "t")
+        );
+        assert!(
+            state
+                .deployed_dir("shop", "prod-eu")
+                .ends_with("deployed/shop/prod-eu")
+        );
+        // The two deployment locks are independent.
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let _x = DeployLock::acquire(&state, a.0, a.1, &holder("r1", "deploy")).unwrap();
+        let _y = DeployLock::acquire(&state, b.0, b.1, &holder("r2", "deploy")).unwrap();
     }
 
     #[test]

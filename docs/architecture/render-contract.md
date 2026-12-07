@@ -40,7 +40,7 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 
 | Variable | Meaning | Default in bundle |
 |---|---|---|
-| `COMPOSE_PROJECT_NAME` | `<stack>-<environment>` | required |
+| `COMPOSE_PROJECT_NAME` | `<stack>_<environment>` (stack and environment are DNS labels, so `_` cannot occur in either and distinct pairs never share a project; overridable with `compose.projectName`) | required |
 | `COMPOSE_PROFILES` | comma list from: `edge`, `postgres`, `foundry`, `nexus` | `edge` |
 | `BASTION_SECRETS_DIR` | absolute path holding the secret env files below | required |
 | `BASTION_STACK`, `BASTION_ENVIRONMENT` | written to `com.ferrumedge.bastion.*` labels | required |
@@ -87,6 +87,26 @@ Releases, installed in this order (Helm release names are fixed):
 Generated parameter files: `values/<release>.yaml`, plus `manifests/*.yaml` for objects the
 charts do not own (Namespace, ExternalSecret, Lease, NetworkPolicy additions), and
 `deploy.sh` containing the exact `helm upgrade --install` commands in order.
+
+Ownership (section 7) on Kubernetes:
+
+- Every release is installed with `helm upgrade --install --labels <ownership labels>` (Helm
+  release labels, Helm 3.13 or later). A release of the same name without those labels is not
+  upgraded: adopting existing releases is not implemented.
+- With `createNamespace` (default true) the namespace is created when absent and updated only when
+  it carries this stack environment's ownership labels; any other existing namespace is refused
+  (set `kubernetes.createNamespace: false` to deploy into a namespace Bastion did not create; the
+  namespace object is then never modified or deleted). `deploy.sh` applies the same check.
+- Secrets, the file-mode ConfigMap and the coordination Lease `bastion.<stack>.<environment>`
+  carry the labels; a same-named Secret or ConfigMap without them is never overwritten or adopted.
+- The CLI's first step for a Kubernetes target, `preflight`, is read-only: it checks the namespace,
+  every release, every managed Secret and the ConfigMap for the labels before anything changes
+  (BST-5301 to BST-5304). The Lease is renewed before every later step.
+- `destroy` takes the Lease, then removes only releases returned by
+  `helm list --selector <ownership labels>` that belong to the layout (nothing at all when that
+  listing fails), PVCs only of such `ferrum-postgres`/`ferrum-nexus` releases, and other objects
+  (Secrets, ConfigMap, namespace) by name after reading their labels. A namespace is deleted
+  (`--delete-data`) only when nothing without the labels remains in it.
 
 ### 3.1 `ferrum-gateway` (upstream) keys the CLI sets
 
@@ -241,7 +261,7 @@ under `terraform/blueprints/<blueprint>`. Generated parameter files for a target
 ```
 infrastructure/
   <blueprint files, copied>
-  bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim
+  bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
   backend.tf                 # only if the spec declares a backend
 ```
 
@@ -260,7 +280,29 @@ Common variables every blueprint accepts (and may ignore if irrelevant):
 
 Provider-specific inputs (VPC IDs, instance types, CIDRs, zone names, ...) are passed through
 from the stack file's `infrastructure.variables` unchanged, so customers configure the cloud in
-its own vocabulary. Blueprint outputs consumed by the CLI: `gateway_endpoints` (list of
+its own vocabulary.
+
+Edge variables of blueprints that install Edge (a `vm` target with managed infrastructure and no
+`vm.hosts`/`vm.inventoryFile`), derived from `products.edge` and written after the pass-through
+variables:
+
+| Blueprint | Mode variable | Resources document |
+|---|---|---|
+| `aws-vm-fleet` | `edge_mode` | `resources_yaml` |
+| `azure-vmss-fleet` | `mode` | `resources_yaml` |
+| `gcp-mig-fleet` | `mode` | `resources_yaml` |
+
+The mode variable is `products.edge.mode` (`file`, `database`; `cp-dp` becomes `dp` on a target
+with `role: data-plane`, and cannot be blueprint-installed on any other role). A value for it in
+`infrastructure.variables` must be the same (BST-3021). In file mode `resources_yaml` is the
+content of `products.edge.configFile` (resolved relative to the stack file, as for every target
+type); setting it in `infrastructure.variables` as well is refused (BST-3019). That content is
+part of the rendered tfvars and so of `renderDigest` (section 6), which already covers the
+resources document for every target type.
+
+State: a protected environment with managed infrastructure needs a remote `backend` (s3, azurerm
+or gcs; BST-3094). With local state, `destroy` refuses to report success when the state file is
+missing although the history records a succeeded provision (BST-6301). Blueprint outputs consumed by the CLI: `gateway_endpoints` (list of
 `{name, address, port, protocol}`), `database_url_secret_ref` (provider-native secret reference,
 never the value), `ansible_inventory` (map of group -> host list) for VM fleets.
 
@@ -284,7 +326,7 @@ never the value), `ansible_inventory` (map of group -> host list) for VM fleets.
 
 | Where | Labels / tags |
 |---|---|
-| Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` |
+| Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` on objects Bastion creates and as Helm release labels (`helm upgrade --labels`) |
 | Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed` |
 | Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` |
 | Hosts | `/etc/ferrum/bastion.json` records stack, environment and the lock digest |

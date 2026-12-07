@@ -40,6 +40,6 @@ Remove (named volumes are kept unless you add `-v`):
 docker compose --project-directory . --env-file bastion.env down
 ```
 
-Compose project: `demo-dev`. Profiles: `edge,postgres,foundry`.
+Compose project: `demo_dev`. Profiles: `edge,postgres,foundry`.
 
 Foundry and Nexus on compose are evaluation deployments (static Foundry auth, plaintext admin on the private network).

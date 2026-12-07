@@ -192,7 +192,7 @@ impl Session<'_> {
         }
         match exec::detect_compose(self.runner) {
             Ok(c) => Ok(c),
-            Err(e) if required => Err(e),
+            Err(e) if required || e.code == "BST-6005" => Err(e),
             Err(_) => Ok(vec!["docker".into(), "compose".into()]),
         }
     }
@@ -233,11 +233,14 @@ pub fn run(
     interactive: bool,
     prompt: Prompt,
 ) -> u8 {
+    // Every resolved secret value is registered here; everything printed (progress, reports,
+    // errors, hints, diagnostics, human and JSON alike) passes through it last.
+    let redactor = Redactor::new();
     // Progress lines go to `err`; deployment waves log from several threads.
     let err = std::sync::Mutex::new(err);
     let log = |m: &str| {
         if let Ok(mut e) = err.lock() {
-            let _ = writeln!(e, "{m}");
+            let _ = writeln!(e, "{}", redactor.redact(m));
         }
     };
     // `-v`: echo each external command (argv only: secret values never reach argv) before it runs.
@@ -255,28 +258,25 @@ pub fn run(
         runner,
         interactive,
         prompt,
-        redactor: Redactor::new(),
+        redactor: redactor.clone(),
         log: &log,
     };
     let json = cli.global.output == OutputFormat::Json;
+    let json_text = |v: &Value| redactor.redact(&pretty_json(&redactor.redact_value(v)));
     match dispatch(&session) {
         Ok(r) => {
             if json {
-                let _ = out.write_all(pretty_json(&r.doc).as_bytes());
+                let _ = out.write_all(json_text(&r.doc).as_bytes());
             } else {
-                let _ = out.write_all(session.redactor.redact(&r.human).as_bytes());
+                let _ = out.write_all(redactor.redact(&r.human).as_bytes());
             }
             r.exit.code()
         }
         Err(e) => {
-            let e = BastionError {
-                message: session.redactor.redact(&e.message),
-                ..e
-            };
             if json {
-                let _ = out.write_all(pretty_json(&error_doc(&e)).as_bytes());
+                let _ = out.write_all(json_text(&error_doc(&e)).as_bytes());
             } else if let Ok(mut err) = err.lock() {
-                let _ = err.write_all(error_human(&e).as_bytes());
+                let _ = err.write_all(redactor.redact(&error_human(&e)).as_bytes());
             }
             e.exit.code()
         }
@@ -314,9 +314,17 @@ fn dispatch(s: &Session) -> Result<Report> {
         Command::Lock { check } => cmd_lock(s, *check),
         Command::Render { out, lock } => cmd_render(s, out.as_deref(), lock.update_lock),
         Command::Plan { lock } => cmd_plan(s, lock.update_lock),
-        Command::Provision { flags, yes } => cmd_deploy(s, flags, Mode::Provision, *yes),
-        Command::Deploy { flags } => cmd_deploy(s, flags, Mode::Deploy, false),
-        Command::Apply { flags, yes } => cmd_deploy(s, flags, Mode::Apply, *yes),
+        Command::Provision {
+            flags,
+            yes,
+            allow_destroy,
+        } => cmd_deploy(s, flags, Mode::Provision, *yes, *allow_destroy),
+        Command::Deploy { flags } => cmd_deploy(s, flags, Mode::Deploy, false, false),
+        Command::Apply {
+            flags,
+            yes,
+            allow_destroy,
+        } => cmd_deploy(s, flags, Mode::Apply, *yes, *allow_destroy),
         Command::Status { summary } => cmd_status(s, *summary),
         Command::Verify { allow_load_test } => cmd_verify(s, *allow_load_test),
         Command::Diff => cmd_diff(s),
@@ -550,6 +558,19 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
             "BST-5101",
         )?;
     }
+    if p.eff.protected() && !flags.allow_experimental {
+        let found = experimental_components(&p.catalog, &p.eff, &s.selected(&p.eff), mode);
+        if !found.is_empty() {
+            return Err(BastionError::policy(
+                "BST-5106",
+                format!(
+                    "protected environment {env} uses experimental components (ADR-0009: static validation only, never applied by the project): {}",
+                    found.join(", ")
+                ),
+            )
+            .with_hint("pass --allow-experimental to deploy them anyway"));
+        }
+    }
     if let Some(mw) = &p.eff.env.maintenance_window
         && !flags.ignore_maintenance_window
         && !deploy::within_window(mw, Utc::now())
@@ -582,7 +603,54 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
     Ok(())
 }
 
-/// Render every selected target into `<state>/deployed/<stack>-<env>/<target>`.
+/// Experimental components a mutating command would act on (ADR-0009): the stack's profile,
+/// the selected target types and, when infrastructure is applied, the providers (and so the
+/// blueprints) of managed infrastructure.
+fn experimental_components(
+    catalog: &Catalog,
+    eff: &Effective,
+    targets: &[&Target],
+    mode: Mode,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if catalog
+        .profiles
+        .get(&eff.profile)
+        .is_some_and(|p| p.metadata.status == "experimental")
+    {
+        out.push(format!("profile {}", eff.profile));
+    }
+    for t in targets {
+        if mode != Mode::Provision
+            && catalog
+                .target_status(t.kind.as_str())
+                .is_some_and(|x| x.status == "experimental")
+        {
+            let s = format!("target type {}", t.kind.as_str());
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        if mode != Mode::Deploy
+            && let Some(i) = t.managed_infra()
+            && catalog
+                .infra_status(&i.provider)
+                .is_some_and(|x| x.status == "experimental")
+        {
+            let s = format!(
+                "infrastructure provider {} (blueprint {})",
+                i.provider,
+                i.blueprint.as_deref().unwrap_or("?")
+            );
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// Render every selected target into `<state>/deployed/<stack>/<env>/<target>`.
 fn render_deployed(s: &Session, p: &Prepared) -> Result<(PathBuf, Vec<Diagnostic>)> {
     let ctx = p.ctx();
     let root = p.state.deployed_dir(ctx.stack(), ctx.env());
@@ -634,7 +702,13 @@ fn run_human(run: &RunRecord) -> String {
     h
 }
 
-fn cmd_deploy(s: &Session, flags: &DeployFlags, mode: Mode, yes: bool) -> Result<Report> {
+fn cmd_deploy(
+    s: &Session,
+    flags: &DeployFlags,
+    mode: Mode,
+    yes: bool,
+    allow_destroy: bool,
+) -> Result<Report> {
     let p = s.prepare(flags.lock.update_lock, true)?;
     policy_gates(s, &p, flags, mode)?;
     let ctx = p.ctx();
@@ -742,6 +816,8 @@ fn cmd_deploy(s: &Session, flags: &DeployFlags, mode: Mode, yes: bool) -> Result
             .map(|st| format!("{}: {}", st.target, st.message.clone().unwrap_or_default()))
             .collect();
         let destroys = summaries.iter().any(|l| exec::plan_destroys(l));
+        // A summary that cannot be read may hide a destroy: protected environments treat it as one.
+        let unreadable = summaries.iter().any(|l| !exec::plan_summary_known(l));
         let text = format!(
             "Infrastructure plan for {stack}/{env}:\n  {}{}",
             summaries.join("\n  "),
@@ -752,7 +828,39 @@ fn cmd_deploy(s: &Session, flags: &DeployFlags, mode: Mode, yes: bool) -> Result
             }
         );
         (s.log)(&text);
-        if p.eff.protected() {
+        if p.eff.protected() && (destroys || unreadable) {
+            // Gate on the saved plan itself: the environment confirmation was given before it existed.
+            let what = if destroys {
+                "destroys or replaces resources"
+            } else {
+                "has no readable summary (it may destroy resources)"
+            };
+            if allow_destroy {
+                (s.log)(&format!(
+                    "--allow-destroy: applying a plan that {what} in protected environment {env}"
+                ));
+            } else if s.interactive {
+                deploy::confirm_env(
+                    &env,
+                    None,
+                    true,
+                    s.prompt,
+                    &format!("{text}\nThe plan {what} in protected environment {env}."),
+                    "BST-5105",
+                )?;
+            } else {
+                return Err(BastionError::policy(
+                    "BST-5105",
+                    format!(
+                        "the infrastructure plan for protected environment {env} {what}: {}",
+                        summaries.join("; ")
+                    ),
+                )
+                .with_hint(
+                    "review the saved plan, then rerun with --allow-destroy (or confirm it interactively)",
+                ));
+            }
+        } else if p.eff.protected() {
             // the protected confirmation was already given (--confirm or typed); never auto-approve
             if flags.confirm.as_deref() != Some(env.as_str()) && !s.interactive {
                 return Err(BastionError::policy(
@@ -874,6 +982,8 @@ fn cmd_verify(s: &Session, allow_load_test: bool) -> Result<Report> {
     );
     let ex = executor(s, &ctx, &resolver, allow_load_test);
     let mut checks: Vec<Check> = Vec::new();
+    // Targets in which no check passed and none failed: not verified (never `ok`).
+    let mut unverified: Vec<(String, String)> = Vec::new();
     for tc in &tcs {
         if !tc.dir.is_dir() {
             checks.push(Check {
@@ -885,9 +995,21 @@ fn cmd_verify(s: &Session, allow_load_test: bool) -> Result<Report> {
             });
             continue;
         }
-        checks.extend(ex.verify_target(tc)?);
+        let found = ex.verify_target(tc)?;
+        if let Some(why) = exec::unverified(&found) {
+            unverified.push((tc.target.name.clone(), why));
+        }
+        checks.extend(found);
     }
-    let ok = !checks.iter().any(Check::failed);
+    let failed = checks.iter().any(Check::failed);
+    let ok = !failed && unverified.is_empty();
+    let (status, exit) = if failed {
+        ("failed", Exit::Failure)
+    } else if !unverified.is_empty() {
+        ("skipped", Exit::Partial)
+    } else {
+        ("succeeded", Exit::Success)
+    };
     let mut human = String::new();
     for c in &checks {
         human.push_str(&format!(
@@ -898,11 +1020,19 @@ fn cmd_verify(s: &Session, allow_load_test: bool) -> Result<Report> {
             c.detail
         ));
     }
+    for (target, why) in &unverified {
+        human.push_str(&format!(
+            "{:<4} {:<16} {:<40} {}\n",
+            "SKIP", target, "verification", why
+        ));
+    }
     Ok(report(
         "VerifyReport",
-        json!({"stack": ctx.stack(), "environment": ctx.env(), "ok": ok, "checks": checks}),
+        json!({"stack": ctx.stack(), "environment": ctx.env(), "ok": ok, "status": status,
+               "unverified": unverified.iter().map(|(t, r)| json!({"target": t, "reason": r})).collect::<Vec<_>>(),
+               "checks": checks}),
         human,
-        if ok { Exit::Success } else { Exit::Failure },
+        exit,
     ))
 }
 
@@ -1301,6 +1431,21 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                                 "live Helm values differ from the deployed render".into(),
                             );
                         }
+                        // Hand edits bypass Helm (`kubectl scale`, `kubectl set image`): compare
+                        // the live workloads with the release's rendered manifest too.
+                        match ex.workload_drift(tc, &r.name) {
+                            Ok(found) => {
+                                for (resource, status, detail) in found {
+                                    item(&t.name, &resource, status, detail);
+                                }
+                            }
+                            Err(e) => item(
+                                &t.name,
+                                &format!("release {} workloads", r.name),
+                                "not-checked",
+                                e.message,
+                            ),
+                        }
                     }
                 }
             }
@@ -1337,6 +1482,17 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
         }
     }
     let drifted = items.iter().any(|i| i["status"] == "drifted");
+    let not_checked: Vec<String> = items
+        .iter()
+        .filter(|i| i["status"] == "not-checked")
+        .map(|i| {
+            format!(
+                "{} {}",
+                i["target"].as_str().unwrap_or(""),
+                i["resource"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
     let mut human = String::new();
     for i in &items {
         human.push_str(&format!(
@@ -1347,11 +1503,23 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
             i["detail"].as_str().unwrap_or("")
         ));
     }
+    let mut doc = json!({"stack": ctx.stack(), "environment": ctx.env(), "drifted": drifted, "notChecked": not_checked.len(), "items": items});
+    // --fail-on-drift fails closed: what could not be checked may have drifted.
+    if fail && !not_checked.is_empty() {
+        let msg = format!(
+            "--fail-on-drift: {} item(s) could not be checked and may have drifted: {}",
+            not_checked.len(),
+            not_checked.join(", ")
+        );
+        human.push_str(&msg);
+        human.push('\n');
+        doc["message"] = json!(msg);
+    }
     Ok(report(
         "DriftReport",
-        json!({"stack": ctx.stack(), "environment": ctx.env(), "drifted": drifted, "items": items}),
+        doc,
         human,
-        if drifted && fail {
+        if fail && (drifted || !not_checked.is_empty()) {
             Exit::Failure
         } else {
             Exit::Success
@@ -1409,7 +1577,9 @@ fn cmd_destroy(
         &p.loaded.dir,
         &p.state.secrets_dir(&stack, &env),
     );
-    let ex = executor(s, &ctx, &resolver, false);
+    let mut ex = executor(s, &ctx, &resolver, false);
+    // The destroy run holds the Kubernetes Lease under its own id (destroy never forces it).
+    ex.run_id = run_id.clone();
     let actions = destroy_targets(&ex, &tcs, delete_data, allow_protected);
     let failed = actions.iter().filter(|a| a["status"] == "failed").count();
     let ok = actions.len() - failed;
@@ -1452,6 +1622,38 @@ fn cmd_destroy(
     ))
 }
 
+/// Destroy actions of one run (`status`: done, failed or skipped).
+struct Actions<'a> {
+    ex: &'a Executor<'a>,
+    list: Vec<Value>,
+}
+
+impl Actions<'_> {
+    fn act(&mut self, target: &str, action: String, r: Result<()>) {
+        let (status, detail) = match r {
+            Ok(()) => ("done", String::new()),
+            Err(e) => ("failed", self.ex.redactor.redact(&e.to_string())),
+        };
+        self.list
+            .push(json!({"target": target, "action": action, "status": status, "detail": detail}));
+    }
+
+    /// A resource Bastion does not own (or that is not there): left in place.
+    fn skip(&mut self, target: &str, action: String, detail: String) {
+        self.list.push(
+            json!({"target": target, "action": action, "status": "skipped", "detail": detail}),
+        );
+    }
+
+    /// Run `spec` as an action; whether it succeeded.
+    fn run(&mut self, target: &str, spec: &CommandSpec) -> bool {
+        let r = self.ex.run(spec).map(|_| ());
+        let ok = r.is_ok();
+        self.act(target, spec.display(), r);
+        ok
+    }
+}
+
 /// Destroy actions per target, in reverse rollout order. Only managed resources are touched.
 /// Remove managed resources of `tcs`. The caller has already obtained the environment
 /// confirmation (and `--allow-protected` for protected environments); those decisions are
@@ -1462,14 +1664,9 @@ pub fn destroy_targets(
     delete_data: bool,
     allow_protected: bool,
 ) -> Vec<Value> {
-    let mut actions = Vec::new();
-    let mut act = |target: &str, action: String, r: Result<()>| {
-        let (status, detail) = match r {
-            Ok(()) => ("done", String::new()),
-            Err(e) => ("failed", ex.redactor.redact(&e.to_string())),
-        };
-        actions
-            .push(json!({"target": target, "action": action, "status": status, "detail": detail}));
+    let mut a = Actions {
+        ex,
+        list: Vec::new(),
     };
     for tc in tcs.iter().rev() {
         let t = &tc.target;
@@ -1479,88 +1676,18 @@ pub fn destroy_targets(
                 if delete_data {
                     args.push("--volumes");
                 }
-                let spec = tc.compose_cmd(&args);
-                act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
+                a.run(&t.name, &tc.compose_cmd(&args));
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {
-                    for r in l.releases.iter().rev() {
-                        let spec = tc.helm(&[
-                            "uninstall",
-                            &r.name,
-                            "--ignore-not-found",
-                            "--wait",
-                            "--timeout",
-                            &format!("{}s", tc.timeout.as_secs()),
-                        ]);
-                        act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
-                    }
-                    let mut names: Vec<String> = l
-                        .secrets
-                        .iter()
-                        .filter(|x| x.mode == crate::secretplan::K8sSecretMode::Managed)
-                        .map(|x| x.name.to_string())
-                        .collect();
-                    for g in &l.generated_tls {
-                        names.push(g.name.clone());
-                        if let Some(ca) = &g.ca_secret {
-                            names.push(ca.clone());
-                        }
-                    }
-                    if !names.is_empty() {
-                        let mut args: Vec<&str> = vec!["delete", "secret", "--ignore-not-found"];
-                        args.extend(names.iter().map(String::as_str));
-                        let spec = tc.kubectl(&args);
-                        act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
-                    }
-                    if l.config_file.is_some() {
-                        let spec = tc.kubectl(&[
-                            "delete",
-                            "configmap",
-                            render::kubernetes::CONFIG_MAP,
-                            "--ignore-not-found",
-                        ]);
-                        act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
-                    }
-                    let spec =
-                        tc.kubectl(&["delete", "lease", &ex.lease_name(), "--ignore-not-found"]);
-                    act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
-                    if delete_data {
-                        let spec = tc.kubectl(&[
-                            "delete",
-                            "pvc",
-                            "--ignore-not-found",
-                            "-l",
-                            "app.kubernetes.io/instance in (ferrum-postgres,ferrum-nexus)",
-                        ]);
-                        act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
-                        if l.create_namespace {
-                            let spec = CommandSpec::new("kubectl", {
-                                let mut a = vec!["--context".to_string(), l.context.clone()];
-                                if let Some(k) = &l.kubeconfig {
-                                    a.extend(["--kubeconfig".to_string(), k.clone()]);
-                                }
-                                a.extend([
-                                    "delete".to_string(),
-                                    "namespace".into(),
-                                    l.namespace.clone(),
-                                    "--ignore-not-found".into(),
-                                    "-l".into(),
-                                    "bastion.ferrumedge.com/ownership=managed".into(),
-                                ]);
-                                a
-                            })
-                            .timeout(tc.timeout);
-                            act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
-                        }
-                    }
+                    destroy_kubernetes(&mut a, tc, l, delete_data);
                 }
             }
             // Instances created by the blueprint go with `tofu destroy` below.
             TargetType::Vm if render::vm::blueprint_installed(t) => {}
             TargetType::Vm => {
                 if !tc.dir.join(render::vm::REMOVE_PLAYBOOK).is_file() {
-                    act(
+                    a.act(
                         &t.name,
                         "ansible-playbook playbooks/remove.yml".into(),
                         Err(BastionError::missing(
@@ -1578,30 +1705,17 @@ pub fn destroy_targets(
                     if allow_protected {
                         extra.push(("bastion_remove_protected", "true"));
                     }
-                    let spec = tc.ansible_with(ex.ctx, render::vm::REMOVE_PLAYBOOK, &extra);
-                    act(&t.name, spec.display(), ex.run(&spec).map(|_| ()));
+                    a.run(
+                        &t.name,
+                        &tc.ansible_with(ex.ctx, render::vm::REMOVE_PLAYBOOK, &extra),
+                    );
                 }
             }
         }
-        if t.managed_infra().is_some() {
-            let plan = tc.tofu(&[
-                "plan",
-                "-destroy",
-                "-input=false",
-                "-out=bastion-destroy.tfplan",
-            ]);
-            let apply = tc.tofu(&["apply", "-input=false", "bastion-destroy.tfplan"]);
-            if let (Some(pl), Some(ap)) = (plan, apply) {
-                let init = tc.tofu(&["init", "-input=false"]);
-                let r = init
-                    .map(|i| ex.run(&i).map(|_| ()))
-                    .unwrap_or(Ok(()))
-                    .and_then(|_| ex.run(&pl).map(|_| ()))
-                    .and_then(|_| ex.run(&ap).map(|_| ()));
-                act(&t.name, format!("{}; {}", pl.display(), ap.display()), r);
-            }
+        if let Some(infra) = t.managed_infra() {
+            destroy_infrastructure(&mut a, tc, infra);
         } else if let Some(i) = &t.infrastructure {
-            act(
+            a.act(
                 &t.name,
                 format!(
                     "infrastructure ({}) has ownership existing: not touched",
@@ -1611,7 +1725,331 @@ pub fn destroy_targets(
             );
         }
     }
-    actions
+    a.list
+}
+
+/// `tofu plan -destroy` + `apply` of a target's managed infrastructure. Without a remote
+/// backend and without a local state file, a target whose provision succeeded according to
+/// the history fails instead of "destroying" nothing (threat model T11).
+fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model::Infrastructure) {
+    let ex = a.ex;
+    let t = &tc.target;
+    let plan = tc.tofu(&[
+        "plan",
+        "-destroy",
+        "-input=false",
+        "-out=bastion-destroy.tfplan",
+    ]);
+    let apply = tc.tofu(&["apply", "-input=false", "bastion-destroy.tfplan"]);
+    let (Some(pl), Some(ap), Some(dir)) = (plan, apply, tc.infra_dir()) else {
+        return;
+    };
+    let action = format!("{}; {}", pl.display(), ap.display());
+    if !render::infra::remote_backend(infra) {
+        let state_file = dir.join(render::infra::local_state_path(infra));
+        if !state_file.is_file() {
+            match state::infra_applied(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), &t.name) {
+                Ok(false) => {}
+                Ok(true) => {
+                    a.act(
+                        &t.name,
+                        action,
+                        Err(BastionError::failure(
+                            "BST-6301",
+                            format!(
+                                "no state found ({} does not exist and infrastructure.backend is not remote), but the history records a succeeded provision of {}: resources may still exist",
+                                state_file.display(),
+                                t.name
+                            ),
+                        )),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    a.act(&t.name, action, Err(e));
+                    return;
+                }
+            }
+        }
+    }
+    let init = tc.tofu(&["init", "-input=false"]);
+    let r = init
+        .map(|i| ex.run(&i).map(|_| ()))
+        .unwrap_or(Ok(()))
+        .and_then(|_| ex.run(&pl).map(|_| ()))
+        .and_then(|_| ex.run(&ap).map(|_| ()));
+    a.act(&t.name, action, r);
+}
+
+/// Kubernetes destroy: only objects that carry this stack environment's ownership labels
+/// (Helm releases listed by `--selector`, Secrets, the ConfigMap and a namespace Bastion
+/// created) are removed; anything else is reported `skipped` and left in place. The destroy
+/// holds the coordination Lease like a deployment (BST-5002 when another run holds it), renews
+/// it before each change and releases it at the end (a deleted namespace takes it along).
+fn destroy_kubernetes(
+    a: &mut Actions,
+    tc: &TargetCtx,
+    l: &render::kubernetes::Layout,
+    delete_data: bool,
+) {
+    let ex = a.ex;
+    let name = tc.target.name.as_str();
+    let ns = l.namespace.as_str();
+    let lease = format!("Lease {ns}/{}", ex.lease_name());
+    let absent = |a: &mut Actions| {
+        a.skip(
+            name,
+            format!("namespace {ns}"),
+            "does not exist: nothing to remove".into(),
+        )
+    };
+    // No namespace: nothing to lock or remove. (A failed read is not taken as absence; the
+    // Lease step below then decides.)
+    if let Ok(exec::LiveOwner::Absent) = ex.live_owner(tc, "namespace", ns) {
+        absent(a);
+        return;
+    }
+    if let Err(e) = ex.k8s_lease(tc) {
+        // A namespace that cannot be read (RBAC) and turns out not to exist.
+        if e.message
+            .contains(&format!("namespaces \"{ns}\" not found"))
+        {
+            absent(a);
+            return;
+        }
+        let e = if e.code == "BST-5002" {
+            e.with_hint("wait for that run to finish; destroy never takes over a live Lease")
+        } else {
+            e
+        };
+        a.act(name, format!("lock {lease}: nothing was removed"), Err(e));
+        // The create may have succeeded server-side: release it if this run holds it.
+        let _ = ex.k8s_release_lease(tc);
+        return;
+    }
+    if !destroy_kubernetes_locked(a, tc, l, delete_data)
+        && let Err(e) = ex.k8s_release_lease(tc)
+    {
+        a.act(name, format!("release {lease}"), Err(e));
+    }
+}
+
+/// Renew the Lease before a change; false (recorded as a failed action) when it was lost.
+fn renew_lease(a: &mut Actions, tc: &TargetCtx) -> bool {
+    match a.ex.k8s_renew_lease(tc) {
+        Ok(()) => true,
+        Err(e) => {
+            a.act(
+                &tc.target.name,
+                format!(
+                    "renew Lease {}: nothing more was removed",
+                    a.ex.lease_name()
+                ),
+                Err(e),
+            );
+            false
+        }
+    }
+}
+
+/// The removals of [`destroy_kubernetes`] while the Lease is held. Returns whether the
+/// namespace (and the Lease with it) was deleted.
+fn destroy_kubernetes_locked(
+    a: &mut Actions,
+    tc: &TargetCtx,
+    l: &render::kubernetes::Layout,
+    delete_data: bool,
+) -> bool {
+    let ex = a.ex;
+    let name = tc.target.name.as_str();
+    // Objects this destroy left in place (not Bastion's, or ownership unreadable): deleting the
+    // namespace would delete them.
+    let mut kept: Vec<String> = Vec::new();
+    let rel_names: Vec<&str> = l.releases.iter().map(|r| r.name.as_str()).collect();
+    if !rel_names.is_empty() {
+        let filter = exec::exact_filter(&rel_names);
+        let listed = ex
+            .helm_releases(tc, &filter, true)
+            .and_then(|owned| Ok((owned, ex.helm_releases(tc, &filter, false)?)));
+        let (owned, present) = match listed {
+            Ok(x) => x,
+            // Release ownership unknown: remove nothing at all (not even Secrets, which
+            // installed releases still use).
+            Err(e) => {
+                a.act(
+                    name,
+                    format!(
+                        "helm list --selector {} (release ownership): nothing was removed",
+                        tc.owner_selector
+                    ),
+                    Err(e),
+                );
+                return false;
+            }
+        };
+        for r in l.releases.iter().rev() {
+            if owned.contains(&r.name) {
+                if !renew_lease(a, tc) {
+                    return false;
+                }
+                let spec = tc.helm(&[
+                    "uninstall",
+                    &r.name,
+                    "--ignore-not-found",
+                    "--wait",
+                    "--timeout",
+                    &format!("{}s", tc.timeout.as_secs()),
+                ]);
+                a.run(name, &spec);
+            } else if present.contains(&r.name) {
+                a.skip(
+                    name,
+                    format!("helm release {}", r.name),
+                    format!(
+                        "not installed by Bastion for this stack environment (no release labels {}): left in place",
+                        tc.owner_selector
+                    ),
+                );
+                kept.push(format!("helm release {}", r.name));
+            }
+        }
+        // PersistentVolumeClaims only of data-bearing releases Bastion owns.
+        let data: Vec<&str> = l
+            .releases
+            .iter()
+            .filter(|r| matches!(r.product, "postgres" | "nexus"))
+            .filter(|r| owned.contains(&r.name))
+            .map(|r| r.name.as_str())
+            .collect();
+        if delete_data && !data.is_empty() {
+            if !renew_lease(a, tc) {
+                return false;
+            }
+            let selector = format!("app.kubernetes.io/instance in ({})", data.join(","));
+            a.run(
+                name,
+                &tc.kubectl(&["delete", "pvc", "--ignore-not-found", "-l", &selector]),
+            );
+        }
+    }
+    let mut objects: Vec<(&str, String)> = exec::managed_secret_names(l)
+        .into_iter()
+        .map(|n| ("secret", n))
+        .collect();
+    if l.config_file.is_some() {
+        objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
+    }
+    let mut owned_by_kind: Vec<(&str, Vec<String>)> = Vec::new();
+    for (kind, obj) in objects {
+        match ex.live_owner(tc, kind, &obj) {
+            Ok(exec::LiveOwner::Ours) => match owned_by_kind.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, v)) => v.push(obj),
+                None => owned_by_kind.push((kind, vec![obj])),
+            },
+            Ok(exec::LiveOwner::Absent) => {}
+            Ok(exec::LiveOwner::Foreign(d)) => {
+                a.skip(
+                    name,
+                    format!("{kind} {obj}"),
+                    format!(
+                        "not created by Bastion for this stack environment ({d}): left in place"
+                    ),
+                );
+                kept.push(format!("{kind} {obj}"));
+            }
+            Err(e) => {
+                a.act(name, format!("{kind} {obj} (ownership)"), Err(e));
+                kept.push(format!("{kind} {obj} (ownership unreadable)"));
+            }
+        }
+    }
+    for (kind, objs) in &owned_by_kind {
+        if !renew_lease(a, tc) {
+            return false;
+        }
+        let mut args: Vec<&str> = vec!["delete", kind, "--ignore-not-found"];
+        args.extend(objs.iter().map(String::as_str));
+        a.run(name, &tc.kubectl(&args));
+    }
+    if delete_data && l.create_namespace {
+        return destroy_namespace(a, tc, &l.namespace, &kept);
+    }
+    false
+}
+
+/// At most `n` entries of `items`, then how many more.
+fn first_of(items: &[String], n: usize) -> String {
+    let mut s = items.iter().take(n).cloned().collect::<Vec<_>>().join(", ");
+    if items.len() > n {
+        s.push_str(&format!(" and {} more", items.len() - n));
+    }
+    s
+}
+
+/// Delete the namespace Bastion created (`destroy --delete-data`), only when it carries this
+/// stack environment's ownership labels, this destroy left nothing of another owner in it
+/// (`kept`), and a fresh listing finds no object without those labels; a listing that fails or
+/// cannot be parsed keeps it (fail closed). Returns whether it was deleted.
+fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String]) -> bool {
+    let ex = a.ex;
+    let name = tc.target.name.as_str();
+    let action = format!("namespace {ns}");
+    if !kept.is_empty() {
+        a.skip(
+            name,
+            action,
+            format!(
+                "left in place: it holds objects this destroy did not remove ({}), which deleting it would delete",
+                first_of(kept, 10)
+            ),
+        );
+        return false;
+    }
+    match ex.live_owner(tc, "namespace", ns) {
+        Ok(exec::LiveOwner::Ours) => {}
+        Ok(exec::LiveOwner::Absent) => return true,
+        Ok(exec::LiveOwner::Foreign(d)) => {
+            a.skip(
+                name,
+                action,
+                format!("not created by Bastion for this stack environment ({d}): left in place"),
+            );
+            return false;
+        }
+        Err(e) => {
+            a.act(name, format!("{action} (ownership)"), Err(e));
+            return false;
+        }
+    }
+    match ex.foreign_objects(tc) {
+        Err(e) => {
+            a.act(
+                name,
+                format!("{action}: left in place, its remaining objects could not be listed"),
+                Err(e),
+            );
+            return false;
+        }
+        Ok(left) if !left.is_empty() => {
+            a.skip(
+                name,
+                action,
+                format!(
+                    "left in place: it still holds objects without this stack environment's ownership labels ({}), which deleting it would delete",
+                    first_of(&left, 10)
+                ),
+            );
+            return false;
+        }
+        Ok(_) => {}
+    }
+    if !renew_lease(a, tc) {
+        return false;
+    }
+    a.run(
+        name,
+        &tc.kubectl(&["delete", "namespace", ns, "--ignore-not-found"]),
+    )
 }
 
 // --- doctor / inventory / catalog / history ----------------------------------------------
@@ -1911,7 +2349,7 @@ fn cmd_catalog(section: CatalogSection) -> Result<Report> {
         }
     }
     if all || section == CatalogSection::Profiles {
-        body["profiles"] = json!(c.profiles.values().map(|p| json!({"id": p.metadata.id, "title": p.metadata.title, "status": p.metadata.status, "supportedTargets": p.spec.supported_targets, "products": p.spec.products, "summary": p.spec.summary})).collect::<Vec<_>>());
+        body["profiles"] = json!(c.profiles.values().map(|p| json!({"id": p.metadata.id, "title": p.metadata.title, "status": p.metadata.status, "supportedTargets": p.spec.supported_targets, "products": p.spec.products, "summary": p.spec.summary, "evidence": p.spec.evidence})).collect::<Vec<_>>());
         for p in c.profiles.values() {
             human.push_str(&format!(
                 "profile {:<22} {:<13} targets {}\n",
@@ -2048,10 +2486,12 @@ fn cmd_build_nexus(
         "building Nexus {} from commit {} as {tag} (this can take several minutes)",
         pv.version, pv.commit
     ));
+    // No terminal (own process group): git must fail instead of prompting for credentials.
     let spec = CommandSpec::new(
         "bash",
         std::iter::once(path.display().to_string()).chain(args),
     )
+    .env("GIT_TERMINAL_PROMPT", "0")
     .timeout(Duration::from_secs(s.g().timeout.max(3600)));
     let res = s.runner.run(&spec);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2061,6 +2501,9 @@ fn cmd_build_nexus(
             "bash is required to run scripts/build-nexus-image.sh",
         ),
         crate::runner::RunError::Io(m) => BastionError::failure("BST-6132", m),
+        e @ crate::runner::RunError::Interrupted(_) => {
+            BastionError::failure("BST-6005", e.to_string())
+        }
     })?;
     if !out.success() {
         let exit = if out.status == Some(6) {

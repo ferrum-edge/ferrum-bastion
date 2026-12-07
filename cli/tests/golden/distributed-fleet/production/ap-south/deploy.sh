@@ -13,7 +13,13 @@ helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
 # Server-side apply only: client-side apply copies objects into an annotation.
 apply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts "$@"; }
+# Never take over a namespace this stack environment did not create.
+owner=$(kubectl get namespace "$NAMESPACE" --ignore-not-found -o 'jsonpath={.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}')
+if [ -n "$owner" ] && [ "$owner" != global-edge/production/managed ]; then
+  echo "namespace $NAMESPACE exists and was not created for global-edge/production; set kubernetes.createNamespace: false" >&2
+  exit 1
+fi
 apply -f manifests/namespace.yaml
 apply -f manifests/external-secrets.yaml
-helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --wait --timeout "$HELM_TIMEOUT"
-helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
+helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"

@@ -162,6 +162,27 @@ pub fn k8s_labels(eff: &Effective) -> Value {
     })
 }
 
+/// The ownership labels as a selector (`key=value,...`), for `kubectl -l`, `helm --labels` and
+/// `helm list --selector`.
+pub fn owner_selector(eff: &Effective) -> String {
+    k8s_labels(eff)
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
+/// Whether live `labels` carry this stack environment's ownership labels (all three).
+pub fn owns(eff: &Effective, labels: &Value) -> bool {
+    k8s_labels(eff)
+        .as_object()
+        .is_some_and(|want| want.iter().all(|(k, v)| labels.get(k) == Some(v)))
+}
+
 /// Cloud labels/tags (render contract section 7) merged over `metadata.labels`.
 pub fn cloud_labels(eff: &Effective) -> BTreeMap<String, String> {
     let mut m = eff.metadata.labels.clone();

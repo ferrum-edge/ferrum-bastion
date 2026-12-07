@@ -8,7 +8,7 @@
 use super::{Context, RenderedFile, cloud_labels, copy_bundle};
 use crate::embedded;
 use crate::error::{BastionError, Diagnostic, Result};
-use crate::model::{Infrastructure, Target};
+use crate::model::{EdgeMode, Effective, Infrastructure, Role, Target};
 use crate::util::pretty_json;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -28,12 +28,75 @@ pub const COMMON_VARIABLES: &[&str] = &[
     "enable_http3",
 ];
 
+/// Blueprint variable that carries Edge's file-mode resources document (its content).
+pub const RESOURCES_VARIABLE: &str = "resources_yaml";
+
+/// Blueprints that install Edge on the instances they create, with the name of their Edge mode
+/// variable (`terraform/blueprints/<blueprint>/variables.tf`).
+const EDGE_MODE_VARIABLES: &[(&str, &str)] = &[
+    ("aws-vm-fleet", "edge_mode"),
+    ("azure-vmss-fleet", "mode"),
+    ("gcp-mig-fleet", "mode"),
+];
+
+/// What Bastion derives from `products.edge` for a target whose infrastructure blueprint
+/// installs Edge (contract section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeBinding {
+    /// The blueprint's Edge mode variable (`edge_mode` or `mode`).
+    pub mode_variable: &'static str,
+    /// Its value for `products.edge.mode`: `file` and `database` as they are, `cp-dp` as `dp`
+    /// on a data-plane target. `None`: the blueprint cannot run this target's role (a cp-dp
+    /// control plane), which validation rejects (BST-3021).
+    pub mode: Option<&'static str>,
+    /// Edge runs in file mode: `resources_yaml` is the content of `products.edge.configFile`.
+    pub resources: bool,
+}
+
+/// The Edge variables Bastion sets for `t`, when its blueprint installs Edge.
+pub fn edge_binding(eff: &Effective, t: &Target) -> Option<EdgeBinding> {
+    if !eff.edge_enabled() || !crate::render::vm::blueprint_installed(t) {
+        return None;
+    }
+    let bp = t.managed_infra()?.blueprint.as_deref()?;
+    let (_, mode_variable) = EDGE_MODE_VARIABLES.iter().find(|(b, _)| *b == bp)?;
+    let mode = eff.products.edge.mode();
+    Some(EdgeBinding {
+        mode_variable,
+        mode: match mode {
+            EdgeMode::File => Some("file"),
+            EdgeMode::Database => Some("database"),
+            EdgeMode::CpDp => (t.role() == Role::DataPlane).then_some("dp"),
+        },
+        resources: mode == EdgeMode::File,
+    })
+}
+
 /// Working directory of a target's infrastructure, relative to the target render directory.
 pub fn workdir(infra: &Infrastructure) -> Option<String> {
     infra
         .blueprint
         .as_ref()
         .map(|b| format!("infrastructure/blueprints/{b}"))
+}
+
+/// Whether the infrastructure state lives in a remote backend (s3, azurerm, gcs), as opposed
+/// to a local state file in the render directory (threat model T11).
+pub fn remote_backend(infra: &Infrastructure) -> bool {
+    infra.backend.as_ref().is_some_and(|b| b.kind != "local")
+}
+
+/// Local state file relative to the working directory: `backend.config.path` of a `local`
+/// backend, else `terraform.tfstate`.
+pub fn local_state_path(infra: &Infrastructure) -> String {
+    infra
+        .backend
+        .as_ref()
+        .filter(|b| b.kind == "local")
+        .and_then(|b| b.config.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or("terraform.tfstate")
+        .to_string()
 }
 
 pub fn common_variables(ctx: &Context, t: &Target) -> Result<Map<String, Value>> {
@@ -146,6 +209,33 @@ pub fn render(
             }
         }
     }
+    // Edge installed by the blueprint: its mode and resources document come from
+    // products.edge (validation rejects a conflicting variable, BST-3019 / BST-3021).
+    if let Some(b) = edge_binding(ctx.eff, t) {
+        let mode = b.mode.ok_or_else(|| {
+            BastionError::usage(
+                "BST-3021",
+                format!(
+                    "target {}: blueprint {bp} cannot run Edge {} on a {} target",
+                    t.name,
+                    ctx.eff.products.edge.mode().as_str(),
+                    t.role().as_str()
+                ),
+            )
+        })?;
+        vars.insert(b.mode_variable.into(), json!(mode));
+        if b.resources {
+            let path = ctx.edge_config_path().ok_or_else(|| {
+                BastionError::usage(
+                    "BST-3001",
+                    "Edge file mode needs products.edge.configFile (the resources document)",
+                )
+            })?;
+            let doc =
+                std::fs::read_to_string(&path).map_err(|e| BastionError::io(path.display(), e))?;
+            vars.insert(RESOURCES_VARIABLE.into(), json!(doc));
+        }
+    }
     files.push(RenderedFile::generated(
         format!("{wd}/{TFVARS}"),
         pretty_json(&Value::Object(vars)),
@@ -157,8 +247,16 @@ pub fn render(
     }
     let tool = infra.tool();
     let section = format!(
-        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{backend}. Every resource is tagged\n`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
+        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Every resource is tagged\n`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
         provider = infra.provider,
+        edge = match edge_binding(ctx.eff, t) {
+            Some(b) if b.resources => format!(
+                ", plus `{}` and `{RESOURCES_VARIABLE}` (the content of `products.edge.configFile`) from `products.edge`",
+                b.mode_variable
+            ),
+            Some(b) => format!(", plus `{}` from `products.edge.mode`", b.mode_variable),
+            None => String::new(),
+        },
         backend = if infra.backend.is_some() {
             "; `backend.tf` holds the declared state backend"
         } else {
@@ -171,6 +269,20 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_variables_exist_in_the_blueprints() {
+        for (bp, mode) in EDGE_MODE_VARIABLES {
+            let path = format!("terraform/blueprints/{bp}/variables.tf");
+            let text = embedded::text(&path).unwrap_or_default();
+            for var in [*mode, RESOURCES_VARIABLE] {
+                assert!(
+                    text.contains(&format!("variable \"{var}\"")),
+                    "{path} does not declare {var}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn backend_hcl_is_stable() {

@@ -9,8 +9,10 @@
 #   ferrum-bastion verify --env staging
 #   ferrum-bastion destroy --env staging --confirm staging
 #
-# Edge settings for these instances are blueprint variables; secrets are Secrets Manager
-# references (edge_secret_env / secret_arns), never values.
+# Bastion passes products.edge to the blueprint: edge_mode from products.edge.mode and
+# resources_yaml from the content of products.edge.configFile (gateway/resources.yaml), so do
+# not set those two variables. Other Edge settings for these instances are blueprint variables;
+# secrets are Secrets Manager references (edge_secret_env / secret_arns), never values.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:
@@ -52,7 +54,6 @@ spec:
               min_size: 2
               max_size: 4
               desired_capacity: 2
-              edge_mode: file
               edge_env: {FERRUM_LOG_LEVEL: info}
               edge_secret_env:
                 FERRUM_ADMIN_JWT_SECRET_AWS: arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf

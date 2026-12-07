@@ -32,6 +32,9 @@ const SKIP_NAMES: &[&str] = &[
     ".terraform",
     "__pycache__",
     "node_modules",
+    // Provider lock files written by a local `tofu init` (e.g. `make lint`); none is tracked, so
+    // embedding one would make the binary depend on the state of the working tree.
+    ".terraform.lock.hcl",
     ".terraform.lock.hcl.bak",
 ];
 

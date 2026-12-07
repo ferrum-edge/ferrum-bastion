@@ -22,6 +22,7 @@ pub enum StepKind {
     InfraApply,
     ComposeSecrets,
     ComposeUp,
+    K8sPreflight,
     K8sNamespace,
     K8sLease,
     K8sSecrets,
@@ -62,14 +63,17 @@ impl Step {
 #[derive(Debug, Clone)]
 pub struct TargetCtx {
     pub target: Target,
-    /// Render directory of the target (`<state>/deployed/<stack>-<env>/<target>`).
+    /// Render directory of the target (`<state>/deployed/<stack>/<env>/<target>`).
     pub dir: PathBuf,
     /// Compose invocation prefix (`docker compose` or `docker-compose`).
     pub compose: Vec<String>,
     pub layout: Option<Layout>,
     pub timeout: Duration,
-    /// Compose project name (`<stack>-<env>` unless `compose.projectName`), passed explicitly.
+    /// Compose project name (`<stack>_<env>` unless `compose.projectName`), passed explicitly.
     pub project: Option<String>,
+    /// Ownership labels as a selector (`bastion.ferrumedge.com/stack=...,...`): Helm release
+    /// labels and the selector that proves a release was installed by Bastion.
+    pub owner_selector: String,
 }
 
 impl TargetCtx {
@@ -125,6 +129,8 @@ impl TargetCtx {
         argv.extend([
             "--values".to_string(),
             self.dir.join(&rel.values).display().to_string(),
+            "--labels".into(),
+            self.owner_selector.clone(),
             "--wait".into(),
             "--timeout".into(),
             format!("{}s", self.timeout.as_secs()),
@@ -198,13 +204,28 @@ impl TargetCtx {
     }
 
     /// `ansible-playbook` with explicit `-e key=value` extra variables (never secrets).
+    ///
+    /// Tools run in their own process group, without a terminal: an ssh prompt (an unknown host
+    /// key, a key passphrase) would stop ssh (SIGTTIN) until the timeout. `BatchMode=yes` makes
+    /// ssh fail at once instead (host keys are still checked). It goes in `--ssh-extra-args`,
+    /// not `--ssh-common-args`: command-line options rank below inventory variables in Ansible,
+    /// so an inventory `ansible_ssh_common_args` (a ProxyJump, for example) would replace
+    /// `--ssh-common-args` entirely and drop BatchMode; extra args are a separate option and
+    /// apply together with it. `ANSIBLE_SSH_EXTRA_ARGS` from the environment, which the
+    /// command-line option replaces, is kept in front.
     pub fn ansible_with(
         &self,
         ctx: &Context,
         playbook: &str,
         extra_vars: &[(&str, &str)],
     ) -> CommandSpec {
-        let mut argv = vec!["-i".to_string(), self.inventory(ctx), playbook.to_string()];
+        let user_extra = std::env::var("ANSIBLE_SSH_EXTRA_ARGS").unwrap_or_default();
+        let mut argv = vec![
+            "-i".to_string(),
+            self.inventory(ctx),
+            format!("--ssh-extra-args={}", ssh_batch_args(&user_extra)),
+            playbook.to_string(),
+        ];
         for (k, v) in extra_vars {
             argv.push("-e".into());
             argv.push(format!("{k}={v}"));
@@ -237,6 +258,17 @@ impl TargetCtx {
                 .env("TF_WORKSPACE", "default")
                 .timeout(self.timeout.max(Duration::from_secs(1800))),
         )
+    }
+}
+
+/// ssh options for Ansible: `extra` (the operator's `ANSIBLE_SSH_EXTRA_ARGS`), then
+/// `-o BatchMode=yes` (ssh uses the first value of an option, so an explicit choice there wins).
+pub fn ssh_batch_args(extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() {
+        "-o BatchMode=yes".to_string()
+    } else {
+        format!("{extra} -o BatchMode=yes")
     }
 }
 
@@ -323,13 +355,39 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
         }
         TargetType::Kubernetes => {
             if let Some(l) = &tc.layout {
+                v.push(step(
+                    t,
+                    "preflight",
+                    "check-ownership",
+                    "kubectl",
+                    format!(
+                        "read-only, before any change: the ownership labels of {}the Helm releases ({}), every Secret Bastion manages{}; one that exists without this stack environment's ownership labels refuses the deployment (BST-5301/5302/5303/5304)",
+                        if l.create_namespace {
+                            format!("namespace {}, ", l.namespace)
+                        } else {
+                            String::new()
+                        },
+                        tc.helm(&["list", "--output", "json"]).display(),
+                        if l.config_file.is_some() {
+                            format!(" and ConfigMap {}", kubernetes::CONFIG_MAP)
+                        } else {
+                            String::new()
+                        },
+                    ),
+                    StepKind::K8sPreflight,
+                ));
                 if l.create_namespace {
                     v.push(step(
                         t,
                         "namespace",
                         "apply",
                         "kubectl",
-                        tc.kubectl_apply(&["manifests/namespace.yaml"]).display(),
+                        format!(
+                            "{} when absent, {} only when it carries this stack environment's ownership labels (never another namespace)",
+                            tc.kubectl(&["create", "-f", "manifests/namespace.yaml"])
+                                .display(),
+                            tc.kubectl_apply(&["manifests/namespace.yaml"]).display()
+                        ),
                         StepKind::K8sNamespace,
                     ));
                 }
@@ -339,10 +397,10 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                     "lock",
                     "kubectl",
                     format!(
-                        "{} (Lease bastion-{}-{})",
-                        tc.kubectl_apply(&["-"]).display(),
-                        eff.stack(),
-                        eff.env.name
+                        "{} or, for an expired Lease, {} with its resourceVersion (Lease {})",
+                        tc.kubectl(&["create", "-f", "-"]).display(),
+                        tc.kubectl(&["replace", "-f", "-"]).display(),
+                        crate::exec::lease_name(eff.stack(), &eff.env.name)
                     ),
                     StepKind::K8sLease,
                 ));
@@ -360,7 +418,7 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                         "create-secrets",
                         "kubectl",
                         format!(
-                            "{} (generated-only Secrets, if absent) or {} (Secrets {}; values via stdin)",
+                            "{} (absent Secrets) or {} (Secrets Bastion owns, fed from references); Secrets {}; values via stdin; a same-named Secret without the ownership labels is refused",
                             tc.kubectl(&["create", "-f", "-"]).display(),
                             tc.kubectl_apply(&["-"]).display(),
                             names.join(", ")
@@ -635,5 +693,6 @@ pub fn target_ctx(
         layout,
         timeout,
         project,
+        owner_selector: render::owner_selector(ctx.eff),
     })
 }

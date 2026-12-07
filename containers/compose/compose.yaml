@@ -16,7 +16,7 @@
 # production layout add compose.production.yaml (TLS-terminating nginx + oauth2-proxy).
 # HTTP/3: add compose.http3.yaml (publishes UDP on the HTTPS port; see README.md).
 
-name: ${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME (<stack>-<environment>) in bastion.env}
+name: ${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME (<stack>_<environment>) in bastion.env}
 
 x-bastion-labels: &bastion-labels
   com.ferrumedge.bastion.stack: ${BASTION_STACK:?set BASTION_STACK in bastion.env}

@@ -2,7 +2,7 @@
 //! promotion), deployment lock, bounded-concurrency waves, resumable runs and history.
 
 use crate::error::{BastionError, Exit, Result};
-use crate::exec::Executor;
+use crate::exec::{Executor, StepOutcome};
 use crate::model::{MaintenanceWindow, TargetType};
 use crate::plan::{Step, StepKind, TargetCtx};
 use crate::state::{RunRecord, StateDir, StepRecord, StepStatus};
@@ -169,10 +169,13 @@ pub fn execute(
         .filter(|s| s.status == StepStatus::Succeeded)
         .count();
     let failed = run.steps.iter().any(|s| s.status == StepStatus::Failed);
+    // A skipped step is a verification in which no check passed: the target was deployed but
+    // not verified, so the run is never `succeeded` (partial when nothing failed).
+    let skipped = run.steps.iter().any(|s| s.status == StepStatus::Skipped);
     let targets_ok = targets_succeeded(&run);
     let (status, exit) = if ok == total {
         ("succeeded", Exit::Success)
-    } else if targets_ok > 0 {
+    } else if targets_ok > 0 || (skipped && !failed) {
         ("partial", Exit::Partial)
     } else if failed {
         ("failed", Exit::Failure)
@@ -221,6 +224,10 @@ fn run_target(
     let Some(tc) = tcs.iter().find(|t| t.target.name == name) else {
         return false;
     };
+    let k8s = tc.target.kind == TargetType::Kubernetes;
+    // The Lease step was attempted (its `kubectl create` may have succeeded server-side even
+    // when the step failed or was interrupted) / it succeeded (later steps renew it first).
+    let mut lease_attempted = false;
     let mut lease_held = false;
     let mut ok = true;
     for s in steps.iter().filter(|s| s.target == name) {
@@ -230,9 +237,9 @@ fn run_target(
                 .step_mut(&s.id)
                 .is_some_and(|r| r.status == StepStatus::Succeeded)
             {
-                if s.kind == StepKind::K8sLease {
+                if matches!(s.kind, StepKind::K8sLease | StepKind::K8sPreflight) {
                     drop(run);
-                    // a resumed run re-acquires the cluster lock
+                    // a resumed run re-checks ownership and re-acquires the cluster lock
                 } else {
                     continue;
                 }
@@ -248,7 +255,16 @@ fn run_target(
             let _ = run.save(state);
         }
         (exec.log)(&format!("[{}] {} ...", s.id, s.action));
-        let res = exec.run_step(tc, s);
+        if s.kind == StepKind::K8sLease {
+            lease_attempted = true;
+        }
+        // Another run may have taken an expired Lease while this one worked: re-check and renew
+        // it before every later step, and stop (BST-5002) once it is lost.
+        let res = if lease_held && k8s {
+            exec.k8s_renew_lease(tc).and_then(|()| exec.run_step(tc, s))
+        } else {
+            exec.run_step(tc, s)
+        };
         if s.kind == StepKind::K8sLease && res.is_ok() {
             lease_held = true;
         }
@@ -256,15 +272,21 @@ fn run_target(
         if let Some(r) = run.step_mut(&s.id) {
             r.finished_at = Some(Utc::now().rfc3339());
             match &res {
-                Ok(m) => {
+                Ok(StepOutcome::Done(m)) => {
                     r.status = StepStatus::Succeeded;
+                    r.message = Some(exec.redactor.redact(m));
+                    r.code = None;
+                    r.exit = None;
+                }
+                Ok(StepOutcome::Skipped(m)) => {
+                    r.status = StepStatus::Skipped;
                     r.message = Some(exec.redactor.redact(m));
                     r.code = None;
                     r.exit = None;
                 }
                 Err(e) => {
                     r.status = StepStatus::Failed;
-                    r.message = Some(exec.redactor.redact(&e.to_string()));
+                    r.message = Some(exec.redactor.redact(&step_error(e)));
                     r.code = Some(e.code.clone());
                     r.exit = Some(e.exit);
                 }
@@ -273,22 +295,40 @@ fn run_target(
         let _ = run.save(state);
         drop(run);
         match res {
-            Ok(m) => (exec.log)(&format!("[{}] ok: {}", s.id, exec.redactor.redact(&m))),
+            Ok(StepOutcome::Done(m)) => {
+                (exec.log)(&format!("[{}] ok: {}", s.id, exec.redactor.redact(&m)))
+            }
+            // Not verified: reported, and the target does not count as succeeded (with
+            // `rollout.haltOnFailure`, later waves do not start).
+            Ok(StepOutcome::Skipped(m)) => {
+                (exec.log)(&format!("[{}] SKIPPED: {}", s.id, exec.redactor.redact(&m)));
+                ok = false;
+            }
             Err(e) => {
                 (exec.log)(&format!(
                     "[{}] FAILED: {}",
                     s.id,
-                    exec.redactor.redact(&e.to_string())
+                    exec.redactor.redact(&step_error(&e))
                 ));
                 ok = false;
                 break;
             }
         }
     }
-    if lease_held && tc.target.kind == TargetType::Kubernetes {
-        exec.k8s_release_lease(tc);
+    // Holder-checked: a Lease this run never got, or lost, is left in place.
+    if lease_attempted && k8s {
+        let _ = exec.k8s_release_lease(tc);
     }
     ok
+}
+
+/// A failed step's message: the error and, when it has one, its hint (the step record has no
+/// separate hint field).
+fn step_error(e: &crate::error::BastionError) -> String {
+    match &e.hint {
+        Some(h) => format!("{e} (hint: {h})"),
+        None => e.to_string(),
+    }
 }
 
 #[cfg(test)]

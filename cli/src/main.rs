@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    ferrum_bastion::runner::install_interrupt_handler();
     let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
     let interactive = !cli.global.non_interactive && !ci && std::io::stdin().is_terminal();
     let prompt = |question: &str| -> Option<String> {

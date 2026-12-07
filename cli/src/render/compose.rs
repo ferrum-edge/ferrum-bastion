@@ -9,11 +9,14 @@ use std::path::PathBuf;
 pub const BUNDLE: &str = "containers/compose";
 pub const ENV_FILE: &str = "bastion.env";
 
+/// Compose project name: `compose.projectName` (a DNS label) or `<stack>_<env>`. Stack and
+/// environment are DNS labels (no `_`), so distinct pairs never share a project, and a default
+/// name never equals an explicit one.
 pub fn project_name(eff: &Effective, t: &Target) -> String {
     t.compose
         .as_ref()
         .and_then(|c| c.project_name.clone())
-        .unwrap_or_else(|| format!("{}-{}", eff.stack(), eff.env.name))
+        .unwrap_or_else(|| format!("{}_{}", eff.stack(), eff.env.name))
 }
 
 fn uses_managed_postgres(eff: &Effective) -> bool {

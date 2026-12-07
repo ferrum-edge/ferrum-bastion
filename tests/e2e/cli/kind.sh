@@ -102,6 +102,8 @@ finish() {
       echo "| Node image | \`$KIND_NODE_IMAGE\` |"
       echo "| Helm | $(helm version --short 2>/dev/null) |"
       echo "| ferrum-bastion | $("$bin" --version 2>/dev/null) |"
+      echo "| Bastion commit | $(source_commit) |"
+      echo "| Suite / lock digest | ${lock_digest:-not reached} |"
       echo "| Nexus image | \`${NEXUS_REPO:-?}@${NEXUS_DIGEST:-?}\` (built from the catalog-pinned commit) |"
       echo
       echo "| # | Scenario | Result | Wall clock (s) | Checks |"
@@ -127,6 +129,13 @@ run() {
   fi
 }
 json_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {"d": d}))' "$@"; }
+# The commit the binary was built from, marked "+local changes" when the working tree differs.
+source_commit() {
+  local c
+  c="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  git -C "$ROOT" diff --quiet HEAD -- 2>/dev/null || c="$c +local changes"
+  echo "$c"
+}
 pod_uids() { k get pods -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}={.metadata.uid}{"\n"}{end}' | grep -v '^bastion-cli-client' | sort; }
 
 # ---- cluster and images ------------------------------------------------------------------------
@@ -187,6 +196,7 @@ run validate 0 validate
 run lock 0 lock
 run plan 0 plan --env dev -o json
 [ "$(json_get "$WORK/out/plan.out" 'd["kind"]')" = Plan ] || die "plan kind"
+lock_digest="$(grep -m1 '^  suite:' "$WORK/stack/ferrum-stack.yaml" | awk '{print $2}' | tr -d '"') / \`$(json_get "$WORK/out/plan.out" 'd["lockDigest"]')\`"
 run deploy-1 0 deploy --env dev --non-interactive --timeout 900
 k wait --for=condition=Ready pod --all -n "$NS" --timeout=300s >/dev/null || die "pods not Ready"
 not_ready="$(k get pods -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.phase}{"\n"}{end}' | grep -v -E ' (Running|Succeeded)$' || true)"
@@ -343,7 +353,7 @@ run destroy-refused 5 destroy --env dev --non-interactive
 [ -n "$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q)" ] || die "refused destroy removed releases"
 pvcs_before="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 run destroy-keep 0 destroy --env dev --confirm dev --non-interactive
-left_rel="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q -a)"
+left_rel="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q --deployed --failed --pending --uninstalling)"
 [ -z "$left_rel" ] || die "Helm releases left after destroy: $left_rel"
 left_sec="$(k get secrets -n "$NS" --no-headers 2>/dev/null | awk '{print $1}' | grep -v '^sh\.helm\.' | tr '\n' ' ' || true)"
 left_lease="$(k get lease -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"

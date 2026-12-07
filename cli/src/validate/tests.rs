@@ -101,6 +101,23 @@ fn baseline_is_valid() {
 }
 
 #[test]
+fn backup_cannot_be_enabled() {
+    // ADR-0011: nothing implements backups, so the setting must not look effective.
+    assert!(has(
+        &errors(json!({"spec": {"backup": {"enabled": true, "schedule": "0 3 * * *"}}})),
+        "BST-3022"
+    ));
+    // Also when an environment override turns it on.
+    assert!(has(
+        &errors(json!({"spec": {"environments": [
+            {"name": "dev", "targets": [{"name": "local", "type": "compose"}], "overrides": {"backup": {"enabled": true}}}
+        ]}})),
+        "BST-3022"
+    ));
+    ok(json!({"spec": {"backup": {"enabled": false}}}));
+}
+
+#[test]
 fn suite_must_exist() {
     assert!(has(
         &errors(json!({"spec": {"suite": "2099.01.0"}})),
@@ -556,6 +573,22 @@ fn compose_project_collision() {
         ]}]}}),
     );
     assert!(has(&e, "BST-3063"));
+    // The default project is `<stack>_<env>` (demo_dev): a target keeping an earlier
+    // `<stack>-<env>` project by name does not collide with it.
+    ok(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [
+            {"name": "a", "type": "compose"},
+            {"name": "b", "type": "compose", "compose": {"projectName": "demo-dev"}}
+        ]}]}}),
+    );
+    // Two explicit names that are equal still collide.
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [
+            {"name": "a", "type": "compose", "compose": {"projectName": "shared"}},
+            {"name": "b", "type": "compose", "compose": {"projectName": "shared"}}
+        ]}]}}),
+    );
+    assert!(has(&e, "BST-3063"));
 }
 
 #[test]
@@ -696,4 +729,81 @@ fn frontend_tls_sources_per_target_type() {
         json!({"spec": {"environments": vm, "products": {"edge": {"frontendTls": {"mode": "generated"}}}}}),
     );
     assert!(has(&w, "BST-3017"), "{w:?}");
+}
+
+fn fleet(protected: bool, infra: Value) -> Value {
+    let mut i = json!({"provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet"});
+    deep_merge(&mut i, &infra, "", &|_: &str| false);
+    json!({"spec": {"environments": [{"name": "prod", "protected": protected, "targets": [
+        {"name": "fleet", "type": "vm", "region": "eu-west-1", "infrastructure": i}
+    ]}]}})
+}
+
+#[test]
+fn protected_managed_infrastructure_needs_a_remote_backend() {
+    let s3 = json!({"backend": {"type": "s3", "config": {"bucket": "b", "key": "k", "region": "eu-west-1"}}});
+    let local = json!({"backend": {"type": "local", "config": {"path": "x.tfstate"}}});
+    assert!(has(&errors(fleet(true, json!({}))), "BST-3094"));
+    assert!(has(&errors(fleet(true, local)), "BST-3094"));
+    let e = errors(fleet(true, s3));
+    assert!(!has(&e, "BST-3094"), "{e:?}");
+    let e = errors(fleet(false, json!({})));
+    assert!(!has(&e, "BST-3094"), "{e:?}");
+}
+
+#[test]
+fn jinja_in_values_that_reach_ansible_is_refused() {
+    let vm = |edge: Value, address: &str| {
+        json!({"spec": {"products": {"edge": edge}, "environments": [{"name": "dev", "targets": [
+            {"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": address}]}}
+        ]}]}})
+    };
+    let e = errors(vm(
+        json!({"env": {"FERRUM_LOG_FORMAT": "{{ lookup('pipe', 'id') }}"}}),
+        "10.0.0.1",
+    ));
+    assert!(has(&e, "BST-3018"), "{e:?}");
+    assert!(has(&errors(vm(json!({}), "10.0.0.1{% raw %}")), "BST-3018"));
+    assert!(has(&errors(vm(json!({}), "{# c #}10.0.0.1")), "BST-3018"));
+    let e = errors(vm(json!({}), "10.0.0.1"));
+    assert!(!has(&e, "BST-3018"), "{e:?}");
+    // Compose renders no Ansible: the same value is not refused there.
+    let e =
+        errors(json!({"spec": {"products": {"edge": {"env": {"FERRUM_LOG_FORMAT": "{{ x }}"}}}}}));
+    assert!(!has(&e, "BST-3018"), "{e:?}");
+}
+
+#[test]
+fn blueprint_installed_edge_takes_mode_and_resources_from_the_stack() {
+    let vars = |v: Value| json!({"variables": v});
+    let e = errors(fleet(false, json!({})));
+    assert!(!has(&e, "BST-3019") && !has(&e, "BST-3021"), "{e:?}");
+    // The same value is accepted; a different one, or a second resources document, is not.
+    let e = errors(fleet(false, vars(json!({"edge_mode": "file"}))));
+    assert!(!has(&e, "BST-3021"), "{e:?}");
+    assert!(has(
+        &errors(fleet(false, vars(json!({"edge_mode": "database"})))),
+        "BST-3021"
+    ));
+    assert!(has(
+        &errors(fleet(
+            false,
+            vars(json!({"resources_yaml": "version: \"1\"\n"}))
+        )),
+        "BST-3019"
+    ));
+    // azure-vmss-fleet names the variable `mode`.
+    let azure =
+        json!({"provider": "azure", "blueprint": "azure-vmss-fleet", "variables": {"mode": "dp"}});
+    assert!(has(&errors(fleet(false, azure)), "BST-3021"));
+    // Hosts listed: Ansible installs Edge, the blueprint variables are the operator's.
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "prod", "targets": [
+            {"name": "fleet", "type": "vm", "region": "eu-west-1",
+             "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
+             "infrastructure": {"provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet",
+                                "variables": {"edge_mode": "database", "resources_yaml": "x"}}}
+        ]}]}}),
+    );
+    assert!(!has(&e, "BST-3019") && !has(&e, "BST-3021"), "{e:?}");
 }

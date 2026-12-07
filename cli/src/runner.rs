@@ -7,7 +7,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
 
@@ -25,6 +25,9 @@ pub struct CommandSpec {
     /// stdout carries secret material (e.g. `kubectl get secret -o json`): never shown,
     /// never recorded.
     pub sensitive_stdout: bool,
+    /// Runs even after an operator interrupt, and is not signalled by it: for releasing what the
+    /// run holds (the Kubernetes Lease). Give it a short timeout.
+    pub after_interrupt: bool,
 }
 
 impl CommandSpec {
@@ -41,6 +44,7 @@ impl CommandSpec {
             cwd: None,
             timeout: Duration::from_secs(600),
             sensitive_stdout: false,
+            after_interrupt: false,
         }
     }
 
@@ -66,6 +70,12 @@ impl CommandSpec {
 
     pub fn sensitive(mut self) -> Self {
         self.sensitive_stdout = true;
+        self
+    }
+
+    /// See [`CommandSpec::after_interrupt`].
+    pub fn after_interrupt(mut self) -> Self {
+        self.after_interrupt = true;
         self
     }
 
@@ -150,6 +160,8 @@ pub enum RunError {
     /// The program is not installed / not on PATH.
     NotFound(String),
     Io(String),
+    /// The operator interrupted Bastion (SIGINT/SIGTERM): the command was stopped, or not started.
+    Interrupted(String),
 }
 
 impl fmt::Display for RunError {
@@ -157,6 +169,7 @@ impl fmt::Display for RunError {
         match self {
             RunError::NotFound(p) => write!(f, "{p} is not installed or not on PATH"),
             RunError::Io(e) => write!(f, "{e}"),
+            RunError::Interrupted(p) => write!(f, "{p}: interrupted by the operator"),
         }
     }
 }
@@ -232,17 +245,270 @@ pub fn inherited_env() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Runs real processes.
+/// How long a command may take to stop after the operator's interrupt was forwarded to it
+/// (OpenTofu, for example, finishes in-flight operations and writes its state) before its
+/// process group is killed. A second interrupt kills it at once.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(60);
+
+/// Operator interrupts (unix). Every command runs in its own process group (so a timeout can
+/// kill its grandchildren), which also keeps terminal signals away from it. This forwards them:
+/// the first SIGINT/SIGTERM/SIGHUP is sent on to every running command's process group as SIGINT
+/// and makes Bastion stop before its next command; a second one kills those groups and exits with
+/// status 130.
+mod interrupt {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The interrupt flag and the process groups of running commands. The flag is set only
+    /// while `active` is locked, and a command registers (and reads the flag) under the same
+    /// lock, so every group gets exactly one SIGINT: from the signal thread when it registered
+    /// before the interrupt, from its own caller when it registered after (two SIGINTs make
+    /// OpenTofu exit without persisting its state).
+    pub struct State {
+        interrupted: AtomicBool,
+        active: Mutex<BTreeSet<i32>>,
+    }
+
+    impl State {
+        pub const fn new() -> Self {
+            State {
+                interrupted: AtomicBool::new(false),
+                active: Mutex::new(BTreeSet::new()),
+            }
+        }
+
+        pub fn interrupted(&self) -> bool {
+            self.interrupted.load(Ordering::SeqCst)
+        }
+
+        pub fn active(&self) -> MutexGuard<'_, BTreeSet<i32>> {
+            self.active.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Register a running command's process group; false when an interrupt already arrived
+        /// (the caller then signals the command itself instead of waiting for it).
+        pub fn track(&self, pgid: i32) -> bool {
+            let mut a = self.active();
+            a.insert(pgid);
+            !self.interrupted()
+        }
+
+        pub fn untrack(&self, pgid: i32) {
+            self.active().remove(&pgid);
+        }
+
+        /// An operator signal arrived: with `active` locked, set the flag and `send` each
+        /// registered group the signal (`first`: SIGINT, else SIGKILL). Returns `first`.
+        pub fn on_signal(&self, send: impl Fn(i32, bool)) -> bool {
+            let a = self.active();
+            let first = !self.interrupted.swap(true, Ordering::SeqCst);
+            for g in a.iter() {
+                send(*g, first);
+            }
+            first
+        }
+    }
+
+    static STATE: State = State::new();
+
+    pub fn interrupted() -> bool {
+        STATE.interrupted()
+    }
+
+    pub fn track(pgid: i32) -> bool {
+        STATE.track(pgid)
+    }
+
+    pub fn untrack(pgid: i32) {
+        STATE.untrack(pgid)
+    }
+
+    /// Install the handler once (main only; tests never call it). If it cannot be installed a
+    /// warning is printed (once): an operator signal then stops Bastion at once without reaching
+    /// the running command.
+    #[cfg(unix)]
+    pub fn install() {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        use signal_hook::iterator::Signals;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            start(
+                || Signals::new([SIGINT, SIGTERM, SIGHUP]),
+                &mut std::io::stderr(),
+            );
+        });
+    }
+
+    /// Start the signal thread on `signals`; on failure write a warning to `err` and return
+    /// false.
+    #[cfg(unix)]
+    pub fn start(
+        signals: impl FnOnce() -> std::io::Result<signal_hook::iterator::Signals>,
+        err: &mut dyn std::io::Write,
+    ) -> bool {
+        let started = signals().and_then(|mut signals| {
+            std::thread::Builder::new()
+                .name("ferrum-bastion-signals".into())
+                .spawn(move || {
+                    for sig in signals.forever() {
+                        handle(sig);
+                    }
+                })
+        });
+        match started {
+            Ok(_) => true,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "ferrum-bastion: warning: cannot install the interrupt handler ({e}): Ctrl-C, SIGTERM or SIGHUP will stop Bastion at once without reaching the running command, which keeps running in its own process group"
+                );
+                false
+            }
+        }
+    }
+
+    /// One operator signal. Never panics (stderr may be gone, e.g. after SIGHUP): the flag and
+    /// the process groups come first, the notice is written last and its failure ignored.
+    #[cfg(unix)]
+    fn handle(sig: i32) {
+        let first = STATE.on_signal(|g, first| {
+            let forward = if first {
+                rustix::process::Signal::INT
+            } else {
+                rustix::process::Signal::KILL
+            };
+            if let Some(pid) = rustix::process::Pid::from_raw(g) {
+                let _ = rustix::process::kill_process_group(pid, forward);
+            }
+        });
+        let mut err = std::io::stderr();
+        if first {
+            let _ = writeln!(
+                err,
+                "ferrum-bastion: interrupt received (signal {sig}): stopping the running command and the run; interrupt again to kill it and exit"
+            );
+        } else {
+            let _ = writeln!(err, "ferrum-bastion: killed by a second interrupt");
+            std::process::exit(130);
+        }
+    }
+
+    #[cfg(unix)]
+    use std::io::Write as _;
+
+    #[cfg(not(unix))]
+    pub fn install() {}
+}
+
+pub use interrupt::install as install_interrupt_handler;
+
+/// How long output pipes may stay open after the command exited (or was killed) before the
+/// rest of its process group is killed and the pipes are abandoned.
+const PIPE_GRACE: Duration = Duration::from_secs(3);
+
+/// Output of one pipe, collected by a reader thread. The buffer stays readable even when the
+/// thread is abandoned (a process outside our control still holds the pipe).
+struct PipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(mut r: R) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = mpsc::channel();
+        let b = Arc::clone(&buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => b
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+        PipeReader { buf, done }
+    }
+
+    /// Wait until the pipe is closed or `deadline` passes; true when closed.
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        !matches!(
+            self.done.recv_timeout(left),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+
+    fn take(&self) -> String {
+        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&b).into_owned()
+    }
+}
+
+/// Kill the command and everything it started in its process group (unix), so a grandchild
+/// that inherited the output pipes (a compose plugin, Ansible workers, an ssh ControlMaster)
+/// cannot keep the command alive past its timeout.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = rustix::process::Pid::from_child(child);
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+/// Wait for `child` until `deadline`, in short slices so an operator interrupt is noticed: once
+/// one has been forwarded (by the signal thread), the command gets [`INTERRUPT_GRACE`] to stop
+/// before the caller kills its group. `Ok(None)` means "kill it" (timeout or grace exceeded).
+fn wait_or_interrupt(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    honors_interrupt: bool,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut interrupted_at: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        let mut limit = deadline;
+        if honors_interrupt && interrupt::interrupted() {
+            let at = *interrupted_at.get_or_insert(now);
+            limit = limit.min(at + INTERRUPT_GRACE);
+        }
+        if now >= limit {
+            return Ok(None);
+        }
+        let slice = (limit - now).min(Duration::from_millis(200));
+        if let Some(st) = child.wait_timeout(slice)? {
+            return Ok(Some(st));
+        }
+    }
+}
+
+/// Runs real processes. Each command runs in its own process group (unix); on timeout the
+/// whole group is killed.
 #[derive(Debug, Default, Clone)]
 pub struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, RunError> {
+        // Cleanup commands (`after_interrupt`) are neither refused nor signalled.
+        let honors_interrupt = !spec.after_interrupt;
+        if honors_interrupt && interrupt::interrupted() {
+            return Err(RunError::Interrupted(spec.program.clone()));
+        }
         let started = Instant::now();
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .env_clear()
             .envs(inherited_env())
+            // Commands run without a terminal: git (under any tool) fails instead of prompting.
+            .env("GIT_TERMINAL_PROMPT", "0")
             .envs(&spec.env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -251,6 +517,11 @@ impl Runner for SystemRunner {
             } else {
                 Stdio::null()
             });
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
         }
@@ -261,57 +532,86 @@ impl Runner for SystemRunner {
                 RunError::Io(format!("cannot start {}: {e}", spec.program))
             }
         })?;
-        let writer = match (child.stdin.take(), spec.stdin.clone()) {
-            (Some(mut pipe), Some(data)) => Some(std::thread::spawn(move || {
+        // The writer is never joined: a process that never reads stdin must not block us.
+        if let (Some(mut pipe), Some(data)) = (child.stdin.take(), spec.stdin.clone()) {
+            std::thread::spawn(move || {
                 let _ = pipe.write_all(&data);
-            })),
-            _ => None,
-        };
-        let out_reader = child.stdout.take().map(|mut s| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
-                buf
-            })
-        });
-        let err_reader = child.stderr.take().map(|mut s| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = s.read_to_end(&mut buf);
-                buf
-            })
-        });
-        let (status, timed_out) = match child
-            .wait_timeout(spec.timeout)
-            .map_err(|e| RunError::Io(format!("waiting for {}: {e}", spec.program)))?
-        {
-            Some(st) => (st.code(), false),
-            None => {
-                let _ = child.kill();
+            });
+        }
+        let out = child.stdout.take().map(PipeReader::spawn);
+        let err = child.stderr.take().map(PipeReader::spawn);
+        let pgid = i32::try_from(child.id()).unwrap_or(0);
+        if honors_interrupt && !interrupt::track(pgid) {
+            // The interrupt arrived between the check above and the spawn.
+            #[cfg(unix)]
+            if let Some(pid) = rustix::process::Pid::from_raw(pgid) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::INT);
+            }
+        }
+        let waited = wait_or_interrupt(&mut child, started + spec.timeout, honors_interrupt);
+        if honors_interrupt {
+            interrupt::untrack(pgid);
+        }
+        let (status, mut timed_out) = match waited {
+            Ok(Some(st)) => (st.code(), false),
+            Ok(None) => {
+                kill_tree(&mut child);
                 let _ = child.wait();
                 (None, true)
             }
+            Err(e) => {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                return Err(RunError::Io(format!("waiting for {}: {e}", spec.program)));
+            }
         };
-        if let Some(w) = writer {
-            let _ = w.join();
+        // The command is gone; its output pipes close unless something it started still holds
+        // them. Give them a short grace, then kill the rest of the process group.
+        let pipes_closed = |deadline: Instant| {
+            out.as_ref().is_none_or(|r| r.wait_until(deadline))
+                & err.as_ref().is_none_or(|r| r.wait_until(deadline))
+        };
+        if !pipes_closed(Instant::now() + PIPE_GRACE) {
+            kill_tree(&mut child);
+            if !pipes_closed(Instant::now() + PIPE_GRACE) && status.is_none() {
+                timed_out = true;
+            }
         }
-        let stdout = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-        let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        if honors_interrupt && interrupt::interrupted() {
+            return Err(RunError::Interrupted(spec.program.clone()));
+        }
         Ok(CommandOutput {
             status,
-            stdout: String::from_utf8_lossy(&stdout).to_string(),
-            stderr: String::from_utf8_lossy(&stderr).to_string(),
+            stdout: out.as_ref().map(PipeReader::take).unwrap_or_default(),
+            stderr: err.as_ref().map(PipeReader::take).unwrap_or_default(),
             timed_out,
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
 }
 
+/// A computed [`FakeRunner`] answer (for stateful fakes, e.g. a Lease read back after create).
+pub type FakeFn = Arc<dyn Fn(&CommandSpec) -> CommandOutput + Send + Sync>;
+
 /// Response of a [`FakeRunner`] rule.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum FakeResponse {
     Output(CommandOutput),
     NotFound,
+    /// The operator interrupted the command.
+    Interrupted,
+    Computed(FakeFn),
+}
+
+impl fmt::Debug for FakeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FakeResponse::Output(o) => f.debug_tuple("Output").field(o).finish(),
+            FakeResponse::NotFound => f.write_str("NotFound"),
+            FakeResponse::Interrupted => f.write_str("Interrupted"),
+            FakeResponse::Computed(_) => f.write_str("Computed"),
+        }
+    }
 }
 
 /// argv tokens (matched in order) and the answer.
@@ -348,6 +648,15 @@ impl FakeRunner {
         )
     }
 
+    /// Answer matching commands with `f(spec)`.
+    pub fn on_fn(
+        &self,
+        tokens: &[&str],
+        f: impl Fn(&CommandSpec) -> CommandOutput + Send + Sync + 'static,
+    ) -> &Self {
+        self.on(tokens, FakeResponse::Computed(Arc::new(f)))
+    }
+
     pub fn missing(&self, program: &str) -> &Self {
         self.on(&[program], FakeResponse::NotFound)
     }
@@ -374,16 +683,21 @@ impl Runner for FakeRunner {
             .unwrap_or_else(|e| e.into_inner())
             .push(spec.clone());
         let argv = spec.argv();
-        let rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
-        for (tokens, resp) in rules.iter().rev() {
-            if contains_in_order(&argv, tokens) {
-                return match resp {
-                    FakeResponse::Output(o) => Ok(o.clone()),
-                    FakeResponse::NotFound => Err(RunError::NotFound(spec.program.clone())),
-                };
-            }
+        let found = {
+            let rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+            rules
+                .iter()
+                .rev()
+                .find(|(tokens, _)| contains_in_order(&argv, tokens))
+                .map(|(_, r)| r.clone())
+        };
+        match found {
+            Some(FakeResponse::Output(o)) => Ok(o),
+            Some(FakeResponse::NotFound) => Err(RunError::NotFound(spec.program.clone())),
+            Some(FakeResponse::Interrupted) => Err(RunError::Interrupted(spec.program.clone())),
+            Some(FakeResponse::Computed(f)) => Ok(f(spec)),
+            None => Ok(CommandOutput::ok("")),
         }
-        Ok(CommandOutput::ok(""))
     }
 }
 
@@ -454,6 +768,104 @@ mod tests {
             r.run(&CommandSpec::new("definitely-not-a-real-tool-xyz", ["a"])),
             Err(RunError::NotFound(_))
         ));
+    }
+
+    /// A grandchild that inherits stdout must not keep a timed-out command alive: the whole
+    /// process group is killed and the call returns promptly.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchildren_holding_the_pipes() {
+        let started = Instant::now();
+        let out = SystemRunner
+            .run(
+                &CommandSpec::new("sh", ["-c", "sleep 60 & echo started; sleep 60"])
+                    .timeout(Duration::from_millis(300)),
+            )
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(!out.success());
+        assert_eq!(out.stdout.trim(), "started");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A command that exits while a background process it started still holds stdout returns
+    /// its own exit status and output after a short grace instead of waiting for the
+    /// background process.
+    #[cfg(unix)]
+    #[test]
+    fn exited_command_with_lingering_grandchild_returns() {
+        let started = Instant::now();
+        let out = SystemRunner
+            .run(
+                &CommandSpec::new("sh", ["-c", "sleep 60 & echo done"])
+                    .timeout(Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert_eq!(out.stdout.trim(), "done");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The interrupt flag is set only while the registry of running commands is locked, so a
+    /// command registering concurrently is signalled exactly once: by the signal thread when it
+    /// registered first, by its own caller (track returns false) otherwise.
+    #[test]
+    fn each_process_group_gets_exactly_one_interrupt() {
+        let state = interrupt::State::new();
+        assert!(state.track(7));
+        let sent = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let guard = state.active();
+            let signal =
+                scope.spawn(|| state.on_signal(|g, first| sent.lock().unwrap().push((g, first))));
+            std::thread::sleep(Duration::from_millis(200));
+            // The signal thread waits for the lock before it sets the flag.
+            assert!(!state.interrupted());
+            drop(guard);
+            assert!(signal.join().unwrap(), "the first signal");
+        });
+        assert!(state.interrupted());
+        assert_eq!(*sent.lock().unwrap(), [(7, true)]);
+        // Registered after the interrupt: not in the signal thread's set; its caller signals it.
+        assert!(!state.track(8));
+        assert_eq!(*sent.lock().unwrap(), [(7, true)]);
+        // A second signal kills every registered group.
+        assert!(!state.on_signal(|g, first| sent.lock().unwrap().push((g, first))));
+        assert_eq!(*sent.lock().unwrap(), [(7, true), (7, false), (8, false)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handler_that_cannot_be_installed_is_reported() {
+        let mut err = Vec::new();
+        let started = interrupt::start(|| Err(std::io::Error::other("no signal pipe")), &mut err);
+        assert!(!started);
+        let text = String::from_utf8(err).unwrap();
+        assert!(
+            text.contains("warning: cannot install the interrupt handler (no signal pipe)"),
+            "{text}"
+        );
+    }
+
+    /// Commands have no terminal: git must not prompt for credentials.
+    #[cfg(unix)]
+    #[test]
+    fn git_never_prompts() {
+        let out = SystemRunner
+            .run(&CommandSpec::new(
+                "sh",
+                ["-c", "echo ${GIT_TERMINAL_PROMPT:-unset}"],
+            ))
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "0");
     }
 
     #[cfg(unix)]

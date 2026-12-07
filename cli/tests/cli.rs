@@ -377,8 +377,8 @@ fn plan_is_portable_and_pins_the_render() {
 
 #[test]
 fn plan_orders_steps_by_contract_and_waves() {
-    // One cluster: namespace -> lease -> secrets -> database -> edge -> foundry -> nexus -> verify,
-    // each step depending on the previous one.
+    // One cluster: ownership preflight (read-only) -> namespace -> lease -> secrets -> database
+    // -> edge -> foundry -> nexus -> verify, each step depending on the previous one.
     let f = Fixture::new("kubernetes-api-management");
     json(&f, &["lock"]);
     let (code, plan) = json(&f, &["plan", "--env", "staging"]);
@@ -387,6 +387,7 @@ fn plan_orders_steps_by_contract_and_waves() {
     assert_eq!(
         ids,
         [
+            "eu-west/preflight",
             "eu-west/namespace",
             "eu-west/lease",
             "eu-west/secrets",
@@ -414,13 +415,14 @@ fn plan_orders_steps_by_contract_and_waves() {
             .unwrap_or_else(|| panic!("{id} missing: {ids:?}"))
     };
     for t in ["us-east", "ap-south"] {
-        assert!(pos("eu-west/verify") < pos(&format!("{t}/namespace")));
+        assert!(pos("eu-west/verify") < pos(&format!("{t}/preflight")));
+        assert!(pos(&format!("{t}/preflight")) < pos(&format!("{t}/namespace")));
         assert!(pos(&format!("{t}/edge-cp")) < pos(&format!("{t}/edge-dp")));
         let first = plan["steps"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|s| s["id"] == format!("{t}/namespace"))
+            .find(|s| s["id"] == format!("{t}/preflight"))
             .unwrap();
         assert_eq!(first["dependsOn"], serde_json::json!(["eu-west/verify"]));
         assert_eq!(first["wave"], 1);

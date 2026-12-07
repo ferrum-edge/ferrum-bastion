@@ -142,6 +142,7 @@ impl<'a> Resolver<'a> {
         let out = self.runner.run(&spec).map_err(|e| match e {
             RunError::NotFound(_) => missing_tool(tool, what),
             RunError::Io(m) => BastionError::failure("BST-6101", format!("{tool}: {m}")),
+            e @ RunError::Interrupted(_) => BastionError::failure("BST-6005", e.to_string()),
         })?;
         if !out.success() {
             let msg = self.redactor.redact(out.stderr.trim());

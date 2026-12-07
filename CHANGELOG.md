@@ -34,11 +34,40 @@ All notable changes to this project are documented here. The format follows
   plan now fails when the HTTPS listener is enabled without `FERRUM_FRONTEND_TLS_CERT_*`/`KEY_*` (except
   in dp mode), instead of publishing an HTTPS endpoint Edge never binds: add frontend TLS settings or set
   `enable_https_listener = false`.
+- CLI: per-environment names can no longer collide across stacks (with `-`, stack `a-b`/env `c` and
+  stack `a`/env `b-c` shared them). State paths are nested (`locks/`, `history/`, `summaries/`
+  `<stack>/<env>`, `deployed/<stack>/<env>/`, `outputs/<stack>/<env>/<target>.json`), the default
+  Compose project is `<stack>_<env>` and the Kubernetes Lease is `bastion.<stack>.<env>`. Migration:
+  state under the old names is not read (move it, or redeploy); keep an existing Compose project with
+  `compose.projectName: <stack>-<env>`; an old `bastion-<stack>-<env>` Lease is ignored and can be
+  deleted once no old-version deployment runs.
+- CLI: Helm releases are installed with the ownership labels (`helm upgrade --labels`). Releases
+  installed by earlier versions have none and are refused by `deploy` (BST-5302) and left in place by
+  `destroy`; label them once with the same `--labels` (`helm upgrade --reuse-values --labels ...`) to
+  keep managing them.
+- CLI: `verify` of blueprint-installed VM fleets probes every `gateway_endpoints` entry from the
+  operator machine (HTTP(S) request for `http`/`https`, TCP connect otherwise; UDP not probed) instead
+  of only reading the output; behind an internal load balancer an unreachable endpoint is `skipped`
+  with the reason. A target where no check passed and at least one was skipped is reported as not
+  verified (`skipped`) and `verify`/`deploy` exit 4 instead of reporting success. `drift` also compares
+  each release's live Deployments/StatefulSets (missing, replicas, images) with its rendered manifest,
+  and `--fail-on-drift` also fails when an item could not be checked. Failed deployment steps include
+  the error's hint.
+- `validate` refuses `spec.backup.enabled: true` (BST-3022): Bastion does not schedule, run or restore
+  backups (ADR-0011), so the setting must not look effective. The `enterprise` profile no longer sets
+  backup defaults; use the managed database's snapshots and Edge's admin API `GET /backup`.
 
 ### Fixed
 
+- The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
+  `make lint`) left in `terraform/`; they are also git-ignored.
 - `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
   is unchanged) and the byte-exact golden render outputs under `cli/tests/golden/` are no longer linted.
+- CLI: blueprint-installed VM fleets (aws-vm-fleet, azure-vmss-fleet, gcp-mig-fleet) silently dropped
+  the Edge file-mode resources document: `resources_yaml` is now the content of
+  `products.edge.configFile`, and the blueprint's Edge mode variable (`edge_mode` / `mode`) is set
+  from `products.edge.mode`. A second `resources_yaml` (BST-3019) or a conflicting mode (BST-3021) in
+  `infrastructure.variables` is a validation error.
 
 ### Security
 
@@ -70,3 +99,39 @@ All notable changes to this project are documented here. The format follows
 - Opt-in real-cloud qualification: `.github/workflows/cloud-qualification.yml` (manual dispatch only,
   authorization phrase, protected environment with reviewers, OIDC, hard time limit, unconditional
   teardown with an empty-state check) and `tests/qualification/cloud/`. No run has been recorded.
+- CLI Kubernetes ownership: `deploy` refuses an existing namespace (BST-5301, use
+  `kubernetes.createNamespace: false`), Helm release (BST-5302, adoption is not implemented), Secret
+  (BST-5303) or file-mode resources ConfigMap (BST-5304) of the same name that lacks this stack
+  environment's ownership labels instead of taking it over. A new read-only first step, `preflight`,
+  runs these checks before anything changes. `destroy` takes the deployment Lease, uninstalls only
+  releases `helm list --selector` returns (and removes nothing when that listing fails), deletes PVCs
+  only of those, deletes Secrets and the ConfigMap by name after a label check (no more
+  label-selector deletes), and with `--delete-data` deletes a Bastion-created namespace only when no
+  object without the labels remains in it; everything else is reported `skipped`.
+- CLI Kubernetes Lease taken atomically (`kubectl create -f -`, or `kubectl replace -f -` with the
+  observed `resourceVersion`) by `deploy` and `destroy`, and renewed before every step; a lost race or
+  a Lease lost during the run is BST-5002 and stops the run, an unparsable Lease BST-5003 (never
+  treated as free). The Lease is deleted only after a fresh read shows this run still holds it, also
+  when the Lease step itself failed or the run was interrupted.
+- CLI protected environments: a saved infrastructure plan that destroys or replaces resources (or
+  whose summary cannot be read) is applied only with the new `--allow-destroy` on `provision`/`apply`
+  or a second typed confirmation (BST-5105); experimental components (profile, target types,
+  infrastructure providers/blueprints; ADR-0009) need the new `--allow-experimental` on
+  `provision`/`deploy`/`apply` (BST-5106); managed infrastructure needs a remote state backend
+  (BST-3094).
+- CLI `destroy` with local Terraform state reports `failed` (BST-6301, resources may still exist)
+  when the state file is missing although the history records a succeeded provision.
+- CLI validation refuses `{{`, `{%` and `{#` in stack values that reach the Ansible inventory or
+  group_vars (BST-3018), which Ansible would evaluate on the controller.
+- CLI redaction: values are registered as resolved and trimmed, each also base64-encoded, and each
+  line (16 characters or more, PEM armor lines excepted) of a multi-line value, so indented, CRLF and
+  JSON-escaped renderings are caught; tool output is redacted before it is truncated, and every
+  report, error and progress line (human and JSON) is redacted again as printed.
+- CLI timeouts kill the whole process group of the timed-out command (grandchildren included) and no
+  longer wait for output pipes held open by a surviving grandchild. Because each command runs in
+  its own process group, Bastion forwards Ctrl-C, SIGTERM and SIGHUP to it as one SIGINT (so
+  `tofu apply` or `helm upgrade` can stop cleanly), starts no further step and exits 1 with BST-6005;
+  the command is killed if it has not exited 60 s later. A second interrupt kills it and exits 130 at
+  once. The Kubernetes Lease is still released after an interrupt. Tools run without a terminal and
+  cannot prompt: Ansible's ssh gets `-o BatchMode=yes` (appended to `ANSIBLE_SSH_EXTRA_ARGS`) and every
+  tool `GIT_TERMINAL_PROMPT=0`, so a missing credential or unknown host key fails instead of hanging.

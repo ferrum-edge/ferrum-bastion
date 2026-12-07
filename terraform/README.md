@@ -43,6 +43,15 @@ Every blueprint accepts these common variables and may ignore the ones that do n
 | `ferrum_edge_version`, `ferrum_edge_binary_sha256` | Release binary and checksum per architecture (VM blueprints) |
 | `enable_http3` | Open UDP on the HTTPS port end to end |
 
+Blueprints that install Edge on the instances they create (a `vm` target without hosts) also get
+these from `products.edge`, written after `infrastructure.variables`:
+
+| Blueprint | Variable | Value |
+|---|---|---|
+| `aws-vm-fleet` | `edge_mode` | `products.edge.mode` (`cp-dp` becomes `dp` on a `data-plane` target); a different value in `infrastructure.variables` is a validation error (BST-3021) |
+| `azure-vmss-fleet`, `gcp-mig-fleet` | `mode` | as above |
+| all three | `resources_yaml` | file mode only: the content of `products.edge.configFile`; also setting it in `infrastructure.variables` is a validation error (BST-3019) |
+
 Outputs read by the CLI:
 
 | Output | Meaning |
@@ -52,7 +61,7 @@ Outputs read by the CLI:
 | `ansible_inventory` | Group → host list (VM fleets) |
 
 The CLI writes `bastion.auto.tfvars.json` (common variables plus `infrastructure.variables`
-verbatim) and `backend.tf` when the stack declares a backend. State and its locking belong to the
+verbatim, plus the Edge variables above) and `backend.tf` when the stack declares a backend. State and its locking belong to the
 customer (ADR-0008). The generated README runs `init`, `plan -out` and `apply <plan file>`;
 review the plan before applying.
 
