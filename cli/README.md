@@ -359,6 +359,16 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   deployment that fails is bound to its cluster as well. When a deployment cannot read the uid
   (RBAC), it notes that and records the context name only, as records of older builds do; the
   next deployment that can read it records it.
+
+  Two Kubernetes targets of one environment must not reach the same namespace of the same
+  cluster: they would install the same releases and Secrets, and a destroy of either would
+  remove the other's. Validation refuses the same context and namespace (BST-3066), but two
+  context names can reach one cluster. `deploy` and `apply` therefore refuse, before they change
+  anything (BST-5210, exit 5), when two selected targets resolve to the same cluster uid and
+  namespace, or when a selected target does and the record of another target of the
+  environment names them (a `--target` run included). Give each target its own namespace, or
+  destroy the other target first. Where a cluster's uid cannot be read (RBAC), only the
+  context-name check of BST-3066 applies.
 - A destroy for which nothing was deployed from this state directory (no deployed render of a
   selected target and no `deploy`, `apply` or `provision` in the history: another stack or
   environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
@@ -507,6 +517,7 @@ Rules worth knowing:
 | BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target may run (`identity` in its deployment record, written before each deployment's first step, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5). Also a Kubernetes target whose kube context now reaches another cluster than its record names (`clusterUid`), or one that cannot be identified: nothing is removed for it and it is `failed` |
 | BST-5207 | deploy, apply, provision: a target's record (its last successful deployment, an attempt that did not succeed, marked `pendingRun`, or the data a destroy without `--delete-data` kept; without a record, the render of its last attempt) is under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives, or its kube context now reaches another cluster than the record names (or one that cannot be identified); refused before anything changes (policy, exit 5). Fail-closed: an attempt that created nothing (failed at its preflight) is refused the same way until its record is destroyed or removed |
+| BST-5210 | deploy, apply: two Kubernetes targets of the environment reach the same namespace of the same cluster (the same `kube-system` uid through different kube contexts): two selected targets, or a selected target and another target's record; refused before anything changes (policy, exit 5). Where the uid cannot be read only BST-3066 (same context and namespace) applies |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |

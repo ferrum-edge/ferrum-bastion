@@ -564,6 +564,27 @@ the hint names. The record is written before a deployment's first step, so this 
 first deployment that failed as well. A destroy without `--delete-data` keeps the cluster in the
 record of the data it kept, and records it when the record had none and it can be read.
 
+### `targets <a> (kube context ...) and <b> (kube context ...) reach the same namespace ... of the same cluster` (BST-5210, exit 5)
+
+Two Kubernetes targets of one environment use the same Helm release names, Secret names and
+ownership labels, so in one namespace of one cluster they would install over each other, and a
+destroy of either would remove what the other runs. Validation refuses two targets with the same
+kube context and namespace (BST-3066), but two context names (in one kubeconfig, or the same name
+in two kubeconfigs) can reach one cluster. `deploy` and `apply` read each Kubernetes target's
+cluster uid (its `kube-system` namespace) before they change anything, and refuse when two
+selected targets reach the same cluster and namespace, or when a selected target does and
+another target's deployment record names the same pair (also with `--target`, which selects only
+one of them). Nothing is changed.
+
+Give each target its own namespace (or cluster), or keep one of them. If the other target no
+longer runs there, destroy it first (with the stack as it was deployed), or remove its record
+file the hint names.
+
+The check needs the uid: where a cluster cannot be identified (RBAC without `get` on the
+`kube-system` namespace), or a record of an older build names no `clusterUid`, only the
+context-name check of BST-3066 applies, and two aliases of one cluster are not detected. Grant
+`get` on that namespace to the deploying identity to close the gap.
+
 ### `deployment record ... cannot be read` (BST-5013, exit 1)
 
 A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (truncated, or

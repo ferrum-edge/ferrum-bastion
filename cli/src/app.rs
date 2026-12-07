@@ -1290,6 +1290,12 @@ fn cluster_hint(p: &Prepared, tc: &TargetCtx, then: &str) -> String {
 /// the cluster uid of each Kubernetes target that could be read, for its new record; a target
 /// without a recorded uid whose cluster cannot be read is deployed and recorded without one
 /// (noted in the progress output).
+///
+/// Two targets whose kube contexts (two names for one cluster) reach the same namespace of the
+/// same cluster are refused too (BST-5210): they would install the same releases and Secrets,
+/// and a destroy of either would remove the other's. That covers the selected targets and the
+/// records of the environment's other targets (a `--target` run included). Where a cluster
+/// cannot be identified only validation's same context and namespace check (BST-3066) applies.
 fn check_deploy_cluster(
     s: &Session,
     p: &Prepared,
@@ -1344,7 +1350,74 @@ fn check_deploy_cluster(
             )),
         }
     }
+    check_shared_namespaces(p, tcs, &uids)?;
     Ok(uids)
+}
+
+/// BST-5210 ([`check_deploy_cluster`]): no two targets of the environment may reach the same
+/// namespace of the same cluster (`uids`: the cluster of each selected Kubernetes target that
+/// could be identified).
+fn check_shared_namespaces(
+    p: &Prepared,
+    tcs: &[TargetCtx],
+    uids: &BTreeMap<String, String>,
+) -> Result<()> {
+    let (stack, env) = (p.eff.stack(), p.eff.env.name.as_str());
+    // (target, kube context, namespace, cluster uid) of the selected targets ...
+    let mut places: Vec<(String, String, String, String)> = Vec::new();
+    for tc in tcs {
+        if let (Some(l), Some(uid)) = (&tc.layout, uids.get(&tc.target.name)) {
+            places.push((
+                tc.target.name.clone(),
+                l.context.clone(),
+                l.namespace.clone(),
+                uid.clone(),
+            ));
+        }
+    }
+    let selected = places.len();
+    // ... and of the other targets' records.
+    for name in state::recorded_targets(&p.state, stack, env)? {
+        if places[..selected].iter().any(|(n, ..)| *n == name) {
+            continue;
+        }
+        let Some(r) = state::DeploymentRecord::load(&p.state, stack, env, &name)? else {
+            continue;
+        };
+        let field = |k: &str| {
+            r.identity
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        if let (Some(ctx), Some(ns), Some(uid)) = (
+            field("context"),
+            field("namespace"),
+            r.kubernetes.as_ref().and_then(|k| k.cluster_uid.clone()),
+        ) {
+            places.push((name, ctx, ns, uid));
+        }
+    }
+    for (i, (a, actx, ns, uid)) in places.iter().enumerate().take(selected) {
+        if let Some((b, bctx, ..)) = places
+            .iter()
+            .enumerate()
+            .find(|(j, (b, _, bns, buid))| *j != i && b != a && bns == ns && buid == uid)
+            .map(|(_, x)| x)
+        {
+            return Err(BastionError::policy(
+                "BST-5210",
+                format!(
+                    "targets {a} (kube context {actx}) and {b} (kube context {bctx}) reach the same namespace {ns} of the same cluster (its kube-system namespace has uid {uid}): they would install the same releases and Secrets, and a destroy of either would remove the other's; nothing was changed"
+                ),
+            )
+            .with_hint(format!(
+                "give each target its own namespace (or cluster), or keep one of them; if {b} no longer runs there, destroy it first, or remove its record {}",
+                p.state.deployment_record_file(stack, env, b).display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Before a deployment changes anything: a target whose record (its last deployment, or an

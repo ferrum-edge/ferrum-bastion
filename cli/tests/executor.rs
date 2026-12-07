@@ -5720,6 +5720,65 @@ fn data_kept_by_a_destroy_is_recorded_with_its_cluster_and_releases() {
     assert_eq!(r["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID, "{r:#}");
 }
 
+/// Two targets whose kube contexts are two names for one cluster must not share a namespace
+/// (BST-5210): they would install the same releases and a destroy of either would remove the
+/// other's. Validation cannot see it (the context names differ); the deploy's cluster check
+/// refuses it before any change, for the selected targets and against the record of a target
+/// outside a --target selection.
+#[test]
+fn targets_on_one_cluster_do_not_share_a_namespace() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    edit_stack(
+        &f,
+        "            serviceType: LoadBalancer\n    - name: production\n",
+        "            serviceType: LoadBalancer\n        - name: eu-west-alias\n          type: kubernetes\n          kubernetes:\n            context: staging-eu-west-admin\n            namespace: ferrum\n            serviceType: LoadBalancer\n    - name: production\n",
+    );
+    f.lock();
+    // Against eu-west's record.
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fake,
+        &["deploy", "--env", "staging", "--target", "eu-west-alias"],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5210")
+            && text.contains("targets eu-west-alias (kube context staging-eu-west-admin) and eu-west (kube context staging-eu-west)")
+            && text.contains(KUBE_SYSTEM_UID)
+            && text.contains("deployments/shop/staging/eu-west.json"),
+        "{doc:#}"
+    );
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    assert!(
+        !f.state()
+            .join("deployments/shop/staging/eu-west-alias.json")
+            .exists()
+    );
+    // Both selected.
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    // Its own namespace: no conflict.
+    edit_stack(
+        &f,
+        "            context: staging-eu-west-admin\n            namespace: ferrum\n",
+        "            context: staging-eu-west-admin\n            namespace: ferrum-b\n",
+    );
+    f.lock();
+    let fake = k8s_fake_on(&cluster);
+    let (_, doc) = f.json(
+        &fake,
+        &["deploy", "--env", "staging", "--target", "eu-west-alias"],
+    );
+    assert!(!doc.to_string().contains("BST-5210"), "{doc:#}");
+}
+
 /// `provision` acts only on targets with managed infrastructure: it neither renders nor records
 /// another target, so a target it does not deploy never reads as deployed (status) nor blocks a
 /// destroy of the environment once the stack drops it (BST-5206); the record a destroy that kept
