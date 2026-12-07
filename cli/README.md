@@ -73,7 +73,13 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   (`COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PATH_SEPARATOR`, ...) reaches `docker compose`,
   because Compose ranks them above the env file and would load another model than the one the
   ownership check read (see Safety rules).
-- **kubernetes**: every `kubectl`/`helm` call names `--context`/`--kube-context`. First a
+- **kubernetes**: every `kubectl`/`helm` call names `--context`/`--kube-context`. helm reaches
+  the cluster, namespace and release records kubectl does: no `HELM_KUBE*` variable of
+  Bastion's own environment (`HELM_KUBEAPISERVER`, `HELM_KUBETOKEN`, `HELM_KUBECONTEXT`,
+  `HELM_KUBECAFILE`, ...) reaches it, nor `HELM_NAMESPACE`, `HELM_DRIVER` or
+  `HELM_DRIVER_SQL_CONNECTION_STRING`, because helm would follow them where the cluster identity
+  and ownership checks, which read with kubectl, do not (other `HELM_*` settings, such as
+  `HELM_CACHE_HOME` or `HELM_REGISTRY_CONFIG`, still do). First a
   read-only ownership preflight (step `preflight`): the namespace (when Bastion creates it), every
   Helm release of the target, every Secret Bastion manages, the Edge resources ConfigMap, and the
   ExternalSecrets and cert-manager Certificates of `manifests/`; any of them that exists without

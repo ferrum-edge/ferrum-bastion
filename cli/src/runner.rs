@@ -237,16 +237,38 @@ const ENV_ALLOW_PREFIX: &[&str] = &[
     "KIND_",
 ];
 
+/// Variables under an allowed prefix that never reach a child. Helm's Kubernetes connection
+/// overrides (`HELM_KUBEAPISERVER`, `HELM_KUBETOKEN`, `HELM_KUBECAFILE`, `HELM_KUBEASUSER`, ...,
+/// all named `HELM_KUBE*`) and `HELM_NAMESPACE` would make helm reach another API server,
+/// identity or namespace than kubectl with the same kubeconfig and context, so the cluster
+/// identity, Lease and ownership checks kubectl makes would not cover what helm changes or
+/// removes. `HELM_DRIVER` (and its `HELM_DRIVER_SQL_CONNECTION_STRING`) would make helm read and
+/// write release records somewhere else than the release Secrets of the namespace, so `helm
+/// list` would not show the releases (and their ownership labels) that run there. Bastion
+/// passes the kubeconfig, context and namespace explicitly; helm and kubectl resolve the
+/// cluster from the same kubeconfig (`KUBECONFIG` or `kubernetes.kubeconfig`).
+const ENV_DENY: &[&str] = &[
+    "HELM_NAMESPACE",
+    "HELM_DRIVER",
+    "HELM_DRIVER_SQL_CONNECTION_STRING",
+];
+
+/// Prefixes of [`ENV_DENY`]-like variables (every one of Helm's `HELM_KUBE*` overrides).
+const ENV_DENY_PREFIX: &[&str] = &["HELM_KUBE"];
+
 /// The allow-listed subset of the current process environment.
 pub fn inherited_env() -> BTreeMap<String, String> {
     allowed_env(std::env::vars())
 }
 
-/// The allow-listed subset ([`ENV_ALLOW`], [`ENV_ALLOW_PREFIX`]) of `vars`.
+/// The allow-listed subset ([`ENV_ALLOW`], [`ENV_ALLOW_PREFIX`]) of `vars`, without
+/// Bastion's secret variables and [`ENV_DENY`] / [`ENV_DENY_PREFIX`].
 fn allowed_env(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
     vars.into_iter()
         .filter(|(k, _)| {
             !k.starts_with("BASTION_SECRET_")
+                && !ENV_DENY.contains(&k.as_str())
+                && !ENV_DENY_PREFIX.iter().any(|p| k.starts_with(p))
                 && (ENV_ALLOW.contains(&k.as_str())
                     || ENV_ALLOW_PREFIX.iter().any(|p| k.starts_with(p)))
         })
@@ -898,6 +920,35 @@ mod tests {
         assert_eq!(
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["AWS_PROFILE", "DOCKER_HOST", "PATH"]
+        );
+    }
+
+    /// Helm's Kubernetes connection, namespace and storage overrides never reach a child: helm
+    /// must reach the cluster, namespace and release records kubectl reaches with the same
+    /// kubeconfig and context. Other Helm settings (caches, plugins, registries) still do.
+    #[test]
+    fn helm_cluster_overrides_of_the_caller_never_reach_children() {
+        let vars = [
+            ("HELM_KUBEAPISERVER", "https://other.example:6443"),
+            ("HELM_KUBETOKEN", "t"),
+            ("HELM_KUBECAFILE", "/tmp/ca.crt"),
+            ("HELM_KUBEASUSER", "admin"),
+            ("HELM_KUBEASGROUPS", "system:masters"),
+            ("HELM_KUBECONTEXT", "other"),
+            ("HELM_KUBEINSECURE_SKIP_TLS_VERIFY", "true"),
+            ("HELM_KUBETLS_SERVER_NAME", "other.example"),
+            ("HELM_NAMESPACE", "other"),
+            ("HELM_DRIVER", "memory"),
+            ("HELM_DRIVER_SQL_CONNECTION_STRING", "postgres://other"),
+            ("HELM_CACHE_HOME", "/tmp/helm-cache"),
+            ("HELM_REGISTRY_CONFIG", "/tmp/registry.json"),
+            ("KUBECONFIG", "/tmp/kubeconfig"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = allowed_env(vars);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["HELM_CACHE_HOME", "HELM_REGISTRY_CONFIG", "KUBECONFIG"]
         );
     }
 

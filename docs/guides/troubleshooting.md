@@ -404,6 +404,10 @@ with exit 5; destroy removes nothing for that target and reports it `failed`.
 `COMPOSE_FILE`, `COMPOSE_PROFILES` and other `COMPOSE_*` variables exported in your shell or CI
 job do not reach `docker compose` when Bastion runs it: the rendered `bastion.env` alone selects
 the Compose files and profiles, so that the check above and Compose read the same model.
+Likewise `HELM_KUBEAPISERVER`, `HELM_KUBETOKEN`, `HELM_KUBECONTEXT`, the other `HELM_KUBE*`
+variables, `HELM_NAMESPACE` and `HELM_DRIVER` do not reach helm: a Kubernetes target's cluster
+comes from its `kubernetes.context` and kubeconfig (`kubernetes.kubeconfig`, else `KUBECONFIG`),
+the same for helm and kubectl.
 
 ## Destroy
 
