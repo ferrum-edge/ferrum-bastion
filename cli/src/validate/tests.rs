@@ -626,6 +626,37 @@ fn cp_dp_data_planes_need_control_plane_urls_bastion_can_derive() {
     assert!(!has(&codes(&cp_file, &vm_dp_file), "BST-3072"));
 }
 
+/// A `role: all` VM target with inline hosts runs what its hosts' groups say: with every host in
+/// `ferrum_dp` it is a data plane only, and needs a control plane like any other.
+#[test]
+fn a_role_all_vm_target_runs_what_its_hosts_groups_say() {
+    let all_dp = json!({"name": "fleet", "type": "vm", "vm": {"hosts": [
+        {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+    ]}});
+    let all_split = json!({"name": "fleet", "type": "vm", "vm": {"hosts": [
+        {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+        {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+    ]}});
+    let cp_inline = json!({"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}});
+    let cp_file = json!({"name": "cp", "type": "vm", "role": "control-plane", "vm": {"inventoryFile": "cp.yml"}});
+    let codes = |targets: Value| {
+        let mut p = cpdp(false, "disabled");
+        p["spec"]["profile"] = json!("distributed");
+        p["spec"]["environments"][0]["targets"] = targets;
+        errors(p)
+    };
+    // Alone, a role-all target whose hosts are all data planes has no control plane.
+    assert!(has(&codes(json!([all_dp])), "BST-3070"));
+    // With hosts in both groups it runs both, and its data planes use its own control planes.
+    let e = codes(json!([all_split]));
+    assert!(!has(&e, "BST-3070") && !has(&e, "BST-3072"), "{e:?}");
+    // Next to a VM control plane with inline hosts, the URLs are derived ...
+    let e = codes(json!([cp_inline, all_dp]));
+    assert!(!has(&e, "BST-3070") && !has(&e, "BST-3072"), "{e:?}");
+    // ... and next to one defined by an inventory file they are not.
+    assert!(has(&codes(json!([cp_file, all_dp])), "BST-3072"));
+}
+
 /// cp-dp on one Kubernetes target (role all) with the given grpcTls source.
 fn k8s_cpdp(grpc: Value) -> Value {
     let mut p = cpdp(false, "generated");

@@ -642,7 +642,7 @@ pub fn schedule(eff: &Effective, only: &[String]) -> Vec<Vec<String>> {
                 .targets
                 .iter()
                 .find(|t| &t.name == n)
-                .is_none_or(|t| t.runs_cp())
+                .is_none_or(|t| crate::render::vm::edge_roles(eff, t).0)
         });
         if !cp.is_empty() {
             out.push(cp);

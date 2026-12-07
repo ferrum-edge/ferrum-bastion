@@ -835,8 +835,10 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             }
         }
         if mode == EdgeMode::CpDp {
-            let cps = eff.env.targets.iter().filter(|t| t.runs_cp()).count();
-            let dps = eff.env.targets.iter().filter(|t| t.runs_dp()).count();
+            // Roles as deployed: the hosts of an inline VM target decide what it runs.
+            let roles = |t: &crate::model::Target| crate::render::vm::edge_roles(eff, t);
+            let cps = eff.env.targets.iter().filter(|t| roles(t).0).count();
+            let dps = eff.env.targets.iter().filter(|t| roles(t).1).count();
             if cps == 0 || dps == 0 {
                 push(
                     Diagnostic::error("BST-3070", Category::Validation, "cp-dp mode needs at least one control-plane and one data-plane target (or a target with role all)")
@@ -861,14 +863,9 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 .env
                 .targets
                 .iter()
-                .any(|c| c.runs_cp() && c.kind == TargetType::Vm);
+                .any(|c| roles(c).0 && c.kind == TargetType::Vm);
             let derivable = !crate::render::vm::cp_grpc_urls(eff).is_empty();
-            for t in eff
-                .env
-                .targets
-                .iter()
-                .filter(|t| t.runs_dp() && !t.runs_cp())
-            {
+            for t in eff.env.targets.iter().filter(|t| roles(t) == (false, true)) {
                 if t.kind == TargetType::Vm && !vm_cp {
                     push(
                         Diagnostic::error(
@@ -1379,18 +1376,19 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         }
         if mode == EdgeMode::CpDp && !r.waves.is_empty() {
             let wave_of = |n: &str| seen.get(n).copied().unwrap_or(usize::MAX);
+            let roles = |t: &crate::model::Target| crate::render::vm::edge_roles(eff, t);
             let last_cp = eff
                 .env
                 .targets
                 .iter()
-                .filter(|t| t.runs_cp() && !t.runs_dp())
+                .filter(|t| roles(t) == (true, false))
                 .map(|t| wave_of(&t.name))
                 .max();
             let first_dp = eff
                 .env
                 .targets
                 .iter()
-                .filter(|t| t.runs_dp() && !t.runs_cp())
+                .filter(|t| roles(t) == (false, true))
                 .map(|t| wave_of(&t.name))
                 .min();
             if let (Some(c), Some(d)) = (last_cp, first_dp)

@@ -162,6 +162,27 @@ pub fn inventory(eff: &Effective, t: &Target) -> Value {
 }
 
 /// CP gRPC URLs of every VM control-plane host in the environment.
+/// Whether a target runs an Edge control plane and a data plane (in that order), from what
+/// Bastion deploys: in cp-dp mode, a VM target with inline hosts runs what its hosts' resolved
+/// groups (the inventory Bastion passes to Ansible) say, so a `role: all` target whose hosts are
+/// all in `ferrum_dp` runs data planes only. Otherwise, and outside cp-dp mode, its role decides.
+pub fn edge_roles(eff: &Effective, t: &Target) -> (bool, bool) {
+    let inline =
+        t.vm.as_ref()
+            .filter(|v| v.inventory_file.is_none() && !v.hosts.is_empty());
+    match inline {
+        Some(vm) if t.kind == TargetType::Vm && eff.products.edge.mode() == EdgeMode::CpDp => {
+            let in_group = |g: &str| {
+                vm.hosts
+                    .iter()
+                    .any(|h| host_groups(eff, t, &h.groups).iter().any(|x| x == g))
+            };
+            (in_group("ferrum_cp"), in_group("ferrum_dp"))
+        }
+        _ => (t.runs_cp(), t.runs_dp()),
+    }
+}
+
 pub fn cp_grpc_urls(eff: &Effective) -> Vec<String> {
     let scheme = if eff.products.edge.grpc_tls_mode() == TlsMode::Disabled {
         "http"
