@@ -9,7 +9,7 @@ locals {
     "managed-by"          = "ferrum-bastion"
     "bastion-stack"       = var.stack_name
     "bastion-environment" = var.environment
-  })
+  }, var.target_name == null ? {} : { "bastion-target" = var.target_name })
 
   resource_group_name = var.create_resource_group ? azurerm_resource_group.this[0].name : var.resource_group_name
 }

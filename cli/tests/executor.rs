@@ -2677,10 +2677,15 @@ fn destroy_without_state_does_not_report_success() {
     assert!(doc.to_string().contains("BST-6301"), "{doc:#}");
 }
 
-/// `tofu show -json` of a destroy plan whose state belongs to `stack`/`env` (the blueprint's
-/// ownership output and one deleted, tagged resource).
+/// `tofu show -json` of a destroy plan whose state belongs to `stack`/`env`, target `eu-west-1`
+/// of the aws-vm-fleet fixture (the blueprint's ownership output and one deleted, tagged
+/// resource).
 fn destroy_plan_json(stack: &str, env: &str) -> String {
-    let owner = serde_json::json!({"managed-by": "ferrum-bastion", "bastion-stack": stack, "bastion-environment": env});
+    destroy_plan_json_for(stack, env, "eu-west-1")
+}
+
+fn destroy_plan_json_for(stack: &str, env: &str, target: &str) -> String {
+    let owner = serde_json::json!({"managed-by": "ferrum-bastion", "bastion-stack": stack, "bastion-environment": env, "bastion-target": target});
     serde_json::json!({
         "format_version": "1.2",
         "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": owner}}}},
@@ -2726,6 +2731,26 @@ fn destroy_refuses_a_state_that_belongs_to_another_environment() {
         "{:#?}",
         fake.lines()
     );
+    // So is the state of another target of the same environment (a backend key edited to
+    // point at it), and a state provisioned without the target tag.
+    for target in [Some("us-east-1"), None] {
+        let plan = match target {
+            Some(t) => destroy_plan_json_for("shop", "staging", t),
+            None => destroy_plan_json_for("shop", "staging", "x")
+                .replace(",\"bastion-target\":\"x\"", ""),
+        };
+        assert!(!plan.contains("\"x\""), "{plan}");
+        let fake = FakeRunner::new();
+        fake.ok(&["tofu", "show", "-json"], &plan);
+        let (code, doc) = f.json(&fake, &destroy);
+        assert_eq!(code, 1, "{doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-5204") && text.contains("target eu-west-1"),
+            "{doc:#}"
+        );
+        assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    }
     // A state whose owner cannot be established is refused the same way.
     let fake = FakeRunner::new();
     fake.ok(&["tofu", "show", "-json"], "{\"format_version\":\"1.2\",\"resource_changes\":[{\"address\":\"aws_iam_role.x\",\"mode\":\"managed\",\"change\":{\"actions\":[\"delete\"],\"before\":{}}}]}");

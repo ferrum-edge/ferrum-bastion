@@ -27,7 +27,7 @@ Credentials come from Application Default Credentials on the runner (`gcloud aut
 application-default login`, or a CI workload identity). Bastion never stores them.
 
 Labels are sanitized to GCP rules: lowercase `[a-z0-9_-]`, at most 63 characters, keys start with
-a letter. `managed-by`, `bastion-stack` and `bastion-environment` are always added and cannot be
+a letter. `managed-by`, `bastion-stack`, `bastion-environment` and (with `target_name`) `bastion-target` are always added and cannot be
 overridden. `name_prefix` is limited to 24 characters, because the service account ID
 `<prefix>-edge` must fit in 30.
 
@@ -143,6 +143,7 @@ and updates replace instances.
 |---|---|---|---|
 | `stack_name` | `string` | required | Bastion stack name (metadata.name), a DNS label. |
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
+| `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | GCP region, for example europe-west1. |
 | `labels` | `map(string)` | `{}` | Labels (sanitized to GCP rules); managed-by, bastion-stack and bastion-environment are always added. |
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |

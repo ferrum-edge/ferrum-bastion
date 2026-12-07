@@ -10,6 +10,17 @@ variable "environment" {
   type        = string
 }
 
+variable "target_name" {
+  description = "Bastion target name as a label (lowercase letters, digits and '-'), tagged bastion-target with the other ownership tags. Bastion always sets it, and destroy requires it on the state it removes."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.target_name == null || can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.target_name))
+    error_message = "target_name must be a DNS label."
+  }
+}
+
 variable "region" {
   description = "Azure location, for example westeurope."
   type        = string

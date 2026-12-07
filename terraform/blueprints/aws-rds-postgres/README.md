@@ -63,6 +63,7 @@ commands.
 |---|---|---|---|
 | `stack_name` | `string` | required | Stack name (metadata.name). |
 | `environment` | `string` | required | Environment name. |
+| `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | AWS region. |
 | `labels` | `map(string)` | `{}` | Extra tags (ownership tags are always set). |
 | `ferrum_edge_image` | `string` | `""` | Common variable; ignored (no compute in this blueprint). |

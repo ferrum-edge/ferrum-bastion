@@ -30,7 +30,7 @@ Run it by hand like any root module (`tofu init`, `plan -out`, review, `apply` t
 credentials come from the operator's normal AWS configuration. Bastion never stores them.
 
 Every taggable resource carries `managed-by = ferrum-bastion`, `bastion-stack` and
-`bastion-environment`:
+`bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it):
 - through provider `default_tags`, and through the launch template for ASG-launched instances,
   volumes and ENIs
 - these three keys cannot be overridden through `labels`
@@ -107,8 +107,9 @@ using it.
 |---|---|---|---|
 | `stack_name` | `string` | required | Stack name (metadata.name). |
 | `environment` | `string` | required | Environment name. |
+| `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | AWS region, e.g. eu-west-1. |
-| `labels` | `map(string)` | `{}` | Extra tags. managed-by, bastion-stack and bastion-environment are always set by the blueprint and cannot be overridden. |
+| `labels` | `map(string)` | `{}` | Extra tags. managed-by, bastion-stack, bastion-environment and (with `target_name`) bastion-target are always set by the blueprint and cannot be overridden. |
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned Edge image (common variable). Ignored: this blueprint installs the release binary. |
 | `ferrum_edge_version` | `string` | required | Ferrum Edge version, e.g. 1.0.1. |
 | `ferrum_edge_binary_sha256` | `map(string)` | required | arch (x86_64, aarch64) -> sha256 of ferrum-edge-linux-<arch> (from the lockfile). |

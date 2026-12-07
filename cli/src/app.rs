@@ -2338,7 +2338,14 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         .and_then(|_| ex.run(&pl).map(|_| ()))
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
-        .and_then(|out| exec::check_destroy_plan_owner(&out.stdout, ex.ctx.stack(), ex.ctx.env()))
+        .and_then(|out| {
+            exec::check_destroy_plan_owner(
+                &out.stdout,
+                ex.ctx.stack(),
+                ex.ctx.env(),
+                &crate::render::infra::target_label(&t.name),
+            )
+        })
         .and_then(|deleted| {
             if deleted == 0 && applied {
                 Err(BastionError::failure(

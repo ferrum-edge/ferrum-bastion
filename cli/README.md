@@ -270,10 +270,11 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   removal (BST-5203, exit 5). Pass `--delete-data` to destroy the blueprint, or `--target` to
   destroy only other targets.
 - Before applying a destroy plan, Bastion reads the saved plan (`tofu show -json`, never printed)
-  and establishes that the selected state belongs to this stack and environment: the blueprint's
-  ownership output (`labels` or `tags`: `managed-by`, `bastion-stack`, `bastion-environment`)
-  must name them, and no resource the plan deletes may carry ownership tags of another stack or
-  environment (BST-5204). A state without that output (an apply that failed early) passes only
+  and establishes that the selected state belongs to this stack, environment and target: the
+  blueprint's ownership output (`labels` or `tags`: `managed-by`, `bastion-stack`,
+  `bastion-environment`, `bastion-target`) must name them, and no resource the plan deletes may
+  carry ownership tags of another stack, environment or target (BST-5204). A backend edited to
+  point at another target's state is refused this way. A state without that output (an apply that failed early) passes only
   when a deleted resource carries matching tags; otherwise its owner is unknown and nothing is
   destroyed (BST-5205). The refused target's destroy is `failed`. Validation also refuses two
   targets that select the same remote state (BST-3025). The destroy plan file is the run's own
@@ -427,7 +428,7 @@ Rules worth knowing:
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
-| BST-5204 / 5205 | infrastructure destroy: the selected state (its ownership output, or a deleted resource's tags) names another stack or environment / its owner cannot be established; nothing is destroyed for that target (`failed`) |
+| BST-5204 / 5205 | infrastructure destroy: the selected state (its ownership output, or a deleted resource's tags) names another stack, environment or target / its owner cannot be established; nothing is destroyed for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
 | BST-5207 | deploy, apply, provision: a target's last successful deployment runs under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives; refused before anything changes (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |

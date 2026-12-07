@@ -64,13 +64,13 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
   target with managed infrastructure also needs `--delete-data`: without it, `destroy` refuses
   before any prompt or removal (BST-5203, exit 5). Use `--target` to destroy only other targets.
   Before applying the destroy plan it checks the plan's state: the blueprint's ownership output
-  must name this stack and environment, and no resource to delete may be tagged for another one
-  (BST-5204); a state whose owner cannot be established is not destroyed (BST-5205). Two targets
+  must name this stack, environment and target, and no resource to delete may be tagged for
+  another one (BST-5204); a state whose owner cannot be established is not destroyed (BST-5205). Two targets
   of a stack may not share a remote state (BST-3025).
   Targets with `ownership: existing` render no infrastructure and are never touched.
 - Blueprints are brownfield first: pass the IDs of networks, databases and DNS zones you already
   have and they are looked up, not created or modified. Everything a blueprint creates is tagged
-  `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.
+  `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.
 - Bastion never creates the state backend; `backend.tf` only points at the one you declare.
   `backend.config` takes only the documented non-secret parameters of the backend type (for
   example `bucket`, `key`, `region`, `encrypt`, `use_lockfile`, `profile`, `role_arn` for s3;

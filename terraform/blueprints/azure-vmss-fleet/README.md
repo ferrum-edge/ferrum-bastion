@@ -26,7 +26,7 @@ Run it by hand like any root module (`tofu init`, `tofu plan -out`, review, `tof
 plan; OpenTofu or Terraform >= 1.11). Azure credentials come from the operator's Azure CLI login,
 `ARM_*` environment or the runner's managed identity. Bastion never stores them.
 
-Every resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`.
+Every resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it).
 These keys are merged after `labels`, so they cannot be overridden.
 
 ## Brownfield first
@@ -145,6 +145,7 @@ range, or use Azure Bastion. Port 22 is denied by default.
 |---|---|---|---|
 | `stack_name` | `string` | required | Bastion stack name (metadata.name), a DNS label. |
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
+| `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | Azure location, for example westeurope. |
 | `labels` | `map(string)` | `{}` | Tags for every resource; the ownership tags managed-by, bastion-stack and bastion-environment are always added. |
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |
