@@ -1797,14 +1797,17 @@ pub fn destroy_targets(
 fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model::Infrastructure) {
     let ex = a.ex;
     let t = &tc.target;
+    // The run's own destroy plan: the plan inspected below is the plan applied.
+    let plan_file = format!("bastion-destroy-{}.tfplan", ex.run_id);
     let plan = tc.tofu(&[
         "plan",
         "-destroy",
         "-input=false",
-        "-out=bastion-destroy.tfplan",
+        &format!("-out={plan_file}"),
     ]);
-    let apply = tc.tofu(&["apply", "-input=false", "bastion-destroy.tfplan"]);
-    let (Some(pl), Some(ap), Some(dir)) = (plan, apply, tc.infra_dir()) else {
+    let show = tc.tofu(&["show", "-json", &plan_file]);
+    let apply = tc.tofu(&["apply", "-input=false", &plan_file]);
+    let (Some(pl), Some(sh), Some(ap), Some(dir)) = (plan, show, apply, tc.infra_dir()) else {
         return;
     };
     let action = format!("{}; {}", pl.display(), ap.display());
@@ -1840,7 +1843,12 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         .map(|i| ex.run(&i).map(|_| ()))
         .unwrap_or(Ok(()))
         .and_then(|_| ex.run(&pl).map(|_| ()))
+        // The plan JSON holds state values, sensitive ones included: never shown or recorded.
+        .and_then(|_| ex.run_read(&sh.sensitive()))
+        .and_then(|out| exec::check_destroy_plan_owner(&out.stdout, ex.ctx.stack(), ex.ctx.env()))
         .and_then(|_| ex.run(&ap).map(|_| ()));
+    // Spent or refused, the saved plan can hold sensitive values: remove it.
+    let _ = std::fs::remove_file(dir.join(&plan_file));
     a.act(&t.name, action, r);
 }
 

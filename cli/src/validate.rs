@@ -272,6 +272,40 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
             );
         }
     }
+    // One state per target: destroy establishes a state's owner from the stack and environment
+    // it records, so two targets must never select the same remote state.
+    let mut states: Vec<(String, String, String)> = Vec::new();
+    for (i, e) in spec.environments.iter().enumerate() {
+        for (j, t) in e.targets.iter().enumerate() {
+            let Some(loc) = t
+                .managed_infra()
+                .and_then(|i| i.backend.as_ref())
+                .and_then(crate::render::infra::remote_state_location)
+            else {
+                continue;
+            };
+            if let Some((env, target, _)) = states.iter().find(|(_, _, l)| *l == loc) {
+                out.push(
+                    Diagnostic::error(
+                        "BST-3025",
+                        Category::Validation,
+                        format!(
+                            "target {} and target {target} of environment {env} select the same remote state ({loc}): each target needs its own state",
+                            t.name
+                        ),
+                    )
+                    .env(&e.name)
+                    .target(&t.name)
+                    .path(format!(
+                        "/spec/environments/{i}/targets/{j}/infrastructure/backend/config"
+                    ))
+                    .hint("give each target its own key (s3, azurerm) or prefix (gcs)"),
+                );
+            } else {
+                states.push((e.name.clone(), t.name.clone(), loc));
+            }
+        }
+    }
     out
 }
 

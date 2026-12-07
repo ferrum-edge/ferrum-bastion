@@ -221,6 +221,39 @@ pub fn backend_key_problems(
         .collect()
 }
 
+/// The location of a remote state (`s3://bucket/[workspace_key_prefix/]key`,
+/// `azurerm://account/container/key`, `gcs://bucket/prefix`), to tell two targets that share
+/// one. None for local state, which lives in each target's own render directory.
+pub fn remote_state_location(b: &crate::model::Backend) -> Option<String> {
+    let get = |k: &str| {
+        b.config.get(k).map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    };
+    let or_empty = |k: &str| get(k).unwrap_or_default();
+    match b.kind.as_str() {
+        "s3" => Some(format!(
+            "s3://{}/{}/{}",
+            or_empty("bucket"),
+            or_empty("workspace_key_prefix"),
+            or_empty("key")
+        )),
+        "azurerm" => Some(format!(
+            "azurerm://{}/{}/{}",
+            or_empty("storage_account_name"),
+            or_empty("container_name"),
+            or_empty("key")
+        )),
+        "gcs" => Some(format!(
+            "gcs://{}/{}",
+            or_empty("bucket"),
+            or_empty("prefix")
+        )),
+        _ => None,
+    }
+}
+
 pub fn remote_backend(infra: &Infrastructure) -> bool {
     infra.backend.as_ref().is_some_and(|b| b.kind != "local")
 }

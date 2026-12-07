@@ -338,6 +338,17 @@ before it asks for confirmation or removes anything, in any environment. Pass `-
 destroy the blueprint, or `--target <name>` to destroy only targets without managed
 infrastructure. Infrastructure with `ownership: existing` is never touched.
 
+### `the selected state belongs to another stack or environment` (BST-5204) or `the owner of the selected state cannot be established` (BST-5205)
+
+Before it applies a destroy plan, `destroy` checks that the state `infrastructure.backend`
+selects is this stack environment's own: the blueprint's ownership output (`labels` or `tags`)
+must name the stack and environment, and no resource to delete may be tagged for another one.
+The target's destroy is then `failed` and nothing is destroyed. Check the backend's bucket, key
+or prefix: a staging stack pointed at production's state key is the case this guards against.
+BST-5205 means the state has no ownership output and no deleted resource carries ownership
+tags; inspect it with `tofu state list` in the target's working directory before removing
+anything by hand.
+
 ## Protected environments (exit 5)
 
 | Code | Refusal | What to do |

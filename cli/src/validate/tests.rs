@@ -799,6 +799,26 @@ fn backend_config_refuses_credentials_and_unknown_parameters() {
 }
 
 #[test]
+fn two_targets_never_share_a_remote_state() {
+    let fleet_target = |name: &str, key: &str| {
+        json!({"name": name, "type": "vm", "region": "eu-west-1", "infrastructure": {
+            "provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet",
+            "backend": {"type": "s3", "config": {"bucket": "b", "key": key, "region": "eu-west-1"}}
+        }})
+    };
+    let stack = |staging_key: &str, prod_key: &str| {
+        json!({"spec": {"environments": [
+            {"name": "staging", "targets": [fleet_target("a", staging_key)]},
+            {"name": "prod", "targets": [fleet_target("a", prod_key)]}
+        ]}})
+    };
+    let e = errors(stack("shop/a.tfstate", "shop/a.tfstate"));
+    assert!(has(&e, "BST-3025"), "{e:?}");
+    let e = errors(stack("shop/staging/a.tfstate", "shop/prod/a.tfstate"));
+    assert!(!has(&e, "BST-3025"), "{e:?}");
+}
+
+#[test]
 fn backend_parameter_lists_never_overlap() {
     use crate::render::infra::{backend_allowed_keys, backend_credential_keys};
     for kind in ["local", "s3", "azurerm", "gcs"] {

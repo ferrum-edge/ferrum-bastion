@@ -1959,9 +1959,87 @@ fn destroy_without_state_does_not_report_success() {
     assert!(wd.is_dir(), "{}", wd.display());
     std::fs::write(wd.join("terraform.tfstate"), "{}").unwrap();
     let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
     let (code, doc) = f.json(&fake, &destroy);
     assert_eq!(code, 0, "{doc:#}");
-    assert!(!find(&fake.calls(), &["tofu", "plan", "-destroy"]).is_empty());
+    let calls = fake.calls();
+    let plan = find(&calls, &["tofu", "plan", "-destroy"]);
+    assert_eq!(plan.len(), 1);
+    let run_plan = format!("bastion-destroy-{}.tfplan", doc["runId"].as_str().unwrap());
+    assert!(plan[0].argv().contains(&format!("-out={run_plan}")));
+    let apply = find(&calls, &["tofu", "apply"]);
+    assert_eq!(apply.len(), 1);
+    assert_eq!(apply[0].argv().last(), Some(&run_plan));
+}
+
+/// `tofu show -json` of a destroy plan whose state belongs to `stack`/`env` (the blueprint's
+/// ownership output and one deleted, tagged resource).
+fn destroy_plan_json(stack: &str, env: &str) -> String {
+    let owner = serde_json::json!({"managed-by": "ferrum-bastion", "bastion-stack": stack, "bastion-environment": env});
+    serde_json::json!({
+        "format_version": "1.2",
+        "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": owner}}}},
+        "resource_changes": [{"address": "aws_lb.this", "mode": "managed", "change": {"actions": ["delete"], "before": {"tags_all": owner}}}],
+    })
+    .to_string()
+}
+
+#[test]
+fn destroy_refuses_a_state_that_belongs_to_another_environment() {
+    // The staging stack points at production's state key (a shared account, a copy-paste).
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let (code, doc) = f.json(
+        &fleet_fake("Plan: 3 to add, 0 to change, 0 to destroy.\n"),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "production"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    // A refused action is a failed destroy action (exit 1 when every action failed).
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(doc["status"], "failed", "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5204"), "{doc:#}");
+    assert!(text.contains("nothing was destroyed"), "{doc:#}");
+    let calls = fake.calls();
+    assert_eq!(find(&calls, &["tofu", "plan", "-destroy"]).len(), 1);
+    assert!(
+        find(&calls, &["tofu", "apply"]).is_empty(),
+        "{:#?}",
+        fake.lines()
+    );
+    // A state whose owner cannot be established is refused the same way.
+    let fake = FakeRunner::new();
+    fake.ok(&["tofu", "show", "-json"], "{\"format_version\":\"1.2\",\"resource_changes\":[{\"address\":\"aws_iam_role.x\",\"mode\":\"managed\",\"change\":{\"actions\":[\"delete\"],\"before\":{}}}]}");
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5205"), "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // The plan JSON (state values) never reaches the report.
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!doc.to_string().contains("tags_all"), "{doc:#}");
 }
 
 #[test]
