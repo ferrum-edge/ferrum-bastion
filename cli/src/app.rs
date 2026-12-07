@@ -515,10 +515,13 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
     let root = p.state.deployed_dir(ctx.stack(), ctx.env());
     let tcs = s.target_ctxs(&p, &root, &compose)?;
     let mut steps = plan::build(&ctx, &tcs, &s.g().targets, true);
-    // Paths below the stack directory are shown relative to it, so a plan approved in one
-    // checkout compares equal to the same plan made in another (pipelines/scripts).
+    // Paths below the state directory and stack directory are normalized so a plan approved in
+    // one checkout (or with a different --state-dir) compares equal to the same plan in another
+    // (pipelines/scripts).
     let base = format!("{}/", p.loaded.dir.display());
+    let state_base = format!("{}/", p.state.root.display());
     for st in &mut steps {
+        st.command = st.command.replace(&state_base, "./.bastion/");
         st.command = st.command.replace(&base, "./");
     }
     let waves = plan::schedule(&p.eff, &s.g().targets);
@@ -968,7 +971,7 @@ fn cmd_deploy(
         log: s.log,
     };
     let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
-    validate_retire_vm_hosts(&exec, &tcs, &flags.retire_vm_host)?;
+    validate_retire_vm_hosts(&exec, &tcs, &flags.retire_vm_host, false)?;
     let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
     let infra_prep: Vec<Step> = all
         .iter()
@@ -1259,11 +1262,13 @@ fn record_attempts(
             legacy_k8s.get(&t.name),
         )?;
         let vm_hosts = merged_vm_hosts(t, previous.as_ref(), retire_vm_host);
+        let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
                 kubernetes,
                 vm_hosts,
+                vm_host_ids,
                 infra_only,
                 ..prev
             },
@@ -1271,6 +1276,7 @@ fn record_attempts(
                 let mut r = state::DeploymentRecord::new(run, &t.name, identity);
                 r.kubernetes = kubernetes;
                 r.vm_hosts = vm_hosts;
+                r.vm_host_ids = vm_host_ids;
                 r.infra_only = infra_only;
                 r
             }
@@ -1351,12 +1357,27 @@ fn validate_retire_vm_hosts_inline(targets: &[&Target], retire_vm_host: &[String
     Ok(())
 }
 
+/// Recorded VM machine identities minus any hosts explicitly retired via `--retire-vm-host`.
+fn merged_vm_host_ids(
+    previous: Option<&state::DeploymentRecord>,
+    retire_vm_host: &[String],
+) -> BTreeMap<String, String> {
+    let mut ids = previous.map(|r| r.vm_host_ids.clone()).unwrap_or_default();
+    for h in retire_vm_host {
+        ids.remove(h);
+    }
+    ids
+}
+
 /// Full validation for `--retire-vm-host` under lock: enforces inline checks and also refuses
 /// retiring any host still present in an external Ansible inventory (`vm.inventoryFile`).
+/// On `destroy`, an empty external inventory is permitted ONLY when a non-empty recorded host set
+/// is fully accounted for by `retire_vm_host` (allowing retirement of the last external VM host).
 fn validate_retire_vm_hosts(
     ex: &Executor,
     tcs: &[TargetCtx],
     retire_vm_host: &[String],
+    is_destroy: bool,
 ) -> Result<()> {
     if retire_vm_host.is_empty() {
         return Ok(());
@@ -1373,7 +1394,17 @@ fn validate_retire_vm_hosts(
             .and_then(|v| v.inventory_file.as_ref())
             .is_some()
         {
-            let resolved = ex.resolve_external_vm_hosts(tc)?;
+            let allow_empty = is_destroy
+                && state::DeploymentRecord::load(
+                    ex.ctx.state,
+                    ex.ctx.stack(),
+                    ex.ctx.env(),
+                    &t.name,
+                )?
+                .is_some_and(|r| {
+                    !r.vm_hosts.is_empty() && r.vm_hosts.iter().all(|h| retire_vm_host.contains(h))
+                });
+            let resolved = ex.resolve_external_vm_hosts(tc, allow_empty)?;
             let active: Vec<&str> = retire_vm_host
                 .iter()
                 .filter(|r| resolved.contains(*r))
@@ -1532,9 +1563,11 @@ fn record_deployments(
             legacy_k8s.get(&t.name),
         )?;
         let vm_hosts = merged_vm_hosts(t, previous.as_ref(), retire_vm_host);
+        let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
         record.vm_hosts = vm_hosts;
+        record.vm_host_ids = vm_host_ids;
         record.infra_only = infra_only;
         // A provision deploys no application: data a destroy kept is still only kept data.
         if mode == Mode::Provision {
@@ -1569,6 +1602,7 @@ fn kubernetes_record(
             })
             .collect(),
         secrets: exec::managed_secret_names(l),
+        secret_keys: BTreeMap::new(),
         config_map: l.config_file.is_some(),
         namespace_created: l.create_namespace,
         manifest_objects: objects
@@ -2658,7 +2692,7 @@ fn cmd_destroy(
     // recorded) whose kube contexts reach the same namespace of the same cluster (BST-5210),
     // and refuse retiring any VM host still present in an inline or external inventory (BST-5014).
     check_destroy_shared_namespaces(&p, &ex, &tcs)?;
-    validate_retire_vm_hosts(&ex, &tcs, retire_vm_host)?;
+    validate_retire_vm_hosts(&ex, &tcs, retire_vm_host, true)?;
     // A selected target without a rendered directory (never deployed from this state
     // directory, or its directory is gone) is rendered from the current stack, and so is one
     // whose render a later, failed deployment wrote for other names than its deployment record
@@ -2871,6 +2905,9 @@ fn record_kept_data(
     };
     if !retire_vm_host.is_empty() {
         record.vm_hosts.retain(|h| !retire_vm_host.contains(h));
+        for h in retire_vm_host {
+            record.vm_host_ids.remove(h);
+        }
     }
     record.data_kept_by = Some(run.run_id.clone());
     // What a failed attempt created went with this destroy, apart from the data it keeps.
@@ -3437,59 +3474,108 @@ pub fn destroy_targets(
                             merged_vm_hosts(t, rec.as_ref(), retire_vm_host)
                                 .into_iter()
                                 .collect();
+                        let all_recorded_retired = rec.as_ref().is_some_and(|r| {
+                            !r.vm_hosts.is_empty()
+                                && r.vm_hosts.iter().all(|h| retire_vm_host.contains(h))
+                        });
+                        let inline_empty = t.vm.as_ref().is_none_or(|v| v.hosts.is_empty());
                         let ext_res = if t
                             .vm
                             .as_ref()
                             .and_then(|v| v.inventory_file.as_ref())
                             .is_some()
                         {
-                            ex.resolve_external_vm_hosts(tc)
+                            ex.resolve_external_vm_hosts(tc, all_recorded_retired)
                         } else {
                             Ok(std::collections::BTreeSet::new())
                         };
-                        let r = ext_res
-                            .and_then(|ext| {
+                        match ext_res {
+                            Err(e) => a.act(&t.name, spec.display(), Err(e)),
+                            Ok(ext) => {
                                 expected.extend(ext);
-                                ex.run(&spec)
-                            })
-                            .and_then(|o| {
-                                let completed = exec::ansible_completed_hosts(&o.stdout, "remove");
-                                if completed.is_empty() {
-                                    return Err(BastionError::failure(
-                                        "BST-6015",
+                                if expected.is_empty() && all_recorded_retired && inline_empty {
+                                    if let Some(mut r) = rec.clone() {
+                                        r.vm_hosts.retain(|h| !retire_vm_host.contains(h));
+                                        for h in retire_vm_host {
+                                            r.vm_host_ids.remove(h);
+                                        }
+                                        if let Err(e) = r.save(ex.ctx.state) {
+                                            a.act(&t.name, spec.display(), Err(e));
+                                            continue;
+                                        }
+                                    }
+                                    a.skip(
+                                        &t.name,
+                                        "ansible-playbook playbooks/remove.yml".into(),
                                         format!(
-                                            "ansible-playbook {} exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry): refusing to treat removal as succeeded",
-                                            render::vm::REMOVE_PLAYBOOK
+                                            "all recorded VM host(s) explicitly retired via --retire-vm-host ({})",
+                                            retire_vm_host.join(", ")
                                         ),
-                                    )
-                                    .with_hint(
-                                        "check that the inventory defines hosts in the Ferrum groups and that no Ansible tag/limit filter skipped removal, then rerun destroy",
-                                    ));
+                                    );
+                                } else {
+                                    let recorded_ids = rec
+                                        .as_ref()
+                                        .map(|r| r.vm_host_ids.clone())
+                                        .unwrap_or_default();
+                                    let r = ex.run(&spec).and_then(|o| {
+                                        let completed =
+                                            exec::ansible_completed_host_ids(&o.stdout, "remove");
+                                        let completed_names: std::collections::BTreeSet<String> =
+                                            completed.keys().cloned().collect();
+                                        if completed.is_empty() {
+                                            return Err(BastionError::failure(
+                                                "BST-6015",
+                                                format!(
+                                                    "ansible-playbook {} exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry): refusing to treat removal as succeeded",
+                                                    render::vm::REMOVE_PLAYBOOK
+                                                ),
+                                            )
+                                            .with_hint(
+                                                "check that the inventory defines hosts in the Ferrum groups and that no Ansible tag/limit filter skipped removal, then rerun destroy",
+                                            ));
+                                        }
+                                        let missing: Vec<String> = expected
+                                            .difference(&completed_names)
+                                            .cloned()
+                                            .collect();
+                                        if !missing.is_empty() {
+                                            return Err(BastionError::failure(
+                                                "BST-6015",
+                                                format!(
+                                                    "ansible-playbook {} did not remove recorded VM host(s) {}: refusing to treat partial VM removal as succeeded",
+                                                    render::vm::REMOVE_PLAYBOOK,
+                                                    missing.join(", ")
+                                                ),
+                                            )
+                                            .with_hint(
+                                                "restore the missing host(s) in the inventory so remove.yml tears them down (or pass --retire-vm-host <host> for already-decommissioned hosts), then rerun destroy",
+                                            ));
+                                        }
+                                        if let Some(mismatch) = exec::vm_host_id_mismatch(
+                                            &recorded_ids,
+                                            &completed,
+                                            retire_vm_host,
+                                        ) {
+                                            return Err(BastionError::failure("BST-6015", mismatch)
+                                                .with_hint(
+                                                    "confirm the original VM is stopped and pass --retire-vm-host <host> to retire it explicitly, then rerun destroy",
+                                                ));
+                                        }
+                                        if !retire_vm_host.is_empty()
+                                            && let Some(mut r) = rec.clone()
+                                        {
+                                            r.vm_hosts.retain(|h| !retire_vm_host.contains(h));
+                                            for h in retire_vm_host {
+                                                r.vm_host_ids.remove(h);
+                                            }
+                                            r.save(ex.ctx.state)?;
+                                        }
+                                        Ok(())
+                                    });
+                                    a.act(&t.name, spec.display(), r);
                                 }
-                                let missing: Vec<String> =
-                                    expected.difference(&completed).cloned().collect();
-                                if !missing.is_empty() {
-                                    return Err(BastionError::failure(
-                                        "BST-6015",
-                                        format!(
-                                            "ansible-playbook {} did not remove recorded VM host(s) {}: refusing to treat partial VM removal as succeeded",
-                                            render::vm::REMOVE_PLAYBOOK,
-                                            missing.join(", ")
-                                        ),
-                                    )
-                                    .with_hint(
-                                        "restore the missing host(s) in the inventory so remove.yml tears them down (or pass --retire-vm-host <host> for already-decommissioned hosts), then rerun destroy",
-                                    ));
-                                }
-                                if !retire_vm_host.is_empty()
-                                    && let Some(mut r) = rec.clone()
-                                {
-                                    r.vm_hosts.retain(|h| !retire_vm_host.contains(h));
-                                    r.save(ex.ctx.state)?;
-                                }
-                                Ok(())
-                            });
-                        a.act(&t.name, spec.display(), r);
+                            }
+                        }
                     }
                 }
             }
@@ -3549,6 +3635,32 @@ pub fn destroy_targets(
     (a.list, a.infra)
 }
 
+/// Backend- and workspace-bound infrastructure identity for `<target>/infra-destroy-apply`, so
+/// retrying a destroy after pointing `infrastructure.backend` at a different bucket/key/workspace
+/// (with the same provider and blueprint) still trips BST-6302 instead of bypassing it.
+fn infra_state_identity(t: &Target) -> Option<Value> {
+    let i = t.managed_infra()?;
+    let backend_type = i
+        .backend
+        .as_ref()
+        .map(|b| b.kind.as_str())
+        .unwrap_or("local");
+    let backend_config = i
+        .backend
+        .as_ref()
+        .map(|b| crate::util::sorted(&serde_json::to_value(&b.config).unwrap_or(Value::Null)));
+    let local_path =
+        (!render::infra::remote_backend(i)).then(|| render::infra::local_state_path(i));
+    Some(json!({
+        "provider": i.provider,
+        "blueprint": i.blueprint,
+        "backendType": backend_type,
+        "backendConfig": backend_config,
+        "localStatePath": local_path,
+        "workspace": "default",
+    }))
+}
+
 /// `tofu plan -destroy` + `apply` of a target's managed infrastructure. A target whose
 /// provision succeeded according to the history, and that no destroy undid since, fails
 /// instead of "destroying" nothing: without a remote backend, when the local state file is gone
@@ -3579,9 +3691,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
             return;
         }
     };
-    let infra_identity = render::identity(ex.ctx.eff, t)
-        .get("infrastructure")
-        .cloned();
+    let infra_identity = infra_state_identity(t);
     let destroy_applied = match state::infra_destroy_applied(
         ex.ctx.state,
         ex.ctx.stack(),

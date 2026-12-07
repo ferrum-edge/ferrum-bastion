@@ -340,3 +340,24 @@ run "blueprint_postgres_contract_outputs" {
     error_message = "render-contract outputs"
   }
 }
+
+run "blueprint_postgres_greenfield_plans_without_existing_subnet" {
+  command = plan
+
+  module {
+    source = "../../../terraform/blueprints/azure-postgres-flexible"
+  }
+
+  variables {
+    stack_name          = "demo"
+    environment         = "prod"
+    region              = "westeurope"
+    resource_group_name = "rg-ferrum"
+    key_vault_id        = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-ferrum-test"
+  }
+
+  assert {
+    condition     = output.network_created.vnet && output.network_created.postgres_subnet && !output.network_created.edge_subnet
+    error_message = "greenfield postgres blueprint must plan VNet, delegated subnet and private DNS link"
+  }
+}

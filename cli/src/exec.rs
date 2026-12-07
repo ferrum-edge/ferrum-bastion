@@ -117,9 +117,20 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Annotation placed on Bastion-managed Kubernetes Secrets listing the sorted comma-separated
+/// key names written by Bastion (no secret values), so even a stateless fresh runner can tell
+/// whether a missing generated key was previously deployed (BST-6113) vs newly introduced.
+pub const MANAGED_KEYS_ANNOTATION: &str = "bastion.ferrumedge.com/managed-keys";
+
+/// Read a managed Secret's `.data` map and `bastion.ferrumedge.com/managed-keys` annotation
+/// together (`<json>\t<comma-separated keys>`).
+pub const SECRET_DATA_AND_KEYS_FIELDS: &str =
+    r#"jsonpath={.data}{"\t"}{.metadata.annotations.bastion\.ferrumedge\.com/managed-keys}"#;
+
 /// Parse `ansible-inventory --list` JSON and return every hostname belonging to any Ferrum group
 /// (`ferrum_edge`, `ferrum_cp`, `ferrum_dp`, `ferrum_foundry`, `ferrum_nexus`), following nested
-/// `children` groups.
+/// `children` groups. Refuses hostnames containing Ansible host-pattern metacharacters so
+/// `--limit` can safely target the exact resolved host set.
 pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
     const FERRUM_GROUPS: &[&str] = &[
         "ferrum_edge",
@@ -165,19 +176,40 @@ pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
     for g in FERRUM_GROUPS {
         collect(&root, g, &mut seen, &mut hosts);
     }
+    for h in &hosts {
+        let unsafe_host = h.starts_with('-')
+            || h.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ',' | ':' | '*' | '?' | '[' | ']' | '!' | '&' | '~' | ';' | '@'
+                    )
+            });
+        if unsafe_host {
+            return Err(BastionError::failure(
+                "BST-6015",
+                format!(
+                    "external VM inventory hostname '{h}' contains characters unsafe for Ansible --limit"
+                ),
+            ));
+        }
+    }
     Ok(hosts)
 }
 
-/// Parse hosts that completed a Bastion lifecycle playbook (`site`, `verify`, or `remove`).
-/// Requires BOTH:
-/// 1. An untagged `BASTION_PLAYBOOK_COMPLETE playbook=<playbook> host=<host>` marker emitted by
-///    the playbook's final play (prevents inherited tag filters or `Gathering Facts`-only runs
-///    from looking like a succeeded lifecycle run), AND
+/// Parse hosts (and optional `host_id` machine identities) that completed a Bastion lifecycle
+/// playbook (`site`, `verify`, or `remove`). Requires BOTH:
+/// 1. An untagged `BASTION_PLAYBOOK_COMPLETE playbook=<playbook> host=<host> [host_id=<id>]`
+///    marker emitted by the playbook's final play (prevents inherited tag filters or
+///    `Gathering Facts`-only runs from looking like a succeeded lifecycle run), AND
 /// 2. A clean `PLAY RECAP` line for `<host>` with `ok > 0`, `failed=0`, and `unreachable=0`.
-pub fn ansible_completed_hosts(stdout: &str, playbook: &str) -> BTreeSet<String> {
+pub fn ansible_completed_host_ids(
+    stdout: &str,
+    playbook: &str,
+) -> BTreeMap<String, Option<String>> {
     let clean = strip_ansi(stdout);
     let mut recap_ok = BTreeSet::new();
-    let mut marked = BTreeSet::new();
+    let mut marked: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut in_recap = false;
     let needle = format!("BASTION_PLAYBOOK_COMPLETE playbook={playbook} host=");
     for line in clean.lines() {
@@ -189,7 +221,21 @@ pub fn ansible_completed_hosts(stdout: &str, playbook: &str) -> BTreeSet<String>
                 .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
                 .collect();
             if !host.is_empty() {
-                marked.insert(host);
+                let host_id = rest.find("host_id=").and_then(|hi| {
+                    let id: String = rest[hi + "host_id=".len()..]
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                        .collect();
+                    (!id.is_empty()).then_some(id)
+                });
+                marked
+                    .entry(host)
+                    .and_modify(|e| {
+                        if e.is_none() {
+                            *e = host_id.clone();
+                        }
+                    })
+                    .or_insert(host_id);
             }
         }
         if trimmed.starts_with("PLAY RECAP") {
@@ -220,7 +266,48 @@ pub fn ansible_completed_hosts(stdout: &str, playbook: &str) -> BTreeSet<String>
             recap_ok.insert(host.to_string());
         }
     }
-    marked.intersection(&recap_ok).cloned().collect()
+    marked
+        .into_iter()
+        .filter(|(h, _)| recap_ok.contains(h))
+        .collect()
+}
+
+/// Convenience view of [`ansible_completed_host_ids`] returning only the completed hostnames.
+pub fn ansible_completed_hosts(stdout: &str, playbook: &str) -> BTreeSet<String> {
+    ansible_completed_host_ids(stdout, playbook)
+        .into_keys()
+        .collect()
+}
+
+/// Compare machine identities reported by Ansible against previously recorded `vm_host_ids`.
+/// Returns `Some(detail)` describing the first host whose reported identity changed or went
+/// missing, so a clean replacement VM reusing an existing alias fails closed.
+pub fn vm_host_id_mismatch(
+    recorded: &BTreeMap<String, String>,
+    completed: &BTreeMap<String, Option<String>>,
+    retired: &[String],
+) -> Option<String> {
+    for (host, expected_id) in recorded {
+        if retired.iter().any(|r| r == host) {
+            continue;
+        }
+        if let Some(got) = completed.get(host) {
+            match got.as_deref() {
+                Some(id) if id == expected_id => {}
+                Some(id) => {
+                    return Some(format!(
+                        "VM host '{host}' reported machine identity '{id}', expected '{expected_id}' (alias may point to a different machine)"
+                    ));
+                }
+                None => {
+                    return Some(format!(
+                        "VM host '{host}' did not report its machine identity (expected '{expected_id}')"
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Discovered types that are never listed: Events (records about other objects, which are
@@ -750,7 +837,12 @@ impl<'a> Executor<'a> {
     }
 
     /// Resolve eligible Ferrum hosts from an external Ansible inventory (`ansible-inventory --list`).
-    pub fn resolve_external_vm_hosts(&self, tc: &TargetCtx) -> Result<BTreeSet<String>> {
+    /// Set `allow_empty` only during `destroy` when every recorded host is explicitly retired.
+    pub fn resolve_external_vm_hosts(
+        &self,
+        tc: &TargetCtx,
+        allow_empty: bool,
+    ) -> Result<BTreeSet<String>> {
         let inv_spec = tc.ansible_inventory(self.ctx);
         let inv_out = self.probe(&inv_spec)?;
         if inv_out.timed_out || !inv_out.success() {
@@ -763,7 +855,7 @@ impl<'a> Executor<'a> {
             ));
         }
         let resolved = parse_ansible_inventory_hosts(&inv_out.stdout)?;
-        if resolved.is_empty() {
+        if resolved.is_empty() && !allow_empty {
             return Err(BastionError::failure(
                 "BST-6015",
                 "external VM inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus)",
@@ -832,16 +924,17 @@ impl<'a> Executor<'a> {
                     ));
                 }
                 // Before mutating any host via an external inventory, resolve and durably persist
-                // its eligible Ferrum hosts in DeploymentRecord.vmHosts so even a failed partial
-                // deploy records every host that may have been started.
-                if tc
+                // its eligible Ferrum hosts in DeploymentRecord.vmHosts AND pin `ansible-playbook`
+                // with `--limit <resolved>` so a dynamic inventory update between the two processes
+                // can never mutate an unrecorded host.
+                let limit = if tc
                     .target
                     .vm
                     .as_ref()
                     .and_then(|v| v.inventory_file.as_ref())
                     .is_some()
                 {
-                    let resolved = self.resolve_external_vm_hosts(tc)?;
+                    let resolved = self.resolve_external_vm_hosts(tc, false)?;
                     if let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -856,30 +949,42 @@ impl<'a> Executor<'a> {
                         rec.vm_hosts.sort();
                         rec.save(self.ctx.state)?;
                     }
-                }
-                let mut spec = tc.ansible(self.ctx, render::vm::PLAYBOOK);
+                    Some(resolved.into_iter().collect::<Vec<_>>().join(","))
+                } else {
+                    None
+                };
+                let mut spec =
+                    tc.ansible_with_limit(self.ctx, render::vm::PLAYBOOK, &[], limit.as_deref());
                 for (k, v) in self.vm_env()? {
                     spec = spec.env(&k, v.expose());
                 }
                 let o = self.run(&spec)?;
-                let completed = ansible_completed_hosts(&o.stdout, "site");
+                let completed = ansible_completed_host_ids(&o.stdout, "site");
                 if completed.is_empty() {
                     return Err(BastionError::failure(
                         "BST-6015",
                         "playbook site.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)",
                     ));
                 }
-                // Durably merge the converged inventory hosts into the target's DeploymentRecord
-                // so verify and destroy require every deployed host to be covered.
+                // Verify machine identities match any previously recorded binding and durably
+                // merge converged hosts + identities into DeploymentRecord.
                 if let Some(mut rec) = crate::state::DeploymentRecord::load(
                     self.ctx.state,
                     self.ctx.stack(),
                     self.ctx.env(),
                     &tc.target.name,
                 )? {
-                    for h in &completed {
+                    if let Some(mismatch) = vm_host_id_mismatch(&rec.vm_host_ids, &completed, &[]) {
+                        return Err(BastionError::failure("BST-6015", mismatch).with_hint(
+                            "confirm the previous VM is stopped and pass --retire-vm-host <host> before reusing its inventory alias",
+                        ));
+                    }
+                    for (h, id) in &completed {
                         if !rec.vm_hosts.contains(h) {
                             rec.vm_hosts.push(h.clone());
+                        }
+                        if let Some(host_id) = id {
+                            rec.vm_host_ids.insert(h.clone(), host_id.clone());
                         }
                     }
                     rec.vm_hosts.sort();
@@ -1916,8 +2021,19 @@ impl<'a> Executor<'a> {
                 _ => None,
             }
         };
+        let recorded_keys: BTreeMap<String, Vec<String>> = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )?
+        .and_then(|r| r.kubernetes)
+        .map(|k| k.secret_keys)
+        .unwrap_or_default();
         let mut found: BTreeMap<String, (SecretValue, String)> = BTreeMap::new();
         let mut missing_keys_in: BTreeSet<String> = BTreeSet::new();
+        // (secret_name, key_name, gen_name, previously_deployed)
+        let mut missing_entries: Vec<(String, String, &'static str, bool)> = Vec::new();
         for s in &lay.secrets {
             if s.mode != K8sSecretMode::Managed {
                 continue;
@@ -1935,7 +2051,7 @@ impl<'a> Executor<'a> {
                 LiveOwner::Foreign(d) => return Err(self.foreign_secret(ns, s.name, &d)),
                 LiveOwner::Ours => {}
             }
-            let spec = tc.kubectl(&["get", "secret", s.name, "-o", "jsonpath={.data}"]);
+            let spec = tc.kubectl(&["get", "secret", s.name, "-o", SECRET_DATA_AND_KEYS_FIELDS]);
             let o = self.probe(&spec)?;
             if o.timed_out || !o.success() {
                 return Err(BastionError::failure(
@@ -1947,8 +2063,13 @@ impl<'a> Executor<'a> {
                     ),
                 ));
             }
+            let (data_part, keys_part) = o
+                .stdout
+                .trim_end_matches(&['\r', '\n'][..])
+                .split_once('\t')
+                .unwrap_or((o.stdout.trim(), ""));
             let map: serde_json::Map<String, Value> =
-                serde_json::from_str(o.stdout.trim()).map_err(|_| {
+                serde_json::from_str(data_part.trim()).map_err(|_| {
                     BastionError::failure(
                         "BST-6113",
                         format!(
@@ -1957,12 +2078,22 @@ impl<'a> Executor<'a> {
                         ),
                     )
                 })?;
+            let live_managed_keys: BTreeSet<&str> = keys_part
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .collect();
+            let rec_for_secret = recorded_keys.get(s.name);
             for (k_name, src, gen_name) in gen_keys {
                 let Some(raw_b64) = map.get(k_name).and_then(Value::as_str) else {
-                    // Key is newly added by the current stack layout; nothing to recover here,
-                    // and mark the Secret so even an all-generated Secret gets reconciled to add
-                    // the missing key while keeping every recovered existing key intact.
-                    missing_keys_in.insert(s.name.to_string());
+                    let prev_deployed = live_managed_keys.contains(k_name)
+                        || rec_for_secret.is_some_and(|ks| ks.iter().any(|x| x == k_name));
+                    missing_entries.push((
+                        s.name.to_string(),
+                        k_name.to_string(),
+                        gen_name,
+                        prev_deployed,
+                    ));
                     continue;
                 };
                 let bytes = base64::engine::general_purpose::STANDARD
@@ -2026,6 +2157,27 @@ impl<'a> Executor<'a> {
                 }
             }
         }
+        // Any missing key that was previously deployed AND cannot be recovered from another owned
+        // Secret or local generated.env fails closed (BST-6113) instead of silently rotating live
+        // credentials (such as Nexus's encryption `secret-key`). Genuinely new keys or keys
+        // recovered from another owned Secret / local state are reconciled cleanly.
+        for (secret_name, k_name, gen_name, prev_deployed) in missing_entries {
+            if prev_deployed
+                && !found.contains_key(gen_name)
+                && !self.resolver.store.has_generated(gen_name)?
+            {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "owned Secret {ns}/{secret_name} is missing previously deployed generated key '{k_name}' ({gen_name}), and no copy could be recovered from another owned Secret or local state; refusing to silently regenerate it"
+                    ),
+                )
+                .with_hint(
+                    "restore the missing key in the Secret (or run from the state directory that holds .bastion/secrets/generated.env), or delete the Secret if intentional rotation is desired",
+                ));
+            }
+            missing_keys_in.insert(secret_name);
+        }
         Ok((
             found.into_iter().map(|(k, (v, _))| (k, v)).collect(),
             missing_keys_in,
@@ -2040,14 +2192,24 @@ impl<'a> Executor<'a> {
         data: &[(String, SecretValue)],
     ) -> Vec<u8> {
         let mut d = serde_json::Map::new();
+        let mut key_names: Vec<&str> = Vec::with_capacity(data.len());
         for (k, v) in data {
             d.insert(k.clone(), json!(b64(v.expose())));
+            key_names.push(k.as_str());
         }
+        key_names.sort_unstable();
         json!({
             "apiVersion": "v1",
             "kind": "Secret",
             "type": kind,
-            "metadata": {"name": name, "namespace": ns, "labels": render::k8s_labels(self.ctx.eff)},
+            "metadata": {
+                "name": name,
+                "namespace": ns,
+                "labels": render::k8s_labels(self.ctx.eff),
+                "annotations": {
+                    MANAGED_KEYS_ANNOTATION: key_names.join(","),
+                },
+            },
             "data": d,
         })
         .to_string()
@@ -2253,6 +2415,31 @@ impl<'a> Executor<'a> {
             // A freshly generated chain replaces a CA Secret of ours from an earlier chain.
             let update = owner == LiveOwner::Ours;
             record(self.put_secret(tc, ns, ca, manifest, update)?, ca);
+        }
+        // Persist deployed managed Secret key names only AFTER creating/updating Secrets succeeds,
+        // so future deploys can distinguish a missing previously deployed key (BST-6113) from a
+        // genuinely newly introduced key.
+        if let Some(mut rec) = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )? && let Some(k) = rec.kubernetes.as_mut()
+        {
+            for s in &lay.secrets {
+                if s.mode != K8sSecretMode::Managed {
+                    continue;
+                }
+                let entry = k.secret_keys.entry(s.name.to_string()).or_default();
+                for key in &s.keys {
+                    let kn = key.key.to_string();
+                    if !entry.contains(&kn) {
+                        entry.push(kn);
+                    }
+                }
+                entry.sort();
+            }
+            rec.save(self.ctx.state)?;
         }
         Ok(format!(
             "Secrets created/updated: [{}]; kept existing: [{}]",
@@ -2696,7 +2883,8 @@ impl<'a> Executor<'a> {
                     ));
                 }
                 let o = self.probe(&tc.ansible(self.ctx, render::vm::VERIFY_PLAYBOOK))?;
-                let completed = ansible_completed_hosts(&o.stdout, "verify");
+                let completed = ansible_completed_host_ids(&o.stdout, "verify");
+                let completed_names: BTreeSet<String> = completed.keys().cloned().collect();
                 let mut expected: BTreeSet<String> = tc
                     .target
                     .vm
@@ -2710,7 +2898,7 @@ impl<'a> Executor<'a> {
                     .and_then(|v| v.inventory_file.as_ref())
                     .is_some()
                 {
-                    match self.resolve_external_vm_hosts(tc) {
+                    match self.resolve_external_vm_hosts(tc, false) {
                         Ok(hosts) => {
                             expected.extend(hosts);
                             None
@@ -2720,15 +2908,19 @@ impl<'a> Executor<'a> {
                 } else {
                     None
                 };
-                if let Some(rec) = crate::state::DeploymentRecord::load(
+                let rec = crate::state::DeploymentRecord::load(
                     self.ctx.state,
                     self.ctx.stack(),
                     self.ctx.env(),
                     &tc.target.name,
-                )? {
-                    expected.extend(rec.vm_hosts);
+                )?;
+                let mut recorded_ids = BTreeMap::new();
+                if let Some(r) = rec {
+                    expected.extend(r.vm_hosts);
+                    recorded_ids = r.vm_host_ids;
                 }
-                let missing: Vec<String> = expected.difference(&completed).cloned().collect();
+                let missing: Vec<String> = expected.difference(&completed_names).cloned().collect();
+                let id_mismatch = vm_host_id_mismatch(&recorded_ids, &completed, &[]);
                 check(
                     "playbook verify.yml",
                     if let Some(err) = ext_err {
@@ -2741,6 +2933,10 @@ impl<'a> Executor<'a> {
                         Err(format!(
                             "playbook verify.yml did not cover recorded VM host(s): {} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)",
                             missing.join(", ")
+                        ))
+                    } else if let Some(mismatch) = id_mismatch {
+                        Err(format!(
+                            "{mismatch} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)"
                         ))
                     } else {
                         Ok("passed".into())
@@ -4276,5 +4472,22 @@ mod tests {
             BTreeSet::from(["gw-1".to_string(), "gw-2".to_string(), "nx-1".to_string()])
         );
         assert!(parse_ansible_inventory_hosts("not json").is_err());
+        assert!(
+            parse_ansible_inventory_hosts(r#"{"ferrum_edge": {"hosts": ["gw-1,gw-2"]}}"#).is_err()
+        );
+        assert!(parse_ansible_inventory_hosts(r#"{"ferrum_edge": {"hosts": ["-bad"]}}"#).is_err());
+        let completed = ansible_completed_host_ids(
+            "msg: BASTION_PLAYBOOK_COMPLETE playbook=remove host=gw-1 host_id=abc123\nPLAY RECAP ***\ngw-1 : ok=3 changed=1 unreachable=0 failed=0\n",
+            "remove",
+        );
+        assert_eq!(
+            completed,
+            BTreeMap::from([("gw-1".to_string(), Some("abc123".to_string()))])
+        );
+        let recorded = BTreeMap::from([("gw-1".to_string(), "abc123".to_string())]);
+        assert!(vm_host_id_mismatch(&recorded, &completed, &[]).is_none());
+        let swapped = BTreeMap::from([("gw-1".to_string(), Some("zzz999".to_string()))]);
+        assert!(vm_host_id_mismatch(&recorded, &swapped, &[]).is_some());
+        assert!(vm_host_id_mismatch(&recorded, &swapped, &["gw-1".to_string()]).is_none());
     }
 }

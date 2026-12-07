@@ -538,3 +538,22 @@ run "rejects_proxy_port_colliding_with_admin" {
 
   expect_failures = [aws_launch_template.this]
 }
+
+run "proxy_protocol_v2_with_default_tcp_health_check_populates_trusted_cidrs" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/edge-vm-fleet"
+  }
+
+  variables {
+    proxy_protocol_v2 = true
+    enable_http3      = false
+    health_check_mode = "tcp"
+  }
+
+  assert {
+    condition     = output.edge_env["FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS"] == "10.42.128.0/20,10.42.128.0/20"
+    error_message = "proxy_protocol_v2 with default tcp health check must still resolve lb_subnet_cidrs for trusted CIDRs"
+  }
+}

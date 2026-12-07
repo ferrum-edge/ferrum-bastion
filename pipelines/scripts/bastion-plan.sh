@@ -4,6 +4,7 @@
 #   bastion-plan.sh <plan.json output path>
 #
 # Environment: BASTION_ENV (required), STACK_DIR (directory holding ferrum-stack.yaml; default .),
+# BASTION_STATE_DIR (optional persistent --state-dir shared with bastion-deploy.sh),
 # BASTION_SUMMARY (optional file to append a Markdown summary to; defaults to $GITHUB_STEP_SUMMARY when set).
 # Commands follow docs/architecture/render-contract.md (sections 1 and 6) and ADR-0004; check them
 # against `ferrum-bastion --help` of the version you pin.
@@ -17,10 +18,15 @@ case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 cd "${STACK_DIR:-.}"
 [[ -f ferrum-stack.yaml ]] || { echo "no ferrum-stack.yaml in ${STACK_DIR:-.}" >&2; exit 1; }
 
+state_args=()
+if [[ -n "${BASTION_STATE_DIR:-}" ]]; then
+  state_args=(--state-dir "$BASTION_STATE_DIR")
+fi
+
 ferrum-bastion validate
 # The lock changes only through `ferrum-bastion lock`, reviewed like code (ADR-0004).
 ferrum-bastion lock --check
-ferrum-bastion plan --env "$env_name" -o json > "$out"
+ferrum-bastion "${state_args[@]}" plan --env "$env_name" -o json > "$out"
 
 summary="${BASTION_SUMMARY:-${GITHUB_STEP_SUMMARY:-}}"
 if [[ -n "$summary" ]]; then

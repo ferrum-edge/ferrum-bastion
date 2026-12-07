@@ -1557,6 +1557,7 @@ pub fn deployed_inventory(
     Ok(Some(crate::state::KubernetesRecord {
         helm_releases,
         secrets,
+        secret_keys: Default::default(),
         config_map,
         namespace_created,
         manifest_objects,

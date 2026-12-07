@@ -23,6 +23,7 @@ use crate::model::API_VERSION;
 use crate::util::{Utc, create_dir_mode, pretty_json, random_hex, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -436,6 +437,11 @@ pub struct DeploymentRecord {
     /// inventory cannot silently skip live hosts and delete their backing infrastructure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vm_hosts: Vec<String>,
+    /// VM targets: machine identities (`host_id`) reported by `site.yml` per inventory hostname,
+    /// so a clean replacement VM reusing an existing alias cannot satisfy `verify` or `destroy`
+    /// while the original VM is still running.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_host_ids: BTreeMap<String, String>,
     /// The destroy run without `--delete-data` that removed the application and kept its
     /// data: the record then describes what remains of the deployment. A destroy that finds no
     /// record (a state directory written before attempts were recorded) writes it itself (its
@@ -468,6 +474,11 @@ pub struct KubernetesRecord {
     /// Secrets Bastion creates (managed and generated TLS Secrets).
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// Key names Bastion previously wrote into each managed Secret (populated only after
+    /// `k8s_secrets` succeeds, never before), so a missing previously deployed key fails closed
+    /// with BST-6113 instead of being silently regenerated while genuinely new keys reconcile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_keys: BTreeMap<String, Vec<String>>,
     /// The Edge resources ConfigMap.
     #[serde(default)]
     pub config_map: bool,
@@ -516,6 +527,15 @@ impl KubernetesRecord {
                 self.secrets.push(n.clone());
             }
         }
+        for (secret, keys) in &earlier.secret_keys {
+            let entry = self.secret_keys.entry(secret.clone()).or_default();
+            for k in keys {
+                if !entry.contains(k) {
+                    entry.push(k.clone());
+                }
+            }
+            entry.sort();
+        }
         self.config_map |= earlier.config_map;
         self.namespace_created |= earlier.namespace_created;
         if self.cluster_uid.is_none() {
@@ -548,6 +568,7 @@ impl DeploymentRecord {
             identity,
             kubernetes: None,
             vm_hosts: Vec::new(),
+            vm_host_ids: BTreeMap::new(),
             data_kept_by: None,
             pending_run: None,
             infra_only: false,

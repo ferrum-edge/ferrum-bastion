@@ -77,4 +77,6 @@
   tasks:
     - name: Emit completion marker for each converged host
       ansible.builtin.debug:
-        msg: "BASTION_PLAYBOOK_COMPLETE playbook=site host={{ inventory_hostname }}"
+        msg: >-
+          BASTION_PLAYBOOK_COMPLETE playbook=site host={{ inventory_hostname }}
+          host_id={{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}

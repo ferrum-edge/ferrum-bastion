@@ -160,18 +160,34 @@ deploy:production:
   script:
     - |
       if [ -z "${BASTION_STATE_DIR:-}" ]; then
-        # Verify no newer deploy:staging job on the default branch superseded this pipeline while
-        # production waited for manual approval (set BASTION_STATE_DIR to use shared live state).
-        latest_staging_pipeline="$(curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" \
-          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs?per_page=100" \
-          | jq -r --arg ref "$CI_DEFAULT_BRANCH" \
-            '[.[] | select(.name == "deploy:staging" and .ref == $ref and
-              (.status == "running" or .status == "success" or
-               .status == "failed" or .status == "canceled"))]
-             | .[0].pipeline.id // empty')"
-        if [ -z "$latest_staging_pipeline" ] || [ "$latest_staging_pipeline" != "$CI_PIPELINE_ID" ]; then
-          echo "A newer deploy:staging job (pipeline ${latest_staging_pipeline:-unknown})" \
-            "superseded pipeline $CI_PIPELINE_ID; refusing to promote frozen staging history." >&2
+        # When not using shared persistent BASTION_STATE_DIR, verify via the GitLab Deployments
+        # API that this pipeline is still the most recently updated staging deployment and
+        # succeeded. CI_JOB_TOKEN cannot list project deployments, so configure a masked project
+        # access token with read_api scope as BASTION_GITLAB_API_TOKEN (and enable "Skip outdated
+        # deployment jobs" in GitLab CI/CD settings), or set BASTION_STATE_DIR to shared storage.
+        if [ -z "${BASTION_GITLAB_API_TOKEN:-}" ]; then
+          echo "Set BASTION_STATE_DIR (shared live state) or BASTION_GITLAB_API_TOKEN (masked" \
+            "project token with read_api) so production can verify frozen staging history." >&2
+          exit 1
+        fi
+        api_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/deployments"
+        api_query="environment=staging&order_by=updated_at&sort=desc&per_page=1"
+        resp="$(curl -sS -w '\n%{http_code}' \
+          --header "PRIVATE-TOKEN: $BASTION_GITLAB_API_TOKEN" \
+          "${api_url}?${api_query}")"
+        http_code="${resp##*$'\n'}"
+        body="${resp%$'\n'*}"
+        if [ "$http_code" != "200" ]; then
+          echo "GitLab Deployments API query failed (HTTP $http_code); refusing to promote" \
+            "frozen staging history." >&2
+          exit 1
+        fi
+        latest_pipeline="$(printf '%s' "$body" | jq -r '.[0].deployable.pipeline.id // empty')"
+        latest_status="$(printf '%s' "$body" | jq -r '.[0].status // empty')"
+        if [ "$latest_pipeline" != "$CI_PIPELINE_ID" ] || [ "$latest_status" != "success" ]; then
+          echo "Latest staging deployment is pipeline ${latest_pipeline:-unknown}" \
+            "(status=${latest_status:-unknown}), not succeeded pipeline $CI_PIPELINE_ID;" \
+            "refusing to promote frozen staging history." >&2
           exit 1
         fi
       fi

@@ -30,7 +30,7 @@ data "aws_ssm_parameter" "al2023" {
 }
 
 data "aws_subnet" "lb" {
-  count = length(var.lb_subnet_cidrs) == 0 && local.admin_health_check ? length(var.lb_subnet_ids) : 0
+  count = length(var.lb_subnet_cidrs) == 0 && (local.admin_health_check || var.proxy_protocol_v2) ? length(var.lb_subnet_ids) : 0
   id    = var.lb_subnet_ids[count.index]
 }
 
@@ -475,6 +475,10 @@ resource "aws_launch_template" "this" {
     precondition {
       condition     = !(var.proxy_protocol_v2 && var.enable_http3)
       error_message = "proxy_protocol_v2 cannot be combined with enable_http3: QUIC has no PROXY carriage (docs/client_ip_resolution.md). Instance targets already preserve client IPs."
+    }
+    precondition {
+      condition     = !var.proxy_protocol_v2 || length(local.lb_subnet_cidrs) > 0
+      error_message = "proxy_protocol_v2 requires non-empty lb_subnet_cidrs (resolved from lb_subnet_ids or passed via lb_subnet_cidrs) for FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS."
     }
     precondition {
       condition     = length(local.owned_key_conflicts) == 0

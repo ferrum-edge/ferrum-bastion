@@ -59,7 +59,7 @@ fn ansible_output(playbook: &str, hosts: &[&str]) -> String {
     let mut s = String::new();
     for h in hosts {
         s.push_str(&format!(
-            "ok: [{h}] => {{\n  \"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook={playbook} host={h}\"\n}}\n"
+            "ok: [{h}] => {{\n  \"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook={playbook} host={h} host_id=mid-{h}\"\n}}\n"
         ));
     }
     s.push_str(
@@ -265,6 +265,8 @@ struct Cluster {
     origins: BTreeMap<String, (String, String)>,
     /// Stored `.data` map for Kubernetes Secrets (base64 values, keyed by Secret name).
     secret_data: BTreeMap<String, Value>,
+    /// Stored `bastion.ferrumedge.com/managed-keys` annotation for Kubernetes Secrets.
+    secret_managed_keys: BTreeMap<String, String>,
     lease: Option<Value>,
     /// The uid of the cluster's kube-system namespace, when it is not [`KUBE_SYSTEM_UID`];
     /// [`FORBIDDEN`] makes reading it fail.
@@ -380,6 +382,12 @@ fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
     }
     if kind == "secret" && v.get("data").is_some_and(Value::is_object) {
         c.secret_data.insert(name.clone(), v["data"].clone());
+        if let Some(mk) = v["metadata"]["annotations"]
+            .get(ferrum_bastion::exec::MANAGED_KEYS_ANNOTATION)
+            .and_then(Value::as_str)
+        {
+            c.secret_managed_keys.insert(name.clone(), mk.to_string());
+        }
     }
     c.objects
         .insert((kind, name), v["metadata"]["labels"].to_string());
@@ -464,6 +472,18 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         {
             let (es, cert) = c.origins.get(name).cloned().unwrap_or_default();
             CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}\t{SECRET_RV}"))
+        } else if kind == "secret"
+            && argv
+                .iter()
+                .any(|a| a == ferrum_bastion::exec::SECRET_DATA_AND_KEYS_FIELDS)
+        {
+            let data = c
+                .secret_data
+                .get(name)
+                .map(Value::to_string)
+                .unwrap_or_else(|| "{}".into());
+            let keys = c.secret_managed_keys.get(name).cloned().unwrap_or_default();
+            CommandOutput::ok(&format!("{data}\t{keys}"))
         } else if kind == "secret" && argv.iter().any(|a| a == "jsonpath={.data}") {
             CommandOutput::ok(
                 &c.secret_data
@@ -578,6 +598,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             let k = kind.to_ascii_lowercase();
             if k == "secret" && v.get("data").is_some_and(Value::is_object) {
                 c.secret_data.insert(name.to_string(), v["data"].clone());
+                if let Some(mk) = v["metadata"]["annotations"]
+                    .get(ferrum_bastion::exec::MANAGED_KEYS_ANNOTATION)
+                    .and_then(Value::as_str)
+                {
+                    c.secret_managed_keys
+                        .insert(name.to_string(), mk.to_string());
+                }
             }
             c.objects
                 .insert((k, name.to_string()), v["metadata"]["labels"].to_string());
@@ -8099,9 +8126,11 @@ fn adding_new_generated_key_to_existing_owned_k8s_secret_preserves_existing_keys
             .unwrap()
             .to_string();
 
-    // Simulate an older owned all-generated Secret that lacked `metrics-bearer-token` AND a
-    // mixed-source Secret (`ferrum-foundry-credentials`) missing `jwt-secret`, on a fresh runner
-    // with no local `.bastion/secrets/`.
+    // Part 1 (Round-10 Sol F3): Deleting a PREVIOUSLY DEPLOYED unique generated key
+    // (`metrics-bearer-token`) from `ferrum-edge-credentials` on a fresh runner with no local
+    // `.bastion/secrets/` must fail closed with BST-6113 rather than silently rotating it —
+    // even when local DeploymentRecord is also absent (via `managed-keys` annotation) OR when
+    // the annotation is stripped (via `DeploymentRecord.kubernetes.secretKeys`).
     {
         let mut c = cluster.lock().unwrap();
         c.secret_data
@@ -8110,6 +8139,23 @@ fn adding_new_generated_key_to_existing_owned_k8s_secret_preserves_existing_keys
             .as_object_mut()
             .unwrap()
             .remove("metrics-bearer-token");
+    }
+    std::fs::remove_dir_all(f.state().join("secrets")).unwrap();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+
+    // Part 2 (Round-9 Opus F2 / Sol F4): When `metrics-bearer-token` was NOT previously deployed
+    // (absent from both `managed-keys` annotation and `DeploymentRecord.kubernetes.secretKeys`,
+    // simulating an upgrade adding a new key) AND `ferrum-foundry-credentials` is missing
+    // `jwt-secret` (recoverable from `ferrum-edge-credentials/admin-jwt-secret`), deploy
+    // reconciles cleanly without BST-6113 and preserves existing keys.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.secret_managed_keys.insert(
+            "ferrum-edge-credentials".into(),
+            "admin-jwt-secret,basic-auth-hmac-secret".into(),
+        );
         c.secret_data
             .get_mut("ferrum-foundry-credentials")
             .unwrap()
@@ -8117,7 +8163,12 @@ fn adding_new_generated_key_to_existing_owned_k8s_secret_preserves_existing_keys
             .unwrap()
             .remove("jwt-secret");
     }
-    std::fs::remove_dir_all(f.state().join("secrets")).unwrap();
+    let rec_path = f.state().join("deployments/shop/staging/eu-west.json");
+    let mut rec_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec_doc["kubernetes"]["secretKeys"]["ferrum-edge-credentials"] =
+        json!(["admin-jwt-secret", "basic-auth-hmac-secret"]);
+    std::fs::write(&rec_path, serde_json::to_string_pretty(&rec_doc).unwrap()).unwrap();
 
     let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -8382,25 +8433,227 @@ fn infra_destroy_apply_is_journaled_immediately_and_bound_to_infra_identity() {
         "resource_changes": []
     })
     .to_string();
-    // First check that `infra_destroy_applied` returns false when queried with a DIFFERENT
-    // infrastructure identity (e.g. switched region/backend), and true for the matching one.
-    let state_dir = ferrum_bastion::state::StateDir::new(f.state());
+    // Switch S3 backend key to a different state key (same provider + blueprint!) -> must trip
+    // BST-6302 instead of reusing the prior backend's `infra-destroy-apply` journal entry.
+    edit_stack(
+        &f,
+        "                key: ferrum/shop/staging/eu-west-1.tfstate\n",
+        "                key: ferrum/shop/staging/other-key.tfstate\n",
+    );
+    let fake_wrong_key = FakeRunner::new();
+    fake_wrong_key.ok(&["tofu", "show", "-json"], &empty_destroy_plan);
+    fake_wrong_key.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f.json(&fake_wrong_key, &destroy);
+    assert_ne!(code, 0, "{doc:#}");
     assert!(
-        !ferrum_bastion::state::infra_destroy_applied(
-            &state_dir,
-            "shop",
-            "staging",
-            "eu-west-1",
-            Some(&json!({"provider": "aws", "blueprint": "aws-vm-fleet", "region": "us-east-1"})),
-        )
-        .unwrap(),
-        "a mismatched infrastructure identity must NOT match a prior infra-destroy-apply"
+        doc.to_string().contains("BST-6302"),
+        "switching S3 backend key must NOT reuse another key's infra-destroy-apply: {doc:#}"
     );
 
+    // Switch back to the original S3 backend key -> retry against the same backend succeeds!
+    edit_stack(
+        &f,
+        "                key: ferrum/shop/staging/other-key.tfstate\n",
+        "                key: ferrum/shop/staging/eu-west-1.tfstate\n",
+    );
     let fake_retry = FakeRunner::new();
     fake_retry.ok(&["tofu", "show", "-json"], &empty_destroy_plan);
     fake_retry.ok(&["tofu", "state", "list"], "");
     let (code, doc) = f.json(&fake_retry, &destroy);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_retry.lines());
     assert!(find(&fake_retry.calls(), &["tofu", "apply"]).is_empty());
+}
+
+/// Round-10 Opus F1 / Sol F5: `plan` normalizes external `--state-dir` paths identically to the
+/// default `.bastion` state directory so pipeline approved-plan comparisons succeed with shared
+/// `BASTION_STATE_DIR`.
+#[test]
+fn plan_normalizes_external_state_dir_for_pipeline_comparison() {
+    let f = k8s_fixture();
+    f.lock();
+    let other_state = tempfile::tempdir().unwrap();
+    let (c1, d1) = f.json(&FakeRunner::new(), &["plan", "--env", "staging"]);
+    assert_eq!(c1, 0, "{d1:#}");
+    let args = vec![
+        "ferrum-bastion".to_string(),
+        "--stack".into(),
+        f.stack().display().to_string(),
+        "--state-dir".into(),
+        other_state.path().display().to_string(),
+        "--non-interactive".into(),
+        "-o".into(),
+        "json".into(),
+        "plan".into(),
+        "--env".into(),
+        "staging".into(),
+    ];
+    let (c2, out2, err2) = common::run_args(&FakeRunner::new(), &args);
+    assert_eq!(c2, 0, "{out2}\n{err2}");
+    let d2: Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(
+        d1, d2,
+        "plan with external --state-dir must match default state-dir plan byte for byte"
+    );
+}
+
+/// Round-10 Sol F1 + Sol F2: External-inventory `site.yml` is pinned with `--limit` to the exact
+/// recorded host set resolved by `ansible-inventory --list`, AND recorded VM `host_id`s block a
+/// clean replacement VM reusing an existing inventory alias on both `verify` and `destroy`.
+#[test]
+fn external_inventory_pins_limit_and_changed_vm_host_id_blocks_verify_and_destroy() {
+    let f = Fixture::new("aws-vm-fleet");
+    let inv = f.dir.join("inventory.yml");
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            inventoryFile: inventory.yml\n",
+    );
+    f.lock();
+
+    let fake_dep = vm_fake();
+    let (code, doc) = f.json(
+        &fake_dep,
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake_dep.calls();
+    let site_calls = find(&calls, &["ansible-playbook", "playbooks/site.yml"]);
+    assert_eq!(site_calls.len(), 1);
+    let argv = site_calls[0].argv();
+    assert!(
+        argv.windows(2)
+            .any(|w| w[0] == "--limit" && w[1] == "gw-1,gw-2"),
+        "external-inventory site.yml must pass --limit gw-1,gw-2: {argv:?}"
+    );
+    let rec_path = f.state().join("deployments/shop/staging/eu-west-1.json");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert_eq!(
+        rec["vmHostIds"],
+        json!({"gw-1": "mid-gw-1", "gw-2": "mid-gw-2"}),
+        "{rec:#}"
+    );
+
+    // Point alias `gw-1` to a clean replacement VM reporting a DIFFERENT host_id!
+    let fake_swapped = FakeRunner::new();
+    fake_swapped.ok(
+        &["ansible-inventory"],
+        &json!({"ferrum_edge": {"hosts": ["gw-1", "gw-2"]}}).to_string(),
+    );
+    fake_swapped.on_fn(&["ansible-playbook"], |spec| {
+        let argv = spec.argv();
+        let pb = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("playbooks/").and_then(|s| s.strip_suffix(".yml")))
+            .unwrap_or("verify");
+        let out = format!(
+            "ok: [gw-1] => {{\n  \"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook={pb} host=gw-1 host_id=mid-replacement\"\n}}\n\
+             ok: [gw-2] => {{\n  \"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook={pb} host=gw-2 host_id=mid-gw-2\"\n}}\n\
+             PLAY RECAP *********************************************************************\n\
+             gw-1 : ok=3 changed=0 unreachable=0 failed=0\n\
+             gw-2 : ok=3 changed=0 unreachable=0 failed=0\n"
+        );
+        CommandOutput::ok(&out)
+    });
+    let (code, doc) = f.json(&fake_swapped, &["verify", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("mid-replacement"), "{doc:#}");
+
+    let (code, doc) = f.json(
+        &fake_swapped,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+    assert!(doc.to_string().contains("mid-replacement"), "{doc:#}");
+    assert!(
+        fake_swapped.calls().iter().all(|c| c.program != "tofu"),
+        "tofu must not run when a replacement VM spoofed a recorded alias"
+    );
+}
+
+/// Round-10 Sol F6: `destroy --retire-vm-host <last-host> --delete-data` succeeds when the last
+/// external VM host has been removed from the inventory (leaving 0 Ferrum hosts), skipping
+/// `remove.yml` and proceeding to destroy managed infrastructure.
+#[test]
+fn destroy_retires_last_external_vm_host_when_inventory_is_empty() {
+    let f = Fixture::new("aws-vm-fleet");
+    let inv = f.dir.join("inventory.yml");
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        edge-1:\n          ansible_host: 10.20.0.11\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            inventoryFile: inventory.yml\n",
+    );
+    f.lock();
+
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Remove the last host so `ansible-inventory --list` returns 0 Ferrum hosts.
+    let fake_empty = FakeRunner::new();
+    fake_empty.ok(
+        &["ansible-inventory"],
+        &json!({"ferrum_edge": {"hosts": []}}).to_string(),
+    );
+    fake_empty.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_empty.ok(&["tofu", "state", "list"], "");
+
+    // Without `--retire-vm-host edge-1`, an empty inventory still fails closed with BST-6015.
+    let (code, doc) = f.json(
+        &fake_empty,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+    assert!(fake_empty.calls().iter().all(|c| c.program != "tofu"));
+
+    // With `--retire-vm-host edge-1`, destroy skips Ansible cleanly and tears down RDS/infra.
+    let (code, doc) = f.json(
+        &fake_empty,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+            "--retire-vm-host",
+            "edge-1",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_empty.lines());
+    assert!(
+        find(&fake_empty.calls(), &["ansible-playbook"]).is_empty(),
+        "remove.yml should be skipped when all recorded hosts are explicitly retired"
+    );
+    assert_eq!(find(&fake_empty.calls(), &["tofu", "apply"]).len(), 1);
 }

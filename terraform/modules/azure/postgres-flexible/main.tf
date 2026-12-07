@@ -17,8 +17,13 @@ locals {
   # Flexible Server requires a zone name ending in .postgres.database.azure.com.
   dns_zone_name = "${var.name}.private.postgres.database.azure.com"
   # The delegated subnet's virtual network: strip "/subnets/<name>".
+  # Key the DNS link map by static keys (not VNet IDs) so greenfield plans succeed when
+  # delegated_subnet_id is not yet known at plan time.
   subnet_vnet_id = regex("^(.*)/subnets/[^/]+$", var.delegated_subnet_id)[0]
-  dns_link_vnets = local.create_dns_zone ? toset(concat([local.subnet_vnet_id], var.additional_dns_link_vnet_ids)) : toset([])
+  dns_link_vnets = local.create_dns_zone ? merge(
+    { delegated = local.subnet_vnet_id },
+    { for i, vnet_id in var.additional_dns_link_vnet_ids : "extra-${i}" => vnet_id },
+  ) : {}
 
   key_vault_parts = var.key_vault_id == null ? [] : split("/", var.key_vault_id)
   key_vault_name  = length(local.key_vault_parts) == 9 ? local.key_vault_parts[8] : null
@@ -53,7 +58,7 @@ resource "azurerm_private_dns_zone" "postgres" {
 resource "azurerm_private_dns_zone_virtual_network_link" "postgres" {
   for_each = local.dns_link_vnets
 
-  name                  = "${var.name}-${substr(sha256(each.value), 0, 8)}"
+  name                  = "${var.name}-${each.key}"
   private_dns_zone_name = azurerm_private_dns_zone.postgres[0].name
   resource_group_name   = var.resource_group_name
   virtual_network_id    = each.value

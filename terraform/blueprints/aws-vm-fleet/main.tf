@@ -16,7 +16,7 @@ locals {
   lb_subnet_cidrs = var.lb_internal ? module.network.private_subnet_cidrs : module.network.public_subnet_cidrs
 
   database_url_secret_arn = var.create_database ? module.database[0].database_url_secret_arn : var.database_url_secret_arn
-  wire_database           = var.edge_mode == "database" && local.database_url_secret_arn != null
+  wire_database           = var.edge_mode == "database" && (var.create_database || var.database_url_secret_arn != null)
 
   user_sets_db_url = length([for k in keys(var.edge_secret_env) : k if startswith(k, "FERRUM_DB_URL_")]) > 0
 
@@ -36,11 +36,13 @@ locals {
   edge_env        = merge(local.database_env, var.edge_env)
   edge_secret_env = merge(local.database_secret_env, var.edge_secret_env)
 
-  secret_arns = distinct(compact(concat(
-    var.secret_arns,
+  # Keep secret_arns length known at plan time even when module.database[0].database_url_secret_arn
+  # is not yet created (avoid compact/distinct over unknown ARNs, which would make IAM policy count unknown).
+  secret_arns = concat(
+    distinct(compact(var.secret_arns)),
     local.wire_database && !local.user_sets_db_url ? [local.database_url_secret_arn] : [],
-    local.wire_database && var.database_ca_bundle_secret_arn != null ? [var.database_ca_bundle_secret_arn] : [],
-  )))
+    local.wire_database && var.database_ca_bundle_secret_arn != null && !contains(var.secret_arns, var.database_ca_bundle_secret_arn) ? [var.database_ca_bundle_secret_arn] : [],
+  )
 }
 
 module "network" {

@@ -261,13 +261,27 @@ impl TargetCtx {
         playbook: &str,
         extra_vars: &[(&str, &str)],
     ) -> CommandSpec {
+        self.ansible_with_limit(ctx, playbook, extra_vars, None)
+    }
+
+    pub fn ansible_with_limit(
+        &self,
+        ctx: &Context,
+        playbook: &str,
+        extra_vars: &[(&str, &str)],
+        limit: Option<&str>,
+    ) -> CommandSpec {
         let user_extra = std::env::var("ANSIBLE_SSH_EXTRA_ARGS").unwrap_or_default();
         let mut argv = vec![
             "-i".to_string(),
             self.inventory(ctx),
             format!("--ssh-extra-args={}", ssh_batch_args(&user_extra)),
-            playbook.to_string(),
         ];
+        if let Some(lim) = limit {
+            argv.push("--limit".to_string());
+            argv.push(lim.to_string());
+        }
+        argv.push(playbook.to_string());
         for (k, v) in extra_vars {
             argv.push("-e".into());
             argv.push(format!("{k}={v}"));
