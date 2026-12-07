@@ -1,0 +1,211 @@
+# Blueprint: gcp-mig-fleet
+
+Ferrum Edge on a regional managed instance group (MIG) behind a regional external passthrough
+Network Load Balancer, which is backend-service based. It installs the official release binary
+(sha256 verified) through the shared cloud-init module and can add a Cloud DNS A record.
+
+Composition:
+- [`network`](../../modules/gcp/network) (brownfield first; creates a VPC, subnetwork and Cloud NAT only when missing)
+- [`edge-mig-fleet`](../../modules/gcp/edge-mig-fleet) (service account, secret IAM, instance template, MIG, load balancer, firewall)
+- [`dns`](../../modules/gcp/dns) (optional)
+- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init)
+
+Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
+(`tests/terraform/gcp/run.sh`), checkov and trivy. No real-project run is recorded (ADR-0009).
+Nothing in this repository has been applied to Google Cloud.
+
+## How Bastion uses it (render contract section 5)
+
+The rendered layout, common variables and outputs are the same as in
+[`aws-vm-fleet`](../aws-vm-fleet/README.md):
+- `gateway_endpoints`: HTTP and HTTPS over TCP, plus `http3` over UDP when enabled. All share one
+  external IP.
+- `database_url_secret_ref`: the `FERRUM_DB_URL_GCP` reference, or null.
+- `ansible_inventory`
+
+Credentials come from Application Default Credentials on the runner (`gcloud auth
+application-default login`, or a CI workload identity). Bastion never stores them.
+
+Labels are sanitized to GCP rules: lowercase `[a-z0-9_-]`, at most 63 characters, keys start with
+a letter. `managed-by`, `bastion-stack` and `bastion-environment` are always added and cannot be
+overridden. `name_prefix` is limited to 24 characters, because the service account ID
+`<prefix>-edge` must fit in 30.
+
+## Brownfield first
+
+| You already have | Pass | The blueprint then |
+|---|---|---|
+| VPC and subnetwork | `existing_network_self_link`, `existing_subnetwork_self_link` | Creates no network resource. The subnetwork needs egress (Cloud NAT) for the binary download; Private Google Access is enough for Secret Manager. |
+| A VPC only | `existing_network_self_link` | Adds a subnetwork (Private Google Access, flow logs) and Cloud NAT for it |
+| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret |
+| Secrets in another project | `edge_secrets = { X = { secret = "...", project = "..." } }` | Binds the accessor role in that project, on that secret only |
+| A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`) | Adds one A record |
+| Nothing | (defaults) | Creates a custom-mode VPC, a /24 subnetwork and Cloud NAT |
+
+Adopt instead of reference:
+
+```hcl
+import {
+  to = module.network.google_compute_network.this[0]
+  id = "projects/shop-prod-net/global/networks/shop"
+}
+import {
+  to = module.fleet.google_compute_address.edge
+  id = "projects/shop-prod-edge/regions/europe-west1/addresses/shop-prod-edge"
+}
+```
+
+## Secrets and identity
+
+Edge resolves `<NAME>_GCP = projects/<p>/secrets/<s>/versions/<v>` natively (upstream
+`FEATURES.md`). It uses Application Default Credentials, which on Compute Engine come from the
+attached service account through the metadata server (`src/secrets/gcp.rs`). The published
+binaries include this backend.
+
+The fleet gets a dedicated service account. `roles/secretmanager.secretAccessor` is granted on
+each declared secret resource, never project-wide. The env file holds only the references, so
+secret values never pass through Terraform. Database mode needs `FERRUM_DB_URL` and
+`FERRUM_ADMIN_JWT_SECRET`; dp mode needs `FERRUM_ADMIN_JWT_SECRET`,
+`FERRUM_CP_DP_GRPC_JWT_SECRET` and `edge_env.FERRUM_DP_CP_GRPC_URLS`. The plan fails when these
+are missing.
+
+## Network exposure and health
+
+- Instances have no external IPs: the template has no `access_config`. Shielded VM is on, IP
+  forwarding is off. Metadata enables OS Login, blocks project-wide SSH keys and disables the
+  serial port.
+- Firewall rules target the fleet service account, not network tags:
+  - proxy TCP from `proxy_ingress_cidrs` (required);
+  - UDP 443 only with `enable_http3`;
+  - Google health-check ranges to `http_port` only;
+  - admin ports from `admin_ingress_cidrs`, and SSH from IAP (35.235.240.0/20) only with
+    `enable_iap_ssh`.
+  An explicit deny for admin ports and SSH (priority 1000) overrides brownfield rules such as
+  `default-allow-internal` (65534).
+- Edge listens on 80/443 directly. The passthrough load balancer does not translate ports, and
+  HTTP/3 `Alt-Svc` advertises `FERRUM_PROXY_HTTPS_PORT`. A sysctl lowers
+  `ip_unprivileged_port_start` to 80 host-wide.
+- The admin API stays on loopback unless `admin_ingress_cidrs` is set. The behaviour is the same
+  as in the Azure blueprint (`FERRUM_ADMIN_ALLOWED_CIDRS` keeps `127.0.0.1/32`; `/0` is
+  rejected).
+- **Health-check trade-off.** The load balancer and autohealing checks are TCP connects to
+  `http_port`. GCP cannot reach the loopback-only admin `/health`, so readiness (503 while
+  draining or DP-stale) is not visible to it. A process that accepts connections but is not
+  ready keeps receiving traffic. The opt-in alternative is to expose admin to the health-check
+  ranges with HTTP checks on `/health`. That is not wired in this blueprint; see
+  `docs/providers/gcp.md`.
+
+## Updates
+
+Changing the version, settings or secrets creates a new instance template
+(`create_before_destroy`). The MIG replaces instances proactively: surge equal to the zone count,
+zero unavailable. With `wait_for_instances` (default), the apply fails if the new fleet never
+becomes `STABLE`.
+
+## Database TLS
+
+A Cloud SQL private-IP URL has an IP host, so `verify-full` cannot match the certificate.
+`database_tls_mode = "require"` is the default. For `verify-ca`, pass
+`database_ca_cert_pem = <gcp-cloudsql-postgres output server_ca_cert_pem>`. The blueprint writes
+it to `/etc/ferrum/db-ca.pem` and sets `FERRUM_DB_TLS_CA_CERT_PATH` (upstream
+`docs/configuration.md:373`). That CA then becomes Edge's only trust anchor for the database.
+**Unverified at runtime:** `verify-ca` against a Cloud SQL per-instance CA.
+
+## Ansible
+
+`ansible_inventory` lists zonal internal DNS names (`<instance>.<zone>.c.<project>.internal`)
+from apply time. Reach them through IAP: set `enable_iap_ssh = true`, use OS Login, and use
+`gcloud compute ssh --tunnel-through-iap` as the SSH proxy. The list is a snapshot. Autohealing
+and updates replace instances.
+
+## Protocol limitations
+
+- The regional passthrough load balancer forwards TCP and UDP unchanged. Client IPs are
+  preserved, Edge terminates TLS, and HTTP/1.1, HTTP/2, gRPC and WebSocket all pass through.
+- HTTP/3 uses a second forwarding rule (UDP 443) and a UDP backend service on the same IP, with
+  `CLIENT_IP` affinity. QUIC connection migration to a new client IP can reach another instance.
+- The load balancer is regional. Google's global external Application and proxy load balancers
+  terminate the client connection and do not pass QUIC through to backends. Using one gives up
+  HTTP/3 and TLS termination at Edge.
+- `user-data` is limited to 256 KiB. Keep large file-mode resource documents out of cloud-init.
+
+## Inputs and outputs
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `stack_name` | `string` | required | Bastion stack name (metadata.name), a DNS label. |
+| `environment` | `string` | required | Bastion environment name, a DNS label. |
+| `region` | `string` | required | GCP region, for example europe-west1. |
+| `labels` | `map(string)` | `{}` | Labels (sanitized to GCP rules); managed-by, bastion-stack and bastion-environment are always added. |
+| `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |
+| `ferrum_edge_version` | `string` | required | Ferrum Edge release version, for example 1.0.1. |
+| `ferrum_edge_binary_sha256` | `map(string)` | required | Release binary sha256 per architecture (x86_64, aarch64) from the lockfile. |
+| `enable_http3` | `bool` | `false` | Open UDP on the HTTPS port end to end (UDP forwarding rule on the same IP, firewall, FERRUM_ENABLE_HTTP3). |
+| `project_id` | `string` | required | Project for every resource. |
+| `name_prefix` | `string` | `null` | Resource name prefix, 1-24 characters starting with a letter (null = <stack_name>-<environment>, truncated). |
+| `existing_network_self_link` | `string` | `null` | Existing VPC (null creates one). |
+| `existing_subnetwork_self_link` | `string` | `null` | Existing subnetwork in region (null creates one). |
+| `subnet_cidr` | `string` | `"10.70.0.0/24"` | Range of a created subnetwork. |
+| `create_cloud_nat` | `bool` | `null` | Cloud NAT for egress (null = only with a created subnetwork). |
+| `ferrum_edge_binary_url_base` | `string` | `null` | Release asset base URL (null = GitHub release); point at a mirror for air-gapped installs. |
+| `mode` | `string` | `"file"` | Edge mode: file, database or dp. |
+| `namespace` | `string` | `"ferrum"` | Edge FERRUM_NAMESPACE. |
+| `resources_yaml` | `string` | `""` | File-mode resources document (customer content, never credentials). |
+| `edge_env` | `map(string)` | `{}` | Additional non-secret FERRUM_* settings. |
+| `edge_secrets` | `map(...)` | `{}` | Edge base variable -> {secret, project (default project_id), version (default latest)} in Secret Manager. |
+| `database_tls_mode` | `string` | `"require"` | FERRUM_DB_TLS_MODE in database mode (require, or verify-ca with database_ca_cert_pem). |
+| `database_ca_cert_pem` | `string` | `null` | Cloud SQL server CA (gcp-cloudsql-postgres output server_ca_cert_pem) for verify-ca. |
+| `existing_service_account_email` | `string` | `null` | Existing service account for the fleet (null creates a dedicated one). |
+| `machine_type` | `string` | `"e2-standard-2"` | Machine type. |
+| `source_image` | `string` | see variables.tf | Boot image with cloud-init (Ubuntu 24.04 LTS by default). |
+| `boot_disk_kms_key_self_link` | `string` | `null` | Cloud KMS key for CMEK boot disks (null = Google-managed). |
+| `target_size` | `number` | `2` | Number of instances. |
+| `distribution_zones` | `list(string)` | `[]` | Zones for the regional MIG (empty lets GCP choose). |
+| `wait_for_instances` | `bool` | `true` | Wait for a stable MIG before apply finishes. |
+| `proxy_ingress_cidrs` | `list(string)` | required | Client CIDRs allowed to the proxy ports (required; no implicit 0.0.0.0/0). |
+| `admin_ingress_cidrs` | `list(string)` | `[]` | CIDRs allowed to the Edge admin API (empty = admin on loopback, ports denied). |
+| `enable_iap_ssh` | `bool` | `false` | Allow SSH from IAP TCP forwarding only. |
+| `http_port` | `number` | `80` | Public HTTP port (Edge listens on it directly; passthrough NLB). |
+| `https_port` | `number` | `443` | Public HTTPS (and HTTP/3) port (Edge listens on it directly). |
+| `dns_managed_zone` | `string` | `null` | Existing Cloud DNS managed zone name for an A record (null = no record). |
+| `dns_project_id` | `string` | `null` | Project of the managed zone (null = project_id). |
+| `dns_record_name` | `string` | `null` | Fully qualified record name with trailing dot. |
+
+| Output | Description |
+|---|---|
+| `gateway_endpoints` | List of {name, address, port, protocol} for the passthrough Network Load Balancer. |
+| `database_url_secret_ref` | Secret Manager reference of FERRUM_DB_URL used by the fleet (null outside database mode). A reference, never the value. |
+| `ansible_inventory` | Group -> host list (zonal internal DNS names at apply time). |
+| `dns_fqdn` | FQDN of the optional DNS record. |
+| `service_account_email` | Fleet service account. |
+| `network_created` | Which network resources this blueprint created. |
+| `labels` | Labels before GCP sanitization (labels plus ownership labels). |
+
+## Example
+
+`terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 on (frontend TLS
+from Secret Manager).
+
+```yaml
+infrastructure:
+  provider: gcp
+  blueprint: gcp-mig-fleet
+  ownership: managed
+  variables:
+    project_id: shop-prod-edge
+    existing_network_self_link: projects/shop-prod-net/global/networks/shop
+    existing_subnetwork_self_link: projects/shop-prod-net/regions/europe-west1/subnetworks/edge
+    proxy_ingress_cidrs: [0.0.0.0/0]
+```
+
+## Cost drivers
+
+| Item | Default | Driver |
+|---|---|---|
+| Compute | 2 × e2-standard-2, 20 GB pd-balanced | `machine_type`, `target_size`; surge instances during updates |
+| Forwarding rules | 1 (2 with HTTP/3) | Hourly per rule plus data processed |
+| External IP | 1 static | Billed while reserved |
+| Cloud NAT | created subnetwork only | Per VM-hour plus per-GB processing |
+| Logging | on | Firewall logs (all metadata), backend logs at sample rate 1.0, health-check logs, VPC flow logs (0.5): Cloud Logging ingestion can dominate at high traffic |
+| Secret Manager | per access | One access per secret per instance start |
+| Cloud DNS | optional | Zone and queries |

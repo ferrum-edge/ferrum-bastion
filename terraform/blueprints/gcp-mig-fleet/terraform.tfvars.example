@@ -1,0 +1,47 @@
+# Example inputs for gcp-mig-fleet: brownfield VPC and subnetwork, database mode, HTTP/3 on.
+# ferrum-bastion writes the common variables to bastion.auto.tfvars.json; set them here only when
+# running the blueprint by hand. Values are IDs and Secret Manager REFERENCES, never secret values.
+
+# --- Common variables (render contract section 5) ---
+stack_name          = "shop"
+environment         = "prod"
+region              = "europe-west1"
+labels              = { team = "platform" }
+ferrum_edge_version = "1.0.1"
+ferrum_edge_binary_sha256 = { # catalog/products/edge.yaml
+  x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+  aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+}
+enable_http3 = true # needs frontend TLS material below
+
+project_id = "shop-prod-edge"
+
+# --- Network (existing; nothing is created) ---
+existing_network_self_link    = "projects/shop-prod-net/global/networks/shop"
+existing_subnetwork_self_link = "projects/shop-prod-net/regions/europe-west1/subnetworks/edge"
+# The subnetwork needs egress (Cloud NAT) for the release binary download; Private Google Access
+# is enough for Secret Manager.
+
+# --- Edge runtime (Secret Manager references; the fleet service account can read only these) ---
+mode = "database"
+edge_secrets = {
+  FERRUM_DB_URL                   = { secret = "ferrum-edge-db-url" } # gcp-cloudsql-postgres output database_url_secret
+  FERRUM_ADMIN_JWT_SECRET         = { secret = "ferrum-admin-jwt" }
+  FERRUM_FRONTEND_TLS_CERT_SOURCE = { secret = "edge-tls-cert" }
+  FERRUM_FRONTEND_TLS_KEY_SOURCE  = { secret = "edge-tls-key" }
+}
+database_tls_mode = "require" # or verify-ca with database_ca_cert_pem
+
+# --- Exposure ---
+proxy_ingress_cidrs = ["0.0.0.0/0"] # deliberate: public gateway
+admin_ingress_cidrs = []            # admin API stays on loopback
+enable_iap_ssh      = false
+
+# --- Instances ---
+machine_type       = "e2-standard-2"
+target_size        = 2
+distribution_zones = ["europe-west1-b", "europe-west1-c", "europe-west1-d"]
+
+# --- DNS (optional, existing Cloud DNS zone) ---
+# dns_managed_zone = "shop-example-com"
+# dns_record_name  = "api.shop.example.com."

@@ -1,0 +1,32 @@
+# Inputs for cloud-native/gcp/render.sh. Values are setting names and Secret Manager REFERENCES
+# only; never put a secret value here.
+
+# Release and checksums: catalog/products/edge.yaml (spec.versions[].binaries).
+ferrum_edge_version = "1.0.1"
+binary_sha256 = {
+  aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+  x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+}
+
+stack_name  = "demo"
+environment = "dev"
+
+# file | database | dp
+mode = "database"
+
+# Non-secret settings (ferrum-edge docs/configuration.md).
+env = {
+  FERRUM_DB_TYPE     = "postgres" # docs/configuration.md:240
+  FERRUM_DB_TLS_MODE = "require"  # Cloud SQL private-IP URL: require, or verify-ca with a CA
+}
+
+# Native references; deploy.sh grants the VM's service account access to exactly these secrets
+# (pass the same secrets to deploy.sh with --secret).
+secret_env = {
+  FERRUM_DB_URL_GCP                   = "projects/demo-dev/secrets/ferrum-edge-db-url/versions/latest"
+  FERRUM_ADMIN_JWT_SECRET_GCP         = "projects/demo-dev/secrets/ferrum-admin-jwt/versions/latest"
+  FERRUM_FRONTEND_TLS_CERT_SOURCE_GCP = "projects/demo-dev/secrets/edge-tls-cert/versions/latest"
+  FERRUM_FRONTEND_TLS_KEY_SOURCE_GCP  = "projects/demo-dev/secrets/edge-tls-key/versions/latest"
+}
+
+enable_http3 = false
