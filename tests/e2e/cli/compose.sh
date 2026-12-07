@@ -100,11 +100,12 @@ run() {
 }
 
 json_get() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2], {"d": d}))' "$@"; }
-# The commit the binary was built from, marked "+local changes" when the working tree differs.
+# The commit the binary was built from, marked "+local changes" when tracked files other than the
+# results files differ from it.
 source_commit() {
   local c
   c="$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-  git -C "$repo_root" diff --quiet HEAD -- 2>/dev/null || c="$c +local changes"
+  git -C "$repo_root" diff --quiet HEAD -- . ':(exclude)*RESULTS*.md' 2>/dev/null || c="$c +local changes"
   echo "$c"
 }
 
