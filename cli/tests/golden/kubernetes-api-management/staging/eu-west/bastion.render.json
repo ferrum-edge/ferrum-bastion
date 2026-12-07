@@ -5,6 +5,7 @@
     "README.md",
     "deploy.sh",
     "manifests/namespace.yaml",
+    "uninstall.sh",
     "values/ferrum-edge.yaml",
     "values/ferrum-foundry.yaml",
     "values/ferrum-nexus.yaml",

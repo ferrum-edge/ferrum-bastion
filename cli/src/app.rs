@@ -1628,7 +1628,11 @@ fn record_deployments(
         record.kubernetes = kubernetes;
         record.vm_hosts = vm_hosts;
         record.vm_host_ids = vm_host_ids;
-        record.vm_hosts_retired = false;
+        record.vm_hosts_retired = if mode == Mode::Provision {
+            previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
+        } else {
+            false
+        };
         record.infra_only = infra_only;
         // A provision deploys no application: data a destroy kept is still only kept data.
         if mode == Mode::Provision {
@@ -1653,6 +1657,32 @@ fn kubernetes_record(
     let objects = ex
         .deployed_manifests(tc)
         .and_then(|files| ex.rendered_objects(tc, &files))?;
+    let nexus_storage = if l.releases.iter().any(|r| r.product == "nexus") {
+        let is_ref = ex
+            .ctx
+            .eff
+            .products
+            .nexus
+            .database
+            .as_deref()
+            .and_then(|k| ex.ctx.eff.databases.get(k))
+            .is_some_and(|d| d.ownership == crate::model::Ownership::Referenced)
+            || l.secrets.iter().any(|s| {
+                s.name == "ferrum-nexus-db"
+                    && s.keys
+                        .iter()
+                        .any(|k| matches!(k.source, crate::secretplan::KeySource::DatabaseUrl(_)))
+            });
+        if is_ref {
+            Some("referenced".to_string())
+        } else if l.releases.iter().any(|r| r.product == "postgres") {
+            Some("managed-postgres".to_string())
+        } else {
+            Some("sqlite".to_string())
+        }
+    } else {
+        None
+    };
     Ok(Some(state::KubernetesRecord {
         helm_releases: l
             .releases
@@ -1676,6 +1706,7 @@ fn kubernetes_record(
             })
             .collect(),
         cluster_uid,
+        nexus_storage,
     }))
 }
 
@@ -3236,10 +3267,15 @@ struct Actions<'a> {
     /// [`state::infra_destroy_applied`] read).
     infra: Vec<InfraStepOutcome>,
     /// What the application teardown of each target left in place although it is still there
-    /// (not Bastion's, or its ownership or origin unreadable): (target, what). Deleting the
-    /// namespace would delete it, and it may still run on, or use, the target's managed
-    /// infrastructure.
+    /// (not Bastion's, or its ownership or origin unreadable, or surviving unowned PVCs):
+    /// (target, what). Deleting the namespace would delete it, and it may still run on, or use,
+    /// the target's managed infrastructure (BST-5309).
     kept: Vec<(String, String)>,
+    /// Objects kept intentionally in the namespace on `--delete-data` (specifically
+    /// `ferrum-nexus-credentials` and `ferrum-nexus-key-marker` for a referenced external Nexus
+    /// database): these protect the namespace from deletion without falsely blocking managed
+    /// database blueprint teardown with BST-5309.
+    kept_ns_only: Vec<(String, String)>,
     /// Machine identities (`host_id`) observed during successful VM `remove.yml` runs per target,
     /// retained by `record_kept_data` so an accepted replacement VM keeps its new binding when
     /// data stays.
@@ -3265,15 +3301,33 @@ impl Actions<'_> {
         );
     }
 
-    /// Record `what` as left in place by the application teardown of `target`.
+    /// Record `what` as left in place by the application teardown of `target` (blocks both
+    /// namespace deletion and managed-infrastructure teardown).
     fn keep(&mut self, target: &str, what: String) {
         self.kept.push((target.to_string(), what));
+    }
+
+    /// Record `what` as intentionally preserved in the namespace on `--delete-data` (blocks
+    /// namespace deletion only, not managed-infrastructure teardown).
+    fn keep_namespace_only(&mut self, target: &str, what: String) {
+        self.kept_ns_only.push((target.to_string(), what));
     }
 
     /// What the application teardown of `target` left in place ([`Actions::keep`]).
     fn kept(&self, target: &str) -> Vec<String> {
         self.kept
             .iter()
+            .filter(|(t, _)| t == target)
+            .map(|(_, w)| w.clone())
+            .collect()
+    }
+
+    /// Everything left in `target`'s namespace (both [`Actions::keep`] and
+    /// [`Actions::keep_namespace_only`]) that must stop `destroy_namespace`.
+    fn kept_for_namespace(&self, target: &str) -> Vec<String> {
+        self.kept
+            .iter()
+            .chain(self.kept_ns_only.iter())
             .filter(|(t, _)| t == target)
             .map(|(_, w)| w.clone())
             .collect()
@@ -3518,6 +3572,7 @@ pub fn destroy_targets(
         list: Vec::new(),
         infra: Vec::new(),
         kept: Vec::new(),
+        kept_ns_only: Vec::new(),
         vm_host_ids: BTreeMap::new(),
         kept_k8s_secrets: BTreeMap::new(),
     };
@@ -4175,6 +4230,8 @@ struct K8sRemovals {
     namespace_recorded: bool,
     /// Recorded objects of `manifests/`, added to those of the render.
     objects: Vec<exec::RenderedObject>,
+    /// Recorded Nexus database storage mode (`"referenced"`, `"managed-postgres"`, `"sqlite"`).
+    nexus_storage: Option<String>,
 }
 
 impl K8sRemovals {
@@ -4191,6 +4248,7 @@ impl K8sRemovals {
             create_namespace: l.create_namespace,
             namespace_recorded: false,
             objects: Vec::new(),
+            nexus_storage: None,
         };
         let Some(rec) = rec else {
             return rm;
@@ -4207,6 +4265,7 @@ impl K8sRemovals {
         }
         rm.config_map |= rec.config_map;
         rm.namespace_recorded = rec.namespace_created;
+        rm.nexus_storage = rec.nexus_storage.clone();
         rm.objects = rec
             .manifest_objects
             .iter()
@@ -4394,6 +4453,14 @@ fn destroy_kubernetes_locked(
     let name = tc.target.name.as_str();
     // Objects this destroy leaves in place (not Bastion's, or ownership unreadable) go to
     // `a.keep`: deleting the namespace would delete them.
+    let mut nexus_marker_owned = matches!(
+        ex.live_owner(tc, "configmap", render::kubernetes::NEXUS_KEY_MARKER_CM),
+        Ok(exec::LiveOwner::Ours)
+    );
+    let nexus_in_current_layout = l.releases.iter().any(|r| r.product == "nexus");
+    let nexus_was_deployed = rm.releases.iter().any(|(n, _)| n == "ferrum-nexus")
+        || rm.secrets.iter().any(|n| n == "ferrum-nexus-credentials")
+        || nexus_marker_owned;
     let nexus_uses_referenced_db = ex
         .ctx
         .eff
@@ -4408,16 +4475,18 @@ fn destroy_kubernetes_locked(
                 && s.keys
                     .iter()
                     .any(|k| matches!(k.source, crate::secretplan::KeySource::DatabaseUrl(_)))
-        });
+        })
+        || rm.nexus_storage.as_deref() == Some("referenced")
+        // Legacy record where Nexus was dropped from the current stack without a recorded
+        // `nexus_storage`: fail closed so an unknown prior external Nexus DB never loses its key.
+        || (!nexus_in_current_layout && nexus_was_deployed && rm.nexus_storage.is_none());
     let nexus_generated_key = matches!(
         ex.ctx.eff.secrets.get(crate::secretplan::NEXUS_SECRET_KEY),
         Some(crate::model::SecretRef::Generate(_))
     );
-    let mut nexus_marker_owned = matches!(
-        ex.live_owner(tc, "configmap", render::kubernetes::NEXUS_KEY_MARKER_CM),
-        Ok(exec::LiveOwner::Ours)
-    );
     let mut pvc_delete_ok = true;
+    let mut nexus_pvc_survives = false;
+    let mut postgres_pvc_survives = false;
     let rel_names: Vec<&str> = rm.releases.iter().map(|(n, _)| n.as_str()).collect();
     if !rel_names.is_empty() {
         let filter = exec::exact_filter(&rel_names);
@@ -4478,11 +4547,30 @@ fn destroy_kubernetes_locked(
         // cluster-side evidence of prior Nexus encryption-key use.
         let nexus_data_survives_preflight = !delete_data
             || (nexus_uses_referenced_db && (nexus_generated_key || nexus_marker_owned));
-        let had_legacy_nexus_evidence = owned.iter().any(|r| r == "ferrum-nexus")
-            || matches!(
-                ex.live_owner(tc, "secret", "ferrum-nexus-credentials"),
-                Ok(exec::LiveOwner::Ours)
-            );
+        let mut legacy_evidence = owned.iter().any(|r| r == "ferrum-nexus");
+        if !legacy_evidence && nexus_generated_key && !nexus_marker_owned {
+            for sec in ["ferrum-nexus-credentials", "ferrum-nexus-db"] {
+                match ex.live_owner(tc, "secret", sec) {
+                    Ok(exec::LiveOwner::Ours) => {
+                        legacy_evidence = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if nexus_data_survives_preflight => {
+                        a.act(
+                            name,
+                            format!(
+                                "secret {sec} (legacy Nexus prior-use check): nothing was removed"
+                            ),
+                            Err(e),
+                        );
+                        return false;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let had_legacy_nexus_evidence = legacy_evidence;
         if nexus_data_survives_preflight
             && nexus_generated_key
             && !nexus_marker_owned
@@ -4491,7 +4579,7 @@ fn destroy_kubernetes_locked(
             if !renew_lease(a, tc) {
                 return false;
             }
-            if let Err(e) = ex.ensure_nexus_key_marker(tc, &l.namespace) {
+            if let Err(e) = ex.ensure_nexus_key_marker(tc, &l.namespace, None) {
                 a.act(
                     name,
                     format!(
@@ -4554,13 +4642,51 @@ fn destroy_kubernetes_locked(
                 name,
                 &tc.kubectl(&["delete", "pvc", "--ignore-not-found", "-l", &selector]),
             );
-            if !pvc_delete_ok
+            if !pvc_delete_ok {
+                nexus_pvc_survives = data.contains(&"ferrum-nexus");
+                postgres_pvc_survives = data.contains(&"ferrum-postgres");
+            }
+            // Verify independent of Bastion ownership labels that no PVC for the removed
+            // data-bearing releases still exists (for example a snapshot-restored claim missing
+            // Bastion's labels that the label-filtered delete skipped with exit 0).
+            match ex.list_pvcs_with_instance(tc) {
+                Ok(remaining) => {
+                    if data.contains(&"ferrum-nexus")
+                        && remaining
+                            .iter()
+                            .any(|(n, inst)| inst == "ferrum-nexus" || n.contains("ferrum-nexus"))
+                    {
+                        nexus_pvc_survives = true;
+                    }
+                    if data.contains(&"ferrum-postgres")
+                        && remaining.iter().any(|(n, inst)| {
+                            inst == "ferrum-postgres" || n.contains("ferrum-postgres")
+                        })
+                    {
+                        postgres_pvc_survives = true;
+                    }
+                }
+                Err(e) => {
+                    a.act(
+                        name,
+                        "verify remaining PersistentVolumeClaims".into(),
+                        Err(e),
+                    );
+                    if data.contains(&"ferrum-nexus") {
+                        nexus_pvc_survives = true;
+                    }
+                    if data.contains(&"ferrum-postgres") {
+                        postgres_pvc_survives = true;
+                    }
+                }
+            }
+            if nexus_pvc_survives
                 && nexus_generated_key
                 && !nexus_marker_owned
                 && had_legacy_nexus_evidence
                 && renew_lease(a, tc)
             {
-                match ex.ensure_nexus_key_marker(tc, &l.namespace) {
+                match ex.ensure_nexus_key_marker(tc, &l.namespace, None) {
                     Ok(_) => nexus_marker_owned = true,
                     Err(e) => a.act(
                         name,
@@ -4581,17 +4707,22 @@ fn destroy_kubernetes_locked(
         .releases
         .iter()
         .any(|(r, is_data)| *is_data && r == "ferrum-postgres");
-    let keep_nexus_creds = !delete_data
-        || !pvc_delete_ok
-        || (nexus_uses_referenced_db && (nexus_generated_key || nexus_marker_owned));
-    let keep_postgres_data = has_postgres_data && (!delete_data || !pvc_delete_ok);
-    // If PostgreSQL data survives and the primary `ferrum-postgres-credentials` Secret is absent,
-    // also preserve owned managed-database URL Secrets (`ferrum-edge-db`, `ferrum-nexus-db`) so
-    // the last surviving recovery copies of generated `postgresPassword` are not erased.
+    let keep_nexus_for_ref_db = nexus_uses_referenced_db
+        && (nexus_generated_key || nexus_marker_owned || !nexus_in_current_layout);
+    let keep_nexus_creds = !delete_data || nexus_pvc_survives || keep_nexus_for_ref_db;
+    let keep_postgres_data = has_postgres_data && (!delete_data || postgres_pvc_survives);
+    // If PostgreSQL data survives and `ferrum-postgres-credentials` is absent OR lacks a usable
+    // `postgres-password` key (checked without reading secret bytes), also preserve owned
+    // managed-database URL Secrets (`ferrum-edge-db`, `ferrum-nexus-db`) so the last surviving
+    // recovery copies of generated `postgresPassword` are not erased.
     let pg_primary_present = keep_postgres_data
         && matches!(
             ex.live_owner(tc, "secret", "ferrum-postgres-credentials"),
             Ok(exec::LiveOwner::Ours)
+        )
+        && matches!(
+            ex.secret_has_nonempty_key(tc, "ferrum-postgres-credentials", "postgres-password"),
+            Ok(true)
         );
     let keep_pg_url_fallback = keep_postgres_data && !pg_primary_present;
     let is_managed_pg_url = |secret_name: &str| {
@@ -4615,20 +4746,24 @@ fn destroy_kubernetes_locked(
     }
     if !keep_nexus_creds {
         // Delete the durable Nexus key-use marker ConfigMap ONLY when Nexus data is actually
-        // removed (`delete_data`, managed storage deleted cleanly, not a referenced external DB).
+        // removed (`delete_data`, no surviving Nexus PVCs, not a referenced external DB).
         objects.push((
             "configmap",
             render::kubernetes::NEXUS_KEY_MARKER_CM.to_string(),
         ));
     } else if delete_data {
         // On `--delete-data`, explicitly report and register a surviving marker as kept so
-        // `destroy_namespace` never deletes the namespace out from under it.
+        // `destroy_namespace` never deletes the namespace out from under it. When kept solely
+        // because of a referenced external database, protect only the namespace (not managed
+        // database blueprint teardown via BST-5309).
         if matches!(
             ex.live_owner(tc, "configmap", render::kubernetes::NEXUS_KEY_MARKER_CM),
             Ok(exec::LiveOwner::Ours)
         ) {
             let reason = if !pvc_delete_ok {
                 "kept because PVC deletion failed; managed Nexus data may still exist"
+            } else if nexus_pvc_survives {
+                "kept because a Nexus PersistentVolumeClaim still exists in the namespace"
             } else {
                 "kept because Nexus uses a referenced external database that --delete-data does not delete; remove configmap ferrum-nexus-key-marker and secret ferrum-nexus-credentials manually once the external Nexus schema is dropped"
             };
@@ -4637,10 +4772,17 @@ fn destroy_kubernetes_locked(
                 format!("configmap {}", render::kubernetes::NEXUS_KEY_MARKER_CM),
                 reason.into(),
             );
-            a.keep(
-                name,
-                format!("configmap {}", render::kubernetes::NEXUS_KEY_MARKER_CM),
-            );
+            if nexus_pvc_survives {
+                a.keep(
+                    name,
+                    format!("configmap {}", render::kubernetes::NEXUS_KEY_MARKER_CM),
+                );
+            } else {
+                a.keep_namespace_only(
+                    name,
+                    format!("configmap {}", render::kubernetes::NEXUS_KEY_MARKER_CM),
+                );
+            }
         }
     }
     let mut owned_by_kind: Vec<(&str, Vec<String>)> = Vec::new();
@@ -4659,17 +4801,21 @@ fn destroy_kubernetes_locked(
                     "kept with Nexus data (pass --delete-data to remove it)"
                 } else if !pvc_delete_ok {
                     "kept because PVC deletion failed; managed Nexus data may still exist"
+                } else if nexus_pvc_survives {
+                    "kept because a Nexus PersistentVolumeClaim still exists in the namespace"
                 } else {
                     "kept because Nexus uses a referenced external database that --delete-data does not delete; delete secret ferrum-nexus-credentials manually once the external Nexus schema is dropped"
                 }
             } else if is_kept_pg {
                 if !delete_data {
                     "kept with PostgreSQL data (pass --delete-data to remove it)"
-                } else {
+                } else if !pvc_delete_ok {
                     "kept because PVC deletion failed; managed PostgreSQL data may still exist"
+                } else {
+                    "kept because a PostgreSQL PersistentVolumeClaim still exists in the namespace"
                 }
             } else {
-                "kept with PostgreSQL data because ferrum-postgres-credentials is absent and this URL holds a recovery copy of postgresPassword"
+                "kept with PostgreSQL data because ferrum-postgres-credentials is absent or missing postgres-password and this URL holds a recovery copy"
             };
             match ex.live_owner(tc, kind, &obj) {
                 Ok(exec::LiveOwner::Ours) => {
@@ -4679,7 +4825,11 @@ fn destroy_kubernetes_locked(
                         .insert(obj.clone());
                     a.skip(name, format!("{kind} {obj}"), reason.into());
                     if delete_data {
-                        a.keep(name, format!("{kind} {obj}"));
+                        if is_kept_nexus && !nexus_pvc_survives {
+                            a.keep_namespace_only(name, format!("{kind} {obj}"));
+                        } else {
+                            a.keep(name, format!("{kind} {obj}"));
+                        }
                     }
                 }
                 Ok(exec::LiveOwner::Absent) => {}
@@ -4731,7 +4881,7 @@ fn destroy_kubernetes_locked(
         a.run(name, &tc.kubectl(&args));
     }
     if delete_data && rm.create_namespace {
-        let kept = a.kept(name);
+        let kept = a.kept_for_namespace(name);
         return destroy_namespace(a, tc, &l.namespace, &kept);
     }
     if delete_data && rm.namespace_recorded {

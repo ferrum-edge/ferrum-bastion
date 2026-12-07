@@ -147,7 +147,7 @@ impl Context<'_> {
                 + if allow_local { "" } else { " --push <repository> (Kubernetes needs a registry image)" },
         ))
     }
-    /// Absolute path of the Edge file-mode resources document.
+    /// Absolute path of the Edge file-mode resources document (for reading bytes on disk).
     pub fn edge_config_path(&self) -> Option<PathBuf> {
         self.eff
             .products
@@ -155,6 +155,21 @@ impl Context<'_> {
             .config_file
             .as_deref()
             .map(|p| self.loaded.resolve(p))
+    }
+    /// Path of the Edge file-mode resources document for rendered files and portable plan digests:
+    /// keeps the stack's declared relative path (including `../...`) when `portable_state_display`
+    /// is set, and resolves against the stack directory otherwise.
+    pub fn edge_config_display_path(&self) -> Option<PathBuf> {
+        if self.portable_state_display {
+            self.eff
+                .products
+                .edge
+                .config_file
+                .as_deref()
+                .map(PathBuf::from)
+        } else {
+            self.edge_config_path()
+        }
     }
 }
 

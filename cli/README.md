@@ -140,7 +140,8 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   retiring any host still present in inline `vm.hosts` or external inventory; on `destroy`,
   retiring dead inline hosts pins `remove.yml` to the remaining hosts via `--limit` and
   `bastion_allowed_hosts`, and if every recorded host is explicitly retired, `destroy` persists
-  `vmHostsRetired: true` in `DeploymentRecord` on a data-keeping destroy so follow-up destroys keep
+  `vmHostsRetired: true` in `DeploymentRecord` on a data-keeping destroy (preserved across
+  subsequent `provision` runs until a VM deployment records new hosts) so follow-up destroys keep
   that empty host set authoritative, refusing any unrecorded host appearing in an external
   inventory with BST-6015 and skipping `remove.yml` cleanly only when no active hosts remain so
   managed infrastructure can still be torn down; removing inline `vm.hosts` on a previously

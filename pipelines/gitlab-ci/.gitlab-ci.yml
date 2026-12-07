@@ -180,9 +180,14 @@ deploy:production:
         fi
         api_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/deployments"
         api_query="environment=staging&order_by=updated_at&sort=desc&per_page=100"
+        gl_hdr="$(umask 077 && mktemp)"
+        trap 'rm -f "$gl_hdr"' EXIT
+        printf 'PRIVATE-TOKEN: %s\n' "$BASTION_GITLAB_API_TOKEN" > "$gl_hdr"
         resp="$(curl -sS -w '\n%{http_code}' \
-          --header "PRIVATE-TOKEN: $BASTION_GITLAB_API_TOKEN" \
+          -H "@$gl_hdr" \
           "${api_url}?${api_query}")"
+        rm -f "$gl_hdr"
+        trap - EXIT
         http_code="${resp##*$'\n'}"
         body="${resp%$'\n'*}"
         if [ "$http_code" != "200" ]; then

@@ -91,20 +91,28 @@ All notable changes to this project are documented here. The format follows
   reconciling genuinely newly added generated keys into existing owned Secrets while failing closed
   if an entire previously deployed Secret or previously deployed key (tracked via
   `DeploymentRecord.kubernetes.secretKeys`, the `bastion.ferrumedge.com/managed-keys` annotation,
-  and cluster-side prior-use checks — the durable `ferrum-nexus-key-marker` ConfigMap for
-  SQLite/PostgreSQL/referenced-DB Nexus (also backfilled on legacy pre-marker clusters before
-  data-keeping `destroy` uninstalls `ferrum-nexus`), `ferrum-nexus-db`, and surviving
-  `ferrum-nexus` / `ferrum-postgres` Helm releases or PVCs on fresh runners, checked both when a
-  Secret is absent and when an owned Secret exists missing a key without the `managed-keys`
-  annotation) is missing and unrecoverable, or if existing copies diverge or cannot be read. A
-  data-keeping Kubernetes `destroy` (without `--delete-data`) preserves `ferrum-nexus-credentials`
-  (with `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials` (plus owned managed-DB URL
-  fallback Secrets `ferrum-edge-db`/`ferrum-nexus-db` when `ferrum-postgres-credentials` is absent)
-  alongside their kept data, and `destroy --delete-data` preserves those Secrets, the marker, and
-  the namespace if `kubectl delete pvc` fails or Nexus uses a referenced external database.
+  and cluster-side prior-use checks — the durable `ferrum-nexus-key-marker` ConfigMap with a
+  non-secret SHA-256 key fingerprint for SQLite/PostgreSQL/referenced-DB Nexus (also backfilled on
+  legacy pre-marker clusters from `ferrum-nexus`, `ferrum-nexus-credentials`, or `ferrum-nexus-db`
+  before data-keeping `destroy` removes them), `ferrum-nexus-db`, and surviving `ferrum-nexus` /
+  `ferrum-postgres` Helm releases or PVCs on fresh runners, checked both when a Secret is absent
+  and when an owned Secret exists missing a key without the `managed-keys` annotation; local
+  `generated.env` recovery is bound to the affected target via the marker fingerprint or target
+  `DeploymentRecord`) is missing and unrecoverable, or if existing copies diverge or cannot be
+  read. A data-keeping Kubernetes `destroy` (without `--delete-data`) preserves
+  `ferrum-nexus-credentials` (with `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials`
+  (plus owned managed-DB URL fallback Secrets `ferrum-edge-db`/`ferrum-nexus-db` whenever
+  `ferrum-postgres-credentials` is absent or lacks a non-empty `postgres-password` key) alongside
+  their kept data; `destroy --delete-data` checks for any surviving `ferrum-nexus` /
+  `ferrum-postgres` PVCs independent of ownership labels and preserves those Secrets, the marker,
+  and the namespace if PVC deletion fails, an unowned/restored PVC survives, or Nexus used a
+  referenced external database (persisted via `DeploymentRecord.kubernetes.nexusStorage` even if
+  the stack later drops Nexus; keeping credentials solely for a referenced external Nexus DB
+  protects the namespace without blocking managed database blueprint teardown with BST-5309).
 - `DeploymentRecord.vmHostsRetired` preserves an authoritative empty VM host binding across
-  follow-up destroys after a data-keeping `destroy --retire-vm-host` retires a target's last
-  recorded VM host, preventing fallback to external inventory hosts from sibling targets.
+  subsequent `provision` runs and follow-up destroys after a data-keeping
+  `destroy --retire-vm-host` retires a target's last recorded VM host, preventing fallback to
+  external inventory hosts from sibling targets.
 - BST-6303: `destroy` checks local state existence (`BST-6301`) against the effective `backend.tf`
   in the OpenTofu working directory (or OpenTofu's initialized `.terraform/terraform.tfstate` when
   `backend "local"` uses HCL interpolation), runs `tofu state list` after `tofu apply` of the
@@ -115,12 +123,14 @@ All notable changes to this project are documented here. The format follows
   targets run, so a retry against the same backend after a transient state-read error or
   interruption verifies empty state directly instead of tripping BST-6302. The CLI runner also
   strips inherited `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR`.
-- Standalone Kubernetes `deploy.sh` unsets `HELM_KUBE*`, `HELM_NAMESPACE`, `HELM_DRIVER` and
-  `HELM_DRIVER_SQL_CONNECTION_STRING` to match the CLI runner; relative `kubernetes.kubeconfig`
-  paths resolve against the stack directory once so CLI commands, `deploy.sh`, and rendered
-  `README.md` `helm uninstall` commands target the same file regardless of caller working directory,
-  while `plan` keeps relative (including parent-relative `../...`) `kubeconfig` values portable
-  across checkout paths.
+- Standalone Kubernetes `deploy.sh` and companion `uninstall.sh` (referenced by `README.md`) both
+  honor `KUBE_CONTEXT`, forward `--kubeconfig`, unset `HELM_KUBE*`, `HELM_NAMESPACE`, `HELM_DRIVER`
+  and `HELM_DRIVER_SQL_CONNECTION_STRING` to match the CLI runner, and verify release ownership
+  labels before acting; relative `kubernetes.kubeconfig`, `vm.inventoryFile`, and
+  `products.edge.configFile` paths resolve against the stack directory for execution while `plan`
+  and `renderDigest` keep relative (including parent-relative `../...`) paths portable across
+  checkout directories. GitLab CI promotion checks pass `BASTION_GITLAB_API_TOKEN` via a mode-0600
+  temporary `curl` header file instead of `curl`'s argument vector.
 - Legacy state upgrades and incomplete-record repair: `deploy` on a legacy state directory durably
   persists the upgraded `DeploymentRecord` (seeding `identity.infrastructure` and legacy Kubernetes
   inventory) BEFORE `render_deployed` replaces application files; identity checks and `provision`

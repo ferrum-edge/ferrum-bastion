@@ -67,6 +67,13 @@ impl LocalStore {
         Ok(self.read_all()?.contains_key(name))
     }
 
+    /// Return the persisted generated value for `name` if present in this local store, without
+    /// creating a new value.
+    pub fn get_generated(&self, name: &str) -> Result<Option<SecretValue>> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.read_all()?.remove(name).map(SecretValue::new))
+    }
+
     /// The stored value for `name`, generating and persisting one of `length` characters
     /// (alphanumeric, OS RNG) if absent.
     pub fn get_or_create(&self, name: &str, length: usize) -> Result<SecretValue> {

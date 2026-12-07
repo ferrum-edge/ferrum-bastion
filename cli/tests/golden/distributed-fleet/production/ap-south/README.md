@@ -36,6 +36,5 @@ Create Secrets with `kubectl create` or `kubectl apply --server-side`, never cli
 Remove (PersistentVolumeClaims are kept):
 
 ```sh
-helm uninstall ferrum-dp --kube-context prod-ap-south-1 --namespace ferrum-edge
-helm uninstall ferrum-cp --kube-context prod-ap-south-1 --namespace ferrum-edge
+./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults
 ```

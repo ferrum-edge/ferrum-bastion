@@ -1231,6 +1231,55 @@ fn deploy_script(
     s
 }
 
+/// Companion standalone uninstall script sharing `deploy.sh`'s `KUBE_CONTEXT`, `--kubeconfig`,
+/// Helm environment stripping, and per-release ownership verification (keeps PVCs).
+fn uninstall_script(ctx: &Context, _t: &Target, lay: &Layout) -> String {
+    let who = format!("{}/{}", ctx.stack(), ctx.env());
+    let owner = super::owner_selector(ctx.eff);
+    let kc = lay
+        .kubeconfig
+        .as_ref()
+        .map(|k| format!(" --kubeconfig {}", sq(k)))
+        .unwrap_or_default();
+    let mut s = String::from("#!/usr/bin/env bash\n");
+    s.push_str(
+        "# Uninstalls the Helm releases of this directory WITHOUT Bastion (PersistentVolumeClaims are kept).\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n",
+    );
+    s.push_str(&format!(
+        "CONTEXT=\"${{KUBE_CONTEXT:-{}}}\"\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n\n",
+        sq(&lay.context),
+        sq(&lay.namespace)
+    ));
+    s.push_str(
+        "# Match deploy.sh and the CLI runner: drop Helm cluster, namespace and driver overrides so\n# helm targets the exact context and kubeconfig selected here.\nunset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING\nfor _v in \"${!HELM_KUBE@}\"; do\n  unset \"$_v\"\ndone\nunset _v\n",
+    );
+    s.push_str(&format!(
+        "helm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"
+    ));
+    s.push_str(&format!(
+        "RELEASE_LABELS={}\nrefuse() {{ echo \"error: $*\" >&2; exit 1; }}\n",
+        sq(&owner)
+    ));
+    s.push_str(
+        "# check_release NAME FILTER: refuse to uninstall any release lacking this stack environment's\n# ownership labels (BST-5302). A listing failure stops before anything is removed.\ncheck_release() {\n  local name=$1 filter=$2 all owned\n  all=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter \"$filter\" -q)\n  if ! grep -qxF -- \"$name\" <<<\"$all\"; then\n    return 0\n  fi\n  owned=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter \"$filter\" --selector \"$RELEASE_LABELS\" -q)\n  if grep -qxF -- \"$name\" <<<\"$owned\"; then\n    return 0\n  fi\n  refuse \"Helm release $NAMESPACE/$name exists and was not created by Bastion for ",
+    );
+    s.push_str(&who);
+    s.push_str(
+        " (it lacks the release labels $RELEASE_LABELS; BST-5302): nothing was removed\"\n}\n\n# Before anything is removed.\n",
+    );
+    for r in lay.releases.iter().rev() {
+        s.push_str(&check_release_call(&r.name));
+    }
+    s.push('\n');
+    for r in lay.releases.iter().rev() {
+        s.push_str(&format!(
+            "helm uninstall {} --namespace \"$NAMESPACE\" --ignore-not-found --wait --timeout \"$HELM_TIMEOUT\"\n",
+            sq(&r.name)
+        ));
+    }
+    s
+}
+
 pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagnostic>, String)> {
     let eff = ctx.eff;
     let (lay, mut diags) = layout(ctx, t)?;
@@ -1333,6 +1382,10 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         "deploy.sh",
         deploy_script(ctx, t, &lay, &controlled),
     ));
+    files.push(RenderedFile::script(
+        "uninstall.sh",
+        uninstall_script(ctx, t, &lay),
+    ));
     Ok((files, diags, readme(ctx, t, &lay)))
 }
 
@@ -1412,22 +1465,7 @@ fn readme(ctx: &Context, t: &Target, lay: &Layout) -> String {
     if lay.config_file.is_some() {
         r.push_str("FERRUM_EDGE_CONFIG_FILE=/path/to/resources.yaml ");
     }
-    r.push_str("./deploy.sh      # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults\n```\n\nRemove (PersistentVolumeClaims are kept):\n\n```sh\n");
-    let kc = lay
-        .kubeconfig
-        .as_deref()
-        .map(|k| format!(" --kubeconfig {}", sq(k)))
-        .unwrap_or_default();
-    for rel in lay.releases.iter().rev() {
-        r.push_str(&format!(
-            "helm uninstall {} --kube-context {}{} --namespace {}\n",
-            rel.name,
-            sq(&lay.context),
-            kc,
-            sq(&lay.namespace)
-        ));
-    }
-    r.push_str("```\n");
+    r.push_str("./deploy.sh      # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults\n```\n\nRemove (PersistentVolumeClaims are kept):\n\n```sh\n./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults\n```\n");
     r
 }
 
@@ -1452,6 +1490,7 @@ pub fn deployed_inventory(
     let mut release_names: Vec<String> = Vec::new();
     let mut config_map = false;
     let mut values_secrets: Vec<String> = Vec::new();
+    let mut nexus_driver: Option<String> = None;
     if values_dir.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&values_dir)
             .map_err(|e| BastionError::io(values_dir.display(), e))?
@@ -1473,6 +1512,14 @@ pub fn deployed_inventory(
                     == Some(CONFIG_MAP)
                 {
                     config_map = true;
+                }
+                if stem == "ferrum-nexus"
+                    && let Some(drv) = doc
+                        .get("database")
+                        .and_then(|d| d.get("driver"))
+                        .and_then(Value::as_str)
+                {
+                    nexus_driver = Some(drv.to_string());
                 }
                 collect_value_secrets(&doc, &mut values_secrets);
             }
@@ -1572,6 +1619,12 @@ pub fn deployed_inventory(
     {
         return Ok(None);
     }
+    let has_pg = release_names.iter().any(|n| n == POSTGRES_RELEASE);
+    let nexus_storage = match nexus_driver.as_deref() {
+        Some("sqlite") => Some("sqlite".to_string()),
+        Some("postgres") if !has_pg => Some("referenced".to_string()),
+        _ => None,
+    };
     Ok(Some(crate::state::KubernetesRecord {
         helm_releases,
         secrets,
@@ -1580,6 +1633,7 @@ pub fn deployed_inventory(
         namespace_created,
         manifest_objects,
         cluster_uid: None,
+        nexus_storage,
     }))
 }
 

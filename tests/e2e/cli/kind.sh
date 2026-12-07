@@ -365,6 +365,8 @@ log "scenario 6: destroy"
 t0="$(now)"
 k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
   || die "ferrum-nexus-key-marker ConfigMap missing or unowned after deploy"
+k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.data.fingerprint}' | grep -q '^sha256:' \
+  || die "ferrum-nexus-key-marker ConfigMap missing sha256 fingerprint after deploy"
 run destroy-refused 5 destroy --env dev --non-interactive
 [ -n "$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q)" ] || die "refused destroy removed releases"
 pvcs_before="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
@@ -372,8 +374,8 @@ run destroy-keep 0 destroy --env dev --confirm dev --non-interactive
 left_rel="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q --deployed --failed --pending --uninstalling)"
 [ -z "$left_rel" ] || die "Helm releases left after destroy: $left_rel"
 left_sec="$(k get secrets -n "$NS" --no-headers 2>/dev/null | awk '{print $1}' | grep -v '^sh\.helm\.' | tr '\n' ' ' || true)"
-k get configmap ferrum-nexus-key-marker -n "$NS" >/dev/null 2>&1 \
-  || die "data-keeping destroy removed ferrum-nexus-key-marker ConfigMap"
+k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
+  || die "data-keeping destroy removed or unowned ferrum-nexus-key-marker ConfigMap"
 left_lease="$(k get lease -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 pvcs_after="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 [ "$pvcs_after" = "$pvcs_before" ] || die "destroy without --delete-data removed PVCs ($pvcs_before -> $pvcs_after)"
@@ -381,6 +383,38 @@ pvcs_after="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 # The record of the kept data stays (marked dataKeptBy); the deployed render goes.
 [ -n "$(json_get "$REC" 'd.get("dataKeptBy", "")')" ] || die "a data-keeping destroy dropped or did not mark the deployment record"
 [ ! -e "$RENDERED" ] || die "the deployed render is left after destroy: $RENDERED"
+# Verify explicit --delete-data removal of marker, credentials, and PVCs while the namespace
+# stays Active (createNamespace: false), proving Bastion deletes them directly rather than
+# relying on namespace cascade garbage collection.
+STACK_FILE="$WORK/stack/ferrum-stack.yaml"
+cp "$STACK_FILE" "$WORK/stack.create-ns-true.yaml"
+cp "$WORK/stack/ferrum-stack.lock" "$WORK/stack.create-ns-true.lock"
+python3 - "$STACK_FILE" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+out = t.replace("            namespace: ", "            createNamespace: false\n            namespace: ", 1)
+assert out != t
+open(p, "w", encoding="utf-8").write(out)
+PY
+run relock-keep-ns 0 lock
+run destroy-data-keep-ns 0 destroy --env dev --confirm dev --delete-data --non-interactive
+[ ! -e "$REC" ] || die "the deployment record is left after destroy --delete-data (createNamespace: false)"
+ns_keep_phase="$(k get ns "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || echo gone)"
+[ "$ns_keep_phase" = Active ] || die "namespace $NS did not remain Active with createNamespace: false ($ns_keep_phase)"
+! k get configmap ferrum-nexus-key-marker -n "$NS" >/dev/null 2>&1 \
+  || die "destroy --delete-data left ferrum-nexus-key-marker ConfigMap in surviving namespace"
+! k get secret ferrum-nexus-credentials -n "$NS" >/dev/null 2>&1 \
+  || die "destroy --delete-data left ferrum-nexus-credentials Secret in surviving namespace"
+! k get secret ferrum-postgres-credentials -n "$NS" >/dev/null 2>&1 \
+  || die "destroy --delete-data left ferrum-postgres-credentials Secret in surviving namespace"
+pvcs_keep_ns="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+[ "$pvcs_keep_ns" = 0 ] || die "PVCs left in surviving namespace after --delete-data: $pvcs_keep_ns"
+# Restore createNamespace: true, redeploy into the owned namespace, and verify full --delete-data
+# also removes the Bastion-created namespace.
+mv "$WORK/stack.create-ns-true.yaml" "$STACK_FILE"
+mv "$WORK/stack.create-ns-true.lock" "$WORK/stack/ferrum-stack.lock"
+run redeploy-for-ns-delete 0 deploy --env dev --non-interactive --timeout 900
 run destroy-data 0 destroy --env dev --confirm dev --delete-data --non-interactive
 [ ! -e "$REC" ] || die "the deployment record is left after destroy --delete-data"
 pvcs_final="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
@@ -389,7 +423,7 @@ t1="$(now)"
 [ "$pvcs_final" = 0 ] || die "PVCs left after --delete-data: $pvcs_final"
 case "$ns_phase" in gone|Terminating) ;; *) die "Bastion-created namespace $NS still $ns_phase after --delete-data" ;; esac
 record 6 "destroy" PASS "$(elapsed "$t0" "$t1")" \
-  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker verified after deploy and kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data: PVCs 0, record removed, namespace $ns_phase"
+  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker ownership=managed + sha256 fingerprint verified after deploy and ownership=managed kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data (createNamespace: false): namespace Active with marker, credentials Secrets, and PVCs explicitly deleted; --delete-data (createNamespace: true): PVCs 0, record removed, namespace $ns_phase"
 
 overall=PASS
 log "all scenarios passed (results: $results_file)"

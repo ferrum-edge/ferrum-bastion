@@ -52,8 +52,5 @@ selecting the release's pods (for example `app.kubernetes.io/instance: ferrum-ne
 Remove (PersistentVolumeClaims are kept):
 
 ```sh
-helm uninstall ferrum-nexus --kube-context staging-eu-west --namespace ferrum
-helm uninstall ferrum-foundry --kube-context staging-eu-west --namespace ferrum
-helm uninstall ferrum-edge --kube-context staging-eu-west --namespace ferrum
-helm uninstall ferrum-postgres --kube-context staging-eu-west --namespace ferrum
+./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults
 ```

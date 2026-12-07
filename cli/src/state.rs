@@ -499,6 +499,11 @@ pub struct KubernetesRecord {
     /// (RBAC) and in records of older builds; then only the context name binds the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_uid: Option<String>,
+    /// Deployed Nexus database storage mode (`"referenced"`, `"managed-postgres"`, or `"sqlite"`),
+    /// preserved across inventory merges so `destroy --delete-data` remembers a referenced
+    /// external Nexus database even if the stack later drops Nexus or its database declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus_storage: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -546,6 +551,11 @@ impl KubernetesRecord {
         self.namespace_created |= earlier.namespace_created;
         if self.cluster_uid.is_none() {
             self.cluster_uid = earlier.cluster_uid.clone();
+        }
+        if earlier.nexus_storage.as_deref() == Some("referenced") {
+            self.nexus_storage = Some("referenced".to_string());
+        } else if self.nexus_storage.is_none() {
+            self.nexus_storage = earlier.nexus_storage.clone();
         }
         for o in &earlier.manifest_objects {
             if !self

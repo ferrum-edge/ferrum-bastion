@@ -236,6 +236,7 @@ impl TargetCtx {
             .as_ref()
             .and_then(|v| v.inventory_file.as_deref())
         {
+            Some(p) if ctx.portable_state_display => p.to_string(),
             Some(p) => ctx.loaded.resolve(p).display().to_string(),
             None => self.dir.join("inventory.yml").display().to_string(),
         }

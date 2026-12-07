@@ -197,7 +197,7 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
             set("FERRUM_EDGE_BACKEND_ALLOW_IPS", ips.clone());
         }
         if edge.mode() == EdgeMode::File
-            && let Some(p) = ctx.edge_config_path()
+            && let Some(p) = ctx.edge_config_display_path()
         {
             set("FERRUM_EDGE_CONFIG_FILE", p.display().to_string());
         }

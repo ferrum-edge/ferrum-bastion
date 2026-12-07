@@ -2403,23 +2403,71 @@ impl<'a> Executor<'a> {
             }
         }
         // Any missing key that was previously deployed AND cannot be recovered from another owned
-        // Secret or local generated.env fails closed (BST-6113) instead of silently rotating live
-        // credentials (such as Nexus's encryption `secret-key`). Genuinely new keys or keys
-        // recovered from another owned Secret / local state are reconciled cleanly.
+        // Secret or a local generated.env bound to THIS target fails closed (BST-6113) instead of
+        // silently rotating live credentials (such as Nexus's encryption `secret-key`). A local
+        // generated.env entry is accepted only when bound to this target: for `nexusSecretKey`,
+        // either by matching the SHA-256 fingerprint recorded in `ferrum-nexus-key-marker` or
+        // (for legacy pre-fingerprint markers) by this target's own DeploymentRecord.secretKeys;
+        // for other credentials, by this target's own DeploymentRecord.secretKeys.
+        let mut cached_marker_fp: Option<Option<String>> = None;
         for (secret_name, k_name, gen_name, prev_deployed) in missing_entries {
-            if prev_deployed
-                && !found.contains_key(gen_name)
-                && !self.resolver.store.has_generated(gen_name)?
-            {
-                return Err(BastionError::failure(
-                    "BST-6113",
-                    format!(
-                        "owned Secret {ns}/{secret_name} is missing previously deployed generated key '{k_name}' ({gen_name}), and no copy could be recovered from another owned Secret or local state; refusing to silently regenerate it"
-                    ),
-                )
-                .with_hint(
-                    "restore the missing Secret or key from backup, or run from the state directory that holds .bastion/secrets/generated.env",
-                ));
+            if prev_deployed && !found.contains_key(gen_name) {
+                let local_val = self.resolver.store.get_generated(gen_name)?;
+                let in_this_target_record = recorded_keys
+                    .get(&secret_name)
+                    .is_some_and(|ks| ks.iter().any(|x| x == &k_name));
+                let local_ok = match local_val {
+                    None => false,
+                    Some(sv) => {
+                        self.redactor.add_secret(&sv);
+                        if gen_name == secretplan::NEXUS_SECRET_KEY {
+                            let marker_fp = match &cached_marker_fp {
+                                Some(fp) => fp.as_deref(),
+                                None => {
+                                    let fp = self.nexus_key_marker_fingerprint(tc, ns)?;
+                                    cached_marker_fp = Some(fp);
+                                    cached_marker_fp.as_ref().and_then(|o| o.as_deref())
+                                }
+                            };
+                            if let Some(expected_fp) = marker_fp {
+                                let actual_fp = format!(
+                                    "sha256:{}",
+                                    crate::util::sha256_hex(sv.expose().as_bytes())
+                                );
+                                if actual_fp != expected_fp {
+                                    return Err(BastionError::failure(
+                                        "BST-6113",
+                                        format!(
+                                            "local generated secret {gen_name} in this state directory does not match the fingerprint recorded in ConfigMap {ns}/{} for target {}: refusing to replace {ns}/{secret_name}/{k_name} with another target's key",
+                                            kubernetes::NEXUS_KEY_MARKER_CM,
+                                            tc.target.name
+                                        ),
+                                    )
+                                    .with_hint(
+                                        "restore the missing Secret from backup, or run from the state directory that deployed this target",
+                                    ));
+                                }
+                                true
+                            } else {
+                                in_this_target_record
+                            }
+                        } else {
+                            in_this_target_record
+                        }
+                    }
+                };
+                if !local_ok {
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "owned Secret {ns}/{secret_name} is missing previously deployed generated key '{k_name}' ({gen_name}), and no copy bound to target {} could be recovered from another owned Secret or local state; refusing to silently regenerate it",
+                            tc.target.name
+                        ),
+                    )
+                    .with_hint(
+                        "restore the missing Secret or key from backup, or run from the state directory that deployed this target",
+                    ));
+                }
             }
             missing_keys_in.insert(secret_name);
         }
@@ -2672,11 +2720,131 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Create (if absent) the durable owned non-secret `ferrum-nexus-key-marker` ConfigMap in
-    /// `ns` so even a fresh CI runner deploying against SQLite, managed PostgreSQL, or referenced
-    /// PostgreSQL detects prior Nexus encryption-key initialization if `ferrum-nexus-credentials`
-    /// is ever lost or stripped of `secret-key`.
-    pub fn ensure_nexus_key_marker(&self, tc: &TargetCtx, ns: &str) -> Result<bool> {
+    /// Read the non-secret SHA-256 key fingerprint from owned `ferrum-nexus-key-marker` ConfigMap
+    /// if present. Returns `Ok(None)` when absent or legacy (no `fingerprint` entry), failing
+    /// closed with `BST-6113` if the ConfigMap is foreign or unreadable.
+    fn nexus_key_marker_fingerprint(&self, tc: &TargetCtx, ns: &str) -> Result<Option<String>> {
+        match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM)? {
+            LiveOwner::Absent => return Ok(None),
+            LiveOwner::Foreign(d) => {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "ConfigMap {ns}/{} exists without this stack environment's ownership labels ({d}); refusing to trust local Nexus key recovery",
+                        kubernetes::NEXUS_KEY_MARKER_CM
+                    ),
+                ));
+            }
+            LiveOwner::Ours => {}
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "configmap",
+            kubernetes::NEXUS_KEY_MARKER_CM,
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.data.fingerprint}",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read fingerprint from ConfigMap {ns}/{}: {}",
+                    kubernetes::NEXUS_KEY_MARKER_CM,
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let fp = out.stdout.trim();
+        if fp.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(fp.to_string()))
+        }
+    }
+
+    /// Check whether an owned Secret holds a non-empty value for `key` without printing any
+    /// secret bytes (`go-template` returns only `"present"` or empty).
+    pub fn secret_has_nonempty_key(
+        &self,
+        tc: &TargetCtx,
+        secret_name: &str,
+        key: &str,
+    ) -> Result<bool> {
+        let tmpl = format!(
+            "go-template={{{{if .data}}}}{{{{if index .data \"{key}\"}}}}present{{{{end}}}}{{{{end}}}}"
+        );
+        let spec = tc.kubectl(&[
+            "get",
+            "secret",
+            secret_name,
+            "--ignore-not-found",
+            "-o",
+            &tmpl,
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6011",
+                format!(
+                    "could not check whether Secret {secret_name} holds key '{key}': {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        Ok(out.stdout.trim() == "present")
+    }
+
+    /// List all PersistentVolumeClaims in the target namespace as `(name, app.kubernetes.io/instance)`
+    /// independent of Bastion ownership labels, so `destroy --delete-data` never deletes
+    /// data-coupled Secrets while an unowned/restored PVC for that release still exists.
+    pub fn list_pvcs_with_instance(&self, tc: &TargetCtx) -> Result<Vec<(String, String)>> {
+        let spec = tc.kubectl(&[
+            "get",
+            "pvc",
+            "-o",
+            r#"jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.app\.kubernetes\.io/instance}{"\n"}{end}"#,
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6011",
+                format!(
+                    "could not list remaining PersistentVolumeClaims: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let mut res = Vec::new();
+        for line in out.stdout.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.trim().is_empty() {
+                continue;
+            }
+            let (name, inst) = trimmed.split_once('\t').unwrap_or((trimmed, ""));
+            res.push((name.trim().to_string(), inst.trim().to_string()));
+        }
+        Ok(res)
+    }
+
+    /// Create (if absent) or update (when `fingerprint` is provided) the durable owned non-secret
+    /// `ferrum-nexus-key-marker` ConfigMap in `ns` so even a fresh CI runner deploying against
+    /// SQLite, managed PostgreSQL, or referenced PostgreSQL detects prior Nexus encryption-key
+    /// initialization (and verifies local recovery keys against the target's SHA-256 fingerprint)
+    /// if `ferrum-nexus-credentials` is ever lost or stripped of `secret-key`.
+    pub fn ensure_nexus_key_marker(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<bool> {
+        let mut data = serde_json::Map::new();
+        data.insert("secret".into(), json!("ferrum-nexus-credentials"));
+        data.insert("key".into(), json!("secret-key"));
+        if let Some(fp) = fingerprint {
+            data.insert("fingerprint".into(), json!(fp));
+        }
         let marker = json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
@@ -2685,10 +2853,7 @@ impl<'a> Executor<'a> {
                 "namespace": ns,
                 "labels": render::k8s_labels(self.ctx.eff),
             },
-            "data": {
-                "secret": "ferrum-nexus-credentials",
-                "key": "secret-key",
-            },
+            "data": data,
         })
         .to_string()
         .into_bytes();
@@ -2700,7 +2865,7 @@ impl<'a> Executor<'a> {
                 &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
             ),
             marker,
-            false,
+            fingerprint.is_some(),
             &|d| {
                 self.not_ours(
                     "BST-5304",
@@ -2743,7 +2908,10 @@ impl<'a> Executor<'a> {
                     let update = !all_generated || missing_keys_in.contains(s.name);
                     record(self.put_secret(tc, ns, s.name, manifest, update)?, s.name);
                     if s.name == "ferrum-nexus-credentials" && self.uses_generated_nexus_key(lay) {
-                        self.ensure_nexus_key_marker(tc, ns)?;
+                        let fp = data.iter().find(|(k, _)| k == "secret-key").map(|(_, v)| {
+                            format!("sha256:{}", crate::util::sha256_hex(v.expose().as_bytes()))
+                        });
+                        self.ensure_nexus_key_marker(tc, ns, fp.as_deref())?;
                     }
                 }
                 K8sSecretMode::Adopted(n) => {

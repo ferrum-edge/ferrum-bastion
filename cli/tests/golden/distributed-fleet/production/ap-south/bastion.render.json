@@ -6,6 +6,7 @@
     "deploy.sh",
     "manifests/external-secrets.yaml",
     "manifests/namespace.yaml",
+    "uninstall.sh",
     "values/ferrum-cp.yaml",
     "values/ferrum-dp.yaml"
   ],
