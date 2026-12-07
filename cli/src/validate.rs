@@ -881,6 +881,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             ));
         }
         frontend_tls_rules(eff, &mut push);
+        grpc_tls_kubernetes_rules(eff, &mut push);
     }
 
     // --- Foundry ----------------------------------------------------------------------------
@@ -939,6 +940,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 .path(format!("{pp}/oidc")),
             );
         }
+        foundry_oidc_rules(eff, &mut push);
     }
 
     // --- Nexus ------------------------------------------------------------------------------
@@ -1438,6 +1440,26 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
         );
     }
     let Some(f) = ftls else { return };
+    // Render refuses this on every Kubernetes target (render::kubernetes::render); report it here.
+    if f.mode == TlsMode::CertManager {
+        for t in eff
+            .env
+            .targets
+            .iter()
+            .filter(|t| t.kind == TargetType::Kubernetes)
+        {
+            push(
+                Diagnostic::error(
+                    "BST-4104",
+                    Category::Compatibility,
+                    "frontendTls mode cert-manager is not rendered on kubernetes targets (the stack has no host names for the Certificate)",
+                )
+                .target(&t.name)
+                .path(format!("{pp}/mode"))
+                .hint("issue the Certificate yourself and use frontendTls.mode: existing with kubernetesSecret"),
+            );
+        }
+    }
     for t in &eff.env.targets {
         let runs_proxy = t.runs_dp() || edge.mode() != EdgeMode::CpDp;
         if !runs_proxy {
@@ -1496,6 +1518,177 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
 
 fn has_type(eff: &Effective, t: TargetType) -> bool {
     eff.env.targets.iter().any(|x| x.kind == t)
+}
+
+/// CP/DP gRPC TLS Secrets on Kubernetes. The vendored Edge chart mounts the whole
+/// `tls.dpGrpc` Secret into data-plane pods, so data planes get a CA-only Secret and never the
+/// control plane's server key (`render::kubernetes::grpc_tls`, render contract section 3.1).
+fn grpc_tls_kubernetes_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let edge = &eff.products.edge;
+    let pp = "/spec/products/edge/grpcTls";
+    let misplaced = [
+        (
+            "/spec/products/edge/frontendTls",
+            edge.frontend_tls.as_ref(),
+        ),
+        (
+            "/spec/products/edge/admin/tls",
+            edge.admin.as_ref().and_then(|a| a.tls.as_ref()),
+        ),
+    ];
+    for (path, src) in misplaced {
+        if src.is_some_and(|s| s.ca_kubernetes_secret.is_some()) {
+            push(
+                Diagnostic::error(
+                    "BST-3078",
+                    Category::Validation,
+                    "caKubernetesSecret applies to products.edge.grpcTls only",
+                )
+                .path(format!("{path}/caKubernetesSecret")),
+            );
+        }
+    }
+    if edge.mode() != EdgeMode::CpDp {
+        return;
+    }
+    let mode = edge.grpc_tls_mode();
+    let src = edge.grpc_tls.as_ref();
+    let server = src.and_then(|s| s.kubernetes_secret.as_deref());
+    let ca = src.and_then(|s| s.ca_kubernetes_secret.as_deref());
+    let k8s = |cp: bool| {
+        eff.env
+            .targets
+            .iter()
+            .any(|t| t.kind == TargetType::Kubernetes && if cp { t.runs_cp() } else { t.runs_dp() })
+    };
+    let (k8s_cp, k8s_dp) = (k8s(true), k8s(false));
+    if let Some(ca) = ca {
+        if !matches!(mode, TlsMode::Existing | TlsMode::CertManager) {
+            push(
+                Diagnostic::error(
+                    "BST-3078",
+                    Category::Validation,
+                    "grpcTls.caKubernetesSecret applies to mode existing or cert-manager (generated mode creates its own CA-only Secret)",
+                )
+                .path(format!("{pp}/caKubernetesSecret")),
+            );
+        }
+        let server_secret = match mode {
+            TlsMode::CertManager => Some(crate::render::kubernetes::GRPC_TLS_SECRET),
+            TlsMode::Existing if k8s_cp => server,
+            _ => None,
+        };
+        if server_secret == Some(ca) {
+            push(
+                Diagnostic::error(
+                    "BST-3078",
+                    Category::Validation,
+                    "grpcTls.caKubernetesSecret names the control plane's server certificate Secret, whose private key data-plane pods would mount",
+                )
+                .path(format!("{pp}/caKubernetesSecret"))
+                .hint("create a separate Secret holding only ca.crt"),
+            );
+        }
+    }
+    if mode == TlsMode::Existing && k8s_cp && server.is_none() {
+        push(
+            Diagnostic::error(
+                "BST-3077",
+                Category::Validation,
+                "grpcTls mode existing needs kubernetesSecret (the control plane's kubernetes.io/tls server Secret) on a kubernetes control-plane target",
+            )
+            .path(format!("{pp}/kubernetesSecret")),
+        );
+    }
+    let dp_ca_missing = ca.is_none()
+        && match mode {
+            TlsMode::CertManager => true,
+            TlsMode::Existing => k8s_cp || server.is_none(),
+            _ => false,
+        };
+    if k8s_dp && dp_ca_missing {
+        let why = if mode == TlsMode::CertManager {
+            "cert-manager writes the private key into the Certificate's Secret"
+        } else if k8s_cp {
+            "kubernetesSecret holds the control plane's private key"
+        } else {
+            "no trust Secret is set"
+        };
+        push(
+            Diagnostic::error(
+                "BST-3077",
+                Category::Validation,
+                format!("kubernetes data-plane pods mount their whole gRPC trust Secret and need a CA-only one: {why}"),
+            )
+            .path(format!("{pp}/caKubernetesSecret"))
+            .hint("set products.edge.grpcTls.caKubernetesSecret to a Secret holding only ca.crt (or use grpcTls.mode generated)"),
+        );
+    }
+}
+
+/// Foundry OIDC on Kubernetes: the ferrum-foundry bridge chart refuses (at `helm upgrade`) an
+/// oauth2-proxy without an https `/oauth2/callback` redirect URL or without e-mail domains, and
+/// oauth2-proxy refuses to start with a cookie secret that is not 16, 24 or 32 bytes.
+fn foundry_oidc_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let pp = "/spec/products/foundry/oidc";
+    let Some(o) = eff.products.foundry.oidc.as_ref() else {
+        return;
+    };
+    let on_kubernetes = eff
+        .env
+        .targets
+        .iter()
+        .any(|t| t.kind == TargetType::Kubernetes && t.runs_cp());
+    if !on_kubernetes {
+        return;
+    }
+    let callback_ok = o.redirect_url.as_deref().is_some_and(|u| {
+        u.strip_prefix("https://")
+            .and_then(|rest| rest.strip_suffix("/oauth2/callback"))
+            .is_some_and(|host| !host.is_empty())
+    });
+    if !callback_ok {
+        push(
+            Diagnostic::error(
+                "BST-3086",
+                Category::Validation,
+                "foundry.oidc.redirectUrl must be https://<public host>/oauth2/callback on kubernetes targets (oauth2-proxy's callback path)",
+            )
+            .path(format!("{pp}/redirectUrl")),
+        );
+    }
+    if o.email_domains.iter().all(|d| d.trim().is_empty()) {
+        push(
+            Diagnostic::error(
+                "BST-3086",
+                Category::Validation,
+                "foundry.oidc.emailDomains must list at least one domain on kubernetes targets",
+            )
+            .path(format!("{pp}/emailDomains"))
+            .hint("use [\"*\"] to accept any user your identity provider authenticates"),
+        );
+    }
+    if let Some(SecretRef::Generate(g)) = eff
+        .secrets
+        .get(crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET)
+        && let Some(len) = g.length
+        && !crate::secretplan::oauth2_proxy_generated_length_ok(len)
+    {
+        push(
+            Diagnostic::error(
+                "BST-3087",
+                Category::Validation,
+                format!(
+                    "a generated foundryOidcCookieSecret of {len} characters is not a valid oauth2-proxy cookie secret (it needs 16, 24 or 32 bytes, raw or base64url-decoded)"
+                ),
+            )
+            .path("/spec/secrets/foundryOidcCookieSecret/generate/length")
+            .hint(format!(
+                "omit length (Bastion generates {} characters) or use 43",
+                crate::secretplan::FOUNDRY_OIDC_COOKIE_LENGTH
+            )),
+        );
+    }
 }
 
 #[cfg(test)]

@@ -35,7 +35,8 @@ PDB). Plan for a short portal outage on every rollout.
 - `publicUrl`: the portal's public origin (`NEXUS_PUBLIC_URL`; e-mail links, SSO redirects).
 - `existingSecret` (Bastion: `ferrum-nexus-credentials`): `secret-key` (master key; losing it makes
   encrypted settings unreadable), `admin-jwt-secret` (must equal Edge `FERRUM_ADMIN_JWT_SECRET`),
-  `bootstrap-token` (founding super-admin token).
+  optional `bootstrap-token` (founding super-admin token; the reference is `optional: true`, so
+  the pod starts without it and `NEXUS_BOOTSTRAP_TOKEN` stays unset).
 - `database.driver` (`sqlite` | `postgres` | `mysql` | `mongodb`) and, except for sqlite,
   `database.existingSecret` (Bastion: `ferrum-nexus-db`, key `url`).
 

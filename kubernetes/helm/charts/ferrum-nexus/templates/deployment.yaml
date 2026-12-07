@@ -80,12 +80,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecret }}
                   key: admin-jwt-secret
-            # index.ts:643,949-955 - founding super_admin token (stable across restarts).
+            # index.ts:643,949-955 - founding super_admin token (stable across restarts). Optional
+            # upstream (optionalString): without the bootstrap-token key the variable is unset.
             - name: NEXUS_BOOTSTRAP_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.existingSecret }}
                   key: bootstrap-token
+                  optional: true
             # index.ts:708-719
             - name: NEXUS_DB_DRIVER
               value: {{ .Values.database.driver | quote }}

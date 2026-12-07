@@ -5,7 +5,7 @@ use super::{Context, RenderedFile, copy_bundle, k8s_labels, sq, yaml_file};
 use crate::embedded;
 use crate::error::{BastionError, Category, Diagnostic, Result};
 use crate::model::{
-    DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TlsMode,
+    DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TargetType, TlsMode,
 };
 use crate::secretplan::{
     self, EDGE_ADMIN_JWT, EDGE_ADMIN_JWT_VIEWER, EDGE_BASIC_AUTH_HMAC, EDGE_CP_DP_JWT,
@@ -167,17 +167,51 @@ fn admin_tls_secret(eff: &Effective) -> Option<String> {
     }
 }
 
-fn grpc_tls_secrets(eff: &Effective) -> Option<(String, String)> {
+/// The CP/DP gRPC TLS Secrets of a cp-dp stack on Kubernetes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrpcTls {
+    /// The control plane's server certificate Secret (`tls.crt`, `tls.key`).
+    pub server: Option<String>,
+    /// The Secret data-plane pods mount for trust. The vendored chart mounts the whole
+    /// `tls.dpGrpc` Secret, so it must hold `ca.crt` only, never the server key.
+    pub dp_ca: Option<String>,
+}
+
+/// Whether a Kubernetes target of the environment runs the control plane.
+fn kubernetes_cp(eff: &Effective) -> bool {
+    eff.env
+        .targets
+        .iter()
+        .any(|t| t.kind == TargetType::Kubernetes && t.runs_cp())
+}
+
+/// gRPC TLS Secrets by `grpcTls.mode`; `None` for plaintext. `dp_ca` is `None` when no CA-only
+/// Secret is known (validation refuses that with BST-3077, render with BST-4112):
+/// - generated: Bastion's `ferrum-cp-grpc-tls` and the CA-only copy `ferrum-cp-grpc-ca`;
+/// - cert-manager: the Certificate's Secret and `caKubernetesSecret` (cert-manager writes the key
+///   into the Certificate's Secret, so data planes cannot share it);
+/// - existing: `kubernetesSecret` and `caKubernetesSecret`. Without a Kubernetes control plane
+///   (data planes of VM control planes) `kubernetesSecret` is mounted only by data planes and
+///   holds the CA (BST-3074), so it serves as the trust Secret.
+pub fn grpc_tls(eff: &Effective) -> Option<GrpcTls> {
     let edge = &eff.products.edge;
+    let src = edge.grpc_tls.as_ref();
+    let ca = src.and_then(|t| t.ca_kubernetes_secret.clone());
     match edge.grpc_tls_mode() {
         TlsMode::Disabled => None,
-        TlsMode::Existing => edge
-            .grpc_tls
-            .as_ref()
-            .and_then(|t| t.kubernetes_secret.clone())
-            .map(|s| (s.clone(), s)),
-        TlsMode::Generated => Some((GRPC_TLS_SECRET.into(), GRPC_CA_SECRET.into())),
-        TlsMode::CertManager => Some((GRPC_TLS_SECRET.into(), GRPC_TLS_SECRET.into())),
+        TlsMode::Generated => Some(GrpcTls {
+            server: Some(GRPC_TLS_SECRET.into()),
+            dp_ca: Some(GRPC_CA_SECRET.into()),
+        }),
+        TlsMode::CertManager => Some(GrpcTls {
+            server: Some(GRPC_TLS_SECRET.into()),
+            dp_ca: ca,
+        }),
+        TlsMode::Existing => {
+            let server = src.and_then(|t| t.kubernetes_secret.clone());
+            let dp_ca = ca.or_else(|| server.clone().filter(|_| !kubernetes_cp(eff)));
+            Some(GrpcTls { server, dp_ca })
+        }
     }
 }
 
@@ -480,13 +514,19 @@ fn edge_values(
         {
             grpc["jwtSecret"] = json!({"existingSecret": {"name": name, "key": key}});
         }
-        let tls = grpc_tls_secrets(eff);
+        let tls = grpc_tls(eff);
         if tls.is_none() {
             grpc["allowPlaintext"] = json!(true);
         }
         v["grpc"] = grpc;
         if mode == "cp" {
-            if let Some((server, _)) = &tls {
+            if let Some(g) = &tls {
+                let server = g.server.as_ref().ok_or_else(|| {
+                    BastionError::usage(
+                        "BST-4112",
+                        "grpcTls mode existing needs products.edge.grpcTls.kubernetesSecret (the control plane's server certificate Secret) on a Kubernetes control-plane target",
+                    )
+                })?;
                 v["tls"]["cpGrpc"] = json!({"enabled": true, "secretName": server});
             }
         } else {
@@ -507,7 +547,14 @@ fn edge_values(
                     v["dp"]["configStaleAction"] = json!(a);
                 }
             }
-            if let Some((_, ca)) = &tls {
+            if let Some(g) = &tls {
+                // Never the server Secret: the chart mounts the whole Secret into DP pods.
+                let ca = g.dp_ca.as_ref().ok_or_else(|| {
+                    BastionError::usage(
+                        "BST-4112",
+                        "data-plane pods need a CA-only gRPC trust Secret: set products.edge.grpcTls.caKubernetesSecret (key ca.crt, no private key)",
+                    )
+                })?;
                 v["tls"]["dpGrpc"] = json!({"enabled": true, "secretName": ca, "caKey": "ca.crt", "clientCertKey": ""});
             }
         }
@@ -686,7 +733,18 @@ fn foundry_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
             "issuerUrl": o.issuer_url,
             "redirectUrl": o.redirect_url.clone().unwrap_or_default(),
             "emailDomains": o.email_domains,
+            "role": o.role(),
         });
+        if let Some(c) = &o.role_claim {
+            v["oauth2Proxy"]["roleClaim"] = json!(c);
+        }
+        // Foundry rejects a non-admin identity without X-Ferrum-Namespaces (ferrum-foundry@v1.0.0
+        // docs/authentication.md:35,53): grant the Edge namespace Foundry manages unless the IdP
+        // supplies the list.
+        match &o.namespaces_claim {
+            Some(c) => v["oauth2Proxy"]["namespacesClaim"] = json!(c),
+            None => v["oauth2Proxy"]["namespaces"] = json!(eff.products.edge.namespace()),
+        }
     }
     if let Some(r) = ctx.catalog.sizing("foundry", eff.products.edge.size()) {
         v["resources"] = r;
@@ -865,7 +923,7 @@ fn external_secrets(ctx: &Context, lay: &Layout) -> Value {
                 KeySource::ManagedDatabaseUrl { .. } => None,
             };
             if let Some(SecretRef::ExternalSecret(e)) = r {
-                let kind = e.store_kind.clone().unwrap_or_else(|| "SecretStore".into());
+                let kind = e.store_kind().to_string();
                 stores.push((e.store_name.clone(), kind.clone()));
                 let mut remote = json!({"key": e.remote_key});
                 if let Some(p) = &e.property {
@@ -913,7 +971,8 @@ fn certificates(ctx: &Context, t: &Target, lay: &Layout) -> Value {
         let (dns, ips): (Vec<String>, Vec<String>) = sans
             .into_iter()
             .partition(|s| s.parse::<std::net::IpAddr>().is_err());
-        let issuer = issuer.map(|i| json!({"name": i.name, "kind": i.kind.clone().unwrap_or_else(|| "Issuer".into()), "group": "cert-manager.io"}));
+        let issuer =
+            issuer.map(|i| json!({"name": i.name, "kind": i.kind(), "group": "cert-manager.io"}));
         docs.push(json!({
             "apiVersion": "cert-manager.io/v1",
             "kind": "Certificate",

@@ -2,7 +2,8 @@
 # Static checks for the Kubernetes bundle (no cluster needed):
 #   1. vendored charts are byte-identical to UPSTREAM.md;
 #   2. `helm lint --strict` on every bridge chart (each ci/*.yaml) and the vendored gateway chart;
-#   3. `helm template` for every values profile (+ the kind e2e overrides) -> kubeconform -strict,
+#   3. `helm template` for every values profile (+ the kind e2e overrides and every CLI golden
+#      values file) -> kubeconform -strict,
 #      and the HTTP/3 port rule on every render that publishes a QUIC (UDP) Service port;
 #   4. negative renders: unsafe or unbootable values must be refused, and HTTP/3 port mismatches
 #      must be flagged;
@@ -118,6 +119,14 @@ for values in "$E2E"/*.yaml; do
 done
 render e2e-http3-ferrum-edge ferrum-edge "$K8S/helm/values-profiles/gateway-http3/ferrum-edge.yaml" \
   "$E2E/http3/ferrum-edge.yaml"
+# What the CLI generates must render too: every golden values file (cli/tests/golden, written by
+# `ferrum-bastion render`) through the chart its release uses. A values file the chart refuses
+# would fail `helm upgrade` at deploy time.
+for values in "$ROOT"/cli/tests/golden/*/*/*/values/*.yaml; do
+  release=$(basename "$values" .yaml)
+  label="golden-$(printf '%s' "${values#"$ROOT"/cli/tests/golden/}" | tr '/' '-')"
+  render "${label%.yaml}" "$release" "$values"
+done
 kubeconform_dir profiles "$OUT/rendered"
 
 # 3b. HTTP/3 port rule. Edge advertises `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (ferrum-edge
@@ -155,6 +164,17 @@ for label in gateway-http3-ferrum-edge e2e-http3-ferrum-edge; do
     bad "$label publishes no UDP (QUIC) Service port (HTTP/3 or frontend TLS missing?)"
   fi
 done
+
+# 3c. Optional keys stay optional: NEXUS_BOOTSTRAP_TOKEN is optional upstream (ferrum-nexus@v1.0.0
+# server/src/config/index.ts:643) and Bastion writes the key only with spec.secrets.nexusBootstrapToken,
+# so the bridge chart's secretKeyRef must not block pod start when the key is absent.
+if helm template ferrum-nexus "$K8S/helm/charts/ferrum-nexus" -f "$K8S/helm/charts/ferrum-nexus/ci/postgres-values.yaml" \
+    --namespace ferrum --kube-version "$KUBE_VERSION" 2>/dev/null \
+    | grep -A5 -- '- name: NEXUS_BOOTSTRAP_TOKEN$' | grep -q 'optional: true'; then
+  ok "ferrum-nexus: the bootstrap-token secretKeyRef is optional"
+else
+  bad "ferrum-nexus: the bootstrap-token secretKeyRef is not optional (pods fail without the key)"
+fi
 
 # 4. Negative renders: each must FAIL with the expected message --------------------------------------
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"

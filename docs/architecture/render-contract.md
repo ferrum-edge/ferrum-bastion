@@ -142,8 +142,12 @@ oauth2Proxy:
   image: {repository: "", digest: ""}
   existingSecret: ""           # keys: client-id, client-secret, cookie-secret
   issuerUrl: ""
-  redirectUrl: ""
-  emailDomains: []
+  redirectUrl: ""              # https://<public host>/oauth2/callback (validated: BST-3086)
+  emailDomains: []             # at least one (validated: BST-3086)
+  role: viewer                 # foundry.oidc.role (viewer | operator | admin)
+  roleClaim: ""                # foundry.oidc.roleClaim, when set
+  namespaces: ""               # the Edge namespace, unless foundry.oidc.namespacesClaim is set
+  namespacesClaim: ""          # foundry.oidc.namespacesClaim, when set
 service: {type: ClusterIP, port: 80}
 resources: {}
 commonLabels: {}
@@ -166,7 +170,7 @@ database:
   driver: sqlite               # sqlite|postgres|mysql|mongodb
   existingSecret: ""           # key: url  (not used for sqlite)
 persistence: {enabled: true, size: 1Gi, storageClass: ""}   # sqlite only
-existingSecret: ""             # keys: secret-key, admin-jwt-secret, bootstrap-token
+existingSecret: ""             # keys: secret-key, admin-jwt-secret, optional bootstrap-token
 smtp: {host: "", port: 587, secure: false, user: "", from: "", passwordSecret: {name: "", key: smtp-password}}
 service: {type: ClusterIP, port: 80}
 resources: {}
@@ -201,21 +205,38 @@ charts; names are fixed per release:
 | `ferrum-edge-db` | `url` |
 | `ferrum-edge-admin-tls` | `tls.crt`, `tls.key`, `ca.crt` (SANs include the admin Service DNS names, `localhost`, `127.0.0.1`) |
 | `ferrum-edge-frontend-tls` | `kubernetes.io/tls`: `tls.crt`, `tls.key` (proxy listener certificate; required for HTTPS and HTTP/3) |
-| `ferrum-cp-grpc-tls` | `tls.crt`, `tls.key`, `ca.crt` (cp-dp only; mounted by `ferrum-cp` as the gRPC server certificate and by `ferrum-dp` as the CA; SAN is the CP gRPC Service DNS name) |
+| `ferrum-cp-grpc-tls` | `tls.crt`, `tls.key`, `ca.crt` (cp-dp only, generated or cert-manager `grpcTls`; mounted by `ferrum-cp` as the gRPC server certificate; SAN is the CP gRPC Service DNS name) |
+| `ferrum-cp-grpc-ca` | `ca.crt` only (cp-dp only, generated `grpcTls`; mounted by `ferrum-dp` as the CA) |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
-| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, `bootstrap-token` |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` (only with `spec.secrets.nexusBootstrapToken`; the chart's reference is `optional: true`) |
 | `ferrum-nexus-db` | `url` |
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 
 With `externalSecret` refs the CLI renders `ExternalSecret` objects (external-secrets.io/v1)
-targeting the same Secret names instead of creating Secrets itself.
+targeting the same Secret names instead of creating Secrets itself. An omitted `storeKind` renders
+as `ClusterSecretStore` and an omitted cert-manager `issuerRef.kind` as `ClusterIssuer`, the
+schema defaults.
 
 Clarification (CLI): the upstream chart mounts the whole `tls.dpGrpc` Secret into data-plane pods,
 so mounting `ferrum-cp-grpc-tls` there would also hand every data plane the control plane's
 private key. With generated gRPC TLS the CLI therefore creates a second Secret
 `ferrum-cp-grpc-ca` (key `ca.crt` only, copied from `ferrum-cp-grpc-tls`) and points `ferrum-dp`
 at it; `ferrum-cp` mounts `ferrum-cp-grpc-tls` as listed above.
+
+The CLI cannot copy the CA for the other modes, so `ferrum-dp` mounts a Secret the operator names in
+`products.edge.grpcTls.caKubernetesSecret` (key `ca.crt`, no private key):
+
+| `grpcTls.mode` | `ferrum-cp` mounts (`tls.cpGrpc.secretName`) | `ferrum-dp` mounts (`tls.dpGrpc.secretName`) |
+|---|---|---|
+| `generated` | `ferrum-cp-grpc-tls` | `ferrum-cp-grpc-ca` |
+| `cert-manager` | `ferrum-cp-grpc-tls` (the Certificate's Secret, which holds `tls.key`) | `caKubernetesSecret` (required) |
+| `existing`, a Kubernetes target runs the control plane | `kubernetesSecret` | `caKubernetesSecret` (required) |
+| `existing`, data planes of VM control planes only | none | `kubernetesSecret` (holds the CP CA, BST-3074), or `caKubernetesSecret` |
+
+`validate` refuses a missing trust or server Secret (BST-3077) and a `caKubernetesSecret` that names
+the server Secret, is set in `generated` mode or on another TLS source (BST-3078); `render` refuses
+the same gaps (BST-4112) instead of falling back to plaintext or to the server Secret.
 
 ## 4. VM target (`ansible/`)
 

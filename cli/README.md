@@ -297,18 +297,22 @@ Rules worth knowing:
 | BST-3064 | cp-dp mode is not offered on compose |
 | BST-3072 / 3074 | a data-plane target needs a reachable control plane; Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
+| BST-3077 / 3078 | cp-dp gRPC TLS on Kubernetes: data-plane pods mount a CA-only Secret (`grpcTls.caKubernetesSecret` for `cert-manager`, and for `existing` with a Kubernetes control plane, which also needs `kubernetesSecret`) / `caKubernetesSecret` is grpcTls-only, not for `generated`, and never the server Secret |
+| BST-3086 / 3087 | Foundry OIDC on Kubernetes: `redirectUrl` is `https://<host>/oauth2/callback` and `emailDomains` is not empty / a generated `foundryOidcCookieSecret` length oauth2-proxy accepts (omit `length`: 32 characters) |
 | BST-3094 | managed infrastructure in a protected environment needs a remote state backend (s3, azurerm, gcs) |
 | BST-3099 | Foundry static auth runs one replica (sessions live in process memory); set `products.foundry.replicas: 1` |
 | BST-4101 | render refuses a directory Bastion did not write |
-| BST-4104 | frontend TLS cert-manager is not rendered |
+| BST-4104 | frontend TLS cert-manager is not rendered on Kubernetes targets (refused by `validate` and `render`) |
 | BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus/DP pods |
 | BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
+| BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 | a namespace, Helm release, Secret or the Edge resources ConfigMap (`ferrum-edge-resources`) of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
+| BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it) |
 | BST-6301 | infrastructure destroy found no state although a provision succeeded |
 

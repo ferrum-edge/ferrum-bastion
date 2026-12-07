@@ -17,6 +17,16 @@ pub const GENERATED_FILE: &str = "generated.env";
 pub const NEXUS_DB_PASSWORD: &str = "_nexusDbPassword";
 pub const DEFAULT_LENGTH: usize = 48;
 
+/// Length of a generated `spec.secrets` value whose `generate.length` is unset. oauth2-proxy
+/// needs a 16, 24 or 32-byte cookie secret, so `foundryOidcCookieSecret` gets 32 characters.
+pub fn default_generated_length(name: &str) -> usize {
+    if name == crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET {
+        crate::secretplan::FOUNDRY_OIDC_COOKIE_LENGTH
+    } else {
+        DEFAULT_LENGTH
+    }
+}
+
 /// Local store for values Bastion generates (`<state>/secrets/<stack>/<env>/generated.env`,
 /// directory 0700, file 0600), so later deployments reuse them.
 #[derive(Debug)]
@@ -174,9 +184,10 @@ impl<'a> Resolver<'a> {
         }
         let what = format!("secret '{name}' ({})", r.describe());
         let value = match r {
-            SecretRef::Generate(g) => self
-                .store
-                .get_or_create(name, g.length.unwrap_or(DEFAULT_LENGTH))?,
+            SecretRef::Generate(g) => self.store.get_or_create(
+                name,
+                g.length.unwrap_or_else(|| default_generated_length(name)),
+            )?,
             SecretRef::Env(var) => match std::env::var(var) {
                 Ok(v) if !v.is_empty() => SecretValue::new(v),
                 _ => {
@@ -314,6 +325,23 @@ impl<'a> Resolver<'a> {
             ));
         }
         self.redactor.add_secret(&value);
+        if name == crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET
+            && !crate::secretplan::oauth2_proxy_cookie_secret_ok(value.expose())
+        {
+            // The length only, never the value.
+            return Err(BastionError::usage(
+                "BST-6112",
+                format!(
+                    "{what} is not a valid oauth2-proxy cookie secret: oauth2-proxy needs 16, 24 or 32 bytes (raw, or after base64url decoding) and this value gives {} bytes",
+                    crate::secretplan::oauth2_proxy_cookie_secret_len(value.expose())
+                ),
+            )
+            .with_hint(format!(
+                "use `openssl rand -base64 32 | tr -- '+/' '-_'`, or `generate: {{}}` ({} characters); a value generated earlier is kept in .bastion/secrets/<stack>/<env>/generated.env: delete its {} line and the ferrum-foundry-oauth2-proxy Secret to generate a new one (users sign in again)",
+                crate::secretplan::FOUNDRY_OIDC_COOKIE_LENGTH,
+                crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET
+            )));
+        }
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -438,6 +466,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(a, b, "generated values are reused");
+        // The oauth2-proxy cookie secret defaults to a length oauth2-proxy accepts.
+        let c = r
+            .resolve(
+                crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET,
+                &SecretRef::Generate(GenerateSpec::default()),
+            )
+            .unwrap();
+        assert_eq!(
+            c.expose().len(),
+            crate::secretplan::FOUNDRY_OIDC_COOKIE_LENGTH
+        );
+        assert!(crate::secretplan::oauth2_proxy_cookie_secret_ok(c.expose()));
         #[cfg(unix)]
         {
             assert_eq!(mode(&store_dir), 0o700);
@@ -571,6 +611,35 @@ mod tests {
             key: "k".into(),
         });
         assert_eq!(r.resolve("k", &k).unwrap_err().code, "BST-6105");
+    }
+
+    #[test]
+    fn oauth2_proxy_cookie_secret_is_checked_without_printing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKL"; // 48 characters
+        std::fs::write(dir.path().join("cookie.txt"), format!("{bad}\n")).unwrap();
+        std::fs::write(
+            dir.path().join("good.txt"),
+            "0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
+        let fake = FakeRunner::new();
+        let r = Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"));
+        let name = crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET;
+        let e = r
+            .resolve(name, &SecretRef::File("cookie.txt".into()))
+            .unwrap_err();
+        assert_eq!(e.code, "BST-6112");
+        assert!(e.message.contains("48 bytes"), "{}", e.message);
+        assert!(!e.message.contains(bad));
+        assert!(!format!("{:?}", e.hint).contains(bad));
+        let r = Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"));
+        assert!(r.resolve(name, &SecretRef::File("good.txt".into())).is_ok());
+        // Other secrets keep the generic rules.
+        assert!(
+            r.resolve("x", &SecretRef::File("cookie.txt".into()))
+                .is_ok()
+        );
     }
 
     #[test]

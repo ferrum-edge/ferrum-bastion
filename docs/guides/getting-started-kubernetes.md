@@ -97,7 +97,7 @@ Secrets in the target namespace (names are fixed by the render contract, section
 | `ferrum-cp-grpc-tls`, `ferrum-cp-grpc-ca` | cp-dp mode only; data planes get the CA-only Secret |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
-| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, `bootstrap-token` |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` |
 | `ferrum-nexus-db` | `url` |
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 
@@ -125,7 +125,23 @@ The generated admin certificate covers the admin Service names, `localhost` and 
 generated frontend certificate covers only the in-cluster Service names, `localhost` and
 `127.0.0.1`. For clients that connect by your public host names, use
 `frontendTls: {mode: existing, kubernetesSecret: <your kubernetes.io/tls Secret>}`.
-`frontendTls.mode: cert-manager` is refused at render time (BST-4104).
+`validate` refuses `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104).
+
+In `cp-dp` mode the Edge chart mounts the whole gRPC trust Secret into data-plane pods, so they
+never mount the control plane's certificate Secret. `grpcTls.mode: generated` creates the CA-only
+Secret `ferrum-cp-grpc-ca` for you. With `cert-manager`, or `existing` on a Kubernetes control
+plane, create a Secret holding only `ca.crt` and name it in `grpcTls.caKubernetesSecret`
+(BST-3077, BST-3078).
+
+Foundry OIDC on Kubernetes needs `redirectUrl` (`https://<public host>/oauth2/callback`) and at
+least one entry in `emailDomains` (`["*"]` accepts any user your identity provider
+authenticates); validation refuses the stack otherwise (BST-3086). Every signed-in user gets
+`role` (default `viewer`) on the Edge namespace (`products.edge.namespace`). To take the role and
+the namespaces from the identity provider, set `roleClaim` and `namespacesClaim` (claims carrying
+`viewer`/`operator`/`admin` and a comma-separated namespace list; ferrum-foundry@v1.0.0
+`docs/authentication.md`). The oauth2-proxy cookie secret must be 16, 24 or 32 bytes:
+`foundryOidcCookieSecret: {generate: {}}` produces 32 characters; a value you supply is checked at
+deploy time (BST-6112), for example `openssl rand -base64 32 | tr -- '+/' '-_'`.
 
 The example reads the OIDC client secret from the environment of the deploying process:
 

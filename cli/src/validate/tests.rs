@@ -400,6 +400,58 @@ fn k8s_api_mgmt(protected: bool) -> Value {
     }})
 }
 
+fn k8s_oidc(oidc: Value, cookie: Value) -> Value {
+    let mut p = k8s_api_mgmt(false);
+    p["spec"]["products"]["foundry"] = json!({"oidc": oidc});
+    p["spec"]["secrets"]["foundryOidcClientSecret"] = json!({"env": "OIDC_CLIENT_SECRET"});
+    p["spec"]["secrets"]["foundryOidcCookieSecret"] = cookie;
+    p
+}
+
+#[test]
+fn foundry_oidc_on_kubernetes_needs_callback_domains_and_a_valid_cookie_secret() {
+    let good = json!({"issuerUrl": "https://idp.example.com/", "clientId": "foundry",
+        "redirectUrl": "https://foundry.example.com/oauth2/callback", "emailDomains": ["example.com"]});
+    let generate = json!({"generate": {}});
+    ok(k8s_oidc(good.clone(), generate.clone()));
+    // A role claim and a namespaces claim are accepted.
+    let mut claims = good.clone();
+    claims["roleClaim"] = json!("ferrum_role");
+    claims["namespacesClaim"] = json!("ferrum_namespaces");
+    claims["role"] = json!("operator");
+    ok(k8s_oidc(claims, generate.clone()));
+    // No redirect URL, or one that is not oauth2-proxy's callback.
+    let mut no_redirect = good.clone();
+    no_redirect.as_object_mut().unwrap().remove("redirectUrl");
+    assert!(has(
+        &errors(k8s_oidc(no_redirect, generate.clone())),
+        "BST-3086"
+    ));
+    let mut wrong = good.clone();
+    wrong["redirectUrl"] = json!("https://foundry.example.com/callback");
+    assert!(has(&errors(k8s_oidc(wrong, generate.clone())), "BST-3086"));
+    // No e-mail domains.
+    let mut no_domains = good.clone();
+    no_domains.as_object_mut().unwrap().remove("emailDomains");
+    assert!(has(
+        &errors(k8s_oidc(no_domains, generate.clone())),
+        "BST-3086"
+    ));
+    // Generated cookie secrets oauth2-proxy refuses (48 characters) or accepts (32, 43).
+    let e = errors(k8s_oidc(good.clone(), json!({"generate": {"length": 48}})));
+    assert!(has(&e, "BST-3087"), "{e:?}");
+    ok(k8s_oidc(good.clone(), json!({"generate": {"length": 32}})));
+    ok(k8s_oidc(good.clone(), json!({"generate": {"length": 43}})));
+    // Compose targets render no oauth2-proxy: the rules do not apply.
+    let mut compose = k8s_oidc(
+        json!({"issuerUrl": "https://idp.example.com/", "clientId": "f"}),
+        generate,
+    );
+    compose["spec"]["environments"] =
+        json!([{"name": "dev", "targets": [{"name": "local", "type": "compose"}]}]);
+    assert!(!has(&errors(compose), "BST-3086"));
+}
+
 #[test]
 fn protected_kubernetes_needs_admin_tls() {
     let e = errors(k8s_api_mgmt(true));
@@ -493,6 +545,80 @@ fn cp_dp_kubernetes_dp_needs_reachable_cp() {
     p["spec"]["environments"][0]["targets"][1]["kubernetes"]["namespace"] = json!("ferrum");
     // same context+namespace is a release collision
     assert!(has(&errors(p), "BST-3066"));
+}
+
+/// cp-dp on one Kubernetes target (role all) with the given grpcTls source.
+fn k8s_cpdp(grpc: Value) -> Value {
+    let mut p = cpdp(false, "generated");
+    p["spec"]["profile"] = json!("distributed");
+    p["spec"]["products"]["edge"]["grpcTls"] = grpc;
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "eks", "type": "kubernetes", "role": "all", "kubernetes": {"context": "a", "namespace": "ferrum"}}
+    ]);
+    p
+}
+
+#[test]
+fn kubernetes_data_planes_get_a_ca_only_grpc_secret() {
+    let issuer = json!({"name": "ca"});
+    let grpc_codes = |grpc: Value| -> Vec<String> {
+        errors(k8s_cpdp(grpc))
+            .into_iter()
+            .filter(|c| c == "BST-3077" || c == "BST-3078")
+            .collect()
+    };
+    assert!(grpc_codes(json!({"mode": "generated"})).is_empty());
+    // cert-manager writes the key into the Certificate's Secret: a CA-only Secret is required.
+    let cm = |ca: Option<&str>| {
+        let mut g = json!({"mode": "cert-manager", "issuerRef": issuer});
+        if let Some(ca) = ca {
+            g["caKubernetesSecret"] = json!(ca);
+        }
+        grpc_codes(g)
+    };
+    assert_eq!(cm(None), ["BST-3077"]);
+    assert!(cm(Some("ferrum-cp-grpc-ca-only")).is_empty());
+    assert_eq!(cm(Some("ferrum-cp-grpc-tls")), ["BST-3078"]);
+    // existing on a Kubernetes control plane: kubernetesSecret holds the server key.
+    let ex = |server: Option<&str>, ca: Option<&str>| {
+        let mut g = json!({"mode": "existing"});
+        if let Some(s) = server {
+            g["kubernetesSecret"] = json!(s);
+        }
+        if let Some(ca) = ca {
+            g["caKubernetesSecret"] = json!(ca);
+        }
+        grpc_codes(g)
+    };
+    assert_eq!(ex(None, Some("cp-ca")), ["BST-3077"]);
+    assert_eq!(ex(Some("cp-tls"), None), ["BST-3077"]);
+    assert_eq!(ex(Some("cp-tls"), Some("cp-tls")), ["BST-3078"]);
+    assert!(ex(Some("cp-tls"), Some("cp-ca")).is_empty());
+    // generated mode creates its own CA-only Secret.
+    assert_eq!(
+        grpc_codes(json!({"mode": "generated", "caKubernetesSecret": "cp-ca"})),
+        ["BST-3078"]
+    );
+    // grpcTls only.
+    let mut p = k8s_cpdp(json!({"mode": "generated"}));
+    p["spec"]["products"]["edge"]["frontendTls"] =
+        json!({"mode": "existing", "kubernetesSecret": "fe", "caKubernetesSecret": "fe-ca"});
+    assert!(has(&errors(p), "BST-3078"));
+    // A Kubernetes data plane of a VM control plane: kubernetesSecret is the CA-only Secret.
+    let mut p = cpdp(false, "existing");
+    p["spec"]["profile"] = json!("distributed");
+    p["spec"]["products"]["edge"]["grpcTls"] = json!({"mode": "existing",
+        "certFile": "cp.crt", "keyFile": {"env": "CP_KEY"}, "caFile": "ca.crt", "kubernetesSecret": "cp-ca"});
+    p["spec"]["environments"][0]["targets"][1] = json!(
+        {"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}}
+    );
+    let e = errors(p.clone());
+    assert!(!has(&e, "BST-3077") && !has(&e, "BST-3078"), "{e:?}");
+    p["spec"]["products"]["edge"]["grpcTls"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kubernetesSecret");
+    assert!(has(&errors(p), "BST-3077"));
 }
 
 #[test]
@@ -723,6 +849,11 @@ fn frontend_tls_sources_per_target_type() {
     ok(
         json!({"spec": {"environments": k8s, "products": {"edge": {"frontendTls": {"mode": "existing", "kubernetesSecret": "edge-tls"}}}}}),
     );
+    // kubernetes: cert-manager is refused by validate, as render refuses it (BST-4104).
+    let e = errors(
+        json!({"spec": {"environments": k8s, "products": {"edge": {"frontendTls": {"mode": "cert-manager", "issuerRef": {"name": "le"}}}}}}),
+    );
+    assert_eq!(e, ["BST-4104"]);
     // VM hosts: not rendered, reported.
     let vm = json!([{"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}]}]);
     let w = warnings(
