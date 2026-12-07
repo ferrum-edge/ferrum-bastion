@@ -21,7 +21,7 @@
 #   BASTION_E2E_H3_PORT  HTTPS/QUIC port for stack B (default 18443)
 #   BASTION_E2E_RESULTS  results file (default tests/e2e/cli/RESULTS.md; "-" disables)
 #   BASTION_E2E_KEEP=1   keep the work directory (secrets are throwaway test values)
-# The work directory is tests/e2e/cli/.work (git-ignored). It must be shared with the Docker VM
+# The work directory is tests/e2e/cli/.work/compose (git-ignored). It must be shared with the Docker VM
 # (Docker Desktop/colima share the home directory and mounted volumes by default, not /tmp).
 set -euo pipefail
 
@@ -49,7 +49,7 @@ fi
 now() { if [ -n "${EPOCHREALTIME:-}" ]; then printf '%s' "${EPOCHREALTIME/,/.}"; else date +%s; fi; }
 elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 
-work="$here/.work"
+work="$here/.work/compose"
 rm -rf "$work"
 mkdir -p "$work/out"
 rows=()

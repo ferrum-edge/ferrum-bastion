@@ -53,4 +53,6 @@ make cli-test     # cargo fmt/clippy/test for cli/
 make lint         # yamllint, shellcheck, helm lint, ansible-lint, tofu validate
 make e2e-compose  # real containers (Docker required)
 make e2e-kind     # real kind cluster (kind, kubectl, helm required)
+make e2e-cli-compose  # the ferrum-bastion CLI against real Docker Compose
+make e2e-cli-kind     # the ferrum-bastion CLI against a throwaway kind cluster
 ```

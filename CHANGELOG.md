@@ -16,3 +16,5 @@ All notable changes to this project are documented here. The format follows
   `ferrum-bastion` when the converted settings are expressible in `ferrum-stack.yaml`; listener ports and
   the evaluation certificate map to `compose.ports` and `frontendTls`, and `--teardown` runs
   `ferrum-bastion destroy`. Covered by tests/integration/migration case J.
+- CLI end-to-end tests against real Docker Compose (`make e2e-cli-compose`) and a throwaway kind cluster
+  (`make e2e-cli-kind`): deploy, verify, idempotency, drift, secret-leak scan, HTTP/3 (QUIC) and destroy.

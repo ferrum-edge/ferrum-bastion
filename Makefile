@@ -118,6 +118,10 @@ e2e-cli-compose: ## Drive the ferrum-bastion CLI end to end against real Docker 
 e2e-kind: ## Deploy, verify and destroy a real stack on a throwaway kind cluster
 	tests/e2e/kubernetes/run.sh
 
+.PHONY: e2e-cli-kind
+e2e-cli-kind: ## Drive the ferrum-bastion CLI end to end against a throwaway kind cluster
+	tests/e2e/cli/kind.sh
+
 .PHONY: clean
 clean: ## Remove build output and local render/state directories created by tests
 	rm -rf target rendered tests/e2e/*/.work
