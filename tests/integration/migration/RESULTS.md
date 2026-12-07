@@ -106,7 +106,10 @@ apostrophe-preserving Compose dotenv quoting): **exit 0, 41 PASS, `failures: 0`*
 isolation, creation-only `postgres_pvc_uid` and live `pg_database` catalog check, foreign
 replacement Nexus credentials Secret protection, `db-ownership` pod rollout annotation, and
 single-budget `bastion-postgres` `startupProbe` reconciliation): **exit 0, 41 PASS,
-`failures: 0`**, 32 s.
+`failures: 0`**, 32 s. Re-run 2026-12-07T18:07Z with the release build of commit `f647199`
+(round-21 destroy-marker provenance across deploy/retry, fresh-runner `unknown-legacy` marker
+preservation, relative local-backend destroy working directory, and transient PVC UID read-error
+tolerance): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
