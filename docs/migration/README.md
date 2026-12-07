@@ -142,12 +142,16 @@ Evidence (RESULTS.md case D):
 - **`ferrum-bastion`**: used when the CLI is on `PATH` **and** the converted settings can be expressed exactly
   by `ferrum-stack.yaml`. The script runs `ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive`
   in `05-evaluation/`.
-  - "Expressible" means no listener, TLS-path or other reserved variable (cli/src/validate.rs
-    `RESERVED_EDGE_ENV`) has to be passed through, and no secret-looking variable is needed. The reasons are
-    written to `05-evaluation/expressible.txt`. For example, the NGINX example's disabled plaintext listener
-    is not expressible; the Kong example is.
-  - **This path is untested:** the CLI is not published yet (`cli/src/main.rs` has no commands). The commands
-    follow ADR-0004 and the render contract.
+  - "Expressible" means no reserved variable (cli/src/validate.rs `RESERVED_EDGE_ENV`) has to be passed
+    through and no secret-looking variable is needed. Listener ports and the frontend TLS paths are mapped
+    onto stack fields: the evaluation host ports become `compose.ports` (published N:N, so the container
+    listens on the evaluation port rather than the source's), and the evaluation certificate becomes
+    `frontendTls` `existing`. A source that disables the plaintext listener (`FERRUM_PROXY_HTTP_PORT=0`) is not
+    expressible: the compose target always runs it. The reasons are written to
+    `05-evaluation/expressible.txt`. The NGINX example is refused for that reason; the Kong example is expressible.
+  - The generated stack sets `products.anvil.acceptance: false`: acceptance is step 6 (`--acceptance`).
+  - Tested: tests/integration/migration case J runs the Kong example through this path (lock, deploy,
+    acceptance through Edge, `--teardown-after` with `ferrum-bastion destroy`).
 - **Container** (otherwise): one hardened container, `<name>-mig-eval-edge`, in file mode.
   - Hardening: `--read-only`, tmpfs `/tmp`, `--cap-drop ALL`, `no-new-privileges`, pids and memory limits.
   - Ports are published on `127.0.0.1` only.
@@ -157,7 +161,9 @@ Evidence (RESULTS.md case D):
     loopback.
 
 `--teardown --name N` removes only a container and network carrying the migration-evaluation label. For a
-Bastion-deployed evaluation it prints `ferrum-bastion destroy --env evaluation --confirm evaluation` instead.
+Bastion-deployed evaluation it runs `ferrum-bastion destroy --env evaluation --confirm evaluation --delete-data`
+in `05-evaluation/` (the flag itself is the confirmation; the evaluation environment is never protected and
+destroy acts only on managed resources).
 
 ## Safety notes
 

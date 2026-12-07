@@ -23,6 +23,10 @@
 #      backends simulated by Docker network aliases -> expect exit 0, refused placeholder answers 503
 #   I  hand-off to GitForgeOps: `gitforgeops import --from-file` of case A's resources.yaml into a scratch
 #      resource tree, then `gitforgeops validate` on it (pinned GitForgeOps v1.0.1 image, --network none)
+#   J  (BASTION_BIN set) Kong example through `--deploy-via bastion`: ferrum-bastion lock + deploy of the
+#      generated stack, curl acceptance through Edge, teardown with ferrum-bastion destroy. The stub
+#      backends are not on the Bastion project network, so the two routes that need them answer 502 and
+#      the run exits 7 (acceptance failed) by design; the other three routes pass
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,7 +65,7 @@ check() {  # check <case> <expected> <actual> <text>
 shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 cleanup() {
-  for n in it-a it-b it-g it-h; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
+  for n in it-a it-b it-g it-h it-j; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
   docker rm -f bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
     bastion-mig-it-kong9000 >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
@@ -234,6 +238,32 @@ if [ "$i_rc" = 0 ]; then
   i_rc=$?
   set -e
   check I 0 "$i_rc" "gitforgeops validate accepts the imported tree"
+fi
+
+# --- case J ------------------------------------------------------------------------------------------
+if [ -n "${BASTION_BIN:-}" ]; then
+  mkdir -p "$work/bin"
+  ln -sf "$BASTION_BIN" "$work/bin/ferrum-bastion"
+  PATH="$work/bin:$PATH"
+  export PATH
+  rc="$(run_case it-j "$work/case-j.log" --from kong --input "$work/kong.yaml" --accept-review-required \
+    --deploy-via bastion --acceptance curl --http-port 18184 --https-port 18547 --teardown-after)"
+  check J 7 "$rc" "Kong example through ferrum-bastion: acceptance fails only where stub backends are absent"
+  expect_true J "step 5 used ferrum-bastion" grep -qx bastion "$work/it-j/05-evaluation/deploy-path.txt"
+  expect_true J "ferrum-bastion deploy log shows the compose project up" \
+    grep -q 'compose project it-j-mig-eval is up' "$work/it-j/05-evaluation/bastion.log"
+  tsv="$work/it-j/06-acceptance/results.tsv"
+  expect_true J "kong-orders-api answered 401 through Edge (key-auth, no credentials)" \
+    grep -q "^kong-orders-api$(printf '\t').*PASS$(printf '\t')401" "$tsv"
+  expect_true J "refused placeholder kong-legacy-admin-refused answered 503" \
+    grep -q "^kong-legacy-admin-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$tsv"
+  expect_true J "routes needing stub backends answered 502 connection_failure (not on the project network)" \
+    test "$(grep -c "FAIL$(printf '\t')502$(printf '\t')connection_failure" "$tsv")" = 2
+  expect_true J "teardown ran ferrum-bastion destroy" grep -q 'ferrum-bastion destroy: done' "$work/case-j.log"
+  expect_true J "no container of the evaluation project is left" \
+    test -z "$(docker ps -aq --filter label=com.docker.compose.project=it-j-mig-eval)"
+else
+  note "SKIP J: BASTION_BIN not set (Kong example through --deploy-via bastion)"
 fi
 
 note "failures: $failures"

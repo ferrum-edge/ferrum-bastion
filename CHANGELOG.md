@@ -12,3 +12,7 @@ All notable changes to this project are documented here. The format follows
 - `FerrumStack` v1alpha1 schema, eleven deployment profiles and the render contract.
 - Architecture decision records ADR-0001 to ADR-0010.
 - Canonical systemd unit for Ferrum Edge on Linux hosts.
+- Migration onboarding (`integrations/migration/onboard.sh`) can deploy the step-5 evaluation with
+  `ferrum-bastion` when the converted settings are expressible in `ferrum-stack.yaml`; listener ports and
+  the evaluation certificate map to `compose.ports` and `frontendTls`, and `--teardown` runs
+  `ferrum-bastion destroy`. Covered by tests/integration/migration case J.

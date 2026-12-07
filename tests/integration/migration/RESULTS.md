@@ -23,10 +23,12 @@ S=<scratch dir with the tool environments>
 PATH="$S/venv-migration/bin:$PATH" \
 PYTHON_YAML="$S/venv-migration/bin/python" PYTHON_JSONSCHEMA="$S/venv-tools/bin/python" \
 ANVIL_BIN="$S/anvil/x/anvil-cli-1.0.0-aarch64-apple-darwin/anvil" \
+BASTION_BIN="$PWD/target/release/ferrum-bastion" \
   tests/integration/migration/run.sh --migration-checkout "$S/rel/ferrum-migration"
 ```
 
-Result: **exit 0, 33 PASS, `failures: 0`**, about 26 s. The trap removed every container and network it
+Result: **exit 0, 33 PASS, `failures: 0`**, about 26 s (cases A-I). Re-run 2026-12-07T01:27Z with case J added
+(`BASTION_BIN` = the ferrum-bastion 0.1.0 release build of this branch): **exit 0, 41 PASS, `failures: 0`**, 31.5 s. The trap removed every container and network it
 created (checked with `docker ps -a` and `docker network ls` afterwards). The suite was re-run at
 2026-12-07T00:29Z, after the cutover-plan wording about the GitForgeOps hand-off changed, with identical
 results.
@@ -44,6 +46,7 @@ results.
 | G | NGINX example with Anvil acceptance (`run-acceptance.sh`, generated OpenAPI suite) | exit 0; `summary.json` `exitCode: 0`, suite `custom`, `proxyFailOn: transport`; 9/9 routes non-5xx |
 | H | Kong example with `--accept-review-required` (plaintext listener, Host routing, refused route) | exit 0; refused placeholder `kong-legacy-admin-refused` answered 503; stack schema-valid; settings expressible by `ferrum-stack.yaml` |
 | I | Hand-off: `gitforgeops import --from-file` of case A's `resources.yaml`, then `gitforgeops validate` | `Imported: 9 proxies, 0 consumers, 1 upstreams, 13 plugin_configs`; validate exit 0, `Validation passed.` |
+| J | Kong example through `--deploy-via bastion`: `ferrum-bastion lock` + `deploy --env evaluation`, curl acceptance, `--teardown-after` runs `ferrum-bastion destroy` | exit 7, as expected: `kong-orders-api` 401, refused placeholder 503 and the exact guard 404 PASS; the two routes whose stub backends are not on the Bastion project network answer 502 `connection_failure`; no container of `it-j-mig-eval` left |
 
 ### Case A: route probes (`06-acceptance/results.tsv`)
 
@@ -92,9 +95,10 @@ accepted for evaluation only.
 
 ## Not tested
 
-- **`--deploy-via bastion`**: the `ferrum-bastion` CLI is not available (`cli/src/main.rs` is a stub), so
-  `lock --update` / `deploy --env evaluation` never ran. Both evaluations used the container path
-  (`05-evaluation/deploy-path.txt`: `ferrum-bastion is not on PATH.`).
+- **`--deploy-via bastion` with every backend reachable.** Case J proves the Bastion path (lock, deploy,
+  acceptance through Edge, destroy), but the stub backends cannot join the compose project network Bastion
+  creates, so two routes answer 502 by design. The NGINX example is refused for the Bastion path: its source
+  disables the plaintext listener (`FERRUM_PROXY_HTTP_PORT=0`), which the stack's compose ports cannot express.
 - Traefik, Envoy and Istio inputs were checked with `ferrum-migrate check` only (table in
   docs/migration/README.md), not through steps 4-8.
 - Real (non-synthetic) source configurations, and backends other than the stubs.

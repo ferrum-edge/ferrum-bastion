@@ -60,6 +60,11 @@ STACK_EXPRESSIBLE = {
     "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",  # admin stays on loopback (published to 127.0.0.1 only)
 }
 STACK_FIELD_KEYS = {"FERRUM_LOG_LEVEL"}  # mapped to products.edge.logLevel
+# Listener and frontend TLS settings that write_stack maps onto stack fields: the evaluation's host
+# ports become compose.ports (Bastion publishes them N:N, so the container listens on the evaluation
+# port instead of the source's), and the evaluation certificate becomes frontendTls existing.
+LISTENER_KEYS = {"FERRUM_PROXY_HTTP_PORT", "FERRUM_PROXY_HTTPS_PORT", "FERRUM_FRONTEND_TLS_CERT_PATH",
+                 "FERRUM_FRONTEND_TLS_KEY_PATH"}
 RESERVED_EDGE_ENV = {
     "FERRUM_MODE", "FERRUM_NAMESPACE", "FERRUM_DB_TYPE", "FERRUM_DB_URL", "FERRUM_ADMIN_JWT_SECRET",
     "FERRUM_CP_DP_GRPC_JWT_SECRET", "FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT", "FERRUM_DP_CP_GRPC_URLS",
@@ -204,6 +209,11 @@ def stack_expressible(conf: dict[str, str]) -> tuple[bool, list[str], dict[str, 
                 reasons.append(f"{key}={value} differs from what the Bastion compose target sets")
             continue
         if key in STACK_FIELD_KEYS:
+            continue
+        if key in LISTENER_KEYS:
+            if key == "FERRUM_PROXY_HTTP_PORT" and value.strip() == "0":
+                reasons.append("FERRUM_PROXY_HTTP_PORT=0 disables the plaintext listener; the Bastion compose "
+                               "target always runs it (compose.ports.proxyHttp is 1-65535)")
             continue
         if key in RESERVED_EDGE_ENV:
             reasons.append(f"{key} is set by Bastion from a dedicated stack field and cannot be passed through")
@@ -403,7 +413,9 @@ def write_stack(args: list[str]) -> None:
         "spec": {
             "suite": "2026.12.0",
             "profile": "migration-evaluation",
-            "products": {"edge": edge, "anvil": {"acceptance": True}},
+            # Acceptance is onboarding step 6 (anvil or curl, --acceptance); Bastion's own verify
+            # must not run it a second time or require Anvil when the operator chose curl.
+            "products": {"edge": edge, "anvil": {"acceptance": False}},
             "secrets": {"edgeAdminJwt": {"generate": {}}, "edgeMetricsBearer": {"generate": {}}},
             "environments": [{
                 "name": "evaluation",
