@@ -237,24 +237,24 @@ const ENV_ALLOW_PREFIX: &[&str] = &[
     "KIND_",
 ];
 
-/// Variables under an allowed prefix that never reach a child. Helm's Kubernetes connection
-/// overrides (`HELM_KUBEAPISERVER`, `HELM_KUBETOKEN`, `HELM_KUBECAFILE`, `HELM_KUBEASUSER`, ...,
-/// all named `HELM_KUBE*`) and `HELM_NAMESPACE` would make helm reach another API server,
-/// identity or namespace than kubectl with the same kubeconfig and context, so the cluster
-/// identity, Lease and ownership checks kubectl makes would not cover what helm changes or
-/// removes. `HELM_DRIVER` (and its `HELM_DRIVER_SQL_CONNECTION_STRING`) would make helm read and
-/// write release records somewhere else than the release Secrets of the namespace, so `helm
-/// list` would not show the releases (and their ownership labels) that run there. Bastion
-/// passes the kubeconfig, context and namespace explicitly; helm and kubectl resolve the
-/// cluster from the same kubeconfig (`KUBECONFIG` or `kubernetes.kubeconfig`).
+/// Variables under an allowed prefix that never reach a child.
+/// - Helm: `HELM_KUBE*` connection overrides, `HELM_NAMESPACE`, `HELM_DRIVER` and
+///   `HELM_DRIVER_SQL_CONNECTION_STRING` would make helm reach another API server, identity,
+///   namespace or release store than kubectl with the same kubeconfig and context.
+/// - OpenTofu / Terraform: `TF_CLI_ARGS` and `TF_CLI_ARGS_<subcommand>` (for example a `-target`
+///   filter left in the caller's shell) could turn a full blueprint destroy into a partial
+///   destroy, and `TF_WORKSPACE` / `TF_DATA_DIR` would divert state away from the default
+///   workspace and working directory Bastion tracks.
 const ENV_DENY: &[&str] = &[
     "HELM_NAMESPACE",
     "HELM_DRIVER",
     "HELM_DRIVER_SQL_CONNECTION_STRING",
+    "TF_WORKSPACE",
+    "TF_DATA_DIR",
 ];
 
-/// Prefixes of [`ENV_DENY`]-like variables (every one of Helm's `HELM_KUBE*` overrides).
-const ENV_DENY_PREFIX: &[&str] = &["HELM_KUBE"];
+/// Prefixes of [`ENV_DENY`]-like variables (`HELM_KUBE*` and `TF_CLI_ARGS*`).
+const ENV_DENY_PREFIX: &[&str] = &["HELM_KUBE", "TF_CLI_ARGS"];
 
 /// The allow-listed subset of the current process environment.
 pub fn inherited_env() -> BTreeMap<String, String> {
@@ -949,6 +949,29 @@ mod tests {
         assert_eq!(
             env.keys().map(String::as_str).collect::<Vec<_>>(),
             ["HELM_CACHE_HOME", "HELM_REGISTRY_CONFIG", "KUBECONFIG"]
+        );
+    }
+
+    /// OpenTofu / Terraform CLI argument injections (`TF_CLI_ARGS`, `TF_CLI_ARGS_*`) and
+    /// state/workspace overrides (`TF_WORKSPACE`, `TF_DATA_DIR`) never reach a child, while
+    /// non-CLI settings (`TF_VAR_*`, `TF_PLUGIN_CACHE_DIR`, `TF_LOG`) still pass through.
+    #[test]
+    fn opentofu_cli_arg_and_state_overrides_never_reach_children() {
+        let vars = [
+            ("TF_CLI_ARGS", "-target=aws_instance.only_one"),
+            ("TF_CLI_ARGS_plan", "-target=aws_instance.only_one"),
+            ("TF_CLI_ARGS_apply", "-refresh=false"),
+            ("TF_WORKSPACE", "other"),
+            ("TF_DATA_DIR", "/tmp/other-tf"),
+            ("TF_VAR_region", "eu-west-1"),
+            ("TF_PLUGIN_CACHE_DIR", "/tmp/tf-plugins"),
+            ("TF_LOG", "INFO"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = allowed_env(vars);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["TF_LOG", "TF_PLUGIN_CACHE_DIR", "TF_VAR_region"]
         );
     }
 

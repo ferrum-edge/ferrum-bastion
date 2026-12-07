@@ -78,6 +78,7 @@ jobs:
     uses: ./.github/workflows/bastion-reusable.yml
     with:
       environment: production
+      promotes-from: staging
       deploy: true
       cloud: aws
       aws-role-to-assume: ${{ vars.BASTION_AWS_DEPLOY_ROLE_ARN }}

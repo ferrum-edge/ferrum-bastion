@@ -7,6 +7,27 @@
 # runtime itself are kept.
 #   cd ansible && ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>
 # Protected environments (bastion_environment_protected=true) also need -e bastion_remove_protected=true.
+- name: Require at least one Ferrum host in the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Assert at least one Ferrum group has a host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get('ferrum_edge', [])
+             + groups.get('ferrum_cp', [])
+             + groups.get('ferrum_dp', [])
+             + groups.get('ferrum_foundry', [])
+             + groups.get('ferrum_nexus', [])) | length > 0
+        fail_msg: >-
+          The inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp,
+          ferrum_dp, ferrum_foundry, ferrum_nexus); refusing to treat a zero-host removal as
+          succeeded.
+        quiet: true
+
 - name: Check removal preconditions
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
   any_errors_fatal: true

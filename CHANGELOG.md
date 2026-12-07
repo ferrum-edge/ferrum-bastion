@@ -55,8 +55,27 @@ All notable changes to this project are documented here. The format follows
 
 - BST-5210: `deploy`, `apply` and `destroy` refuse two Kubernetes targets whose kube contexts
   reach the same namespace of the same cluster (by `kube-system` uid), whether both are selected or
-  one is only in a record (including an unrecorded `--target` in `destroy`). Where the uid cannot
-  be read, only BST-3066 applies.
+  one is only in a record (including an unrecorded `--target` in `destroy`). On `destroy`, missing
+  sibling uids (namespace-scoped records or legacy renders) are resolved from their kube contexts
+  and an unreadable uid for a same-namespace pair fails closed with BST-5210. On `deploy`/`apply`,
+  where the uid cannot be read, only BST-3066 applies.
+- BST-6015: `site.yml`, `verify.yml` and `remove.yml` require at least one host in a Ferrum
+  inventory group, and the CLI checks Ansible's `PLAY RECAP` so an empty external inventory cannot
+  pass `deploy` (BST-6015), `verify` (BST-7001), or `destroy` (BST-6015, blocking managed
+  infrastructure teardown).
+- BST-6303: `destroy` runs `tofu state list` after `tofu apply` of the destroy plan and fails
+  (keeping local state and the deployment record) if any managed resource remains or state cannot
+  be read; the CLI runner also strips inherited `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR`.
+- Standalone Kubernetes `deploy.sh` unsets `HELM_KUBE*`, `HELM_NAMESPACE`, `HELM_DRIVER` and
+  `HELM_DRIVER_SQL_CONNECTION_STRING` to match the CLI runner.
+- Legacy state upgrades and incomplete-record repair: `deploy` on a legacy state directory now
+  seeds `identity.infrastructure` (when a preserved `infrastructure/` render exists) and merges
+  legacy Kubernetes inventory before replacing application files; identity checks and `provision`
+  also backfill and repair previously written `infraOnly` records that coexist with a preserved
+  application render.
+- CI templates (GitHub Actions `bastion-reusable.yml`/`example-caller.yml`, GitLab CI, Azure
+  DevOps) transfer only `$STACK_DIR/.bastion/history/` (never `.bastion/secrets/`) from staging
+  to production deploy jobs so `promotesFrom: staging` succeeds across separate hosted runners.
 
 ### Changed
 

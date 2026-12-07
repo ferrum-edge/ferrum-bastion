@@ -136,6 +136,10 @@ deploy:staging:
     CLUSTER_NAME: $BASTION_STAGING_EKS_CLUSTER
     CLUSTER_LOCATION: $AWS_REGION
     KUBE_CONTEXT: staging-eks
+  artifacts:
+    # Carry only staging history (never .bastion/secrets) for production promotesFrom checks.
+    paths: ["$STACK_DIR/.bastion/history/"]
+    expire_in: 30 days
 
 deploy:production:
   extends: .deploy

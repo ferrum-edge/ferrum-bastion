@@ -245,6 +245,30 @@ remove_check nothing-left nothing -e bastion_remove_data=true
 record "ferrum_host's removal check: a recorded host of this stack (another stack's refused); without a record, only data whose every directory carries this stack's marker, with nothing else installed (unmarked, another stack's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (12 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
+# Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
+# inventory defines no hosts in any Ferrum group (instead of exiting 0 with no hosts matched).
+t0=$(now)
+cat >"$work/empty-inv.yml" <<'YAML'
+all:
+  children:
+    unrelated:
+      hosts:
+        other-1:
+          ansible_host: 192.0.2.10
+YAML
+for pb in site.yml verify.yml remove.yml; do
+  rc=0
+  log="$work/empty-inv-${pb%.yml}.log"
+  ANSIBLE_CONFIG="$bundle/ansible.cfg" ansible-playbook -i "$work/empty-inv.yml" \
+    "$bundle/playbooks/$pb" >"$log" 2>&1 || rc=$?
+  if ! { [[ $rc -ne 0 ]] && grep -q 'The inventory defines no hosts in any Ferrum group' "$log"; }; then
+    tail -30 "$log" >&2
+    die "empty inventory: expected $pb to fail with zero-host guard (exit $rc)"
+  fi
+done
+record "zero-host inventory guard: site.yml, verify.yml and remove.yml refuse an inventory with no Ferrum hosts (controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
+
 if [[ $static_only -eq 1 ]]; then
   status="PASS (static only)"
   exit 0

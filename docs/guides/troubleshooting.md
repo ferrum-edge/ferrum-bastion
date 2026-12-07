@@ -465,21 +465,35 @@ own state and run `provision` again. With BST-5205 the state holds resources but
 identifies its owner, and the plan would change them: inspect it with `tofu state list` and
 `tofu state show` before deciding whose it is.
 
-### `no state found ...` (BST-6301) or `the destroy plan deletes nothing ...` (BST-6302)
+### `no state found ...` (BST-6301), `the destroy plan deletes nothing ...` (BST-6302), or `state still holds ...` (BST-6303)
 
-Both mean the history records a succeeded `provision` or `apply` of the target's infrastructure
-that no destroy undid, yet the state destroy found holds nothing:
-- BST-6301: local state whose file is gone (a discarded CI workspace, another `--state-dir`);
-- BST-6302: any backend, whose destroy plan deletes nothing.
+- BST-6301: local state whose file is gone (a discarded CI workspace, another `--state-dir`), while
+  the history records a succeeded `provision` or `apply` that no destroy undid.
+- BST-6302: any backend, whose destroy plan deletes nothing after such a provision.
+- BST-6303: after `tofu apply` of the destroy plan, `tofu state list` still lists managed resources
+  (or failed to read state). Bastion keeps the render directory, local `terraform.tfstate` and the
+  target's deployment record so nothing is orphaned.
 
-Destroy reports the target `failed` and applies nothing, because the resources may still exist.
-Check that `infrastructure.backend` (bucket, key or prefix) selects the state the target was
-provisioned with, and that you run from the state directory that provisioned it. If the resources
-were removed outside Bastion, provision the target again and destroy it.
+Destroy reports the target `failed` and applies nothing (for BST-6301/6302) or keeps local state
+(for BST-6303), because resources may still exist. Check that `infrastructure.backend` (bucket, key
+or prefix) selects the state the target was provisioned with, and that you run from the state
+directory that provisioned it. For BST-6303, inspect `tofu state list` in the preserved render
+directory and re-run `destroy`. If resources were removed outside Bastion (BST-6301/6302),
+provision the target again and destroy it.
 
 A destroy undoes the provision once the target's infrastructure destroy succeeded, even if the
 destroy failed for another target. An empty plan without such a provision in the history (a
 fresh state directory) is not an error: there is nothing to destroy.
+
+### `ansible-playbook ... ran on no Ferrum hosts` (BST-6015)
+
+`deploy` (`site.yml`), `verify` (`verify.yml`, reported under BST-7001), and `destroy`
+(`remove.yml`, BST-6015) refuse a zero-host Ansible run: every playbook asserts that at least one
+Ferrum group (`ferrum_edge`, `ferrum_cp`, `ferrum_dp`, `ferrum_foundry`, `ferrum_nexus`) has a host,
+and the CLI also checks `PLAY RECAP` for at least one matched Ferrum host. On `destroy`, a
+zero-host removal skips managed-infrastructure teardown and keeps the deployment record so a broken
+external `vm.inventoryFile` cannot delete a backing database while the hosts keep running. Fix the
+inventory groups and re-run.
 
 ### `infrastructure (<provider>): not destroyed`: the application teardown failed
 
@@ -587,8 +601,11 @@ kube context and namespace (BST-3066), but two context names (in one kubeconfig,
 in two kubeconfigs) can reach one cluster. `deploy`, `apply` and `destroy` read each Kubernetes
 target's cluster uid (its `kube-system` namespace) before they change or remove anything, and
 refuse when two selected targets reach the same cluster and namespace, or when a selected target
-(including an unrecorded target in `destroy --target`) does and another target's deployment record
-names the same pair. Nothing is changed or removed.
+(including an unrecorded target in `destroy --target`) does and another target of the environment
+(recorded, including records without a saved `clusterUid`, or a legacy render) uses that namespace
+on the same cluster. On `destroy`, missing sibling cluster uids are probed from their kube contexts
+and an unreadable uid for either side of a same-namespace pair fails closed with BST-5210. Nothing
+is changed or removed.
 
 Give each target its own namespace (or cluster), or keep one of them. If the other target no
 longer runs there, destroy it first (with the stack as it was deployed), or remove its record

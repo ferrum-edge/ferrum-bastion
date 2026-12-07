@@ -9,6 +9,13 @@ CONTEXT="${KUBE_CONTEXT:-}"
 [ -n "$CONTEXT" ] || CONTEXT=staging-eu-west
 NAMESPACE=ferrum
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
+# Match the CLI runner: drop Helm cluster, namespace and driver overrides so helm targets the
+# same cluster, namespace and release storage as kubectl.
+unset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING
+for _v in "${!HELM_KUBE@}"; do
+  unset "$_v"
+done
+unset _v
 kubectl() { command kubectl --context "$CONTEXT" "$@"; }
 helm() { command helm --kube-context "$CONTEXT" "$@"; }
 

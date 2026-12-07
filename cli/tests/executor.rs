@@ -55,6 +55,14 @@ const COMPOSE_PS: &str = r#"{"Service":"edge","State":"running","Health":"health
 {"Service":"postgres","State":"running","Health":"healthy","Image":"p"}
 {"Service":"foundry","State":"running","Health":"healthy","Image":"f"}"#;
 
+const ANSIBLE_RECAP: &str = "PLAY RECAP *********************************************************************\ngw-1                       : ok=5    changed=1    unreachable=0    failed=0    skipped=0    rescued=0    ignored=0\n";
+
+fn vm_fake() -> FakeRunner {
+    let fake = FakeRunner::new();
+    fake.ok(&["ansible-playbook"], ANSIBLE_RECAP);
+    fake
+}
+
 #[test]
 fn compose_deploy_writes_secret_files_and_runs_compose() {
     let f = Fixture::new("local-compose");
@@ -2291,7 +2299,7 @@ fn external_inventories_get_group_vars_next_to_the_playbooks() {
     )
     .unwrap();
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
     let dir = f.state().join("deployed/edge-gw/staging/dc1");
@@ -2356,7 +2364,7 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
         "  products:\n    anvil:\n      acceptance: true\n",
     );
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     // Each acceptance run sees its own complete copy of the suite while it runs.
     type Seen = (String, std::path::PathBuf, bool, bool);
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
@@ -2394,10 +2402,10 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
     f.lock();
     let production = ["deploy", "--env", "production", "--confirm", "production"];
     // Staging deployed on one of its two targets only: not promotion evidence.
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc1"]);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &production);
     assert_eq!(code, 5, "{doc:#}");
     let text = doc.to_string();
@@ -2409,7 +2417,7 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
     assert!(!text.contains("target dc1"), "{doc:#}");
     assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
     // A failed verification on dc2 is not evidence either: the run is not succeeded.
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     fake.fail(
         &["ansible-playbook", "playbooks/verify.yml"],
         2,
@@ -2417,14 +2425,14 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
     );
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc2"]);
     assert_ne!(code, 0, "{doc:#}");
-    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    let (code, doc) = f.json(&vm_fake(), &production);
     assert_eq!(code, 5, "{doc:#}");
     assert!(doc.to_string().contains("target dc2"), "{doc:#}");
     // Every staging target deployed and verified with this lock: production may proceed.
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc2"]);
     assert_eq!(code, 0, "{doc:#}");
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &production);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
 }
@@ -2433,7 +2441,7 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
 fn a_run_resumes_only_under_its_own_command_and_targets() {
     let f = vm_gateway_with_two_staging_targets();
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     fake.fail(
         &["ansible-playbook", "playbooks/verify.yml"],
         2,
@@ -2450,7 +2458,7 @@ fn a_run_resumes_only_under_its_own_command_and_targets() {
     let resume = |rest: &[&str]| {
         let mut args = rest.to_vec();
         args.extend(["--resume", run_id.as_str()]);
-        f.json(&FakeRunner::new(), &args)
+        f.json(&vm_fake(), &args)
     };
     // Another command: its steps were never planned by this run.
     let (code, doc) = resume(&["apply", "--env", "staging", "--target", "dc1", "--yes"]);
@@ -2483,7 +2491,7 @@ fn a_run_resumes_only_under_its_own_command_and_targets() {
 fn a_run_followed_by_another_run_is_not_resumed() {
     let f = vm_gateway_with_two_staging_targets();
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     fake.fail(
         &["ansible-playbook", "playbooks/verify.yml"],
         2,
@@ -2498,7 +2506,7 @@ fn a_run_followed_by_another_run_is_not_resumed() {
     let run_id = hint.rsplit(' ').next().unwrap().to_string();
     // Another run of the environment (it may have changed or removed what the first run did).
     let (code, doc) = f.json(
-        &FakeRunner::new(),
+        &vm_fake(),
         &["deploy", "--env", "staging", "--target", "dc2"],
     );
     assert_eq!(code, 0, "{doc:#}");
@@ -2520,7 +2528,7 @@ fn a_run_followed_by_another_run_is_not_resumed() {
 fn a_run_is_not_resumed_after_another_run_was_cut_off() {
     let f = vm_gateway_with_two_staging_targets();
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     fake.fail(
         &["ansible-playbook", "playbooks/verify.yml"],
         2,
@@ -2557,7 +2565,7 @@ fn a_cut_off_run_takes_promotion_evidence_away() {
     let f = vm_gateway_with_two_staging_targets();
     f.lock();
     let production = ["deploy", "--env", "production", "--confirm", "production"];
-    let (code, doc) = f.json(&FakeRunner::new(), &["deploy", "--env", "staging"]);
+    let (code, doc) = f.json(&vm_fake(), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
     // Every run journals its start (one entry per run in `history`).
     let history = std::fs::read_to_string(f.state().join("history/edge-gw/staging.jsonl")).unwrap();
@@ -2570,10 +2578,10 @@ fn a_cut_off_run_takes_promotion_evidence_away() {
             .contains(r#""status":"running""#),
         "{history}"
     );
-    let (code, doc) = f.json(&FakeRunner::new(), &["history", "--env", "staging"]);
+    let (code, doc) = f.json(&vm_fake(), &["history", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(doc["entries"].as_array().unwrap().len(), 1, "{doc:#}");
-    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    let (code, doc) = f.json(&vm_fake(), &production);
     assert_eq!(code, 0, "{doc:#}");
     // A destroy of dc1 that was killed after its start entry (and before its end).
     let cut = json!({"apiVersion": "bastion.ferrum-edge.io/v1alpha1", "kind": "HistoryEntry",
@@ -2610,7 +2618,7 @@ fn vm_deploy_passes_secrets_through_the_environment_only() {
     }
     std::fs::write(f.stack(), stack).unwrap();
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
     let calls = fake.calls();
@@ -2665,7 +2673,7 @@ fn vm_deploy_passes_secrets_through_the_environment_only() {
     assert!(out.contains("could not be checked"), "{out}");
 
     // destroy forwards the explicit confirmations to remove.yml as extra vars.
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(
         &fake,
         &[
@@ -3343,7 +3351,7 @@ fn a_failed_application_teardown_keeps_the_infrastructure() {
         fake.lines()
     );
     // Once the removal succeeds, the infrastructure goes.
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     fake.ok(
         &["tofu", "show", "-json"],
         &destroy_plan_json("shop", "staging"),
@@ -3524,7 +3532,7 @@ fn destroy_renders_a_target_without_a_rendered_directory() {
 fn a_targeted_destroy_leaves_no_render_behind() {
     let f = vm_gateway_with_two_staging_targets();
     f.lock();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
     let root = f.state().join("deployed/edge-gw/staging");
@@ -3540,7 +3548,7 @@ fn a_targeted_destroy_leaves_no_render_behind() {
             "--delete-data",
         ];
         args.extend(rest);
-        f.json(&FakeRunner::new(), &args)
+        f.json(&vm_fake(), &args)
     };
     let (code, doc) = destroy(&["--target", "dc2"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -5994,12 +6002,12 @@ fn provision_leaves_targets_without_infrastructure_alone() {
     // dc1 deployed, then destroyed keeping its data: a provision renders nothing for it and
     // leaves its record as the destroy left it.
     let (code, doc) = f.json(
-        &FakeRunner::new(),
+        &vm_fake(),
         &["deploy", "--env", "staging", "--target", "dc1"],
     );
     assert_eq!(code, 0, "{doc:#}");
     let (code, doc) = f.json(
-        &FakeRunner::new(),
+        &vm_fake(),
         &[
             "destroy",
             "--env",
@@ -6029,7 +6037,7 @@ fn provision_leaves_targets_without_infrastructure_alone() {
     // Its data removed and the target dropped from the stack: after another provision, the
     // environment's destroy is not refused for dc1.
     let (code, doc) = f.json(
-        &FakeRunner::new(),
+        &vm_fake(),
         &[
             "destroy",
             "--env",
@@ -6179,7 +6187,7 @@ fn provision_preserves_deployed_vm_inventory_for_destroy() {
     f.lock();
 
     let tofu_ok = |destroy_plan: bool| {
-        let fake = FakeRunner::new();
+        let fake = vm_fake();
         fake.ok(
             &["tofu", "plan", "-input=false"],
             "Plan: 1 to add, 0 to change, 0 to destroy.\n",
@@ -6577,7 +6585,7 @@ fn resume_refuses_changed_edge_resources_or_missing_render_digest() {
         if spec.argv().iter().any(|a| a.ends_with("dc2/inventory.yml")) {
             CommandOutput::failed(1, "ssh failed")
         } else {
-            CommandOutput::ok("ok")
+            CommandOutput::ok(ANSIBLE_RECAP)
         }
     });
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
@@ -6589,7 +6597,7 @@ fn resume_refuses_changed_edge_resources_or_missing_render_digest() {
     let orig = std::fs::read_to_string(&res_path).unwrap();
     let edited = format!("{orig}\n# edited after run started\n");
     std::fs::write(&res_path, &edited).unwrap();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
     assert_eq!(code, 3, "{doc:#}");
     assert!(doc.to_string().contains("BST-5012"), "{doc:#}");
@@ -6602,7 +6610,7 @@ fn resume_refuses_changed_edge_resources_or_missing_render_digest() {
     let mut v: Value = serde_json::from_str(&orig_run).unwrap();
     v.as_object_mut().unwrap().remove("renderDigest");
     std::fs::write(&run_file, v.to_string()).unwrap();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
     assert_eq!(code, 3, "{doc:#}");
     assert!(doc.to_string().contains("BST-5012"), "{doc:#}");
@@ -6610,7 +6618,7 @@ fn resume_refuses_changed_edge_resources_or_missing_render_digest() {
 
     // Restoring the run record lets `--resume` finish dc2 cleanly.
     std::fs::write(&run_file, orig_run).unwrap();
-    let fake = FakeRunner::new();
+    let fake = vm_fake();
     let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
     assert_eq!(code, 0, "{doc:#}");
 }
@@ -6965,5 +6973,527 @@ fn deploy_preserves_provisioned_infrastructure_when_removed_from_stack() {
             .keys()
             .any(|k| k.starts_with("infrastructure/")),
         "{mf:#}"
+    );
+}
+
+/// Round-7 Sol F1: `destroy --target` refuses a same-namespace sibling whose DeploymentRecord
+/// lacks `clusterUid` (e.g., deployed with namespace-scoped credentials) or that has only a
+/// legacy render, resolving missing UIDs from sibling contexts and failing closed when either
+/// UID cannot be read. When both contexts resolve to distinct cluster UIDs, destroy succeeds.
+#[test]
+fn destroy_refuses_same_namespace_sibling_without_cluster_uid_or_when_unresolved() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n",
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n        - name: eu-west-b\n          type: kubernetes\n          kubernetes:\n            context: staging-eu-west-alias\n            namespace: ferrum\n            serviceType: LoadBalancer\n",
+    );
+    f.lock();
+
+    // Deploy eu-west with credentials that cannot read `kube-system`, so its record has no clusterUid.
+    let cluster = Shared::default();
+    let fake_a = k8s_fake_on(&cluster);
+    fake_a.fail(
+        &["kubectl", "get", "namespace", "kube-system"],
+        1,
+        "Error from server (Forbidden): namespaces \"kube-system\" is forbidden",
+    );
+    let (code, doc) = f.json(
+        &fake_a,
+        &["deploy", "--env", "staging", "--target", "eu-west"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let rec_a_path = f.state().join("deployments/shop/staging/eu-west.json");
+    let rec_a: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_a_path).unwrap()).unwrap();
+    assert!(
+        rec_a["kubernetes"].get("clusterUid").is_none()
+            || rec_a["kubernetes"]["clusterUid"].is_null(),
+        "expected no clusterUid on namespace-scoped deploy: {rec_a:#}"
+    );
+
+    // Deploy eu-west-b on the alias context with cluster UID readable.
+    let fake_b = k8s_fake_on(&cluster);
+    fake_b.ok(
+        &["kubectl", "get", "namespace", "kube-system"],
+        "same-cluster-uid",
+    );
+    let (code, doc) = f.json(
+        &fake_b,
+        &["deploy", "--env", "staging", "--target", "eu-west-b"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Case 1: both contexts resolve to the same cluster UID -> destroy --target eu-west-b refused (BST-5210).
+    let destroy_b = [
+        "destroy",
+        "--env",
+        "staging",
+        "--target",
+        "eu-west-b",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let fake_same = k8s_fake_on(&cluster);
+    fake_same.ok(
+        &["kubectl", "get", "namespace", "kube-system"],
+        "same-cluster-uid",
+    );
+    let (code, doc) = f.json(&fake_same, &destroy_b);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(
+        find(&fake_same.calls(), &["helm", "uninstall"]).is_empty(),
+        "must not uninstall releases when sibling shares cluster+namespace"
+    );
+
+    // Case 2: sibling has only a legacy render (no DeploymentRecord) and its UID cannot be read -> fail closed (BST-5210).
+    std::fs::remove_file(&rec_a_path).unwrap();
+    let fake_unres = k8s_fake_on(&cluster);
+    fake_unres.on_fn(&["kubectl", "get", "namespace", "kube-system"], |spec| {
+        if spec.argv().iter().any(|a| a == "staging-eu-west-alias") {
+            CommandOutput::ok("uid-b")
+        } else {
+            CommandOutput::failed(1, "forbidden")
+        }
+    });
+    let (code, doc) = f.json(&fake_unres, &destroy_b);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(find(&fake_unres.calls(), &["helm", "uninstall"]).is_empty());
+
+    // Case 3: both contexts resolve to DIFFERENT cluster UIDs -> targeted destroy of eu-west-b succeeds.
+    let fake_diff = k8s_fake_on(&cluster);
+    fake_diff.on_fn(&["kubectl", "get", "namespace", "kube-system"], |spec| {
+        if spec.argv().iter().any(|a| a == "staging-eu-west-alias") {
+            CommandOutput::ok("same-cluster-uid")
+        } else {
+            CommandOutput::ok("different-cluster-uid")
+        }
+    });
+    let (code, doc) = f.json(&fake_diff, &destroy_b);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_diff.lines());
+}
+
+/// Round-7 Sol F2: A previously miswritten `infraOnly: true` DeploymentRecord coexisting with a
+/// preserved application render cannot redirect `destroy` to a changed stack namespace (BST-5206),
+/// and re-running `provision` repairs the record from the preserved render.
+#[test]
+fn infra_only_record_with_preserved_app_render_cannot_redirect_destroy_and_is_repaired() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "          kubernetes:\n",
+        "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n          kubernetes:\n",
+    );
+    f.lock();
+
+    // Full apply creates both application render (namespace ferrum) and infrastructure render.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.ok(
+        &["tofu", "plan", "-input=false"],
+        "Plan: 1 to add, 0 to change, 0 to destroy.\n",
+    );
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &json!({"resource_changes": [{"address": "a", "change": {"actions": ["create"]}}]})
+            .to_string(),
+    );
+    fake.ok(&["tofu", "output", "-json"], "{}");
+    let (code, doc) = f.json(&fake, &["apply", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let deployed = f.state().join("deployed/shop/staging/eu-west");
+    let tfstate = deployed.join("infrastructure/blueprints/aws-rds-postgres/terraform.tfstate");
+    std::fs::write(&tfstate, r#"{"version":4}"#).unwrap();
+
+    // Simulate a record previously miswritten by an earlier version: infraOnly=true, identity has
+    // only infrastructure (context/namespace stripped), kubernetes=None, while the application
+    // render for `ferrum` is still on disk.
+    let rec_path = f.state().join("deployments/shop/staging/eu-west.json");
+    let mut rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec["infraOnly"] = json!(true);
+    let id_obj = rec["identity"].as_object_mut().unwrap();
+    id_obj.remove("context");
+    id_obj.remove("namespace");
+    id_obj.remove("kubeconfig");
+    rec.as_object_mut().unwrap().remove("kubernetes");
+    std::fs::write(&rec_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+
+    // Change the stack namespace to an unused namespace `other` and attempt destroy.
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n",
+        "            namespace: other\n",
+    );
+    f.lock();
+    let fake_destroy = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fake_destroy,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5206"), "{doc:#}");
+    assert!(
+        fake_destroy.calls().iter().all(|c| c.program != "tofu"),
+        "destroy must refuse before touching tofu: {:#?}",
+        fake_destroy.lines()
+    );
+    assert!(tfstate.is_file());
+
+    // Restore namespace `ferrum` and run `provision`: the incomplete record is repaired.
+    edit_stack(
+        &f,
+        "            namespace: other\n",
+        "            namespace: ferrum\n",
+    );
+    f.lock();
+    let fake_prov = FakeRunner::new();
+    fake_prov.ok(
+        &["tofu", "plan", "-input=false"],
+        "Plan: 0 to add, 0 to change, 0 to destroy.\n",
+    );
+    fake_prov.ok(
+        &["tofu", "show", "-json"],
+        &json!({"resource_changes": []}).to_string(),
+    );
+    fake_prov.ok(&["tofu", "output", "-json"], "{}");
+    let (code, doc) = f.json(&fake_prov, &["provision", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let repaired: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert_ne!(repaired["infraOnly"], json!(true), "{repaired:#}");
+    assert_eq!(
+        repaired["identity"]["namespace"],
+        json!("ferrum"),
+        "{repaired:#}"
+    );
+    assert!(repaired.get("kubernetes").is_some(), "{repaired:#}");
+}
+
+/// Round-7 Sol F3 / Neon F1: Redeploying a legacy target (rendered `infrastructure/` + local state,
+/// no DeploymentRecord) seeds `identity.infrastructure` into the new record so removing
+/// `infrastructure` from the stack and running `destroy` is refused with BST-5206 instead of
+/// deleting the directory holding local OpenTofu state.
+#[test]
+fn legacy_deploy_seeds_infrastructure_identity_so_later_destroy_protects_state() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "          kubernetes:\n",
+        "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n          kubernetes:\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.ok(
+        &["tofu", "plan", "-input=false"],
+        "Plan: 1 to add, 0 to change, 0 to destroy.\n",
+    );
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &json!({"resource_changes": [{"address": "a", "change": {"actions": ["create"]}}]})
+            .to_string(),
+    );
+    fake.ok(&["tofu", "output", "-json"], "{}");
+    let (code, doc) = f.json(&fake, &["apply", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let deployed = f.state().join("deployed/shop/staging/eu-west");
+    let tfstate = deployed.join("infrastructure/blueprints/aws-rds-postgres/terraform.tfstate");
+    std::fs::write(&tfstate, r#"{"version":4}"#).unwrap();
+    // Simulate a legacy state directory: remove the DeploymentRecord, leaving only the render dir.
+    let rec_path = f.state().join("deployments/shop/staging/eu-west.json");
+    std::fs::remove_file(&rec_path).unwrap();
+
+    // First app-only deploy on the legacy directory (with infrastructure still declared).
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert!(
+        rec["identity"].get("infrastructure").is_some(),
+        "deploy must seed identity.infrastructure from legacy manifest: {rec:#}"
+    );
+
+    // Now remove infrastructure from the stack and attempt destroy: must refuse with BST-5206 and keep tfstate.
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n",
+        "",
+    );
+    f.lock();
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5206"), "{doc:#}");
+    assert!(
+        tfstate.is_file(),
+        "local OpenTofu state was deleted while infrastructure was still deployed"
+    );
+}
+
+/// Round-7 Sol F4: An `ansible-playbook` invocation that exits 0 with zero matched Ferrum hosts
+/// (`skipping: no hosts matched` or only the single-task localhost guard) fails `deploy`
+/// (BST-6015), fails `verify` (BST-7001), and fails `destroy` (BST-6015) before touching managed
+/// infrastructure or clearing the target record.
+#[test]
+fn empty_vm_inventory_fails_verify_and_blocks_infra_teardown() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n",
+    );
+    f.lock();
+
+    let empty_recap = "PLAY [Check] ***\nskipping: no hosts matched\nPLAY RECAP *********************************************************************\nlocalhost                  : ok=1    changed=0    unreachable=0    failed=0\n";
+
+    // Deploy fails when site.yml matches zero Ferrum hosts (BST-6015).
+    let fake_dep = FakeRunner::new();
+    fake_dep.ok(&["ansible-playbook"], empty_recap);
+    let (code, doc) = f.json(
+        &fake_dep,
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+
+    // Normal deploy succeeds when PLAY RECAP lists a matched host.
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Verify fails when verify.yml exits 0 with zero matched Ferrum hosts (BST-7001).
+    let fake_ver = FakeRunner::new();
+    fake_ver.ok(&["ansible-playbook"], empty_recap);
+    let (code, doc) = f.json(&fake_ver, &["verify", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("no Ferrum hosts"), "{doc:#}");
+
+    // Destroy fails with BST-6015 when remove.yml exits 0 with zero matched Ferrum hosts,
+    // skips tofu completely, and preserves the DeploymentRecord and render dir.
+    let fake_des = FakeRunner::new();
+    fake_des.ok(&["ansible-playbook"], empty_recap);
+    fake_des.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(
+        &fake_des,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+    assert!(
+        fake_des.calls().iter().all(|c| c.program != "tofu"),
+        "tofu must not run after zero-host VM removal: {:#?}",
+        fake_des.lines()
+    );
+    assert!(
+        f.state()
+            .join("deployments/shop/staging/eu-west-1.json")
+            .is_file()
+    );
+    assert!(
+        f.state()
+            .join("deployed/shop/staging/eu-west-1/bastion.render.json")
+            .is_file()
+    );
+}
+
+/// Round-7 Sol F5: If `tofu state list` still reports managed resources (or fails) after
+/// `tofu apply` of the destroy plan, Bastion fails the target with BST-6303 and keeps both the
+/// DeploymentRecord and the render directory (including local `terraform.tfstate`).
+#[test]
+fn partial_tofu_destroy_leaving_state_resources_fails_and_keeps_local_state() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+
+    let fake_prov = fleet_fake("Plan: 2 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(
+        &fake_prov,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--yes",
+            "--allow-experimental",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let deployed = f.state().join("deployed/shop/staging/eu-west-1");
+    let tfstate = deployed.join("infrastructure/blueprints/aws-vm-fleet/terraform.tfstate");
+    std::fs::write(&tfstate, r#"{"version":4}"#).unwrap();
+
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    // Case 1: `tofu state list` reports a remaining resource -> BST-6303, keep state & record.
+    let fake_partial = FakeRunner::new();
+    fake_partial.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_partial.ok(
+        &["tofu", "state", "list"],
+        "module.fleet.aws_instance.edge[1]\n",
+    );
+    let (code, doc) = f.json(&fake_partial, &destroy);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6303"), "{doc:#}");
+    assert!(
+        tfstate.is_file(),
+        "local terraform.tfstate must be preserved when resources remain in state"
+    );
+    assert!(
+        f.state()
+            .join("deployments/shop/staging/eu-west-1.json")
+            .is_file()
+    );
+
+    // Case 2: `tofu state list` fails -> BST-6303, keep state & record.
+    let fake_err = FakeRunner::new();
+    fake_err.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_err.fail(&["tofu", "state", "list"], 1, "backend unreachable");
+    let (code, doc) = f.json(&fake_err, &destroy);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6303"), "{doc:#}");
+    assert!(tfstate.is_file());
+
+    // Case 3: `tofu state list` returns empty -> destroy completes and clears state & record.
+    let fake_clean = FakeRunner::new();
+    fake_clean.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_clean.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f.json(&fake_clean, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!tfstate.exists());
+    assert!(
+        !f.state()
+            .join("deployments/shop/staging/eu-west-1.json")
+            .exists()
+    );
+}
+
+/// Round-7 Sol F6: Redeploying a legacy Kubernetes target (no DeploymentRecord) in file mode
+/// after it previously ran managed PostgreSQL captures the legacy render's inventory before
+/// replacing files, so the new DeploymentRecord retains `ferrum-postgres` and a later
+/// `destroy --delete-data` uninstalls it and removes its PVC.
+#[test]
+fn legacy_k8s_redeploy_dropping_postgres_retains_inventory_for_destroy() {
+    let f = k8s_fixture();
+    f.lock();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    // Confirm postgres was deployed, then remove the DeploymentRecord to simulate a legacy state dir.
+    let rec_path = f.state().join("deployments/shop/staging/eu-west.json");
+    let orig: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert!(
+        orig["kubernetes"]["helmReleases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "ferrum-postgres"),
+        "{orig:#}"
+    );
+    std::fs::remove_file(&rec_path).unwrap();
+
+    // Switch Edge to file mode (dropping managed PostgreSQL) and redeploy.
+    let res = f.dir.join("resources.yaml");
+    std::fs::write(
+        &res,
+        "version: \"1\"\nresource_counts: {proxies: 0, consumers: 0, plugin_configs: 0, upstreams: 0}\nproxies: []\nconsumers: []\nplugin_configs: []\nupstreams: []\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "    edge:\n      admin:\n",
+        &format!(
+            "    edge:\n      mode: file\n      configFile: {}\n      admin:\n",
+            res.display()
+        ),
+    );
+    edit_stack(&f, "    foundry:\n", "    foundry:\n      enabled: false\n");
+    edit_stack(&f, "    nexus:\n", "    nexus:\n      enabled: false\n");
+    f.lock();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    let releases = rec["kubernetes"]["helmReleases"].as_array().unwrap();
+    assert!(
+        releases.iter().any(|v| v["name"] == "ferrum-postgres"),
+        "legacy ferrum-postgres release was lost on redeploy: {rec:#}"
+    );
+
+    // Later destroy --delete-data must uninstall ferrum-postgres and remove its PVC and Secret.
+    let fake_des = k8s_fake_on(&cluster);
+    fake_des.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge","status":"deployed"},{"name":"ferrum-postgres","status":"deployed"}]"#,
+    );
+    let (code, doc) = f.json(
+        &fake_des,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_des.lines());
+    assert!(
+        !find(&fake_des.calls(), &["helm", "uninstall", "ferrum-postgres"]).is_empty(),
+        "destroy did not uninstall legacy ferrum-postgres: {:#?}",
+        fake_des.lines()
+    );
+    assert!(
+        fake_des
+            .lines()
+            .iter()
+            .any(|l| l.contains("delete pvc") && l.contains("ferrum-postgres")),
+        "destroy did not delete legacy ferrum-postgres PVCs: {:#?}",
+        fake_des.lines()
     );
 }

@@ -151,3 +151,166 @@ fn helm_cluster_overrides_of_the_caller_never_reach_helm() {
         );
     }
 }
+
+/// The standalone `deploy.sh` rendered for Kubernetes targets strips the same Helm connection,
+/// namespace and storage overrides so `kubectl` and `helm` cannot target different clusters when
+/// an operator runs `deploy.sh` directly.
+#[test]
+fn standalone_k8s_deploy_script_strips_helm_overrides() {
+    let f = Fixture::new("kubernetes-api-management");
+    let bin_dir = f.root().join("fake-bin");
+    let log = f.root().join("deploy-sh.log");
+    let render_dir = f.root().join("rendered");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_deploy_tool = r#"#!/bin/sh
+{ printf 'call %s %s\n' "$(basename "$0")" "$*"; env | grep '^HELM_' || true; } >> "@LOG@"
+exit 0
+"#;
+    for name in ["helm", "kubectl"] {
+        let p = bin_dir.join(name);
+        std::fs::write(
+            &p,
+            fake_deploy_tool.replace("@LOG@", &log.display().to_string()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let run_cli = |args: &[&str]| {
+        Command::new(assert_cmd::cargo::cargo_bin("ferrum-bastion"))
+            .arg("--stack")
+            .arg(f.stack())
+            .arg("--state-dir")
+            .arg(f.state())
+            .arg("--non-interactive")
+            .args(args)
+            .env("PATH", &path)
+            .env_remove("CI")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    assert!(run_cli(&["lock"]).status.success());
+    let rendered = run_cli(&[
+        "render",
+        "--env",
+        "staging",
+        "--out",
+        &render_dir.display().to_string(),
+    ]);
+    assert!(
+        rendered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    let script = render_dir.join("shop/staging/eu-west/deploy.sh");
+    assert!(script.is_file(), "missing {}", script.display());
+    let out = Command::new("bash")
+        .arg(&script)
+        .current_dir(script.parent().unwrap())
+        .env("PATH", &path)
+        .env("HELM_KUBEAPISERVER", "https://other.example:6443")
+        .env("HELM_KUBETOKEN", "other-token")
+        .env("HELM_KUBECONTEXT", "other")
+        .env("HELM_NAMESPACE", "other")
+        .env("HELM_DRIVER", "memory")
+        .env("HELM_DRIVER_SQL_CONNECTION_STRING", "postgres://other")
+        .env("HELM_CACHE_HOME", "/tmp/helm-cache")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        text.lines().any(|l| l.starts_with("call helm ")),
+        "deploy.sh did not invoke helm:\n{text}\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        text.lines().any(|l| l == "HELM_CACHE_HOME=/tmp/helm-cache"),
+        "{text}"
+    );
+    for l in text.lines().filter(|l| !l.starts_with("call ")) {
+        assert!(
+            !l.starts_with("HELM_KUBE")
+                && !l.starts_with("HELM_NAMESPACE=")
+                && !l.starts_with("HELM_DRIVER"),
+            "deploy.sh passed a Helm override to helm: {l}\n{text}"
+        );
+    }
+}
+
+/// A fake `tofu`: logs each call (`call <args>`) and all `TF_*` variables it received.
+const FAKE_TOFU: &str = r#"#!/bin/sh
+{ printf 'call %s\n' "$*"; env | grep '^TF_' || true; } >> "@LOG@"
+exit 0
+"#;
+
+/// Inherited `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR` never reach `tofu` (a stray
+/// `-target` filter could narrow a full destroy into a partial destroy and discard state), while
+/// `TF_VAR_*` still passes through.
+#[test]
+fn opentofu_cli_args_and_state_overrides_never_reach_tofu() {
+    let f = Fixture::new("aws-vm-fleet");
+    let bin_dir = f.root().join("fake-bin");
+    let log = f.root().join("tofu.log");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tofu = bin_dir.join("tofu");
+    std::fs::write(
+        &tofu,
+        FAKE_TOFU.replace("@LOG@", &log.display().to_string()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tofu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let run = |args: &[&str]| {
+        Command::new(assert_cmd::cargo::cargo_bin("ferrum-bastion"))
+            .arg("--stack")
+            .arg(f.stack())
+            .arg("--state-dir")
+            .arg(f.state())
+            .arg("--non-interactive")
+            .args(args)
+            .env("PATH", &path)
+            .env_remove("CI")
+            .env("TF_CLI_ARGS", "-target=aws_instance.only_one")
+            .env("TF_CLI_ARGS_plan", "-target=aws_instance.only_one")
+            .env("TF_WORKSPACE", "other")
+            .env("TF_DATA_DIR", "/tmp/other-tf")
+            .env("TF_VAR_example_passthrough", "kept")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let lock = run(&["lock"]);
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let _ = run(&[
+        "provision",
+        "--env",
+        "staging",
+        "--yes",
+        "--allow-experimental",
+    ]);
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("call ") && l.contains(" init -input=false")),
+        "tofu init was not run:\n{text}"
+    );
+    assert!(
+        text.lines().any(|l| l == "TF_VAR_example_passthrough=kept"),
+        "{text}"
+    );
+    for l in text.lines().filter(|l| !l.starts_with("call ")) {
+        assert!(
+            !l.starts_with("TF_CLI_ARGS")
+                && l != "TF_WORKSPACE=other"
+                && !l.starts_with("TF_DATA_DIR="),
+            "tofu got a forbidden TF override: {l}\n{text}"
+        );
+    }
+}

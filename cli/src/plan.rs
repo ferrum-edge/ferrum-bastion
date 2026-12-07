@@ -278,6 +278,9 @@ impl TargetCtx {
                 "ANSIBLE_CONFIG",
                 self.dir.join("ansible.cfg").display().to_string(),
             )
+            .env("ANSIBLE_NOCOLOR", "1")
+            .env("ANSIBLE_FORCE_COLOR", "0")
+            .env("ANSIBLE_STDOUT_CALLBACK", "default")
             .timeout(self.timeout)
     }
 

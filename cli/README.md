@@ -83,7 +83,8 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   `HELM_KUBECAFILE`, ...) reaches it, nor `HELM_NAMESPACE`, `HELM_DRIVER` or
   `HELM_DRIVER_SQL_CONNECTION_STRING`, because helm would follow them where the cluster identity
   and ownership checks, which read with kubectl, do not (other `HELM_*` settings, such as
-  `HELM_CACHE_HOME` or `HELM_REGISTRY_CONFIG`, still do). First a
+  `HELM_CACHE_HOME` or `HELM_REGISTRY_CONFIG`, still do; the rendered standalone `deploy.sh`
+  unsets the same Helm variables before running `helm`). First a
   read-only ownership preflight (step `preflight`): the namespace (when Bastion creates it), every
   Helm release of the target, every Secret Bastion manages, the Edge resources ConfigMap, and the
   ExternalSecrets and cert-manager Certificates of `manifests/`; any of them that exists without
@@ -114,6 +115,10 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
 - **vm**: `ansible-playbook -i inventory.yml --ssh-extra-args='-o BatchMode=yes' playbooks/site.yml`
   (see "Tools never prompt"); secrets reach Ansible only as
   `BASTION_SECRET_<NAME>` variables in its environment; verify runs `playbooks/verify.yml`.
+  `site.yml`, `verify.yml` and `remove.yml` all assert that at least one Ferrum group has a host,
+  and the CLI also requires at least one matched Ferrum host in Ansible's `PLAY RECAP` so an empty
+  external inventory cannot pass `deploy` (BST-6015), `verify` (BST-7001), or `destroy` (BST-6015,
+  which skips managed-infrastructure teardown).
   A vm target with managed infrastructure and no hosts is *blueprint-installed*: the blueprint
   creates the instances and installs Edge; Bastion provisions it and skips Ansible (BST-3073).
   The blueprint's Edge mode variable (`edge_mode` on aws-vm-fleet, `mode` on azure-vmss-fleet
@@ -387,9 +392,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   context names can reach one cluster. `deploy`, `apply` and `destroy` therefore refuse, before
   they change or remove anything (BST-5210, exit 5), when two selected targets resolve to the same
   cluster uid and namespace, or when a selected target (including an unrecorded target in
-  `destroy --target`) does and the record of another target of the environment names them. Give
-  each target its own namespace, or destroy the other target first. Where a cluster's uid cannot
-  be read (RBAC), only the context-name check of BST-3066 applies.
+  `destroy --target`) does and another target of the environment (recorded, including records
+  without a saved `clusterUid`, or with a legacy deployed render) uses that namespace on the same
+  cluster. On `destroy`, Bastion resolves missing sibling cluster uids from their kube contexts and
+  fails closed with BST-5210 when a same-namespace sibling exists and either cluster uid cannot be
+  read. Give each target its own namespace, or destroy the other target first. On `deploy`/`apply`,
+  where a cluster's uid cannot be read (RBAC), only the context-name check of BST-3066 applies.
 - A destroy for which nothing was deployed from this state directory (no deployed render of a
   selected target and no `deploy`, `apply` or `provision` in the history: another stack or
   environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
@@ -459,7 +467,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   - with local state (no remote `infrastructure.backend`) whose state file is missing (BST-6301:
     resources may still exist), before any plan;
   - with any backend, when the destroy plan deletes nothing (BST-6302: the selected state may
-    not be the one it was provisioned with, or was emptied outside Bastion), before applying it.
+    not be the one it was provisioned with, or was emptied outside Bastion), before applying it;
+  - after `tofu apply` of the destroy plan, when `tofu state list` still reports managed resources
+    or fails (BST-6303: partial destroy — local state and the deployment record are kept).
+  No `TF_CLI_ARGS`, `TF_CLI_ARGS_*`, `TF_WORKSPACE` or `TF_DATA_DIR` variable of the caller's
+  environment reaches `tofu`/`terraform` (only `TF_VAR_*` and non-targeting settings pass through),
+  preventing a stray `-target` filter from narrowing a full destroy.
 
   Without such a provision (a fresh state directory), an empty destroy plan is nothing to
   destroy. A target whose application teardown failed (a failed `helm uninstall`, Ansible

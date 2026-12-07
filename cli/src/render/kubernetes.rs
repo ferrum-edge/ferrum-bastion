@@ -1156,6 +1156,7 @@ fn deploy_script(
         .as_ref()
         .map(|k| format!(" --kubeconfig {}", sq(k)))
         .unwrap_or_default();
+    s.push_str("# Match the CLI runner: drop Helm cluster, namespace and driver overrides so helm targets the\n# same cluster, namespace and release storage as kubectl.\nunset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING\nfor _v in \"${!HELM_KUBE@}\"; do\n  unset \"$_v\"\ndone\nunset _v\n");
     s.push_str(&format!("kubectl() {{ command kubectl --context \"$CONTEXT\"{kc} \"$@\"; }}\nhelm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"));
     s.push_str("# Server-side apply only: client-side apply copies objects into an annotation.\napply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts \"$@\"; }\n");
     let owner = super::owner_selector(ctx.eff);

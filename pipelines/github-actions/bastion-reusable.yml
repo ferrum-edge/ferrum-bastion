@@ -29,6 +29,10 @@ on:
         description: Stack environment name; also the GitHub Environment name used for deploy approval.
         type: string
         required: true
+      promotes-from:
+        description: Source environment whose Bastion history artifact is restored before deploy (for environments with promotesFrom).
+        type: string
+        default: ""
       deploy:
         description: Run the approval-gated deploy job after the plan.
         type: boolean
@@ -148,8 +152,27 @@ jobs:
         with:
           name: bastion-plan-${{ inputs.environment }}
           path: approved
+      - name: Restore promotion history
+        if: ${{ inputs.promotes-from != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: bastion-history-${{ inputs.promotes-from }}
+          path: ${{ inputs.stack-dir }}/.bastion/history
       - name: Deploy the approved plan, then verify
         run: bash ci/ferrum-bastion/bastion-deploy.sh approved/plan.json
+      - name: Stage promotion history
+        run: |
+          mkdir -p "$RUNNER_TEMP/bastion-history"
+          if [ -d "$STACK_DIR/.bastion/history" ]; then
+            cp -R "$STACK_DIR/.bastion/history/." "$RUNNER_TEMP/bastion-history/"
+          fi
+      - name: Publish promotion history
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bastion-history-${{ inputs.environment }}
+          path: ${{ runner.temp }}/bastion-history
+          if-no-files-found: ignore
+          retention-days: 30
 
   deploy-cloud:
     if: ${{ inputs.deploy && inputs.cloud != 'none' }}
@@ -192,5 +215,24 @@ jobs:
         with:
           name: bastion-plan-${{ inputs.environment }}
           path: approved
+      - name: Restore promotion history
+        if: ${{ inputs.promotes-from != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: bastion-history-${{ inputs.promotes-from }}
+          path: ${{ inputs.stack-dir }}/.bastion/history
       - name: Deploy the approved plan, then verify
         run: bash ci/ferrum-bastion/bastion-deploy.sh approved/plan.json
+      - name: Stage promotion history
+        run: |
+          mkdir -p "$RUNNER_TEMP/bastion-history"
+          if [ -d "$STACK_DIR/.bastion/history" ]; then
+            cp -R "$STACK_DIR/.bastion/history/." "$RUNNER_TEMP/bastion-history/"
+          fi
+      - name: Publish promotion history
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bastion-history-${{ inputs.environment }}
+          path: ${{ runner.temp }}/bastion-history
+          if-no-files-found: ignore
+          retention-days: 30

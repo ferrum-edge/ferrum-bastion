@@ -52,6 +52,13 @@ Edge resources document), so a plan made in another checkout compares equal only
 parameters would be applied. Make the plan and the deploy on the same runner image: the Compose
 command (`docker compose` or `docker-compose`) found on the runner is part of the plan.
 
+For environments that declare `promotesFrom: staging`, the GitHub Actions, GitLab CI and Azure
+DevOps templates pass only `$STACK_DIR/.bastion/history/` (never `.bastion/secrets/`) as a workflow
+artifact from the staging deploy job to the production deploy job (`promotes-from: staging` in the
+GitHub Actions caller). In Jenkins or when running independent pipelines, share `.bastion/history/`
+(or a dedicated `--state-dir` backed by shared storage) across the staging and production deploy
+stages while keeping `.bastion/secrets/` private to each job.
+
 **The `ferrum-bastion` CLI is built in this repository and has no published release yet.** Pin a
 release once one exists and check the commands above against its `--help`.
 

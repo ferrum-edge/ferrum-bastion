@@ -114,6 +114,15 @@ stages:
                         ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
                       bash ci/ferrum-bastion/cluster-login.sh
                       bash ci/ferrum-bastion/bastion-deploy.sh "$(Pipeline.Workspace)/bastion-plan-staging/plan.json"
+                - bash: |
+                    set -euo pipefail
+                    mkdir -p "$(Build.ArtifactStagingDirectory)/bastion-history"
+                    if [ -d "$(STACK_DIR)/.bastion/history" ]; then
+                      cp -R "$(STACK_DIR)/.bastion/history/." "$(Build.ArtifactStagingDirectory)/bastion-history/"
+                    fi
+                  displayName: Stage promotion history
+                - publish: $(Build.ArtifactStagingDirectory)/bastion-history
+                  artifact: bastion-history-staging
 
   - stage: deploy_production
     displayName: Deploy production
@@ -138,6 +147,13 @@ stages:
                   fetchDepth: "1"
                 - download: current
                   artifact: bastion-plan-production
+                - download: current
+                  artifact: bastion-history-staging
+                - bash: |
+                    set -euo pipefail
+                    mkdir -p "$(STACK_DIR)/.bastion/history"
+                    cp -R "$(Pipeline.Workspace)/bastion-history-staging/." "$(STACK_DIR)/.bastion/history/"
+                  displayName: Restore promotion history
                 - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
                   displayName: Install ferrum-bastion (pinned, sha256-verified)
                   env:

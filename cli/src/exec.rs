@@ -97,6 +97,64 @@ pub const NAMESPACE_DISCOVERY: &[&str] = &[
 /// owner uids and labels. Never Secret data.
 pub const NAMESPACE_LISTING: &str = r#"jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.type}{"\t"}{.metadata.ownerReferences[*].uid}{"\t"}{.metadata.labels}{"\n"}{end}"#;
 
+/// Strip ANSI CSI escape sequences (`ESC [ ... <letter>`) so recap parsing stays reliable even if
+/// color escapes appear in Ansible output.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Count hosts that actually ran Ferrum plays in Ansible's `PLAY RECAP` output (at least one
+/// `ok=` task on a non-`localhost` host, or more than one `ok=` task on `localhost` so the
+/// single-task localhost inventory guard alone does not count). Ansible exits 0 when every play
+/// matches zero hosts (`skipping: no hosts matched`), so requiring at least one matched Ferrum
+/// host prevents an empty external inventory from passing `deploy`/`verify` or allowing `destroy`
+/// to delete backing managed infrastructure.
+pub fn ansible_recap_hosts(stdout: &str) -> usize {
+    let clean = strip_ansi(stdout);
+    let mut in_recap = false;
+    let mut hosts = 0usize;
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("PLAY RECAP") {
+            in_recap = true;
+            continue;
+        }
+        if !in_recap || trimmed.is_empty() {
+            continue;
+        }
+        let Some((host, stats)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        let ok = stats
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("ok="))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        if (host != "localhost" && ok > 0) || (host == "localhost" && ok > 1) {
+            hosts += 1;
+        }
+    }
+    hosts
+}
+
 /// Discovered types that are never listed: Events (records about other objects, which are
 /// listed themselves) and the virtual metrics API (`*.metrics.k8s.io`, read-only views of pods).
 pub fn ignored_namespace_resource(resource: &str) -> bool {
@@ -686,7 +744,13 @@ impl<'a> Executor<'a> {
                 for (k, v) in self.vm_env()? {
                     spec = spec.env(&k, v.expose());
                 }
-                self.run(&spec)?;
+                let o = self.run(&spec)?;
+                if ansible_recap_hosts(&o.stdout) == 0 {
+                    return Err(BastionError::failure(
+                        "BST-6015",
+                        "playbook site.yml exited 0 but ran on no Ferrum hosts (no matched host in PLAY RECAP)",
+                    ));
+                }
                 Ok("playbook site.yml completed".into())
             }
         };
@@ -2335,10 +2399,12 @@ impl<'a> Executor<'a> {
                 let o = self.probe(&tc.ansible(self.ctx, render::vm::VERIFY_PLAYBOOK))?;
                 check(
                     "playbook verify.yml",
-                    if o.success() {
-                        Ok("passed".into())
-                    } else {
+                    if !o.success() {
                         Err(tail(&self.redactor, &o.stdout, 5))
+                    } else if ansible_recap_hosts(&o.stdout) == 0 {
+                        Err("ansible-playbook exited 0 but ran on no Ferrum hosts (no non-localhost host in PLAY RECAP)".into())
+                    } else {
+                        Ok("passed".into())
                     },
                 );
             }
@@ -3813,6 +3879,41 @@ mod tests {
         assert_eq!(
             w[0].containers,
             vec![("pg".to_string(), "postgres@sha256:00".to_string())]
+        );
+    }
+
+    #[test]
+    fn ansible_recap_hosts_requires_matched_ferrum_host() {
+        assert_eq!(ansible_recap_hosts(""), 0);
+        assert_eq!(
+            ansible_recap_hosts("PLAY [Check] ***\nskipping: no hosts matched\nPLAY RECAP ***\n"),
+            0
+        );
+        // Only the single-task localhost inventory guard ran: zero Ferrum hosts.
+        assert_eq!(
+            ansible_recap_hosts(
+                "PLAY RECAP ***\nlocalhost : ok=1 changed=0 unreachable=0 failed=0 skipped=0\n"
+            ),
+            0
+        );
+        // A real remote host ran.
+        assert_eq!(
+            ansible_recap_hosts(
+                "PLAY RECAP ***\nlocalhost : ok=1 changed=0\ngw-1 : ok=6 changed=1 unreachable=0 failed=0\n"
+            ),
+            1
+        );
+        // ANSI color escapes in PLAY RECAP still parse accurately.
+        assert_eq!(
+            ansible_recap_hosts(
+                "PLAY RECAP ***\n\x1b[0;32mlocalhost\x1b[0m : \x1b[0;32mok=1\x1b[0m changed=0\n\x1b[0;32mgw-1\x1b[0m : \x1b[0;32mok=4\x1b[0m \x1b[0;33mchanged=1\x1b[0m\n"
+            ),
+            1
+        );
+        // A localhost-targeted Ferrum host runs more than the 1-task guard.
+        assert_eq!(
+            ansible_recap_hosts("PLAY RECAP ***\nlocalhost : ok=5 changed=1\n"),
+            1
         );
     }
 }

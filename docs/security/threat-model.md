@@ -42,7 +42,7 @@ their repositories.
 | T8 | Concurrent operators corrupt state. | Per-stack/environment lock (local lock file; Kubernetes Lease on clusters); Terraform backend locking. The Lease is taken atomically (`kubectl create`, or `kubectl replace` with the observed `resourceVersion` for an expired one), an unreadable Lease is never treated as free, a Lease of that name without this stack environment's ownership labels is never acquired, renewed or deleted, expired or not and with `--force-unlock` too (BST-5308), `deploy` and `destroy` both take it and renew it before every step (a lost Lease stops the run, BST-5002), and it is released, also after an interrupt, only when a fresh read shows the releasing run still holds it, with a DELETE whose precondition is the resourceVersion of that read (a run that took the Lease over in between keeps it). Per-environment names cannot collide across stacks (state paths `<stack>/<env>`, compose project `<stack>_<env>`, Lease `bastion.<stack>.<env>`). | CLI lock; blueprints. |
 | T9 | Supply-chain compromise of Bastion itself. | Pinned GitHub Actions by SHA; `cargo deny`; SBOM, checksums and keyless signatures on releases; least-privilege workflow permissions. | `.github/workflows/`, `deny.toml`. |
 | T10 | Over-privileged cloud identities. | Blueprints create narrowly scoped instance identities; documentation lists the operator permissions needed per blueprint; CI uses short-lived OIDC credentials. | `terraform/`, `docs/security/`. |
-| T11 | Terraform state reveals secrets, or is lost. | Provider-managed secrets (e.g. RDS-managed master password) so passwords are not in state where avoidable; encrypted remote backends required for protected environments (validation BST-3094 for managed infrastructure). Local state lives in the Bastion state directory, which CI workspaces discard: `destroy` reports `failed` (BST-6301, resources may still exist) instead of success when the state file is gone although the history records a succeeded provision that no later destroy of the target's infrastructure undid, and (any backend) when the destroy plan deletes nothing after such a provision (BST-6302). | ADR-0006, ADR-0008, blueprints, semantic validation, CLI destroy. |
+| T11 | Terraform state reveals secrets, or is lost. | Provider-managed secrets (e.g. RDS-managed master password) so passwords are not in state where avoidable; encrypted remote backends required for protected environments (validation BST-3094 for managed infrastructure). Local state lives in the Bastion state directory, which CI workspaces discard: `destroy` reports `failed` (BST-6301, resources may still exist) instead of success when the state file is gone although the history records a succeeded provision that no later destroy of the target's infrastructure undid, (any backend) when the destroy plan deletes nothing after such a provision (BST-6302), and after `tofu apply` when `tofu state list` still reports managed resources or fails (BST-6303, keeping local state and the deployment record). Inherited `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR` are stripped from child OpenTofu/Terraform subprocesses so a stray `-target` filter cannot narrow a full destroy. | ADR-0006, ADR-0008, blueprints, semantic validation, CLI runner & destroy. |
 | T12 | Unauthorized load generation against production. | Anvil load tests require explicit enablement and bounds (duration, rate, concurrency) and refuse protected environments unless explicitly allowed. | Anvil integration. |
 | T13 | Silent production cutover during migration. | Migration onboarding stops before traffic changes; cutover is a documented manual step. | Migration integration. |
 | T14 | Telemetry or data exfiltration by tooling. | Bastion sends no telemetry and contacts only the registries, release URLs and targets the operator configures. | ADR-0001. |
@@ -71,12 +71,12 @@ their repositories.
   or set `kubernetes.createNamespace: false` (Bastion then never deletes the namespace, also one
   an earlier deployment created).
 - Two Kubernetes targets of one environment whose kube contexts are two names for one cluster are
-  refused when they reach the same namespace (BST-5210) only where Bastion can read the uid of the
-  cluster's `kube-system` namespace. Without `get` on that namespace (or for a target whose record,
-  written by an older build, names no cluster), only validation's same context and namespace check
-  (BST-3066) applies: two such targets would install the same releases, and a destroy of either
-  would remove the other's. Give each target its own namespace, or grant the deploying identity
-  `get` on `kube-system`.
+  refused when they reach the same namespace (BST-5210). On `destroy`, Bastion checks every
+  same-namespace sibling with deployment evidence (even when its record has no saved `clusterUid`
+  or only a legacy deployed render exists), probes missing sibling uids from their kube contexts,
+  and fails closed with BST-5210 if either uid cannot be read. On `deploy`/`apply`, without `get`
+  on `kube-system`, only validation's same context and namespace check (BST-3066) applies: give
+  each target its own namespace, or grant the deploying identity `get` on `kube-system`.
 
 See also: [shared responsibility](shared-responsibility.md), [secrets](secrets.md),
 [hardening](hardening.md).
