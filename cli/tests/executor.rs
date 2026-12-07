@@ -3430,28 +3430,44 @@ fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
     }
 
     // Another project's container under the same name, a container of another Bastion stack
-    // environment, and a same-named volume Compose did not create: deploy is refused before
-    // `up`, destroy before `down`, and nothing is changed.
-    for (containers, volumes, why) in [
+    // environment, a same-named volume Compose did not create, and a volume or network with the
+    // exact name Compose resolves for this project but another project's label: deploy is
+    // refused before `up`, destroy before `down`, and nothing is changed.
+    for (containers, networks, volumes, why) in [
         (
             format!("{DEMO_CONTAINERS}demo_dev-web-1\tdemo_dev\t\t\t\n"),
+            DEMO_NETWORKS.to_string(),
             DEMO_VOLUMES.to_string(),
             "container demo_dev-web-1 (no Bastion ownership labels)",
         ),
         (
             "demo_dev-edge-1\tdemo_dev\tshop\tdev\tmanaged\n".to_string(),
+            DEMO_NETWORKS.to_string(),
             DEMO_VOLUMES.to_string(),
             "container demo_dev-edge-1 (labels stack=shop, environment=dev, ownership=managed)",
         ),
         (
             DEMO_CONTAINERS.to_string(),
+            DEMO_NETWORKS.to_string(),
             "demo_dev_nexus-data\t\t\t\t\n".to_string(),
             "volume demo_dev_nexus-data (no Bastion ownership labels)",
+        ),
+        (
+            DEMO_CONTAINERS.to_string(),
+            DEMO_NETWORKS.to_string(),
+            "demo_dev_postgres-data\tshop_dev\tshop\tdev\tmanaged\n".to_string(),
+            "volume demo_dev_postgres-data (Compose project shop_dev, labels stack=shop, environment=dev, ownership=managed)",
+        ),
+        (
+            DEMO_CONTAINERS.to_string(),
+            "demo_dev_bastion\tother\t\t\t\n".to_string(),
+            DEMO_VOLUMES.to_string(),
+            "network demo_dev_bastion (Compose project other, no Bastion ownership labels)",
         ),
     ] {
         let fake = FakeRunner::new();
         fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
-        compose_objects(&fake, &containers, DEMO_NETWORKS, &volumes);
+        compose_objects(&fake, &containers, &networks, &volumes);
         let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
         assert_eq!(code, 5, "{doc:#}");
         let text = doc.to_string();
@@ -3462,7 +3478,7 @@ fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
         assert_eq!(up(&fake), 0);
 
         let fake = FakeRunner::new();
-        compose_objects(&fake, &containers, DEMO_NETWORKS, &volumes);
+        compose_objects(&fake, &containers, &networks, &volumes);
         let (code, doc) = f.json(
             &fake,
             &[

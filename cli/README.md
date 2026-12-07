@@ -249,8 +249,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   `compose.projectName`). Compose selects what to remove by project name, so Bastion first lists
   the project (`docker ps --all --filter label=com.docker.compose.project=<project>`,
   `docker network ls`, `docker volume ls`; names and labels only). Networks and volumes count
-  when they carry that project label or, without any project label, are named `<project>_*`
-  (Compose would use a same-named one it did not create). If any of them lacks this stack
+  when they carry that project label, when they have no project label and are named
+  `<project>_*`, or when their name is one the rendered Compose files resolve to (`name:`, else
+  `<project>_<key>`, and `<project>_default`; external ones excluded), whatever project label
+  they carry: Compose would use a same-named one it did not create, and `down --volumes` would
+  delete it. A Compose file that cannot be read, or a network or volume `name:` that Compose
+  would interpolate, fails the check (BST-6013). If any of them lacks this stack
   environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`),
   `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
   fails or cannot be parsed (BST-6013). Deploy runs the same check right before
@@ -375,7 +379,7 @@ Rules worth knowing:
 | BST-5206 | destroy: the stack no longer names what a target was deployed to (`identity` in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
-| BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels; `up` and `down` act on the whole project, so neither is run |
+| BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |

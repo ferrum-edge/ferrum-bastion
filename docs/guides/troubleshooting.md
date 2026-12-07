@@ -349,8 +349,11 @@ release names would collide.
 `docker compose up` and `down` act on every container, network and volume of a project name, so
 Bastion runs them only when everything in the project carries its ownership labels for this
 stack and environment (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`). A
-network or volume named `<project>_*` without any Compose project label counts too: Compose
-would use it. The message names the first objects without them. Usually another deployment, or
+network or volume named `<project>_*` without any Compose project label counts too, and so does
+one whose name is exactly a name the project's Compose files resolve to (`<project>_<key>` or an
+explicit `name:`), even when it carries another Compose project's label (shown as
+`Compose project <other>` in the message): Compose would use it, and `down --volumes` would
+delete it. The message names the first objects without them. Usually another deployment, or
 a project started by hand, uses the same name (an explicit `compose.projectName`). Set
 `compose.projectName` on this target to a name nothing else uses, or, after checking what that
 project is, remove it yourself (`docker compose --project-name <project> down`). Deploy refuses
