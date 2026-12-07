@@ -66,6 +66,9 @@ All notable changes to this project are documented here. The format follows
   backups (ADR-0011), so the setting must not look effective. The `enterprise` profile no longer sets
   backup defaults; use the managed database's snapshots and Edge's admin API `GET /backup`.
 
+- Argo CD: the manifests ApplicationSet (`ferrum-manifests`) syncs automatically only outside `prod`,
+  like the releases ApplicationSet; production manifests (NetworkPolicies, ExternalSecrets) are synced
+  by an operator.
 - `ferrum-bastion --help` lists exit 4 for "not verified" and exit 130 (second interrupt).
 
 ### Fixed
