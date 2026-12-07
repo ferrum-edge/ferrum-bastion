@@ -582,6 +582,7 @@ fn edge_values(
             }
         }
     }
+    let mut pod_annotations = serde_json::Map::new();
     if (mode == "database" || mode == "cp")
         && let Some((_, db)) = eff.edge_database()
     {
@@ -589,14 +590,28 @@ fn edge_values(
         if let Some((name, key)) = edge_db_ref(eff, &lay.secrets) {
             v["database"]["existingSecret"] = json!({"name": name, "urlKey": key});
         }
+        // Stable non-secret annotation so switching database ownership (referenced <-> managed)
+        // rolls consuming pods after `ferrum-edge-db` is updated.
+        pod_annotations.insert(
+            "bastion.ferrumedge.com/db-ownership".into(),
+            json!(match db.ownership {
+                Ownership::Managed => "managed",
+                Ownership::Referenced => "referenced",
+            }),
+        );
     }
     if mode == "file" {
         v["file"] = json!({"existingConfigMap": CONFIG_MAP, "inlineConfig": ""});
         if let Some(p) = &lay.config_file {
             let data = std::fs::read(p).map_err(|e| BastionError::io(p.display(), e))?;
-            v["podAnnotations"] =
-                json!({"bastion.ferrumedge.com/config-sha256": sha256_hex(&data)});
+            pod_annotations.insert(
+                "bastion.ferrumedge.com/config-sha256".into(),
+                json!(sha256_hex(&data)),
+            );
         }
+    }
+    if !pod_annotations.is_empty() {
+        v["podAnnotations"] = Value::Object(pod_annotations);
     }
     if mode != "cp"
         && let Some(s) = frontend_tls_secret(eff)
@@ -827,6 +842,14 @@ fn nexus_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
             .map(K8sSecret::effective_name)
             .unwrap_or_else(|| "ferrum-nexus-db".into());
         v["database"]["existingSecret"] = json!(db);
+        if let Some((_, db_cfg)) = eff.nexus_database() {
+            v["podAnnotations"] = json!({
+                "bastion.ferrumedge.com/db-ownership": match db_cfg.ownership {
+                    Ownership::Managed => "managed",
+                    Ownership::Referenced => "referenced",
+                }
+            });
+        }
     }
     if let Some(s) = &n.smtp {
         v["smtp"] = json!({

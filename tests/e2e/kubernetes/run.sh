@@ -797,6 +797,30 @@ fi
 printf 'before:\n%s\nafter:\n%s\n' "$BEFORE" "$AFTER" >"$EVIDENCE/upgrade-pod-uids.txt"
 
 # ================================================================================================
+phase postgres-add-database
+# Prove bastion-postgres reconciles newly added databases on an EXISTING PGDATA PVC via its
+# startupProbe (same startup budget as PostgreSQL readiness, without dropping existing databases).
+PG_PVC_UID_BEFORE=$(k get pvc data-ferrum-postgres-0 -n "$NS" -o jsonpath='{.metadata.uid}')
+h upgrade ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
+  -f "$PROFILE/ferrum-postgres.yaml" -f "$OVERRIDES/ferrum-postgres.yaml" \
+  --set 'databases={ferrum,nexus,bastion_extra}' --wait --timeout 5m >/dev/null
+PG_PVC_UID_AFTER=$(k get pvc data-ferrum-postgres-0 -n "$NS" -o jsonpath='{.metadata.uid}')
+if [ -n "$PG_PVC_UID_BEFORE" ] && [ "$PG_PVC_UID_BEFORE" = "$PG_PVC_UID_AFTER" ]; then
+  pass postgres-existing-pvc-preserved "PVC uid=$PG_PVC_UID_AFTER"
+else
+  fail postgres-existing-pvc-preserved "before=${PG_PVC_UID_BEFORE:-?} after=${PG_PVC_UID_AFTER:-?}"
+fi
+PG_DBS=$(k exec -n "$NS" pod/ferrum-postgres-0 -c postgres -- \
+  psql -v ON_ERROR_STOP=1 -U postgres -d postgres -tAc \
+  "SELECT datname FROM pg_database WHERE datname IN ('ferrum','nexus','bastion_extra') ORDER BY datname" \
+  | tr '\n' ' ' | sed 's/ *$//')
+if [ "$PG_DBS" = "bastion_extra ferrum nexus" ]; then
+  pass postgres-reconciles-new-db-on-existing-pvc "databases=[$PG_DBS]"
+else
+  fail postgres-reconciles-new-db-on-existing-pvc "expected [bastion_extra ferrum nexus], got [${PG_DBS:-empty}]"
+fi
+
+# ================================================================================================
 phase uninstall
 k delete pod bastion-e2e-client -n "$NS" --wait=true --timeout=120s >/dev/null
 k delete namespace "$BACKEND_NS" --wait=true --timeout=180s >/dev/null

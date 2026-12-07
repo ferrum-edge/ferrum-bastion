@@ -6,8 +6,9 @@ metadata:
   labels:
     {{- include "bastion-postgres.labels" (dict "root" .) | nindent 4 }}
 data:
-  # Executed by the image entrypoint on FIRST start only (empty PGDATA). Creates each database
-  # in BASTION_DATABASES (names validated by values.schema.json) if it does not exist.
+  # Executed by the image entrypoint on first start (empty PGDATA) and by the startupProbe to
+  # reconcile newly added databases on existing volumes. Creates each database in
+  # BASTION_DATABASES (names validated by values.schema.json) if it does not exist.
   10-bastion-databases.sh: |
     #!/bin/sh
     set -eu

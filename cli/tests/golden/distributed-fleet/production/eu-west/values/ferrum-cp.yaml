@@ -45,6 +45,8 @@ networkPolicy:
   - matchLabels:
       app.kubernetes.io/instance: ferrum-dp
   enabled: true
+podAnnotations:
+  bastion.ferrumedge.com/db-ownership: referenced
 podLabels:
   bastion.ferrumedge.com/environment: production
   bastion.ferrumedge.com/ownership: managed

@@ -31,4 +31,6 @@ persistence:
   enabled: false
   size: 1Gi
   storageClass: ''
+podAnnotations:
+  bastion.ferrumedge.com/db-ownership: referenced
 publicUrl: https://portal.example.com

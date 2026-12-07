@@ -276,6 +276,10 @@ struct Cluster {
     pvc_uids: BTreeMap<String, String>,
     /// Stored `BASTION_DATABASES` env value for owned StatefulSets (`sts_name -> value`).
     statefulset_databases: BTreeMap<String, String>,
+    /// Databases present in the live PostgreSQL `pg_database` catalog of `pod/ferrum-postgres-0`.
+    pg_catalog_databases: std::collections::BTreeSet<String>,
+    /// When true, `kubectl exec pod/ferrum-postgres-0 ... psql` fails.
+    pg_catalog_exec_fail: bool,
     /// Remaining simulated transient `kubectl get <kind> <name>` failures (`(kind, name) -> count`).
     fail_next_get: BTreeMap<(String, String), usize>,
     lease: Option<Value>,
@@ -634,6 +638,26 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         }
     });
     fake.ok(&["kubectl", "api-resources"], DISCOVERY);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "exec", "pod/ferrum-postgres-0"], move |spec| {
+        let c = c.lock().unwrap();
+        if c.pg_catalog_exec_fail {
+            return CommandOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "psql: error: connection to server failed".into(),
+                timed_out: false,
+                duration_ms: 0,
+            };
+        }
+        let argv = spec.argv();
+        let sql = argv.last().map(String::as_str).unwrap_or("");
+        let found = c
+            .pg_catalog_databases
+            .iter()
+            .any(|db| sql.contains(&format!("'{db}'")));
+        CommandOutput::ok(if found { "1\n" } else { "" })
+    });
     // `kubectl label secret <name> k=v... --resource-version <rv>`: adds the labels when the
     // Secret is still at `rv` (every stored Secret is at SECRET_RV), never overwriting a value.
     let c = cluster.clone();
@@ -8685,9 +8709,12 @@ fn infra_destroy_apply_is_journaled_immediately_and_bound_to_infra_identity() {
         "switching reconstructed S3 backend key must NOT reuse another key's infra-destroy-apply: {doc:#}"
     );
 
-    // Switch back to the original S3 backend key (and remove the reconstructed wrong-key render)
-    // -> retry against the same backend succeeds!
-    std::fs::remove_dir_all(&deployed).unwrap();
+    // Switch back to the original S3 backend key; failed destroy must not have polluted deployed/
+    // with a wrong-key synthesized render -> retry against the same backend succeeds!
+    assert!(
+        !deployed.exists(),
+        "failed destroy must not leave a synthesized render inside deployed/"
+    );
     edit_stack(
         &f,
         "                key: ferrum/shop/staging/other-key.tfstate\n",
@@ -12007,6 +12034,9 @@ spec:
             .insert(("statefulset".into(), "ferrum-postgres".into()), OWNED.into());
         c.statefulset_databases
             .insert("ferrum-postgres".into(), "ferrum".into());
+        c.objects
+            .insert(("pod".into(), "ferrum-postgres-0".into()), OWNED.into());
+        c.pg_catalog_databases.insert("ferrum".into());
         CommandOutput::ok("deployed")
     });
     let (code, doc) = f.json(&fake_edge, &["deploy", "--env", "staging"]);
@@ -12877,6 +12907,15 @@ fn switching_edge_from_referenced_to_managed_pg_reconciles_url_without_stealing_
             .map(String::as_str),
         Some("false")
     );
+    let edge_values_ref = std::fs::read_to_string(
+        f.state()
+            .join("deployed/shop/staging/eu-west/values/ferrum-edge.yaml"),
+    )
+    .unwrap();
+    assert!(
+        edge_values_ref.contains("bastion.ferrumedge.com/db-ownership: referenced"),
+        "referenced deploy must annotate Edge pod template with db-ownership=referenced:\n{edge_values_ref}"
+    );
 
     // Switch Edge to managed PostgreSQL, re-lock, and deploy.
     edit_stack(
@@ -12916,6 +12955,535 @@ fn switching_edge_from_referenced_to_managed_pg_reconciles_url_without_stealing_
             .and_then(|m| m.get(ferrum_bastion::exec::MANAGED_DB_URL_ANNOTATION))
             .map(String::as_str),
         Some("true")
+    );
+    let edge_values_managed = std::fs::read_to_string(
+        f.state()
+            .join("deployed/shop/staging/eu-west/values/ferrum-edge.yaml"),
+    )
+    .unwrap();
+    assert!(
+        edge_values_managed.contains("bastion.ferrumedge.com/db-ownership: managed"),
+        "switching to managed PG must flip Edge pod annotation to db-ownership=managed so pods roll:\n{edge_values_managed}"
+    );
+}
+
+/// Round-20 Sol F1: A failed `destroy --delete-data` must NOT leave a synthesized SQLite render in
+/// `deployed/` where a retry would read it as deployment history and delete a preserved Nexus key
+/// Secret and fingerprint-only marker for a surviving external database.
+#[test]
+fn retrying_destroy_never_treats_synthesized_sqlite_render_as_deployment_history() {
+    let f = k8s_fixture();
+    let db_file = f.dir.join("ext-nexus-db.txt");
+    std::fs::write(
+        &db_file,
+        "postgres://nexus:pw@ext-pg.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {file: ext-nexus-db.txt}\n",
+    );
+    f.lock();
+
+    // Initial deployment establishes state-directory history, then simulate an older Bastion
+    // tearing down Nexus backed by referenced PostgreSQL while leaving the generated key Secret
+    // and fingerprint-only marker (no `storage` field) and removing the record and render dir.
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let deployed = f.state().join("deployed/shop/staging/eu-west");
+    if deployed.exists() {
+        std::fs::remove_dir_all(&deployed).unwrap();
+    }
+    let rec_file = ferrum_bastion::state::StateDir::new(f.state())
+        .deployment_record_file("shop", "staging", "eu-west");
+    if rec_file.exists() {
+        std::fs::remove_file(&rec_file).unwrap();
+    }
+    {
+        let mut c = cluster.lock().unwrap();
+        c.cm_data.insert(
+            "ferrum-nexus-key-marker".into(),
+            json!({"fingerprint": "fp-existing-referenced-key"}),
+        );
+    }
+
+    // Edit stack to Nexus SQLite WITHOUT deploying.
+    edit_stack(
+        &f,
+        "          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {file: ext-nexus-db.txt}\n",
+        "          nexus:\n            engine: sqlite\n            ownership: managed\n",
+    );
+    f.lock();
+
+    // Attempt 1: transient `helm list` failure before marker backfill.
+    let fake_fail = k8s_fake_on(&cluster);
+    fake_fail.on_fn(&["helm", "list"], |_| CommandOutput {
+        status: Some(1),
+        stdout: String::new(),
+        stderr: "Error: Kubernetes cluster unreachable".into(),
+        timed_out: false,
+        duration_ms: 0,
+    });
+    let (code, doc) = f.json(
+        &fake_fail,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        !f.state().join("deployed/shop/staging/eu-west").exists(),
+        "failed destroy must not write a synthesized render into deployed/"
+    );
+
+    // Attempt 2: retry after Helm recovers. Bastion must STILL treat storage as unknown-legacy
+    // (NOT sqlite inferred from attempt 1), keeping `ferrum-nexus-credentials` and upgrading the
+    // marker with `storage: "unknown-legacy"`.
+    let fake_retry = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fake_retry,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "retry must preserve ferrum-nexus-credentials for unknown-storage marker"
+    );
+    assert!(
+        c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "retry must preserve ferrum-nexus-key-marker"
+    );
+    assert_eq!(
+        c.cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("unknown-legacy"),
+        "retry must upgrade storage-less marker with unknown-legacy, never sqlite"
+    );
+    assert_eq!(
+        c.cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("fingerprint"))
+            .and_then(Value::as_str),
+        Some("fp-existing-referenced-key"),
+        "existing marker fingerprint must be preserved"
+    );
+}
+
+/// Round-20 Opus F1: An Edge-only redeploy against a restored PostgreSQL PVC (new UID) must NOT
+/// overwrite `postgres_pvc_uid` with the restored PVC's UID; it clears `postgres_pvc_uid` so a
+/// subsequent Nexus enablement fails closed with BST-6113.
+#[test]
+fn edge_only_redeploy_never_certifies_restored_pg_pvc_for_nexus_key_init() {
+    let f = k8s_fixture();
+    let edge_only = r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: acme
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      mode: database
+      database: edge
+      backendAllowIps: public
+  databases:
+    edge:
+      engine: postgres
+      ownership: managed
+  secrets:
+    postgresPassword: {generate: {}}
+  environments:
+    - name: staging
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes:
+            context: staging-eu-west
+            namespace: ferrum
+            serviceType: ClusterIP
+"#;
+    std::fs::write(f.stack(), edge_only).unwrap();
+    f.lock();
+
+    let cluster = Shared::default();
+    let fake_edge = k8s_fake_on(&cluster);
+    let c_hook = cluster.clone();
+    fake_edge.on_fn(&["helm", "upgrade", "--install", "ferrum-postgres"], move |_| {
+        let mut c = c_hook.lock().unwrap();
+        c.objects.insert(
+            ("pvc".into(), "data-ferrum-postgres-0".into()),
+            r#"{"app.kubernetes.io/instance":"ferrum-postgres","bastion.ferrumedge.com/stack":"shop","bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed"}"#.into(),
+        );
+        c.pvc_uids
+            .insert("data-ferrum-postgres-0".into(), "uid-pg-pvc-original".into());
+        c.objects
+            .insert(("statefulset".into(), "ferrum-postgres".into()), OWNED.into());
+        c.statefulset_databases
+            .insert("ferrum-postgres".into(), "ferrum".into());
+        c.objects
+            .insert(("pod".into(), "ferrum-postgres-0".into()), OWNED.into());
+        c.pg_catalog_databases.insert("ferrum".into());
+        CommandOutput::ok("deployed")
+    });
+    let (code, doc) = f.json(&fake_edge, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Simulate Velero restore of the PostgreSQL claim with a new UID (ownership labels preserved).
+    cluster.lock().unwrap().pvc_uids.insert(
+        "data-ferrum-postgres-0".into(),
+        "uid-pg-pvc-velero-restored".into(),
+    );
+
+    // Edge-only reconciliation runs against the restored PVC. It must clear `postgres_pvc_uid`
+    // rather than certifying `uid-pg-pvc-velero-restored`.
+    let fake_reconcile = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake_reconcile, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let rec = ferrum_bastion::state::DeploymentRecord::load(
+        &ferrum_bastion::state::StateDir::new(f.state()),
+        "shop",
+        "staging",
+        "eu-west",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        rec.kubernetes
+            .as_ref()
+            .and_then(|k| k.postgres_pvc_uid.as_deref()),
+        None,
+        "Edge-only redeploy on a restored PVC must clear postgres_pvc_uid, never certify the new UID"
+    );
+
+    // Enabling Nexus later must now fail closed with BST-6113.
+    let with_nexus = r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: acme
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      mode: database
+      database: edge
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  databases:
+    edge:
+      engine: postgres
+      ownership: managed
+    nexus:
+      engine: postgres
+      ownership: managed
+  secrets:
+    postgresPassword: {generate: {}}
+    nexusSecretKey: {generate: {}}
+  environments:
+    - name: staging
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes:
+            context: staging-eu-west
+            namespace: ferrum
+            serviceType: ClusterIP
+"#;
+    std::fs::write(f.stack(), with_nexus).unwrap();
+    f.lock();
+    let fake_add = k8s_fake_on(&cluster);
+    fake_add.on_fn(&["helm", "list"], |spec| {
+        let argv = spec.argv();
+        let filter = after(&argv, "--filter", 1);
+        let mut matched = Vec::new();
+        for rel in ["ferrum-postgres", "ferrum-edge"] {
+            if filter.is_empty() || filter.contains(rel) {
+                matched.push(json!({"name": rel}));
+            }
+        }
+        CommandOutput::ok(&Value::Array(matched).to_string())
+    });
+    let (code, doc) = f.json(&fake_add, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "restored PVC must trip BST-6113 when Nexus is enabled: {doc:#}"
+    );
+}
+
+/// Round-20 Sol F2: Even when PVC UID and StatefulSet `BASTION_DATABASES` match an Edge-only
+/// deployment, enabling Nexus must affirmatively query the running PostgreSQL catalog and refuse
+/// with BST-6113 when the `nexus` database already exists OR when the catalog query fails.
+#[test]
+fn enabling_nexus_fails_closed_when_pg_catalog_contains_nexus_or_query_fails() {
+    let f = k8s_fixture();
+    let edge_only = r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: acme
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      mode: database
+      database: edge
+      backendAllowIps: public
+  databases:
+    edge:
+      engine: postgres
+      ownership: managed
+  secrets:
+    postgresPassword: {generate: {}}
+  environments:
+    - name: staging
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes:
+            context: staging-eu-west
+            namespace: ferrum
+            serviceType: ClusterIP
+"#;
+    std::fs::write(f.stack(), edge_only).unwrap();
+    f.lock();
+
+    let cluster = Shared::default();
+    let fake_edge = k8s_fake_on(&cluster);
+    let c_hook = cluster.clone();
+    fake_edge.on_fn(&["helm", "upgrade", "--install", "ferrum-postgres"], move |_| {
+        let mut c = c_hook.lock().unwrap();
+        c.objects.insert(
+            ("pvc".into(), "data-ferrum-postgres-0".into()),
+            r#"{"app.kubernetes.io/instance":"ferrum-postgres","bastion.ferrumedge.com/stack":"shop","bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed"}"#.into(),
+        );
+        c.pvc_uids
+            .insert("data-ferrum-postgres-0".into(), "uid-pg-pvc-original".into());
+        c.objects
+            .insert(("statefulset".into(), "ferrum-postgres".into()), OWNED.into());
+        c.statefulset_databases
+            .insert("ferrum-postgres".into(), "ferrum".into());
+        c.objects
+            .insert(("pod".into(), "ferrum-postgres-0".into()), OWNED.into());
+        c.pg_catalog_databases.insert("ferrum".into());
+        CommandOutput::ok("deployed")
+    });
+    let (code, doc) = f.json(&fake_edge, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let with_nexus = r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: acme
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      mode: database
+      database: edge
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  databases:
+    edge:
+      engine: postgres
+      ownership: managed
+    nexus:
+      engine: postgres
+      ownership: managed
+  secrets:
+    postgresPassword: {generate: {}}
+    nexusSecretKey: {generate: {}}
+  environments:
+    - name: staging
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes:
+            context: staging-eu-west
+            namespace: ferrum
+            serviceType: ClusterIP
+"#;
+    std::fs::write(f.stack(), with_nexus).unwrap();
+    f.lock();
+
+    let helm_list_mock = |spec: &ferrum_bastion::runner::CommandSpec| {
+        let argv = spec.argv();
+        let filter = after(&argv, "--filter", 1);
+        let mut matched = Vec::new();
+        for rel in ["ferrum-postgres", "ferrum-edge"] {
+            if filter.is_empty() || filter.contains(rel) {
+                matched.push(json!({"name": rel}));
+            }
+        }
+        CommandOutput::ok(&Value::Array(matched).to_string())
+    };
+
+    // Case A: `nexus` database already exists inside the live PostgreSQL catalog.
+    cluster
+        .lock()
+        .unwrap()
+        .pg_catalog_databases
+        .insert("nexus".into());
+    let fake_has_db = k8s_fake_on(&cluster);
+    fake_has_db.on_fn(&["helm", "list"], helm_list_mock);
+    let (code, doc) = f.json(&fake_has_db, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "existing nexus database in pg_database must trip BST-6113: {doc:#}"
+    );
+
+    // Case B: `nexus` not in catalog, but `psql` query fails -> must still fail closed with BST-6113.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.pg_catalog_databases.remove("nexus");
+        c.pg_catalog_exec_fail = true;
+    }
+    let fake_exec_fail = k8s_fake_on(&cluster);
+    fake_exec_fail.on_fn(&["helm", "list"], helm_list_mock);
+    let (code, doc) = f.json(&fake_exec_fail, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "failed pg_database query must fail closed with BST-6113: {doc:#}"
+    );
+}
+
+/// Round-20 Sol F3: A foreign (unowned) replacement `ferrum-nexus-credentials` Secret must NOT
+/// suppress legacy Nexus key protection or marker backfill while an owned `ferrum-nexus` Helm
+/// release is still installed.
+#[test]
+fn foreign_replacement_nexus_credentials_with_owned_release_keeps_legacy_key_protection() {
+    let f = k8s_fixture();
+    let key_file = f.dir.join("ext-nexus-key.txt");
+    std::fs::write(&key_file, "external-nexus-key-at-least-32-bytes-long\n").unwrap();
+    let db_file = f.dir.join("ext-nexus-db.txt");
+    std::fs::write(
+        &db_file,
+        "postgres://nexus:pw@ext-pg.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {file: ext-nexus-db.txt}\n",
+    );
+    f.lock();
+
+    // Deploy initial generated-key Nexus backed by referenced PostgreSQL, then simulate a
+    // pre-marker legacy cluster where the marker is absent and `ferrum-nexus-credentials` was
+    // restored without ownership labels (FOREIGN), while the owned `ferrum-nexus` release remains.
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .remove(&("configmap".into(), "ferrum-nexus-key-marker".into()));
+        c.cm_data.remove("ferrum-nexus-key-marker");
+        c.objects.insert(
+            ("secret".into(), "ferrum-nexus-credentials".into()),
+            r#"{"app.kubernetes.io/managed-by":"manual-restore"}"#.into(),
+        );
+    }
+    // Strip generated-key fingerprint from DeploymentRecord to simulate a pre-tracking legacy
+    // record.
+    let state = ferrum_bastion::state::StateDir::new(f.state());
+    let mut rec =
+        ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap();
+    if let Some(k) = rec.kubernetes.as_mut() {
+        k.secret_fingerprints.clear();
+    }
+    rec.save(&state).unwrap();
+
+    // Edit stack to a file-backed external key reference WITHOUT deploying the edit, then run
+    // `destroy --delete-data`.
+    edit_stack(
+        &f,
+        "          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {file: ext-nexus-db.txt}\n",
+        "          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {file: ext-nexus-db.txt}\n        secrets:\n          nexusSecretKey: {file: ext-nexus-key.txt}\n",
+    );
+    f.lock();
+
+    let fake_destroy = k8s_fake_on(&cluster);
+    fake_destroy.on_fn(&["helm", "list"], |spec| {
+        let argv = spec.argv();
+        let filter = after(&argv, "--filter", 1);
+        let mut matched = Vec::new();
+        for rel in [
+            "ferrum-postgres",
+            "ferrum-edge",
+            "ferrum-foundry",
+            "ferrum-nexus",
+        ] {
+            if filter.is_empty() || filter.contains(rel) {
+                matched.push(json!({"name": rel}));
+            }
+        }
+        CommandOutput::ok(&Value::Array(matched).to_string())
+    });
+    let (code, doc) = f.json(
+        &fake_destroy,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "destroy with owned ferrum-nexus release and foreign credentials Secret MUST backfill ferrum-nexus-key-marker"
+    );
+    assert_eq!(
+        c.cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("referenced"),
+        "backfilled marker must record referenced storage"
     );
 }
 

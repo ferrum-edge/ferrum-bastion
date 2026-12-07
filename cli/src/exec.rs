@@ -928,9 +928,16 @@ impl<'a> Executor<'a> {
                     BastionError::failure("BST-6010", format!("unknown release {name}"))
                 })?;
                 self.check_release_owner(tc, l, name)?;
+                let pre_upgrade_pvc_absent = if rel.product == "postgres" {
+                    matches!(
+                        self.live_owner(tc, "pvc", "data-ferrum-postgres-0"),
+                        Ok(LiveOwner::Absent)
+                    )
+                } else {
+                    false
+                };
                 self.run(&tc.helm_upgrade(rel))?;
                 if rel.product == "postgres"
-                    && let Ok(Some(pvc_uid)) = self.owned_pvc_uid(tc, "data-ferrum-postgres-0")
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -939,8 +946,31 @@ impl<'a> Executor<'a> {
                     )?
                     && let Some(k) = rec.kubernetes.as_mut()
                 {
-                    k.postgres_pvc_uid = Some(pvc_uid);
-                    rec.save(self.ctx.state)?;
+                    let live_uid = self
+                        .owned_pvc_uid(tc, "data-ferrum-postgres-0")
+                        .ok()
+                        .flatten();
+                    // Only certify `postgres_pvc_uid` when this run actually created
+                    // `data-ferrum-postgres-0` (absent before the Helm upgrade) and no different
+                    // UID was previously recorded. If an existing claim has a different UID (e.g.
+                    // a restored snapshot claim) or no UID was recorded before, clear/keep `None`
+                    // so first-time Nexus key initialization fails closed.
+                    let next_uid = if pre_upgrade_pvc_absent {
+                        match (&k.postgres_pvc_uid, &live_uid) {
+                            (None, Some(uid)) => Some(uid.clone()),
+                            (Some(prev), Some(uid)) if prev == uid => Some(uid.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        match (&k.postgres_pvc_uid, &live_uid) {
+                            (Some(prev), Some(uid)) if prev == uid => Some(uid.clone()),
+                            _ => None,
+                        }
+                    };
+                    if k.postgres_pvc_uid != next_uid {
+                        k.postgres_pvc_uid = next_uid;
+                        rec.save(self.ctx.state)?;
+                    }
                 }
                 Ok(format!("release {name} deployed"))
             }
@@ -2717,7 +2747,8 @@ impl<'a> Executor<'a> {
                         && live_uid.as_deref() == Some(expected_uid)
                         && live_dbs.as_ref().is_some_and(|dbs| {
                             !dbs.is_empty() && !dbs.iter().any(|d| d == "nexus")
-                        });
+                        })
+                        && self.owned_postgres_has_database(tc, "nexus")? == Some(false);
                     if verified_pre_nexus_pg {
                         return Ok(false);
                     }
@@ -2786,6 +2817,53 @@ impl<'a> Executor<'a> {
         }
         let dbs: Vec<String> = out.stdout.split_whitespace().map(str::to_string).collect();
         Ok((!dbs.is_empty()).then_some(dbs))
+    }
+
+    /// Affirmatively query the running owned PostgreSQL pod (`pod/ferrum-postgres-0`) catalog
+    /// (`pg_database`) for `db`. Returns:
+    /// - `Ok(Some(false))` ONLY when `pod/ferrum-postgres-0` is owned by this stack environment
+    ///   and `psql` exits 0 with empty output (affirmatively confirming `db` does not exist);
+    /// - `Ok(Some(true))` when `psql` returns non-empty output (the database exists);
+    /// - `Ok(None)` when the pod is absent/foreign, `db` is invalid, or the query fails (callers
+    ///   fail closed).
+    fn owned_postgres_has_database(&self, tc: &TargetCtx, db: &str) -> Result<Option<bool>> {
+        if db.is_empty()
+            || !db
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Ok(None);
+        }
+        if !matches!(
+            self.live_owner(tc, "pod", "ferrum-postgres-0")?,
+            LiveOwner::Ours
+        ) {
+            return Ok(None);
+        }
+        let sql = format!("SELECT 1 FROM pg_database WHERE datname = '{db}'");
+        let spec = tc.kubectl(&[
+            "exec",
+            "pod/ferrum-postgres-0",
+            "-c",
+            "postgres",
+            "--",
+            "psql",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "--username",
+            "postgres",
+            "--dbname",
+            "postgres",
+            "-tAc",
+            &sql,
+        ]);
+        let Ok(out) = self.probe(&spec) else {
+            return Ok(None);
+        };
+        if out.timed_out || !out.success() {
+            return Ok(None);
+        }
+        Ok(Some(!out.stdout.trim().is_empty()))
     }
 
     /// Cluster-side prior-use check for managed PostgreSQL when `ferrum-postgres-credentials` is

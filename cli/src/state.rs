@@ -517,9 +517,9 @@ pub struct KubernetesRecord {
     /// protection for an earlier backend.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nexus_storages: BTreeSet<String>,
-    /// Kubernetes `.metadata.uid` of `PVC/data-ferrum-postgres-0` observed after managed
-    /// PostgreSQL deployed, so first-time Nexus enablement only trusts an unmodified live claim
-    /// created by this deployment rather than a restored snapshot PVC.
+    /// Kubernetes `.metadata.uid` of `PVC/data-ferrum-postgres-0` recorded only when this
+    /// deployment created the claim (absent before the `ferrum-postgres` upgrade), never replaced
+    /// on a pre-existing or restored claim, and cleared if a live claim's UID differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres_pvc_uid: Option<String>,
 }

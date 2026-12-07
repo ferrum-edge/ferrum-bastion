@@ -753,7 +753,11 @@ fn render_deployed(s: &Session, p: &Prepared, mode: Mode) -> Result<(PathBuf, Ve
         if !acts_on(mode, t) {
             continue;
         }
-        let d = render::write_target_scoped(&root.join(&t.name), &ctx, t, mode.render_scope())?;
+        let dir = root.join(&t.name);
+        let d = render::write_target_scoped(&dir, &ctx, t, mode.render_scope())?;
+        if mode.render_scope() != render::RenderScope::Infra {
+            render::clear_destroy_synthesized(&dir);
+        }
         diags.extend(d);
     }
     Ok((root, diags))
@@ -2801,7 +2805,7 @@ fn cmd_destroy(
         .iter()
         .any(|t| t.kind == TargetType::Compose);
     let compose = s.compose_cmd(&p.eff, any_compose)?;
-    let tcs = s.target_ctxs(&p, &root, &compose)?;
+    let mut tcs = s.target_ctxs(&p, &root, &compose)?;
     let resolver = Resolver::new(
         s.runner,
         s.redactor.clone(),
@@ -2818,14 +2822,26 @@ fn cmd_destroy(
     validate_retire_vm_hosts(&ex, &tcs, retire_vm_host, true)?;
     validate_accept_vm_host_ids(&selected_targets, accept_vm_host_id)?;
     // A selected target without a rendered directory (never deployed from this state
-    // directory, or its directory is gone) is rendered from the current stack, and so is one
-    // whose render a later, failed deployment wrote for other names than its deployment record
-    // (the stack names the recorded ones: checked above). A partial render (provision-only or
-    // deploy-only) gets only the missing half rendered, preserving any deployed application
-    // files (such as a VM target's deployed inventory.yml). Otherwise the directory is what was
-    // deployed, and is kept as it is.
+    // directory, or its directory is gone) is staged OUTSIDE `deployed/` in a throwaway per-run
+    // directory that is removed on exit, so a failed destroy never leaves a synthesized render
+    // behind to be mistaken for prior deployment history on retry. When a directory already exists
+    // in `deployed/` and needs an application render synthesized (stale or infra-only), persist
+    // `DESTROY_SYNTHESIZED_MARKER` BEFORE writing any application files so retries also refuse to
+    // read it as deployment history.
+    struct DestroyStageGuard(PathBuf);
+    impl Drop for DestroyStageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+    let destroy_stage =
+        DestroyStageGuard(p.state.root.join("tmp").join(format!("destroy-{run_id}")));
     let mut rendered_here: Vec<String> = Vec::new();
-    for t in s.selected(&p.eff) {
+    for tc in &mut tcs {
+        let t = &tc.target;
         let dir = root.join(&t.name);
         let rec = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?;
         let infra_only = is_infra_only(rec.as_ref(), &dir);
@@ -2835,16 +2851,26 @@ fn cmd_destroy(
                 .is_none_or(|id| identity_differs(&id, &render::identity(&p.eff, t)));
         if !dir.is_dir() {
             rendered_here.push(t.name.clone());
+            let staged = destroy_stage.0.join(&t.name);
             if infra_only {
-                render::write_target_scoped(&dir, &ctx, t, render::RenderScope::Infra)?;
+                render::write_target_scoped(&staged, &ctx, t, render::RenderScope::Infra)?;
             } else {
-                render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
+                render::write_target_dir(&staged, &render::render_target(&ctx, t)?)?;
             }
+            tc.dir = staged;
         } else if stale {
+            rendered_here.push(t.name.clone());
+            render::mark_destroy_synthesized(&dir)?;
             render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
         } else {
-            if !infra_only && !render::has_application_render(&dir) {
+            if render::is_destroy_synthesized(&dir) {
                 rendered_here.push(t.name.clone());
+            }
+            if !infra_only && !render::has_application_render(&dir) {
+                if !rendered_here.iter().any(|n| n == &t.name) {
+                    rendered_here.push(t.name.clone());
+                }
+                render::mark_destroy_synthesized(&dir)?;
                 render::write_target_scoped(&dir, &ctx, t, render::RenderScope::App)?;
             }
             if t.managed_infra().is_some() && !render::has_infra_render(&dir) {
@@ -2943,7 +2969,10 @@ fn cmd_destroy(
                 kept_k8s_secrets.get(name),
             )?;
         }
-        remove_deployed_render(&tc.dir)?;
+        remove_deployed_render(&root.join(name))?;
+        if tc.dir != root.join(name) {
+            remove_deployed_render(&tc.dir)?;
+        }
     }
     if failed == 0 && s.g().targets.is_empty() {
         let _ = std::fs::remove_dir_all(&root);
@@ -4713,8 +4742,8 @@ fn destroy_kubernetes_locked(
     // always governs preservation. Even when absent (e.g. a pre-marker legacy Nexus deployment),
     // an external key reference in the current stack may disable key protection ONLY when live
     // owned `ferrum-nexus-credentials` confirms `bastion.ferrumedge.com/nexus-key-source=external`,
-    // or is foreign/absent without any live owned legacy Nexus objects (`ferrum-nexus` release or
-    // `ferrum-nexus-db` Secret).
+    // OR when `ferrum-nexus-credentials` is foreign/absent AND neither an owned `ferrum-nexus`
+    // Helm release nor an owned `ferrum-nexus-db` Secret establishes prior Nexus use.
     let nexus_confirmed_external_key =
         if nexus_explicitly_external_key && !nexus_deployed_generated_key && nexus_was_deployed {
             match ex.live_owner(tc, "secret", "ferrum-nexus-credentials") {
@@ -4735,8 +4764,7 @@ fn destroy_kubernetes_locked(
                         return false;
                     }
                 },
-                Ok(exec::LiveOwner::Foreign(_)) => true,
-                Ok(exec::LiveOwner::Absent) => {
+                Ok(exec::LiveOwner::Foreign(_)) | Ok(exec::LiveOwner::Absent) => {
                     if owned_nexus_release {
                         false
                     } else {

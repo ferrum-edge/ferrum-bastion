@@ -489,10 +489,7 @@ pub fn write_target_scoped(
         return Ok(Vec::new());
     }
     let old_manifest: Option<Value> = if dir.exists() {
-        let non_empty = std::fs::read_dir(dir)
-            .map_err(|e| BastionError::io(dir.display(), e))?
-            .next()
-            .is_some();
+        let non_empty = has_non_marker_entries(dir)?;
         match std::fs::read_to_string(dir.join(MANIFEST_FILE))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -687,15 +684,47 @@ pub fn previous_files(dir: &Path) -> Option<Vec<String>> {
     Some(files)
 }
 
+/// Marker file written before `destroy` synthesizes an application render into an existing target
+/// directory so retries never mistake a destroy-synthesized render for prior deployment history.
+pub const DESTROY_SYNTHESIZED_MARKER: &str = ".bastion-destroy-synthesized";
+
+/// Whether `dir` carries a destroy-synthesized render marker.
+pub fn is_destroy_synthesized(dir: &Path) -> bool {
+    dir.join(DESTROY_SYNTHESIZED_MARKER).is_file()
+}
+
+/// Persist [`DESTROY_SYNTHESIZED_MARKER`] in `dir` before writing destroy-only render files.
+pub fn mark_destroy_synthesized(dir: &Path) -> Result<()> {
+    create_dir_mode(dir, 0o755)?;
+    write_atomic(
+        &dir.join(DESTROY_SYNTHESIZED_MARKER),
+        b"destroy-synthesized\n",
+        Some(0o644),
+    )
+}
+
+/// Remove [`DESTROY_SYNTHESIZED_MARKER`] from `dir` when a real deploy writes an application
+/// render.
+pub fn clear_destroy_synthesized(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(DESTROY_SYNTHESIZED_MARKER));
+}
+
+fn has_non_marker_entries(dir: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(dir).map_err(|e| BastionError::io(dir.display(), e))? {
+        let entry = entry.map_err(|e| BastionError::io(dir.display(), e))?;
+        if entry.file_name() != DESTROY_SYNTHESIZED_MARKER {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Write a target render into `dir`. Files of a previous Bastion render (listed in its
 /// `bastion.render.json`) are replaced; other files (Terraform state, `.terraform/`) are
 /// kept. A non-empty directory without `bastion.render.json` is never touched.
 pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
     if dir.exists() {
-        let non_empty = std::fs::read_dir(dir)
-            .map_err(|e| BastionError::io(dir.display(), e))?
-            .next()
-            .is_some();
+        let non_empty = has_non_marker_entries(dir)?;
         match previous_files(dir) {
             Some(old) => {
                 for f in old {
