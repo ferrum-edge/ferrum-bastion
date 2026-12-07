@@ -747,6 +747,7 @@ fn cmd_deploy(
 ) -> Result<Report> {
     let p = s.prepare(flags.lock.update_lock, true)?;
     policy_gates(s, &p, flags, mode)?;
+    check_deploy_identity(s, &p, mode)?;
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack().to_string(), ctx.env().to_string());
     p.state.ensure()?;
@@ -1048,6 +1049,55 @@ fn kubernetes_record(ex: &Executor, tc: &TargetCtx) -> Result<Option<state::Kube
             })
             .collect(),
     }))
+}
+
+/// Before a deployment changes anything: a target whose last successful deployment runs under
+/// other names than the stack now gives (Compose project, kube context or namespace, inventory
+/// file; or, when infrastructure is provisioned, its provider or blueprint) is refused
+/// (BST-5207). Deploying it would start a second deployment beside the first, and the record
+/// would then name only the new one: the first would keep running with nothing that tracks it,
+/// and no destroy would reach it. Only the parts the mode changes are compared, and only a part
+/// the record holds.
+fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
+    let ctx = p.ctx();
+    let (stack, env) = (ctx.stack(), ctx.env());
+    for t in s.selected(&p.eff) {
+        let Some(record) = state::DeploymentRecord::load(&p.state, stack, env, &t.name)? else {
+            continue;
+        };
+        let current = render::identity(&p.eff, t);
+        let app = |id: &Value| application_identity(id);
+        let infra = |id: &Value| id.get("infrastructure").cloned();
+        let app_moved = mode != Mode::Provision
+            && app(&record.identity)
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+            && app(&record.identity) != app(&current);
+        let infra_moved = mode != Mode::Deploy
+            && infra(&record.identity).is_some()
+            && infra(&record.identity) != infra(&current);
+        if app_moved || infra_moved {
+            return Err(BastionError::policy(
+                "BST-5207",
+                format!(
+                    "target {} runs at {} (run {}), but the stack now names {}: {} would start a second deployment and leave the first running with nothing that tracks it; nothing was changed",
+                    t.name,
+                    show_identity(&record.identity),
+                    record.run_id,
+                    show_identity(&current),
+                    mode.name()
+                ),
+            )
+            .with_hint(format!(
+                "destroy the target first with the stack as it was deployed, then {} the new names; if that deployment no longer exists, remove {}",
+                mode.name(),
+                p.state
+                    .deployment_record_file(stack, env, &t.name)
+                    .display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// An identity without its infrastructure part.

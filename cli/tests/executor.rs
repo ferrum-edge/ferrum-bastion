@@ -3911,8 +3911,16 @@ fn a_failed_deployment_keeps_the_record_of_what_runs() {
     );
     let deployed_run = doc["runId"].clone();
 
-    // Another project name, and a deployment that fails at `up`: the render of the attempt
-    // names the new project, the record still the old one.
+    // A deployment that fails at `up` keeps the record of the one before.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(&["docker", "up"], 1, "boom");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert_eq!(record(&f)["runId"], deployed_run);
+
+    // Another project name: deploy refuses before touching anything, since the new project
+    // would run beside the recorded one and the record would forget it.
     edit_stack(
         &f,
         "          compose:\n",
@@ -3920,13 +3928,19 @@ fn a_failed_deployment_keeps_the_record_of_what_runs() {
     );
     f.lock();
     let fake = FakeRunner::new();
-    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
-    fake.fail(&["docker", "up"], 1, "boom");
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
-    assert_ne!(code, 0, "{doc:#}");
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5207")
+            && text.contains("runs at composeProject=demo_dev")
+            && text.contains("composeProject=demo-next"),
+        "{doc:#}"
+    );
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
     assert_eq!(
         deployed_identity(&f, "demo", "dev", "local"),
-        json!({"composeProject": "demo-next"})
+        json!({"composeProject": "demo_dev"})
     );
     assert_eq!(record(&f)["runId"], deployed_run);
     assert_eq!(
