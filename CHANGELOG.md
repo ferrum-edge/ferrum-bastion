@@ -342,3 +342,14 @@ All notable changes to this project are documented here. The format follows
 - `docker compose` gets no `COMPOSE_*` variable from the caller's environment, so an exported
   `COMPOSE_FILE` or `COMPOSE_PROFILES` can no longer make Compose load files the BST-5307 ownership
   check never read.
+- The rendered Kubernetes `deploy.sh` sets the stack's kube context (and every other stack value)
+  as a shell-quoted literal; a context holding shell syntax was expanded as the default of
+  `${KUBE_CONTEXT:-…}`.
+- The rendered `deploy.sh` refuses an existing Helm release without this stack environment's
+  ownership labels (BST-5302, checked before anything changes and again before each upgrade) and an
+  existing resources ConfigMap without them (BST-5304), and creates the ConfigMap create-only with
+  the labels before updating it.
+- `provision` and `apply` read their saved plan (`tofu show -json`) and refuse, before `tofu apply`,
+  a state that another stack, environment or target owns (BST-5204), or a non-empty state of
+  unknown ownership that the plan would change (BST-5205), such as a second stack file pointed at
+  the same state key.
