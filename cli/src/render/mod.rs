@@ -289,6 +289,48 @@ pub fn render_target(ctx: &Context, t: &Target) -> Result<TargetRender> {
     })
 }
 
+/// What `destroy` acts on for a target, recorded as `identity` in `bastion.render.json` so a
+/// later destroy can tell whether the stack still names what was deployed: the Compose project;
+/// the kube context and namespace; a VM inventory file given in the stack; the provider and
+/// blueprint of managed infrastructure.
+pub fn identity(eff: &Effective, t: &Target) -> Value {
+    let mut id = Map::new();
+    match t.kind {
+        TargetType::Compose => {
+            id.insert(
+                "composeProject".into(),
+                json!(compose::project_name(eff, t)),
+            );
+        }
+        TargetType::Kubernetes => {
+            if let Some(k) = &t.kubernetes {
+                id.insert("context".into(), json!(k.context));
+                id.insert("namespace".into(), json!(k.namespace));
+            }
+        }
+        TargetType::Vm => {
+            if let Some(f) = t.vm.as_ref().and_then(|v| v.inventory_file.as_ref()) {
+                id.insert("inventoryFile".into(), json!(f));
+            }
+        }
+    }
+    if let Some(i) = t.managed_infra() {
+        id.insert(
+            "infrastructure".into(),
+            json!({"provider": i.provider, "blueprint": i.blueprint}),
+        );
+    }
+    Value::Object(id)
+}
+
+/// The `identity` recorded in the `bastion.render.json` of a rendered target directory; `None`
+/// when there is no readable manifest or it records none (written by an older build).
+pub fn recorded_identity(dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get("identity").filter(|i| i.is_object()).cloned()
+}
+
 fn manifest(ctx: &Context, t: &Target, files: &[RenderedFile]) -> Value {
     let mut sums = Map::new();
     for f in files {
@@ -307,6 +349,7 @@ fn manifest(ctx: &Context, t: &Target, files: &[RenderedFile]) -> Value {
         "suite": ctx.eff.suite,
         "profile": ctx.eff.profile,
         "lockDigest": ctx.lock.digest(),
+        "identity": identity(ctx.eff, t),
         "generator": {"name": "ferrum-bastion", "version": BASTION_VERSION},
         "generated": files.iter().filter(|f| f.generated).map(|f| f.path.clone()).collect::<Vec<_>>(),
         "files": Value::Object(sums),

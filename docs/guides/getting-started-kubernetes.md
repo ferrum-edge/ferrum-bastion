@@ -164,9 +164,11 @@ ferrum-bastion status --env staging
 The plan for `staging` has these steps, in order:
 
 0. `preflight`: read-only. Before anything changes, the namespace, every Helm release, every
-   Secret Bastion manages and (in file mode) the resources ConfigMap are checked for Bastion's
-   ownership labels; the first object that exists without them stops the run (BST-5301 to
-   BST-5304, below);
+   Secret Bastion manages, (in file mode) the resources ConfigMap and the ExternalSecrets and
+   Certificates of `manifests/` are checked for Bastion's ownership labels; the first object that
+   exists without them stops the run (BST-5301 to BST-5305, below). So does a Secret an
+   ExternalSecret or Certificate would write that its controller did not write for Bastion's
+   object (BST-5306);
 1. `namespace`: server-side apply of `manifests/namespace.yaml` (skipped with
    `createNamespace: false`). A namespace that already exists without Bastion's ownership labels
    for this stack and environment is refused (BST-5301); set `createNamespace: false` to deploy
@@ -366,7 +368,8 @@ ferrum-bastion destroy --env staging --confirm staging
 ferrum-bastion destroy --env staging --confirm staging --delete-data
 ```
 
-Without `--delete-data`, `destroy` uninstalls the Helm releases in reverse order and deletes the
+Without `--delete-data`, `destroy` uninstalls the Helm releases in reverse order and deletes
+Bastion's ExternalSecrets and Certificates with the Secrets their controllers wrote for them, the
 Bastion-managed Secrets (including generated TLS), the file-mode ConfigMap and the Lease.
 PersistentVolumeClaims are kept. `--delete-data` also deletes the PVCs of `ferrum-postgres` and
 `ferrum-nexus`, and the namespace if Bastion created it. Referenced Secrets and databases are never

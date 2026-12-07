@@ -427,23 +427,38 @@ pub fn promotion_gaps(
 }
 
 /// Whether the history of an environment records a succeeded infrastructure apply of `target`
-/// (a `provision` or `apply` run whose `<target>/infra-apply` step succeeded).
+/// (a `provision` or `apply` run whose `<target>/infra-apply` step succeeded) that no later
+/// succeeded `destroy` of that target undid. A destroy that was partial or failed undoes
+/// nothing: whether it removed this target's infrastructure is not recorded.
 pub fn infra_applied(state: &StateDir, stack: &str, env: &str, target: &str) -> Result<bool> {
     let step = format!("{target}/infra-apply");
-    Ok(read_history(state, stack, env)?.iter().any(|e| {
-        matches!(
-            e.get("command").and_then(Value::as_str),
+    for e in read_history(state, stack, env)?.iter().rev() {
+        let str_of = |k: &str| e.get(k).and_then(Value::as_str);
+        match str_of("command") {
+            Some("destroy")
+                if str_of("status") == Some("succeeded")
+                    && e.get("targets")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target))) =>
+            {
+                return Ok(false);
+            }
             Some("provision") | Some("apply")
-        ) && e
-            .get("steps")
-            .and_then(Value::as_array)
-            .is_some_and(|steps| {
-                steps.iter().any(|s| {
-                    s.get("id").and_then(Value::as_str) == Some(step.as_str())
-                        && s.get("status").and_then(Value::as_str) == Some("succeeded")
-                })
-            })
-    }))
+                if e.get("steps")
+                    .and_then(Value::as_array)
+                    .is_some_and(|steps| {
+                        steps.iter().any(|s| {
+                            s.get("id").and_then(Value::as_str) == Some(step.as_str())
+                                && s.get("status").and_then(Value::as_str) == Some("succeeded")
+                        })
+                    }) =>
+            {
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 pub fn history_entry(run: &RunRecord, targets: &[String]) -> Value {
@@ -466,6 +481,46 @@ pub fn history_entry(run: &RunRecord, targets: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infra_applied_follows_the_last_provision_or_destroy_of_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let entry = |command: &str, status: &str, targets: &[&str], steps: &[(&str, &str)]| {
+            json!({"command": command, "status": status, "targets": targets,
+                   "steps": steps.iter().map(|(id, st)| json!({"id": id, "status": st})).collect::<Vec<_>>()})
+        };
+        let applied = || infra_applied(&state, "shop", "staging", "eu").unwrap();
+        let add = |e: Value| append_history(&state, "shop", "staging", &e).unwrap();
+        assert!(!applied());
+        add(entry(
+            "provision",
+            "failed",
+            &["eu"],
+            &[("eu/infra-apply", "failed")],
+        ));
+        assert!(!applied());
+        add(entry(
+            "provision",
+            "succeeded",
+            &["eu"],
+            &[("eu/infra-apply", "succeeded")],
+        ));
+        assert!(applied());
+        // A partial destroy, or one of another target, undoes nothing of `eu`.
+        add(entry("destroy", "partial", &["eu"], &[]));
+        add(entry("destroy", "succeeded", &["us"], &[]));
+        assert!(applied());
+        add(entry("destroy", "succeeded", &["eu", "us"], &[]));
+        assert!(!applied());
+        add(entry(
+            "apply",
+            "succeeded",
+            &["eu"],
+            &[("eu/infra-apply", "succeeded")],
+        ));
+        assert!(applied());
+    }
 
     #[test]
     fn deploy_lock_is_exclusive_and_released() {

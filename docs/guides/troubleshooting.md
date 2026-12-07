@@ -237,7 +237,9 @@ record behind, the next run prints `recovered the deployment lock left by run ..
 Kubernetes targets also take a `coordination.k8s.io` Lease in the target namespace, so two
 machines cannot deploy or destroy the same environment at once. `deploy` and `destroy` renew it
 before every step and stop if another run has taken it (`Lease ... lost`). Each run deletes its
-Lease when it finishes, whether it succeeded, failed or was interrupted once with Ctrl-C. A Lease
+Lease when it finishes, whether it succeeded, failed or was interrupted once with Ctrl-C, and only
+if the Lease has not changed since the run last read it (`kubectl delete --raw` with a
+resourceVersion precondition): a Lease another run took over in the meantime stays. A Lease
 is left behind when the process was killed (for example with SIGKILL) and after a second Ctrl-C,
 which kills the running tool and exits with status 130 at once.
 
@@ -313,7 +315,9 @@ fleet behind an internal load balancer), the target is reported as not verified 
 BST-7002 means the state directory holds no deployment of this stack and environment. `verify`
 and `drift` compare with the last deployment recorded there, as do `status`, `diff` and
 `destroy`, so run them with the same `--state-dir` (default `.bastion/` next to the stack file)
-as the deploy.
+as the deploy. `destroy` fails with it (and removes nothing) when there is neither a deployed
+render of a selected target nor a deployment in the history, instead of reporting a success
+that left the real deployment running; a renamed stack or environment has its own state.
 
 ## Kubernetes ownership
 
@@ -327,6 +331,8 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5302 | a Helm release with the same name | uninstall or rename that release, or deploy to another namespace. Adopting existing releases is not implemented |
 | BST-5303 | a Secret with the same name | remove or rename that Secret, or deploy to another namespace |
 | BST-5304 | the file-mode resources ConfigMap `ferrum-edge-resources` | remove or rename that ConfigMap (GitForgeOps or another tool may manage it), or deploy to another namespace |
+| BST-5305 | an ExternalSecret or cert-manager Certificate of `manifests/` with the same name | remove or rename that object, or deploy to another namespace |
+| BST-5306 | a Secret with the name a rendered ExternalSecret (`spec.target.name`) or Certificate (`spec.secretName`) writes, which that controller did not write for Bastion's object (no owner reference to that ExternalSecret, no `cert-manager.io/certificate-name` annotation naming that Certificate); the External Secrets Operator or cert-manager would overwrite it | remove or rename that Secret, or deploy to another namespace. If it was written for Bastion's ExternalSecret and that ExternalSecret was just deleted, wait for the garbage collector and deploy again |
 
 The `preflight` step runs these checks before anything is changed. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
@@ -335,6 +341,20 @@ deleting the namespace would delete them.
 
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
+
+## Docker Compose ownership
+
+### `Compose project <project> holds objects not created by Bastion` (BST-5307)
+
+`docker compose up` and `down` act on every container, network and volume of a project name, so
+Bastion runs them only when everything in the project carries its ownership labels for this
+stack and environment (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`). A
+network or volume named `<project>_*` without any Compose project label counts too: Compose
+would use it. The message names the first objects without them. Usually another deployment, or
+a project started by hand, uses the same name (an explicit `compose.projectName`). Set
+`compose.projectName` on this target to a name nothing else uses, or, after checking what that
+project is, remove it yourself (`docker compose --project-name <project> down`). Deploy refuses
+with exit 5; destroy removes nothing for that target and reports it `failed`.
 
 ## Destroy
 
@@ -362,6 +382,40 @@ or prefix: a staging stack pointed at production's state key is the case this gu
 BST-5205 means the state has no ownership output and no deleted resource carries ownership
 tags; inspect it with `tofu state list` in the target's working directory before removing
 anything by hand.
+
+### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
+
+`destroy` removes what the stack names now: the Compose project, the kube context and
+namespace, the VM inventory file, the infrastructure blueprint. Every deployment records those
+values as `identity` in the deployed render (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
+When the stack names something else, a destroy would look in the wrong place, find nothing,
+and report success while the deployment keeps running, so it refuses before it asks for
+confirmation. Restore the values the message shows as deployed (or check out the stack as it
+was deployed), run `destroy`, then change them. The same code refuses a deployed render that
+records no identity (written by an older build: deploy again with this version first), and a
+destroy of the whole environment while the deployed render holds a target the stack no longer
+has (destroy that target with the stack as it was, pass `--target` for the others, or remove its
+directory if that deployment is gone).
+
+### `namespace <ns>: left in place, its remaining objects could not be listed`
+
+Before `destroy --delete-data` deletes a namespace Bastion created, it lists every object in it,
+of every namespaced resource type the API server reports (`kubectl api-resources --verbs=list
+--namespaced`), and keeps the namespace when any object lacks the stack environment's labels. If
+the discovery or one of those listings fails, it cannot know what the namespace holds, so it keeps
+the namespace and reports the target `failed` (exit 4); everything else of the target was already
+removed. Common causes:
+
+- the deploying identity may not `list` some resource type in that namespace (custom resources
+  included): grant `list` on all of them in that namespace, or delete the namespace yourself after
+  checking it;
+- an aggregated API is registered but does not answer (`unable to retrieve the complete list of
+  server APIs`): fix or remove that APIService (`kubectl get apiservices`), then run destroy
+  again.
+
+Objects whose owner was just deleted (ReplicaSets, Pods, ControllerRevisions, EndpointSlices and
+Endpoints of Bastion's own workloads) are left to the garbage collector for up to 30 seconds; if
+one is still there after that, it is named and the namespace is kept. Run destroy again.
 
 ## Protected environments (exit 5)
 

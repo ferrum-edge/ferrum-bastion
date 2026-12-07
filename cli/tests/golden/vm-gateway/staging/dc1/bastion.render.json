@@ -10,6 +10,7 @@
     "name": "ferrum-bastion",
     "version": "0.1.0"
   },
+  "identity": {},
   "kind": "RenderManifest",
   "lockDigest": "<LOCK_DIGEST>",
   "profile": "gateway",

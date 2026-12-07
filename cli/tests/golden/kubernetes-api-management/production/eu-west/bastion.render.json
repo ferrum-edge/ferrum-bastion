@@ -13,6 +13,10 @@
     "name": "ferrum-bastion",
     "version": "0.1.0"
   },
+  "identity": {
+    "context": "prod-eu-west",
+    "namespace": "ferrum"
+  },
   "kind": "RenderManifest",
   "lockDigest": "<LOCK_DIGEST>",
   "profile": "api-management",

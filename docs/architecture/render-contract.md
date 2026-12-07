@@ -15,7 +15,9 @@ Change this document in the same pull request as any change to an interface it d
 ```
 rendered/<stack>/<environment>/<target>/
   bastion.render.json        # metadata: stack, environment, target, suite, lock digest,
-                             # generator version, and sha256 of every file written
+                             # identity (what destroy acts on: compose project, kube context
+                             # and namespace, VM inventory file, infrastructure provider and
+                             # blueprint), generator version, and sha256 of every file written
   README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
   <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
   <parameter files>          # generated, listed per target type below
@@ -102,12 +104,16 @@ Ownership (section 7) on Kubernetes:
 - Secrets, the file-mode ConfigMap and the coordination Lease `bastion.<stack>.<environment>`
   carry the labels; a same-named Secret or ConfigMap without them is never overwritten or adopted.
 - The CLI's first step for a Kubernetes target, `preflight`, is read-only: it checks the namespace,
-  every release, every managed Secret and the ConfigMap for the labels before anything changes
-  (BST-5301 to BST-5304). The Lease is renewed before every later step.
+  every release, every managed Secret, the ConfigMap and the ExternalSecrets and Certificates of
+  `manifests/` for the labels before anything changes (BST-5301 to BST-5305), and refuses a
+  Secret one of those would write that its controller did not write for Bastion's object
+  (BST-5306). The objects of `manifests/` are then created or updated one by one with the same
+  checks, never applied blindly. The Lease is renewed before every later step.
 - `destroy` takes the Lease, then removes only releases returned by
   `helm list --selector <ownership labels>` that belong to the layout (nothing at all when that
   listing fails), PVCs only of such `ferrum-postgres`/`ferrum-nexus` releases, and other objects
-  (Secrets, ConfigMap, namespace) by name after reading their labels. A namespace is deleted
+  (the ExternalSecrets and Certificates of `manifests/` with the Secrets their controllers wrote
+  for them, Secrets, ConfigMap, namespace) by name after reading their labels. A namespace is deleted
   (`--delete-data`) only when nothing without the labels remains in it.
 
 ### 3.1 `ferrum-gateway` (upstream) keys the CLI sets
@@ -329,7 +335,8 @@ resources document for every target type.
 
 State: a protected environment with managed infrastructure needs a remote `backend` (s3, azurerm
 or gcs; BST-3094). With local state, `destroy` refuses to report success when the state file is
-missing although the history records a succeeded provision (BST-6301). The CLI consumes one
+missing although the history records a succeeded provision that no later succeeded destroy of
+the target undid (BST-6301). The CLI consumes one
 blueprint output, `gateway_endpoints` (list of `{name, address, port, protocol}`), for `verify`
 probes and the proxy URL. The blueprints also emit `database_url_secret_ref` (provider-native
 secret reference, never the value) and `ansible_inventory` (map of group -> host list) for VM

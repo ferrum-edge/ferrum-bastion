@@ -1620,6 +1620,7 @@ fn cmd_destroy(
             "pass --delete-data to destroy the blueprint, or --target to destroy only other targets",
         ));
     }
+    check_destroy_identity(s, &p)?;
     let what = format!(
         "destroy the Bastion-managed deployment of {stack}/{env} ({}){}",
         s.selected(&p.eff)
@@ -1634,12 +1635,19 @@ fn cmd_destroy(
         }
     );
     deploy::confirm_env(&env, confirm, s.interactive, s.prompt, &what, "BST-5202")?;
+    check_something_deployed(s, &p)?;
     p.state.ensure()?;
     let run_id = state::new_run_id()?;
     let _dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, "destroy"))?;
     let root = p.state.deployed_dir(&stack, &env);
-    if !root.is_dir() {
-        render_deployed(s, &p)?;
+    // A selected target without a rendered directory (never deployed from this state
+    // directory, or its directory is gone) is rendered from the current stack; a directory
+    // that exists is what was deployed, and is kept as it is.
+    for t in s.selected(&p.eff) {
+        let dir = root.join(&t.name);
+        if !dir.is_dir() {
+            render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
+        }
     }
     let any_compose = s
         .selected(&p.eff)
@@ -1698,6 +1706,134 @@ fn cmd_destroy(
     ))
 }
 
+/// `key=value` pairs of a recorded or current target identity.
+fn show_identity(v: &Value) -> String {
+    match v.as_object() {
+        Some(m) if !m.is_empty() => m
+            .iter()
+            .map(|(k, x)| match x.as_str() {
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={x}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "nothing recorded".into(),
+    }
+}
+
+/// Before a destroy asks for confirmation or removes anything: it acts on what the stack names
+/// now, so each selected target with a deployed render must have been deployed with the same
+/// identity (the Compose project, kube context and namespace, ...), and a destroy of the whole
+/// environment must not leave out a target the stack no longer has (its render would be
+/// removed and its deployment left running). Both are BST-5206. Otherwise a destroy would
+/// report success while the real deployment keeps running.
+fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
+    let ctx = p.ctx();
+    let (stack, env) = (ctx.stack(), ctx.env());
+    let root = p.state.deployed_dir(stack, env);
+    let selected = s.selected(&p.eff);
+    let restore = "restore those values in the stack (or check out the stack as it was deployed), run destroy, then change them; if that deployment no longer exists, remove its directory under the deployed render";
+    for t in &selected {
+        let dir = root.join(&t.name);
+        if !dir.is_dir() {
+            continue;
+        }
+        let current = render::identity(&p.eff, t);
+        match render::recorded_identity(&dir) {
+            Some(r) if r == current => {}
+            Some(r) => {
+                return Err(BastionError::policy(
+                    "BST-5206",
+                    format!(
+                        "target {} was deployed to {} but the stack now names {}: destroy would act on the new names and leave that deployment running; nothing was removed",
+                        t.name,
+                        show_identity(&r),
+                        show_identity(&current)
+                    ),
+                )
+                .with_hint(format!("{restore} ({})", dir.display())));
+            }
+            None => {
+                return Err(BastionError::policy(
+                    "BST-5206",
+                    format!(
+                        "the deployed render of target {} ({}) does not record what it was deployed to; nothing was removed",
+                        t.name,
+                        dir.join(render::MANIFEST_FILE).display()
+                    ),
+                )
+                .with_hint(
+                    "it was written by an older ferrum-bastion or by hand: deploy the environment again with this version, which records it, then destroy",
+                ));
+            }
+        }
+    }
+    if s.g().targets.is_empty() && root.is_dir() {
+        let names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
+        let mut gone: Vec<String> = std::fs::read_dir(&root)
+            .map_err(|e| BastionError::io(root.display(), e))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join(render::MANIFEST_FILE).is_file())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !names.contains(&n.as_str()))
+            .collect();
+        gone.sort();
+        if !gone.is_empty() {
+            return Err(BastionError::policy(
+                "BST-5206",
+                format!(
+                    "{stack}/{env} has a deployed render of {} that the stack no longer has: destroying the environment would remove that render and leave the deployment running; nothing was removed",
+                    gone.join(", ")
+                ),
+            )
+            .with_hint(format!(
+                "destroy them first with the stack as it was deployed, or pass --target for the targets the stack still has; if they no longer exist, remove their directories under {}",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Something must have been deployed from this state directory for a destroy to report
+/// anything but failure: a deployed render of a selected target, or a deployment (`deploy`,
+/// `apply` or `provision`, succeeded or partial) in the history (BST-7002, nothing removed).
+fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
+    let ctx = p.ctx();
+    let (stack, env) = (ctx.stack(), ctx.env());
+    let root = p.state.deployed_dir(stack, env);
+    let selected = s.selected(&p.eff);
+    if !selected.iter().any(|t| root.join(&t.name).is_dir()) {
+        let deployed = state::read_history(&p.state, stack, env)?.iter().any(|e| {
+            matches!(
+                e.get("command").and_then(Value::as_str),
+                Some("deploy") | Some("apply") | Some("provision")
+            ) && matches!(
+                e.get("status").and_then(Value::as_str),
+                Some("succeeded") | Some("partial")
+            )
+        });
+        if !deployed {
+            return Err(BastionError::failure(
+                "BST-7002",
+                format!(
+                    "nothing has been deployed for {stack}/{env} from this state directory ({} holds no deployed render of {}, and the history records no deployment): nothing was removed",
+                    root.display(),
+                    selected
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .with_hint(
+                "if it was deployed under another stack or environment name, or with another --state-dir, destroy it with those",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Destroy actions of one run (`status`: done, failed or skipped).
 struct Actions<'a> {
     ex: &'a Executor<'a>,
@@ -1752,7 +1888,15 @@ pub fn destroy_targets(
                 if delete_data {
                     args.push("--volumes");
                 }
-                a.run(&t.name, &tc.compose_cmd(&args));
+                let down = tc.compose_cmd(&args);
+                // `down` acts on the whole project: never on one that holds objects of another
+                // owner (BST-5307).
+                match ex.compose_ownership(tc) {
+                    Ok(_) => {
+                        a.run(&t.name, &down);
+                    }
+                    Err(e) => a.act(&t.name, format!("{} (not run)", down.display()), Err(e)),
+                }
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {
@@ -1866,8 +2010,9 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
 }
 
 /// Kubernetes destroy: only objects that carry this stack environment's ownership labels
-/// (Helm releases listed by `--selector`, Secrets, the ConfigMap and a namespace Bastion
-/// created) are removed; anything else is reported `skipped` and left in place. The destroy
+/// (Helm releases listed by `--selector`, the ExternalSecrets and Certificates of `manifests/`
+/// with the Secrets their controllers wrote for them, Secrets, the ConfigMap and a namespace
+/// Bastion created) are removed; anything else is reported `skipped` and left in place. The destroy
 /// holds the coordination Lease like a deployment (BST-5002 when another run holds it), renews
 /// it before each change and releases it at the end (a deleted namespace takes it along).
 fn destroy_kubernetes(
@@ -1984,7 +2129,19 @@ fn destroy_kubernetes_locked(
                     "--timeout",
                     &format!("{}s", tc.timeout.as_secs()),
                 ]);
-                a.run(name, &spec);
+                // A release that is still installed (or partly) keeps using its claims,
+                // Secrets and ConfigMap: removing them now would break its running pods.
+                if !a.run(name, &spec) {
+                    a.skip(
+                        name,
+                        "remaining removals of this target".into(),
+                        format!(
+                            "not attempted: helm uninstall {} failed, so its PersistentVolumeClaims, Secrets, ConfigMap and namespace are left in place; fix the cause and run destroy again",
+                            r.name
+                        ),
+                    );
+                    return false;
+                }
             } else if present.contains(&r.name) {
                 a.skip(
                     name,
@@ -2021,6 +2178,9 @@ fn destroy_kubernetes_locked(
                 &tc.kubectl(&["delete", "pvc", "--ignore-not-found", "-l", &selector]),
             );
         }
+    }
+    if !destroy_rendered_objects(a, tc, &l.namespace, &mut kept) {
+        return false;
     }
     let mut objects: Vec<(&str, String)> = exec::managed_secret_names(l)
         .into_iter()
@@ -2065,6 +2225,118 @@ fn destroy_kubernetes_locked(
         return destroy_namespace(a, tc, &l.namespace, &kept);
     }
     false
+}
+
+/// Remove the ExternalSecrets and Certificates of the rendered `manifests/` (what a deployment
+/// of the target directory applied) before the other Secrets, so their controllers stop
+/// writing: each only when it carries this stack environment's ownership labels, then the
+/// Secret its controller wrote for it (read before the object goes; an ExternalSecret's also
+/// goes by garbage collection, cert-manager leaves a Certificate's behind). Anything else is
+/// reported `skipped` and added to `kept`. Returns false when the Lease was lost.
+fn destroy_rendered_objects(
+    a: &mut Actions,
+    tc: &TargetCtx,
+    ns: &str,
+    kept: &mut Vec<String>,
+) -> bool {
+    let ex = a.ex;
+    let name = tc.target.name.as_str();
+    let objects = match ex
+        .deployed_manifests(tc)
+        .and_then(|files| ex.rendered_objects(tc, &files))
+    {
+        Ok(o) => o,
+        Err(e) => {
+            a.act(
+                name,
+                "ExternalSecrets and Certificates of manifests/: nothing of them was removed"
+                    .into(),
+                Err(e),
+            );
+            kept.push("the objects of manifests/ (unreadable)".into());
+            return true;
+        }
+    };
+    for o in &objects {
+        let what = o.display(ns);
+        let owner = match ex.live_owner(tc, &o.resource, &o.name) {
+            Ok(x) => x,
+            Err(e) => {
+                a.act(name, format!("{what} (ownership)"), Err(e));
+                kept.push(format!("{what} (ownership unreadable)"));
+                continue;
+            }
+        };
+        if let exec::LiveOwner::Foreign(d) = &owner {
+            a.skip(
+                name,
+                what.clone(),
+                format!("not created by Bastion for this stack environment ({d}): left in place"),
+            );
+            kept.push(what);
+            continue;
+        }
+        let ours = owner == exec::LiveOwner::Ours;
+        // Who wrote its Secret, read while the object still exists.
+        let origin = match &o.produces {
+            None => None,
+            Some(s) => match ex.secret_origin(tc, s) {
+                Ok(x) => Some((s.as_str(), x)),
+                Err(e) => {
+                    a.act(name, format!("Secret {ns}/{s} (origin)"), Err(e));
+                    kept.push(format!("secret {s} (origin unreadable)"));
+                    None
+                }
+            },
+        };
+        if ours {
+            if !renew_lease(a, tc) {
+                return false;
+            }
+            // A failed delete leaves the object, and the Secret it keeps writing, in place.
+            if !a.run(
+                name,
+                &tc.kubectl(&["delete", &o.resource, &o.name, "--ignore-not-found"]),
+            ) {
+                continue;
+            }
+        }
+        let Some((secret, origin)) = origin else {
+            continue;
+        };
+        let written = origin.written_for(o);
+        let delete = match origin {
+            exec::SecretOrigin::Absent => false,
+            exec::SecretOrigin::Ours => true,
+            _ if ours && written => true,
+            // Owned by an ExternalSecret that is gone: the garbage collector removes it.
+            _ if written && o.kind == "ExternalSecret" => false,
+            _ => {
+                a.skip(
+                    name,
+                    format!("Secret {secret}"),
+                    if written {
+                        format!("issued for {what}, which no longer exists, so who wrote it cannot be verified: left in place")
+                    } else {
+                        format!("neither created by Bastion for this stack environment nor written for {what}: left in place")
+                    },
+                );
+                kept.push(format!("secret {secret}"));
+                false
+            }
+        };
+        if !delete {
+            continue;
+        }
+        if !renew_lease(a, tc) {
+            return false;
+        }
+        a.run(
+            name,
+            &tc.kubectl(&["delete", "secret", secret, "--ignore-not-found"]),
+        );
+    }
+    true
 }
 
 /// At most `n` entries of `items`, then how many more.

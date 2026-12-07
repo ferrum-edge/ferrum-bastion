@@ -71,9 +71,10 @@ Also set:
 
 - Name `kubernetes.context` and `kubernetes.namespace` explicitly (BST-3060); Bastion never uses the
   current context.
-- Bastion refuses to take over a namespace, Helm release, Secret or resources ConfigMap that lacks
-  this stack environment's ownership labels (BST-5301 to BST-5304), and checks all of them before it
-  changes anything. Deploy each stack environment into its own namespace.
+- Bastion refuses to take over a namespace, Helm release, Secret, resources ConfigMap, ExternalSecret
+  or Certificate that lacks this stack environment's ownership labels (BST-5301 to BST-5305), or to
+  hand a controller a Secret it did not write for Bastion's object (BST-5306), and checks all of
+  them before it changes anything. Deploy each stack environment into its own namespace.
 - The rendered NetworkPolicies admit Edge's admin port only from Foundry, Nexus and data-plane pods
   (BST-4107). Foundry and Nexus accept traffic only from pods labelled
   `bastion.ferrumedge.com/<release>-client: "true"`: label your ingress controller, nothing else.

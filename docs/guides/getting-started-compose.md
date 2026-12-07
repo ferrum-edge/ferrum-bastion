@@ -127,7 +127,10 @@ For this target `deploy`:
    into `.bastion/secrets/demo/dev/`;
 2. writes the rendered bundle into `.bastion/deployed/` (the copy that `diff`, `drift`, `status`
    and `destroy` work from);
-3. runs `docker compose ... up -d --wait --remove-orphans` with the project name `demo_dev`;
+3. checks that every container, network and volume of the project `demo_dev` carries Bastion's
+   ownership labels for `demo`/`dev` (anything else in the project refuses the run, BST-5307,
+   because `up` would recreate or adopt it), then runs
+   `docker compose ... up -d --wait --remove-orphans` with that project name;
 4. checks `compose ps` health and runs `ferrum-edge health` inside the Edge container.
 
 The first run pulls the Edge, Foundry and PostgreSQL images by digest. A failed run prints a
@@ -318,8 +321,9 @@ ferrum-bastion destroy --env dev --confirm dev --delete-data   # also the volume
   non-interactive run (no terminal, or `CI` set) refuses with BST-5202, exit 5, and removes nothing.
 - `destroy` runs `docker compose --project-name demo_dev down --remove-orphans` (with
   `--delete-data`, also `--volumes`) for the Bastion project `<stack>_<env>` (or
-  `compose.projectName`). Compose removes what belongs to that project name; Bastion does not check
-  its own labels there, so keep other containers out of the project.
+  `compose.projectName`). Compose removes everything of that project name, so Bastion runs `down`
+  only when every container, network and volume of the project carries its ownership labels for
+  this stack and environment; otherwise nothing is removed and the destroy fails with BST-5307.
 - The CLI e2e (scenario 5) checked that `--delete-data` leaves no container, volume or network of
   the project behind.
 - `.bastion/secrets/demo/dev/` stays. If you kept the volumes, keep the secret store as well: the

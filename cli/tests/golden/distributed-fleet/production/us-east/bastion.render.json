@@ -13,6 +13,10 @@
     "name": "ferrum-bastion",
     "version": "0.1.0"
   },
+  "identity": {
+    "context": "prod-us-east-1",
+    "namespace": "ferrum-edge"
+  },
   "kind": "RenderManifest",
   "lockDigest": "<LOCK_DIGEST>",
   "profile": "distributed",
