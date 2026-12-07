@@ -117,6 +117,7 @@ pub fn execute(
                 finished_at: None,
                 message: None,
                 code: None,
+                identity: None,
                 exit: None,
             }),
         }

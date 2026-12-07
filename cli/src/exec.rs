@@ -117,6 +117,57 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Parse `ansible-inventory --list` JSON and return every hostname belonging to any Ferrum group
+/// (`ferrum_edge`, `ferrum_cp`, `ferrum_dp`, `ferrum_foundry`, `ferrum_nexus`), following nested
+/// `children` groups.
+pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
+    const FERRUM_GROUPS: &[&str] = &[
+        "ferrum_edge",
+        "ferrum_cp",
+        "ferrum_dp",
+        "ferrum_foundry",
+        "ferrum_nexus",
+    ];
+    let root: serde_json::Map<String, Value> =
+        serde_json::from_str(stdout.trim()).map_err(|e| {
+            BastionError::failure(
+                "BST-6015",
+                format!("ansible-inventory --list returned invalid JSON: {e}"),
+            )
+        })?;
+    fn collect(
+        root: &serde_json::Map<String, Value>,
+        group: &str,
+        seen: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        if !seen.insert(group.to_string()) {
+            return;
+        }
+        let Some(obj) = root.get(group).and_then(Value::as_object) else {
+            return;
+        };
+        if let Some(hosts) = obj.get("hosts").and_then(Value::as_array) {
+            for h in hosts.iter().filter_map(Value::as_str) {
+                if !h.is_empty() {
+                    out.insert(h.to_string());
+                }
+            }
+        }
+        if let Some(children) = obj.get("children").and_then(Value::as_array) {
+            for c in children.iter().filter_map(Value::as_str) {
+                collect(root, c, seen, out);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut hosts = BTreeSet::new();
+    for g in FERRUM_GROUPS {
+        collect(&root, g, &mut seen, &mut hosts);
+    }
+    Ok(hosts)
+}
+
 /// Parse hosts that completed a Bastion lifecycle playbook (`site`, `verify`, or `remove`).
 /// Requires BOTH:
 /// 1. An untagged `BASTION_PLAYBOOK_COMPLETE playbook=<playbook> host=<host>` marker emitted by
@@ -698,6 +749,29 @@ impl<'a> Executor<'a> {
         Err(last.unwrap_or_else(|| BastionError::failure("BST-6004", "command failed")))
     }
 
+    /// Resolve eligible Ferrum hosts from an external Ansible inventory (`ansible-inventory --list`).
+    pub fn resolve_external_vm_hosts(&self, tc: &TargetCtx) -> Result<BTreeSet<String>> {
+        let inv_spec = tc.ansible_inventory(self.ctx);
+        let inv_out = self.probe(&inv_spec)?;
+        if inv_out.timed_out || !inv_out.success() {
+            return Err(BastionError::failure(
+                "BST-6015",
+                format!(
+                    "ansible-inventory --list failed ({}): refusing to proceed without resolving external inventory coverage",
+                    self.redactor.redact(inv_out.stderr.trim())
+                ),
+            ));
+        }
+        let resolved = parse_ansible_inventory_hosts(&inv_out.stdout)?;
+        if resolved.is_empty() {
+            return Err(BastionError::failure(
+                "BST-6015",
+                "external VM inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus)",
+            ));
+        }
+        Ok(resolved)
+    }
+
     /// Like `run` but returns the output of a failed command instead of an error.
     pub fn probe_pub(&self, spec: &CommandSpec) -> Result<CommandOutput> {
         self.probe(spec)
@@ -756,6 +830,32 @@ impl<'a> Executor<'a> {
                         "BST-6120",
                         "the Ansible bundle (ansible/playbooks/site.yml) is not part of this ferrum-bastion build; VM targets cannot be deployed",
                     ));
+                }
+                // Before mutating any host via an external inventory, resolve and durably persist
+                // its eligible Ferrum hosts in DeploymentRecord.vmHosts so even a failed partial
+                // deploy records every host that may have been started.
+                if tc
+                    .target
+                    .vm
+                    .as_ref()
+                    .and_then(|v| v.inventory_file.as_ref())
+                    .is_some()
+                {
+                    let resolved = self.resolve_external_vm_hosts(tc)?;
+                    if let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )? {
+                        for h in &resolved {
+                            if !rec.vm_hosts.contains(h) {
+                                rec.vm_hosts.push(h.clone());
+                            }
+                        }
+                        rec.vm_hosts.sort();
+                        rec.save(self.ctx.state)?;
+                    }
                 }
                 let mut spec = tc.ansible(self.ctx, render::vm::PLAYBOOK);
                 for (k, v) in self.vm_env()? {
@@ -1784,13 +1884,18 @@ impl<'a> Executor<'a> {
     /// creating or updating any Secret. This prevents a fresh runner (without `.bastion/secrets/`)
     /// from keeping an all-generated Secret (e.g. `ferrum-edge-credentials`) while writing a
     /// newly generated value into a mixed-source or newly added dependent Secret (e.g.
-    /// `ferrum-foundry-credentials`). Fails closed with BST-6113 if an owned Secret cannot be
-    /// read, is missing an expected generated key, or disagrees with another owned Secret.
+    /// `ferrum-foundry-credentials`).
+    ///
+    /// Also returns the set of existing owned Secret names that are missing at least one expected
+    /// generated key (for example when enabling Nexus adds `basic-auth-hmac-secret` to an existing
+    /// `ferrum-edge-credentials`): those Secrets are updated to add the new key while preserving
+    /// every recovered existing key. Fails closed with BST-6113 if an owned Secret cannot be read,
+    /// has malformed values, or disagrees with another owned Secret on the same generated secret.
     fn recover_generated_k8s_secrets(
         &self,
         tc: &TargetCtx,
         lay: &kubernetes::Layout,
-    ) -> Result<BTreeMap<String, SecretValue>> {
+    ) -> Result<(BTreeMap<String, SecretValue>, BTreeSet<String>)> {
         let eff = self.ctx.eff;
         let ns = lay.namespace.as_str();
         let gen_name_for = |src: &KeySource| -> Option<&'static str> {
@@ -1812,6 +1917,7 @@ impl<'a> Executor<'a> {
             }
         };
         let mut found: BTreeMap<String, (SecretValue, String)> = BTreeMap::new();
+        let mut missing_keys_in: BTreeSet<String> = BTreeSet::new();
         for s in &lay.secrets {
             if s.mode != K8sSecretMode::Managed {
                 continue;
@@ -1852,15 +1958,13 @@ impl<'a> Executor<'a> {
                     )
                 })?;
             for (k_name, src, gen_name) in gen_keys {
-                let raw_b64 = map.get(k_name).and_then(Value::as_str).ok_or_else(|| {
-                    BastionError::failure(
-                        "BST-6113",
-                        format!(
-                            "owned Secret {ns}/{} is missing expected key {k_name} for generated secret {gen_name}; refusing to update Secrets",
-                            s.name
-                        ),
-                    )
-                })?;
+                let Some(raw_b64) = map.get(k_name).and_then(Value::as_str) else {
+                    // Key is newly added by the current stack layout; nothing to recover here,
+                    // and mark the Secret so even an all-generated Secret gets reconciled to add
+                    // the missing key while keeping every recovered existing key intact.
+                    missing_keys_in.insert(s.name.to_string());
+                    continue;
+                };
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(raw_b64)
                     .map_err(|_| {
@@ -1922,7 +2026,10 @@ impl<'a> Executor<'a> {
                 }
             }
         }
-        Ok(found.into_iter().map(|(k, (v, _))| (k, v)).collect())
+        Ok((
+            found.into_iter().map(|(k, (v, _))| (k, v)).collect(),
+            missing_keys_in,
+        ))
     }
 
     fn secret_manifest(
@@ -2039,7 +2146,7 @@ impl<'a> Executor<'a> {
     pub fn k8s_secrets(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
-        let recovered = self.recover_generated_k8s_secrets(tc, lay)?;
+        let (recovered, missing_keys_in) = self.recover_generated_k8s_secrets(tc, lay)?;
         let mut created = Vec::new();
         let mut kept = Vec::new();
         let mut record = |written: bool, name: &str| {
@@ -2060,10 +2167,8 @@ impl<'a> Executor<'a> {
                         data.push((k.key.to_string(), v));
                     }
                     let manifest = self.secret_manifest(ns, s.name, "Opaque", &data);
-                    record(
-                        self.put_secret(tc, ns, s.name, manifest, !all_generated)?,
-                        s.name,
-                    );
+                    let update = !all_generated || missing_keys_in.contains(s.name);
+                    record(self.put_secret(tc, ns, s.name, manifest, update)?, s.name);
                 }
                 K8sSecretMode::Adopted(n) => {
                     if !self.secret_exists(tc, n)? {
@@ -2598,6 +2703,23 @@ impl<'a> Executor<'a> {
                     .as_ref()
                     .map(|v| v.hosts.iter().map(|h| h.name.clone()).collect())
                     .unwrap_or_default();
+                let ext_err = if tc
+                    .target
+                    .vm
+                    .as_ref()
+                    .and_then(|v| v.inventory_file.as_ref())
+                    .is_some()
+                {
+                    match self.resolve_external_vm_hosts(tc) {
+                        Ok(hosts) => {
+                            expected.extend(hosts);
+                            None
+                        }
+                        Err(e) => Some(e.message),
+                    }
+                } else {
+                    None
+                };
                 if let Some(rec) = crate::state::DeploymentRecord::load(
                     self.ctx.state,
                     self.ctx.stack(),
@@ -2609,13 +2731,15 @@ impl<'a> Executor<'a> {
                 let missing: Vec<String> = expected.difference(&completed).cloned().collect();
                 check(
                     "playbook verify.yml",
-                    if !o.success() {
+                    if let Some(err) = ext_err {
+                        Err(err)
+                    } else if !o.success() {
                         Err(tail(&self.redactor, &o.stdout, 5))
                     } else if completed.is_empty() {
                         Err("ansible-playbook verify.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)".into())
                     } else if !missing.is_empty() {
                         Err(format!(
-                            "playbook verify.yml did not cover recorded VM host(s): {}",
+                            "playbook verify.yml did not cover recorded VM host(s): {} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)",
                             missing.join(", ")
                         ))
                     } else {
@@ -4137,5 +4261,20 @@ mod tests {
             ansible_completed_hosts(out, "remove"),
             BTreeSet::from(["gw-1".to_string()])
         );
+    }
+
+    #[test]
+    fn parse_ansible_inventory_hosts_expands_ferrum_children_only() {
+        let json = r#"{
+            "ferrum_edge": {"children": ["eu_edge"], "hosts": ["gw-1"]},
+            "eu_edge": {"hosts": ["gw-2"], "children": ["ferrum_edge"]},
+            "ferrum_nexus": {"hosts": ["nx-1"]},
+            "unrelated": {"hosts": ["bastion-jump"]}
+        }"#;
+        assert_eq!(
+            parse_ansible_inventory_hosts(json).unwrap(),
+            BTreeSet::from(["gw-1".to_string(), "gw-2".to_string(), "nx-1".to_string()])
+        );
+        assert!(parse_ansible_inventory_hosts("not json").is_err());
     }
 }

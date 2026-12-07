@@ -12,7 +12,8 @@ locals {
     "bastion-environment" = var.environment
   }, var.target_name == null ? {} : { "bastion-target" = var.target_name })
 
-  lb_subnet_ids = var.lb_internal ? module.network.private_subnet_ids : module.network.public_subnet_ids
+  lb_subnet_ids   = var.lb_internal ? module.network.private_subnet_ids : module.network.public_subnet_ids
+  lb_subnet_cidrs = var.lb_internal ? module.network.private_subnet_cidrs : module.network.public_subnet_cidrs
 
   database_url_secret_arn = var.create_database ? module.database[0].database_url_secret_arn : var.database_url_secret_arn
   wire_database           = var.edge_mode == "database" && local.database_url_secret_arn != null
@@ -87,6 +88,7 @@ module "fleet" {
   vpc_id              = module.network.vpc_id
   instance_subnet_ids = module.network.private_subnet_ids
   lb_subnet_ids       = local.lb_subnet_ids
+  lb_subnet_cidrs     = local.lb_subnet_cidrs
   lb_internal         = var.lb_internal
 
   proxy_ingress_cidrs   = var.proxy_ingress_cidrs

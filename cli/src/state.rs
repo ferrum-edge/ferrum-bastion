@@ -301,6 +301,10 @@ pub struct StepRecord {
     /// Error code of a failed step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// Optional target identity bound to this step (used by `<target>/infra-destroy-apply` so a
+    /// retry only treats a prior destroy apply as covering the same infrastructure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Value>,
     #[serde(skip)]
     pub exit: Option<crate::error::Exit>,
 }
@@ -880,34 +884,39 @@ pub fn infra_applied(state: &StateDir, stack: &str, env: &str, target: &str) -> 
 }
 
 /// Whether a `destroy` run already applied the destroy plan (`<target>/infra-destroy-apply`
-/// succeeded) since the latest provision of `target`, even though post-apply state verification
-/// (`tofu state list`, BST-6303) failed. A retry can then verify the empty state directly instead
-/// of tripping BST-6302 on a zero-deletion plan.
+/// succeeded, bound to the same `infra_identity`) since the latest provision of `target`, even
+/// though post-apply state verification (`tofu state list`, BST-6303) failed or the runner was
+/// interrupted before finishing. A retry can then verify the empty state directly instead of
+/// tripping BST-6302 on a zero-deletion plan.
 pub fn infra_destroy_applied(
     state: &StateDir,
     stack: &str,
     env: &str,
     target: &str,
+    infra_identity: Option<&Value>,
 ) -> Result<bool> {
     let applied = format!("{target}/infra-apply");
     let destroy_applied = format!("{target}/infra-destroy-apply");
     let destroyed = format!("{target}/infra-destroy");
-    let succeeded = |e: &Value, id: &str| {
+    let step_ok = |e: &Value, id: &str, check_identity: bool| {
         e.get("steps")
             .and_then(Value::as_array)
             .is_some_and(|steps| {
                 steps.iter().any(|s| {
                     s.get("id").and_then(Value::as_str) == Some(id)
                         && s.get("status").and_then(Value::as_str) == Some("succeeded")
+                        && (!check_identity
+                            || infra_identity.is_none()
+                            || s.get("identity") == infra_identity)
                 })
             })
     };
     for e in read_history(state, stack, env)?.iter().rev() {
         let str_of = |k: &str| e.get(k).and_then(Value::as_str);
         match str_of("command") {
-            Some("destroy") if succeeded(e, &destroyed) => return Ok(false),
-            Some("destroy") if succeeded(e, &destroy_applied) => return Ok(true),
-            Some("provision") | Some("apply") if succeeded(e, &applied) => return Ok(false),
+            Some("destroy") if step_ok(e, &destroyed, false) => return Ok(false),
+            Some("destroy") if step_ok(e, &destroy_applied, true) => return Ok(true),
+            Some("provision") | Some("apply") if step_ok(e, &applied, false) => return Ok(false),
             _ => {}
         }
     }
@@ -927,7 +936,17 @@ pub fn history_entry(run: &RunRecord, targets: &[String]) -> Value {
         "finishedAt": run.finished_at,
         "status": run.status,
         "targets": targets,
-        "steps": run.steps.iter().map(|s| json!({"id": s.id, "status": s.status.as_str()})).collect::<Vec<_>>(),
+        "steps": run
+            .steps
+            .iter()
+            .map(|s| {
+                let mut o = json!({"id": s.id, "status": s.status.as_str()});
+                if let (Some(map), Some(id)) = (o.as_object_mut(), &s.identity) {
+                    map.insert("identity".into(), id.clone());
+                }
+                o
+            })
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -1143,6 +1162,7 @@ mod tests {
             finished_at: None,
             message: None,
             code: None,
+            identity: None,
             exit: None,
         }
     }

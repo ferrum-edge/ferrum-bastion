@@ -60,21 +60,29 @@ All notable changes to this project are documented here. The format follows
   `clusterUid` (unbound siblings or unreadable selected uids fail closed with BST-5210), while a
   whole-environment `destroy` selecting all same-namespace targets proceeds when uids cannot be
   read. On `deploy`/`apply`, where the uid cannot be read, only BST-3066 applies.
-- BST-6015: `site.yml`, `verify.yml` and `remove.yml` require at least one host in a Ferrum
-  inventory group and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker per host; the CLI strips
-  inherited `ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`, `ANSIBLE_LIMIT` and `ANSIBLE_CHECK`, records
-  converged VM hosts in `DeploymentRecord.vmHosts`, and requires `deploy` (BST-6015), `verify`
-  (BST-7001), and `destroy` (BST-6015, blocking managed infrastructure teardown) to complete on
-  every recorded host.
+- BST-6015 / BST-5014: `site.yml`, `verify.yml` and `remove.yml` require at least one host in a
+  Ferrum inventory group and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker per host; the CLI
+  strips inherited `ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`, `ANSIBLE_LIMIT` and `ANSIBLE_CHECK`,
+  resolves and persists external-inventory hosts via `ansible-inventory --list` before `site.yml`
+  runs (so failed partial deploys still record every host), records converged VM hosts in
+  `DeploymentRecord.vmHosts`, and requires `verify` (BST-7001) and `destroy` (BST-6015, blocking
+  managed infrastructure teardown) to complete on every recorded host. Operators can explicitly
+  retire decommissioned hosts with `--retire-vm-host <host>` on `deploy`, `apply`, or `destroy`
+  (BST-5014 refuses retiring any host still present in inline or external inventory). On each VM
+  host, `bastion.json` preserves previously installed Ferrum product roles across redeploys and
+  `remove.yml` refuses removal if the current inventory omits any recorded role.
 - BST-6113: Kubernetes `deploy` recovers and cross-checks existing generated credentials from owned
   cluster Secrets before writing mixed-source or dependent Secrets so a fresh runner never splits
   shared generated credentials (`edgeAdminJwt`, `postgresPassword`, `foundryOidcCookieSecret`),
-  failing closed if existing copies diverge or cannot be read.
+  reconciling newly added generated keys into existing owned Secrets while failing closed if
+  existing copies diverge or cannot be read.
 - BST-6303: `destroy` runs `tofu state list` after `tofu apply` of the destroy plan and fails
   (keeping local state and the deployment record) if any managed resource remains or state cannot
-  be read; a succeeded `tofu apply` is journaled as `<target>/infra-destroy-apply` so a retry after
-  a transient state-read error verifies empty state directly instead of tripping BST-6302. The CLI
-  runner also strips inherited `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR`.
+  be read; a succeeded `tofu apply` is immediately journaled as `<target>/infra-destroy-apply`
+  bound to the target's infrastructure identity before `tofu state list` or later targets run, so
+  a retry against the same infrastructure after a transient state-read error or interruption
+  verifies empty state directly instead of tripping BST-6302. The CLI runner also strips inherited
+  `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR`.
 - Standalone Kubernetes `deploy.sh` unsets `HELM_KUBE*`, `HELM_NAMESPACE`, `HELM_DRIVER` and
   `HELM_DRIVER_SQL_CONNECTION_STRING` to match the CLI runner.
 - Legacy state upgrades and incomplete-record repair: `deploy` on a legacy state directory durably
@@ -83,9 +91,15 @@ All notable changes to this project are documented here. The format follows
   also backfill and repair previously written `infraOnly` records that coexist with a preserved
   application render.
 - CI templates (GitHub Actions `bastion-reusable.yml`/`example-caller.yml`, GitLab CI, Azure
-  DevOps) transfer only `$STACK_DIR/.bastion/history/` (never `.bastion/secrets/`) from staging
-  to production deploy jobs and serialize the staging-to-production release sequence so a newer
-  staging run cannot supersede promotion evidence while an earlier production job awaits approval.
+  DevOps) support persistent shared `BASTION_STATE_DIR` and, when falling back to staging-history
+  artifact transfer (history only, never `.bastion/secrets/`), fail closed if a newer staging run
+  superseded the artifact or a job rerun attempts to reuse a frozen staging artifact.
+- Terraform hardening: AWS `edge-vm-fleet` accepts `lb_subnet_cidrs` (wired from `aws-vm-fleet`)
+  and `rds-postgres` indexes `from_sg` by static position so greenfield VPC + integrated RDS plans
+  never fail on unknown resource IDs; GCP `cloudsql-postgres` and Azure `postgres-flexible` persist
+  generated write-only passwords once per version and read them back via `ephemeral` secret
+  resources so DB user/server and `database_url` always share the same password across partial
+  apply retries.
 
 ### Changed
 

@@ -70,8 +70,8 @@ run "no_password_in_state_and_encrypted" {
   assert {
     condition = (
       length(aws_vpc_security_group_ingress_rule.from_sg) == 1 &&
-      aws_vpc_security_group_ingress_rule.from_sg["sg-0f1ee70000000000a"].referenced_security_group_id == "sg-0f1ee70000000000a" &&
-      aws_vpc_security_group_ingress_rule.from_sg["sg-0f1ee70000000000a"].from_port == 5432 &&
+      aws_vpc_security_group_ingress_rule.from_sg["0"].referenced_security_group_id == "sg-0f1ee70000000000a" &&
+      aws_vpc_security_group_ingress_rule.from_sg["0"].from_port == 5432 &&
       length(aws_vpc_security_group_ingress_rule.from_cidr) == 0
     )
     error_message = "the database must accept connections only from the fleet security group"

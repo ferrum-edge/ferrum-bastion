@@ -42,7 +42,9 @@ resource "aws_security_group" "db" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "from_sg" {
-  for_each = toset(var.allowed_security_group_ids)
+  # Index by position so callers can pass security group IDs created in the same plan (for example
+  # aws-vm-fleet's fleet SG) without failing for_each with unknown set elements.
+  for_each = { for i, sg in var.allowed_security_group_ids : tostring(i) => sg }
 
   security_group_id            = aws_security_group.db.id
   description                  = "PostgreSQL from ${each.value}"

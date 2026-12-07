@@ -98,6 +98,13 @@
     group: root
     mode: "0755"
 
+- name: Preserve previously recorded Ferrum groups across redeploys
+  ansible.builtin.set_fact:
+    ferrum_host_effective_groups: >-
+      {{ ((ferrum_host_record_existing.content | b64decode | from_json).groups | default([])
+          if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else [])
+         | union(ferrum_host_groups) | select('match', '^ferrum_') | unique | sort }}
+
 - name: Write the ownership record
   ansible.builtin.template:
     src: bastion.json.j2

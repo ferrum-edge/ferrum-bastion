@@ -107,6 +107,10 @@ pub struct DeployFlags {
     /// a selected target type, or an infrastructure provider/blueprint being applied).
     #[arg(long)]
     pub allow_experimental: bool,
+    /// Explicitly retire a decommissioned VM hostname from DeploymentRecord.vmHosts (repeatable;
+    /// refused if the host is still declared in the active inventory).
+    #[arg(long = "retire-vm-host", value_name = "HOST")]
+    pub retire_vm_host: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -235,6 +239,10 @@ pub enum Command {
         /// namespace Bastion created (ownership labels checked).
         #[arg(long)]
         delete_data: bool,
+        /// Explicitly acknowledge decommissioned VM hostname(s) no longer in the inventory so
+        /// destroy can proceed on remaining hosts and managed infrastructure (repeatable).
+        #[arg(long = "retire-vm-host", value_name = "HOST")]
+        retire_vm_host: Vec<String>,
     },
     /// Check local tools against the catalog minimums.
     Doctor,

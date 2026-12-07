@@ -30,8 +30,8 @@ data "aws_ssm_parameter" "al2023" {
 }
 
 data "aws_subnet" "lb" {
-  for_each = toset(var.lb_subnet_ids)
-  id       = each.value
+  count = length(var.lb_subnet_cidrs) == 0 && local.admin_health_check ? length(var.lb_subnet_ids) : 0
+  id    = var.lb_subnet_ids[count.index]
 }
 
 locals {
@@ -45,7 +45,7 @@ locals {
   binary_arch = local.arch == "arm64" ? "aarch64" : "x86_64"
   ami_id      = var.ami_id != null ? var.ami_id : data.aws_ssm_parameter.al2023[0].insecure_value
 
-  lb_subnet_cidrs = [for s in var.lb_subnet_ids : data.aws_subnet.lb[s].cidr_block]
+  lb_subnet_cidrs = length(var.lb_subnet_cidrs) > 0 ? var.lb_subnet_cidrs : data.aws_subnet.lb[*].cidr_block
 
   # --- Admin exposure ----------------------------------------------------------------------------
   admin_health_check = var.health_check_mode == "admin-http"

@@ -637,6 +637,19 @@ A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (t
 edited by hand). Deploy and destroy stop rather than guess what runs. Restore it from a backup
 of the state directory, or deploy the target again, which writes it anew.
 
+### Retiring or replacing a VM host (`BST-6015`, `BST-5014`)
+
+Bastion records every VM inventory host it deploys to in `DeploymentRecord.vmHosts` (including
+external-inventory hosts resolved via `ansible-inventory --list` before `site.yml` mutates any
+host) and requires `verify` and `destroy` to cover every recorded host. When a host has been
+decommissioned or replaced:
+
+1. Remove the host from inline `vm.hosts` or your external `vm.inventoryFile`.
+2. Pass `--retire-vm-host <host>` (repeatable) to `ferrum-bastion deploy`, `apply`, or `destroy`.
+
+Bastion refuses `--retire-vm-host` with `BST-5014` if the host is still present in the active
+inline or external inventory.
+
 ### `namespace <ns>: left in place, its remaining objects could not be listed`
 
 Before `destroy --delete-data` deletes a namespace Bastion created, it lists every object in it,

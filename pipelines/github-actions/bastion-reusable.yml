@@ -31,9 +31,15 @@ on:
         required: true
       promotes-from:
         description: >-
-          Source environment whose Bastion history artifact is restored before deploy (serialize
-          caller releases so newer staging runs cannot supersede waiting promotions, or use a
-          shared --state-dir).
+          Source environment whose Bastion history artifact is restored before deploy when
+          bastion-state-dir is unset (caller releases must be serialized; job reruns are refused
+          in artifact mode).
+        type: string
+        default: ""
+      bastion-state-dir:
+        description: >-
+          Optional shared Bastion --state-dir path (authoritative journal across jobs; skips
+          per-run history artifact transfer).
         type: string
         default: ""
       deploy:
@@ -106,6 +112,7 @@ permissions:
 env:
   STACK_DIR: ${{ inputs.stack-dir }}
   BASTION_ENV: ${{ inputs.environment }}
+  BASTION_STATE_DIR: ${{ inputs.bastion-state-dir }}
   BASTION_VERSION: ${{ inputs.bastion-version }}
   BASTION_ASSET: ${{ inputs.bastion-asset }}
   BASTION_SHA256: ${{ inputs.bastion-sha256 }}
@@ -155,8 +162,14 @@ jobs:
         with:
           name: bastion-plan-${{ inputs.environment }}
           path: approved
+      - name: Refuse rerun against frozen promotion history
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' && github.run_attempt != '1' }}
+        run: |
+          echo "Refusing job rerun (attempt $GITHUB_RUN_ATTEMPT) against a frozen staging history" \
+            "artifact; start a new run so staging is re-verified, or set bastion-state-dir." >&2
+          exit 1
       - name: Restore promotion history
-        if: ${{ inputs.promotes-from != '' }}
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: bastion-history-${{ inputs.promotes-from }}
@@ -164,12 +177,14 @@ jobs:
       - name: Deploy the approved plan, then verify
         run: bash ci/ferrum-bastion/bastion-deploy.sh approved/plan.json
       - name: Stage promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
         run: |
           mkdir -p "$RUNNER_TEMP/bastion-history"
           if [ -d "$STACK_DIR/.bastion/history" ]; then
             cp -R "$STACK_DIR/.bastion/history/." "$RUNNER_TEMP/bastion-history/"
           fi
       - name: Publish promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bastion-history-${{ inputs.environment }}
@@ -218,8 +233,14 @@ jobs:
         with:
           name: bastion-plan-${{ inputs.environment }}
           path: approved
+      - name: Refuse rerun against frozen promotion history
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' && github.run_attempt != '1' }}
+        run: |
+          echo "Refusing job rerun (attempt $GITHUB_RUN_ATTEMPT) against a frozen staging history" \
+            "artifact; start a new run so staging is re-verified, or set bastion-state-dir." >&2
+          exit 1
       - name: Restore promotion history
-        if: ${{ inputs.promotes-from != '' }}
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: bastion-history-${{ inputs.promotes-from }}
@@ -227,12 +248,14 @@ jobs:
       - name: Deploy the approved plan, then verify
         run: bash ci/ferrum-bastion/bastion-deploy.sh approved/plan.json
       - name: Stage promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
         run: |
           mkdir -p "$RUNNER_TEMP/bastion-history"
           if [ -d "$STACK_DIR/.bastion/history" ]; then
             cp -R "$STACK_DIR/.bastion/history/." "$RUNNER_TEMP/bastion-history/"
           fi
       - name: Publish promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bastion-history-${{ inputs.environment }}

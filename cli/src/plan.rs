@@ -284,6 +284,22 @@ impl TargetCtx {
             .timeout(self.timeout)
     }
 
+    /// `ansible-inventory -i <inv> --list`: resolves eligible Ferrum hosts before mutating them.
+    pub fn ansible_inventory(&self, ctx: &Context) -> CommandSpec {
+        CommandSpec::new(
+            "ansible-inventory",
+            vec!["-i".to_string(), self.inventory(ctx), "--list".to_string()],
+        )
+        .cwd(&self.dir)
+        .env(
+            "ANSIBLE_CONFIG",
+            self.dir.join("ansible.cfg").display().to_string(),
+        )
+        .env("ANSIBLE_NOCOLOR", "1")
+        .env("ANSIBLE_FORCE_COLOR", "0")
+        .timeout(Duration::from_secs(60))
+    }
+
     pub fn infra_dir(&self) -> Option<PathBuf> {
         self.target
             .managed_infra()

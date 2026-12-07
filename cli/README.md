@@ -116,12 +116,20 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   (see "Tools never prompt"); secrets reach Ansible only as
   `BASTION_SECRET_<NAME>` variables in its environment; verify runs `playbooks/verify.yml`.
   Inherited Ansible task and host filters (`ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`,
-  `ANSIBLE_LIMIT`, `ANSIBLE_CHECK`) are stripped from child `ansible-playbook` runs. `site.yml`,
-  `verify.yml` and `remove.yml` all assert that at least one Ferrum group has a host and emit an
-  untagged `BASTION_PLAYBOOK_COMPLETE` marker per converged host; the CLI verifies both that marker
-  and `PLAY RECAP` (`ok > 0`, `failed=0`, `unreachable=0`), records the converged VM hostnames in
-  `DeploymentRecord.vmHosts`, and requires `verify` (BST-7001) and `destroy` (BST-6015, which
-  skips managed-infrastructure teardown) to cover every recorded host.
+  `ANSIBLE_LIMIT`, `ANSIBLE_CHECK`) are stripped from child `ansible-playbook` runs. For external
+  inventories (`vm.inventoryFile`), `deploy` resolves eligible Ferrum hosts with
+  `ansible-inventory --list` and persists them into `DeploymentRecord.vmHosts` before invoking
+  `site.yml`, so even a failed partial deploy records every host that may have been mutated.
+  `site.yml`, `verify.yml` and `remove.yml` all assert that at least one Ferrum group has a host
+  and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker per converged host; the CLI verifies both
+  that marker and `PLAY RECAP` (`ok > 0`, `failed=0`, `unreachable=0`), records converged VM
+  hostnames in `DeploymentRecord.vmHosts`, and requires `verify` (BST-7001) and `destroy`
+  (BST-6015, which skips managed-infrastructure teardown) to cover every recorded host. To
+  decommission or replace a host removed from the stack/inventory, pass `--retire-vm-host <host>`
+  (repeatable) to `deploy`, `apply`, or `destroy` (BST-5014 refuses retiring any host still present
+  in inline `vm.hosts` or external inventory). On each host, `bastion.json` accumulates the Ferrum
+  product roles installed by Bastion across redeploys, and `remove.yml` refuses removal if the
+  current inventory omits any recorded product role.
   A vm target with managed infrastructure and no hosts is *blueprint-installed*: the blueprint
   creates the instances and installs Edge; Bastion provisions it and skips Ansible (BST-3073).
   The blueprint's Edge mode variable (`edge_mode` on aws-vm-fleet, `mode` on azure-vmss-fleet
@@ -563,6 +571,7 @@ Rules worth knowing:
 | BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
 | BST-5013 | a deployment record (`.bastion/deployments/<stack>/<env>/<target>.json`) cannot be read; deploy and destroy stop (exit 1) |
+| BST-5014 | `--retire-vm-host`: invalid hostname, used with `provision` or without a selected Ansible-managed VM target, or names a host still declared in inline `vm.hosts` or external `vm.inventoryFile` |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
@@ -577,13 +586,13 @@ Rules worth knowing:
 | BST-5309 | destroy: the application teardown of a target with managed infrastructure left an object in place although it is still there (not created by Bastion for this stack environment, or its ownership or Secret origin unreadable); it may still run on, or use, that infrastructure, so the infrastructure is not destroyed (the target's destroy is `failed`) |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
-| BST-6113 | Kubernetes `deploy`: an existing owned Secret holding Bastion-generated credentials could not be read, is missing an expected generated key, or disagrees with another owned Secret on the same generated secret (refused before updating any Secret so a fresh runner never splits shared generated credentials such as `edgeAdminJwt` or `postgresPassword`) |
+| BST-6113 | Kubernetes `deploy`: an existing owned Secret holding Bastion-generated credentials could not be read, or disagrees with another owned Secret on the same generated secret (refused before updating any Secret so a fresh runner never splits shared generated credentials such as `edgeAdminJwt` or `postgresPassword`; newly added generated keys are reconciled into existing owned Secrets while preserving existing keys) |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |
 | BST-6014 | a rendered manifest of `manifests/` cannot be read as Kubernetes objects of the target's namespace (edited by hand?): render again |
-| BST-6015 | VM `deploy` (`site.yml`) or `destroy` (`remove.yml`): Ansible exited 0 without emitting `BASTION_PLAYBOOK_COMPLETE` and a clean `PLAY RECAP` for every recorded VM host (`DeploymentRecord.vmHosts`), blocking managed-infrastructure teardown on `destroy` |
+| BST-6015 | VM `deploy` (`site.yml`) or `destroy` (`remove.yml`): `ansible-inventory --list` failed or returned no Ferrum hosts, or Ansible exited 0 without emitting `BASTION_PLAYBOOK_COMPLETE` and a clean `PLAY RECAP` for every recorded VM host (`DeploymentRecord.vmHosts`, minus any `--retire-vm-host`), blocking managed-infrastructure teardown on `destroy` |
 | BST-6301 | infrastructure destroy found no state although a provision succeeded |
 | BST-6302 | infrastructure destroy: the destroy plan deletes nothing although a provision of the target succeeded that no destroy undid (another state selected, or one emptied outside Bastion); nothing is applied (`failed`) |
-| BST-6303 | infrastructure destroy: `tofu state list` still reports managed resources or failed after `tofu apply` of the destroy plan; local state and the deployment record are kept (`failed`; retrying after a transient read failure verifies empty state directly) |
+| BST-6303 | infrastructure destroy: `tofu state list` still reports managed resources or failed after `tofu apply` of the destroy plan; local state and the deployment record are kept (`failed`; `<target>/infra-destroy-apply` is durably journaled with the target's infrastructure identity immediately after `tofu apply` succeeds, so retrying against the same infrastructure after a transient read error or interruption verifies empty state directly) |
 
 ## Kubernetes conventions
 

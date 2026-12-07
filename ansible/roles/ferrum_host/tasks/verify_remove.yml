@@ -16,6 +16,25 @@
   ansible.builtin.include_tasks: verify.yml
   when: ferrum_host_remove_record_stat.stat.exists
 
+- name: Require current inventory groups to cover every recorded Ferrum product
+  ansible.builtin.assert:
+    that:
+      - >-
+        ((ferrum_host_recorded_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length == 0)
+         or (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0))
+      - "'ferrum_foundry' not in ferrum_host_recorded_groups or 'ferrum_foundry' in ferrum_host_groups"
+      - "'ferrum_nexus' not in ferrum_host_recorded_groups or 'ferrum_nexus' in ferrum_host_groups"
+    fail_msg: >-
+      {{ ferrum_host_config_dir }}/bastion.json on {{ inventory_hostname }} records Ferrum
+      group(s) {{ ferrum_host_recorded_groups | join(', ') }}, but the current inventory places
+      this host only in {{ (ferrum_host_groups | default([])) | join(', ') | default('(none)', true) }}.
+      Refusing removal because omitted product role(s) would remain live while the ownership record
+      is deleted; restore the host to its recorded Ferrum group(s) and re-run remove.yml.
+    quiet: true
+  vars:
+    ferrum_host_recorded_groups: "{{ (ferrum_host_record_raw.content | b64decode | from_json).groups | default([]) }}"
+  when: ferrum_host_remove_record_stat.stat.exists
+
 - name: Allow the removal of a host recorded for this stack and environment
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: true

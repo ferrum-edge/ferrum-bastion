@@ -6,5 +6,5 @@
   'stack': bastion_stack,
   'environment': bastion_environment,
   'lockDigest': (ferrum_host_lock_digest if ferrum_host_lock_digest | length > 0 else none),
-  'groups': ferrum_host_groups,
+  'groups': (ferrum_host_effective_groups | default(ferrum_host_groups)),
 } | to_nice_json(indent=2, sort_keys=true) }}

@@ -107,6 +107,19 @@ fn inventory_hosts(path: &str) -> Vec<String> {
 
 fn vm_fake() -> FakeRunner {
     let fake = FakeRunner::new();
+    fake.on_fn(&["ansible-inventory"], |spec| {
+        let argv = spec.argv();
+        let inv = argv
+            .windows(2)
+            .find_map(|w| (w[0] == "-i").then(|| w[1].as_str()));
+        let parsed = inv.map(inventory_hosts).unwrap_or_default();
+        let hosts: Vec<String> = if parsed.is_empty() {
+            vec!["gw-1".into(), "gw-2".into(), "gw-3".into()]
+        } else {
+            parsed
+        };
+        CommandOutput::ok(&json!({"ferrum_edge": {"hosts": hosts}}).to_string())
+    });
     fake.on_fn(&["ansible-playbook"], |spec| {
         let argv = spec.argv();
         let pb = argv
@@ -8050,4 +8063,344 @@ fn retry_destroy_after_transient_post_apply_state_list_error_completes_cleanly()
             .join("deployments/shop/staging/eu-west-1.json")
             .exists()
     );
+}
+
+/// Round-9 Opus F2 / Sol F4: Adding a newly requested generated key to an existing Bastion-owned
+/// Kubernetes Secret (for example upgrading an existing deployment to require a new key in
+/// `ferrum-edge-credentials` or `ferrum-foundry-credentials`) reconciles cleanly without
+/// BST-6113, preserves all previously deployed generated keys, and writes the new key.
+#[test]
+fn adding_new_generated_key_to_existing_owned_k8s_secret_preserves_existing_keys() {
+    let f = k8s_fixture();
+    let tp_file = f.dir.join("trusted-proxy.secret");
+    std::fs::write(&tp_file, "trusted-proxy-secret-v1-0123456789abcdef").unwrap();
+    edit_stack(
+        &f,
+        "  secrets:\n",
+        &format!(
+            "  secrets:\n    foundryTrustedProxy: {{file: {}}}\n",
+            tp_file.display()
+        ),
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let original_jwt =
+        cluster.lock().unwrap().secret_data["ferrum-edge-credentials"]["admin-jwt-secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let original_hmac =
+        cluster.lock().unwrap().secret_data["ferrum-edge-credentials"]["basic-auth-hmac-secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    // Simulate an older owned all-generated Secret that lacked `metrics-bearer-token` AND a
+    // mixed-source Secret (`ferrum-foundry-credentials`) missing `jwt-secret`, on a fresh runner
+    // with no local `.bastion/secrets/`.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.secret_data
+            .get_mut("ferrum-edge-credentials")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("metrics-bearer-token");
+        c.secret_data
+            .get_mut("ferrum-foundry-credentials")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("jwt-secret");
+    }
+    std::fs::remove_dir_all(f.state().join("secrets")).unwrap();
+
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    let edge_after = &c.secret_data["ferrum-edge-credentials"];
+    let foundry_after = &c.secret_data["ferrum-foundry-credentials"];
+    assert_eq!(
+        edge_after["admin-jwt-secret"].as_str().unwrap(),
+        original_jwt,
+        "existing generated admin JWT must be preserved when adding a new key"
+    );
+    assert_eq!(
+        foundry_after["jwt-secret"].as_str().unwrap(),
+        original_jwt,
+        "mixed-source Secret must reconcile missing jwt-secret with preserved edgeAdminJwt"
+    );
+    assert_eq!(
+        edge_after["basic-auth-hmac-secret"].as_str().unwrap(),
+        original_hmac,
+        "existing generated basic-auth HMAC must be preserved when adding a new key"
+    );
+    assert!(
+        edge_after["metrics-bearer-token"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "newly requested generated key must be reconciled into the existing owned Secret: {edge_after:#}"
+    );
+}
+
+/// Round-9 Opus F3: `--retire-vm-host` lets operators explicitly retire a decommissioned VM host
+/// (removed from inline or external inventory) on `deploy` or `destroy`, while refusing to retire
+/// any host that is still active in the stack/inventory (BST-5014).
+#[test]
+fn retire_vm_host_unblocks_deploy_verify_and_destroy_while_refusing_active_hosts() {
+    let f = Fixture::new("aws-vm-fleet");
+    let inv = f.dir.join("inventory.yml");
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n        gw-2:\n          ansible_host: 10.20.0.12\n        gw-3:\n          ansible_host: 10.20.0.13\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            inventoryFile: inventory.yml\n",
+    );
+    f.lock();
+
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Refuses retiring a host that is still in the active external inventory (BST-5014).
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &[
+            "deploy",
+            "--env",
+            "staging",
+            "--allow-experimental",
+            "--retire-vm-host",
+            "gw-3",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5014"), "{doc:#}");
+
+    // Remove gw-3 from the inventory, then retire it via `deploy --retire-vm-host gw-3`.
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+    let (code, doc) = f.json(
+        &vm_fake(),
+        &[
+            "deploy",
+            "--env",
+            "staging",
+            "--allow-experimental",
+            "--retire-vm-host",
+            "gw-3",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let rec_path = f.state().join("deployments/shop/staging/eu-west-1.json");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert_eq!(rec["vmHosts"], json!(["gw-1", "gw-2"]), "{rec:#}");
+
+    // Subsequent `verify` passes without gw-3.
+    let (code, doc) = f.json(&vm_fake(), &["verify", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Remove gw-2 from inventory as well, then destroy with `--retire-vm-host gw-2 --delete-data`.
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n",
+    )
+    .unwrap();
+    let fake_des = vm_fake();
+    fake_des.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_des.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f.json(
+        &fake_des,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+            "--retire-vm-host",
+            "gw-2",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake_des.calls(), &["tofu", "apply"]).len(), 1);
+    assert!(!rec_path.exists());
+}
+
+/// Round-9 Sol F1: An external-inventory VM deploy records every resolved Ferrum host in
+/// `DeploymentRecord.vmHosts` BEFORE invoking `site.yml`, so even if `site.yml` fails partway
+/// (after mutating gw-1), shrinking the inventory to only gw-2 still blocks `destroy` (BST-6015)
+/// and skips `tofu destroy`.
+#[test]
+fn failed_external_inventory_deploy_still_records_hosts_before_mutation() {
+    let f = Fixture::new("aws-vm-fleet");
+    let inv = f.dir.join("inventory.yml");
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.20.0.11\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            inventoryFile: inventory.yml\n",
+    );
+    f.lock();
+
+    // First deploy: `ansible-inventory --list` succeeds, then `site.yml` fails partway.
+    let fake_fail = FakeRunner::new();
+    fake_fail.ok(
+        &["ansible-inventory"],
+        &json!({"ferrum_edge": {"hosts": ["gw-1", "gw-2"]}}).to_string(),
+    );
+    fake_fail.fail(
+        &["ansible-playbook"],
+        2,
+        "gw-2 unreachable after gw-1 started",
+    );
+    let (code, doc) = f.json(
+        &fake_fail,
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    let rec_path = f.state().join("deployments/shop/staging/eu-west-1.json");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert_eq!(
+        rec["vmHosts"],
+        json!(["gw-1", "gw-2"]),
+        "external-inventory hosts must be recorded before site.yml mutates any host: {rec:#}"
+    );
+
+    // Shrink inventory to only gw-2 -> destroy must fail BST-6015 and skip tofu.
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-2:\n          ansible_host: 10.20.0.12\n",
+    )
+    .unwrap();
+    let fake_des = vm_fake();
+    let (code, doc) = f.json(
+        &fake_des,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
+    assert!(doc.to_string().contains("gw-1"), "{doc:#}");
+    assert!(fake_des.calls().iter().all(|c| c.program != "tofu"));
+}
+
+/// Round-9 Sol F5: `<target>/infra-destroy-apply` is durably appended to the history file
+/// IMMEDIATELY after `tofu apply` succeeds (before `tofu state list` runs) and bound to the
+/// target's infrastructure identity, so an interrupted destroy still recovers on retry against
+/// the same infrastructure while a mismatched backend/identity still trips BST-6302.
+#[test]
+fn infra_destroy_apply_is_journaled_immediately_and_bound_to_infra_identity() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+
+    let fake_prov = fleet_fake("Plan: 2 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(
+        &fake_prov,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--yes",
+            "--allow-experimental",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let deployed = f.state().join("deployed/shop/staging/eu-west-1");
+    let tfstate = deployed.join("infrastructure/blueprints/aws-vm-fleet/terraform.tfstate");
+    std::fs::write(&tfstate, r#"{"version":4}"#).unwrap();
+
+    // Observe the history file DURING `tofu state list` (before destroy finishes): the immediate
+    // running journal entry MUST already contain `eu-west-1/infra-destroy-apply` with `identity`.
+    let hist_file = f.state().join("history/shop/staging.jsonl");
+    let seen_during_state_list = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = seen_during_state_list.clone();
+    let hist_clone = hist_file.clone();
+    let fake_interrupt = FakeRunner::new();
+    fake_interrupt.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_interrupt.on_fn(&["tofu", "state", "list"], move |_| {
+        let text = std::fs::read_to_string(&hist_clone).unwrap_or_default();
+        *seen_clone.lock().unwrap() = text;
+        CommandOutput::failed(1, "simulated interruption during state list")
+    });
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let (code, doc) = f.json(&fake_interrupt, &destroy);
+    assert_ne!(code, 0, "{doc:#}");
+    let mid_history = seen_during_state_list.lock().unwrap().clone();
+    assert!(
+        mid_history.contains("eu-west-1/infra-destroy-apply")
+            && mid_history.contains("\"identity\""),
+        "infra-destroy-apply with identity must be durably written before tofu state list runs:\n{mid_history}"
+    );
+
+    // Truncate history back to the mid-run snapshot (simulating a SIGKILL right after `tofu apply`,
+    // with NO final destroy entry written!) and verify retry against the SAME identity succeeds.
+    std::fs::write(&hist_file, &mid_history).unwrap();
+    let empty_destroy_plan = json!({
+        "prior_state": {"values": {"outputs": {"labels": {"value": {
+            "managed-by": "ferrum-bastion",
+            "bastion-stack": "shop",
+            "bastion-environment": "staging",
+            "bastion-target": "eu-west-1",
+        }}}}},
+        "resource_changes": []
+    })
+    .to_string();
+    // First check that `infra_destroy_applied` returns false when queried with a DIFFERENT
+    // infrastructure identity (e.g. switched region/backend), and true for the matching one.
+    let state_dir = ferrum_bastion::state::StateDir::new(f.state());
+    assert!(
+        !ferrum_bastion::state::infra_destroy_applied(
+            &state_dir,
+            "shop",
+            "staging",
+            "eu-west-1",
+            Some(&json!({"provider": "aws", "blueprint": "aws-vm-fleet", "region": "us-east-1"})),
+        )
+        .unwrap(),
+        "a mismatched infrastructure identity must NOT match a prior infra-destroy-apply"
+    );
+
+    let fake_retry = FakeRunner::new();
+    fake_retry.ok(&["tofu", "show", "-json"], &empty_destroy_plan);
+    fake_retry.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f.json(&fake_retry, &destroy);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake_retry.lines());
+    assert!(find(&fake_retry.calls(), &["tofu", "apply"]).is_empty());
 }

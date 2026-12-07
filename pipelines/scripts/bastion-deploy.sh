@@ -6,7 +6,7 @@
 # Re-plans with the same lock and refuses to deploy if the plan differs from the approved one
 # (the environment changed between approval and deploy). Fails closed: a CLI whose plan output is not
 # deterministic for unchanged inputs also stops here, and a human must re-approve a fresh plan.
-# Environment: BASTION_ENV (required), STACK_DIR (default .).
+# Environment: BASTION_ENV (required), STACK_DIR (default .), BASTION_STATE_DIR (optional --state-dir).
 set -euo pipefail
 
 approved="${1:?usage: bastion-deploy.sh <approved plan.json>}"
@@ -15,12 +15,17 @@ env_name="${BASTION_ENV:?BASTION_ENV must name the stack environment}"
 case "$approved" in /*) ;; *) approved="$PWD/$approved" ;; esac
 [[ -f "$approved" ]] || { echo "approved plan $approved not found" >&2; exit 1; }
 
+state_args=()
+if [[ -n "${BASTION_STATE_DIR:-}" ]]; then
+  state_args=(--state-dir "$BASTION_STATE_DIR")
+fi
+
 cd "${STACK_DIR:-.}"
 current="$(mktemp)"
 trap 'rm -f "$current"' EXIT
 
-ferrum-bastion lock --check
-ferrum-bastion plan --env "$env_name" -o json > "$current"
+ferrum-bastion "${state_args[@]}" lock --check
+ferrum-bastion "${state_args[@]}" plan --env "$env_name" -o json > "$current"
 if ! cmp -s <(jq -S . "$approved") <(jq -S . "$current"); then
   echo "The plan changed since it was approved; refusing to deploy. Differences:" >&2
   diff <(jq -S . "$approved") <(jq -S . "$current") >&2 || true
@@ -31,5 +36,5 @@ fi
 # confirmation is the CI platform's approval of this job, and the comparison above guarantees it
 # covers exactly this plan. Maintenance windows are still enforced (exit 5 outside the window):
 # never add --ignore-maintenance-window, --update-lock or --force-unlock here.
-ferrum-bastion deploy --env "$env_name" --confirm "$env_name" --non-interactive
-ferrum-bastion verify --env "$env_name" --non-interactive
+ferrum-bastion "${state_args[@]}" deploy --env "$env_name" --confirm "$env_name" --non-interactive
+ferrum-bastion "${state_args[@]}" verify --env "$env_name" --non-interactive

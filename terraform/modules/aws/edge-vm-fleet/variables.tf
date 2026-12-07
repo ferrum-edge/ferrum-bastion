@@ -53,6 +53,12 @@ variable "lb_subnet_ids" {
   }
 }
 
+variable "lb_subnet_cidrs" {
+  description = "IPv4 CIDRs of lb_subnet_ids, when known at plan time (for example from network-lookup-or-create). Avoids data.aws_subnet lookups keyed on unknown subnet IDs when creating a new VPC."
+  type        = list(string)
+  default     = []
+}
+
 variable "lb_internal" {
   description = "Create an internal NLB (default). Set false for an internet-facing NLB in public subnets."
   type        = bool

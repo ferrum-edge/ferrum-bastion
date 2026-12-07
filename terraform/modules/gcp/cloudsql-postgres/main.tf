@@ -174,6 +174,54 @@ ephemeral "random_password" "edge" {
   special = false
 }
 
+# Persist the generated password once per edge_password_version in Secret Manager (write-only,
+# never in state), then read it back ephemerally so google_sql_user.edge and the database_url
+# secret always receive the exact same password even if an apply fails partway and is retried.
+resource "google_secret_manager_secret" "edge_password" {
+  count = var.create_edge_user ? 1 : 0
+
+  project   = var.project_id
+  secret_id = "${var.database_url_secret_id}-password"
+  labels    = local.labels
+
+  replication {
+    dynamic "auto" {
+      for_each = length(var.secret_replica_locations) == 0 ? [1] : []
+      content {}
+    }
+
+    dynamic "user_managed" {
+      for_each = length(var.secret_replica_locations) > 0 ? [1] : []
+      content {
+        dynamic "replicas" {
+          for_each = var.secret_replica_locations
+          content {
+            location = replicas.value
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "google_secret_manager_secret_version" "edge_password" {
+  count = var.create_edge_user ? 1 : 0
+
+  secret                 = google_secret_manager_secret.edge_password[0].id
+  secret_data_wo         = ephemeral.random_password.edge.result
+  secret_data_wo_version = var.edge_password_version
+}
+
+ephemeral "google_secret_manager_secret_version" "edge_password" {
+  count = var.create_edge_user ? 1 : 0
+
+  project = var.project_id
+  secret  = google_secret_manager_secret.edge_password[0].secret_id
+  version = google_secret_manager_secret_version.edge_password[0].version
+
+  depends_on = [google_secret_manager_secret_version.edge_password]
+}
+
 # Users created through the Cloud SQL API join cloudsqlsuperuser; Edge needs DDL rights in its
 # database because it applies migrations at startup (upstream docs/migrations.md:17).
 resource "google_sql_user" "edge" {
@@ -183,7 +231,7 @@ resource "google_sql_user" "edge" {
   instance            = google_sql_database_instance.this.name
   name                = var.edge_user_name
   type                = "BUILT_IN"
-  password_wo         = ephemeral.random_password.edge.result
+  password_wo         = ephemeral.google_secret_manager_secret_version.edge_password[0].secret_data
   password_wo_version = var.edge_password_version
   # Objects owned by the user would block DROP ROLE on destroy; leave the role with the instance.
   deletion_policy = "ABANDON"
@@ -220,7 +268,7 @@ resource "google_secret_manager_secret_version" "database_url" {
   count = var.create_edge_user ? 1 : 0
 
   secret                 = google_secret_manager_secret.database_url[0].id
-  secret_data_wo         = "postgres://${var.edge_user_name}:${ephemeral.random_password.edge.result}@${google_sql_database_instance.this.private_ip_address}:5432/${var.database_name}"
+  secret_data_wo         = "postgres://${var.edge_user_name}:${ephemeral.google_secret_manager_secret_version.edge_password[0].secret_data}@${google_sql_database_instance.this.private_ip_address}:5432/${var.database_name}"
   secret_data_wo_version = var.edge_password_version
 
   depends_on = [google_sql_user.edge, google_sql_database.ferrum]

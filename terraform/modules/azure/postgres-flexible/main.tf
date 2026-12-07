@@ -93,7 +93,7 @@ resource "azurerm_postgresql_flexible_server" "this" {
   }
 
   administrator_login               = var.password_auth_enabled ? var.administrator_login : null
-  administrator_password_wo         = var.password_auth_enabled ? ephemeral.random_password.admin.result : null
+  administrator_password_wo         = var.password_auth_enabled ? (local.write_admin_secret ? ephemeral.azurerm_key_vault_secret.admin_password[0].value : ephemeral.random_password.admin.result) : null
   administrator_password_wo_version = var.password_auth_enabled ? var.administrator_password_version : null
 
   dynamic "high_availability" {
@@ -200,6 +200,9 @@ resource "azurerm_management_lock" "server" {
 }
 
 # ---- Key Vault: values sent write-only, never stored in state -------------------------------
+# Persist admin_password once per administrator_password_version and read it back ephemerally so
+# both the PostgreSQL server and database_url secret receive the exact same password even if an
+# apply fails partway and is retried.
 
 resource "azurerm_key_vault_secret" "admin_password" {
   count = local.write_admin_secret ? 1 : 0
@@ -213,12 +216,22 @@ resource "azurerm_key_vault_secret" "admin_password" {
   tags             = var.tags
 }
 
+ephemeral "azurerm_key_vault_secret" "admin_password" {
+  count = local.write_admin_secret ? 1 : 0
+
+  name         = azurerm_key_vault_secret.admin_password[0].name
+  key_vault_id = var.key_vault_id
+  version      = azurerm_key_vault_secret.admin_password[0].version
+
+  depends_on = [azurerm_key_vault_secret.admin_password]
+}
+
 resource "azurerm_key_vault_secret" "database_url" {
   count = local.write_url_secret ? 1 : 0
 
   name             = var.database_url_secret_name
   key_vault_id     = var.key_vault_id
-  value_wo         = "postgres://${var.administrator_login}:${ephemeral.random_password.admin.result}@${azurerm_postgresql_flexible_server.this.fqdn}:5432/${var.database_name}"
+  value_wo         = "postgres://${var.administrator_login}:${ephemeral.azurerm_key_vault_secret.admin_password[0].value}@${azurerm_postgresql_flexible_server.this.fqdn}:5432/${var.database_name}"
   value_wo_version = var.administrator_password_version
   content_type     = "text/plain; FERRUM_DB_URL"
   expiration_date  = var.secret_expiration_date

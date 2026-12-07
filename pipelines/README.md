@@ -52,17 +52,25 @@ Edge resources document), so a plan made in another checkout compares equal only
 parameters would be applied. Make the plan and the deploy on the same runner image: the Compose
 command (`docker compose` or `docker-compose`) found on the runner is part of the plan.
 
-For environments that declare `promotesFrom: staging`, the GitHub Actions, GitLab CI and Azure
-DevOps templates pass only `$STACK_DIR/.bastion/history/` (never `.bastion/secrets/`) as a workflow
-artifact from the staging deploy job to the production deploy job (`promotes-from: staging` in the
-GitHub Actions caller). Because a per-run artifact captures the staging history of that run only,
-the GitHub Actions caller serializes `main` release runs with a workflow-level `concurrency` group
-and the GitLab template shares one `resource_group` across staging and production so a newer
-staging run cannot modify or fail staging while an earlier run awaits production approval (on Azure
-DevOps, serialize `main` runs with an Exclusive Lock check). When you need independent concurrent
-staging runs while production awaits approval, or in Jenkins, back `--state-dir` with shared
-storage (keeping `.bastion/secrets/` private or using external secret stores rather than
-`generate: {}`).
+For environments that declare `promotesFrom: staging`, there are two ways to supply staging
+promotion evidence without exporting `.bastion/secrets/`:
+
+- **Shared persistent state (recommended for concurrent pipelines):** set `BASTION_STATE_DIR` (or
+  the GitHub Actions `bastion-state-dir` input) to a shared `--state-dir` path so `bastion-deploy.sh`
+  reads and writes the authoritative journal directly (keep `.bastion/secrets/` private or use
+  external secret stores rather than `generate: {}`).
+- **Per-run history artifacts (default when `BASTION_STATE_DIR` is unset):** the GitHub Actions,
+  GitLab CI and Azure DevOps templates transfer only `$STACK_DIR/.bastion/history/` from staging to
+  production and guard against stale snapshots:
+  - GitHub Actions: `example-caller.yml` serializes `push` runs on `main` with a workflow-level
+    `concurrency` group (held across Environment approval), and `bastion-reusable.yml` refuses
+    job-level reruns (`github.run_attempt != '1'`) against a frozen staging artifact.
+  - GitLab CI: `resource_group: ferrum-bastion-release` prevents staging and production jobs from
+    executing concurrently, and `deploy:production` queries the GitLab Jobs API to refuse promoting
+    a frozen artifact if any newer `deploy:staging` job has run on `$CI_DEFAULT_BRANCH`.
+  - Azure DevOps: `deploy_production` queries the Azure DevOps Builds API to refuse promoting a
+    frozen artifact if a newer `main` run has superseded the current build.
+  In Jenkins, back `BASTION_STATE_DIR` with shared storage across the staging and production stages.
 
 **The `ferrum-bastion` CLI is built in this repository and has no published release yet.** Pin a
 release once one exists and check the commands above against its `--help`.

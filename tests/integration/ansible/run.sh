@@ -195,6 +195,7 @@ remove_check() { # remove_check <name> <refuse-record|refuse|runs|nothing> [ansi
     -e "fixture_root=$fx" "$@" >"$log" 2>&1 || rc=$?
   case "$expect" in
     refuse-record) [[ $rc -ne 0 ]] && grep -q 'expected it/ansible (managed)' "$log" ;;
+    refuse-groups) [[ $rc -ne 0 ]] && grep -q 'omitted product role(s) would remain live' "$log" ;;
     refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing to remove anything' "$log" ;;
     runs) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=yes' "$log" ;;
     nothing) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=no' "$log" ;;
@@ -212,6 +213,8 @@ reset_fixture
 record_file it
 remove_check recorded runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-recorded.log" || die "a recorded host may not delete both data directories"
+printf '{"environment": "ansible", "groups": ["ferrum_edge", "ferrum_foundry"], "ownership": "managed", "stack": "it"}\n' >"$fx/etc-ferrum/bastion.json"
+remove_check recorded-missing-role refuse-groups -e bastion_remove_data=true -e '{"ferrum_host_groups": ["ferrum_foundry"]}'
 record_file other-stack
 remove_check recorded-other refuse-record -e bastion_remove_data=true
 reset_fixture

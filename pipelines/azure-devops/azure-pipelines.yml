@@ -5,10 +5,10 @@
 # pipeline artifact. Main: plan, then deployment jobs targeting Azure DevOps Environments
 # `ferrum-staging` and `ferrum-production`. Approvals and checks (required approvers, branch control =
 # refs/heads/main, business hours, exclusive lock) are configured ON THE ENVIRONMENT
-# (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them. To prevent a
-# newer staging run from superseding staging promotion history while an earlier run waits for
-# production approval, serialize main pipeline runs (Exclusive Lock on a shared pipeline resource or
-# agent pool with `lockBehavior: sequential`) or point `--state-dir` at shared storage.
+# (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them. Because an
+# Exclusive Lock releases when deploy_staging finishes, deploy_production checks via the Azure
+# DevOps Builds API that no newer main pipeline run has superseded this run before restoring the
+# per-run staging history artifact (or set BASTION_STATE_DIR to a shared persistent state directory).
 #
 # Azure access uses an Azure Resource Manager service connection with workload identity federation
 # (no client secret), in the deployment jobs only: the plan job uses no service connection
@@ -154,9 +154,24 @@ stages:
                   artifact: bastion-history-staging
                 - bash: |
                     set -euo pipefail
-                    mkdir -p "$(STACK_DIR)/.bastion/history"
-                    cp -R "$(Pipeline.Workspace)/bastion-history-staging/." "$(STACK_DIR)/.bastion/history/"
-                  displayName: Restore promotion history
+                    if [ -z "${BASTION_STATE_DIR:-}" ]; then
+                      builds_url="$(System.CollectionUri)$(System.TeamProject)/_apis/build/builds"
+                      builds_url="${builds_url}?definitions=$(System.DefinitionId)"
+                      builds_url="${builds_url}&branchName=refs/heads/main"
+                      builds_url="${builds_url}&statusFilter=inProgress,completed&\$top=1&api-version=7.1"
+                      latest_build="$(curl -fsS -u ":$SYSTEM_ACCESSTOKEN" "$builds_url" \
+                        | jq -r '.value[0].id // empty')"
+                      if [ -z "$latest_build" ] || [ "$latest_build" != "$(Build.BuildId)" ]; then
+                        echo "A newer main pipeline run ($latest_build) superseded build $(Build.BuildId);" \
+                          "refusing to promote frozen staging history." >&2
+                        exit 1
+                      fi
+                      mkdir -p "$(STACK_DIR)/.bastion/history"
+                      cp -R "$(Pipeline.Workspace)/bastion-history-staging/." "$(STACK_DIR)/.bastion/history/"
+                    fi
+                  displayName: Verify latest staging run and restore promotion history
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
                 - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
                   displayName: Install ferrum-bastion (pinned, sha256-verified)
                   env:

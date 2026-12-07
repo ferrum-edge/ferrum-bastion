@@ -126,8 +126,9 @@ plan:production:
 deploy:staging:
   extends: .deploy
   needs: ["pin-guard", "plan:staging"]
-  # Shared across staging and production so a newer staging deploy cannot supersede promotion
-  # evidence while an earlier production job awaits manual approval.
+  # Prevents staging and production deploy jobs from executing at the same time (does not hold
+  # while a manual production job awaits approval; deploy:production verifies below that no newer
+  # staging run superseded this pipeline unless BASTION_STATE_DIR points at shared state).
   resource_group: ferrum-bastion-release
   environment:
     name: staging
@@ -156,3 +157,25 @@ deploy:production:
     CLUSTER_NAME: $BASTION_PRODUCTION_EKS_CLUSTER
     CLUSTER_LOCATION: $AWS_REGION
     KUBE_CONTEXT: production-eks
+  script:
+    - |
+      if [ -z "${BASTION_STATE_DIR:-}" ]; then
+        # Verify no newer deploy:staging job on the default branch superseded this pipeline while
+        # production waited for manual approval (set BASTION_STATE_DIR to use shared live state).
+        latest_staging_pipeline="$(curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/jobs?per_page=100" \
+          | jq -r --arg ref "$CI_DEFAULT_BRANCH" \
+            '[.[] | select(.name == "deploy:staging" and .ref == $ref and
+              (.status == "running" or .status == "success" or
+               .status == "failed" or .status == "canceled"))]
+             | .[0].pipeline.id // empty')"
+        if [ -z "$latest_staging_pipeline" ] || [ "$latest_staging_pipeline" != "$CI_PIPELINE_ID" ]; then
+          echo "A newer deploy:staging job (pipeline ${latest_staging_pipeline:-unknown})" \
+            "superseded pipeline $CI_PIPELINE_ID; refusing to promote frozen staging history." >&2
+          exit 1
+        fi
+      fi
+    - export AWS_ROLE_ARN="$BASTION_AWS_DEPLOY_ROLE_ARN"
+    - *aws-oidc-login
+    - if [ -n "${CLUSTER_LOGIN:-}" ]; then bash ci/ferrum-bastion/cluster-login.sh; fi
+    - bash ci/ferrum-bastion/bastion-deploy.sh "plan-$BASTION_ENV.json"
