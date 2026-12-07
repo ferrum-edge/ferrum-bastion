@@ -1431,6 +1431,23 @@ fn kubernetes_destroy_holds_the_lease() {
     );
     // Clean namespace: deleted, and the Lease goes with it.
     assert_eq!(find(&calls, &["delete", "namespace", "ferrum"]).len(), 1);
+    // The delete follows the listing that found the namespace clean directly: the Lease is
+    // renewed before that listing, never in between.
+    let delete = calls
+        .iter()
+        .position(|c| {
+            let argv = c.argv();
+            argv.iter().any(|a| a == "delete") && argv.iter().any(|a| a == "namespace")
+        })
+        .unwrap();
+    assert!(
+        calls[delete - 1]
+            .argv()
+            .iter()
+            .any(|a| a == ferrum_bastion::exec::NAMESPACE_LISTING),
+        "{:#?}",
+        fake.lines()
+    );
     assert!(find(&calls, LEASE_RELEASE).is_empty());
     assert!(cluster.lock().unwrap().lease.is_none());
 

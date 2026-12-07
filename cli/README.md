@@ -322,7 +322,13 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   collector: destroy re-lists every 3 s for up to 30 s, and counts them if they remain.
   Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
   fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
-  empty).
+  empty). The Lease is renewed before that listing, so `kubectl delete namespace` is the next
+  call after the listing that found the namespace clean. Kubernetes cannot keep other writers
+  out of a namespace, so an object that another tool or person creates in the namespace in that
+  short window (one API round trip) is deleted with it, and once the delete is issued nothing can
+  undo it. This affects only `destroy --delete-data` and only a namespace Bastion created
+  (`createNamespace`, labels checked): keep other tools' objects out of that namespace, or set
+  `kubernetes.createNamespace: false` so Bastion never deletes the namespace.
 - Infrastructure destroy with local state (no remote `infrastructure.backend`) whose state file
   is missing although the history records a succeeded provision of the target that no later
   succeeded destroy of it undid reports `failed` (BST-6301: resources may still exist) instead

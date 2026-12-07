@@ -2370,7 +2370,11 @@ fn first_of(items: &[String], n: usize) -> String {
 /// Delete the namespace Bastion created (`destroy --delete-data`), only when it carries this
 /// stack environment's ownership labels, this destroy left nothing of another owner in it
 /// (`kept`), and a fresh listing finds no object without those labels; a listing that fails or
-/// cannot be parsed keeps it (fail closed). Returns whether it was deleted.
+/// cannot be parsed keeps it (fail closed). The Lease is renewed before that listing, so the
+/// DELETE is the next call after the listing that found the namespace clean. Kubernetes cannot
+/// fence other writers out of a namespace, so an object another writer creates in that one
+/// round trip is deleted with it (documented in the threat model). Returns whether it was
+/// deleted.
 fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String]) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();
@@ -2384,6 +2388,10 @@ fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String])
                 first_of(kept, 10)
             ),
         );
+        return false;
+    }
+    // Renewed here, not between the listing and the delete: nothing may widen that window.
+    if !renew_lease(a, tc) {
         return false;
     }
     match ex.live_owner(tc, "namespace", ns) {
@@ -2423,9 +2431,6 @@ fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String])
             return false;
         }
         Ok(_) => {}
-    }
-    if !renew_lease(a, tc) {
-        return false;
     }
     a.run(
         name,
