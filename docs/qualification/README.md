@@ -9,6 +9,7 @@ target, provider and profile is in [STATUS.md](../STATUS.md).
 | Record | Scope |
 |---|---|
 | [2026-12-07-local.md](2026-12-07-local.md) | Commit `0b5f466`, suite 2026.12.0, one arm64 workstation: the CLI on kind and on Docker Compose, the Compose and Kubernetes bundles, migration onboarding and the Ansible role in a systemd container. Supports the `partial` statuses of the Compose, Kubernetes and Linux VM targets and the `local`, `gateway`, `api-management` and `migration-evaluation` profiles. No cloud. |
+| [2026-12-07-local-2.md](2026-12-07-local-2.md) | Commit `a5aae83` (after the first review's fixes), same scope, environment and suites as the record above; all runs pass. The current evidence for the statuses above. |
 
 No real-cloud run has been recorded. AWS, Azure and Google Cloud stay **experimental** until one is.
 

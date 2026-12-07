@@ -39,6 +39,7 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 6 | 2026-12-07T00:46:53Z | `tests/e2e/kubernetes/run.sh` (independent rerun by the integrating reviewer, includes the HTTP/3 release) | PASS | 34 passed, 0 failed | 137 s |
 | 7 | 2026-12-07T01:42:12Z | `tests/e2e/kubernetes/run.sh` (image loading moved to the shared `lib-images.sh`) | PASS | 34 passed, 0 failed | 136 s |
 | 8 | 2026-12-07T03:19:07Z | `tests/e2e/kubernetes/run.sh` at commit `0b5f466` (the `bastion-postgres` claim template carries `commonLabels`) | PASS | 34 passed, 0 failed | 136 s |
+| 9 | 2026-12-07T04:58:46Z | `tests/e2e/kubernetes/run.sh` at commit `a5aae83` (review round 1 fixes: optional Nexus bootstrap token reference, gateway chart path written once; [record 2](../../../docs/qualification/2026-12-07-local-2.md)) | PASS | 34 passed, 0 failed | 142 s |
 
 ### Phase timings (seconds)
 

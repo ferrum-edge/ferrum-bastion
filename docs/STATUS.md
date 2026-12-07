@@ -4,7 +4,7 @@ The single implementation-status document for Ferrum Bastion (ADR-0009). It says
 was exercised against real infrastructure, and what does not exist. A change that adds, removes or
 re-qualifies a capability updates this file in the same commit.
 
-Last updated: 2026-12-06 (branch `feat/bastion-foundation`, not yet released; suite release
+Last updated: 2026-12-07 (branch `feat/bastion-foundation`, not yet released; suite release
 `2026.12.0`).
 
 Status words follow ADR-0009 ([qualification.md](architecture/qualification.md)):
@@ -24,7 +24,7 @@ A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --c
 as evidence of a working deployment anywhere in this document.
 
 Every `partial` status below rests on results files under `tests/` and on the dated record
-[qualification/2026-12-07-local.md](qualification/2026-12-07-local.md) (commit `0b5f466`, one arm64
+[qualification/2026-12-07-local-2.md](qualification/2026-12-07-local-2.md) (commit `a5aae83`, one arm64
 workstation, no cloud).
 
 ## CLI commands
