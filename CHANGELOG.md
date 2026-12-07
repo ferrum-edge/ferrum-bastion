@@ -233,9 +233,13 @@ All notable changes to this project are documented here. The format follows
   deploy no longer reads as deployed or blocks a destroy of the environment (BST-5206).
 - `provision` updates only `infrastructure/` in the deployed render (preserving any deployed
   application render such as a VM target's `inventory.yml`) and records only the `infrastructure`
-  identity part (`infraOnly` when no application was deployed); `deploy` updates only the
-  application files and records only the application identity part, and `destroy` compares only the
-  recorded identity parts.
+  identity part (`infraOnly` when no application was deployed, preserving legacy application
+  renders' identity and Kubernetes inventory when no record exists yet); `deploy` updates only the
+  application files (preserving any provisioned `infrastructure/` even if `infrastructure` was
+  removed from the stack) and records only the application identity part, and `destroy` compares
+  only the recorded identity parts and never skips application teardown while an application render
+  is present.
+- Updated `serde_json` to `1.0.157` in `Cargo.lock` (addresses RUSTSEC-2026-0649).
 - `deploy`, `apply`, `provision` and `destroy` re-check deployment identity (and `destroy`
   re-checks deployment evidence) after acquiring the deployment lock, preventing an interactive
   destroy paused at confirmation from acting on stale state.

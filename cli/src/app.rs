@@ -1162,23 +1162,14 @@ fn record_attempts(
             continue;
         }
         let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
-        let identity = deployed_identity(
-            mode,
-            render::identity(&p.eff, t),
-            previous.as_ref().map(|r| &r.identity),
-        );
-        let kubernetes = next_kubernetes_record(
+        let (identity, kubernetes, infra_only) = record_parts(
             ex,
+            p,
             tc,
             mode,
             clusters.get(&t.name).cloned(),
             previous.as_ref(),
-            &identity,
         )?;
-        let infra_only = mode == Mode::Provision
-            && previous
-                .as_ref()
-                .is_none_or(|r| r.infra_only && r.data_kept_by.is_none());
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
@@ -1197,6 +1188,42 @@ fn record_attempts(
         record.save(&p.state)?;
     }
     Ok(())
+}
+
+/// Compute `(identity, kubernetes, infra_only)` for a target's [`state::DeploymentRecord`].
+/// When `provision` runs against a legacy state directory that has no record yet but already
+/// holds a full application render on disk, preserve its application identity and Kubernetes
+/// inventory and keep `infra_only = false` so `destroy` still tears down the live application.
+fn record_parts(
+    ex: &Executor,
+    p: &Prepared,
+    tc: &TargetCtx,
+    mode: Mode,
+    cluster: Option<String>,
+    previous: Option<&state::DeploymentRecord>,
+) -> Result<(Value, Option<state::KubernetesRecord>, bool)> {
+    let t = &tc.target;
+    let legacy_app =
+        mode == Mode::Provision && previous.is_none() && render::has_application_render(&tc.dir);
+    let prev_identity = previous.as_ref().map(|r| r.identity.clone()).or_else(|| {
+        legacy_app
+            .then(|| render::recorded_identity(&tc.dir))
+            .flatten()
+    });
+    let identity = deployed_identity(mode, render::identity(&p.eff, t), prev_identity.as_ref());
+    let mut kubernetes = next_kubernetes_record(ex, tc, mode, cluster, previous, &identity)?;
+    if legacy_app
+        && kubernetes.is_none()
+        && let Some(l) = &tc.layout
+    {
+        kubernetes = render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)?;
+    }
+    let infra_only = mode == Mode::Provision
+        && !legacy_app
+        && previous
+            .as_ref()
+            .is_none_or(|r| r.infra_only && r.data_kept_by.is_none());
+    Ok((identity, kubernetes, infra_only))
 }
 
 /// The Kubernetes part of a target's record for a `mode` run: `provision` keeps the previous
@@ -1249,23 +1276,14 @@ fn record_deployments(
             continue;
         }
         let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
-        let identity = deployed_identity(
-            mode,
-            render::identity(&p.eff, t),
-            previous.as_ref().map(|r| &r.identity),
-        );
-        let kubernetes = next_kubernetes_record(
+        let (identity, kubernetes, infra_only) = record_parts(
             ex,
+            p,
             tc,
             mode,
             clusters.get(&t.name).cloned(),
             previous.as_ref(),
-            &identity,
         )?;
-        let infra_only = mode == Mode::Provision
-            && previous
-                .as_ref()
-                .is_none_or(|r| r.infra_only && r.data_kept_by.is_none());
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
         record.infra_only = infra_only;
@@ -2401,9 +2419,7 @@ fn cmd_destroy(
     for t in s.selected(&p.eff) {
         let dir = root.join(&t.name);
         let rec = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?;
-        let infra_only = rec
-            .as_ref()
-            .is_some_and(|r| r.infra_only && r.data_kept_by.is_none());
+        let infra_only = is_infra_only(rec.as_ref(), &dir);
         let stale = dir.is_dir()
             && rec.is_some()
             && render::recorded_identity(&dir)
@@ -2867,6 +2883,14 @@ impl Actions<'_> {
     }
 }
 
+/// Whether a target has only provisioned infrastructure and no deployed application (and no
+/// kept application data): requires both the record's `infra_only` flag and the absence of an
+/// application render on disk, so a live application render is never skipped on destroy.
+fn is_infra_only(rec: Option<&state::DeploymentRecord>, dir: &Path) -> bool {
+    rec.is_some_and(|r| r.infra_only && r.data_kept_by.is_none())
+        && !render::has_application_render(dir)
+}
+
 /// BST-5210 for `destroy`: before rendering or removing anything, resolve each selected
 /// Kubernetes target whose namespace can collide with another selected target or another
 /// target's recorded deployment (a `--target` destroy of an unrecorded target included), and
@@ -2879,10 +2903,7 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
             continue;
         }
         let rec = state::DeploymentRecord::load(&p.state, stack, env, &tc.target.name)?;
-        if rec
-            .as_ref()
-            .is_some_and(|r| r.infra_only && r.data_kept_by.is_none())
-        {
+        if is_infra_only(rec.as_ref(), &tc.dir) {
             continue;
         }
         k8s_tcs.push(tc);
@@ -2967,9 +2988,7 @@ pub fn destroy_targets(
                 continue;
             }
         };
-        let infra_only = rec
-            .as_ref()
-            .is_some_and(|r| r.infra_only && r.data_kept_by.is_none());
+        let infra_only = is_infra_only(rec.as_ref(), &tc.dir);
         if infra_only && !render::vm::blueprint_installed(t) {
             a.skip(
                 &t.name,

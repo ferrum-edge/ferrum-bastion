@@ -6779,3 +6779,191 @@ fn refusing_resume_on_recovered_lock_keeps_lock_for_retries() {
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(std::fs::read_to_string(&lock_file).unwrap(), "");
 }
+
+/// Round-6 DSF F1 / Neon F1: provisioning a legacy target that has a deployed application render
+/// on disk but no `DeploymentRecord` yet must not mark it `infraOnly` or drop its application
+/// identity and Kubernetes inventory; `destroy --delete-data` must still tear down the
+/// application before destroying the managed infrastructure.
+#[test]
+fn provision_on_legacy_deployed_target_preserves_app_and_tears_it_down() {
+    let tofu_ok = |destroy_plan: bool, stack: &str, target: &str| {
+        let fake = FakeRunner::new();
+        fake.ok(
+            &["tofu", "plan", "-input=false"],
+            "Plan: 1 to add, 0 to change, 0 to destroy.\n",
+        );
+        let plan_json = if destroy_plan {
+            json!({
+                "prior_state": {"values": {"outputs": {"labels": {"value": {
+                    "managed-by": "ferrum-bastion",
+                    "bastion-stack": stack,
+                    "bastion-environment": "staging",
+                    "bastion-target": target,
+                }}}}},
+                "resource_changes": [{
+                    "address": "module.rds.aws_db_instance.this",
+                    "change": {"actions": ["delete"], "before": {"tags": {
+                        "managed-by": "ferrum-bastion",
+                        "bastion-stack": stack,
+                        "bastion-environment": "staging",
+                        "bastion-target": target,
+                    }}}
+                }]
+            })
+        } else {
+            json!({
+                "resource_changes": [{
+                    "address": "module.rds.aws_db_instance.this",
+                    "change": {"actions": ["create"]}
+                }]
+            })
+        };
+        fake.ok(&["tofu", "show", "-json"], &plan_json.to_string());
+        fake.ok(&["tofu", "output", "-json"], "{}");
+        fake
+    };
+
+    // 1. Deploy a Kubernetes target, then remove its DeploymentRecord to simulate legacy state.
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let rec_path = f.state().join("deployments/shop/staging/eu-west.json");
+    std::fs::remove_file(&rec_path).unwrap();
+
+    // 2. Add managed RDS and run `provision`: must NOT set infraOnly and must keep app identity
+    // and Kubernetes releases from the deployed render.
+    edit_stack(
+        &f,
+        "          kubernetes:\n",
+        "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n          kubernetes:\n",
+    );
+    f.lock();
+    let (code, doc) = f.json(
+        &tofu_ok(false, "shop", "eu-west"),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    assert!(
+        rec.get("infraOnly").is_none(),
+        "legacy app marked infraOnly: {rec:#}"
+    );
+    assert_eq!(rec["identity"]["context"], "staging-eu-west", "{rec:#}");
+    assert_eq!(rec["identity"]["namespace"], "ferrum", "{rec:#}");
+    assert!(rec["identity"].get("infrastructure").is_some(), "{rec:#}");
+    assert!(
+        release_names(&rec).contains(&"ferrum-postgres".to_string()),
+        "legacy Kubernetes releases lost on provision: {rec:#}"
+    );
+
+    // 3. Destroy --delete-data must tear down Kubernetes BEFORE running tofu destroy.
+    let deployed = f.state().join("deployed/shop/staging/eu-west");
+    std::fs::write(
+        deployed.join("infrastructure/blueprints/aws-rds-postgres/terraform.tfstate"),
+        "{}",
+    )
+    .unwrap();
+    let fake = k8s_fake_on(&cluster);
+    fake.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-postgres"},{"name":"ferrum-edge"}]"#,
+    );
+    fake.ok(
+        &["tofu", "plan", "-destroy"],
+        "Plan: 0 to add, 0 to change, 1 to destroy.\n",
+    );
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &json!({
+            "prior_state": {"values": {"outputs": {"labels": {"value": {
+                "managed-by": "ferrum-bastion",
+                "bastion-stack": "shop",
+                "bastion-environment": "staging",
+                "bastion-target": "eu-west",
+            }}}}},
+            "resource_changes": [{
+                "address": "module.rds.aws_db_instance.this",
+                "change": {"actions": ["delete"], "before": {"tags": {
+                    "managed-by": "ferrum-bastion",
+                    "bastion-stack": "shop",
+                    "bastion-environment": "staging",
+                    "bastion-target": "eu-west",
+                }}}
+            }]
+        })
+        .to_string(),
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.lines();
+    let helm_idx = calls
+        .iter()
+        .position(|l| l.contains("helm uninstall"))
+        .expect("Kubernetes teardown must run before tofu destroy");
+    let tofu_idx = calls
+        .iter()
+        .position(|l| l.contains("tofu") && l.contains("-destroy"))
+        .expect("tofu destroy must run");
+    assert!(helm_idx < tofu_idx, "{calls:#?}");
+}
+
+/// Round-6 Neon F2: `deploy` preserves previously provisioned `infrastructure/` files and
+/// `identity.infrastructure` in `bastion.render.json` even after `infrastructure` is removed
+/// from `ferrum-stack.yaml`.
+#[test]
+fn deploy_preserves_provisioned_infrastructure_when_removed_from_stack() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "          kubernetes:\n",
+        "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n          kubernetes:\n",
+    );
+    f.lock();
+
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "plan", "-input=false"],
+        "Plan: 1 to add, 0 to change, 0 to destroy.\n",
+    );
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &json!({"resource_changes": [{"address": "a", "change": {"actions": ["create"]}}]})
+            .to_string(),
+    );
+    fake.ok(&["tofu", "output", "-json"], "{}");
+    let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let deployed = f.state().join("deployed/shop/staging/eu-west");
+    let tfvars =
+        deployed.join("infrastructure/blueprints/aws-rds-postgres/bastion.auto.tfvars.json");
+    assert!(tfvars.is_file());
+
+    // Remove `infrastructure` from the stack and run `deploy`.
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n",
+        "",
+    );
+    f.lock();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        tfvars.is_file(),
+        "deploy deleted provisioned infrastructure files when infrastructure was removed from the stack"
+    );
+    let mf: Value = serde_json::from_str(
+        &std::fs::read_to_string(deployed.join("bastion.render.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(mf["identity"].get("infrastructure").is_some(), "{mf:#}");
+    assert!(
+        mf["files"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.starts_with("infrastructure/")),
+        "{mf:#}"
+    );
+}

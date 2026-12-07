@@ -458,7 +458,9 @@ pub fn write_target_scoped(
     t: &Target,
     scope: RenderScope,
 ) -> Result<Vec<Diagnostic>> {
-    if scope == RenderScope::Full || (scope == RenderScope::App && t.managed_infra().is_none()) {
+    if scope == RenderScope::Full
+        || (scope == RenderScope::App && t.managed_infra().is_none() && !has_infra_render(dir))
+    {
         let tr = render_target(ctx, t)?;
         write_target_dir(dir, &tr)?;
         return Ok(tr.diagnostics);
