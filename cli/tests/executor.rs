@@ -2966,10 +2966,65 @@ fn destroy_renders_a_target_without_a_rendered_directory() {
         ],
     );
     assert_eq!(code, 0, "{doc:#}");
-    assert!(root.join("local/compose.yaml").is_file());
-    assert!(root.join("local/bastion.env").is_file());
-    assert_eq!(find(&fake.calls(), &["down", "--remove-orphans"]).len(), 1);
+    let calls = fake.calls();
+    let down = find(&calls, &["down", "--remove-orphans"]);
+    assert_eq!(down.len(), 1);
+    // `down` ran on the files destroy rendered for it.
+    let env_file = after(&down[0].argv(), "--env-file", 1).to_string();
+    assert!(env_file.ends_with("local/bastion.env"), "{env_file}");
+    // The destroyed target's render goes with it; another directory stays.
+    assert!(!root.join("local").exists());
     assert!(root.join("elsewhere").is_dir());
+}
+
+/// A targeted destroy removes the destroyed target's deployed render as well as its record:
+/// once the target is gone from the stack, a destroy of the whole environment is not refused
+/// (BST-5206) for it, and status no longer counts it as deployed.
+#[test]
+fn a_targeted_destroy_leaves_no_render_behind() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let root = f.state().join("deployed/edge-gw/staging");
+    let records = f.state().join("deployments/edge-gw/staging");
+    assert!(root.join("dc2/bastion.render.json").is_file());
+    let destroy = |rest: &[&str]| {
+        let mut args = vec![
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ];
+        args.extend(rest);
+        f.json(&FakeRunner::new(), &args)
+    };
+    let (code, doc) = destroy(&["--target", "dc2"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!root.join("dc2").exists());
+    assert!(!records.join("dc2.json").exists());
+    assert!(root.join("dc1/bastion.render.json").is_file());
+    let (_, doc) = f.json(&FakeRunner::new(), &["status", "--env", "staging"]);
+    let dc2 = doc["targets"]
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "dc2"))
+        .cloned()
+        .unwrap_or_else(|| panic!("{doc:#}"));
+    assert_eq!(dc2["deployed"], false, "{doc:#}");
+    // dc2 retired from the stack: the rest of the environment is destroyed as a whole.
+    edit_stack(
+        &f,
+        "        - name: dc2\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n",
+        "",
+    );
+    f.lock();
+    let (code, doc) = destroy(&[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!root.exists());
+    assert!(!records.join("dc1.json").exists());
 }
 
 #[test]

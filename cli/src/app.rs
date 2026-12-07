@@ -1924,7 +1924,10 @@ fn cmd_destroy(
     if failed == 0 && s.g().targets.is_empty() {
         let _ = std::fs::remove_dir_all(&root);
     }
-    // A target this destroy removed without a failure no longer runs what its record names.
+    // A target this destroy removed without a failure no longer runs what its record names or
+    // what its deployed render holds: both go, so a later destroy, status, drift or diff never
+    // takes the render for a running deployment (a whole-environment destroy would otherwise
+    // refuse it as a target the stack no longer has, BST-5206).
     for name in &names {
         if !actions
             .iter()
@@ -1936,8 +1939,11 @@ fn cmd_destroy(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(BastionError::io(f.display(), e)),
             }
+            remove_deployed_render(&root.join(name))?;
         }
     }
+    // An environment none of whose targets keeps a render.
+    let _ = std::fs::remove_dir(&root);
     let mut human = String::new();
     for a in &actions {
         human.push_str(&format!(
@@ -1953,6 +1959,15 @@ fn cmd_destroy(
         human,
         exit,
     ))
+}
+
+/// Remove the deployed render of a destroyed target (absent already: nothing to do).
+fn remove_deployed_render(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(BastionError::io(dir.display(), e)),
+    }
 }
 
 /// `key=value` pairs of a recorded or current target identity.

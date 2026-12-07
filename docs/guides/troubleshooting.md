@@ -490,7 +490,9 @@ The same code refuses:
   build): deploy again with this version first;
 - a destroy of the whole environment while the state directory holds a deployment of a target
   the stack no longer has: destroy that target with the stack as it was, or pass `--target` for
-  the others. If that deployment is gone, remove its record and its deployed directory.
+  the others. If that deployment is gone, remove its record and its deployed directory. A target
+  that a destroy (targeted or not) removed without a failed action leaves neither behind, so
+  retiring a target is: `destroy --target <name>`, then remove it from the stack.
 
 ### `deployment record ... cannot be read` (BST-5013, exit 1)
 

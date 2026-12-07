@@ -296,7 +296,9 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
     longer has.
 
   A record that cannot be read stops deploy and destroy (BST-5013). A target destroyed without
-  a failed action loses its record. `deploy`, `apply` and `provision` make the same comparison
+  a failed action loses its record and its deployed render (`.bastion/deployed/<stack>/<env>/<target>`),
+  so a targeted or partial destroy leaves nothing that a later destroy, `status`, `drift` or
+  `diff` would take for a running deployment. `deploy`, `apply` and `provision` make the same comparison
   before they change anything and refuse a target whose record names other values (BST-5207,
   exit 5): a second deployment under the new names would leave the first one running and
   untracked. Destroy the target with the stack as deployed first, or remove its record when that
