@@ -1453,11 +1453,60 @@ fn action<'a>(doc: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no action {name}: {doc:#}"))
 }
 
+/// A same-named release without the ownership labels may run on the claims, Secrets and
+/// ConfigMap destroy would delete (claims that carry Bastion's labels match the PVC selector
+/// whoever uses them): nothing of the target is removed while it is there.
+#[test]
+fn kubernetes_destroy_removes_nothing_while_a_foreign_release_runs() {
+    let f = k8s_fixture();
+    // ferrum-postgres is listed, but without this stack environment's labels.
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "list"], move |spec| {
+        let owned = spec.argv().iter().any(|a| a == "--selector");
+        CommandOutput::ok(if owned {
+            r#"[{"name":"ferrum-edge"}]"#
+        } else {
+            r#"[{"name":"ferrum-postgres"},{"name":"ferrum-edge"}]"#
+        })
+    });
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_ne!(code, 0, "{doc:#}");
+    let failed = action(&doc, "helm release ferrum-postgres: nothing was removed");
+    assert_eq!(failed["status"], "failed", "{doc:#}");
+    assert!(doc.to_string().contains("BST-5302"), "{doc:#}");
+    let calls = fake.calls();
+    // No uninstall (not even of Bastion's own release), no claim, Secret, ConfigMap, manifest
+    // object or namespace removed.
+    assert!(
+        find(&calls, &["helm", "uninstall"]).is_empty(),
+        "{:#?}",
+        fake.lines()
+    );
+    for c in &calls {
+        let argv = c.argv();
+        let lease = argv.iter().any(|a| a.contains("/leases/"));
+        assert!(
+            !(c.program == "kubectl" && argv.iter().any(|a| a == "delete") && !lease),
+            "removed something: {argv:?}"
+        );
+    }
+    // The record stays for the destroy that removes it all once the cause is fixed.
+    assert!(
+        f.state()
+            .join("deployments/shop/staging/eu-west.json")
+            .exists()
+    );
+    // The Lease this destroy took is released.
+    assert!(cluster.lock().unwrap().lease.is_none());
+}
+
 #[test]
 fn kubernetes_destroy_removes_only_what_bastion_owns() {
     let f = k8s_fixture();
-    // ferrum-foundry is a same-named release without the labels.
-    let (cluster, fake) = deployed_cluster(&f, &["ferrum-foundry"]);
+    let (cluster, fake) = deployed_cluster(&f, &[]);
     // Someone replaced one Secret with their own.
     object(
         &cluster,
@@ -1478,12 +1527,8 @@ fn kubernetes_destroy_removes_only_what_bastion_owns() {
         "{:#?}",
         fake.lines()
     );
-    assert_eq!(
-        action(&doc, "helm release ferrum-foundry")["status"],
-        "skipped"
-    );
     // PVCs only of the data-bearing releases, and only those carrying this stack environment's
-    // ownership labels (a foreign release's claims never match).
+    // ownership labels.
     let pvc = find(&calls, &["delete", "pvc"]);
     assert_eq!(pvc.len(), 1);
     assert_pvc_selector(&pvc[0].argv());
@@ -1504,7 +1549,7 @@ fn kubernetes_destroy_removes_only_what_bastion_owns() {
         action(&doc, "secret ferrum-nexus-credentials")["status"],
         "skipped"
     );
-    // The namespace would take the foreign release and Secret with it: left in place.
+    // The namespace would take the foreign Secret with it: left in place.
     assert!(
         find(&calls, &["delete", "namespace"]).is_empty(),
         "{:#?}",
@@ -1513,7 +1558,6 @@ fn kubernetes_destroy_removes_only_what_bastion_owns() {
     let ns = action(&doc, "namespace ferrum");
     assert_eq!(ns["status"], "skipped", "{doc:#}");
     let why = ns["detail"].as_str().unwrap();
-    assert!(why.contains("helm release ferrum-foundry"), "{why}");
     assert!(why.contains("secret ferrum-nexus-credentials"), "{why}");
     let c = cluster.lock().unwrap();
     assert!(
@@ -3233,11 +3277,12 @@ fn a_failed_application_teardown_keeps_the_infrastructure() {
     assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
 }
 
-/// An application object the teardown left in place although it still runs (here a release of
-/// Bastion's name without this stack environment's labels) keeps the target's managed
-/// infrastructure as well: it may still use the database the blueprint holds. The target's
-/// destroy is `failed` (BST-5309) and nothing of the infrastructure is planned or applied; once
-/// the release is gone, the infrastructure goes.
+/// An application object the teardown left in place although it is still there (here a Secret
+/// of Bastion's name without this stack environment's labels) keeps the target's managed
+/// infrastructure as well: what uses it may still use the database the blueprint holds. The
+/// target's destroy is `failed` (BST-5309) and nothing of the infrastructure is planned or
+/// applied; once the Secret is gone, the infrastructure goes. (A foreign release stops the
+/// whole target earlier, BST-5302.)
 #[test]
 fn an_application_object_left_in_place_keeps_the_infrastructure() {
     let f = k8s_fixture();
@@ -3249,16 +3294,15 @@ fn an_application_object_left_in_place_keeps_the_infrastructure() {
     f.lock();
     let cluster = Shared::default();
     object(&cluster, "namespace", "ferrum", OWNED);
+    // A Secret of Bastion's name exists, but not created by Bastion for shop/staging.
+    object(
+        &cluster,
+        "secret",
+        "ferrum-edge-credentials",
+        r#"{"team":"edge"}"#,
+    );
     let fake = k8s_fake_on(&cluster);
-    // ferrum-edge is installed, but not by Bastion for shop/staging.
-    fake.on_fn(&["helm", "list"], |spec| {
-        let owned = spec.argv().iter().any(|a| a == "--selector");
-        CommandOutput::ok(if owned {
-            "[]"
-        } else {
-            r#"[{"name":"ferrum-edge"}]"#
-        })
-    });
+    fake.on_fn(&["helm", "list"], |_| CommandOutput::ok("[]"));
     fake.ok(
         &["tofu", "show", "-json"],
         &destroy_plan_json_for("shop", "staging", "eu-west"),
@@ -3266,14 +3310,14 @@ fn an_application_object_left_in_place_keeps_the_infrastructure() {
     let (code, doc) = f.json(&fake, DESTROY);
     assert_eq!(code, 4, "{doc:#}\n{:#?}", fake.lines());
     assert_eq!(
-        action(&doc, "helm release ferrum-edge")["status"],
+        action(&doc, "secret ferrum-edge-credentials")["status"],
         "skipped"
     );
     let infra = action(&doc, "infrastructure (aws): not destroyed");
     assert_eq!(infra["status"], "failed", "{doc:#}");
     let why = infra["detail"].as_str().unwrap();
     assert!(
-        why.contains("BST-5309") && why.contains("helm release ferrum-edge"),
+        why.contains("BST-5309") && why.contains("secret ferrum-edge-credentials"),
         "{why}"
     );
     assert!(
@@ -3281,14 +3325,18 @@ fn an_application_object_left_in_place_keeps_the_infrastructure() {
         "{:#?}",
         fake.lines()
     );
-    assert!(find(&fake.calls(), &["helm", "uninstall"]).is_empty());
     let history = std::fs::read_to_string(f.state().join("history/shop/staging.jsonl")).unwrap();
     let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
     assert_eq!(last["status"], "partial", "{last:#}");
     assert_eq!(last["steps"][0]["id"], "eu-west/infra-destroy");
     assert_eq!(last["steps"][0]["status"], "skipped");
 
-    // The release was removed by its owner: the infrastructure goes.
+    // The Secret was removed by its owner: the infrastructure goes.
+    cluster
+        .lock()
+        .unwrap()
+        .objects
+        .remove(&("secret".into(), "ferrum-edge-credentials".into()));
     let fake = k8s_fake_on(&cluster);
     fake.on_fn(&["helm", "list"], |_| CommandOutput::ok("[]"));
     fake.ok(

@@ -2550,9 +2550,9 @@ pub fn destroy_targets(
             // Workloads that may still run keep the infrastructure they run on: destroying it
             // under them would strand their data and leave their teardown impossible. That is
             // an uninstall or removal that failed, and anything the teardown left in place
-            // although it is still there (a release without this stack environment's labels,
-            // for example). Data kept on purpose is not in question: infrastructure destroy
-            // needs --delete-data.
+            // although it is still there (a Secret without this stack environment's labels, for
+            // example; a release without them already failed the target). Data kept on purpose
+            // is not in question: infrastructure destroy needs --delete-data.
             let left = a.kept(&t.name);
             let not_destroyed = format!("infrastructure ({}): not destroyed", infra.provider);
             if a.failed(&t.name) > failed_before {
@@ -2925,6 +2925,38 @@ fn destroy_kubernetes_locked(
                 return false;
             }
         };
+        // A same-named release without this stack environment's labels may run on the claims,
+        // Secrets and ConfigMap destroy would delete (the PVC selector cannot tell its claims
+        // from Bastion's when they carry Bastion's labels): remove nothing of the target while
+        // one is there.
+        let foreign: Vec<&String> = rm
+            .releases
+            .iter()
+            .map(|(n, _)| n)
+            .filter(|n| present.contains(*n) && !owned.contains(*n))
+            .collect();
+        if !foreign.is_empty() {
+            for release in foreign {
+                a.act(
+                    name,
+                    format!("helm release {release}: nothing was removed"),
+                    Err(BastionError::policy(
+                        "BST-5302",
+                        format!(
+                            "Helm release {}/{release} exists and was not installed by Bastion for {}/{} (it lacks the release labels {}); it may use the PersistentVolumeClaims, Secrets and ConfigMap destroy would delete, so nothing of target {name} was removed",
+                            l.namespace,
+                            ex.ctx.stack(),
+                            ex.ctx.env(),
+                            tc.owner_selector
+                        ),
+                    )
+                    .with_hint(
+                        "uninstall, rename or move that release yourself once nothing needs it (or deploy this target elsewhere), then run destroy again",
+                    )),
+                );
+            }
+            return false;
+        }
         for (release, _) in rm.releases.iter().rev() {
             if owned.contains(release) {
                 if !renew_lease(a, tc) {
@@ -2950,16 +2982,6 @@ fn destroy_kubernetes_locked(
                     );
                     return false;
                 }
-            } else if present.contains(release) {
-                a.skip(
-                    name,
-                    format!("helm release {release}"),
-                    format!(
-                        "not installed by Bastion for this stack environment (no release labels {}): left in place",
-                        tc.owner_selector
-                    ),
-                );
-                a.keep(name, format!("helm release {release}"));
             }
         }
         // PersistentVolumeClaims of the data-bearing releases, selected by this stack

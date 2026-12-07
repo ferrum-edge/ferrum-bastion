@@ -365,9 +365,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   installed, because a deployment never removes a release or Secret the stack dropped. A record
   that cannot be read removes nothing for the target (`failed`). It uninstalls only those
   releases that `helm list --selector <those labels>` returns (if `helm list` fails, nothing at all is removed: the target's destroy is `failed`;
+  if a release of one of those names exists in any state Helm lists without the labels, nothing
+  of the target is removed either, before any uninstall: its pods may use the PVCs, Secrets and
+  ConfigMap destroy would delete, so the target's destroy is `failed`, BST-5302;
   if an uninstall fails, the target's PVCs, Secrets, ConfigMap and namespace stay, because the
   release's pods may still use them), deletes PVCs only of owned `ferrum-postgres`/`ferrum-nexus` releases, and deletes Secrets and
-  the ConfigMap by name only after reading their labels; a release or object without them is
+  the ConfigMap by name only after reading their labels; an object without them is
   reported `skipped` and left in place. Before those Secrets, it deletes the ExternalSecrets and
   Certificates of the rendered `manifests/` that carry the labels, then the Secret each one's
   controller wrote for it (read before the object goes: owned by that ExternalSecret, or issued
@@ -420,10 +423,11 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   read) keeps its infrastructure: its workloads may still run on it, so the infrastructure
   destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. So
   does a target whose teardown left an application object in place although it is still there
-  (a Helm release, Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without
-  this stack environment's ownership labels, or one whose ownership or Secret origin could not be
-  read): it may still run on, or use, that infrastructure (a release of Bastion's name on the
-  blueprint's database, for example), so the infrastructure destroy is `failed` (BST-5309,
+  (a Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without this stack
+  environment's ownership labels, or one whose ownership or Secret origin could not be read; a
+  Helm release without the labels already failed the target, BST-5302): what uses it may still
+  run on that infrastructure (on the blueprint's database, for example), so the infrastructure
+  destroy is `failed` (BST-5309,
   naming what was left) and nothing of it is planned or applied. (Compose and Ansible removals
   leave nothing in place without failing: `down` is refused for a project holding foreign
   objects, BST-5307, and the remove playbook fails on a host that is not this stack
@@ -494,7 +498,7 @@ Rules worth knowing:
 | BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5). Also a Kubernetes target whose kube context now reaches another cluster than its record names (`clusterUid`), or one that cannot be identified: nothing is removed for it and it is `failed` |
 | BST-5207 | deploy, apply, provision: a target's last successful deployment, the data a destroy without `--delete-data` kept of it, or (without either) the render of its last, failed attempt is under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives, or its kube context now reaches another cluster than the record names (or one that cannot be identified); refused before anything changes (policy, exit 5) |
-| BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
+| BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step. In `destroy`, a Helm release of the target's names without the labels (BST-5302) fails the target before anything of it is removed |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
 | BST-5308 | the Kubernetes Lease `bastion.<stack>.<env>` exists without this stack environment's ownership labels; it is never taken over, expired or not and with `--force-unlock`, renewed or deleted |
