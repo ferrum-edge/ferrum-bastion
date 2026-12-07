@@ -223,7 +223,9 @@ record behind, the next run prints `recovered the deployment lock left by run ..
 Kubernetes targets also take a `coordination.k8s.io` Lease in the target namespace, so two
 machines cannot deploy or destroy the same environment at once. `deploy` and `destroy` renew it
 before every step and stop if another run has taken it (`Lease ... lost`). Each run deletes its
-Lease when it finishes, whether it succeeded, failed or was interrupted once with Ctrl-C. A Lease
+Lease when it finishes, whether it succeeded, failed or was interrupted once with Ctrl-C, and only
+if the Lease has not changed since the run last read it (`kubectl delete --raw` with a
+resourceVersion precondition): a Lease another run took over in the meantime stays. A Lease
 is left behind when the process was killed (for example with SIGKILL) and after a second Ctrl-C,
 which kills the running tool and exits with status 130 at once.
 

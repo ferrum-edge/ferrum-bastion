@@ -128,6 +128,24 @@ pub fn lease_name(stack: &str, env: &str) -> String {
     format!("bastion.{stack}.{env}")
 }
 
+/// API path of a Lease, for `kubectl delete --raw` (namespace and name are DNS names: nothing to
+/// escape).
+pub fn lease_path(ns: &str, name: &str) -> String {
+    format!("/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}")
+}
+
+/// `DeleteOptions` body that deletes an object only at `resource_version` (409 Conflict
+/// otherwise).
+pub fn lease_delete_options(resource_version: &str) -> Vec<u8> {
+    json!({
+        "kind": "DeleteOptions",
+        "apiVersion": "v1",
+        "preconditions": {"resourceVersion": resource_version},
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// Detect the compose CLI: `docker compose` (plugin) or the standalone `docker-compose`.
 pub fn detect_compose(runner: &dyn Runner) -> Result<Vec<String>> {
     // An operator interrupt during a probe stops the run; it is not "Compose is missing".
@@ -925,15 +943,15 @@ impl<'a> Executor<'a> {
         Err(self.command_failed(&spec, &out))
     }
 
-    /// Release the Lease: deleted only when a fresh read shows this run still holds it. Returns
-    /// whether it was deleted (`false`: absent, or held by another run and left in place).
+    /// Release the Lease: deleted only when a fresh read shows this run still holds it, and only
+    /// at the resourceVersion of that read (a DELETE with a precondition), so a run that took the
+    /// Lease over between the read and the delete keeps it (Conflict: left in place). Returns
+    /// whether it was deleted (`false`: absent, held by another run, or changed since the read).
     pub fn k8s_release_lease(&self, tc: &TargetCtx) -> Result<bool> {
         let name = self.lease_name();
-        let ns = tc
-            .layout
-            .as_ref()
-            .map(|l| l.namespace.clone())
-            .unwrap_or_default();
+        let Some(ns) = tc.layout.as_ref().map(|l| l.namespace.clone()) else {
+            return Ok(false);
+        };
         // Runs after an operator interrupt too, so an interrupted deployment does not leave the
         // Lease blocking the next one until it expires.
         let cleanup = |args: &[&str]| {
@@ -943,9 +961,23 @@ impl<'a> Executor<'a> {
         };
         let get = cleanup(&["get", "lease", &name, "--ignore-not-found", "-o", "json"]);
         let res = match self.read_lease_spec(&ns, &name, get) {
-            Ok(Some(l)) if l.holder == self.run_id => self
-                .run(&cleanup(&["delete", "lease", &name, "--ignore-not-found"]))
-                .map(|_| true),
+            Ok(Some(l)) if l.holder == self.run_id => {
+                let spec = cleanup(&["delete", "--raw", &lease_path(&ns, &name), "-f", "-"])
+                    .stdin(lease_delete_options(&l.resource_version));
+                match self.probe(&spec) {
+                    Ok(out) if out.success() => Ok(true),
+                    Ok(out) if is_conflict(&out.stderr) => {
+                        (self.log)(&format!(
+                            "Lease {name} changed after run {} read it (another run took it over): left in place",
+                            self.run_id
+                        ));
+                        Ok(false)
+                    }
+                    Ok(out) if is_not_found(&out.stderr) => Ok(false),
+                    Ok(out) => Err(self.command_failed(&spec, &out)),
+                    Err(e) => Err(e),
+                }
+            }
             Ok(Some(l)) => {
                 (self.log)(&format!(
                     "Lease {name} is held by run {}, not {}: left in place",

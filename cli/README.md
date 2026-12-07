@@ -206,7 +206,10 @@ before every later step (and before each removal of a destroy): re-read, then `k
 with the observed `resourceVersion` and a new `renewTime`. A Lease this run no longer holds
 (another run took it after it expired, or with `--force-unlock`), that is gone, or whose renewal
 hits a Conflict stops the run before its next change (BST-5002, "Lease lost"). It is deleted at
-the end only when a fresh read shows this run still holds it. That release runs whenever the
+the end only when a fresh read shows this run still holds it, and only at that read's
+`resourceVersion` (`kubectl delete --raw /apis/coordination.k8s.io/v1/namespaces/<ns>/leases/<name>`
+with a `DeleteOptions` precondition on stdin), so a Lease another run took over in between stays
+(the delete gets a Conflict). That release runs whenever the
 Lease step was attempted (a `kubectl create` that timed out or was interrupted may still have
 succeeded), also after an interrupt (with a 30 s timeout), so an interrupted deployment does not
 block the next one. A second interrupt exits 130 at once and leaves the Lease until it expires. A namespace that does not exist has nothing to lock or destroy: destroy

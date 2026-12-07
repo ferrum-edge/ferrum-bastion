@@ -158,6 +158,9 @@ fn k8s_fixture() -> Fixture {
     f
 }
 
+/// The Lease release: a DELETE of the Lease with a resourceVersion precondition.
+const LEASE_RELEASE: &[&str] = &["kubectl", "delete", "--raw"];
+
 /// Ownership labels of shop/staging (render contract section 7).
 const OWNED: &str = r#"{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}"#;
 
@@ -364,10 +367,23 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         }
         CommandOutput::ok("deleted")
     });
+    // The Lease release: `kubectl delete --raw <lease path> -f -` with a resourceVersion
+    // precondition in the DeleteOptions body.
     let c = cluster.clone();
-    fake.on_fn(&["kubectl", "delete", "lease"], move |_| {
-        c.lock().unwrap().lease = None;
-        CommandOutput::ok("deleted")
+    fake.on_fn(&["kubectl", "delete", "--raw"], move |spec| {
+        let want = stdin_json(spec)["preconditions"]["resourceVersion"].clone();
+        let mut c = c.lock().unwrap();
+        let Some(cur) = c.lease.clone() else {
+            return CommandOutput::failed(1, "Error from server (NotFound): leases.coordination.k8s.io \"bastion.shop.staging\" not found");
+        };
+        if want.is_null() || cur["metadata"]["resourceVersion"] != want {
+            return CommandOutput::failed(
+                1,
+                "Error from server (Conflict): Operation cannot be fulfilled on leases.coordination.k8s.io: the ResourceVersion in the precondition does not match. The object might have been modified",
+            );
+        }
+        c.lease = None;
+        CommandOutput::ok(r#"{"kind":"Status","status":"Success"}"#)
     });
     fake.ok(&["helm", "list"], "[]");
     fake.ok(&["helm", "status"], r#"{"info":{"status":"deployed"}}"#);
@@ -470,7 +486,7 @@ fn kubernetes_deploy_secrets_via_stdin_and_ordered_releases() {
         ]
     );
     // Lease taken and released; the release also runs after an operator interrupt.
-    let released = find(&calls, &["delete", "lease"]);
+    let released = find(&calls, LEASE_RELEASE);
     assert!(!released.is_empty());
     assert!(released.iter().all(|c| c.after_interrupt));
     // Taking the Lease is an ordinary command: an interrupt stops it.
@@ -527,7 +543,7 @@ fn kubernetes_existing_secrets_are_kept_and_live_lease_blocks() {
     assert_ne!(code, 0, "{doc:#}");
     assert!(doc.to_string().contains("BST-5002"), "{doc:#}");
     assert!(find(&fake.calls(), &["helm", "upgrade"]).is_empty());
-    assert!(find(&fake.calls(), &["delete", "lease"]).is_empty());
+    assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
 }
 
 #[test]
@@ -554,7 +570,7 @@ fn kubernetes_lease_is_taken_atomically() {
         doc.to_string().contains("taken over from run run-old"),
         "{doc:#}"
     );
-    assert_eq!(find(&calls, &["delete", "lease"]).len(), 1);
+    assert_eq!(find(&calls, LEASE_RELEASE).len(), 1);
     // Renewed before every later step (secrets, 4 releases, verify) with the resourceVersion it
     // last observed, keeping its holder and acquireTime.
     let run_id = doc["runId"].as_str().unwrap();
@@ -588,7 +604,7 @@ fn kubernetes_lease_is_taken_atomically() {
         "{doc:#}"
     );
     assert_eq!(upgrades(&fake), 1, "{:#?}", fake.lines());
-    assert!(find(&fake.calls(), &["delete", "lease"]).is_empty());
+    assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
     assert_eq!(
         cluster.lock().unwrap().lease.as_ref().unwrap()["spec"]["holderIdentity"],
         "run-thief"
@@ -657,7 +673,7 @@ fn kubernetes_lease_is_taken_atomically() {
     assert_ne!(code, 0, "{doc:#}");
     assert!(doc.to_string().contains("BST-5003"), "{doc:#}");
     assert_eq!(upgrades(&fake), 0);
-    assert!(find(&fake.calls(), &["delete", "lease"]).is_empty());
+    assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
 }
 
 /// The Lease step can fail (timeout, interrupt) after `kubectl create` succeeded server-side: the
@@ -690,7 +706,11 @@ fn kubernetes_lease_is_released_when_its_step_fails_after_the_create() {
         .unwrap();
     let release: Vec<&CommandSpec> = calls[create + 1..]
         .iter()
-        .filter(|c| c.argv().iter().any(|a| a == "lease"))
+        .filter(|c| {
+            c.argv()
+                .iter()
+                .any(|a| a == "lease" || a.contains("/leases/"))
+        })
         .collect();
     let verbs: Vec<&str> = release
         .iter()
@@ -706,6 +726,56 @@ fn kubernetes_lease_is_released_when_its_step_fails_after_the_create() {
     assert!(release.iter().all(|c| c.after_interrupt), "{release:#?}");
     assert!(cluster.lock().unwrap().lease.is_none());
     assert!(find(&calls, &["helm", "upgrade"]).is_empty());
+}
+
+/// The release deletes the Lease only at the resourceVersion it read: a run that takes the
+/// Lease over between that read and the delete keeps it (Conflict, left in place).
+#[test]
+fn kubernetes_lease_release_never_deletes_a_lease_taken_over_meanwhile() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    let released = find(&calls, LEASE_RELEASE);
+    assert_eq!(released.len(), 1, "{:#?}", fake.lines());
+    let argv = released[0].argv();
+    assert!(
+        argv.iter()
+            .any(|a| a
+                == "/apis/coordination.k8s.io/v1/namespaces/ferrum/leases/bastion.shop.staging"),
+        "{argv:?}"
+    );
+    // The precondition names the resourceVersion of the holder-checked read.
+    let body = stdin_json(released[0]);
+    assert_eq!(body["kind"], "DeleteOptions");
+    assert!(
+        body["preconditions"]["resourceVersion"].is_string(),
+        "{body}"
+    );
+    assert!(cluster.lock().unwrap().lease.is_none());
+
+    // Another run takes the Lease over right after the read: its Lease survives the release.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "get", "lease"], move |spec| {
+        let mut c = c.lock().unwrap();
+        let text = c.lease.as_ref().map(Value::to_string).unwrap_or_default();
+        // The read that precedes the release (an interrupt-proof cleanup command).
+        if spec.after_interrupt && c.lease.is_some() {
+            c.lease = Some(lease_json("run-next", "2999-01-01T00:00:00.000000Z", "500"));
+        }
+        CommandOutput::ok(&text)
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(find(&fake.calls(), LEASE_RELEASE).len(), 1);
+    assert_eq!(
+        cluster.lock().unwrap().lease.as_ref().unwrap()["spec"]["holderIdentity"],
+        "run-next"
+    );
 }
 
 /// Command lines that change the cluster.
@@ -1119,7 +1189,7 @@ fn kubernetes_destroy_removes_only_what_bastion_owns() {
     );
     // The Lease this destroy took is released (holder-checked, also after an interrupt).
     assert!(c.lease.is_none());
-    let released = find(&calls, &["delete", "lease"]);
+    let released = find(&calls, LEASE_RELEASE);
     assert_eq!(released.len(), 1);
     assert!(released[0].after_interrupt);
 }
@@ -1152,7 +1222,7 @@ fn kubernetes_destroy_holds_the_lease() {
     );
     // Clean namespace: deleted, and the Lease goes with it.
     assert_eq!(find(&calls, &["delete", "namespace", "ferrum"]).len(), 1);
-    assert!(find(&calls, &["delete", "lease"]).is_empty());
+    assert!(find(&calls, LEASE_RELEASE).is_empty());
     assert!(cluster.lock().unwrap().lease.is_none());
 
     // A live deployment holds the Lease: nothing is removed.
@@ -1186,7 +1256,7 @@ fn kubernetes_destroy_holds_the_lease() {
     assert_eq!(find(&calls, &["helm", "uninstall"]).len(), 1);
     assert!(find(&calls, &["delete", "secret"]).is_empty());
     assert!(find(&calls, &["delete", "namespace"]).is_empty());
-    assert!(find(&calls, &["delete", "lease"]).is_empty());
+    assert!(find(&calls, LEASE_RELEASE).is_empty());
 
     // No namespace: nothing to lock or remove, and no error.
     let fake = k8s_fake();
@@ -1316,7 +1386,7 @@ fn kubernetes_destroy_removes_nothing_when_helm_list_fails() {
     let removals: Vec<String> = mutations(&fake)
         .into_iter()
         .filter(|l| {
-            !l.contains(" lease ") && !l.contains("create -f -") && !l.contains("replace -f -")
+            !l.contains("/leases/") && !l.contains("create -f -") && !l.contains("replace -f -")
         })
         .collect();
     assert_eq!(removals, Vec::<String>::new());
