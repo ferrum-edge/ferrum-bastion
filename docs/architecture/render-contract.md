@@ -90,7 +90,10 @@ Releases, installed in this order (Helm release names are fixed):
 
 Generated parameter files: `values/<release>.yaml`, plus `manifests/*.yaml` for objects the
 charts do not own (Namespace, ExternalSecret, Lease, NetworkPolicy additions), and
-`deploy.sh` containing the exact `helm upgrade --install` commands in order.
+`deploy.sh` containing the exact `helm upgrade --install` commands in order. Every value it takes
+from the stack (context, kubeconfig, namespace, file and release names) is a single-quoted shell
+literal, never shell source: `kubernetes.context` is free text, so it is assigned on its own line
+after `KUBE_CONTEXT`, not as the default of a parameter expansion.
 
 Ownership (section 7) on Kubernetes:
 

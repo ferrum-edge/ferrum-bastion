@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-CONTEXT="${KUBE_CONTEXT:-staging-eu-west}"
+CONTEXT="${KUBE_CONTEXT:-}"
+[ -n "$CONTEXT" ] || CONTEXT=staging-eu-west
 NAMESPACE=ferrum
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
 kubectl() { command kubectl --context "$CONTEXT" "$@"; }

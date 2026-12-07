@@ -3986,6 +3986,125 @@ esac
 exit 0
 "#;
 
+/// The rendered `deploy.sh` at `script`, run with [`FAKE_KUBECTL`] and a `helm` that only logs:
+/// `objects` exist (resource, name, what the script's jsonpath prints), `on_create` lists what
+/// `kubectl create -f <file name>` creates. Returns success, stderr and the call log.
+fn run_rendered_deploy(
+    script: &Path,
+    objects: &[(&str, &str, String)],
+    on_create: &[(&str, &str, &str, String)],
+    env: &[(&str, &str)],
+) -> (bool, String, String) {
+    let state = tempfile::tempdir().unwrap();
+    let bin = state.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [
+        ("kubectl", FAKE_KUBECTL),
+        (
+            "helm",
+            "#!/usr/bin/env bash\nprintf 'helm %s\\n' \"$*\" >>\"$FAKE_STATE/log\"\n",
+        ),
+    ] {
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (resource, name, content) in objects {
+        let d = state.path().join("objects").join(resource);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(name), content).unwrap();
+    }
+    let oc = state.path().join("on-create");
+    std::fs::create_dir_all(&oc).unwrap();
+    for (file, resource, name, content) in on_create {
+        let p = oc.join(file);
+        let mut s = std::fs::read_to_string(&p).unwrap_or_default();
+        s.push_str(&format!("{resource} {name} {content}\n"));
+        std::fs::write(p, s).unwrap();
+    }
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(script)
+        .env_remove("KUBE_CONTEXT")
+        .env("FAKE_STATE", state.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let log = std::fs::read_to_string(state.path().join("log")).unwrap_or_default();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        log,
+    )
+}
+
+/// The rendered `deploy.sh` of `env`'s target.
+fn rendered_deploy_script(f: &Fixture, env: &str) -> std::path::PathBuf {
+    common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.ends_with("deploy.sh") && p.contains(env))
+        .map(|p| f.dir.join(p))
+        .unwrap()
+}
+
+/// Stack text never becomes shell code in the rendered `deploy.sh`: a context holding quotes,
+/// command substitution, backticks and parameter expansion reaches kubectl and helm as one
+/// literal argument, and `KUBE_CONTEXT` still overrides it.
+#[test]
+fn kubernetes_rendered_deploy_script_quotes_stack_values() {
+    let f = k8s_fixture();
+    let hostile = r#"ctx'q"$(touch pwned-a)`touch pwned-b`${HOME:-x}"#;
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    std::fs::write(
+        f.stack(),
+        stack.replace(
+            "context: staging-eu-west",
+            &format!("context: '{}'", hostile.replace('\'', "''")),
+        ),
+    )
+    .unwrap();
+    f.lock();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let syntax = std::process::Command::new("bash")
+        .arg("-n")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "{}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let (ok, err, log) = run_rendered_deploy(&script, &[], &[], &[]);
+    assert!(ok, "{err}\n{log}");
+    let dir = script.parent().unwrap();
+    assert!(!dir.join("pwned-a").exists() && !dir.join("pwned-b").exists());
+    let calls: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("upgrade --install") || l.contains("get namespace"))
+        .collect();
+    assert!(calls.len() > 1, "{log}");
+    assert!(
+        calls
+            .iter()
+            .all(|l| l.contains(&format!("--context {hostile} "))
+                || l.contains(&format!("--kube-context {hostile} "))),
+        "{log}"
+    );
+
+    let (ok, err, log) = run_rendered_deploy(&script, &[], &[], &[("KUBE_CONTEXT", "other")]);
+    assert!(ok, "{err}\n{log}");
+    assert!(!log.contains("touch"), "{log}");
+    assert!(log.contains("--context other "), "{log}");
+}
+
 /// The standalone `deploy.sh` checks ExternalSecrets, Certificates and the Secrets their
 /// controllers write as `ferrum-bastion deploy` does: it never takes one over, creates absent
 /// ones (create-only), checks again, and only then applies.
@@ -3994,11 +4113,7 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
     let f = k8s_controller_fixture();
     let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
-    let script = common::files_under(&f.dir)
-        .into_iter()
-        .find(|p| p.ends_with("deploy.sh") && p.contains("staging"))
-        .map(|p| f.dir.join(p))
-        .unwrap();
+    let script = rendered_deploy_script(&f, "staging");
     let text = std::fs::read_to_string(&script).unwrap();
     assert!(
         text.contains("check_owned Certificate certificate.cert-manager.io ferrum-edge-admin-tls ferrum-edge-admin-tls\n")
@@ -4008,48 +4123,7 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
 
     let owned = |name: &str| format!("{name}|shop/staging/managed");
     let run = |objects: &[(&str, &str, String)], on_create: &[(&str, &str, &str, String)]| {
-        let state = tempfile::tempdir().unwrap();
-        let bin = state.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        for (name, body) in [
-            ("kubectl", FAKE_KUBECTL),
-            (
-                "helm",
-                "#!/usr/bin/env bash\nprintf 'helm %s\\n' \"$*\" >>\"$FAKE_STATE/log\"\n",
-            ),
-        ] {
-            let p = bin.join(name);
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        for (resource, name, content) in objects {
-            let d = state.path().join("objects").join(resource);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(name), content).unwrap();
-        }
-        let oc = state.path().join("on-create");
-        std::fs::create_dir_all(&oc).unwrap();
-        for (file, resource, name, content) in on_create {
-            let p = oc.join(file);
-            let mut s = std::fs::read_to_string(&p).unwrap_or_default();
-            s.push_str(&format!("{resource} {name} {content}\n"));
-            std::fs::write(p, s).unwrap();
-        }
-        let out = std::process::Command::new("bash")
-            .arg(&script)
-            .env("FAKE_STATE", state.path())
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-            )
-            .output()
-            .unwrap();
-        let log = std::fs::read_to_string(state.path().join("log")).unwrap_or_default();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-            log,
-        )
+        run_rendered_deploy(&script, objects, on_create, &[])
     };
     let es = "externalsecret.external-secrets.io";
     let cert = "certificate.cert-manager.io";

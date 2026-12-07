@@ -1090,7 +1090,13 @@ fn deploy_script(
     let mut s = String::from("#!/usr/bin/env bash\n");
     s.push_str(&ctx.header(&t.name));
     s.push_str("# Applies this directory WITHOUT Bastion. Create the Secrets listed in README.md first.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n");
-    s.push_str(&format!("CONTEXT=\"${{KUBE_CONTEXT:-{}}}\"\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n", lay.context, sq(&lay.namespace)));
+    // Every stack-derived value is a shell-quoted literal: the context is free text, and the
+    // default of `${KUBE_CONTEXT:-word}` would be expanded (command substitution included).
+    s.push_str(&format!(
+        "CONTEXT=\"${{KUBE_CONTEXT:-}}\"\n[ -n \"$CONTEXT\" ] || CONTEXT={}\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n",
+        sq(&lay.context),
+        sq(&lay.namespace)
+    ));
     let kc = lay
         .kubeconfig
         .as_ref()
@@ -1117,10 +1123,10 @@ fn deploy_script(
     }
     for m in &lay.manifests {
         if let Some((_, objects)) = controlled.iter().find(|(f, _)| f == m) {
-            s.push_str(&format!("create_absent {m}\n"));
+            s.push_str(&format!("create_absent {}\n", sq(m)));
             s.push_str(&check_calls(objects, true));
         }
-        s.push_str(&format!("apply -f {m}\n"));
+        s.push_str(&format!("apply -f {}\n", sq(m)));
     }
     if lay.config_file.is_some() {
         s.push_str(&format!(
@@ -1130,7 +1136,10 @@ fn deploy_script(
     for r in &lay.releases {
         s.push_str(&format!(
             "helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --labels {} --wait --timeout \"$HELM_TIMEOUT\"\n",
-            r.name, r.chart, r.values, sq(&owner)
+            sq(&r.name),
+            sq(&r.chart),
+            sq(&r.values),
+            sq(&owner)
         ));
     }
     s
