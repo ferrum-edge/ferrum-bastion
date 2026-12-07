@@ -854,6 +854,22 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 .hint("use authMode: trusted-proxy behind an identity-aware proxy (oidc)"),
             );
         }
+        if foundry.auth_mode() == FoundryAuth::Static && foundry.replicas() > 1 {
+            // ferrum-foundry docs/deployment.md: static auth keeps sessions in process memory;
+            // the chart refuses replicaCount > 1 (templates/deployment.yaml).
+            push(
+                Diagnostic::error(
+                    "BST-3099",
+                    Category::Validation,
+                    format!(
+                        "Foundry static auth keeps sessions in process memory and runs one replica; replicas is {}",
+                        foundry.replicas()
+                    ),
+                )
+                .path(format!("{pp}/replicas"))
+                .hint("set products.foundry.replicas: 1 (profiles such as api-management default to 2), or use authMode: trusted-proxy"),
+            );
+        }
         if foundry.auth_mode() == FoundryAuth::Static && foundry.oidc.is_some() {
             push(
                 Diagnostic::error(

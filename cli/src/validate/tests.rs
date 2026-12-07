@@ -326,6 +326,10 @@ fn foundry_rules() {
     let mut p = foundry_patch("static");
     p["spec"]["products"]["edge"] = json!({"enabled": false});
     assert!(has(&errors(p), "BST-3010"));
+    // static auth is single-replica (sessions live in process memory)
+    let mut p = foundry_patch("static");
+    p["spec"]["products"]["foundry"]["replicas"] = json!(2);
+    assert!(has(&errors(p), "BST-3099"));
     // static auth refused in protected envs (policy)
     let mut p = foundry_patch("static");
     p["spec"]["environments"] = json!([{"name": "prod", "protected": true, "targets": [{"name": "local", "type": "compose"}]}]);
