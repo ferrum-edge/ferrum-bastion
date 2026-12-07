@@ -82,7 +82,12 @@ managed database blueprints, target-bound local key recovery via marker SHA-256 
 per-target `DeploymentRecord`, post-delete unowned PVC verification, primary Postgres Secret
 non-empty password check, `vmHostsRetired` preserved across `provision`, standalone Kubernetes
 `uninstall.sh`, portable parent-relative VM inventory paths, and GitLab token header file): **exit
-0, 41 PASS, `failures: 0`**, 32 s.
+0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T15:48Z with the release build of commit
+`90f4f8c` (round-16 surviving PostgreSQL PVC protecting managed-PG Nexus credentials/marker, sticky
+legacy unknown Nexus storage backfill, shared literal `CONTEXT` preamble in `uninstall.sh`,
+cryptographic `secretFingerprints` target binding, historical Nexus marker backfill independent of
+stack key declaration, omitted `.data`/empty value recovery, and label-independent PVC prior-use
+probes on deploy): **exit 0, 41 PASS, `failures: 0`**, 33 s.
 
 ## Cases
 
