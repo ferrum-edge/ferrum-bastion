@@ -61,6 +61,8 @@ All notable changes to this project are documented here. The format follows
   backups (ADR-0011), so the setting must not look effective. The `enterprise` profile no longer sets
   backup defaults; use the managed database's snapshots and Edge's admin API `GET /backup`.
 
+- `ferrum-bastion --help` lists exit 4 for "not verified" and exit 130 (second interrupt).
+
 ### Fixed
 
 - The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
@@ -74,6 +76,13 @@ All notable changes to this project are documented here. The format follows
   `infrastructure.variables` is a validation error.
 
 ### Security
+
+- CLI `destroy` refuses a target with managed infrastructure unless `--delete-data` is given (BST-5203,
+  before any confirmation or removal): `tofu destroy` removes the whole blueprint, including a database
+  and disks it holds, and has no data-keeping variant. Previously the blueprint was destroyed without
+  `--delete-data`, contrary to the documentation.
+- CLI `--update-lock` is refused in protected environments also when the lock is current (BST-4003),
+  not only when it is missing or stale.
 
 - Ansible `ferrum_host` reads `/etc/ferrum/bastion.json` before changing a host and refuses one recorded
   for another stack or environment (or not `managed`) instead of overwriting the record; take a host over

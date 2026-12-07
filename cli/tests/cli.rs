@@ -196,6 +196,25 @@ fn lock_check_and_staleness() {
 }
 
 #[test]
+fn protected_environments_refuse_update_lock_even_with_a_current_lock() {
+    let f = Fixture::new("kubernetes-api-management");
+    json(&f, &["lock"]);
+    let before = std::fs::read(f.dir.join("ferrum-stack.lock")).unwrap();
+    for cmd in ["render", "plan"] {
+        let (code, doc) = json(&f, &[cmd, "--env", "production", "--update-lock"]);
+        assert_eq!(code, 5, "{cmd}: {doc:#}");
+        assert!(doc.to_string().contains("BST-4003"), "{cmd}: {doc:#}");
+    }
+    assert_eq!(
+        before,
+        std::fs::read(f.dir.join("ferrum-stack.lock")).unwrap()
+    );
+    // The same flag is accepted outside protected environments.
+    let (code, doc) = json(&f, &["render", "--env", "staging", "--update-lock"]);
+    assert_eq!(code, 0, "{doc:#}");
+}
+
+#[test]
 fn render_and_plan_documents() {
     let f = Fixture::new("kubernetes-api-management");
     json(&f, &["lock"]);

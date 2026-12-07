@@ -8,11 +8,15 @@ pub const EXIT_CODES_HELP: &str = "Exit codes:
   1  runtime or tool failure
   2  usage or validation error
   3  compatibility error (catalog, suite, lockfile missing or stale)
-  4  partial failure (some targets succeeded, some failed)
+  4  partial failure (some targets succeeded, some failed), or not verified (verify: a target
+     where no check passed and at least one was skipped)
   5  safety policy refused or approval required (protected environment, maintenance window,
      promotion, destructive confirmation)
   6  missing dependency (docker, helm, kubectl, ansible-playbook, tofu, a secret-store CLI,
      or a bundle not embedded in this build)
+  130 interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may
+     stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1
+     (BST-6005)
 
 With -o json every command prints exactly one JSON object with
 \"apiVersion\": \"bastion.ferrumedge.com/v1alpha1\" and a \"kind\" to stdout; errors use kind Error.";

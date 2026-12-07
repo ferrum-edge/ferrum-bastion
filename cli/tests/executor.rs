@@ -1762,11 +1762,25 @@ fn destroy_without_state_does_not_report_success() {
         &["provision", "--env", "staging", "--yes"],
     );
     assert_eq!(code, 0, "{doc:#}");
+    // Without --delete-data the blueprint (which may hold a database) is not destroyed at all.
     let fake = FakeRunner::new();
     let (code, doc) = f.json(
         &fake,
         &["destroy", "--env", "staging", "--confirm", "staging"],
     );
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5203"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &destroy);
     assert_ne!(code, 0, "{doc:#}");
     let text = doc.to_string();
     assert!(text.contains("BST-6301"), "{doc:#}");
@@ -1783,10 +1797,7 @@ fn destroy_without_state_does_not_report_success() {
     assert!(wd.is_dir(), "{}", wd.display());
     std::fs::write(wd.join("terraform.tfstate"), "{}").unwrap();
     let fake = FakeRunner::new();
-    let (code, doc) = f.json(
-        &fake,
-        &["destroy", "--env", "staging", "--confirm", "staging"],
-    );
+    let (code, doc) = f.json(&fake, &destroy);
     assert_eq!(code, 0, "{doc:#}");
     assert!(!find(&fake.calls(), &["tofu", "plan", "-destroy"]).is_empty());
 }

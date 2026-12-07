@@ -7,7 +7,7 @@
 #   ferrum-bastion lock
 #   ferrum-bastion provision --env staging          # review the plan, then confirm
 #   ferrum-bastion verify --env staging
-#   ferrum-bastion destroy --env staging --confirm staging
+#   ferrum-bastion destroy --env staging --confirm staging --delete-data   # the whole blueprint
 #
 # Bastion passes products.edge to the blueprint: edge_mode from products.edge.mode and
 # resources_yaml from the content of products.edge.configFile (gateway/resources.yaml), so do

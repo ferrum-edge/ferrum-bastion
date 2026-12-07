@@ -1544,6 +1544,26 @@ fn cmd_destroy(
             format!("{env} is protected; destroy also needs --allow-protected"),
         ));
     }
+    // `tofu destroy` removes a blueprint as a whole, including any database, disks and
+    // load balancer it created: there is no data-keeping variant, so it needs --delete-data.
+    let infra: Vec<&str> = s
+        .selected(&p.eff)
+        .iter()
+        .filter(|t| t.managed_infra().is_some())
+        .map(|t| t.name.as_str())
+        .collect();
+    if !delete_data && !infra.is_empty() {
+        return Err(BastionError::policy(
+            "BST-5203",
+            format!(
+                "{} has managed infrastructure: destroying it removes the whole blueprint, including any database and disks it holds, so destroy needs --delete-data; nothing was removed",
+                infra.join(", ")
+            ),
+        )
+        .with_hint(
+            "pass --delete-data to destroy the blueprint, or --target to destroy only other targets",
+        ));
+    }
     let what = format!(
         "destroy the Bastion-managed deployment of {stack}/{env} ({}){}",
         s.selected(&p.eff)
@@ -1552,7 +1572,7 @@ fn cmd_destroy(
             .collect::<Vec<_>>()
             .join(", "),
         if delete_data {
-            " INCLUDING DATA (volumes, PVCs, Bastion-created namespace)"
+            " INCLUDING DATA (volumes, PVCs, Bastion-created namespace, managed infrastructure and its databases)"
         } else {
             ""
         }

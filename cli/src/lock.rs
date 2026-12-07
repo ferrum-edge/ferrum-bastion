@@ -251,13 +251,21 @@ pub fn write(loaded: &LoadedStack, lock: &Lock) -> Result<PathBuf> {
 }
 
 /// Lock gate for render/plan/deploy: a current lock, or (with `--update-lock`, never in
-/// protected environments) a freshly written one.
+/// protected environments) a freshly written one. A protected environment refuses
+/// `--update-lock` even when the lock is current, so the flag never reaches production.
 pub fn ensure(
     loaded: &LoadedStack,
     catalog: &Catalog,
     update: bool,
     protected: bool,
 ) -> Result<Lock> {
+    if update && protected {
+        return Err(BastionError::policy(
+            "BST-4003",
+            "--update-lock is refused for protected environments",
+        )
+        .with_hint("run `ferrum-bastion lock`, review the lock change like code, and commit it"));
+    }
     match state(loaded, catalog)? {
         LockState::Current(l) => Ok(l),
         other => {
@@ -270,15 +278,6 @@ pub fn ensure(
                 ),
                 LockState::Current(_) => String::new(),
             };
-            if update && protected {
-                return Err(BastionError::policy(
-                    "BST-4003",
-                    format!("{why}; --update-lock is refused for protected environments"),
-                )
-                .with_hint(
-                    "run `ferrum-bastion lock`, review the lock change like code, and commit it",
-                ));
-            }
             if update {
                 let lock = compute(loaded, catalog)?;
                 write(loaded, &lock)?;
