@@ -1,0 +1,25 @@
+kind: "Upstream"
+spec:
+  algorithm: "round_robin"
+  backend_tls_client_cert_path: "/etc/ferrum/backend-identity/tls.crt"
+  backend_tls_client_key_path: "/etc/ferrum/backend-identity/tls.key"
+  backend_tls_server_ca_cert_path: "/etc/ferrum/backend-identity/ca.crt"
+  backend_tls_verify_server_cert: true
+  health_checks:
+    active:
+      healthy_status_codes:
+        - 200
+      http_path: "/readyz"
+      interval_seconds: 10
+      probe_type: "http"
+      timeout_ms: 2000
+      use_tls: true
+  id: "reference-api-upstream"
+  labels:
+    generated-by: "ferrum-alloy"
+  name: "reference-api service"
+  namespace: "ferrum"
+  targets:
+    - host: "reference-service.reference-apps.svc.cluster.local"
+      port: 8080
+      weight: 1

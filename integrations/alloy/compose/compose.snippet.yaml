@@ -1,0 +1,50 @@
+# Compose snippet: the Ferrum Alloy reference service next to a Bastion compose deployment.
+# Merge it with your own compose file, or run it alone:
+#   docker compose -f integrations/alloy/compose/compose.snippet.yaml up -d
+#
+# This is customer application deployment, not a Bastion-managed service (it carries no
+# com.ferrumedge.bastion.* ownership labels). Edge reaches it through gateway resources that the
+# customer or GitForgeOps owns (ADR-0005; see ../edge/).
+#
+# Notes (ferrum-alloy@v1.0.0):
+# - FERRUM_ALLOY_BIND=0.0.0.0:8080 is already set by the image; containers must bind explicitly
+#   (docs/configuration.md:162).
+# - The management listener stays on its default 127.0.0.1:9090 inside the container, so /health
+#   and /metrics are unreachable from other containers. To scrape it on the private network, set
+#   FERRUM_ALLOY_MANAGEMENT_BIND=0.0.0.0:9090 (allowed only with the token below; add
+#   management.tls through alloy.toml so the token is not sent in cleartext) and do NOT publish it.
+# - The token file must hold >= 32 characters and be readable by UID 65532: Compose file secrets
+#   are bind mounts that keep the host owner and mode, e.g.
+#     install -m 0400 -o 65532 -g 65532 /dev/stdin secrets/alloy-management-token
+# - The image is distroless (no shell, no curl), so there is no in-container healthcheck; Edge's
+#   active health check on /readyz and the published /livez are the probes.
+# - Unknown FERRUM_ALLOY_* variables are a startup error (docs/configuration.md "Strictness").
+name: ferrum-alloy-reference
+
+services:
+  reference-service:
+    # Build locally, or replace with your pushed image pinned by digest (repo@sha256:...).
+    build:
+      context: ../reference-service
+    image: reference-service:0.1.0
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      FERRUM_ALLOY_ENVIRONMENT: evaluation
+      FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE: /run/secrets/alloy_management_token
+      # OTLP/HTTP protobuf traces (feature otel). Point at your collector; leave false without one.
+      FERRUM_ALLOY_OTLP_ENABLED: "false"
+      FERRUM_ALLOY_OTLP_ENDPOINT: http://otel-collector:4318/v1/traces
+    secrets:
+      - alloy_management_token
+    ports:
+      # Loopback only: for local checks of /livez, /readyz and the example routes.
+      - "127.0.0.1:8080:8080"
+    stop_grace_period: 45s
+
+secrets:
+  alloy_management_token:
+    file: ./secrets/alloy-management-token

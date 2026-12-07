@@ -1,0 +1,21 @@
+# Edge reaches the service at reference-service.reference-apps.svc.cluster.local:8080 (HTTPS with
+# mTLS; ../reference-service/ferrum-service.toml). Port 9090 exists only for Prometheus scraping.
+apiVersion: v1
+kind: Service
+metadata:
+  name: reference-service
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: reference-service
+  ports:
+    - name: https
+      port: 8080
+      targetPort: https
+      protocol: TCP
+      appProtocol: https
+    - name: management
+      port: 9090
+      targetPort: management
+      protocol: TCP
+      appProtocol: https

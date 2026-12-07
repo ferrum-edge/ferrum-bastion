@@ -1,0 +1,46 @@
+# Only Ferrum Edge gateway pods may reach the application port, and only Prometheus may reach the
+# management port.
+#
+# - Edge pods: namespace `ferrum` (the Bastion kubernetes target namespace in this example) with
+#   the upstream ferrum-gateway chart's selector label app.kubernetes.io/name: ferrum-gateway
+#   (charts/ferrum-gateway/templates/_helpers.tpl "ferrum-gateway.selectorLabels"). This matches
+#   the single-release (ferrum-edge) and cp-dp (ferrum-dp) installs alike.
+# - Management 9090: bound non-loopback in alloy.toml only so Prometheus can scrape; it still
+#   requires the bearer token and serves TLS (management.tls). If you do not scrape, keep the
+#   default loopback bind and delete the second rule.
+# - Kubelet probes come from the node; most CNIs admit them regardless of NetworkPolicy.
+# - A NetworkPolicy does not isolate containers that share the pod's loopback
+#   (ferrum-alloy@v1.0.0 docs/security.md:86,93); do not add sidecars you do not trust.
+# - Network isolation is defence in depth: the service still enforces the verified gateway
+#   identity itself (edge.mode = gateway_required).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: reference-service
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: reference-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ferrum
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ferrum-gateway
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090

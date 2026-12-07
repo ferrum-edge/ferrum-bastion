@@ -1,0 +1,60 @@
+# Service manifest (shared contract ferrum.service_manifest v1; schema in
+# ferrum-alloy@v1.0.0 contracts/ferrum-contracts/schemas/service-manifest/v1.schema.json).
+#
+# `ferrum-alloy edge export --manifest ferrum-service.toml` turns this into reviewable Ferrum Edge
+# resources (see ../edge/). Nothing is applied to a gateway: the generated proxy, upstream and
+# plugin configs are customer / GitForgeOps-owned gateway configuration (Bastion ADR-0005).
+#
+# Values match the Kubernetes reference deployment in ../kubernetes/: the service runs in
+# namespace `reference-apps`, Edge runs in namespace `ferrum` and presents a client certificate
+# (X.509-SVID, SPIFFE URI SAN) mounted at /etc/ferrum/backend-identity/.
+schema = "ferrum.service_manifest"
+schema_version = "1.0"
+
+[service]
+name = "reference-api"
+version = "0.1.0"
+description = "Ferrum Bastion reference service (Ferrum Alloy v1.0.0)"
+
+[api]
+public_path = "/reference"
+service_base_path = "/"
+strip_public_path = true
+
+[upstream]
+host = "reference-service.reference-apps.svc.cluster.local"
+port = 8080
+scheme = "https"
+protocols = ["http1", "http2"]
+# Edge's client certificate and key (its SPIFFE identity) and the CA that signed the service's
+# serving certificate, as paths inside the Edge container.
+gateway_client_cert_path = "/etc/ferrum/backend-identity/tls.crt"
+gateway_client_key_path = "/etc/ferrum/backend-identity/tls.key"
+server_ca_path = "/etc/ferrum/backend-identity/ca.crt"
+
+[health]
+path = "/readyz"
+interval_seconds = 10
+timeout_ms = 2000
+
+[timeouts]
+connect_ms = 2000
+read_ms = 30000
+write_ms = 30000
+
+[gateway]
+namespace = "ferrum"
+correlation_id = true
+# Edge exports OTLP/HTTP from its otel_tracing plugin and refuses cleartext to any host that is
+# not a loopback IP literal (ferrum-alloy@v1.0.0 docs/getting-started.md "Behind Ferrum Edge"),
+# so Edge needs a TLS OTLP/HTTP receiver. As in the upstream topology
+# (examples/edge-observability/collector.yaml), the collector serves plain OTLP/HTTP on 4318 for
+# services and a TLS receiver `otlp/edge` on 4319 for Edge.
+otel_endpoint = "https://otel-collector.observability.svc.cluster.local:4319/v1/traces"
+
+[auth]
+# `edge export` cannot generate Edge authentication yet and refuses mode "gateway"
+# (ferrum-alloy@v1.0.0 docs/security.md:56). With "none" the generated proxy authenticates
+# nobody: add an Edge auth plugin (for example key_auth or jwks_auth) in the GitForgeOps
+# repository before exposing the route.
+mode = "none"

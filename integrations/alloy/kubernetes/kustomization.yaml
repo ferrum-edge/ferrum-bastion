@@ -1,0 +1,39 @@
+# Reference deployment of the Ferrum Alloy reference service behind Ferrum Edge.
+# Render: kubectl kustomize integrations/alloy/kubernetes
+# This is customer application deployment, not Bastion-managed infrastructure: it carries no
+# bastion.ferrumedge.com/* ownership labels and Bastion never applies it.
+#
+# Prerequisites (not created here):
+#   - Secret reference-service-tls (tls.crt, tls.key, ca.crt): serving certificate plus the CA that
+#     issues Edge's client certificate. certificates.yaml shows a cert-manager way to get it.
+#   - Secret reference-service-management-token (key: token, >= 32 characters):
+#       kubectl -n reference-apps create secret generic reference-service-management-token \
+#         --from-file=token=./management-token
+# Optional extras (not listed below on purpose): servicemonitor.yaml (Prometheus Operator CRD),
+# certificates.yaml (cert-manager CRDs, two namespaces).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: reference-apps
+labels:
+  - pairs:
+      app.kubernetes.io/name: reference-service
+      app.kubernetes.io/part-of: ferrum-alloy-reference
+    # Selectors stay as written: kustomize would otherwise also rewrite the NetworkPolicy's
+    # `from` podSelectors (Edge and Prometheus pods).
+    includeSelectors: false
+    includeTemplates: true
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: reference-service-config
+    files:
+      - alloy.toml
+images:
+  # Build and push integrations/alloy/reference-service/Dockerfile, then put the pushed digest here.
+  # The all-zero digest is deliberately unpullable so an unedited render fails closed.
+  - name: reference-service
+    newName: registry.example.com/ferrum/reference-service
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

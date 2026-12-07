@@ -1,0 +1,55 @@
+# OPTIONAL: one way to issue the two certificates with cert-manager (cert-manager.io/v1). Not part
+# of kustomization.yaml because it spans two namespaces. Any issuer works; SPIRE (or the
+# cert-manager csi-driver-spiffe) can issue the gateway SVID instead.
+#
+# Assumes a ClusterIssuer `ferrum-internal-ca` (a CA issuer) that you already operate. Both
+# Secrets then carry ca.crt = that CA, which is exactly what each side needs to verify the other:
+#   - reference-service-tls      -> Alloy server.tls.cert_path/key_path and client_ca_path
+#   - ferrum-gateway-backend-identity -> mounted into the Edge pods at /etc/ferrum/backend-identity
+#     (ferrum-gateway chart values extraVolumes/extraVolumeMounts; see ../README.md), referenced by
+#     the upstream's backend_tls_client_cert_path / _key_path / _server_ca_cert_path.
+#
+# The SPIFFE id in `uris` must equal alloy.toml trust.identities. Alloy reads exactly one SPIFFE
+# URI SAN from the leaf (ferrum-alloy@v1.0.0 docs/security.md:21-26).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: reference-service-tls
+  namespace: reference-apps
+spec:
+  secretName: reference-service-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - server auth
+  dnsNames:
+    - reference-service.reference-apps.svc
+    - reference-service.reference-apps.svc.cluster.local
+  issuerRef:
+    kind: ClusterIssuer
+    name: ferrum-internal-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ferrum-gateway-backend-identity
+  namespace: ferrum
+spec:
+  secretName: ferrum-gateway-backend-identity
+  duration: 720h
+  renewBefore: 240h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  usages:
+    - client auth
+  uris:
+    - spiffe://example.org/ns/ferrum/sa/ferrum-gateway
+  issuerRef:
+    kind: ClusterIssuer
+    name: ferrum-internal-ca

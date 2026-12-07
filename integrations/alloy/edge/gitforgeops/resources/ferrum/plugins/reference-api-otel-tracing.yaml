@@ -1,0 +1,13 @@
+kind: "PluginConfig"
+spec:
+  config:
+    endpoint: "https://otel-collector.observability.svc.cluster.local:4319/v1/traces"
+    include_url_path: false
+    service_name: "ferrum-edge-ferrum"
+    trace_context_trust: "untrusted"
+  enabled: true
+  id: "reference-api-otel-tracing"
+  namespace: "ferrum"
+  plugin_name: "otel_tracing"
+  proxy_id: "reference-api"
+  scope: "proxy"

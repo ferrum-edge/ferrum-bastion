@@ -1,0 +1,167 @@
+# Alloy integration: recorded results
+
+- **Date:** 2026-12-06
+- **Host:** macOS arm64 with Docker Desktop (Docker Engine 29.5.2, `linux/arm64`) and OpenSSL 3.6.4
+- **Subject:** `integrations/alloy/` (reference service, Dockerfile, Kubernetes manifests, compose
+  snippet, Edge resources)
+- **Reproduce:** `tests/integration/alloy/run.sh`. Exit 0 means every check passed.
+
+## Versions
+
+| Item | Value |
+|---|---|
+| ferrum-alloy | `1.0.0` from `git+https://github.com/ferrum-edge/ferrum-alloy?tag=v1.0.0#d95e7aecd526c8973be7b1369519c342b086b3bf` (`Cargo.lock`) |
+| ferrum-alloy-cli (`edge export`, `check`) | `1.0.0`, built from `git archive v1.0.0` of a read-only checkout. `ferrum-alloy version` prints: Edge contract v1.0.1 (`a2974b9f1594…`), service manifest schema `ferrum.service_manifest 1.x` |
+| Ferrum Edge image | `ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631` (v1.0.1) |
+| GitForgeOps image | `ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6` (v1.0.1) |
+| Docker builder | `rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e` |
+| Docker runtime | `gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2` |
+| Host Rust used by `run.sh` | `rustc 1.99.0 (b940084d7 2026-09-28)`, `cargo 1.99.0`. On this host `~/.cargo/bin/cargo` is a symlink to the stable toolchain, not a rustup proxy, so `rust-toolchain.toml` (1.98.1) is not applied. |
+| Pinned toolchain, checked separately | `rustc 1.98.1 (48a229cea 2026-09-01)`, invoked from `~/.rustup/toolchains/1.98.1-aarch64-apple-darwin/bin` |
+
+## Commands and outcomes
+
+### 1. Pinned toolchain 1.98.1 (run by hand, all from `integrations/alloy/reference-service`)
+
+```text
+cargo build --release --locked                                          exit 0
+cargo fmt --check                                                       exit 0
+cargo clippy --release --locked --all-targets -- -D warnings            exit 0
+```
+
+The first `cargo build --release` resolved the git dependency and wrote `Cargo.lock`, which
+records commit `d95e7aec…`. It finished in about 23 s.
+
+### 2. `tests/integration/alloy/run.sh` (final run: exit 0, 41 PASS, 0 FAIL, 0 SKIP)
+
+Command: `CARGO_TARGET_DIR=<scratch> ALLOY_CLI_PATH=<scratch>/ferrum-alloy tests/integration/alloy/run.sh`
+
+```text
+PASS  cargo fmt --check                                          expected=0 got=0
+PASS  cargo clippy -D warnings                                   expected=0 got=0
+PASS  cargo build --release --locked                             expected=0 got=0
+PASS  local app /livez                                           expected=200 got=200
+PASS  local app /readyz                                          expected=200 got=200
+PASS  local app /hello                                           expected=200 got=200
+PASS  local management /livez (token-free)                       expected=200 got=200
+PASS  local management /readyz (token-free)                      expected=200 got=200
+PASS  local management /health without token                     expected=401 got=401
+PASS  local management /health with token                        expected=200 got=200
+PASS  local management /metrics with token                       expected=200 got=200
+PASS  local management /health wrong token                       expected=401 got=401
+PASS  local SIGTERM exit code                                    expected=0 got=0
+PASS  docker build                                               expected=0 got=0
+PASS  image user                                                 expected=65532:65532 got=65532:65532
+PASS  container app /livez                                       expected=200 got=200
+PASS  container app /readyz                                      expected=200 got=200
+PASS  container app /hello                                       expected=200 got=200
+PASS  container management /health without token                 expected=401 got=401
+PASS  container management /health with token                    expected=200 got=200
+PASS  container management /metrics with token                   expected=200 got=200
+PASS  container SIGTERM exit code                                expected=0 got=0
+PASS  test certificates generated                                expected=0 got=0
+PASS  ferrum-edge validate --mode file (snippet)                 expected=0 got=0
+PASS  gitforgeops validate (resources tree)                      expected=0 got=0
+PASS  ferrum-alloy check kubernetes/alloy.toml (+Deployment env) expected=0 got=0
+PASS  kubeconform -strict (kustomize output)                     expected=0 got=0
+PASS  kubeconform (optional CRD files; CRDs are skipped)         expected=0 got=0
+PASS  compose config --quiet (snippet)                           expected=0 got=0
+PASS  gateway-mode /livez without client cert (exempt)           expected=200 got=200
+PASS  gateway-mode /hello without client cert                    expected=403 got=403
+PASS  gateway-mode /hello with untrusted SPIFFE id               expected=403 got=403
+PASS  gateway-mode /hello with gateway SPIFFE id                 expected=200 got=200
+PASS  gateway-mode management /metrics over TLS without token    expected=401 got=401
+PASS  gateway-mode management /metrics over TLS with token       expected=200 got=200
+PASS  Edge readiness (ferrum-edge health)                        expected=0 got=0
+PASS  through Edge GET /reference/whoami                         expected=200 got=200
+PASS  Alloy saw a verified gateway                               expected=true got=true
+PASS  verified gateway identity                                  expected=spiffe://example.org/ns/ferrum/sa/ferrum-gateway got=spiffe://example.org/ns/ferrum/sa/ferrum-gateway
+PASS  Edge correlation_id echoes x-request-id                    expected=yes got=yes
+PASS  through Edge GET /reference/hello                          expected=200 got=200
+ALL CHECKS PASSED
+```
+
+This is the body Alloy returned through Edge, using the committed `edge/resources.snippet.yaml`
+unchanged and the container configured with `kubernetes/alloy.toml`:
+
+```json
+{"verified_gateway":true,"gateway_identity":"spiffe://example.org/ns/ferrum/sa/ferrum-gateway","consumer_username":null,"authenticated_identity":null}
+```
+
+`ferrum-edge validate --mode file --spec resources.snippet.yaml` in the pinned Edge image
+reported:
+
+- `Spec: OK`
+- `Proxies: 1, Consumers: 0, Upstreams: 1, Plugin configs: 2`
+- `Startup security: OK`
+- `Validation passed.`
+
+The throwaway test client certificate was mounted at `/etc/ferrum/backend-identity/`, because
+Edge reads the TLS files while validating. `gitforgeops validate` in the pinned GitForgeOps image
+reported `namespace=<all> desired=4 on_disk=4 (ferrum)` and then `Validation passed.` (its
+bundled Edge validator also needs the certificate paths to exist).
+
+kubeconform v0.8.0 validated the `kubectl kustomize` output:
+
+- Main files: 5 resources, Valid 5.
+- `servicemonitor.yaml` and `certificates.yaml`: 3 resources, Skipped 3. They are CRDs, and no
+  schemas were loaded for them.
+
+### 3. Docker build
+
+The image was first built with an empty cache:
+
+```text
+docker build -t bastion-alloy-ref:it integrations/alloy/reference-service
+exit 0, 46 s wall time
+```
+
+That build pulled the two pinned base images and compiled with Rust 1.98.1 inside the builder.
+Later runs reused the BuildKit cache. `docker image inspect` shows `Config.User` = `65532:65532`.
+`run.sh` removes the image on exit, and also removes the containers `bastion-alloy-it`,
+`bastion-alloy-it-gw` and `bastion-alloy-it-edge` and the network `bastion-alloy-it-net`.
+After the final run, `docker ps -a`, `docker images` and `docker network ls` showed none of them.
+
+### 4. Edge resources generation (upstream CLI)
+
+```text
+ferrum-alloy edge export --manifest ferrum-service.toml --output edge.export.yaml                # exit 0
+ferrum-alloy edge export --manifest ferrum-service.toml --format gitforgeops --output <empty dir> # exit 0, 4 files
+```
+
+The output is committed byte for byte under `integrations/alloy/edge/`, below a header comment in
+`resources.snippet.yaml`.
+
+## Problems found (reported, not hidden)
+
+1. **An unknown `FERRUM_ALLOY_*` variable is fatal.** The first `run.sh` attempt exported a helper
+   variable named `FERRUM_ALLOY_CLI`. The service refused to start with:
+   `Error: Config(Env { name: "FERRUM_ALLOY_CLI", message: "unknown FERRUM_ALLOY_* variable (see docs/configuration.md)" })`.
+   This is documented upstream behaviour (`docs/configuration.md` "Strictness"). `run.sh` now
+   starts the binary with `env -i` and names its own variable `ALLOY_CLI_PATH`. The README warns
+   operators.
+2. **Host toolchain warning (not upstream).** Every local release build prints
+   `warning: stripping debug info with rust-objcopy failed: signal: 6 (SIGABRT)` because the
+   rustup toolchains on this host lack `libLLVM.dylib`. Cargo's release profile strips debug info
+   by default. The build still succeeds and the binary works. The Linux Docker build does not show
+   the warning.
+3. **Upstream deprecation warning (informational).** Building the ferrum-alloy workspace itself
+   with rustc 1.99.0 warns about the deprecated `Atomic::<u64>::fetch_update` at
+   `crates/ferrum-alloy/src/server.rs:1013`. It is a warning, not an error, and Cargo caps lints
+   for the git dependency in the reference service.
+4. **`ferrum-alloy check --no-env` rejects the Kubernetes `alloy.toml`.** It exits 3 with
+   `error: management.bind 0.0.0.0:9090 is not loopback; set management.token`, because
+   `--no-env` ignores `FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE`. With the Deployment's environment the
+   same file is valid (exit 0). This is expected behaviour, and the README documents it.
+
+## Not tested
+
+- **Kubernetes.** No deployment to a real cluster (no kind run). The manifests were only
+  schema-validated, and CRD-backed objects (ServiceMonitor, Certificate) were not
+  schema-validated at all.
+- **OTLP export.** Not exercised: no collector ran. Edge logged
+  `DNS warmup failed for otel-collector.observability.svc.cluster.local` for the snippet's
+  `otel_tracing` endpoint, and proxying was unaffected.
+- **Compose.** The compose snippet was checked only with `docker-compose config --quiet`
+  (Compose 5.5.1); `up` was not run. The same image and runtime flags were exercised by
+  `docker run` in `run.sh`.

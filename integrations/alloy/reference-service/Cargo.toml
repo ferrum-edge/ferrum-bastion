@@ -1,0 +1,46 @@
+# Ferrum Bastion reference service built with Ferrum Alloy v1.0.0.
+#
+# Alloy is git-only (not on crates.io): pin the release tag, and commit Cargo.lock so the
+# resolved commit (d95e7aecd526c8973be7b1369519c342b086b3bf for v1.0.0) is reproducible
+# (ferrum-alloy@v1.0.0 docs/getting-started.md:3-11, docs/release.md:7-18).
+[package]
+name = "reference-service"
+description = "Minimal Ferrum Alloy service that Bastion uses as a reference deployment behind Ferrum Edge"
+version = "0.1.0"
+edition = "2024"
+# Alloy's MSRV (ferrum-alloy@v1.0.0 Cargo.toml:23, docs/release.md:90-92).
+rust-version = "1.94"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+
+[[bin]]
+name = "reference-service"
+path = "src/main.rs"
+
+[dependencies]
+# Features (crates/ferrum-alloy/Cargo.toml [features]):
+#   otel  - OTLP/HTTP trace export (FERRUM_ALLOY_OTLP_ENABLED / FERRUM_ALLOY_OTLP_ENDPOINT)
+#   tls   - rustls listener and verified client-certificate identity (SPIFFE gateway identity)
+#   edge  - Ferrum Edge trust modes (edge.mode = gateway_required) and GatewayContext
+ferrum-alloy = { git = "https://github.com/ferrum-edge/ferrum-alloy", tag = "v1.0.0", features = ["otel", "tls", "edge"] }
+# Same direct dependencies the `ferrum-alloy new` template writes
+# (crates/ferrum-alloy-cli/templates/base/Cargo.toml.tmpl).
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+
+# A standalone workspace: this crate is never part of the Bastion CLI workspace.
+[workspace]

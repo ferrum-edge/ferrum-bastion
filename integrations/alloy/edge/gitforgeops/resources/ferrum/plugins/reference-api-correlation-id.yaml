@@ -1,0 +1,11 @@
+kind: "PluginConfig"
+spec:
+  config:
+    echo_downstream: true
+    header_name: "x-request-id"
+  enabled: true
+  id: "reference-api-correlation-id"
+  namespace: "ferrum"
+  plugin_name: "correlation_id"
+  proxy_id: "reference-api"
+  scope: "proxy"

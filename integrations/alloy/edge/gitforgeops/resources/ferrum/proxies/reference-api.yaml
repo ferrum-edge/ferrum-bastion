@@ -1,0 +1,17 @@
+kind: "Proxy"
+spec:
+  backend_connect_timeout_ms: 2000
+  backend_read_timeout_ms: 30000
+  backend_scheme: "https"
+  backend_write_timeout_ms: 30000
+  id: "reference-api"
+  labels:
+    generated-by: "ferrum-alloy"
+  listen_path: "/reference"
+  name: "reference-api"
+  namespace: "ferrum"
+  plugins:
+    - plugin_config_id: "reference-api-correlation-id"
+    - plugin_config_id: "reference-api-otel-tracing"
+  strip_listen_path: true
+  upstream_id: "reference-api-upstream"
