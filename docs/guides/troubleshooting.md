@@ -518,6 +518,18 @@ Objects whose owner was just deleted (ReplicaSets, Pods, ControllerRevisions, En
 Endpoints of Bastion's own workloads) are left to the garbage collector for up to 30 seconds; if
 one is still there after that, it is named and the namespace is kept. Run destroy again.
 
+That listing is one API request per resource type, so an object another writer creates during it
+(in a type already listed) or before the delete is deleted with the namespace. Stop every other
+writer to the namespace for the whole `destroy --delete-data`, or set
+`kubernetes.createNamespace: false` to keep the namespace.
+
+### `namespace <ns>: left in place: kubernetes.createNamespace is false`
+
+A deployment of this stack environment created the namespace, but the stack now sets
+`kubernetes.createNamespace: false`, so `destroy --delete-data` removed Bastion's objects in it
+and left the namespace. Delete it yourself once nothing else uses it, or set `createNamespace`
+back to `true` (the default) and destroy again.
+
 ## Protected environments (exit 5)
 
 | Code | Refusal | What to do |

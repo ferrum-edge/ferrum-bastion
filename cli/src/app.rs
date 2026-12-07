@@ -2382,7 +2382,11 @@ struct K8sRemovals {
     releases: Vec<(String, bool)>,
     secrets: Vec<String>,
     config_map: bool,
+    /// The current stack has `kubernetes.createNamespace` (only then may destroy delete the
+    /// namespace: `false` is the operator's opt-out, whatever an earlier deployment did).
     create_namespace: bool,
+    /// A recorded deployment created the namespace (reported when the opt-out keeps it).
+    namespace_recorded: bool,
     /// Recorded objects of `manifests/`, added to those of the render.
     objects: Vec<exec::RenderedObject>,
 }
@@ -2399,6 +2403,7 @@ impl K8sRemovals {
             secrets: exec::managed_secret_names(l),
             config_map: l.config_file.is_some(),
             create_namespace: l.create_namespace,
+            namespace_recorded: false,
             objects: Vec::new(),
         };
         let Some(rec) = rec else {
@@ -2415,7 +2420,7 @@ impl K8sRemovals {
             }
         }
         rm.config_map |= rec.config_map;
-        rm.create_namespace |= rec.namespace_created;
+        rm.namespace_recorded = rec.namespace_created;
         rm.objects = rec
             .manifest_objects
             .iter()
@@ -2657,6 +2662,13 @@ fn destroy_kubernetes_locked(
     if delete_data && rm.create_namespace {
         return destroy_namespace(a, tc, &l.namespace, &kept);
     }
+    if delete_data && rm.namespace_recorded {
+        a.skip(
+            name,
+            format!("namespace {}", l.namespace),
+            "left in place: kubernetes.createNamespace is false, so Bastion never deletes it, although a deployment of this stack environment created it; delete it yourself once nothing else uses it".into(),
+        );
+    }
     false
 }
 
@@ -2823,14 +2835,15 @@ fn first_of(items: &[String], n: usize) -> String {
     s
 }
 
-/// Delete the namespace Bastion created (`destroy --delete-data`), only when it carries this
-/// stack environment's ownership labels, this destroy left nothing of another owner in it
-/// (`kept`), and a fresh listing finds no object without those labels; a listing that fails or
-/// cannot be parsed keeps it (fail closed). The Lease is renewed before that listing, so the
-/// DELETE is the next call after the listing that found the namespace clean. Kubernetes cannot
-/// fence other writers out of a namespace, so an object another writer creates in that one
-/// round trip is deleted with it (documented in the threat model). Returns whether it was
-/// deleted.
+/// Delete the namespace Bastion created (`destroy --delete-data`, and only while the stack has
+/// `kubernetes.createNamespace`), only when it carries this stack environment's ownership
+/// labels, this destroy left nothing of another owner in it (`kept`), and a fresh listing finds
+/// no object without those labels; a listing that fails or cannot be parsed keeps it (fail
+/// closed). The Lease is renewed before that listing, so the DELETE is the next call after the
+/// listing that found the namespace clean. That listing is one API list per resource type, one
+/// after another, and Kubernetes cannot fence other writers out of a namespace: an object
+/// another writer creates from the start of the listing to the DELETE (in a type already
+/// listed) is deleted with it (documented in the threat model). Returns whether it was deleted.
 fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String]) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();

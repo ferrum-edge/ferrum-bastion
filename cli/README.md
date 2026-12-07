@@ -334,7 +334,9 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   A retry after a failed Secret delete then still removes it. If the labels cannot be added, the
   Certificate is not deleted either; nor is an ExternalSecret or Certificate whose Secret cannot
   be read (`failed`), so a later destroy can still read, label and remove both.
-- `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
+- `--delete-data` deletes a namespace Bastion created (by name, labels checked), and only while
+  the stack has `kubernetes.createNamespace` (the default; with `false`, destroy never deletes
+  the namespace, even one an earlier deployment created, and reports it `skipped`), only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
   fresh listing finds no object without this stack environment's ownership labels. The listing
   covers every namespaced resource type the API server can list
@@ -349,12 +351,16 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
   fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
   empty). The Lease is renewed before that listing, so `kubectl delete namespace` is the next
-  call after the listing that found the namespace clean. Kubernetes cannot keep other writers
-  out of a namespace, so an object that another tool or person creates in the namespace in that
-  short window (one API round trip) is deleted with it, and once the delete is issued nothing can
-  undo it. This affects only `destroy --delete-data` and only a namespace Bastion created
-  (`createNamespace`, labels checked): keep other tools' objects out of that namespace, or set
-  `kubernetes.createNamespace: false` so Bastion never deletes the namespace.
+  call after the listing that found the namespace clean. That listing is not one snapshot:
+  `kubectl get` lists each resource type with its own API request, one after another, and
+  Kubernetes cannot keep other writers out of a namespace. So an object that another tool or
+  person creates in the namespace from the start of the final listing to the delete (in a type
+  already listed: the whole listing, dozens of requests on a cluster with many custom resource
+  types, not one round trip) is deleted with it, and once the delete is issued nothing can undo
+  it. This affects only `destroy --delete-data`, and only a namespace Bastion created
+  (labels checked) while the stack has `createNamespace`: stop every other writer to that
+  namespace for the whole destroy, or set `kubernetes.createNamespace: false` so Bastion never
+  deletes the namespace.
 - Infrastructure destroy of a target whose provision succeeded according to the history, and
   that no later destroy undid, reports `failed` instead of "destroying" nothing:
   - with local state (no remote `infrastructure.backend`) whose state file is missing (BST-6301:
