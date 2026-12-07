@@ -11,6 +11,8 @@ spec:
   products: [edge]
   footprint: "Mesh control plane + per-node agents; requires Gateway API experimental CRDs v1.5.1 and Kubernetes >= 1.29."
   costDrivers: "Per-node agent overhead plus control plane."
+  evidence:
+    - "nothing shipped"
   limitations:
     - "Planned: Bastion does not yet render ferrum-mesh values; use the vendored chart and upstream docs directly."
     - "The mesh chart cannot be digest-pinned for node-agent/ambient tiers (upstream gap)."

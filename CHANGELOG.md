@@ -21,6 +21,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Profile statuses follow ADR-0009 (`qualified`, `partial`, `experimental`, `planned`, `unsupported`)
+  instead of `supported`, and every profile lists its `spec.evidence`. `local`, `gateway`,
+  `api-management` and `migration-evaluation` are `partial` (recorded runs under `tests/`); the others
+  are `experimental`, and `mesh` stays `planned`. The Linux VM target is `partial`.
+  `scripts/verify-catalog.py` refuses a `partial` or `qualified` profile without existing `tests/`
+  evidence. The `enterprise` profile no longer claims backups.
 - Azure `edge-vmss-fleet`/`azure-vmss-fleet` and GCP `edge-mig-fleet`/`gcp-mig-fleet` gain
   `enable_http_listener` and `enable_https_listener` (default `true`, as in the AWS fleet). Only enabled
   listeners get load balancer rules or forwarding-rule ports, NSG/firewall ports and `gateway_endpoints`

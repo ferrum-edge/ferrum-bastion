@@ -46,8 +46,10 @@ def profiles_doc() -> str:
     out = [HEADER.format(sources="profiles/*/profile.yaml"), "# Deployment profiles\n\n"]
     out.append(
         "A profile supplies defaults for a `ferrum-stack.yaml` (`spec.profile`). Anything the stack sets "
-        "overrides the profile. Status follows [qualification](architecture/qualification.md): the CLI "
-        "refuses `planned` profiles and warns on `experimental` ones.\n\n"
+        "overrides the profile. Status follows [qualification](architecture/qualification.md) (ADR-0009): "
+        "`partial` means some lifecycle operations ran for real and are recorded under `tests/`; "
+        "`experimental` means static render only. The CLI refuses `planned` and `unsupported` profiles "
+        "and warns on `experimental` ones.\n\n"
     )
     out.append("| Profile | Status | Targets | Products | Summary |\n|---|---|---|---|---|\n")
     for doc in profiles:
@@ -63,6 +65,11 @@ def profiles_doc() -> str:
         out.append(f"- **Products:** {cell(spec.get('products'))}\n")
         out.append(f"- **Footprint:** {cell(spec.get('footprint'))}\n")
         out.append(f"- **Cost drivers:** {cell(spec.get('costDrivers'))}\n")
+        evidence = spec.get("evidence") or []
+        if evidence:
+            out.append("- **Evidence:**\n")
+            for item in evidence:
+                out.append(f"  - {cell(item)}\n")
         limits = spec.get("limitations") or []
         if limits:
             out.append("- **Limitations:**\n")

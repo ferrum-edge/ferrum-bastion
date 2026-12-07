@@ -4,13 +4,17 @@ kind: Profile
 metadata:
   id: migration-evaluation
   title: Migration Evaluation
-  status: supported
+  status: partial
 spec:
   summary: "An isolated Ferrum Edge environment that runs configuration converted by ferrum-migration, for acceptance testing before any production cutover."
   supportedTargets: [compose, kubernetes]
   products: [edge, migration, anvil]
   footprint: "One file-mode Edge instance fed by the converted resources document."
   costDrivers: "Minimal; one gateway instance."
+  evidence:
+    - "tests/integration/migration: integrations/migration/onboard.sh evaluated with the hardened Edge container path (cases A-I)"
+    - "tests/integration/migration case J: step 5 through ferrum-bastion on Docker Compose (lock, deploy, curl acceptance, destroy); two routes answered 502 because their stub backends were not on the project network"
+    - "kubernetes target with this profile: not exercised"
   limitations:
     - "Never redirects production traffic; cutover is a separate, explicitly approved step."
     - "Routes ferrum-migration refuses become 503 placeholders and are listed in the report."

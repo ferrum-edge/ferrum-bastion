@@ -11,8 +11,10 @@ spec:
   products: [edge, foundry, nexus]
   footprint: "As enterprise, plus a private OCI registry and file store reachable from the isolated network."
   costDrivers: "Registry and artifact storage; transfer media/process."
+  evidence:
+    - "static render only; no bundle-export tooling ships"
   limitations:
-    - "Planned: bundle export (scripts/airgap-bundle.sh) is experimental; image mirroring uses standard tools (crane/skopeo/oras) you install."
+    - "No bundle-export tooling ships with Bastion: mirror the lockfile's image digests, binaries and vendored charts with standard tools you install (crane, skopeo, oras) and point kubernetes.imageRegistryMirror at the mirror; for VMs override the Ansible role variable ferrum_edge_binary_url."
     - "Nexus image must be built on a connected host and mirrored."
   defaults:
     products:

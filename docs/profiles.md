@@ -2,25 +2,25 @@
 
 # Deployment profiles
 
-A profile supplies defaults for a `ferrum-stack.yaml` (`spec.profile`). Anything the stack sets overrides the profile. Status follows [qualification](architecture/qualification.md): the CLI refuses `planned` profiles and warns on `experimental` ones.
+A profile supplies defaults for a `ferrum-stack.yaml` (`spec.profile`). Anything the stack sets overrides the profile. Status follows [qualification](architecture/qualification.md) (ADR-0009): `partial` means some lifecycle operations ran for real and are recorded under `tests/`; `experimental` means static render only. The CLI refuses `planned` and `unsupported` profiles and warns on `experimental` ones.
 
 | Profile | Status | Targets | Products | Summary |
 |---|---|---|---|---|
-| [`local`](#local) | supported | compose, kubernetes | edge, foundry, nexus | Evaluate Ferrum Edge (optionally Foundry and Nexus) on one workstation with Docker. No cloud account needed. |
-| [`gateway`](#gateway) | supported | compose, kubernetes, vm | edge | A standalone Ferrum Edge gateway (file mode, or database mode with PostgreSQL) without supporting products. |
-| [`api-management`](#api-management) | supported | compose, kubernetes | edge, foundry, nexus, gitforgeops | Ferrum Edge in database mode with Foundry (admin UI) and Nexus (developer portal); GitForgeOps optional. |
-| [`ai-gateway`](#ai-gateway) | supported | compose, kubernetes, vm | edge, foundry | Ferrum Edge configured for its AI/LLM gateway plugins (ai_federation, ai_rate_limiter, ai_prompt_shield, mcp_gateway, ...), with optional Foundry. |
-| [`enterprise`](#enterprise) | supported | kubernetes, vm | edge, foundry, nexus, gitforgeops, anvil | Highly available Edge with admin TLS, external secrets, managed PostgreSQL, monitoring, backups and protected environments. |
-| [`distributed`](#distributed) | supported | kubernetes, vm | edge, foundry | Central or regional control planes (cp) with many data planes (dp) across regions and clusters. |
-| [`hybrid`](#hybrid) | supported | kubernetes, vm | edge, foundry | Control planes in one environment (cloud or data center) and data planes split across cloud Kubernetes and on-prem VMs. |
-| [`migration-evaluation`](#migration-evaluation) | supported | compose, kubernetes | edge, migration, anvil | An isolated Ferrum Edge environment that runs configuration converted by ferrum-migration, for acceptance testing before any production cutover. |
+| [`local`](#local) | partial | compose, kubernetes | edge, foundry, nexus | Evaluate Ferrum Edge (optionally Foundry and Nexus) on one workstation with Docker. No cloud account needed. |
+| [`gateway`](#gateway) | partial | compose, kubernetes, vm | edge | A standalone Ferrum Edge gateway (file mode, or database mode with PostgreSQL) without supporting products. |
+| [`api-management`](#api-management) | partial | compose, kubernetes | edge, foundry, nexus, gitforgeops | Ferrum Edge in database mode with Foundry (admin UI) and Nexus (developer portal); GitForgeOps optional. |
+| [`ai-gateway`](#ai-gateway) | experimental | compose, kubernetes, vm | edge, foundry | Ferrum Edge configured for its AI/LLM gateway plugins (ai_federation, ai_rate_limiter, ai_prompt_shield, mcp_gateway, ...), with optional Foundry. |
+| [`enterprise`](#enterprise) | experimental | kubernetes, vm | edge, foundry, nexus, gitforgeops, anvil | Highly available Edge with admin TLS, external secrets, managed PostgreSQL, monitoring and protected environments. |
+| [`distributed`](#distributed) | experimental | kubernetes, vm | edge, foundry | Central or regional control planes (cp) with many data planes (dp) across regions and clusters. |
+| [`hybrid`](#hybrid) | experimental | kubernetes, vm | edge, foundry | Control planes in one environment (cloud or data center) and data planes split across cloud Kubernetes and on-prem VMs. |
+| [`migration-evaluation`](#migration-evaluation) | partial | compose, kubernetes | edge, migration, anvil | An isolated Ferrum Edge environment that runs configuration converted by ferrum-migration, for acceptance testing before any production cutover. |
 | [`air-gapped`](#air-gapped) | experimental | kubernetes, vm | edge, foundry, nexus | Offline bundle: images, binaries, vendored charts and the CLI mirrored into a private registry and artifact store. |
 | [`mesh`](#mesh) | planned | kubernetes | edge | Ferrum Edge service mesh through the upstream ferrum-mesh chart (control plane, injector, node agent). |
-| [`custom`](#custom) | supported | compose, kubernetes, vm | edge, foundry, nexus, gitforgeops, anvil | No defaults: you choose every product and setting explicitly. |
+| [`custom`](#custom) | experimental | compose, kubernetes, vm | edge, foundry, nexus, gitforgeops, anvil | No defaults: you choose every product and setting explicitly. |
 
 ## local
 
-**Local Developer** — status `supported`.
+**Local Developer** — status `partial`.
 
 Evaluate Ferrum Edge (optionally Foundry and Nexus) on one workstation with Docker. No cloud account needed.
 
@@ -28,6 +28,9 @@ Evaluate Ferrum Edge (optionally Foundry and Nexus) on one workstation with Dock
 - **Products:** edge, foundry, nexus
 - **Footprint:** 1 host; ~2 vCPU and 2 GiB RAM with all three products; ~1.5 GiB of images (Nexus is built locally from its tagged source).
 - **Cost drivers:** None beyond the workstation.
+- **Evidence:**
+  - tests/e2e/cli/compose.sh: CLI validate, lock, plan, deploy, verify, drift and destroy on Docker Compose (Edge database + PostgreSQL + Foundry; Edge file mode + HTTP/3)
+  - kubernetes target with this profile: not exercised
 - **Limitations:**
   - Binds every port to 127.0.0.1 by default.
   - Foundry uses static (token) authentication and plaintext admin HTTP on the private compose network; refused in protected environments.
@@ -37,7 +40,7 @@ Source: [`profiles/local/profile.yaml`](../profiles/local/profile.yaml)
 
 ## gateway
 
-**Gateway Only** — status `supported`.
+**Gateway Only** — status `partial`.
 
 A standalone Ferrum Edge gateway (file mode, or database mode with PostgreSQL) without supporting products.
 
@@ -45,6 +48,11 @@ A standalone Ferrum Edge gateway (file mode, or database mode with PostgreSQL) w
 - **Products:** edge
 - **Footprint:** 2 gateway replicas (small: 250m CPU / 64Mi request each); database mode adds one PostgreSQL instance.
 - **Cost drivers:** Gateway compute; load balancer; managed PostgreSQL in database mode.
+- **Evidence:**
+  - tests/e2e/compose/run.sh scenarios 1 and 6: the Compose bundle in file mode and with the HTTP/3 overlay (driven without the CLI)
+  - tests/e2e/kubernetes/run.sh: the gateway-http3 values profile on kind (helm, without the CLI)
+  - tests/integration/ansible: the ferrum_edge role converged into a systemd container
+  - not exercised end to end through the CLI with this profile id
 - **Limitations:**
   - File mode is read-only at the admin API; configuration changes ship as a new resources document (SIGHUP reload).
   - HTTP/3 needs UDP end to end; some L7 load balancers cannot carry it (see docs/providers).
@@ -53,7 +61,7 @@ Source: [`profiles/gateway/profile.yaml`](../profiles/gateway/profile.yaml)
 
 ## api-management
 
-**API Management Platform** — status `supported`.
+**API Management Platform** — status `partial`.
 
 Ferrum Edge in database mode with Foundry (admin UI) and Nexus (developer portal); GitForgeOps optional.
 
@@ -61,6 +69,11 @@ Ferrum Edge in database mode with Foundry (admin UI) and Nexus (developer portal
 - **Products:** edge, foundry, nexus, gitforgeops
 - **Footprint:** Edge x2, Foundry x2, Nexus x1 (single active writer), PostgreSQL (two databases: edge, nexus).
 - **Cost drivers:** Compute for three services, PostgreSQL storage and backups, TLS certificates, identity provider for Foundry.
+- **Evidence:**
+  - tests/e2e/cli/kind.sh: CLI deploy, verify, drift and destroy of this profile on kind (Foundry static auth; Edge admin TLS and HTTP/3 generated)
+  - tests/e2e/kubernetes/run.sh: the api-management values profiles on kind with Foundry trusted-proxy (helm, without the CLI)
+  - tests/e2e/compose/run.sh scenario 3: the full suite on the Compose bundle (without the CLI)
+  - not exercised: Foundry trusted-proxy through the CLI, this profile on Compose through the CLI
 - **Limitations:**
   - Nexus has no published image upstream: Bastion builds it from the tagged commit or uses your registry image.
   - Nexus runs exactly one active instance (upstream rule).
@@ -70,7 +83,7 @@ Source: [`profiles/api-management/profile.yaml`](../profiles/api-management/prof
 
 ## ai-gateway
 
-**AI Gateway Platform** — status `supported`.
+**AI Gateway Platform** — status `experimental`.
 
 Ferrum Edge configured for its AI/LLM gateway plugins (ai_federation, ai_rate_limiter, ai_prompt_shield, mcp_gateway, ...), with optional Foundry.
 
@@ -78,6 +91,8 @@ Ferrum Edge configured for its AI/LLM gateway plugins (ai_federation, ai_rate_li
 - **Products:** edge, foundry
 - **Footprint:** Edge x2 (medium sizing recommended for streaming workloads) in database mode with PostgreSQL.
 - **Cost drivers:** Gateway compute and egress to model providers; provider API usage is billed by the provider.
+- **Evidence:**
+  - static render only (cli/tests/golden); never deployed
 - **Limitations:**
   - AI plugins are configured as gateway resources (plugin_configs), owned by GitForgeOps or the admin API, not by Bastion.
   - Provider API keys reach Edge only as FERRUM_PLUGIN_SECRET_<NAME> variables from your secret store.
@@ -87,23 +102,26 @@ Source: [`profiles/ai-gateway/profile.yaml`](../profiles/ai-gateway/profile.yaml
 
 ## enterprise
 
-**Enterprise Production** — status `supported`.
+**Enterprise Production** — status `experimental`.
 
-Highly available Edge with admin TLS, external secrets, managed PostgreSQL, monitoring, backups and protected environments.
+Highly available Edge with admin TLS, external secrets, managed PostgreSQL, monitoring and protected environments.
 
 - **Targets:** kubernetes, vm
 - **Products:** edge, foundry, nexus, gitforgeops, anvil
 - **Footprint:** Edge >= 3 replicas across zones (PDB, topology spread), Foundry x2, Nexus x1 + standby, managed PostgreSQL with PITR, Prometheus Operator.
 - **Cost drivers:** Multi-zone compute, managed database (HA), load balancers, secret manager, monitoring storage, backups.
+- **Evidence:**
+  - static render only; never deployed
 - **Limitations:**
   - Secrets must come from an external store (generate is refused in protected environments for compose/vm targets).
   - Database must be referenced (managed cloud database) rather than an in-cluster container.
+  - Bastion does not schedule or run backups (ADR-0011): use the managed database's snapshots and point-in-time recovery, and Edge's admin API GET /backup.
 
 Source: [`profiles/enterprise/profile.yaml`](../profiles/enterprise/profile.yaml)
 
 ## distributed
 
-**Distributed Gateway Fleet** — status `supported`.
+**Distributed Gateway Fleet** — status `experimental`.
 
 Central or regional control planes (cp) with many data planes (dp) across regions and clusters.
 
@@ -111,6 +129,8 @@ Central or regional control planes (cp) with many data planes (dp) across region
 - **Products:** edge, foundry
 - **Footprint:** CP x2 per region + one shared database cluster; DP fleets sized per region.
 - **Cost drivers:** CP compute, database cluster (cross-region replication), DP compute per region, inter-region gRPC traffic.
+- **Evidence:**
+  - static render only (cli/tests/golden/distributed-fleet); never deployed
 - **Limitations:**
   - CP and every DP must run the identical build (1.0.1+configsync.r10): upgrades go CP first, then all DPs in one window.
   - A DP keeps no on-disk config cache: restarting a DP while its CP is unreachable leaves it empty and not ready.
@@ -120,7 +140,7 @@ Source: [`profiles/distributed/profile.yaml`](../profiles/distributed/profile.ya
 
 ## hybrid
 
-**Hybrid Cloud** — status `supported`.
+**Hybrid Cloud** — status `experimental`.
 
 Control planes in one environment (cloud or data center) and data planes split across cloud Kubernetes and on-prem VMs.
 
@@ -128,6 +148,8 @@ Control planes in one environment (cloud or data center) and data planes split a
 - **Products:** edge, foundry
 - **Footprint:** As distributed, with at least one kubernetes target and one vm target in the same environment.
 - **Cost drivers:** As distributed plus private connectivity (VPN/interconnect) between sites.
+- **Evidence:**
+  - static render only; never deployed
 - **Limitations:**
   - CP gRPC (50051) must be reachable from every data plane site over TLS; plaintext is refused in protected environments.
 
@@ -135,7 +157,7 @@ Source: [`profiles/hybrid/profile.yaml`](../profiles/hybrid/profile.yaml)
 
 ## migration-evaluation
 
-**Migration Evaluation** — status `supported`.
+**Migration Evaluation** — status `partial`.
 
 An isolated Ferrum Edge environment that runs configuration converted by ferrum-migration, for acceptance testing before any production cutover.
 
@@ -143,6 +165,10 @@ An isolated Ferrum Edge environment that runs configuration converted by ferrum-
 - **Products:** edge, migration, anvil
 - **Footprint:** One file-mode Edge instance fed by the converted resources document.
 - **Cost drivers:** Minimal; one gateway instance.
+- **Evidence:**
+  - tests/integration/migration: integrations/migration/onboard.sh evaluated with the hardened Edge container path (cases A-I)
+  - tests/integration/migration case J: step 5 through ferrum-bastion on Docker Compose (lock, deploy, curl acceptance, destroy); two routes answered 502 because their stub backends were not on the project network
+  - kubernetes target with this profile: not exercised
 - **Limitations:**
   - Never redirects production traffic; cutover is a separate, explicitly approved step.
   - Routes ferrum-migration refuses become 503 placeholders and are listed in the report.
@@ -159,8 +185,10 @@ Offline bundle: images, binaries, vendored charts and the CLI mirrored into a pr
 - **Products:** edge, foundry, nexus
 - **Footprint:** As enterprise, plus a private OCI registry and file store reachable from the isolated network.
 - **Cost drivers:** Registry and artifact storage; transfer media/process.
+- **Evidence:**
+  - static render only; no bundle-export tooling ships
 - **Limitations:**
-  - Planned: bundle export (scripts/airgap-bundle.sh) is experimental; image mirroring uses standard tools (crane/skopeo/oras) you install.
+  - No bundle-export tooling ships with Bastion: mirror the lockfile's image digests, binaries and vendored charts with standard tools you install (crane, skopeo, oras) and point kubernetes.imageRegistryMirror at the mirror; for VMs override the Ansible role variable ferrum_edge_binary_url.
   - Nexus image must be built on a connected host and mirrored.
 
 Source: [`profiles/air-gapped/profile.yaml`](../profiles/air-gapped/profile.yaml)
@@ -175,6 +203,8 @@ Ferrum Edge service mesh through the upstream ferrum-mesh chart (control plane, 
 - **Products:** edge
 - **Footprint:** Mesh control plane + per-node agents; requires Gateway API experimental CRDs v1.5.1 and Kubernetes >= 1.29.
 - **Cost drivers:** Per-node agent overhead plus control plane.
+- **Evidence:**
+  - nothing shipped
 - **Limitations:**
   - Planned: Bastion does not yet render ferrum-mesh values; use the vendored chart and upstream docs directly.
   - The mesh chart cannot be digest-pinned for node-agent/ambient tiers (upstream gap).
@@ -183,7 +213,7 @@ Source: [`profiles/mesh/profile.yaml`](../profiles/mesh/profile.yaml)
 
 ## custom
 
-**Custom** — status `supported`.
+**Custom** — status `experimental`.
 
 No defaults: you choose every product and setting explicitly.
 
@@ -191,6 +221,8 @@ No defaults: you choose every product and setting explicitly.
 - **Products:** edge, foundry, nexus, gitforgeops, anvil
 - **Footprint:** Depends on your selection.
 - **Cost drivers:** Depends on your selection.
+- **Evidence:**
+  - no defaults of its own: qualification follows the targets and products the stack chooses
 - **Limitations:**
   - All validation rules still apply (compatibility, secrets, protected environments).
 

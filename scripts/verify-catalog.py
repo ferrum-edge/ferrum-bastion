@@ -50,7 +50,7 @@ DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 PINNED_REF = re.compile(r"^[a-z0-9.\-/:]+@sha256:[0-9a-f]{64}$")
 SUITE_ID = re.compile(r"^\d{4}\.\d{2}\.\d+$")
 STATUSES = {"qualified", "partial", "experimental", "planned", "unsupported", "qualified-for-tests"}
-PROFILE_STATUSES = {"supported", "experimental", "planned"}
+PROFILE_STATUSES = {"qualified", "partial", "experimental", "planned", "unsupported"}
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -261,8 +261,15 @@ def check_profiles(products: dict, targets: set[str], report: Report) -> None:
             report.check(pid in products, f"{rel(path)}: unknown product {pid}")
         for target in spec.get("supportedTargets") or []:
             report.check(target in targets, f"{rel(path)}: unknown target {target}")
-        for key in ("summary", "footprint", "costDrivers", "limitations"):
+        for key in ("summary", "footprint", "costDrivers", "limitations", "evidence"):
             report.check(bool(spec.get(key)), f"{rel(path)}: spec.{key} is required")
+        # ADR-0009: qualified/partial need a recorded run that exists in this repository.
+        if meta.get("status") in ("qualified", "partial"):
+            runs = [e for e in spec.get("evidence") or [] if isinstance(e, str) and e.startswith("tests/")]
+            report.check(bool(runs), f"{rel(path)}: status {meta.get('status')} needs tests/... evidence")
+            for e in runs:
+                target = e.split(":", 1)[0].split(" ", 1)[0]
+                report.check((ROOT / target).exists(), f"{rel(path)}: evidence {target} does not exist")
 
 
 def check_examples(report: Report) -> None:

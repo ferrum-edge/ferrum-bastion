@@ -142,6 +142,9 @@ pub struct ProfileSpec {
     pub products: Vec<String>,
     #[serde(default)]
     pub limitations: Vec<String>,
+    /// Recorded qualification evidence (ADR-0009).
+    #[serde(default)]
+    pub evidence: Vec<String>,
     #[serde(default)]
     pub defaults: Value,
 }

@@ -4,13 +4,18 @@ kind: Profile
 metadata:
   id: api-management
   title: API Management Platform
-  status: supported
+  status: partial
 spec:
   summary: "Ferrum Edge in database mode with Foundry (admin UI) and Nexus (developer portal); GitForgeOps optional."
   supportedTargets: [compose, kubernetes]
   products: [edge, foundry, nexus, gitforgeops]
   footprint: "Edge x2, Foundry x2, Nexus x1 (single active writer), PostgreSQL (two databases: edge, nexus)."
   costDrivers: "Compute for three services, PostgreSQL storage and backups, TLS certificates, identity provider for Foundry."
+  evidence:
+    - "tests/e2e/cli/kind.sh: CLI deploy, verify, drift and destroy of this profile on kind (Foundry static auth; Edge admin TLS and HTTP/3 generated)"
+    - "tests/e2e/kubernetes/run.sh: the api-management values profiles on kind with Foundry trusted-proxy (helm, without the CLI)"
+    - "tests/e2e/compose/run.sh scenario 3: the full suite on the Compose bundle (without the CLI)"
+    - "not exercised: Foundry trusted-proxy through the CLI, this profile on Compose through the CLI"
   limitations:
     - "Nexus has no published image upstream: Bastion builds it from the tagged commit or uses your registry image."
     - "Nexus runs exactly one active instance (upstream rule)."

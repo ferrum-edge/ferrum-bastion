@@ -8,9 +8,9 @@ Statuses are defined in [qualification](../architecture/qualification.md). A sta
 
 | Target | Tier | Status | Tools | Evidence |
 |---|---|---|---|---|
-| Docker Compose (single host) (`compose`) | 1 | partial | docker | tests/e2e/compose |
-| Generic Kubernetes (existing cluster, Helm) (`kubernetes`) | 1 | partial | helm, kubectl | tests/e2e/kubernetes (kind) |
-| Linux virtual machines and bare metal (Ansible, systemd) (`vm`) | 1 | experimental | ansible-playbook | tests/integration/ansible |
+| Docker Compose (single host) (`compose`) | 1 | partial | docker | tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). Not exercised: Nexus through the CLI, the production overlay (BST-3068) |
+| Generic Kubernetes (existing cluster, Helm) (`kubernetes`) | 1 | partial | helm, kubectl | tests/e2e/kubernetes (bundle on kind); tests/e2e/cli/kind.sh (CLI deploy, verify, drift, destroy on kind). Not exercised: managed clusters (EKS/AKS/GKE), cert-manager, Ingress |
+| Linux virtual machines and bare metal (Ansible, systemd) (`vm`) | 1 | partial | ansible-playbook | tests/integration/ansible (role converge into a systemd container). The CLI VM path ran only against a fake runner |
 
 ## Infrastructure providers
 

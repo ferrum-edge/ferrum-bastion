@@ -8,11 +8,11 @@ what the artifacts are meant to do.
 
 | Status | Meaning | Required evidence | CLI behaviour |
 |---|---|---|---|
-| `qualified` | Full lifecycle exercised end to end: provision (when applicable), deploy, verify, upgrade, rollback, destroy. | A CI job that runs on every change, or a dated record under `docs/qualification/` naming the versions, commands, environment and results. | Runs normally. |
-| `partial` | Some lifecycle operations exercised against real infrastructure (for example deploy, verify and destroy); others validated only statically. | Same as `qualified`, scoped to the operations listed in the record. | Runs normally; operations outside the record print a notice. |
+| `qualified` | Full lifecycle exercised end to end: provision (when applicable), deploy, verify, upgrade, rollback, destroy. | A CI job that runs on every change, or a dated record under `docs/qualification/` naming the versions, commands, environment and results. | Runs normally. Nothing is `qualified` yet: upgrade and rollback are procedures (ADR-0011), and there is no second suite release to upgrade to. |
+| `partial` | Some lifecycle operations exercised against real infrastructure (for example deploy, verify and destroy); others validated only statically. | A results file written by a test under `tests/` (named in the profile's `spec.evidence` or the provider's `evidence`) and a dated record under `docs/qualification/`, scoped to the operations it lists. | Runs normally. |
 | `experimental` | Artifacts exist and pass static validation (`tofu validate`, `helm lint`, `ansible-lint`, schema checks, policy scans) but have never been applied to real infrastructure by the project. | Static checks in CI. | Prints a warning before acting; protected environments additionally require `--allow-experimental`. |
-| `planned` | On the roadmap. Nothing ships. | None. | Refused (exit 5). |
-| `unsupported` | Not planned. | None. | Refused (exit 5). |
+| `planned` | On the roadmap. Nothing ships. | None. | Refused (exit 3, BST-2013/BST-2015). |
+| `unsupported` | Not planned. | None. | Refused (exit 3). |
 | `qualified-for-tests` | A local cluster type used only by Bastion's own test suite (kind). | The e2e job that uses it. | Not a customer target. |
 
 ## What does not count as evidence

@@ -133,10 +133,12 @@ fn profile_must_support_target_type() {
 
 #[test]
 fn experimental_target_warned_planned_provider_refused() {
+    // aws is an experimental infrastructure provider (catalog/providers.yaml).
     let w = warnings(json!({"spec": {"environments": [
-        {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}]}
+        {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
+          "infrastructure": {"provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet"}}]}
     ]}}));
-    assert!(has(&w, "BST-2014"));
+    assert!(has(&w, "BST-2014"), "{w:?}");
     let e = errors(json!({"spec": {"environments": [
         {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
           "infrastructure": {"provider": "aws", "ownership": "managed", "blueprint": "gcp-mig-fleet"}}]}

@@ -4,13 +4,15 @@ kind: Profile
 metadata:
   id: ai-gateway
   title: AI Gateway Platform
-  status: supported
+  status: experimental
 spec:
   summary: "Ferrum Edge configured for its AI/LLM gateway plugins (ai_federation, ai_rate_limiter, ai_prompt_shield, mcp_gateway, ...), with optional Foundry."
   supportedTargets: [compose, kubernetes, vm]
   products: [edge, foundry]
   footprint: "Edge x2 (medium sizing recommended for streaming workloads) in database mode with PostgreSQL."
   costDrivers: "Gateway compute and egress to model providers; provider API usage is billed by the provider."
+  evidence:
+    - "static render only (cli/tests/golden); never deployed"
   limitations:
     - "AI plugins are configured as gateway resources (plugin_configs), owned by GitForgeOps or the admin API, not by Bastion."
     - "Provider API keys reach Edge only as FERRUM_PLUGIN_SECRET_<NAME> variables from your secret store."
