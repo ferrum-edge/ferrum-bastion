@@ -53,6 +53,10 @@ All notable changes to this project are documented here. The format follows
   `verify-catalog.py` ties every `UPSTREAM.md` to the catalog (and, with `--online`, every tree
   to upstream), and refuses an `upgradeFrom` that is not an older suite.
 
+- BST-5210: `deploy` and `apply` refuse two Kubernetes targets whose kube contexts reach the same
+  namespace of the same cluster (by `kube-system` uid), whether both are selected or one is only
+  in a record. Where the uid cannot be read, only BST-3066 applies.
+
 ### Changed
 
 - The lock's `catalogSha256` is replaced by `suiteCatalogSha256`, a digest of the selected suite
@@ -103,6 +107,12 @@ All notable changes to this project are documented here. The format follows
   like the releases ApplicationSet; production manifests (NetworkPolicies, ExternalSecrets) are synced
   by an operator.
 - `ferrum-bastion --help` lists exit 4 for "not verified" and exit 130 (second interrupt).
+
+- `deploy`, `apply` and `provision` write each target's deployment record before their first
+  step, marked `pendingRun`: the identity, a Kubernetes target's releases, Secrets and objects
+  (merged with earlier ones), and the cluster uid. A failed first deployment is bound to its
+  cluster, destroy finds what it may have installed, and a deployment under other names is refused
+  (BST-5207) until the attempt is destroyed or its record removed. `status` reports `pendingRun`.
 
 ### Fixed
 
@@ -215,6 +225,11 @@ All notable changes to this project are documented here. The format follows
   counts as a later run for `--resume`, which also refuses after a deployment lock another run
   left (BST-5012). Planning no longer marks a run `succeeded`, so a run refused at its plan gate
   can be resumed.
+
+- A destroy without `--delete-data` records the releases the deployed render installs and the
+  cluster uid, so the later `destroy --delete-data` acts on the same cluster and finds every claim.
+- `provision` renders and records only targets with managed infrastructure, so a target it does not
+  deploy no longer reads as deployed or blocks a destroy of the environment (BST-5206).
 
 ### Security
 
