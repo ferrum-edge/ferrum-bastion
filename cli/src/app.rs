@@ -4558,14 +4558,37 @@ fn destroy_kubernetes_locked(
                 return false;
             }
         };
+    let marker_storage = if nexus_marker_owned {
+        match ex.nexus_key_marker_meta(tc, &l.namespace) {
+            Ok((_, st)) => st,
+            Err(e) => {
+                a.act(
+                    name,
+                    format!(
+                        "configmap {} (metadata): nothing was removed",
+                        render::kubernetes::NEXUS_KEY_MARKER_CM
+                    ),
+                    Err(e),
+                );
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+    let mut effective_nexus_storages = rm.nexus_storages.clone();
+    if let Some(st) = &marker_storage {
+        effective_nexus_storages.insert(st.clone());
+    }
     let nexus_in_current_layout = l.releases.iter().any(|r| r.product == "nexus");
     let nexus_was_deployed = rm.releases.iter().any(|(n, _)| n == "ferrum-nexus")
         || rm.secrets.iter().any(|n| n == "ferrum-nexus-credentials")
         || rm.prior_nexus_recorded
         || nexus_marker_owned;
-    let legacy_unknown_nexus_storage = rm.nexus_storages.contains("unknown-legacy")
-        || (rm.prior_nexus_recorded && rm.nexus_storages.is_empty())
-        || (!nexus_in_current_layout && nexus_was_deployed && rm.nexus_storages.is_empty());
+    let legacy_unknown_nexus_storage = effective_nexus_storages.contains("unknown-legacy")
+        || (rm.prior_nexus_recorded && effective_nexus_storages.is_empty())
+        || (nexus_marker_owned && marker_storage.is_none() && effective_nexus_storages.is_empty())
+        || (!nexus_in_current_layout && nexus_was_deployed && effective_nexus_storages.is_empty());
     let nexus_uses_referenced_db = ex
         .ctx
         .eff
@@ -4581,13 +4604,13 @@ fn destroy_kubernetes_locked(
                     .iter()
                     .any(|k| matches!(k.source, crate::secretplan::KeySource::DatabaseUrl(_)))
         })
-        || rm.nexus_storages.contains("referenced")
+        || effective_nexus_storages.contains("referenced")
         || legacy_unknown_nexus_storage;
-    // Historical Nexus storage may include managed PostgreSQL unless the record establishes that
-    // Nexus only ever ran on non-managed-PostgreSQL backends (`sqlite` and/or `referenced`).
-    let nexus_only_non_managed_pg = !rm.nexus_storages.is_empty()
-        && rm
-            .nexus_storages
+    // Historical Nexus storage may include managed PostgreSQL unless recorded/cluster metadata
+    // establishes that Nexus only ever ran on non-managed-PostgreSQL backends (`sqlite` and/or
+    // `referenced`).
+    let nexus_only_non_managed_pg = !effective_nexus_storages.is_empty()
+        && effective_nexus_storages
             .iter()
             .all(|s| s == "sqlite" || s == "referenced");
     let nexus_may_use_managed_pg = nexus_was_deployed && !nexus_only_non_managed_pg;
@@ -4601,12 +4624,74 @@ fn destroy_kubernetes_locked(
             Some(r) if !matches!(r, crate::model::SecretRef::Generate(_))
         );
     // Deployed generated-key evidence (live owned marker or recorded generated-key fingerprint)
-    // always governs preservation even if the operator edited the stack to an external key ref
-    // without deploying. Otherwise, protect historical Nexus key evidence unless the current
-    // layout explicitly declares a non-generated external key reference.
+    // always governs preservation. Even when absent (e.g. a pre-marker legacy Nexus deployment),
+    // an external key reference in the current stack may disable key protection ONLY when the
+    // live owned `ferrum-nexus-credentials` Secret itself confirms a completed external-key deploy
+    // (`bastion.ferrumedge.com/nexus-key-source=external`), or is foreign/absent without owned
+    // legacy Nexus objects.
     let nexus_deployed_generated_key = nexus_marker_owned || rm.nexus_key_fingerprint_recorded;
+    let nexus_confirmed_external_key =
+        if nexus_explicitly_external_key && !nexus_deployed_generated_key && nexus_was_deployed {
+            match ex.live_owner(tc, "secret", "ferrum-nexus-credentials") {
+                Ok(exec::LiveOwner::Ours) => match ex.secret_annotation(
+                    tc,
+                    "ferrum-nexus-credentials",
+                    exec::NEXUS_KEY_SOURCE_ANNOTATION,
+                ) {
+                    Ok(Some(v)) => v == "external",
+                    Ok(None) => false,
+                    Err(e) => {
+                        a.act(
+                            name,
+                            "secret ferrum-nexus-credentials (key source): nothing was removed"
+                                .into(),
+                            Err(e),
+                        );
+                        return false;
+                    }
+                },
+                Ok(exec::LiveOwner::Foreign(_)) => true,
+                Ok(exec::LiveOwner::Absent) => {
+                    // If an owned `ferrum-nexus-db` still exists while `ferrum-nexus-credentials` is
+                    // absent, deployed key provenance is unknown — keep protection enabled.
+                    match ex.live_owner(tc, "secret", "ferrum-nexus-db") {
+                        Ok(exec::LiveOwner::Ours) => false,
+                        Ok(_) => true,
+                        Err(e) => {
+                            a.act(
+                                name,
+                                "secret ferrum-nexus-db (legacy Nexus check): nothing was removed"
+                                    .into(),
+                                Err(e),
+                            );
+                            return false;
+                        }
+                    }
+                }
+                Err(e) => {
+                    a.act(
+                        name,
+                        "secret ferrum-nexus-credentials (ownership): nothing was removed".into(),
+                        Err(e),
+                    );
+                    return false;
+                }
+            }
+        } else {
+            false
+        };
     let nexus_needs_key_protection = nexus_deployed_generated_key
-        || (!nexus_explicitly_external_key && (nexus_generated_key || nexus_was_deployed));
+        || (nexus_was_deployed && !nexus_confirmed_external_key)
+        || (!nexus_explicitly_external_key && nexus_generated_key);
+    let marker_backfill_storage = if nexus_uses_referenced_db && !legacy_unknown_nexus_storage {
+        Some("referenced")
+    } else if legacy_unknown_nexus_storage {
+        Some("unknown-legacy")
+    } else if nexus_may_use_managed_pg {
+        Some("managed-postgres")
+    } else {
+        Some("sqlite")
+    };
     let mut pvc_delete_ok = true;
     let mut nexus_pvc_survives = false;
     let mut postgres_pvc_survives = false;
@@ -4702,7 +4787,9 @@ fn destroy_kubernetes_locked(
             if !renew_lease(a, tc) {
                 return false;
             }
-            if let Err(e) = ex.ensure_nexus_key_marker(tc, &l.namespace, None) {
+            if let Err(e) =
+                ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage)
+            {
                 a.act(
                     name,
                     format!(
@@ -4810,7 +4897,8 @@ fn destroy_kubernetes_locked(
                 && !nexus_marker_owned
                 && had_legacy_nexus_evidence
                 && renew_lease(a, tc)
-                && let Err(e) = ex.ensure_nexus_key_marker(tc, &l.namespace, None)
+                && let Err(e) =
+                    ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage)
             {
                 a.act(
                     name,
@@ -4855,20 +4943,41 @@ fn destroy_kubernetes_locked(
             Ok(true)
         );
     let keep_pg_url_fallback = keep_postgres_data && !pg_primary_present;
-    let is_managed_pg_url = |secret_name: &str| {
-        l.secrets
-            .iter()
-            .find(|s| s.name == secret_name)
-            .map(|s| {
-                s.keys.iter().any(|k| {
-                    matches!(
-                        k.source,
-                        crate::secretplan::KeySource::ManagedDatabaseUrl { .. }
-                    )
-                })
-            })
-            .unwrap_or(true)
-    };
+    // Check live deployed provenance (`bastion.ferrumedge.com/managed-db-url`) on owned URL
+    // Secrets instead of trusting the current (possibly undeployed) stack layout: only confirmed
+    // `"false"` (referenced external DB URL) may be deleted while PostgreSQL data survives and
+    // `ferrum-postgres-credentials` is absent/unusable; `"true"` or unknown legacy provenance is
+    // retained.
+    let mut kept_pg_url_secrets: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut unreadable_pg_url_secrets: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    if keep_pg_url_fallback {
+        for url_sec in ["ferrum-edge-db", "ferrum-nexus-db"] {
+            if !rm.secrets.iter().any(|s| s == url_sec) {
+                continue;
+            }
+            if matches!(
+                ex.live_owner(tc, "secret", url_sec),
+                Ok(exec::LiveOwner::Ours)
+            ) {
+                match ex.secret_annotation(tc, url_sec, exec::MANAGED_DB_URL_ANNOTATION) {
+                    Ok(Some(v)) if v == "false" => {}
+                    Ok(_) => {
+                        kept_pg_url_secrets.insert(url_sec.to_string());
+                    }
+                    Err(e) => {
+                        a.act(name, format!("secret {url_sec} (provenance)"), Err(e));
+                        a.keep(name, format!("secret {url_sec} (provenance unreadable)"));
+                        if delete_data {
+                            a.kept_k8s_data.insert(name.to_string());
+                        }
+                        unreadable_pg_url_secrets.insert(url_sec.to_string());
+                    }
+                }
+            }
+        }
+    }
     let mut objects: Vec<(&str, String)> =
         rm.secrets.iter().map(|n| ("secret", n.clone())).collect();
     if rm.config_map {
@@ -4919,14 +5028,14 @@ fn destroy_kubernetes_locked(
     }
     let mut owned_by_kind: Vec<(&str, Vec<String>)> = Vec::new();
     for (kind, obj) in objects {
+        if kind == "secret" && unreadable_pg_url_secrets.contains(&obj) {
+            continue;
+        }
         let is_kept_nexus =
             kind == "secret" && obj == "ferrum-nexus-credentials" && keep_nexus_creds;
         let is_kept_pg =
             kind == "secret" && obj == "ferrum-postgres-credentials" && keep_postgres_data;
-        let is_kept_pg_url = kind == "secret"
-            && keep_pg_url_fallback
-            && (obj == "ferrum-edge-db" || obj == "ferrum-nexus-db")
-            && is_managed_pg_url(&obj);
+        let is_kept_pg_url = kind == "secret" && kept_pg_url_secrets.contains(&obj);
         if is_kept_nexus || is_kept_pg || is_kept_pg_url {
             let reason = if is_kept_nexus {
                 if !delete_data {

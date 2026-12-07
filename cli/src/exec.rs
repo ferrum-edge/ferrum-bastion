@@ -122,10 +122,25 @@ fn strip_ansi(s: &str) -> String {
 /// whether a missing generated key was previously deployed (BST-6113) vs newly introduced.
 pub const MANAGED_KEYS_ANNOTATION: &str = "bastion.ferrumedge.com/managed-keys";
 
+/// Non-secret annotation on owned `ferrum-nexus-credentials` recording whether the deployed
+/// `secret-key` came from Bastion generation (`"generated"`) or an external reference
+/// (`"external"`), so an undeployed external key reference in the stack never overrides a
+/// pre-marker legacy Nexus deployment on teardown.
+pub const NEXUS_KEY_SOURCE_ANNOTATION: &str = "bastion.ferrumedge.com/nexus-key-source";
+
+/// Non-secret annotation on owned `ferrum-edge-db` / `ferrum-nexus-db` recording whether the
+/// deployed URL carries the managed PostgreSQL password (`"true"`) or a referenced external
+/// database URL (`"false"`), so an undeployed stack edit never deletes the last password
+/// recovery copy while PostgreSQL data survives.
+pub const MANAGED_DB_URL_ANNOTATION: &str = "bastion.ferrumedge.com/managed-db-url";
+
 /// Read a managed Secret's `.data` map and `bastion.ferrumedge.com/managed-keys` annotation
 /// together (`<json>\t<comma-separated keys>`).
 pub const SECRET_DATA_AND_KEYS_FIELDS: &str =
     r#"jsonpath={.data}{"\t"}{.metadata.annotations.bastion\.ferrumedge\.com/managed-keys}"#;
+
+/// Read non-secret metadata (`fingerprint\tstorage`) from `ferrum-nexus-key-marker`.
+pub const NEXUS_MARKER_META_FIELDS: &str = r#"jsonpath={.data.fingerprint}{"\t"}{.data.storage}"#;
 
 /// Parse `ansible-inventory --list` JSON and return every hostname belonging to any Ferrum group
 /// (`ferrum_edge`, `ferrum_cp`, `ferrum_dp`, `ferrum_foundry`, `ferrum_nexus`), following nested
@@ -2201,18 +2216,33 @@ impl<'a> Executor<'a> {
                 _ => None,
             }
         };
-        let (recorded_keys, recorded_fps): (
-            BTreeMap<String, Vec<String>>,
-            BTreeMap<String, String>,
-        ) = crate::state::DeploymentRecord::load(
+        let prev_k8s = crate::state::DeploymentRecord::load(
             self.ctx.state,
             self.ctx.stack(),
             self.ctx.env(),
             &tc.target.name,
         )?
-        .and_then(|r| r.kubernetes)
-        .map(|k| (k.secret_keys, k.secret_fingerprints))
-        .unwrap_or_default();
+        .and_then(|r| r.kubernetes);
+        // If this state directory already completed `k8s_secrets` for managed PostgreSQL on this
+        // target (`postgresPassword` fingerprint or `ferrum-postgres-credentials` keys recorded)
+        // and has NEVER recorded deployed Nexus Secrets (`ferrum-nexus-credentials` keys or
+        // `nexusSecretKey` fingerprint), then an existing `ferrum-postgres` release/PVC predates
+        // Nexus rather than holding encrypted Nexus data.
+        let known_pg_without_nexus = prev_k8s.as_ref().is_some_and(|k| {
+            (k.secret_fingerprints
+                .contains_key(secretplan::POSTGRES_PASSWORD)
+                || k.secret_keys.contains_key("ferrum-postgres-credentials"))
+                && !k.secret_keys.contains_key("ferrum-nexus-credentials")
+                && !k
+                    .secret_fingerprints
+                    .contains_key(secretplan::NEXUS_SECRET_KEY)
+        });
+        let (recorded_keys, recorded_fps): (
+            BTreeMap<String, Vec<String>>,
+            BTreeMap<String, String>,
+        ) = prev_k8s
+            .map(|k| (k.secret_keys, k.secret_fingerprints))
+            .unwrap_or_default();
         let mut found: BTreeMap<String, (SecretValue, String)> = BTreeMap::new();
         let mut missing_keys_in: BTreeSet<String> = BTreeSet::new();
         // (secret_name, key_name, gen_name, previously_deployed)
@@ -2249,7 +2279,12 @@ impl<'a> Executor<'a> {
                             if let Some(cached) = nexus_prior_use {
                                 cached
                             } else {
-                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns, lay)?;
+                                let has_prior = self.nexus_prior_use_in_cluster(
+                                    tc,
+                                    ns,
+                                    lay,
+                                    known_pg_without_nexus,
+                                )?;
                                 nexus_prior_use = Some(has_prior);
                                 has_prior
                             }
@@ -2360,7 +2395,12 @@ impl<'a> Executor<'a> {
                             prev_deployed = if let Some(cached) = nexus_prior_use {
                                 cached
                             } else {
-                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns, lay)?;
+                                let has_prior = self.nexus_prior_use_in_cluster(
+                                    tc,
+                                    ns,
+                                    lay,
+                                    known_pg_without_nexus,
+                                )?;
                                 nexus_prior_use = Some(has_prior);
                                 has_prior
                             };
@@ -2471,6 +2511,11 @@ impl<'a> Executor<'a> {
                     }
                 };
                 if !local_ok {
+                    let hint = if gen_name == secretplan::NEXUS_SECRET_KEY {
+                        "restore the missing Secret or key from backup, run from the state directory that deployed this target, or if enabling Nexus for the first time against an existing PostgreSQL volume from a fresh runner supply nexusSecretKey via an explicit external secret reference"
+                    } else {
+                        "restore the missing Secret or key from backup, or run from the state directory that deployed this target"
+                    };
                     return Err(BastionError::failure(
                         "BST-6113",
                         format!(
@@ -2478,9 +2523,7 @@ impl<'a> Executor<'a> {
                             tc.target.name
                         ),
                     )
-                    .with_hint(
-                        "restore the missing Secret or key from backup, or run from the state directory that deployed this target",
-                    ));
+                    .with_hint(hint));
                 }
             }
             missing_keys_in.insert(secret_name);
@@ -2509,8 +2552,9 @@ impl<'a> Executor<'a> {
     /// and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI runner).
     /// Returns `Ok(true)` if the durable `ferrum-nexus-key-marker` ConfigMap (covers SQLite,
     /// managed PostgreSQL, and referenced PostgreSQL), the `ferrum-nexus` Helm release, an owned
-    /// `ferrum-nexus-db` Secret, any Nexus data PVC, OR (when Nexus uses managed PostgreSQL) an
-    /// existing `ferrum-postgres` release or PostgreSQL PVC (e.g. a snapshot-restored
+    /// `ferrum-nexus-db` Secret, any Nexus data PVC, OR (when Nexus uses managed PostgreSQL and
+    /// local state does not prove the PostgreSQL deployment predates Nexus) an existing
+    /// `ferrum-postgres` release or PostgreSQL PVC (e.g. a snapshot-restored
     /// `data-ferrum-postgres-0`) exists in `ns`, failing closed with `BST-6113` if any probe fails
     /// so Nexus's encryption `secret-key` is never silently regenerated against surviving Nexus
     /// data.
@@ -2519,6 +2563,7 @@ impl<'a> Executor<'a> {
         tc: &TargetCtx,
         ns: &str,
         lay: &kubernetes::Layout,
+        known_pg_without_nexus: bool,
     ) -> Result<bool> {
         match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM) {
             Ok(LiveOwner::Ours) => return Ok(true),
@@ -2584,7 +2629,7 @@ impl<'a> Executor<'a> {
                     .iter()
                     .any(|k| matches!(k.source, KeySource::ManagedDatabaseUrl { .. }))
         });
-        if uses_managed_pg {
+        if uses_managed_pg && !known_pg_without_nexus {
             if pvcs
                 .iter()
                 .any(|(n, inst)| inst == "ferrum-postgres" || n.contains("ferrum-postgres"))
@@ -2651,6 +2696,7 @@ impl<'a> Executor<'a> {
         name: &str,
         kind: &str,
         data: &[(String, SecretValue)],
+        extra_annotations: &[(&str, &str)],
     ) -> Vec<u8> {
         let mut d = serde_json::Map::new();
         let mut key_names: Vec<&str> = Vec::with_capacity(data.len());
@@ -2659,6 +2705,11 @@ impl<'a> Executor<'a> {
             key_names.push(k.as_str());
         }
         key_names.sort_unstable();
+        let mut annotations = serde_json::Map::new();
+        annotations.insert(MANAGED_KEYS_ANNOTATION.into(), json!(key_names.join(",")));
+        for (ak, av) in extra_annotations {
+            annotations.insert((*ak).to_string(), json!(*av));
+        }
         json!({
             "apiVersion": "v1",
             "kind": "Secret",
@@ -2667,9 +2718,7 @@ impl<'a> Executor<'a> {
                 "name": name,
                 "namespace": ns,
                 "labels": render::k8s_labels(self.ctx.eff),
-                "annotations": {
-                    MANAGED_KEYS_ANNOTATION: key_names.join(","),
-                },
+                "annotations": annotations,
             },
             "data": d,
         })
@@ -2762,17 +2811,21 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Read the non-secret SHA-256 key fingerprint from owned `ferrum-nexus-key-marker` ConfigMap
-    /// if present. Returns `Ok(None)` when absent or legacy (no `fingerprint` entry), failing
-    /// closed with `BST-6113` if the ConfigMap is foreign or unreadable.
-    fn nexus_key_marker_fingerprint(&self, tc: &TargetCtx, ns: &str) -> Result<Option<String>> {
+    /// Read non-secret metadata `(fingerprint, storage)` from owned `ferrum-nexus-key-marker`
+    /// ConfigMap if present. Returns `Ok((None, None))` when absent, failing closed with `BST-6113`
+    /// if the ConfigMap is foreign or unreadable.
+    pub fn nexus_key_marker_meta(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
         match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM)? {
-            LiveOwner::Absent => return Ok(None),
+            LiveOwner::Absent => return Ok((None, None)),
             LiveOwner::Foreign(d) => {
                 return Err(BastionError::failure(
                     "BST-6113",
                     format!(
-                        "ConfigMap {ns}/{} exists without this stack environment's ownership labels ({d}); refusing to trust local Nexus key recovery",
+                        "ConfigMap {ns}/{} exists without this stack environment's ownership labels ({d}); refusing to trust Nexus marker metadata",
                         kubernetes::NEXUS_KEY_MARKER_CM
                     ),
                 ));
@@ -2785,24 +2838,64 @@ impl<'a> Executor<'a> {
             kubernetes::NEXUS_KEY_MARKER_CM,
             "--ignore-not-found",
             "-o",
-            "jsonpath={.data.fingerprint}",
+            NEXUS_MARKER_META_FIELDS,
         ]);
         let out = self.probe(&spec)?;
         if out.timed_out || !out.success() {
             return Err(BastionError::failure(
                 "BST-6113",
                 format!(
-                    "could not read fingerprint from ConfigMap {ns}/{}: {}",
+                    "could not read metadata from ConfigMap {ns}/{}: {}",
                     kubernetes::NEXUS_KEY_MARKER_CM,
                     self.redactor.redact(out.stderr.trim())
                 ),
             ));
         }
-        let fp = out.stdout.trim();
-        if fp.is_empty() {
+        let trimmed = out.stdout.trim_end_matches(&['\r', '\n'][..]);
+        let (fp_raw, storage_raw) = trimmed.split_once('\t').unwrap_or((trimmed, ""));
+        let fp = (!fp_raw.trim().is_empty()).then(|| fp_raw.trim().to_string());
+        let storage = (!storage_raw.trim().is_empty()).then(|| storage_raw.trim().to_string());
+        Ok((fp, storage))
+    }
+
+    /// Read the non-secret SHA-256 key fingerprint from owned `ferrum-nexus-key-marker` ConfigMap
+    /// if present.
+    fn nexus_key_marker_fingerprint(&self, tc: &TargetCtx, ns: &str) -> Result<Option<String>> {
+        Ok(self.nexus_key_marker_meta(tc, ns)?.0)
+    }
+
+    /// Read a single non-secret annotation value from a Secret without accessing `.data`.
+    pub fn secret_annotation(
+        &self,
+        tc: &TargetCtx,
+        secret_name: &str,
+        annotation_key: &str,
+    ) -> Result<Option<String>> {
+        let escaped = annotation_key.replace('.', r"\.");
+        let jp = format!("jsonpath={{.metadata.annotations.{escaped}}}");
+        let spec = tc.kubectl(&[
+            "get",
+            "secret",
+            secret_name,
+            "--ignore-not-found",
+            "-o",
+            &jp,
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6011",
+                format!(
+                    "could not read annotation '{annotation_key}' from Secret {secret_name}: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let val = out.stdout.trim();
+        if val.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(fp.to_string()))
+            Ok(Some(val.to_string()))
         }
     }
 
@@ -2870,22 +2963,41 @@ impl<'a> Executor<'a> {
         Ok(res)
     }
 
-    /// Create (if absent) or update (when `fingerprint` is provided) the durable owned non-secret
-    /// `ferrum-nexus-key-marker` ConfigMap in `ns` so even a fresh CI runner deploying against
-    /// SQLite, managed PostgreSQL, or referenced PostgreSQL detects prior Nexus encryption-key
-    /// initialization (and verifies local recovery keys against the target's SHA-256 fingerprint)
-    /// if `ferrum-nexus-credentials` is ever lost or stripped of `secret-key`.
+    /// Create (if absent) or update (preserving existing fingerprint and monotonically merging
+    /// storage precedence) the durable owned non-secret `ferrum-nexus-key-marker` ConfigMap in
+    /// `ns` so even a fresh CI runner or a second `destroy --delete-data` after a stack edit
+    /// detects prior Nexus encryption-key initialization, verifies local recovery keys against the
+    /// target's SHA-256 fingerprint, and remembers referenced external Nexus database storage.
     pub fn ensure_nexus_key_marker(
         &self,
         tc: &TargetCtx,
         ns: &str,
         fingerprint: Option<&str>,
+        storage: Option<&str>,
     ) -> Result<bool> {
+        let (existing_fp, existing_storage) = self.nexus_key_marker_meta(tc, ns)?;
+        let merged_fp = fingerprint.map(str::to_string).or(existing_fp);
+        let rank = |m: &str| match m {
+            "referenced" => 4,
+            "unknown-legacy" => 3,
+            "managed-postgres" => 2,
+            "sqlite" => 1,
+            _ => 0,
+        };
+        let merged_storage = match (existing_storage.as_deref(), storage) {
+            (Some(a), Some(b)) => Some(if rank(b) > rank(a) { b } else { a }.to_string()),
+            (Some(a), None) => Some(a.to_string()),
+            (None, Some(b)) => Some(b.to_string()),
+            (None, None) => None,
+        };
         let mut data = serde_json::Map::new();
         data.insert("secret".into(), json!("ferrum-nexus-credentials"));
         data.insert("key".into(), json!("secret-key"));
-        if let Some(fp) = fingerprint {
+        if let Some(fp) = &merged_fp {
             data.insert("fingerprint".into(), json!(fp));
+        }
+        if let Some(st) = &merged_storage {
+            data.insert("storage".into(), json!(st));
         }
         let marker = json!({
             "apiVersion": "v1",
@@ -2907,7 +3019,7 @@ impl<'a> Executor<'a> {
                 &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
             ),
             marker,
-            fingerprint.is_some(),
+            merged_fp.is_some() || merged_storage.is_some(),
             &|d| {
                 self.not_ours(
                     "BST-5304",
@@ -2977,14 +3089,57 @@ impl<'a> Executor<'a> {
                         all_generated &= g;
                         data.push((k.key.to_string(), v));
                     }
-                    let manifest = self.secret_manifest(ns, s.name, "Opaque", &data);
+                    let mut extra_annotations: Vec<(&str, &str)> = Vec::new();
+                    if s.name == "ferrum-nexus-credentials" {
+                        extra_annotations.push((
+                            NEXUS_KEY_SOURCE_ANNOTATION,
+                            if self.uses_generated_nexus_key(lay) {
+                                "generated"
+                            } else {
+                                "external"
+                            },
+                        ));
+                    } else if s.name == "ferrum-edge-db" || s.name == "ferrum-nexus-db" {
+                        let is_managed_pg = s
+                            .keys
+                            .iter()
+                            .any(|k| matches!(k.source, KeySource::ManagedDatabaseUrl { .. }));
+                        extra_annotations.push((
+                            MANAGED_DB_URL_ANNOTATION,
+                            if is_managed_pg { "true" } else { "false" },
+                        ));
+                    }
+                    let manifest =
+                        self.secret_manifest(ns, s.name, "Opaque", &data, &extra_annotations);
                     let update = !all_generated || missing_keys_in.contains(s.name);
                     record(self.put_secret(tc, ns, s.name, manifest, update)?, s.name);
                     if s.name == "ferrum-nexus-credentials" && self.uses_generated_nexus_key(lay) {
                         let fp = data.iter().find(|(k, _)| k == "secret-key").map(|(_, v)| {
                             format!("sha256:{}", crate::util::sha256_hex(v.expose().as_bytes()))
                         });
-                        self.ensure_nexus_key_marker(tc, ns, fp.as_deref())?;
+                        let storage = if self
+                            .ctx
+                            .eff
+                            .products
+                            .nexus
+                            .database
+                            .as_deref()
+                            .and_then(|k| self.ctx.eff.databases.get(k))
+                            .is_some_and(|d| d.ownership == crate::model::Ownership::Referenced)
+                            || lay.secrets.iter().any(|sec| {
+                                sec.name == "ferrum-nexus-db"
+                                    && sec
+                                        .keys
+                                        .iter()
+                                        .any(|k| matches!(k.source, KeySource::DatabaseUrl(_)))
+                            }) {
+                            Some("referenced")
+                        } else if lay.releases.iter().any(|r| r.product == "postgres") {
+                            Some("managed-postgres")
+                        } else {
+                            Some("sqlite")
+                        };
+                        self.ensure_nexus_key_marker(tc, ns, fp.as_deref(), storage)?;
                     }
                 }
                 K8sSecretMode::Adopted(n) => {
@@ -3027,7 +3182,7 @@ impl<'a> Executor<'a> {
                     ("tls.key".to_string(), tls.key_pem.clone()),
                     ("ca.crt".to_string(), SecretValue::new(tls.ca_pem.clone())),
                 ];
-                let manifest = self.secret_manifest(ns, &g.name, "kubernetes.io/tls", &data);
+                let manifest = self.secret_manifest(ns, &g.name, "kubernetes.io/tls", &data, &[]);
                 let written = self.put_secret(tc, ns, &g.name, manifest, false)?;
                 if written {
                     fresh_ca = Some(tls.ca_pem.clone());
@@ -3066,6 +3221,7 @@ impl<'a> Executor<'a> {
                 ca,
                 "Opaque",
                 &[("ca.crt".into(), SecretValue::new(ca_pem))],
+                &[],
             );
             // A freshly generated chain replaces a CA Secret of ours from an earlier chain.
             let update = owner == LiveOwner::Ours;

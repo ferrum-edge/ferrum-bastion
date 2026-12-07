@@ -22,13 +22,22 @@ fi
 
 cd "${STACK_DIR:-.}"
 current="$(mktemp)"
-trap 'rm -f "$current"' EXIT
+approved_norm="$(mktemp)"
+current_norm="$(mktemp)"
+trap 'rm -f "$current" "$approved_norm" "$current_norm"' EXIT
 
-ferrum-bastion "${state_args[@]}" lock --check
-ferrum-bastion "${state_args[@]}" plan --env "$env_name" -o json > "$current"
-if ! cmp -s <(jq -S . "$approved") <(jq -S . "$current"); then
+ferrum-bastion ${state_args[@]+"${state_args[@]}"} lock --check
+ferrum-bastion ${state_args[@]+"${state_args[@]}"} plan --env "$env_name" -o json > "$current"
+command -v jq >/dev/null 2>&1 || { echo "jq is required to verify the approved plan" >&2; exit 1; }
+jq -S . "$approved" > "$approved_norm"
+jq -S . "$current" > "$current_norm"
+if [[ ! -s "$approved_norm" || ! -s "$current_norm" ]]; then
+  echo "plan normalization produced empty output; refusing to deploy" >&2
+  exit 1
+fi
+if ! cmp -s "$approved_norm" "$current_norm"; then
   echo "The plan changed since it was approved; refusing to deploy. Differences:" >&2
-  diff <(jq -S . "$approved") <(jq -S . "$current") >&2 || true
+  diff "$approved_norm" "$current_norm" >&2 || true
   exit 1
 fi
 
@@ -36,5 +45,5 @@ fi
 # confirmation is the CI platform's approval of this job, and the comparison above guarantees it
 # covers exactly this plan. Maintenance windows are still enforced (exit 5 outside the window):
 # never add --ignore-maintenance-window, --update-lock or --force-unlock here.
-ferrum-bastion "${state_args[@]}" deploy --env "$env_name" --confirm "$env_name" --non-interactive
-ferrum-bastion "${state_args[@]}" verify --env "$env_name" --non-interactive
+ferrum-bastion ${state_args[@]+"${state_args[@]}"} deploy --env "$env_name" --confirm "$env_name" --non-interactive
+ferrum-bastion ${state_args[@]+"${state_args[@]}"} verify --env "$env_name" --non-interactive

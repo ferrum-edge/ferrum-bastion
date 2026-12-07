@@ -18,4 +18,15 @@ spec:
   # secretRef: {name: ferrum-deploy-git}   # credentials for a private repo
   ignore: |
     /*
+    !/rendered/
+    /rendered/*
+    !/rendered/acme/
+    /rendered/acme/*
+    !/rendered/acme/prod/
+    /rendered/acme/prod/*
     !/rendered/acme/prod/kubernetes/
+    !/clusters/
+    /clusters/*
+    !/clusters/prod/
+    /clusters/prod/*
+    !/clusters/prod/ferrum/
