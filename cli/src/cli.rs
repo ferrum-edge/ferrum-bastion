@@ -1,0 +1,241 @@
+//! Command-line interface definition (clap derive).
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+pub const EXIT_CODES_HELP: &str = "Exit codes:
+  0  success
+  1  runtime or tool failure
+  2  usage or validation error
+  3  compatibility error (catalog, suite, lockfile missing or stale)
+  4  partial failure (some targets succeeded, some failed)
+  5  safety policy refused or approval required (protected environment, maintenance window,
+     promotion, destructive confirmation)
+  6  missing dependency (docker, helm, kubectl, ansible-playbook, tofu, a secret-store CLI,
+     or a bundle not embedded in this build)
+
+With -o json every command prints exactly one JSON object with
+\"apiVersion\": \"bastion.ferrumedge.com/v1alpha1\" and a \"kind\" to stdout; errors use kind Error.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct Global {
+    /// Stack file.
+    #[arg(
+        long,
+        global = true,
+        default_value = "ferrum-stack.yaml",
+        value_name = "PATH"
+    )]
+    pub stack: PathBuf,
+    /// Environment to act on.
+    #[arg(long = "env", short = 'e', global = true, value_name = "ENV")]
+    pub env: Option<String>,
+    /// Restrict to these targets (repeatable).
+    #[arg(long = "target", global = true, value_name = "TARGET")]
+    pub targets: Vec<String>,
+    /// Output format.
+    #[arg(long, short = 'o', global = true, value_enum, default_value_t = OutputFormat::Human)]
+    pub output: OutputFormat,
+    /// Never prompt (implied when stdin is not a terminal or CI=true).
+    #[arg(long, global = true)]
+    pub non_interactive: bool,
+    /// State directory (default: .bastion next to the stack file).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Timeout in seconds for each external command (Helm/Compose waits use it too).
+    #[arg(long, global = true, default_value_t = 600, value_name = "SECS")]
+    pub timeout: u64,
+    /// Maximum number of targets deployed concurrently (default: rollout.maxParallel or 4).
+    #[arg(long, global = true, value_name = "N")]
+    pub max_parallel: Option<usize>,
+    /// Print each external command line (argument vector only; never secret values) to stderr.
+    #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ferrum-bastion",
+    version,
+    about = "Deploy anywhere. Orchestrate everything. Validates ferrum-stack.yaml, renders parameter files for native bundles (Compose, Helm, Ansible, OpenTofu/Terraform) and runs those tools.",
+    after_help = EXIT_CODES_HELP
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct LockFlags {
+    /// Recompute and rewrite ferrum-stack.lock if missing or stale (refused for protected environments).
+    #[arg(long)]
+    pub update_lock: bool,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct DeployFlags {
+    #[command(flatten)]
+    pub lock: LockFlags,
+    /// Confirm a protected environment non-interactively (must equal the environment name).
+    #[arg(long, value_name = "ENV")]
+    pub confirm: Option<String>,
+    /// Deploy outside the environment's maintenance window.
+    #[arg(long)]
+    pub ignore_maintenance_window: bool,
+    /// Take over a Kubernetes deployment Lease held by a run known to be dead.
+    #[arg(long)]
+    pub force_unlock: bool,
+    /// Resume a failed or interrupted run (skips its succeeded steps).
+    #[arg(long, value_name = "RUN_ID")]
+    pub resume: Option<String>,
+    /// Allow the Anvil load test (also needs products.anvil.load.enabled).
+    #[arg(long)]
+    pub allow_load_test: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitTarget {
+    Compose,
+    Kubernetes,
+    Vm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CatalogSection {
+    All,
+    Suites,
+    Products,
+    Profiles,
+    Providers,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BuildCommand {
+    /// Build the Nexus image from the catalog-pinned commit (scripts/build-nexus-image.sh).
+    Nexus {
+        /// Image name:tag (default ferrum-bastion/nexus:<version>-<short commit>).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Push to this repository and record the digest-pinned reference.
+        #[arg(long, value_name = "REPOSITORY")]
+        push: Option<String>,
+        /// Target platform, e.g. linux/amd64.
+        #[arg(long)]
+        platform: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Write a commented starter ferrum-stack.yaml and gateway/resources.yaml.
+    /// `--target compose|kubernetes|vm` picks the target type (default: the profile's first).
+    Init {
+        #[arg(long, default_value = "local")]
+        profile: String,
+        /// metadata.name (default: the directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// metadata.organization.
+        #[arg(long, default_value = "example")]
+        org: String,
+    },
+    /// Validate the stack (schema, precedence merge, semantic rules).
+    Validate,
+    /// Write ferrum-stack.lock (or check it with --check).
+    Lock {
+        /// Exit 3 if the lock is missing or stale instead of writing it.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Render parameter files for an environment.
+    Render {
+        /// Output directory (default: rendered/ next to the stack file).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        #[command(flatten)]
+        lock: LockFlags,
+    },
+    /// Show the ordered deployment plan.
+    Plan {
+        #[command(flatten)]
+        lock: LockFlags,
+    },
+    /// Provision managed infrastructure (tofu/terraform init, plan, apply after confirmation).
+    Provision {
+        #[command(flatten)]
+        flags: DeployFlags,
+        /// Apply without prompting (non-protected environments only).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Deploy the environment (secrets, database, Edge, Foundry, Nexus, verify).
+    Deploy {
+        #[command(flatten)]
+        flags: DeployFlags,
+    },
+    /// provision + deploy + verify.
+    Apply {
+        #[command(flatten)]
+        flags: DeployFlags,
+        /// Apply infrastructure without prompting (non-protected environments only).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show what is deployed.
+    Status {
+        /// Write a Markdown summary to <state>/summaries/<stack>-<env>.md.
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Health-check a deployed environment.
+    Verify {
+        /// Allow the Anvil load test (also needs products.anvil.load.enabled).
+        #[arg(long)]
+        allow_load_test: bool,
+    },
+    /// Compare a fresh render with what was last deployed.
+    Diff,
+    /// Compare live state with the last deployment (report only).
+    Drift {
+        /// Exit 1 when drift is found.
+        #[arg(long)]
+        fail_on_drift: bool,
+    },
+    /// Remove what Bastion deployed (managed resources only).
+    Destroy {
+        /// Confirm non-interactively (must equal the environment name).
+        #[arg(long, value_name = "ENV")]
+        confirm: Option<String>,
+        /// Required in addition to the confirmation for protected environments.
+        #[arg(long)]
+        allow_protected: bool,
+        /// Also delete data: Compose volumes, PersistentVolumeClaims, a Bastion-created namespace.
+        #[arg(long)]
+        delete_data: bool,
+    },
+    /// Check local tools against the catalog minimums.
+    Doctor,
+    /// List environments and targets.
+    Inventory,
+    /// Show the embedded catalog.
+    Catalog {
+        #[arg(value_enum, default_value_t = CatalogSection::All)]
+        section: CatalogSection,
+    },
+    /// Show deployment history.
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Build images Bastion must build itself.
+    #[command(subcommand)]
+    Build(BuildCommand),
+}

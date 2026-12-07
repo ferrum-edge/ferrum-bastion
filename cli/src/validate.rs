@@ -1,0 +1,1329 @@
+//! Semantic validation: every rule has a stable code (`BST-xxxx`), a category deciding the
+//! exit code, a message and a fix hint. Rules run on the effective (merged) configuration
+//! of each environment. See `cli/README.md` for the rule table.
+
+use crate::catalog::Catalog;
+use crate::error::{Category, Diagnostic};
+use crate::load::{self, LoadedStack};
+use crate::model::{
+    DbEngine, EdgeMode, Effective, FoundryAuth, InfraOwnership, Ownership, Role, SecretRef,
+    TargetType, TlsMode,
+};
+use crate::secretplan::{self, used_secrets};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Environment variable names Bastion itself sets on Edge (chart first-class values plus
+/// variables rendered from dedicated stack fields). `edge.env` may not set them.
+pub const RESERVED_EDGE_ENV: &[&str] = &[
+    // ferrum-gateway chart reserved set (charts/ferrum-gateway/templates/_helpers.tpl)
+    "FERRUM_MODE",
+    "FERRUM_NAMESPACE",
+    "FERRUM_DB_TYPE",
+    "FERRUM_DB_URL",
+    "FERRUM_ADMIN_JWT_SECRET",
+    "FERRUM_CP_DP_GRPC_JWT_SECRET",
+    "FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT",
+    "FERRUM_DP_CP_GRPC_URLS",
+    "FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS",
+    "FERRUM_DP_CONFIG_MAX_STALE_SECONDS",
+    "FERRUM_DP_CONFIG_STALE_ACTION",
+    "FERRUM_CP_GRPC_LISTEN_ADDR",
+    "FERRUM_CP_NAMESPACES",
+    "FERRUM_CP_REQUIRE_NAMESPACE_CLAIM",
+    "FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH",
+    "FERRUM_CP_DP_GRPC_JWT_KEY_ID",
+    "FERRUM_FILE_CONFIG_PATH",
+    "FERRUM_PROXY_HTTP_PORT",
+    "FERRUM_PROXY_HTTPS_PORT",
+    "FERRUM_ADMIN_HTTP_PORT",
+    "FERRUM_ADMIN_HTTPS_PORT",
+    "FERRUM_ADMIN_BIND_ADDRESS",
+    "FERRUM_ADMIN_ALLOWED_CIDRS",
+    "FERRUM_ALLOW_INSECURE_ADMIN_HTTP",
+    "FERRUM_METRICS_BEARER_TOKEN",
+    "FERRUM_METRICS_ALLOWED_CIDRS",
+    "FERRUM_SHUTDOWN_DRAIN_SECONDS",
+    "FERRUM_SHUTDOWN_PREDRAIN_SECONDS",
+    "FERRUM_FRONTEND_TLS_CERT_PATH",
+    "FERRUM_FRONTEND_TLS_KEY_PATH",
+    "FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH",
+    "FERRUM_ADMIN_TLS_CERT_PATH",
+    "FERRUM_ADMIN_TLS_KEY_PATH",
+    "FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH",
+    "FERRUM_BACKEND_TLS_CLIENT_CERT_PATH",
+    "FERRUM_BACKEND_TLS_CLIENT_KEY_PATH",
+    "FERRUM_CP_GRPC_TLS_CERT_PATH",
+    "FERRUM_CP_GRPC_TLS_KEY_PATH",
+    "FERRUM_CP_GRPC_TLS_CLIENT_CA_PATH",
+    "FERRUM_DP_GRPC_TLS_CA_CERT_PATH",
+    "FERRUM_DP_GRPC_TLS_CLIENT_CERT_PATH",
+    "FERRUM_DP_GRPC_TLS_CLIENT_KEY_PATH",
+    "FERRUM_K8S_CONTROLLER_ENABLED",
+    "FERRUM_K8S_POD_DISCOVERY_ENABLED",
+    "FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM",
+    // rendered by Bastion from dedicated stack fields
+    "FERRUM_LOG_LEVEL",
+    "FERRUM_BACKEND_ALLOW_IPS",
+    "FERRUM_ENABLE_HTTP3",
+    "FERRUM_BASIC_AUTH_HMAC_SECRET",
+    "FERRUM_ADMIN_JWT_AUDIENCE",
+    "FERRUM_ADMIN_READ_ONLY",
+    "FERRUM_ADMIN_JWT_VIEWER_SECRET",
+];
+
+const SECRET_SUFFIXES: &[&str] = &["_FILE", "_VAULT", "_AWS", "_AZURE", "_GCP", "_SECRET"];
+
+/// Why an `edge.env` key is refused, if it is.
+pub fn edge_env_violation(name: &str) -> Option<String> {
+    if RESERVED_EDGE_ENV.contains(&name) {
+        return Some(format!(
+            "{name} is set by Bastion from a dedicated stack field"
+        ));
+    }
+    if let Some(sfx) = SECRET_SUFFIXES.iter().find(|s| name.ends_with(*s)) {
+        return Some(format!(
+            "{name} ends in {sfx}: secret material and secret sources must come from `spec.secrets`"
+        ));
+    }
+    let segments: Vec<&str> = name.split('_').collect();
+    let secretish = [
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWD",
+        "TOKEN",
+        "TOKENS",
+        "KEY",
+        "APIKEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+    ];
+    if let Some(seg) = segments.iter().find(|s| secretish.contains(s)) {
+        return Some(format!(
+            "{name} names secret material ({seg}); put it in a secret store, not in edge.env"
+        ));
+    }
+    None
+}
+
+/// Validate the whole stack: stack-level rules plus every environment (or only `only_env`).
+pub fn validate_stack(
+    loaded: &LoadedStack,
+    catalog: &Catalog,
+    only_env: Option<&str>,
+) -> Vec<Diagnostic> {
+    let mut out = load::structural_diagnostics(loaded);
+    out.extend(stack_rules(loaded, catalog));
+    let names: Vec<String> = match only_env {
+        Some(e) => vec![e.to_string()],
+        None => loaded
+            .stack
+            .spec
+            .environments
+            .iter()
+            .map(|e| e.name.clone())
+            .collect(),
+    };
+    for name in names {
+        match load::effective(loaded, catalog, &name) {
+            Ok(eff) => out.extend(env_rules(loaded, catalog, &eff)),
+            Err(e) => {
+                if e.diagnostics.is_empty() {
+                    out.push(
+                        Diagnostic::error(&e.code, Category::Validation, e.message.clone())
+                            .env(&name),
+                    );
+                } else {
+                    out.extend(e.diagnostics);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rules independent of the environment.
+pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let spec = &loaded.stack.spec;
+    match catalog.suite(&spec.suite) {
+        None => out.push(
+            Diagnostic::error(
+                "BST-2001",
+                Category::Compatibility,
+                format!(
+                    "suite release '{}' is not in the catalog of this Bastion build",
+                    spec.suite
+                ),
+            )
+            .path("/spec/suite")
+            .hint(format!(
+                "known suites: {}",
+                catalog
+                    .suites
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        ),
+        Some(suite) => {
+            if suite
+                .spec
+                .support_status
+                .as_deref()
+                .is_some_and(|s| s != "supported")
+            {
+                out.push(Diagnostic::warning(
+                    "BST-2003",
+                    format!(
+                        "suite {} has support status '{}'",
+                        spec.suite,
+                        suite.spec.support_status.clone().unwrap_or_default()
+                    ),
+                ));
+            }
+            for product in [
+                "edge",
+                "foundry",
+                "nexus",
+                "gitforgeops",
+                "anvil",
+                "alloy",
+                "migration",
+            ] {
+                if suite.spec.products.contains_key(product)
+                    && catalog.product_version(suite, product).is_none()
+                {
+                    out.push(
+                        Diagnostic::error(
+                            "BST-2002",
+                            Category::Compatibility,
+                            format!(
+                                "suite {} pins {product} {} but the catalog has no such version",
+                                spec.suite,
+                                suite
+                                    .spec
+                                    .products
+                                    .get(product)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            ),
+                        )
+                        .path("/spec/suite"),
+                    );
+                }
+            }
+        }
+    }
+    match catalog.profiles.get(&spec.profile) {
+        None => out.push(
+            Diagnostic::error("BST-2010", Category::Compatibility, format!("profile '{}' is not in the catalog", spec.profile))
+                .path("/spec/profile"),
+        ),
+        Some(p) => match p.metadata.status.as_str() {
+            "planned" | "unsupported" => out.push(
+                Diagnostic::error(
+                    "BST-2010",
+                    Category::Compatibility,
+                    format!("profile '{}' has status '{}' and cannot be deployed", spec.profile, p.metadata.status),
+                )
+                .path("/spec/profile")
+                .hint(p.spec.limitations.first().cloned().unwrap_or_else(|| "choose another profile".into())),
+            ),
+            "experimental" => out.push(
+                Diagnostic::warning(
+                    "BST-2011",
+                    format!("profile '{}' is experimental (ADR-0009): static validation only, never applied in CI", spec.profile),
+                )
+                .path("/spec/profile"),
+            ),
+            _ => {}
+        },
+    }
+    for (i, e) in spec.environments.iter().enumerate() {
+        if let Some(src) = &e.promotes_from
+            && (src == &e.name || !spec.environments.iter().any(|x| &x.name == src))
+        {
+            out.push(
+                    Diagnostic::error(
+                        "BST-3081",
+                        Category::Validation,
+                        format!("environment '{}' promotesFrom '{src}', which is not another defined environment", e.name),
+                    )
+                    .env(&e.name)
+                    .path(format!("/spec/environments/{i}/promotesFrom")),
+                );
+        }
+        if let Some(parent) = &e.inherits
+            && !spec.environments.iter().any(|x| &x.name == parent)
+        {
+            out.push(
+                Diagnostic::error(
+                    "BST-1011",
+                    Category::Validation,
+                    format!(
+                        "environment '{}' inherits unknown environment '{parent}'",
+                        e.name
+                    ),
+                )
+                .env(&e.name)
+                .path(format!("/spec/environments/{i}/inherits")),
+            );
+        }
+    }
+    out
+}
+
+fn env_index(loaded: &LoadedStack, env: &str) -> usize {
+    loaded
+        .stack
+        .spec
+        .environments
+        .iter()
+        .position(|e| e.name == env)
+        .unwrap_or(0)
+}
+
+/// Rules evaluated on one environment's effective configuration.
+pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = Vec::new();
+    let env = &eff.env.name;
+    let ei = env_index(loaded, env);
+    let envp = format!("/spec/environments/{ei}");
+    let protected = eff.protected();
+    let edge = &eff.products.edge;
+    let mode = edge.mode();
+    let profile = catalog.profiles.get(&eff.profile);
+    let mut push = |d: Diagnostic| out.push(d.env(env));
+
+    // --- profile / provider qualification -------------------------------------------------
+    for (ti, t) in eff.env.targets.iter().enumerate() {
+        let tp = format!("{envp}/targets/{ti}");
+        if let Some(p) = profile
+            && !p
+                .spec
+                .supported_targets
+                .iter()
+                .any(|x| x == t.kind.as_str())
+        {
+            push(
+                Diagnostic::error(
+                    "BST-2012",
+                    Category::Compatibility,
+                    format!(
+                        "profile '{}' does not support {} targets",
+                        eff.profile,
+                        t.kind.as_str()
+                    ),
+                )
+                .target(&t.name)
+                .path(format!("{tp}/type"))
+                .hint(format!(
+                    "supported target types: {}",
+                    p.spec.supported_targets.join(", ")
+                )),
+            );
+        }
+        match catalog.target_status(t.kind.as_str()).map(|s| s.status.as_str()) {
+            Some("planned") | Some("unsupported") | None => push(
+                Diagnostic::error("BST-2013", Category::Compatibility, format!("target type {} is not qualified for deployment", t.kind.as_str()))
+                    .target(&t.name)
+                    .path(format!("{tp}/type")),
+            ),
+            Some("experimental") => push(
+                Diagnostic::warning("BST-2014", format!("target type {} is experimental (ADR-0009): artifacts pass static validation only", t.kind.as_str()))
+                    .target(&t.name),
+            ),
+            _ => {}
+        }
+        if let Some(infra) = &t.infrastructure {
+            let ip = format!("{tp}/infrastructure");
+            match catalog.infra_status(&infra.provider) {
+                None => push(
+                    Diagnostic::error(
+                        "BST-2015",
+                        Category::Compatibility,
+                        format!(
+                            "infrastructure provider '{}' is not in the catalog",
+                            infra.provider
+                        ),
+                    )
+                    .target(&t.name)
+                    .path(format!("{ip}/provider")),
+                ),
+                Some(p) if p.status == "planned" || p.status == "unsupported" => push(
+                    Diagnostic::error(
+                        "BST-2015",
+                        Category::Compatibility,
+                        format!(
+                            "infrastructure provider '{}' has status '{}'",
+                            infra.provider, p.status
+                        ),
+                    )
+                    .target(&t.name)
+                    .path(format!("{ip}/provider")),
+                ),
+                Some(p) => {
+                    if p.status == "experimental" {
+                        push(
+                            Diagnostic::warning(
+                                "BST-2014",
+                                format!(
+                                    "infrastructure provider '{}' is experimental (ADR-0009)",
+                                    infra.provider
+                                ),
+                            )
+                            .target(&t.name),
+                        );
+                    }
+                    if let Some(bp) = &infra.blueprint
+                        && !p.blueprints.iter().any(|b| b == bp)
+                    {
+                        push(
+                            Diagnostic::error(
+                                "BST-2016",
+                                Category::Compatibility,
+                                format!(
+                                    "blueprint '{bp}' is not a {} blueprint in the catalog",
+                                    infra.provider
+                                ),
+                            )
+                            .target(&t.name)
+                            .path(format!("{ip}/blueprint"))
+                            .hint(format!(
+                                "{} blueprints: {}",
+                                infra.provider,
+                                p.blueprints.join(", ")
+                            )),
+                        );
+                    }
+                }
+            }
+            if let Some(serde_json::Value::Object(vars)) = &infra.variables {
+                for k in vars.keys() {
+                    if crate::render::infra::COMMON_VARIABLES.contains(&k.as_str()) {
+                        push(
+                            Diagnostic::error(
+                                "BST-3093",
+                                Category::Validation,
+                                format!("infrastructure.variables.{k} is a common blueprint variable set by Bastion"),
+                            )
+                            .target(&t.name)
+                            .path(format!("{ip}/variables/{k}"))
+                            .hint("remove it; Bastion derives it from the stack (render contract section 5)"),
+                        );
+                    }
+                }
+            }
+            if infra.ownership == InfraOwnership::Managed && infra.blueprint.is_none() {
+                push(
+                    Diagnostic::error(
+                        "BST-3090",
+                        Category::Validation,
+                        "infrastructure with ownership managed needs a blueprint",
+                    )
+                    .target(&t.name)
+                    .path(format!("{ip}/blueprint")),
+                );
+            }
+        }
+        // --- target blocks -----------------------------------------------------------------
+        let blocks = [
+            (TargetType::Compose, t.compose.is_some(), "compose"),
+            (TargetType::Kubernetes, t.kubernetes.is_some(), "kubernetes"),
+            (TargetType::Vm, t.vm.is_some(), "vm"),
+        ];
+        for (kind, present, key) in blocks {
+            if present && kind != t.kind {
+                push(
+                    Diagnostic::error(
+                        "BST-3061",
+                        Category::Validation,
+                        format!("target of type {} has a `{key}` block", t.kind.as_str()),
+                    )
+                    .target(&t.name)
+                    .path(format!("{tp}/{key}")),
+                );
+            }
+        }
+        match t.kind {
+            TargetType::Kubernetes if t.kubernetes.is_none() => push(
+                Diagnostic::error("BST-3060", Category::Validation, "kubernetes targets need an explicit `kubernetes.context` and `kubernetes.namespace`")
+                    .target(&t.name)
+                    .path(tp.clone())
+                    .hint("Bastion never uses the kubeconfig's current context"),
+            ),
+            TargetType::Vm => {
+                let vm = t.vm.clone().unwrap_or_default();
+                if crate::render::vm::blueprint_installed(t) {
+                    push(
+                        Diagnostic::warning("BST-3073", "this vm target has no hosts: its infrastructure blueprint creates the instances and installs Edge itself; Bastion provisions it and does not run Ansible or deliver spec.secrets to the instances")
+                            .target(&t.name)
+                            .path(format!("{tp}/vm")),
+                    );
+                } else if vm.hosts.is_empty() == vm.inventory_file.is_none() {
+                    push(
+                        Diagnostic::error("BST-3062", Category::Validation, "vm targets need exactly one of `vm.hosts` or `vm.inventoryFile`")
+                            .target(&t.name)
+                            .path(format!("{tp}/vm")),
+                    );
+                }
+                if mode == EdgeMode::CpDp {
+                    for h in &vm.hosts {
+                        let has_cp = h.groups.iter().any(|g| g == "ferrum_cp");
+                        let has_dp = h.groups.iter().any(|g| g == "ferrum_dp");
+                        let role_assigns = t.role() != Role::All;
+                        let edge_host = h.groups.is_empty() || h.groups.iter().any(|g| g == "ferrum_edge" || g == "ferrum_cp" || g == "ferrum_dp");
+                        if edge_host && !has_cp && !has_dp && !role_assigns {
+                            push(
+                                Diagnostic::error(
+                                    "BST-3065",
+                                    Category::Validation,
+                                    format!("host '{}' runs Edge in cp-dp mode but is in neither ferrum_cp nor ferrum_dp", h.name),
+                                )
+                                .target(&t.name)
+                                .hint("add the host to ferrum_cp or ferrum_dp, or set the target role to control-plane/data-plane"),
+                            );
+                        }
+                    }
+                }
+            }
+            TargetType::Compose => {
+                if mode == EdgeMode::CpDp {
+                    push(
+                        Diagnostic::error("BST-3064", Category::Validation, "compose targets run Edge in file or database mode only (render contract section 2)")
+                            .target(&t.name)
+                            .path(format!("{tp}/type")),
+                    );
+                }
+                if edge.admin_tls_mode() != TlsMode::Disabled {
+                    push(
+                        Diagnostic::warning("BST-3097", "edge.admin.tls is not applied on compose targets (the compose bundle serves admin on the private network)")
+                            .target(&t.name),
+                    );
+                }
+                if mode == EdgeMode::Database
+                    && let Some((key, db)) = eff.edge_database()
+                        && db.engine != DbEngine::Postgres {
+                            push(
+                                Diagnostic::error(
+                                    "BST-3067",
+                                    Category::Compatibility,
+                                    format!("compose targets run Edge database mode on PostgreSQL only; database '{key}' is {}", db.engine.as_str()),
+                                )
+                                .target(&t.name)
+                                .path(format!("/spec/databases/{key}/engine"))
+                                .hint("the compose bundle sets FERRUM_DB_TYPE=postgres (render contract section 2)"),
+                            );
+                        }
+                if eff.nexus_enabled() {
+                    if let Some((key, db)) = eff.nexus_database()
+                        && !matches!(db.engine, DbEngine::Sqlite | DbEngine::Postgres) {
+                            push(
+                                Diagnostic::error(
+                                    "BST-3067",
+                                    Category::Compatibility,
+                                    format!("compose targets run Nexus on sqlite or postgres only; database '{key}' is {}", db.engine.as_str()),
+                                )
+                                .target(&t.name)
+                                .path(format!("/spec/databases/{key}/engine")),
+                            );
+                        }
+                    if eff.products.nexus.allow_private_upstreams == Some(false) {
+                        push(
+                            Diagnostic::warning("BST-3096", "nexus.allowPrivateUpstreams=false is not applied on compose (the evaluation bundle allows private upstreams)")
+                                .target(&t.name),
+                        );
+                    }
+                }
+                if eff.foundry_enabled() && eff.products.foundry.auth_mode() == FoundryAuth::TrustedProxy {
+                    push(
+                        Diagnostic::error(
+                            "BST-3068",
+                            Category::Compatibility,
+                            "Foundry trusted-proxy auth on compose needs the production overlay (nginx + oauth2-proxy with your host names and certificates), which the CLI does not render",
+                        )
+                        .target(&t.name)
+                        .path("/spec/products/foundry/authMode")
+                        .hint("use authMode: static for an evaluation compose deployment, or a kubernetes target; containers/compose/README.md documents the overlay for manual use"),
+                    );
+                }
+                if !edge.env.is_empty() || edge.backend_allow_ips.is_some() {
+                    push(
+                        Diagnostic::warning("BST-3096", "products.edge.env and backendAllowIps are not applied on compose targets (the compose bundle has no channel for them)")
+                            .target(&t.name),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if t.role() != Role::All && mode != EdgeMode::CpDp {
+            push(
+                Diagnostic::error(
+                    "BST-3071",
+                    Category::Validation,
+                    format!(
+                        "target role {} requires products.edge.mode cp-dp",
+                        t.role().as_str()
+                    ),
+                )
+                .target(&t.name)
+                .path(format!("{tp}/role")),
+            );
+        }
+    }
+
+    // duplicate compose project names / kubernetes namespaces
+    let mut projects: BTreeMap<String, String> = BTreeMap::new();
+    let mut k8s_slots: BTreeMap<(String, String), String> = BTreeMap::new();
+    for t in &eff.env.targets {
+        match t.kind {
+            TargetType::Compose => {
+                let p = t
+                    .compose
+                    .as_ref()
+                    .and_then(|c| c.project_name.clone())
+                    .unwrap_or_else(|| format!("{}-{}", eff.stack(), env));
+                if let Some(other) = projects.insert(p.clone(), t.name.clone()) {
+                    push(
+                        Diagnostic::error(
+                            "BST-3063",
+                            Category::Validation,
+                            format!(
+                                "targets '{other}' and '{}' share compose project '{p}'",
+                                t.name
+                            ),
+                        )
+                        .target(&t.name)
+                        .hint("set compose.projectName on one of them"),
+                    );
+                }
+            }
+            TargetType::Kubernetes => {
+                if let Some(k) = &t.kubernetes
+                    && let Some(other) =
+                        k8s_slots.insert((k.context.clone(), k.namespace.clone()), t.name.clone())
+                {
+                    push(
+                            Diagnostic::error(
+                                "BST-3066",
+                                Category::Validation,
+                                format!("targets '{other}' and '{}' use the same context/namespace; Helm release names would collide", t.name),
+                            )
+                            .target(&t.name),
+                        );
+                }
+            }
+            TargetType::Vm => {}
+        }
+    }
+
+    // --- Edge ---------------------------------------------------------------------------
+    if eff.edge_enabled() {
+        let pp = "/spec/products/edge";
+        match mode {
+            EdgeMode::File => match &edge.config_file {
+                None => push(
+                    Diagnostic::error("BST-3001", Category::Validation, "Edge file mode needs products.edge.configFile (the resources document)")
+                        .path(format!("{pp}/configFile"))
+                        .hint("point configFile at a resources document relative to the stack file, e.g. gateway/resources.yaml"),
+                ),
+                Some(f) => {
+                    let p = loaded.resolve(f);
+                    if !p.is_file() {
+                        push(
+                            Diagnostic::error("BST-3002", Category::Validation, format!("configFile {} does not exist", p.display()))
+                                .path(format!("{pp}/configFile"))
+                                .hint("create the resources document (GitForgeOps or your own) or fix the path"),
+                        );
+                    }
+                }
+            },
+            EdgeMode::Database | EdgeMode::CpDp => match &edge.database {
+                None => push(
+                    Diagnostic::error("BST-3003", Category::Validation, format!("Edge {} mode needs products.edge.database", mode.as_str()))
+                        .path(format!("{pp}/database")),
+                ),
+                Some(db) => match eff.databases.get(db) {
+                    None => push(
+                        Diagnostic::error("BST-3004", Category::Validation, format!("products.edge.database '{db}' is not defined in spec.databases"))
+                            .path(format!("{pp}/database")),
+                    ),
+                    Some(d) => {
+                        if !catalog.database_engines("edge").iter().any(|e| e == d.engine.as_str()) {
+                            push(Diagnostic::error("BST-2020", Category::Compatibility, format!("Edge does not support database engine {}", d.engine.as_str())));
+                        }
+                        if d.engine == DbEngine::Sqlite {
+                            if mode == EdgeMode::CpDp {
+                                push(
+                                    Diagnostic::error("BST-3005", Category::Validation, "SQLite cannot back an Edge control plane (cp-dp)")
+                                        .path(format!("/spec/databases/{db}/engine"))
+                                        .hint("use postgres, mysql or mongodb"),
+                                );
+                            } else if edge.replicas() != 1 {
+                                push(
+                                    Diagnostic::error("BST-3005", Category::Validation, "SQLite supports a single Edge instance; set products.edge.replicas: 1")
+                                        .path(format!("{pp}/replicas")),
+                                );
+                            }
+                            if has_type(eff, TargetType::Kubernetes) {
+                                push(Diagnostic::error("BST-3015", Category::Validation, "Edge with SQLite is not rendered for kubernetes targets (no persistent volume in the upstream chart)"));
+                            }
+                        }
+                        if d.ownership == Ownership::Managed && !matches!(d.engine, DbEngine::Postgres | DbEngine::Sqlite) {
+                            push(
+                                Diagnostic::error("BST-3008", Category::Validation, format!("managed databases are postgres or sqlite; '{db}' is a managed {}", d.engine.as_str()))
+                                    .path(format!("/spec/databases/{db}"))
+                                    .hint("use ownership: referenced with a url secretRef for other engines"),
+                            );
+                        }
+                    }
+                },
+            },
+        }
+        for k in edge.env.keys() {
+            if let Some(why) = edge_env_violation(k) {
+                push(
+                    Diagnostic::error(
+                        "BST-3050",
+                        Category::Validation,
+                        format!("products.edge.env: {why}"),
+                    )
+                    .path(format!("{pp}/env/{k}")),
+                );
+            }
+        }
+        if mode == EdgeMode::CpDp {
+            let cps = eff.env.targets.iter().filter(|t| t.runs_cp()).count();
+            let dps = eff.env.targets.iter().filter(|t| t.runs_dp()).count();
+            if cps == 0 || dps == 0 {
+                push(
+                    Diagnostic::error("BST-3070", Category::Validation, "cp-dp mode needs at least one control-plane and one data-plane target (or a target with role all)")
+                        .path(format!("{envp}/targets")),
+                );
+            }
+            if protected && edge.grpc_tls_mode() == TlsMode::Disabled {
+                push(
+                    Diagnostic::error(
+                        "BST-3033",
+                        Category::Policy,
+                        "protected environments refuse plaintext CP/DP gRPC",
+                    )
+                    .path(format!("{pp}/grpcTls"))
+                    .hint("set products.edge.grpcTls.mode: generated (or existing / cert-manager)"),
+                );
+            }
+            // DP reachability of a CP (cross-cluster CP endpoints are not expressible in v1alpha1).
+            for t in eff
+                .env
+                .targets
+                .iter()
+                .filter(|t| t.runs_dp() && !t.runs_cp())
+            {
+                let vm_cp = eff
+                    .env
+                    .targets
+                    .iter()
+                    .any(|c| c.runs_cp() && c.kind == TargetType::Vm);
+                if t.kind == TargetType::Vm && !vm_cp {
+                    push(
+                        Diagnostic::error(
+                            "BST-3072",
+                            Category::Validation,
+                            "this VM data-plane target has no reachable control plane: data planes on VMs connect to VM control planes only",
+                        )
+                        .target(&t.name)
+                        .hint("add a vm target with role control-plane (or all)"),
+                    );
+                }
+                if t.kind == TargetType::Kubernetes
+                    && vm_cp
+                    && matches!(
+                        edge.grpc_tls_mode(),
+                        TlsMode::Generated | TlsMode::CertManager
+                    )
+                {
+                    push(
+                        Diagnostic::error(
+                            "BST-3074",
+                            Category::Validation,
+                            "a Kubernetes data plane of a VM control plane cannot use generated or cert-manager gRPC TLS (Bastion does not issue the VM control plane's certificate)",
+                        )
+                        .target(&t.name)
+                        .path(format!("{pp}/grpcTls"))
+                        .hint("use grpcTls.mode existing with kubernetesSecret holding the CP CA (key ca.crt)"),
+                    );
+                }
+                if t.kind == TargetType::Kubernetes {
+                    let ctx = t
+                        .kubernetes
+                        .as_ref()
+                        .map(|k| (k.context.clone(), k.namespace.clone()));
+                    let colocated = eff.env.targets.iter().any(|c| {
+                        c.runs_cp()
+                            && c.kind == TargetType::Kubernetes
+                            && c.kubernetes
+                                .as_ref()
+                                .map(|k| (k.context.clone(), k.namespace.clone()))
+                                == ctx
+                    });
+                    if !colocated && !vm_cp {
+                        push(
+                            Diagnostic::error(
+                                "BST-3072",
+                                Category::Validation,
+                                "this data-plane target has no reachable control plane: no control-plane target in the same cluster and namespace, and no VM control plane",
+                            )
+                            .target(&t.name)
+                            .hint("co-locate a control-plane target in the same context/namespace or run the control plane on VMs"),
+                        );
+                    }
+                }
+            }
+        }
+        if edge.admin_tls_mode() == TlsMode::Existing {
+            for t in eff
+                .env
+                .targets
+                .iter()
+                .filter(|t| t.kind == TargetType::Kubernetes)
+            {
+                if edge
+                    .admin
+                    .as_ref()
+                    .and_then(|a| a.tls.as_ref())
+                    .and_then(|x| x.kubernetes_secret.as_ref())
+                    .is_none()
+                {
+                    push(
+                        Diagnostic::error(
+                            "BST-3098",
+                            Category::Validation,
+                            "admin TLS mode existing needs kubernetesSecret on kubernetes targets",
+                        )
+                        .target(&t.name),
+                    );
+                }
+            }
+        }
+        if edge.admin_tls_mode() == TlsMode::CertManager
+            && edge
+                .admin
+                .as_ref()
+                .and_then(|a| a.tls.as_ref())
+                .and_then(|x| x.issuer_ref.as_ref())
+                .is_none()
+        {
+            push(Diagnostic::error(
+                "BST-3098",
+                Category::Validation,
+                "admin TLS mode cert-manager needs issuerRef",
+            ));
+        }
+        frontend_tls_rules(eff, &mut push);
+    }
+
+    // --- Foundry ----------------------------------------------------------------------------
+    if eff.foundry_enabled() {
+        let pp = "/spec/products/foundry";
+        let foundry = &eff.products.foundry;
+        if !eff.edge_enabled() {
+            push(
+                Diagnostic::error(
+                    "BST-3010",
+                    Category::Validation,
+                    "Foundry is an admin UI for Edge and needs products.edge.enabled",
+                )
+                .path(pp),
+            );
+        } else if mode == EdgeMode::File {
+            push(Diagnostic::warning(
+                "BST-3095",
+                "Edge file mode has a read-only admin API: Foundry can view but not change configuration",
+            ));
+        }
+        if foundry.auth_mode() == FoundryAuth::Static && protected {
+            push(
+                Diagnostic::error(
+                    "BST-3011",
+                    Category::Policy,
+                    "Foundry static (token) auth is refused in protected environments",
+                )
+                .path(format!("{pp}/authMode"))
+                .hint("use authMode: trusted-proxy behind an identity-aware proxy (oidc)"),
+            );
+        }
+        if foundry.auth_mode() == FoundryAuth::Static && foundry.oidc.is_some() {
+            push(
+                Diagnostic::error(
+                    "BST-3092",
+                    Category::Validation,
+                    "foundry.oidc requires authMode trusted-proxy",
+                )
+                .path(format!("{pp}/oidc")),
+            );
+        }
+    }
+
+    // --- Nexus ------------------------------------------------------------------------------
+    if eff.nexus_enabled() {
+        let pp = "/spec/products/nexus";
+        let nexus = &eff.products.nexus;
+        if !eff.edge_enabled() {
+            push(
+                Diagnostic::error(
+                    "BST-3006",
+                    Category::Validation,
+                    "Nexus publishes APIs through Edge and needs products.edge.enabled",
+                )
+                .path(pp),
+            );
+        }
+        match &nexus.database {
+            None => push(
+                Diagnostic::error(
+                    "BST-3007",
+                    Category::Validation,
+                    "Nexus needs products.nexus.database",
+                )
+                .path(format!("{pp}/database")),
+            ),
+            Some(db) => match eff.databases.get(db) {
+                None => push(
+                    Diagnostic::error(
+                        "BST-3004",
+                        Category::Validation,
+                        format!("products.nexus.database '{db}' is not defined in spec.databases"),
+                    )
+                    .path(format!("{pp}/database")),
+                ),
+                Some(d) => {
+                    if !catalog
+                        .database_engines("nexus")
+                        .iter()
+                        .any(|e| e == d.engine.as_str())
+                    {
+                        push(Diagnostic::error(
+                            "BST-2021",
+                            Category::Compatibility,
+                            format!(
+                                "Nexus does not support database engine {}",
+                                d.engine.as_str()
+                            ),
+                        ));
+                    }
+                    if d.ownership == Ownership::Managed
+                        && !matches!(d.engine, DbEngine::Postgres | DbEngine::Sqlite)
+                    {
+                        push(Diagnostic::error(
+                            "BST-3008",
+                            Category::Validation,
+                            format!(
+                                "managed databases are postgres or sqlite; '{db}' is a managed {}",
+                                d.engine.as_str()
+                            ),
+                        ));
+                    }
+                    if d.engine == DbEngine::Sqlite
+                        && edge.database.as_deref() == Some(db.as_str())
+                        && mode != EdgeMode::File
+                    {
+                        push(Diagnostic::error(
+                            "BST-3014",
+                            Category::Validation,
+                            format!("Edge and Nexus cannot share the SQLite database '{db}'"),
+                        ));
+                    }
+                }
+            },
+        }
+        // Edge FERRUM_BACKEND_ALLOW_IPS (default `both`) and NEXUS_ALLOW_PRIVATE_UPSTREAMS must
+        // agree: without the opt-in Nexus publishes only while Edge proves public-only egress,
+        // otherwise it reports the gateway `degraded` and refuses to publish (ferrum-nexus
+        // server/src/ferrum-admin/egress-policy.ts). The compose bundle fixes both values itself
+        // (BST-3096), so the rule covers the targets where Bastion renders them.
+        let renders_egress = eff
+            .env
+            .targets
+            .iter()
+            .any(|t| t.kind != TargetType::Compose);
+        let edge_public = edge.backend_allow_ips.as_deref() == Some("public");
+        let private_opt_in = nexus.allow_private_upstreams == Some(true);
+        if renders_egress && !private_opt_in && !edge_public {
+            push(
+                Diagnostic::error(
+                    "BST-3009",
+                    Category::Validation,
+                    format!(
+                        "Nexus refuses to publish unless Edge allows public backends only: products.edge.backendAllowIps is {}, products.nexus.allowPrivateUpstreams is not true",
+                        edge.backend_allow_ips.as_deref().unwrap_or("unset (Edge default both)")
+                    ),
+                )
+                .path("/spec/products/edge/backendAllowIps")
+                .hint("set products.edge.backendAllowIps: public, or products.nexus.allowPrivateUpstreams: true if Edge must reach private backends"),
+            );
+        }
+        if renders_egress && private_opt_in && edge_public {
+            push(
+                Diagnostic::warning(
+                    "BST-3012",
+                    "products.nexus.allowPrivateUpstreams is true but Edge backendAllowIps is public: Edge will refuse the private backends Nexus publishes",
+                )
+                .path("/spec/products/nexus/allowPrivateUpstreams"),
+            );
+        }
+        if nexus.image.is_none() && has_type(eff, TargetType::Kubernetes) {
+            push(Diagnostic::warning(
+                "BST-3091",
+                "Nexus publishes no image: set products.nexus.image.reference or run `ferrum-bastion build nexus --push <repository>` before rendering kubernetes targets",
+            ));
+        }
+    }
+
+    // --- GitForgeOps (ADR-0005) ---------------------------------------------------------------
+    let gfo = &eff.products.gitforgeops;
+    if gfo.enabled() && eff.nexus_enabled() && gfo.ownership_mode.as_deref() == Some("exclusive") {
+        push(
+            Diagnostic::error(
+                "BST-3020",
+                Category::Compatibility,
+                "GitForgeOps ownershipMode exclusive prunes Nexus-created proxies and consumers in the shared Edge namespace (ADR-0005)",
+            )
+            .path("/spec/products/gitforgeops/ownershipMode")
+            .hint("set products.gitforgeops.ownershipMode: shared"),
+        );
+    }
+
+    // --- protected environment policy ----------------------------------------------------------
+    if protected {
+        let k8s = has_type(eff, TargetType::Kubernetes);
+        if k8s
+            && (eff.foundry_enabled() || eff.nexus_enabled())
+            && edge.admin_tls_mode() == TlsMode::Disabled
+        {
+            push(
+                Diagnostic::error(
+                    "BST-3030",
+                    Category::Policy,
+                    "protected environments need Edge admin TLS on kubernetes targets with Foundry/Nexus (Foundry requires an https admin URL in production)",
+                )
+                .path("/spec/products/edge/admin/tls")
+                .hint("set products.edge.admin.tls.mode: generated (or existing / cert-manager)"),
+            );
+        }
+        if k8s {
+            for (db_key, product) in secretplan::used_databases(eff) {
+                if eff
+                    .databases
+                    .get(&db_key)
+                    .is_some_and(|d| d.ownership == Ownership::Managed)
+                {
+                    push(
+                        Diagnostic::error(
+                            "BST-3032",
+                            Category::Policy,
+                            format!("protected environments refuse the evaluation database '{db_key}' ({product}) on kubernetes"),
+                        )
+                        .path(format!("/spec/databases/{db_key}/ownership"))
+                        .hint("use ownership: referenced with a managed cloud database and a url secretRef"),
+                    );
+                }
+            }
+        }
+        if has_type(eff, TargetType::Compose) || has_type(eff, TargetType::Vm) {
+            for name in used_secrets(eff) {
+                if matches!(eff.secrets.get(name), Some(SecretRef::Generate(_))) {
+                    push(
+                        Diagnostic::error(
+                            "BST-3031",
+                            Category::Policy,
+                            format!("protected environments refuse generated secret '{name}' on compose/vm targets"),
+                        )
+                        .path(format!("/spec/secrets/{name}"))
+                        .hint("reference an external store (aws, azure, gcp, vault, sops, env or file)"),
+                    );
+                }
+            }
+        }
+    }
+
+    // --- secrets -------------------------------------------------------------------------------
+    for r in secretplan::requirements(eff) {
+        if r.required && !eff.secrets.contains_key(r.name) {
+            push(
+                Diagnostic::error("BST-3040", Category::Validation, format!("secret '{}' is required: {}", r.name, r.reason))
+                    .path(format!("/spec/secrets/{}", r.name))
+                    .hint("declare it in spec.secrets (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault or sops)"),
+            );
+        }
+        if !r.required
+            && r.name == secretplan::NEXUS_BOOTSTRAP_TOKEN
+            && !eff.secrets.contains_key(r.name)
+        {
+            push(Diagnostic::warning(
+                "BST-3049",
+                "nexusBootstrapToken is recommended so the first Nexus administrator can be created safely",
+            ));
+        }
+    }
+    for (db_key, product) in secretplan::used_databases(eff) {
+        if let Some(d) = eff.databases.get(&db_key)
+            && d.ownership == Ownership::Referenced
+            && d.engine != DbEngine::Sqlite
+        {
+            match &d.url {
+                None => push(
+                    Diagnostic::error(
+                        "BST-3040",
+                        Category::Validation,
+                        format!(
+                            "referenced database '{db_key}' ({product}) needs a `url` secretRef"
+                        ),
+                    )
+                    .path(format!("/spec/databases/{db_key}/url")),
+                ),
+                Some(SecretRef::Generate(_)) => push(
+                    Diagnostic::error(
+                        "BST-3047",
+                        Category::Validation,
+                        format!("database '{db_key}' url cannot be generated"),
+                    )
+                    .path(format!("/spec/databases/{db_key}/url")),
+                ),
+                _ => {}
+            }
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        eff.secrets.get(secretplan::EDGE_ADMIN_JWT),
+        eff.secrets.get(secretplan::EDGE_CP_DP_JWT),
+    ) && mode == EdgeMode::CpDp
+        && a == b
+        && !matches!(a, SecretRef::Generate(_))
+    {
+        push(
+            Diagnostic::error(
+                "BST-3046",
+                Category::Validation,
+                "edgeCpDpJwt must differ from edgeAdminJwt (Edge refuses identical secrets)",
+            )
+            .path("/spec/secrets/edgeCpDpJwt"),
+        );
+    }
+    if let Some(viewer) = eff.secrets.get(secretplan::EDGE_ADMIN_JWT_VIEWER)
+        && !matches!(viewer, SecretRef::Generate(_))
+    {
+        for other in [secretplan::EDGE_ADMIN_JWT, secretplan::EDGE_CP_DP_JWT] {
+            if eff.secrets.get(other) == Some(viewer) {
+                push(
+                    Diagnostic::error(
+                        "BST-3045",
+                        Category::Validation,
+                        format!("edgeAdminJwtViewer must differ from {other} (Edge refuses identical secrets)"),
+                    )
+                    .path("/spec/secrets/edgeAdminJwtViewer"),
+                );
+            }
+        }
+    }
+    let used: BTreeSet<&str> = used_secrets(eff);
+    let non_k8s = eff
+        .env
+        .targets
+        .iter()
+        .any(|t| t.kind != TargetType::Kubernetes);
+    if non_k8s {
+        let mut refs: Vec<(String, &SecretRef)> = used
+            .iter()
+            .filter_map(|n| {
+                eff.secrets
+                    .get(*n)
+                    .map(|r| (format!("/spec/secrets/{n}"), r))
+            })
+            .collect();
+        for (db_key, _) in secretplan::used_databases(eff) {
+            if let Some(r) = eff.databases.get(&db_key).and_then(|d| d.url.as_ref()) {
+                refs.push((format!("/spec/databases/{db_key}/url"), r));
+            }
+        }
+        for (path, r) in refs {
+            if matches!(r, SecretRef::Kubernetes(_) | SecretRef::ExternalSecret(_)) {
+                push(
+                    Diagnostic::error(
+                        "BST-3041",
+                        Category::Validation,
+                        format!("{} secret refs work only on kubernetes targets; this environment has compose/vm targets", r.kind()),
+                    )
+                    .path(path)
+                    .hint("use generate, env, file, sops or a cloud secret store reference"),
+                );
+            }
+        }
+    }
+    if has_type(eff, TargetType::Kubernetes) {
+        let (_, diags) = secretplan::kubernetes_secrets(eff);
+        for d in diags {
+            push(d);
+        }
+    }
+
+    // --- rollout ------------------------------------------------------------------------------
+    if let Some(r) = &eff.env.rollout {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for (wi, wave) in r.waves.iter().enumerate() {
+            for name in wave {
+                if eff.env.target(name).is_none() {
+                    push(
+                        Diagnostic::error(
+                            "BST-3080",
+                            Category::Validation,
+                            format!("rollout wave {} references unknown target '{name}'", wi + 1),
+                        )
+                        .path(format!("{envp}/rollout/waves/{wi}")),
+                    );
+                }
+                if seen.insert(name, wi).is_some() {
+                    push(
+                        Diagnostic::error(
+                            "BST-3082",
+                            Category::Validation,
+                            format!("target '{name}' appears in more than one rollout wave"),
+                        )
+                        .path(format!("{envp}/rollout/waves/{wi}")),
+                    );
+                }
+            }
+        }
+        if mode == EdgeMode::CpDp && !r.waves.is_empty() {
+            let wave_of = |n: &str| seen.get(n).copied().unwrap_or(usize::MAX);
+            let last_cp = eff
+                .env
+                .targets
+                .iter()
+                .filter(|t| t.runs_cp() && !t.runs_dp())
+                .map(|t| wave_of(&t.name))
+                .max();
+            let first_dp = eff
+                .env
+                .targets
+                .iter()
+                .filter(|t| t.runs_dp() && !t.runs_cp())
+                .map(|t| wave_of(&t.name))
+                .min();
+            if let (Some(c), Some(d)) = (last_cp, first_dp)
+                && d <= c
+            {
+                push(
+                        Diagnostic::error("BST-3083", Category::Validation, "rollout waves must place every control-plane target before any data-plane target")
+                            .path(format!("{envp}/rollout/waves")),
+                    );
+            }
+        }
+    }
+
+    // --- informational --------------------------------------------------------------------------
+    if let Some(p) = profile {
+        for (product, enabled) in [
+            ("foundry", eff.foundry_enabled()),
+            ("nexus", eff.nexus_enabled()),
+            ("gitforgeops", eff.products.gitforgeops.enabled()),
+        ] {
+            if enabled && !p.spec.products.iter().any(|x| x == product) {
+                push(Diagnostic::warning(
+                    "BST-2022",
+                    format!(
+                        "{product} is enabled but not part of profile '{}'",
+                        eff.profile
+                    ),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Frontend (proxy listener) TLS and HTTP/3. Edge starts its HTTPS and QUIC listeners only with
+/// frontend TLS material (ferrum-edge docs/http3.md), so HTTP/3 without it would deploy a gateway
+/// that never answers on UDP.
+fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let edge = &eff.products.edge;
+    let pp = "/spec/products/edge/frontendTls";
+    let ftls = edge
+        .frontend_tls
+        .as_ref()
+        .filter(|f| f.mode != TlsMode::Disabled);
+    if edge.http3() && ftls.is_none() {
+        push(
+            Diagnostic::error(
+                "BST-3013",
+                Category::Validation,
+                "products.edge.http3 needs frontend TLS: Edge starts no HTTPS or QUIC listener without a frontend certificate",
+            )
+            .path("/spec/products/edge/http3")
+            .hint("set products.edge.frontendTls (mode generated, existing or cert-manager)"),
+        );
+    }
+    let Some(f) = ftls else { return };
+    for t in &eff.env.targets {
+        let runs_proxy = t.runs_dp() || edge.mode() != EdgeMode::CpDp;
+        if !runs_proxy {
+            continue;
+        }
+        match t.kind {
+            TargetType::Compose => match f.mode {
+                TlsMode::CertManager => push(
+                    Diagnostic::error(
+                        "BST-3016",
+                        Category::Compatibility,
+                        "frontendTls mode cert-manager needs a kubernetes target; compose targets take generated or existing (certFile + keyFile)",
+                    )
+                    .target(&t.name)
+                    .path(pp),
+                ),
+                TlsMode::Existing if f.cert_file.is_none() || f.key_file.is_none() => push(
+                    Diagnostic::error(
+                        "BST-3016",
+                        Category::Validation,
+                        "frontendTls mode existing needs certFile and keyFile on compose targets",
+                    )
+                    .target(&t.name)
+                    .path(pp),
+                ),
+                _ => {}
+            },
+            TargetType::Kubernetes => {
+                if f.mode == TlsMode::Existing && f.kubernetes_secret.is_none() {
+                    push(
+                        Diagnostic::error(
+                            "BST-3016",
+                            Category::Validation,
+                            "frontendTls mode existing needs kubernetesSecret (a kubernetes.io/tls Secret) on kubernetes targets",
+                        )
+                        .target(&t.name)
+                        .path(pp),
+                    );
+                }
+            }
+            TargetType::Vm => push(
+                Diagnostic::warning(
+                    "BST-3017",
+                    if crate::render::vm::blueprint_installed(t) {
+                        "frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables (edge_env / edge_secret_env)"
+                    } else {
+                        "frontend TLS for VM hosts is not rendered by the CLI: provide FERRUM_FRONTEND_TLS_CERT_PATH / FERRUM_FRONTEND_TLS_KEY_PATH on the hosts (ansible/README)"
+                    },
+                )
+                .target(&t.name)
+                .path(pp),
+            ),
+        }
+    }
+}
+
+fn has_type(eff: &Effective, t: TargetType) -> bool {
+    eff.env.targets.iter().any(|x| x.kind == t)
+}
+
+#[cfg(test)]
+mod tests;

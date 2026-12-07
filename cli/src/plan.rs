@@ -1,0 +1,601 @@
+//! Ordered deployment plans (render contract section 6): secrets -> database -> Edge (control
+//! plane before data plane) -> Foundry -> Nexus -> verify, preceded by infrastructure steps
+//! for targets with managed infrastructure.
+
+use crate::error::Result;
+use crate::model::{API_VERSION, Effective, Target, TargetType};
+use crate::render::infra::{PLAN_FILE, workdir};
+use crate::render::kubernetes::{self, Layout};
+use crate::render::{self, Context};
+use crate::runner::CommandSpec;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepKind {
+    InfraInit,
+    InfraPlan,
+    InfraApply,
+    ComposeSecrets,
+    ComposeUp,
+    K8sNamespace,
+    K8sLease,
+    K8sSecrets,
+    K8sManifests,
+    K8sConfig,
+    K8sRelease(String),
+    VmSecrets,
+    VmPlaybook,
+    Verify,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Step {
+    pub id: String,
+    pub target: String,
+    pub action: String,
+    pub tool: String,
+    pub command: String,
+    pub depends_on: Vec<String>,
+    pub ownership: String,
+    pub destructive: bool,
+    pub wave: usize,
+    #[serde(skip)]
+    pub kind: StepKind,
+}
+
+impl Step {
+    pub fn is_infra(&self) -> bool {
+        matches!(
+            self.kind,
+            StepKind::InfraInit | StepKind::InfraPlan | StepKind::InfraApply
+        )
+    }
+}
+
+/// Everything needed to build or run the commands of one target.
+#[derive(Debug, Clone)]
+pub struct TargetCtx {
+    pub target: Target,
+    /// Render directory of the target (`<state>/deployed/<stack>-<env>/<target>`).
+    pub dir: PathBuf,
+    /// Compose invocation prefix (`docker compose` or `docker-compose`).
+    pub compose: Vec<String>,
+    pub layout: Option<Layout>,
+    pub timeout: Duration,
+    /// Compose project name (`<stack>-<env>` unless `compose.projectName`), passed explicitly.
+    pub project: Option<String>,
+}
+
+impl TargetCtx {
+    pub fn kubectl(&self, args: &[&str]) -> CommandSpec {
+        let lay = self.layout.as_ref();
+        let mut argv: Vec<String> = Vec::new();
+        if let Some(l) = lay {
+            argv.push("--context".into());
+            argv.push(l.context.clone());
+            if let Some(k) = &l.kubeconfig {
+                argv.push("--kubeconfig".into());
+                argv.push(k.clone());
+            }
+            argv.push("--namespace".into());
+            argv.push(l.namespace.clone());
+        }
+        argv.extend(args.iter().map(|s| s.to_string()));
+        CommandSpec::new("kubectl", argv).timeout(self.timeout)
+    }
+
+    /// `kubectl apply --server-side` for `files` (`-` = stdin). Never client-side apply: it
+    /// copies the whole object, Secret data included, into the last-applied-configuration
+    /// annotation.
+    pub fn kubectl_apply(&self, files: &[&str]) -> CommandSpec {
+        let mut args: Vec<&str> = vec![
+            "apply",
+            "--server-side",
+            "--field-manager=ferrum-bastion",
+            "--force-conflicts",
+        ];
+        for f in files {
+            args.push("-f");
+            args.push(f);
+        }
+        self.kubectl(&args)
+    }
+
+    pub fn helm_upgrade(&self, rel: &kubernetes::Release) -> CommandSpec {
+        let l = self.layout.as_ref();
+        let mut argv = vec![
+            "upgrade".to_string(),
+            "--install".into(),
+            rel.name.clone(),
+            self.dir.join(&rel.chart).display().to_string(),
+        ];
+        if let Some(l) = l {
+            argv.extend(["--kube-context".to_string(), l.context.clone()]);
+            if let Some(k) = &l.kubeconfig {
+                argv.extend(["--kubeconfig".to_string(), k.clone()]);
+            }
+            argv.extend(["--namespace".to_string(), l.namespace.clone()]);
+        }
+        argv.extend([
+            "--values".to_string(),
+            self.dir.join(&rel.values).display().to_string(),
+            "--wait".into(),
+            "--timeout".into(),
+            format!("{}s", self.timeout.as_secs()),
+        ]);
+        CommandSpec::new("helm", argv).timeout(self.timeout + Duration::from_secs(30))
+    }
+
+    pub fn helm(&self, args: &[&str]) -> CommandSpec {
+        let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        if let Some(l) = &self.layout {
+            argv.extend(["--kube-context".to_string(), l.context.clone()]);
+            if let Some(k) = &l.kubeconfig {
+                argv.extend(["--kubeconfig".to_string(), k.clone()]);
+            }
+            argv.extend(["--namespace".to_string(), l.namespace.clone()]);
+        }
+        CommandSpec::new("helm", argv).timeout(self.timeout)
+    }
+
+    pub fn compose_cmd(&self, args: &[&str]) -> CommandSpec {
+        let (prog, pre) = match self.compose.split_first() {
+            Some((p, rest)) => (p.clone(), rest.to_vec()),
+            None => ("docker".to_string(), vec!["compose".to_string()]),
+        };
+        let mut argv = pre;
+        if let Some(p) = &self.project {
+            argv.extend(["--project-name".to_string(), p.clone()]);
+        }
+        argv.extend([
+            "--project-directory".to_string(),
+            self.dir.display().to_string(),
+            "--env-file".into(),
+            self.dir
+                .join(render::compose::ENV_FILE)
+                .display()
+                .to_string(),
+        ]);
+        argv.extend(args.iter().map(|s| s.to_string()));
+        CommandSpec::new(&prog, argv)
+            .cwd(&self.dir)
+            .timeout(self.timeout)
+    }
+
+    pub fn compose_up(&self) -> CommandSpec {
+        let wait = self.timeout.as_secs().to_string();
+        self.compose_cmd(&[
+            "up",
+            "-d",
+            "--wait",
+            "--wait-timeout",
+            &wait,
+            "--remove-orphans",
+        ])
+        .timeout(self.timeout + Duration::from_secs(60))
+    }
+
+    pub fn inventory(&self, ctx: &Context) -> String {
+        match self
+            .target
+            .vm
+            .as_ref()
+            .and_then(|v| v.inventory_file.as_deref())
+        {
+            Some(p) => ctx.loaded.resolve(p).display().to_string(),
+            None => self.dir.join("inventory.yml").display().to_string(),
+        }
+    }
+
+    pub fn ansible(&self, ctx: &Context, playbook: &str) -> CommandSpec {
+        self.ansible_with(ctx, playbook, &[])
+    }
+
+    /// `ansible-playbook` with explicit `-e key=value` extra variables (never secrets).
+    pub fn ansible_with(
+        &self,
+        ctx: &Context,
+        playbook: &str,
+        extra_vars: &[(&str, &str)],
+    ) -> CommandSpec {
+        let mut argv = vec!["-i".to_string(), self.inventory(ctx), playbook.to_string()];
+        for (k, v) in extra_vars {
+            argv.push("-e".into());
+            argv.push(format!("{k}={v}"));
+        }
+        CommandSpec::new("ansible-playbook", argv)
+            .cwd(&self.dir)
+            .env(
+                "ANSIBLE_CONFIG",
+                self.dir.join("ansible.cfg").display().to_string(),
+            )
+            .timeout(self.timeout)
+    }
+
+    pub fn infra_dir(&self) -> Option<PathBuf> {
+        self.target
+            .managed_infra()
+            .and_then(workdir)
+            .map(|w| self.dir.join(w))
+    }
+
+    pub fn tofu(&self, args: &[&str]) -> Option<CommandSpec> {
+        let infra = self.target.managed_infra()?;
+        let wd = self.infra_dir()?;
+        let mut argv = vec![format!("-chdir={}", wd.display())];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        Some(
+            CommandSpec::new(infra.tool(), argv)
+                .env("TF_IN_AUTOMATION", "1")
+                .env("TF_INPUT", "0")
+                .env("TF_WORKSPACE", "default")
+                .timeout(self.timeout.max(Duration::from_secs(1800))),
+        )
+    }
+}
+
+fn step(t: &Target, id: &str, action: &str, tool: &str, command: String, kind: StepKind) -> Step {
+    Step {
+        id: format!("{}/{id}", t.name),
+        target: t.name.clone(),
+        action: action.into(),
+        tool: tool.into(),
+        command,
+        depends_on: Vec::new(),
+        ownership: "managed".into(),
+        destructive: false,
+        wave: 0,
+        kind,
+    }
+}
+
+/// Steps of one target in execution order (each depends on the previous one).
+pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<Step> {
+    let t = &tc.target;
+    let mut v = Vec::new();
+    if include_infra && let (Some(infra), Some(_)) = (t.managed_infra(), tc.infra_dir()) {
+        let tool = infra.tool();
+        if let Some(c) = tc.tofu(&["init", "-input=false"]) {
+            v.push(step(
+                t,
+                "infra-init",
+                "init",
+                tool,
+                c.display(),
+                StepKind::InfraInit,
+            ));
+        }
+        if let Some(c) = tc.tofu(&["plan", "-input=false", &format!("-out={PLAN_FILE}")]) {
+            v.push(step(
+                t,
+                "infra-plan",
+                "plan",
+                tool,
+                c.display(),
+                StepKind::InfraPlan,
+            ));
+        }
+        if let Some(c) = tc.tofu(&["apply", "-input=false", PLAN_FILE]) {
+            v.push(step(
+                t,
+                "infra-apply",
+                "apply",
+                tool,
+                c.display(),
+                StepKind::InfraApply,
+            ));
+        }
+    }
+    let eff = ctx.eff;
+    match t.kind {
+        TargetType::Compose => {
+            let sd = render::compose::secrets_dir(ctx);
+            v.push(step(
+                t,
+                "secrets",
+                "write-secrets",
+                "bastion",
+                format!(
+                    "write {} (0600) in {}",
+                    render::compose::env_file_keys(eff)
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    sd.display()
+                ),
+                StepKind::ComposeSecrets,
+            ));
+            v.push(step(
+                t,
+                "deploy",
+                "deploy",
+                "docker",
+                tc.compose_up().display(),
+                StepKind::ComposeUp,
+            ));
+        }
+        TargetType::Kubernetes => {
+            if let Some(l) = &tc.layout {
+                if l.create_namespace {
+                    v.push(step(
+                        t,
+                        "namespace",
+                        "apply",
+                        "kubectl",
+                        tc.kubectl_apply(&["manifests/namespace.yaml"]).display(),
+                        StepKind::K8sNamespace,
+                    ));
+                }
+                v.push(step(
+                    t,
+                    "lease",
+                    "lock",
+                    "kubectl",
+                    format!(
+                        "{} (Lease bastion-{}-{})",
+                        tc.kubectl_apply(&["-"]).display(),
+                        eff.stack(),
+                        eff.env.name
+                    ),
+                    StepKind::K8sLease,
+                ));
+                let names: Vec<String> = l
+                    .secrets
+                    .iter()
+                    .filter(|s| s.mode == crate::secretplan::K8sSecretMode::Managed)
+                    .map(|s| s.name.to_string())
+                    .chain(l.generated_tls.iter().map(|g| g.name.clone()))
+                    .collect();
+                if !names.is_empty() {
+                    v.push(step(
+                        t,
+                        "secrets",
+                        "create-secrets",
+                        "kubectl",
+                        format!(
+                            "{} (generated-only Secrets, if absent) or {} (Secrets {}; values via stdin)",
+                            tc.kubectl(&["create", "-f", "-"]).display(),
+                            tc.kubectl_apply(&["-"]).display(),
+                            names.join(", ")
+                        ),
+                        StepKind::K8sSecrets,
+                    ));
+                }
+                let extra: Vec<&String> = l
+                    .manifests
+                    .iter()
+                    .filter(|m| !m.ends_with("namespace.yaml"))
+                    .collect();
+                if !extra.is_empty() {
+                    let files: Vec<&str> = extra.iter().map(|m| m.as_str()).collect();
+                    v.push(step(
+                        t,
+                        "manifests",
+                        "apply",
+                        "kubectl",
+                        tc.kubectl_apply(&files).display(),
+                        StepKind::K8sManifests,
+                    ));
+                }
+                if l.config_file.is_some() {
+                    v.push(step(
+                        t,
+                        "config",
+                        "apply",
+                        "kubectl",
+                        format!(
+                            "{} (ConfigMap {})",
+                            tc.kubectl_apply(&["-"]).display(),
+                            kubernetes::CONFIG_MAP
+                        ),
+                        StepKind::K8sConfig,
+                    ));
+                }
+                for r in &l.releases {
+                    let id = match (r.product, r.edge_mode) {
+                        ("postgres", _) => "database".to_string(),
+                        ("edge", Some("cp")) => "edge-cp".into(),
+                        ("edge", Some("dp")) => "edge-dp".into(),
+                        ("edge", _) => "edge".into(),
+                        (p, _) => p.to_string(),
+                    };
+                    v.push(step(
+                        t,
+                        &id,
+                        "deploy",
+                        "helm",
+                        tc.helm_upgrade(r).display(),
+                        StepKind::K8sRelease(r.name.clone()),
+                    ));
+                }
+            }
+        }
+        TargetType::Vm if render::vm::blueprint_installed(t) => {}
+        TargetType::Vm => {
+            let names = render::vm::secret_env_names(eff);
+            v.push(step(
+                t,
+                "secrets",
+                "resolve-secrets",
+                "bastion",
+                format!(
+                    "resolve {} into the ansible-playbook environment",
+                    if names.is_empty() {
+                        "no secrets".to_string()
+                    } else {
+                        names.join(", ")
+                    }
+                ),
+                StepKind::VmSecrets,
+            ));
+            v.push(step(
+                t,
+                "deploy",
+                "deploy",
+                "ansible-playbook",
+                tc.ansible(ctx, render::vm::PLAYBOOK).display(),
+                StepKind::VmPlaybook,
+            ));
+        }
+    }
+    let verify_cmd = match t.kind {
+        TargetType::Compose => format!(
+            "{}; {}",
+            tc.compose_cmd(&["ps", "--format", "json"]).display(),
+            tc.compose_cmd(&["exec", "-T", "edge", "/app/ferrum-edge", "health"])
+                .display()
+        ),
+        TargetType::Kubernetes => format!(
+            "{} ... (health of every release)",
+            tc.kubectl(&["exec", "deploy/<edge>", "--", "/app/ferrum-edge", "health"])
+                .display()
+        ),
+        TargetType::Vm if render::vm::blueprint_installed(t) => {
+            "check the blueprint outputs (gateway_endpoints)".to_string()
+        }
+        TargetType::Vm => tc.ansible(ctx, render::vm::VERIFY_PLAYBOOK).display(),
+    };
+    v.push(step(
+        t,
+        "verify",
+        "verify",
+        "bastion",
+        verify_cmd,
+        StepKind::Verify,
+    ));
+    for i in 1..v.len() {
+        let prev = v[i - 1].id.clone();
+        v[i].depends_on.push(prev);
+    }
+    v
+}
+
+/// Target scheduling: waves (from `rollout.waves`, unlisted targets in a final wave), and
+/// within a wave control-plane-capable targets before data-plane-only targets.
+pub fn schedule(eff: &Effective, only: &[String]) -> Vec<Vec<String>> {
+    let selected: Vec<&Target> = eff
+        .env
+        .targets
+        .iter()
+        .filter(|t| only.is_empty() || only.contains(&t.name))
+        .collect();
+    let mut waves: Vec<Vec<String>> = Vec::new();
+    let declared = eff
+        .env
+        .rollout
+        .as_ref()
+        .map(|r| r.waves.clone())
+        .unwrap_or_default();
+    let mut placed: Vec<String> = Vec::new();
+    for w in &declared {
+        let names: Vec<String> = w
+            .iter()
+            .filter(|n| selected.iter().any(|t| &t.name == *n))
+            .cloned()
+            .collect();
+        placed.extend(names.iter().cloned());
+        if !names.is_empty() {
+            waves.push(names);
+        }
+    }
+    let rest: Vec<String> = selected
+        .iter()
+        .filter(|t| !placed.contains(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
+    if !rest.is_empty() {
+        waves.push(rest);
+    }
+    // split each wave: CP-capable first, DP-only after
+    let mut out = Vec::new();
+    for w in waves {
+        let (cp, dp): (Vec<String>, Vec<String>) = w.into_iter().partition(|n| {
+            eff.env
+                .targets
+                .iter()
+                .find(|t| &t.name == n)
+                .is_none_or(|t| t.runs_cp())
+        });
+        if !cp.is_empty() {
+            out.push(cp);
+        }
+        if !dp.is_empty() {
+            out.push(dp);
+        }
+    }
+    out
+}
+
+/// Full plan: per-target chains plus cross-target dependencies (each wave's first steps
+/// depend on the previous wave's last steps).
+pub fn build(ctx: &Context, tcs: &[TargetCtx], only: &[String], include_infra: bool) -> Vec<Step> {
+    let waves = schedule(ctx.eff, only);
+    let mut steps = Vec::new();
+    let mut prev_last: Vec<String> = Vec::new();
+    for (wi, wave) in waves.iter().enumerate() {
+        let mut last = Vec::new();
+        for name in wave {
+            let Some(tc) = tcs.iter().find(|tc| &tc.target.name == name) else {
+                continue;
+            };
+            let mut chain = target_steps(ctx, tc, include_infra);
+            // Infrastructure of every wave may be provisioned up front; application steps wait
+            // for the previous wave.
+            if let Some(first_app) = chain.iter_mut().find(|s| !s.is_infra()) {
+                first_app.depends_on.extend(prev_last.iter().cloned());
+            }
+            for s in &mut chain {
+                s.wave = wi;
+            }
+            if let Some(l) = chain.last() {
+                last.push(l.id.clone());
+            }
+            steps.extend(chain);
+        }
+        prev_last = last;
+    }
+    steps
+}
+
+pub fn plan_document(ctx: &Context, steps: &[Step], waves: &[Vec<String>]) -> Value {
+    json!({
+        "apiVersion": API_VERSION,
+        "kind": "Plan",
+        "stack": ctx.stack(),
+        "environment": ctx.env(),
+        "lockDigest": ctx.lock.digest(),
+        "protected": ctx.eff.protected(),
+        "waves": waves,
+        "steps": steps,
+    })
+}
+
+/// Build a target context (Kubernetes layout computed when applicable).
+pub fn target_ctx(
+    ctx: &Context,
+    t: &Target,
+    root: &Path,
+    compose: &[String],
+    timeout: Duration,
+) -> Result<TargetCtx> {
+    let layout = if t.kind == TargetType::Kubernetes {
+        Some(kubernetes::layout(ctx, t)?.0)
+    } else {
+        None
+    };
+    let project =
+        (t.kind == TargetType::Compose).then(|| render::compose::project_name(ctx.eff, t));
+    Ok(TargetCtx {
+        target: t.clone(),
+        dir: root.join(&t.name),
+        compose: compose.to_vec(),
+        layout,
+        timeout,
+        project,
+    })
+}

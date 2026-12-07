@@ -1,0 +1,477 @@
+//! The Bastion state directory (default `.bastion/` next to the stack file).
+//!
+//! ```text
+//! .bastion/
+//!   secrets/<stack>/<env>/      0700; generated.env + per-service env files (0600)
+//!   locks/<stack>-<env>.lock    deployment lock (OS advisory lock + holder record)
+//!   runs/<run-id>.json          resumable deployment runs (no secret values)
+//!   history/<stack>-<env>.jsonl one JSON object per finished run
+//!   deployed/<stack>-<env>/     copy of the rendered output last deployed (for diff/drift)
+//!   summaries/<stack>-<env>.md  `status --summary` output
+//!   builds/nexus-<version>.json local Nexus image build records
+//!   run/                        short-lived runtime material, deleted after use
+//! ```
+
+use crate::error::{BastionError, Exit, Result};
+use crate::load::LoadedStack;
+use crate::model::API_VERSION;
+use crate::util::{Utc, create_dir_mode, pretty_json, random_hex, write_atomic};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct StateDir {
+    pub root: PathBuf,
+}
+
+impl StateDir {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        StateDir {
+            root: crate::util::absolute(&root.into()),
+        }
+    }
+
+    /// `--state-dir` if given, else `.bastion` next to the stack file.
+    pub fn for_stack(loaded: &LoadedStack, explicit: Option<&Path>) -> Self {
+        match explicit {
+            Some(p) => StateDir::new(p),
+            None => StateDir::new(loaded.dir.join(".bastion")),
+        }
+    }
+
+    pub fn ensure(&self) -> Result<()> {
+        create_dir_mode(&self.root, 0o700)
+    }
+
+    pub fn secrets_dir(&self, stack: &str, env: &str) -> PathBuf {
+        self.root.join("secrets").join(stack).join(env)
+    }
+    pub fn lock_file(&self, stack: &str, env: &str) -> PathBuf {
+        self.root.join("locks").join(format!("{stack}-{env}.lock"))
+    }
+    pub fn runs_dir(&self) -> PathBuf {
+        self.root.join("runs")
+    }
+    pub fn run_file(&self, run_id: &str) -> PathBuf {
+        self.runs_dir().join(format!("{run_id}.json"))
+    }
+    pub fn history_file(&self, stack: &str, env: &str) -> PathBuf {
+        self.root
+            .join("history")
+            .join(format!("{stack}-{env}.jsonl"))
+    }
+    pub fn deployed_dir(&self, stack: &str, env: &str) -> PathBuf {
+        self.root.join("deployed").join(format!("{stack}-{env}"))
+    }
+    pub fn summary_file(&self, stack: &str, env: &str) -> PathBuf {
+        self.root
+            .join("summaries")
+            .join(format!("{stack}-{env}.md"))
+    }
+    pub fn builds_dir(&self) -> PathBuf {
+        self.root.join("builds")
+    }
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.root.join("run")
+    }
+
+    /// Record of a local Nexus image build (`ferrum-bastion build nexus`).
+    pub fn nexus_build(&self, version: &str) -> Option<BuildRecord> {
+        let p = self.builds_dir().join(format!("nexus-{version}.json"));
+        let text = std::fs::read_to_string(p).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn write_nexus_build(&self, version: &str, rec: &BuildRecord) -> Result<PathBuf> {
+        create_dir_mode(&self.builds_dir(), 0o700)?;
+        let p = self.builds_dir().join(format!("nexus-{version}.json"));
+        let v = serde_json::to_value(rec)
+            .map_err(|e| BastionError::failure("BST-1100", e.to_string()))?;
+        write_atomic(&p, pretty_json(&v).as_bytes(), Some(0o600))?;
+        Ok(p)
+    }
+}
+
+/// Output of `scripts/build-nexus-image.sh`: a local image (`image` + `id`) or a pushed,
+/// digest-pinned `reference`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// Holder record written into the deployment lock file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LockHolder {
+    pub run_id: String,
+    pub pid: u32,
+    pub host: String,
+    pub command: String,
+    pub started_at: String,
+}
+
+/// Exclusive deployment lock for one stack environment. Uses an OS advisory lock, so a
+/// crashed holder never leaves a live lock behind; the holder record left in the file by a
+/// crashed run is reported as recovered.
+#[derive(Debug)]
+pub struct DeployLock {
+    file: File,
+    pub path: PathBuf,
+    pub recovered: Option<LockHolder>,
+}
+
+impl DeployLock {
+    pub fn acquire(
+        state: &StateDir,
+        stack: &str,
+        env: &str,
+        holder: &LockHolder,
+    ) -> Result<DeployLock> {
+        let path = state.lock_file(stack, env);
+        if let Some(parent) = path.parent() {
+            create_dir_mode(parent, 0o700)?;
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| BastionError::io(path.display(), e))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut text = String::new();
+                let _ = file.read_to_string(&mut text);
+                let who = serde_json::from_str::<LockHolder>(&text)
+                    .map(|h| {
+                        format!(
+                            "run {} (pid {} on {}, {} since {})",
+                            h.run_id, h.pid, h.host, h.command, h.started_at
+                        )
+                    })
+                    .unwrap_or_else(|_| "another process".to_string());
+                return Err(BastionError::failure(
+                    "BST-5001",
+                    format!("{stack}/{env} is locked by {who}"),
+                )
+                .with_hint("wait for it to finish; the lock is released automatically when that process exits"));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(BastionError::io(path.display(), e));
+            }
+        }
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        let recovered = serde_json::from_str::<LockHolder>(&text).ok();
+        let data = serde_json::to_string(holder)
+            .map_err(|e| BastionError::failure("BST-1100", e.to_string()))?;
+        file.set_len(0)
+            .map_err(|e| BastionError::io(path.display(), e))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| BastionError::io(path.display(), e))?;
+        file.write_all(data.as_bytes())
+            .map_err(|e| BastionError::io(path.display(), e))?;
+        file.sync_all()
+            .map_err(|e| BastionError::io(path.display(), e))?;
+        Ok(DeployLock {
+            file,
+            path,
+            recovered,
+        })
+    }
+}
+
+impl Drop for DeployLock {
+    fn drop(&mut self) {
+        let _ = self.file.set_len(0);
+        let _ = self.file.unlock();
+    }
+}
+
+pub fn new_run_id() -> Result<String> {
+    Ok(format!("{}-{}", Utc::now().compact(), random_hex(3)?))
+}
+
+pub fn holder(run_id: &str, command: &str) -> LockHolder {
+    LockHolder {
+        run_id: run_id.to_string(),
+        pid: std::process::id(),
+        host: gethostname::gethostname().to_string_lossy().into_owned(),
+        command: command.to_string(),
+        started_at: Utc::now().rfc3339(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StepStatus {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Skipped,
+}
+
+impl StepStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepStatus::Pending => "pending",
+            StepStatus::Running => "running",
+            StepStatus::Succeeded => "succeeded",
+            StepStatus::Failed => "failed",
+            StepStatus::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRecord {
+    pub id: String,
+    pub target: String,
+    pub action: String,
+    pub status: StepStatus,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Error code of a failed step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip)]
+    pub exit: Option<crate::error::Exit>,
+}
+
+/// A deployment run (`runs/<run-id>.json`). Holds no secret values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRecord {
+    pub api_version: String,
+    pub kind: String,
+    pub run_id: String,
+    pub command: String,
+    pub stack: String,
+    pub environment: String,
+    pub lock_digest: String,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub status: String,
+    pub steps: Vec<StepRecord>,
+}
+
+impl RunRecord {
+    pub fn new(run_id: &str, command: &str, stack: &str, env: &str, lock_digest: &str) -> Self {
+        RunRecord {
+            api_version: API_VERSION.to_string(),
+            kind: "DeploymentRun".to_string(),
+            run_id: run_id.to_string(),
+            command: command.to_string(),
+            stack: stack.to_string(),
+            environment: env.to_string(),
+            lock_digest: lock_digest.to_string(),
+            started_at: Utc::now().rfc3339(),
+            finished_at: None,
+            status: "running".to_string(),
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn save(&self, state: &StateDir) -> Result<()> {
+        create_dir_mode(&state.runs_dir(), 0o700)?;
+        let v = serde_json::to_value(self)
+            .map_err(|e| BastionError::failure("BST-1100", e.to_string()))?;
+        write_atomic(
+            &state.run_file(&self.run_id),
+            pretty_json(&v).as_bytes(),
+            Some(0o600),
+        )
+    }
+
+    pub fn load(state: &StateDir, run_id: &str) -> Result<RunRecord> {
+        if run_id.is_empty()
+            || !run_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(BastionError::usage(
+                "BST-5010",
+                format!("invalid run id '{run_id}'"),
+            ));
+        }
+        let p = state.run_file(run_id);
+        let text = std::fs::read_to_string(&p).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BastionError::usage(
+                    "BST-5010",
+                    format!("no run {run_id} in {}", state.runs_dir().display()),
+                )
+            } else {
+                BastionError::io(p.display(), e)
+            }
+        })?;
+        serde_json::from_str(&text).map_err(|e| {
+            BastionError::new(Exit::Failure, "BST-5011", format!("{}: {e}", p.display()))
+        })
+    }
+
+    pub fn step_mut(&mut self, id: &str) -> Option<&mut StepRecord> {
+        self.steps.iter_mut().find(|s| s.id == id)
+    }
+}
+
+/// Append one line to `history/<stack>-<env>.jsonl`.
+pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -> Result<()> {
+    let p = state.history_file(stack, env);
+    if let Some(parent) = p.parent() {
+        create_dir_mode(parent, 0o700)?;
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .map_err(|e| BastionError::io(p.display(), e))?;
+    crate::util::set_mode(&p, 0o600)?;
+    let line = format!("{}\n", crate::util::canonical_json(entry));
+    f.write_all(line.as_bytes())
+        .map_err(|e| BastionError::io(p.display(), e))
+}
+
+pub fn read_history(state: &StateDir, stack: &str, env: &str) -> Result<Vec<Value>> {
+    let p = state.history_file(stack, env);
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(BastionError::io(p.display(), e)),
+    };
+    Ok(text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect())
+}
+
+/// Lock digest of the last successful deployment of an environment (for `promotesFrom`).
+pub fn last_successful_lock(state: &StateDir, stack: &str, env: &str) -> Result<Option<String>> {
+    Ok(read_history(state, stack, env)?
+        .into_iter()
+        .rev()
+        .find(|e| {
+            e.get("status").and_then(Value::as_str) == Some("succeeded")
+                && matches!(
+                    e.get("command").and_then(Value::as_str),
+                    Some("deploy") | Some("apply")
+                )
+        })
+        .and_then(|e| {
+            e.get("lockDigest")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }))
+}
+
+pub fn history_entry(run: &RunRecord, targets: &[String]) -> Value {
+    json!({
+        "apiVersion": API_VERSION,
+        "kind": "HistoryEntry",
+        "runId": run.run_id,
+        "command": run.command,
+        "stack": run.stack,
+        "environment": run.environment,
+        "lockDigest": run.lock_digest,
+        "startedAt": run.started_at,
+        "finishedAt": run.finished_at,
+        "status": run.status,
+        "targets": targets,
+        "steps": run.steps.iter().map(|s| json!({"id": s.id, "status": s.status.as_str()})).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deploy_lock_is_exclusive_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let h = holder("r1", "deploy");
+        let lock = DeployLock::acquire(&state, "s", "dev", &h).unwrap();
+        let second = DeployLock::acquire(&state, "s", "dev", &holder("r2", "deploy"));
+        let err = second.unwrap_err();
+        assert_eq!(err.code, "BST-5001");
+        assert!(err.message.contains("r1"), "{}", err.message);
+        drop(lock);
+        let again = DeployLock::acquire(&state, "s", "dev", &holder("r3", "deploy")).unwrap();
+        assert!(again.recovered.is_none());
+    }
+
+    #[test]
+    fn stale_holder_record_is_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let p = state.lock_file("s", "dev");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            serde_json::to_string(&holder("dead", "deploy")).unwrap(),
+        )
+        .unwrap();
+        let l = DeployLock::acquire(&state, "s", "dev", &holder("r2", "deploy")).unwrap();
+        assert_eq!(l.recovered.as_ref().unwrap().run_id, "dead");
+    }
+
+    #[test]
+    fn runs_and_history_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let mut run = RunRecord::new("20261206T000000Z-abc123", "deploy", "s", "dev", "sha256:x");
+        run.steps.push(StepRecord {
+            id: "a".into(),
+            target: "t".into(),
+            action: "x".into(),
+            status: StepStatus::Succeeded,
+            attempts: 1,
+            started_at: None,
+            finished_at: None,
+            message: None,
+            code: None,
+            exit: None,
+        });
+        run.status = "succeeded".into();
+        run.save(&state).unwrap();
+        let back = RunRecord::load(&state, &run.run_id).unwrap();
+        assert_eq!(back, run);
+        assert!(RunRecord::load(&state, "../etc").is_err());
+        append_history(&state, "s", "dev", &history_entry(&run, &["t".into()])).unwrap();
+        assert_eq!(
+            last_successful_lock(&state, "s", "dev").unwrap().as_deref(),
+            Some("sha256:x")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = std::fs::metadata(state.run_file(&run.run_id))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+    }
+}

@@ -1,0 +1,23 @@
+# Ferrum Edge file-mode resources document (gateway configuration). It belongs to you or to
+# GitForgeOps, never to Bastion (ADR-0005): Bastion only mounts this file.
+# Format: ferrum-edge docs/configuration.md "File Mode Configuration Format".
+# Validate before use:  ferrum-edge validate --mode file --spec gateway/resources.yaml
+version: "1"
+resource_counts:
+  proxies: 0
+  consumers: 0
+  plugin_configs: 0
+  upstreams: 0
+proxies: []
+# Example proxy (trimmed from the upstream documentation):
+#  - id: "my-api"
+#    name: "My Backend API"
+#    listen_path: "/api/v1"
+#    backend_scheme: http
+#    backend_host: "backend-service"
+#    backend_port: 3000
+#    strip_listen_path: true
+#    auth_mode: single
+consumers: []
+plugin_configs: []
+upstreams: []

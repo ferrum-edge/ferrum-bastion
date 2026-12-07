@@ -1,0 +1,1164 @@
+//! Kubernetes target (render contract section 3): chart copies, `values/<release>.yaml`,
+//! `manifests/*.yaml` and `deploy.sh`.
+
+use super::{Context, RenderedFile, copy_bundle, k8s_labels, sq, yaml_file};
+use crate::embedded;
+use crate::error::{BastionError, Category, Diagnostic, Result};
+use crate::model::{
+    DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TlsMode,
+};
+use crate::secretplan::{
+    self, EDGE_ADMIN_JWT, EDGE_ADMIN_JWT_VIEWER, EDGE_BASIC_AUTH_HMAC, EDGE_CP_DP_JWT,
+    EDGE_METRICS_BEARER, K8sSecret, K8sSecretMode, KeySource,
+};
+use crate::util::{deep_merge, parse_yaml, sha256_hex};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+pub const GATEWAY_CHART: &str = "kubernetes/helm/vendor/ferrum-gateway";
+pub const CHARTS: &str = "kubernetes/helm/charts";
+pub const ADMIN_TLS_SECRET: &str = "ferrum-edge-admin-tls";
+/// CP gRPC server certificate (`tls.crt`, `tls.key`, `ca.crt`) for cp/dp topologies.
+pub const GRPC_TLS_SECRET: &str = "ferrum-cp-grpc-tls";
+/// The CP gRPC CA alone (`ca.crt`), mounted by data planes so they never hold the CP key.
+pub const GRPC_CA_SECRET: &str = "ferrum-cp-grpc-ca";
+pub const FRONTEND_TLS_SECRET: &str = "ferrum-edge-frontend-tls";
+/// Public HTTPS/QUIC port with HTTP/3: container listener == Service port (values profile
+/// gateway-http3).
+pub const HTTP3_PORT: u16 = 443;
+pub const CONFIG_MAP: &str = "ferrum-edge-resources";
+pub const POSTGRES_RELEASE: &str = "ferrum-postgres";
+
+/// Pod label that admits a pod (in the target namespace) through the Foundry / Nexus
+/// NetworkPolicy (`networkPolicy.allowedPodSelectors`). The bridge charts fail closed with no
+/// peers; add further peers (an ingress controller namespace) with your own NetworkPolicy,
+/// which Kubernetes unions with this one.
+pub fn client_label(release: &str) -> String {
+    format!("bastion.ferrumedge.com/{release}-client")
+}
+
+fn client_network_policy(release: &str) -> Value {
+    json!({
+        "enabled": true,
+        "allowedNamespaceSelectors": [],
+        "allowedPodSelectors": [{"matchLabels": {client_label(release): "true"}}],
+    })
+}
+
+/// One Helm release, in install order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub name: String,
+    /// Chart directory relative to the target render directory.
+    pub chart: String,
+    /// Values file relative to the target render directory.
+    pub values: String,
+    pub product: &'static str,
+    /// Edge chart mode (`file`, `database`, `cp`, `dp`) for Edge releases.
+    pub edge_mode: Option<&'static str>,
+}
+
+/// TLS material Bastion generates at deploy time (never rendered).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedTlsSecret {
+    pub name: String,
+    pub common_name: String,
+    pub sans: Vec<String>,
+    /// Also publish the CA alone in this Secret (key `ca.crt`), for clients.
+    pub ca_secret: Option<String>,
+}
+
+/// Everything the Kubernetes executor needs, derived from the stack (no secret values).
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub context: String,
+    pub kubeconfig: Option<String>,
+    pub namespace: String,
+    pub create_namespace: bool,
+    pub releases: Vec<Release>,
+    pub secrets: Vec<K8sSecret>,
+    pub generated_tls: Vec<GeneratedTlsSecret>,
+    /// Edge file-mode resources document (ConfigMap `ferrum-edge-resources`, key `config.yaml`).
+    pub config_file: Option<PathBuf>,
+    /// Manifests applied before the releases, in order.
+    pub manifests: Vec<String>,
+}
+
+/// `ferrum-gateway.fullname` for a release name (vendored `_helpers.tpl`).
+pub fn fullname(release: &str) -> String {
+    let n = if release.contains("ferrum-gateway") {
+        release.to_string()
+    } else {
+        format!("{release}-ferrum-gateway")
+    };
+    n.chars()
+        .take(63)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_string()
+}
+
+pub fn admin_service(release: &str) -> String {
+    format!("{}-admin", fullname(release))
+}
+
+pub fn grpc_service(release: &str) -> String {
+    format!("{}-grpc", fullname(release))
+}
+
+/// Edge releases of a target: (release, chart mode).
+pub fn edge_releases(eff: &Effective, t: &Target) -> Vec<(&'static str, &'static str)> {
+    if !eff.edge_enabled() {
+        return Vec::new();
+    }
+    match eff.products.edge.mode() {
+        EdgeMode::File => vec![("ferrum-edge", "file")],
+        EdgeMode::Database => vec![("ferrum-edge", "database")],
+        EdgeMode::CpDp => {
+            let mut v = Vec::new();
+            if t.runs_cp() {
+                v.push(("ferrum-cp", "cp"));
+            }
+            if t.runs_dp() {
+                v.push(("ferrum-dp", "dp"));
+            }
+            v
+        }
+    }
+}
+
+/// The release serving the admin API to Foundry/Nexus on this target.
+pub fn admin_release(eff: &Effective, t: &Target) -> Option<&'static str> {
+    edge_releases(eff, t)
+        .into_iter()
+        .find(|(_, m)| *m != "dp")
+        .map(|(r, _)| r)
+}
+
+fn admin_tls_secret(eff: &Effective) -> Option<String> {
+    let edge = &eff.products.edge;
+    match edge.admin_tls_mode() {
+        TlsMode::Disabled => None,
+        TlsMode::Existing => edge
+            .admin
+            .as_ref()
+            .and_then(|a| a.tls.as_ref())
+            .and_then(|t| t.kubernetes_secret.clone()),
+        TlsMode::Generated | TlsMode::CertManager => Some(ADMIN_TLS_SECRET.to_string()),
+    }
+}
+
+fn grpc_tls_secrets(eff: &Effective) -> Option<(String, String)> {
+    let edge = &eff.products.edge;
+    match edge.grpc_tls_mode() {
+        TlsMode::Disabled => None,
+        TlsMode::Existing => edge
+            .grpc_tls
+            .as_ref()
+            .and_then(|t| t.kubernetes_secret.clone())
+            .map(|s| (s.clone(), s)),
+        TlsMode::Generated => Some((GRPC_TLS_SECRET.into(), GRPC_CA_SECRET.into())),
+        TlsMode::CertManager => Some((GRPC_TLS_SECRET.into(), GRPC_TLS_SECRET.into())),
+    }
+}
+
+fn frontend_tls_secret(eff: &Effective) -> Option<String> {
+    let f = eff.products.edge.frontend_tls.as_ref()?;
+    match f.mode {
+        TlsMode::Disabled => None,
+        TlsMode::Existing => f.kubernetes_secret.clone(),
+        TlsMode::Generated | TlsMode::CertManager => Some(FRONTEND_TLS_SECRET.to_string()),
+    }
+}
+
+fn find_secret<'a>(secrets: &'a [K8sSecret], name: &str) -> Option<&'a K8sSecret> {
+    secrets.iter().find(|s| s.name == name)
+}
+
+/// Secret name/key an Edge credential is read from.
+fn edge_key_ref(
+    eff: &Effective,
+    secrets: &[K8sSecret],
+    secret: &str,
+    key: &str,
+) -> Option<(String, String)> {
+    if let Some(d) = secretplan::edge_direct_ref(eff, secret) {
+        return Some(d);
+    }
+    let s = find_secret(secrets, "ferrum-edge-credentials")?;
+    s.keys
+        .iter()
+        .any(|k| k.key == key)
+        .then(|| (s.effective_name(), key.to_string()))
+}
+
+fn edge_db_ref(eff: &Effective, secrets: &[K8sSecret]) -> Option<(String, String)> {
+    if let Some(s) = find_secret(secrets, "ferrum-edge-db") {
+        return Some((s.effective_name(), "url".into()));
+    }
+    match eff.edge_database().and_then(|(_, d)| d.url.as_ref()) {
+        Some(SecretRef::Kubernetes(k)) => Some((k.name.clone(), k.key.clone())),
+        _ => None,
+    }
+}
+
+/// Compute the layout (releases, secrets, TLS, manifests) of a Kubernetes target.
+pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
+    let eff = ctx.eff;
+    let k = t.kubernetes.clone().ok_or_else(|| {
+        BastionError::usage(
+            "BST-3060",
+            format!("target {} has no kubernetes block", t.name),
+        )
+    })?;
+    let ns = k.namespace.clone();
+    let (secrets, diags) = secretplan::kubernetes_secrets(eff);
+    if diags.iter().any(Diagnostic::is_error) {
+        return Err(BastionError::from_diagnostics(
+            "Kubernetes secrets cannot be mapped",
+            diags,
+        ));
+    }
+    let mut releases = Vec::new();
+    let runs_cp = t.runs_cp();
+    let needs_pg = runs_cp
+        && crate::secretplan::used_databases(eff)
+            .iter()
+            .any(|(key, _)| {
+                eff.databases.get(key).is_some_and(|d| {
+                    d.ownership == Ownership::Managed && d.engine == DbEngine::Postgres
+                })
+            });
+    if needs_pg {
+        releases.push(Release {
+            name: POSTGRES_RELEASE.into(),
+            chart: "helm/charts/bastion-postgres".into(),
+            values: format!("values/{POSTGRES_RELEASE}.yaml"),
+            product: "postgres",
+            edge_mode: None,
+        });
+    }
+    for (r, m) in edge_releases(eff, t) {
+        releases.push(Release {
+            name: r.into(),
+            chart: "helm/vendor/ferrum-gateway".into(),
+            values: format!("values/{r}.yaml"),
+            product: "edge",
+            edge_mode: Some(m),
+        });
+    }
+    if runs_cp && eff.foundry_enabled() {
+        releases.push(Release {
+            name: "ferrum-foundry".into(),
+            chart: "helm/charts/ferrum-foundry".into(),
+            values: "values/ferrum-foundry.yaml".into(),
+            product: "foundry",
+            edge_mode: None,
+        });
+    }
+    if runs_cp && eff.nexus_enabled() {
+        releases.push(Release {
+            name: "ferrum-nexus".into(),
+            chart: "helm/charts/ferrum-nexus".into(),
+            values: "values/ferrum-nexus.yaml".into(),
+            product: "nexus",
+            edge_mode: None,
+        });
+    }
+    let mut generated_tls = Vec::new();
+    let edge = &eff.products.edge;
+    let edge_rels = edge_releases(eff, t);
+    if edge.admin_tls_mode() == TlsMode::Generated && !edge_rels.is_empty() {
+        let mut sans = Vec::new();
+        for (r, _) in &edge_rels {
+            for s in crate::tls::service_sans(&admin_service(r), &ns) {
+                if !sans.contains(&s) {
+                    sans.push(s);
+                }
+            }
+        }
+        generated_tls.push(GeneratedTlsSecret {
+            name: ADMIN_TLS_SECRET.into(),
+            common_name: "ferrum-edge-admin".into(),
+            sans,
+            ca_secret: None,
+        });
+    }
+    if edge.mode() == EdgeMode::CpDp && edge.grpc_tls_mode() == TlsMode::Generated && runs_cp {
+        generated_tls.push(GeneratedTlsSecret {
+            name: GRPC_TLS_SECRET.into(),
+            common_name: "ferrum-edge-cp-grpc".into(),
+            sans: crate::tls::service_sans(&grpc_service("ferrum-cp"), &ns),
+            ca_secret: Some(GRPC_CA_SECRET.into()),
+        });
+    }
+    if edge
+        .frontend_tls
+        .as_ref()
+        .is_some_and(|f| f.mode == TlsMode::Generated)
+        && !edge_rels.is_empty()
+    {
+        let mut sans = Vec::new();
+        for (r, _) in &edge_rels {
+            for s in crate::tls::service_sans(&fullname(r), &ns) {
+                if !sans.contains(&s) {
+                    sans.push(s);
+                }
+            }
+        }
+        generated_tls.push(GeneratedTlsSecret {
+            name: FRONTEND_TLS_SECRET.into(),
+            common_name: "ferrum-edge".into(),
+            sans,
+            ca_secret: None,
+        });
+    }
+    let config_file = (eff.edge_enabled() && edge.mode() == EdgeMode::File)
+        .then(|| ctx.edge_config_path())
+        .flatten();
+    let create_namespace = k.create_namespace.unwrap_or(true);
+    let mut manifests = Vec::new();
+    if create_namespace {
+        manifests.push("manifests/namespace.yaml".to_string());
+    }
+    if needs_certificates(eff) {
+        manifests.push("manifests/certificates.yaml".to_string());
+    }
+    if secrets.iter().any(|s| s.mode == K8sSecretMode::External) {
+        manifests.push("manifests/external-secrets.yaml".to_string());
+    }
+    Ok((
+        Layout {
+            context: k.context.clone(),
+            kubeconfig: k.kubeconfig.clone(),
+            namespace: ns,
+            create_namespace,
+            releases,
+            secrets,
+            generated_tls,
+            config_file,
+            manifests,
+        },
+        diags,
+    ))
+}
+
+fn needs_certificates(eff: &Effective) -> bool {
+    let e = &eff.products.edge;
+    e.admin_tls_mode() == TlsMode::CertManager
+        || (e.mode() == EdgeMode::CpDp && e.grpc_tls_mode() == TlsMode::CertManager)
+}
+
+fn pull_secrets(t: &Target) -> Vec<String> {
+    t.kubernetes
+        .as_ref()
+        .map(|k| k.image_pull_secrets.clone())
+        .unwrap_or_default()
+}
+
+fn mirror(t: &Target) -> Option<String> {
+    t.kubernetes
+        .as_ref()
+        .and_then(|k| k.image_registry_mirror.clone())
+}
+
+fn pod_selector(instance: &str) -> Value {
+    json!({"matchLabels": {"app.kubernetes.io/instance": instance}})
+}
+
+/// Values for one `ferrum-gateway` release (contract 3.1).
+fn edge_values(
+    ctx: &Context,
+    t: &Target,
+    lay: &Layout,
+    release: &str,
+    mode: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> Result<Value> {
+    let eff = ctx.eff;
+    let edge = &eff.products.edge;
+    let (service_type, service_annotations) = t
+        .kubernetes
+        .as_ref()
+        .map(|k| (k.service_type.clone(), k.service_annotations.clone()))
+        .unwrap_or_default();
+    let ns = &lay.namespace;
+    let img = ctx.edge_image()?.mirrored(mirror(t).as_deref());
+    let tag = format!(
+        "{}@{}",
+        img.tag
+            .clone()
+            .unwrap_or_else(|| format!("v{}", ctx.product_version("edge").unwrap_or_default())),
+        img.digest
+    );
+    let labels = k8s_labels(eff);
+    let replicas = if mode == "dp" {
+        edge.dp_replicas()
+    } else {
+        edge.replicas()
+    };
+    let mut v = json!({
+        "mode": mode,
+        "image": {"repository": img.repository, "tag": tag, "pullSecrets": pull_secrets(t)},
+        "replicaCount": replicas,
+        "ferrumNamespace": edge.namespace(),
+        "commonLabels": labels,
+        "podLabels": labels,
+        "service": {
+            "type": service_type.unwrap_or_else(|| "ClusterIP".into()),
+            "annotations": service_annotations,
+        },
+    });
+    if let Some(r) = ctx.catalog.sizing("edge", edge.size()) {
+        v["resources"] = r;
+    }
+    let consumers = mode != "dp" && (eff.foundry_enabled() || eff.nexus_enabled()) && t.runs_cp();
+    let admin_tls = admin_tls_secret(eff);
+    let mut admin = json!({});
+    let cidrs = edge.admin_allowed_cidrs();
+    if !cidrs.is_empty() {
+        admin["allowedCidrs"] = json!(cidrs.join(","));
+    }
+    let mut np_selectors: Vec<Value> = Vec::new();
+    if let Some(secret) = &admin_tls {
+        v["tls"]["admin"] = json!({"enabled": true, "secretName": secret});
+        v["ports"] = json!({"adminHttp": 0});
+        if consumers {
+            admin["bindAddress"] = json!("0.0.0.0");
+            admin["service"] = json!({"enabled": true});
+        }
+    } else if consumers {
+        admin["bindAddress"] = json!("0.0.0.0");
+        admin["service"] = json!({"enabled": true});
+        if cidrs.is_empty() {
+            // Plaintext admin is admitted only from the Foundry/Nexus pods (NetworkPolicy).
+            admin["allowInsecureHttp"] = json!(true);
+        }
+    }
+    if consumers {
+        if eff.foundry_enabled() {
+            np_selectors.push(pod_selector("ferrum-foundry"));
+        }
+        if eff.nexus_enabled() {
+            np_selectors.push(pod_selector("ferrum-nexus"));
+        }
+    }
+    if mode == "cp" {
+        np_selectors.push(pod_selector("ferrum-dp"));
+    }
+    let used = secretplan::used_secrets(eff);
+    if used.contains(EDGE_ADMIN_JWT)
+        && let Some((name, key)) =
+            edge_key_ref(eff, &lay.secrets, EDGE_ADMIN_JWT, "admin-jwt-secret")
+    {
+        admin["jwtSecret"] = json!({"existingSecret": {"name": name, "key": key}});
+    }
+    v["admin"] = admin;
+    if mode == "cp" || mode == "dp" {
+        let mut grpc = json!({});
+        if let Some((name, key)) =
+            edge_key_ref(eff, &lay.secrets, EDGE_CP_DP_JWT, "cp-dp-grpc-jwt-secret")
+        {
+            grpc["jwtSecret"] = json!({"existingSecret": {"name": name, "key": key}});
+        }
+        let tls = grpc_tls_secrets(eff);
+        if tls.is_none() {
+            grpc["allowPlaintext"] = json!(true);
+        }
+        v["grpc"] = grpc;
+        if mode == "cp" {
+            if let Some((server, _)) = &tls {
+                v["tls"]["cpGrpc"] = json!({"enabled": true, "secretName": server});
+            }
+        } else {
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            // Same target: the in-cluster CP Service. A data-plane-only target reaches the VM
+            // control planes (validation refuses any other topology, BST-3072).
+            let urls = if t.runs_cp() {
+                format!("{scheme}://{}.{ns}.svc:50051", grpc_service("ferrum-cp"))
+            } else {
+                crate::render::vm::cp_grpc_urls(eff).join(",")
+            };
+            v["dp"] = json!({"cpGrpcUrls": urls});
+            if let Some(dp) = &edge.data_plane {
+                if let Some(s) = dp.config_max_stale_seconds {
+                    v["dp"]["configMaxStaleSeconds"] = json!(s.to_string());
+                }
+                if let Some(a) = &dp.config_stale_action {
+                    v["dp"]["configStaleAction"] = json!(a);
+                }
+            }
+            if let Some((_, ca)) = &tls {
+                v["tls"]["dpGrpc"] = json!({"enabled": true, "secretName": ca, "caKey": "ca.crt", "clientCertKey": ""});
+            }
+        }
+    }
+    if (mode == "database" || mode == "cp")
+        && let Some((_, db)) = eff.edge_database()
+    {
+        v["database"] = json!({"type": db.engine.as_str()});
+        if let Some((name, key)) = edge_db_ref(eff, &lay.secrets) {
+            v["database"]["existingSecret"] = json!({"name": name, "urlKey": key});
+        }
+    }
+    if mode == "file" {
+        v["file"] = json!({"existingConfigMap": CONFIG_MAP, "inlineConfig": ""});
+        if let Some(p) = &lay.config_file {
+            let data = std::fs::read(p).map_err(|e| BastionError::io(p.display(), e))?;
+            v["podAnnotations"] =
+                json!({"bastion.ferrumedge.com/config-sha256": sha256_hex(&data)});
+        }
+    }
+    if mode != "cp"
+        && let Some(s) = frontend_tls_secret(eff)
+    {
+        v["tls"]["frontend"] = json!({"enabled": true, "secretName": s});
+    }
+    let mut env = serde_json::Map::new();
+    env.insert("FERRUM_LOG_LEVEL".into(), json!(edge.log_level()));
+    if edge.http3() && mode != "cp" {
+        env.insert("FERRUM_ENABLE_HTTP3".into(), json!("true"));
+        // Edge advertises `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`, and the chart derives that
+        // variable from ports.proxyHttps while publishing service.httpsPort for TCP and UDP: the
+        // two must be equal or clients dial a UDP port nothing listens on (values profile
+        // gateway-http3). The non-root process binds 443 through the namespaced safe sysctl.
+        v["ports"]["proxyHttps"] = json!(HTTP3_PORT);
+        v["service"]["httpsPort"] = json!(HTTP3_PORT);
+        v["podSecurityContext"] = json!({"sysctls": [
+            {"name": "net.ipv4.ip_unprivileged_port_start", "value": HTTP3_PORT.to_string()}
+        ]});
+    }
+    if let Some(ips) = &edge.backend_allow_ips {
+        env.insert("FERRUM_BACKEND_ALLOW_IPS".into(), json!(ips));
+    }
+    if !edge.jwt_audience().is_empty() {
+        env.insert(
+            "FERRUM_ADMIN_JWT_AUDIENCE".into(),
+            json!(edge.jwt_audience()),
+        );
+    }
+    if let Some(ro) = edge.admin.as_ref().and_then(|a| a.read_only) {
+        env.insert("FERRUM_ADMIN_READ_ONLY".into(), json!(ro.to_string()));
+    }
+    for (key, val) in &edge.env {
+        env.insert(key.clone(), json!(val));
+    }
+    v["env"] = Value::Object(env);
+    let mut extra_env: Vec<Value> = Vec::new();
+    if used.contains(EDGE_BASIC_AUTH_HMAC)
+        && let Some((name, key)) = edge_key_ref(
+            eff,
+            &lay.secrets,
+            EDGE_BASIC_AUTH_HMAC,
+            "basic-auth-hmac-secret",
+        )
+    {
+        extra_env.push(json!({"name": "FERRUM_BASIC_AUTH_HMAC_SECRET", "valueFrom": {"secretKeyRef": {"name": name, "key": key}}}));
+    }
+    // The vendored chart has no first-class value for the viewer key: deliver it through
+    // extraEnv from the credentials Secret (only when declared; never generated by default).
+    if used.contains(EDGE_ADMIN_JWT_VIEWER)
+        && let Some((name, key)) = edge_key_ref(
+            eff,
+            &lay.secrets,
+            EDGE_ADMIN_JWT_VIEWER,
+            "admin-jwt-viewer-secret",
+        )
+    {
+        extra_env.push(json!({"name": "FERRUM_ADMIN_JWT_VIEWER_SECRET", "valueFrom": {"secretKeyRef": {"name": name, "key": key}}}));
+    }
+    if !extra_env.is_empty() {
+        v["extraEnv"] = Value::Array(extra_env);
+    }
+    if eff.observability.prometheus_enabled() {
+        let p = eff.observability.prometheus.clone().unwrap_or_default();
+        let mut m = json!({"enabled": true});
+        if !p.allowed_cidrs.is_empty() {
+            m["allowedCidrs"] = json!(p.allowed_cidrs.join(","));
+        }
+        let bearer = if used.contains(EDGE_METRICS_BEARER) {
+            edge_key_ref(
+                eff,
+                &lay.secrets,
+                EDGE_METRICS_BEARER,
+                "metrics-bearer-token",
+            )
+        } else {
+            None
+        };
+        if let Some((name, key)) = &bearer {
+            m["bearerToken"] = json!({"existingSecret": {"name": name, "key": key}});
+        }
+        let want_sm = p.service_monitor.unwrap_or(false);
+        let sm_ok = want_sm && (admin_tls.is_some() || bearer.is_none());
+        if want_sm && !sm_ok {
+            diags.push(
+                Diagnostic::warning("BST-4106", "ServiceMonitor disabled: the chart sends the metrics bearer token only over admin HTTPS (set products.edge.admin.tls)")
+                    .target(&t.name),
+            );
+        }
+        m["serviceMonitor"] = json!({"enabled": sm_ok});
+        if sm_ok && let Some(secret) = &admin_tls {
+            m["serviceMonitor"]["tlsConfig"] = json!({
+                "ca": {"secret": {"name": secret, "key": "ca.crt"}},
+                "serverName": format!("{}.{ns}.svc", admin_service(release)),
+            });
+        }
+        m["alerts"] = json!({"enabled": p.alerts.unwrap_or(false)});
+        m["dashboards"] = json!({"enabled": p.dashboards.unwrap_or(false)});
+        v["metrics"] = m;
+        diags.push(
+            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus/data-plane pods; add your Prometheus namespace to networkPolicy.allowedNamespaceSelectors by hand if it scrapes from another namespace")
+                .target(&t.name),
+        );
+    }
+    v["networkPolicy"] = json!({"enabled": true, "allowedPodSelectors": np_selectors});
+    Ok(v)
+}
+
+fn admin_url(eff: &Effective, t: &Target, ns: &str) -> (String, bool) {
+    let r = admin_release(eff, t).unwrap_or("ferrum-edge");
+    if admin_tls_secret(eff).is_some() {
+        (format!("https://{}.{ns}.svc:9443", admin_service(r)), false)
+    } else {
+        (format!("http://{}.{ns}.svc:9000", admin_service(r)), true)
+    }
+}
+
+fn foundry_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
+    let eff = ctx.eff;
+    let f = &eff.products.foundry;
+    let img = ctx.product_image("foundry")?.mirrored(mirror(t).as_deref());
+    let (url, insecure) = admin_url(eff, t, &lay.namespace);
+    let creds = find_secret(&lay.secrets, "ferrum-foundry-credentials")
+        .map(K8sSecret::effective_name)
+        .unwrap_or_else(|| "ferrum-foundry-credentials".into());
+    let mut v = json!({
+        "image": {"repository": img.repository, "digest": img.digest, "pullSecrets": pull_secrets(t)},
+        "replicaCount": f.replicas(),
+        "edge": {
+            "adminUrl": url,
+            "allowInsecureHttp": insecure,
+            "jwtAudience": eff.products.edge.jwt_audience(),
+            "jwtNamespaces": eff.products.edge.namespace(),
+        },
+        "auth": {
+            "mode": match f.auth_mode() { FoundryAuth::TrustedProxy => "trusted-proxy", FoundryAuth::Static => "static" },
+            "allowInsecureStatic": f.auth_mode() == FoundryAuth::Static,
+            "existingSecret": creds,
+        },
+        "commonLabels": k8s_labels(eff),
+        "networkPolicy": client_network_policy("ferrum-foundry"),
+    });
+    if let Some(secret) = admin_tls_secret(eff) {
+        v["edge"]["caSecret"] = json!({"name": secret, "key": "ca.crt"});
+    }
+    if let Some(o) = &f.oidc {
+        let proxy = ctx
+            .dependency_image("oauth2-proxy")?
+            .mirrored(mirror(t).as_deref());
+        let s = find_secret(&lay.secrets, "ferrum-foundry-oauth2-proxy")
+            .map(K8sSecret::effective_name)
+            .unwrap_or_else(|| "ferrum-foundry-oauth2-proxy".into());
+        v["oauth2Proxy"] = json!({
+            "enabled": true,
+            "image": {"repository": proxy.repository, "digest": proxy.digest},
+            "existingSecret": s,
+            "issuerUrl": o.issuer_url,
+            "redirectUrl": o.redirect_url.clone().unwrap_or_default(),
+            "emailDomains": o.email_domains,
+        });
+    }
+    if let Some(r) = ctx.catalog.sizing("foundry", eff.products.edge.size()) {
+        v["resources"] = r;
+    }
+    Ok(v)
+}
+
+fn nexus_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
+    let eff = ctx.eff;
+    let n = &eff.products.nexus;
+    let reference = ctx.nexus_image(false)?;
+    let img = crate::catalog::ImageRef::parse(&reference).ok_or_else(|| {
+        BastionError::missing(
+            "BST-4011",
+            format!("Nexus image '{reference}' is not digest-pinned (repository@sha256:...); Kubernetes targets need a registry image"),
+        )
+    })?;
+    let img = img.mirrored(mirror(t).as_deref());
+    let (url, insecure) = admin_url(eff, t, &lay.namespace);
+    let creds = find_secret(&lay.secrets, "ferrum-nexus-credentials")
+        .map(K8sSecret::effective_name)
+        .unwrap_or_else(|| "ferrum-nexus-credentials".into());
+    let (engine, storage) = eff
+        .nexus_database()
+        .map(|(_, d)| (d.engine, d.storage_size.clone()))
+        .unwrap_or((DbEngine::Sqlite, None));
+    let storage_class = t
+        .kubernetes
+        .as_ref()
+        .and_then(|k| k.storage_class.clone())
+        .unwrap_or_default();
+    let mut v = json!({
+        "image": {"repository": img.repository, "digest": img.digest, "pullSecrets": pull_secrets(t)},
+        "edge": {
+            "adminUrl": url,
+            "allowInsecureHttp": insecure,
+            "namespace": eff.products.edge.namespace(),
+            "jwtAudience": eff.products.edge.jwt_audience(),
+        },
+        "publicUrl": n.public_url().unwrap_or_default(),
+        "database": {"driver": engine.as_str()},
+        "persistence": {
+            "enabled": engine == DbEngine::Sqlite,
+            "size": storage.unwrap_or_else(|| "1Gi".into()),
+            "storageClass": storage_class,
+        },
+        "existingSecret": creds,
+        "allowPrivateUpstreams": n.allow_private_upstreams.unwrap_or(false),
+        "commonLabels": k8s_labels(eff),
+        "networkPolicy": client_network_policy("ferrum-nexus"),
+    });
+    if let Some(secret) = admin_tls_secret(eff) {
+        v["edge"]["caSecret"] = json!({"name": secret, "key": "ca.crt"});
+    }
+    if engine != DbEngine::Sqlite {
+        let db = find_secret(&lay.secrets, "ferrum-nexus-db")
+            .map(K8sSecret::effective_name)
+            .unwrap_or_else(|| "ferrum-nexus-db".into());
+        v["database"]["existingSecret"] = json!(db);
+    }
+    if let Some(s) = &n.smtp {
+        v["smtp"] = json!({
+            "host": s.host,
+            "port": s.port.unwrap_or(587),
+            "secure": s.secure.unwrap_or(false),
+            "user": s.username.clone().unwrap_or_default(),
+            "from": s.from,
+        });
+        if s.username.is_some() {
+            v["smtp"]["passwordSecret"] = json!({"name": creds, "key": "smtp-password"});
+        }
+    }
+    if let Some(r) = ctx.catalog.sizing("nexus", eff.products.edge.size()) {
+        v["resources"] = r;
+    }
+    Ok(v)
+}
+
+fn postgres_values(ctx: &Context, t: &Target) -> Result<Value> {
+    let eff = ctx.eff;
+    let img = ctx
+        .dependency_image("postgres")?
+        .mirrored(mirror(t).as_deref());
+    let mut dbs = Vec::new();
+    let mut size: Option<String> = None;
+    for (key, product) in secretplan::used_databases(eff) {
+        if let Some(d) = eff.databases.get(&key)
+            && d.ownership == Ownership::Managed
+            && d.engine == DbEngine::Postgres
+        {
+            dbs.push(if product == "nexus" {
+                "nexus"
+            } else {
+                "ferrum"
+            });
+            if size.is_none() {
+                size = d.storage_size.clone();
+            }
+        }
+    }
+    dbs.sort();
+    dbs.dedup();
+    let storage_class = t
+        .kubernetes
+        .as_ref()
+        .and_then(|k| k.storage_class.clone())
+        .unwrap_or_default();
+    Ok(json!({
+        "image": {"repository": img.repository, "digest": img.digest},
+        "existingSecret": "ferrum-postgres-credentials",
+        "databases": dbs,
+        "persistence": {"enabled": true, "size": size.unwrap_or_else(|| "2Gi".into()), "storageClass": storage_class},
+        "commonLabels": k8s_labels(eff),
+    }))
+}
+
+/// Managed evaluation PostgreSQL URL inside the cluster (contract 3.3a).
+pub fn managed_db_url(namespace: &str, database: &str, password: &str) -> String {
+    format!(
+        "postgres://postgres:{}@{POSTGRES_RELEASE}.{namespace}.svc:5432/{database}?sslmode=disable",
+        crate::util::percent_encode_userinfo(password)
+    )
+}
+
+/// Validate generated values against the embedded chart's `values.schema.json` (merged
+/// over the chart's `values.yaml` defaults).
+pub fn validate_values(
+    chart_prefix: &str,
+    release: &str,
+    overlay: &Value,
+) -> Result<Vec<Diagnostic>> {
+    let (Some(schema_text), Some(defaults_text)) = (
+        embedded::text(&format!("{chart_prefix}/values.schema.json")),
+        embedded::text(&format!("{chart_prefix}/values.yaml")),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let schema: Value = serde_json::from_str(schema_text).map_err(|e| {
+        BastionError::failure(
+            "BST-4105",
+            format!("{chart_prefix}/values.schema.json: {e}"),
+        )
+    })?;
+    let mut merged = parse_yaml(defaults_text, &format!("{chart_prefix}/values.yaml"))?;
+    if merged.is_null() {
+        merged = json!({});
+    }
+    deep_merge(&mut merged, overlay, "", &|_| false);
+    crate::schema::validate(
+        &schema,
+        &merged,
+        "BST-4105",
+        &format!("values/{release}.yaml"),
+    )
+}
+
+fn external_secrets(ctx: &Context, lay: &Layout) -> Value {
+    let eff = ctx.eff;
+    let mut docs = Vec::new();
+    for s in lay
+        .secrets
+        .iter()
+        .filter(|s| s.mode == K8sSecretMode::External)
+    {
+        let mut data = Vec::new();
+        let mut literals = serde_json::Map::new();
+        let mut stores = Vec::new();
+        for k in &s.keys {
+            let r = match &k.source {
+                KeySource::Secret(n) => eff.secrets.get(*n),
+                KeySource::DatabaseUrl(db) => eff.databases.get(db).and_then(|d| d.url.as_ref()),
+                KeySource::Literal(l) => {
+                    literals.insert(k.key.to_string(), json!(l));
+                    None
+                }
+                KeySource::ManagedDatabaseUrl { .. } => None,
+            };
+            if let Some(SecretRef::ExternalSecret(e)) = r {
+                let kind = e.store_kind.clone().unwrap_or_else(|| "SecretStore".into());
+                stores.push((e.store_name.clone(), kind.clone()));
+                let mut remote = json!({"key": e.remote_key});
+                if let Some(p) = &e.property {
+                    remote["property"] = json!(p);
+                }
+                data.push(json!({
+                    "secretKey": k.key,
+                    "remoteRef": remote,
+                    "sourceRef": {"storeRef": {"name": e.store_name, "kind": kind}},
+                }));
+            }
+        }
+        stores.sort();
+        stores.dedup();
+        let mut target = json!({"name": s.name, "creationPolicy": "Owner"});
+        if !literals.is_empty() {
+            target["template"] = json!({"mergePolicy": "Merge", "data": literals});
+        }
+        let mut spec = json!({"refreshInterval": "1h", "target": target, "data": data});
+        if stores.len() == 1 {
+            spec["secretStoreRef"] = json!({"name": stores[0].0, "kind": stores[0].1});
+            if let Some(items) = spec["data"].as_array_mut() {
+                for i in items {
+                    if let Some(o) = i.as_object_mut() {
+                        o.remove("sourceRef");
+                    }
+                }
+            }
+        }
+        docs.push(json!({
+            "apiVersion": "external-secrets.io/v1",
+            "kind": "ExternalSecret",
+            "metadata": {"name": s.name, "namespace": lay.namespace, "labels": k8s_labels(eff)},
+            "spec": spec,
+        }));
+    }
+    Value::Array(docs)
+}
+
+fn certificates(ctx: &Context, t: &Target, lay: &Layout) -> Value {
+    let eff = ctx.eff;
+    let edge = &eff.products.edge;
+    let mut docs = Vec::new();
+    let mut cert = |name: &str, sans: Vec<String>, issuer: Option<&crate::model::IssuerRef>| {
+        let (dns, ips): (Vec<String>, Vec<String>) = sans
+            .into_iter()
+            .partition(|s| s.parse::<std::net::IpAddr>().is_err());
+        let issuer = issuer.map(|i| json!({"name": i.name, "kind": i.kind.clone().unwrap_or_else(|| "Issuer".into()), "group": "cert-manager.io"}));
+        docs.push(json!({
+            "apiVersion": "cert-manager.io/v1",
+            "kind": "Certificate",
+            "metadata": {"name": name, "namespace": lay.namespace, "labels": k8s_labels(eff)},
+            "spec": {"secretName": name, "dnsNames": dns, "ipAddresses": ips, "issuerRef": issuer, "usages": ["server auth", "digital signature", "key encipherment"]},
+        }));
+    };
+    if edge.admin_tls_mode() == TlsMode::CertManager {
+        let mut sans = Vec::new();
+        for (r, _) in edge_releases(eff, t) {
+            for s in crate::tls::service_sans(&admin_service(r), &lay.namespace) {
+                if !sans.contains(&s) {
+                    sans.push(s);
+                }
+            }
+        }
+        let issuer = edge
+            .admin
+            .as_ref()
+            .and_then(|a| a.tls.as_ref())
+            .and_then(|t| t.issuer_ref.as_ref());
+        cert(ADMIN_TLS_SECRET, sans, issuer);
+    }
+    if edge.mode() == EdgeMode::CpDp && edge.grpc_tls_mode() == TlsMode::CertManager {
+        let issuer = edge.grpc_tls.as_ref().and_then(|t| t.issuer_ref.as_ref());
+        cert(
+            GRPC_TLS_SECRET,
+            crate::tls::service_sans(&grpc_service("ferrum-cp"), &lay.namespace),
+            issuer,
+        );
+    }
+    Value::Array(docs)
+}
+
+fn multi_doc(ctx: &Context, target: &str, docs: &Value) -> Result<String> {
+    let mut out = ctx.header(target);
+    if let Some(items) = docs.as_array() {
+        for d in items {
+            out.push_str("---\n");
+            out.push_str(&crate::util::to_yaml(d)?);
+        }
+    }
+    Ok(out)
+}
+
+fn deploy_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
+    let mut s = String::from("#!/usr/bin/env bash\n");
+    s.push_str(&ctx.header(&t.name));
+    s.push_str("# Applies this directory WITHOUT Bastion. Create the Secrets listed in README.md first.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n");
+    s.push_str(&format!("CONTEXT=\"${{KUBE_CONTEXT:-{}}}\"\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n", lay.context, sq(&lay.namespace)));
+    let kc = lay
+        .kubeconfig
+        .as_ref()
+        .map(|k| format!(" --kubeconfig {}", sq(k)))
+        .unwrap_or_default();
+    s.push_str(&format!("kubectl() {{ command kubectl --context \"$CONTEXT\"{kc} \"$@\"; }}\nhelm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"));
+    s.push_str("# Server-side apply only: client-side apply copies objects into an annotation.\napply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts \"$@\"; }\n");
+    for m in &lay.manifests {
+        s.push_str(&format!("apply -f {m}\n"));
+    }
+    if lay.config_file.is_some() {
+        s.push_str(&format!(
+            "# Edge file-mode resources (gateway configuration owned by you or GitForgeOps).\n: \"${{FERRUM_EDGE_CONFIG_FILE:?set FERRUM_EDGE_CONFIG_FILE to the resources document}}\"\nkubectl -n \"$NAMESPACE\" create configmap {CONFIG_MAP} --from-file=config.yaml=\"$FERRUM_EDGE_CONFIG_FILE\" --dry-run=client -o yaml | apply -f -\n"
+        ));
+    }
+    for r in &lay.releases {
+        s.push_str(&format!(
+            "helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --wait --timeout \"$HELM_TIMEOUT\"\n",
+            r.name, r.chart, r.values
+        ));
+    }
+    s
+}
+
+pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagnostic>, String)> {
+    let eff = ctx.eff;
+    let (lay, mut diags) = layout(ctx, t)?;
+    let mut files = Vec::new();
+    if eff
+        .products
+        .edge
+        .frontend_tls
+        .as_ref()
+        .is_some_and(|f| f.mode == TlsMode::CertManager)
+    {
+        return Err(BastionError::from_diagnostics(
+            "unsupported frontend TLS mode",
+            vec![Diagnostic::error("BST-4104", Category::Compatibility, "products.edge.frontendTls.mode cert-manager is not rendered (the stack has no host names for the Certificate)")
+                .target(&t.name)
+                .hint("issue the Certificate yourself and use frontendTls.mode: existing with kubernetesSecret")],
+        ));
+    }
+    let mut charts_needed: Vec<&str> = Vec::new();
+    for r in &lay.releases {
+        let (prefix, overlay) = match r.product {
+            "edge" => (
+                GATEWAY_CHART.to_string(),
+                edge_values(
+                    ctx,
+                    t,
+                    &lay,
+                    &r.name,
+                    r.edge_mode.unwrap_or("file"),
+                    &mut diags,
+                )?,
+            ),
+            "foundry" => (
+                format!("{CHARTS}/ferrum-foundry"),
+                foundry_values(ctx, t, &lay)?,
+            ),
+            "nexus" => (
+                format!("{CHARTS}/ferrum-nexus"),
+                nexus_values(ctx, t, &lay)?,
+            ),
+            _ => (
+                format!("{CHARTS}/bastion-postgres"),
+                postgres_values(ctx, t)?,
+            ),
+        };
+        let errs = validate_values(&prefix, &r.name, &overlay)?;
+        if !errs.is_empty() {
+            return Err(BastionError::failure(
+                "BST-4105",
+                format!(
+                    "generated values for release {} do not match the chart's values.schema.json",
+                    r.name
+                ),
+            )
+            .with_diagnostics(errs));
+        }
+        if !embedded::has_dir(&prefix) {
+            diags.push(Diagnostic::warning("BST-4103", format!("chart {prefix} is not embedded in this build; values were rendered without it")).target(&t.name));
+        }
+        if !charts_needed.contains(&r.chart.as_str()) {
+            charts_needed.push(&r.chart);
+            files.extend(copy_bundle(&prefix, &r.chart, &[]));
+        }
+        files.push(yaml_file(ctx, &t.name, &r.values, &overlay)?);
+    }
+    if lay.create_namespace {
+        let mut labels = k8s_labels(eff);
+        for (k, v) in [
+            ("pod-security.kubernetes.io/enforce", "restricted"),
+            ("pod-security.kubernetes.io/enforce-version", "latest"),
+            ("pod-security.kubernetes.io/warn", "restricted"),
+            ("pod-security.kubernetes.io/audit", "restricted"),
+        ] {
+            labels[k] = json!(v);
+        }
+        let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": lay.namespace, "labels": labels}});
+        files.push(yaml_file(ctx, &t.name, "manifests/namespace.yaml", &ns)?);
+    }
+    if lay
+        .manifests
+        .iter()
+        .any(|m| m == "manifests/certificates.yaml")
+    {
+        files.push(RenderedFile::generated(
+            "manifests/certificates.yaml",
+            multi_doc(ctx, &t.name, &certificates(ctx, t, &lay))?,
+        ));
+    }
+    if lay
+        .manifests
+        .iter()
+        .any(|m| m == "manifests/external-secrets.yaml")
+    {
+        files.push(RenderedFile::generated(
+            "manifests/external-secrets.yaml",
+            multi_doc(ctx, &t.name, &external_secrets(ctx, &lay))?,
+        ));
+    }
+    files.push(RenderedFile::script(
+        "deploy.sh",
+        deploy_script(ctx, t, &lay),
+    ));
+    Ok((files, diags, readme(ctx, t, &lay)))
+}
+
+fn readme(ctx: &Context, t: &Target, lay: &Layout) -> String {
+    let eff = ctx.eff;
+    let mut r = format!(
+        "# {}/{}/{} (kubernetes)\n\nGenerated by ferrum-bastion {} for suite `{}`, profile `{}`.\nLock digest: `{}`.\nContext `{}`, namespace `{}`.\n\n",
+        ctx.stack(),
+        ctx.env(),
+        t.name,
+        crate::lock::BASTION_VERSION,
+        eff.suite,
+        eff.profile,
+        ctx.lock.digest(),
+        lay.context,
+        lay.namespace
+    );
+    r.push_str("## Releases (install order)\n\n| Release | Chart | Values |\n|---|---|---|\n");
+    for rel in &lay.releases {
+        r.push_str(&format!(
+            "| `{}` | `{}` | `{}` |\n",
+            rel.name, rel.chart, rel.values
+        ));
+    }
+    r.push_str("\n## Secrets\n\nSecret values are never written here. These Secrets must exist in the namespace before the\nreleases are installed (`ferrum-bastion deploy` creates the managed ones from `spec.secrets`):\n\n| Secret | Keys | Provided by |\n|---|---|---|\n");
+    for s in &lay.secrets {
+        let by = match &s.mode {
+            K8sSecretMode::Managed => "Bastion (created if absent)".to_string(),
+            K8sSecretMode::Adopted(n) => format!("your existing Secret `{n}`"),
+            K8sSecretMode::External => {
+                "external-secrets (`manifests/external-secrets.yaml`)".to_string()
+            }
+        };
+        let keys = s
+            .keys
+            .iter()
+            .map(|k| format!("`{}`", k.key))
+            .collect::<Vec<_>>()
+            .join(", ");
+        r.push_str(&format!("| `{}` | {keys} | {by} |\n", s.effective_name()));
+    }
+    for g in &lay.generated_tls {
+        r.push_str(&format!(
+            "| `{}` | `tls.crt`, `tls.key`, `ca.crt` | Bastion (generated private CA) |\n",
+            g.name
+        ));
+        if let Some(ca) = &g.ca_secret {
+            r.push_str(&format!(
+                "| `{ca}` | `ca.crt` | Bastion (CA of `{}`) |\n",
+                g.name
+            ));
+        }
+    }
+    r.push_str("\nCreate Secrets with `kubectl create` or `kubectl apply --server-side`, never client-side\n`kubectl apply` (it copies the values into the last-applied-configuration annotation).\n");
+    if lay.config_file.is_some() {
+        r.push_str(&format!(
+            "\nEdge runs in file mode: ConfigMap `{CONFIG_MAP}` (key `config.yaml`) holds `products.edge.configFile`.\n"
+        ));
+    }
+    let clients: Vec<&str> = lay
+        .releases
+        .iter()
+        .filter(|r| r.product == "foundry" || r.product == "nexus")
+        .map(|r| r.name.as_str())
+        .collect();
+    if !clients.is_empty() {
+        r.push_str("\n## Network access\n\nThe Foundry/Nexus NetworkPolicies admit only pods in this namespace labelled:\n\n");
+        for c in &clients {
+            r.push_str(&format!(
+                "- `{}: \"true\"` (reach `{c}`)\n",
+                client_label(c)
+            ));
+        }
+        r.push_str("\nKubernetes unions NetworkPolicies: to admit your ingress controller, add your own NetworkPolicy\nselecting the release's pods (for example `app.kubernetes.io/instance: ferrum-nexus`) from its namespace.\n`kubectl port-forward` is not subject to NetworkPolicy.\n");
+    }
+    r.push_str("\n## Apply without Bastion\n\n```sh\n");
+    if lay.config_file.is_some() {
+        r.push_str("FERRUM_EDGE_CONFIG_FILE=/path/to/resources.yaml ");
+    }
+    r.push_str("./deploy.sh      # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults\n```\n\nRemove (PersistentVolumeClaims are kept):\n\n```sh\n");
+    for rel in lay.releases.iter().rev() {
+        r.push_str(&format!(
+            "helm uninstall {} --kube-context {} --namespace {}\n",
+            rel.name,
+            sq(&lay.context),
+            sq(&lay.namespace)
+        ));
+    }
+    r.push_str("```\n");
+    r
+}

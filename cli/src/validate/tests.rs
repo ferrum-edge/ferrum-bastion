@@ -1,0 +1,693 @@
+//! Positive and negative tests for every semantic rule.
+
+use super::*;
+use crate::load::parse_document;
+use crate::util::deep_merge;
+use serde_json::{Value, json};
+use std::path::Path;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    loaded: LoadedStack,
+}
+
+fn base() -> Value {
+    json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "demo", "organization": "acme"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": "custom",
+            "products": {"edge": {"enabled": true, "mode": "file", "configFile": "gateway/resources.yaml"}},
+            "secrets": {"edgeAdminJwt": {"generate": {}}},
+            "environments": [
+                {"name": "dev", "targets": [{"name": "local", "type": "compose"}]}
+            ]
+        }
+    })
+}
+
+/// Apply a JSON merge-style patch (maps merge, arrays replace) to the base document.
+fn fixture(patch: Value) -> Fixture {
+    let mut doc = base();
+    let atomic = |p: &str| {
+        let parts: Vec<&str> = p.split('/').skip(1).collect();
+        matches!(
+            parts.as_slice(),
+            ["spec", "secrets", _] | ["spec", "databases", _]
+        )
+    };
+    deep_merge(&mut doc, &patch, "", &atomic);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("gateway")).unwrap();
+    std::fs::write(
+        dir.path().join("gateway/resources.yaml"),
+        "version: \"1\"\n",
+    )
+    .unwrap();
+    let text = serde_norway::to_string(&doc).unwrap();
+    let path = dir.path().join("ferrum-stack.yaml");
+    std::fs::write(&path, &text).unwrap();
+    let loaded = match parse_document(&text, &path) {
+        Ok(l) => l,
+        Err(e) => panic!("{e}: {:#?}\n{text}", e.diagnostics),
+    };
+    Fixture { _dir: dir, loaded }
+}
+
+fn errors(patch: Value) -> Vec<String> {
+    let f = fixture(patch);
+    let c = Catalog::load().unwrap();
+    validate_stack(&f.loaded, &c, None)
+        .into_iter()
+        .filter(Diagnostic::is_error)
+        .map(|d| d.code)
+        .collect()
+}
+
+fn warnings(patch: Value) -> Vec<String> {
+    let f = fixture(patch);
+    let c = Catalog::load().unwrap();
+    validate_stack(&f.loaded, &c, None)
+        .into_iter()
+        .filter(|d| !d.is_error())
+        .map(|d| d.code)
+        .collect()
+}
+
+fn has(codes: &[String], code: &str) -> bool {
+    codes.iter().any(|c| c == code)
+}
+
+fn ok(patch: Value) {
+    let e = errors(patch);
+    assert!(e.is_empty(), "expected no errors, got {e:?}");
+}
+
+const DB_EDGE: &str = "postgres://edge";
+
+fn database_mode() -> Value {
+    json!({"spec": {
+        "products": {"edge": {"mode": "database", "database": "edge"}},
+        "databases": {"edge": {"engine": "postgres", "ownership": "managed"}},
+        "secrets": {"postgresPassword": {"generate": {}}}
+    }})
+}
+
+#[test]
+fn baseline_is_valid() {
+    ok(json!({}));
+}
+
+#[test]
+fn suite_must_exist() {
+    assert!(has(
+        &errors(json!({"spec": {"suite": "2099.01.0"}})),
+        "BST-2001"
+    ));
+}
+
+#[test]
+fn planned_profile_refused_experimental_warned() {
+    assert!(has(
+        &errors(json!({"spec": {"profile": "mesh"}})),
+        "BST-2010"
+    ));
+    let w = warnings(json!({"spec": {"profile": "air-gapped", "environments": [
+        {"name": "dev", "targets": [{"name": "k", "type": "kubernetes", "kubernetes": {"context": "kind-x", "namespace": "ferrum"}}]}
+    ]}}));
+    assert!(has(&w, "BST-2011"), "{w:?}");
+}
+
+#[test]
+fn profile_must_support_target_type() {
+    // gateway supports compose; api-management does not support vm
+    let e = errors(
+        json!({"spec": {"profile": "api-management", "environments": [
+            {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}]}
+        ]}}),
+    );
+    assert!(has(&e, "BST-2012"), "{e:?}");
+}
+
+#[test]
+fn experimental_target_warned_planned_provider_refused() {
+    let w = warnings(json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}]}
+    ]}}));
+    assert!(has(&w, "BST-2014"));
+    let e = errors(json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
+          "infrastructure": {"provider": "aws", "ownership": "managed", "blueprint": "gcp-mig-fleet"}}]}
+    ]}}));
+    assert!(has(&e, "BST-2016"), "{e:?}");
+    let e = errors(json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
+          "infrastructure": {"provider": "aws", "ownership": "managed"}}]}
+    ]}}));
+    assert!(has(&e, "BST-3090"), "{e:?}");
+}
+
+#[test]
+fn file_mode_needs_existing_config_file() {
+    assert!(has(
+        &errors(json!({"spec": {"products": {"edge": {"configFile": "missing.yaml"}}}})),
+        "BST-3002"
+    ));
+    let mut doc = base();
+    if let Some(e) = doc.pointer_mut("/spec/products/edge") {
+        e.as_object_mut().unwrap().remove("configFile");
+    }
+    let text = serde_norway::to_string(&doc).unwrap();
+    let l = parse_document(&text, Path::new("/tmp/nowhere/ferrum-stack.yaml")).unwrap();
+    let codes: Vec<String> = validate_stack(&l, &Catalog::load().unwrap(), None)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(has(&codes, "BST-3001"));
+}
+
+#[test]
+fn database_mode_rules() {
+    ok(database_mode());
+    assert!(has(
+        &errors(json!({"spec": {"products": {"edge": {"mode": "database"}}}})),
+        "BST-3003"
+    ));
+    assert!(has(
+        &errors(json!({"spec": {"products": {"edge": {"mode": "database", "database": "nope"}}}})),
+        "BST-3004"
+    ));
+    // database mode requires the admin JWT
+    let mut p = database_mode();
+    p["spec"]["secrets"] = json!({"postgresPassword": {"generate": {}}});
+    let mut doc_patch = p.clone();
+    doc_patch["spec"]["secrets"]["edgeAdminJwt"] = Value::Null;
+    let f = fixture(p);
+    let mut l = f.loaded.clone();
+    l.stack.spec.secrets.remove("edgeAdminJwt");
+    if let Some(s) = l.raw.pointer_mut("/spec/secrets") {
+        s.as_object_mut().unwrap().remove("edgeAdminJwt");
+    }
+    let codes: Vec<String> = validate_stack(&l, &Catalog::load().unwrap(), None)
+        .into_iter()
+        .filter(Diagnostic::is_error)
+        .map(|d| d.code)
+        .collect();
+    assert!(has(&codes, "BST-3040"), "{codes:?}");
+}
+
+#[test]
+fn sqlite_rules() {
+    let sqlite = |replicas: u32, mode: &str| {
+        json!({"spec": {
+            "products": {"edge": {"mode": mode, "database": "edge", "replicas": replicas}},
+            "databases": {"edge": {"engine": "sqlite", "ownership": "managed"}},
+            "secrets": {"edgeCpDpJwt": {"generate": {}}}
+        }})
+    };
+    let vm_env = json!([{"name": "dev", "targets": [
+        {"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}
+    ]}]);
+    let mut single = sqlite(1, "database");
+    single["spec"]["environments"] = vm_env.clone();
+    ok(single);
+    // compose runs Edge database mode on PostgreSQL only
+    assert!(has(&errors(sqlite(1, "database")), "BST-3067"));
+    let mut two = sqlite(2, "database");
+    two["spec"]["environments"] = vm_env;
+    assert!(has(&errors(two), "BST-3005"));
+    let mut cpdp = sqlite(1, "cp-dp");
+    cpdp["spec"]["environments"] = json!([{"name": "dev", "targets": [
+        {"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1", "groups": ["ferrum_cp", "ferrum_dp"]}]}}
+    ]}]);
+    assert!(has(&errors(cpdp), "BST-3005"));
+}
+
+#[test]
+fn managed_database_engine_limited() {
+    let e = errors(json!({"spec": {
+        "products": {"edge": {"mode": "database", "database": "edge"}},
+        "databases": {"edge": {"engine": "mysql", "ownership": "managed"}}
+    }}));
+    assert!(has(&e, "BST-3008"), "{e:?}");
+}
+
+fn nexus_patch() -> Value {
+    json!({"spec": {
+        "products": {
+            "edge": {"backendAllowIps": "public"},
+            "nexus": {"enabled": true, "database": "nexus"}
+        },
+        "databases": {"nexus": {"engine": "sqlite", "ownership": "managed"}},
+        "secrets": {"nexusSecretKey": {"generate": {}}, "edgeBasicAuthHmac": {"generate": {}}, "nexusBootstrapToken": {"generate": {}}}
+    }})
+}
+
+#[test]
+fn nexus_rules() {
+    ok(nexus_patch());
+    let mut p = nexus_patch();
+    p["spec"]["products"]["edge"]["enabled"] = json!(false);
+    assert!(has(&errors(p), "BST-3006"));
+    let mut p = nexus_patch();
+    p["spec"]["products"]["nexus"]["database"] = json!("other");
+    assert!(has(&errors(p), "BST-3004"));
+    // Edge backend egress and the Nexus private-upstream opt-in must agree wherever Bastion
+    // renders both (not compose: the bundle fixes them, BST-3096).
+    let k8s = json!([{"name": "dev", "targets": [{"name": "k", "type": "kubernetes",
+        "kubernetes": {"context": "kind-dev", "namespace": "ferrum"}}]}]);
+    let mut p = nexus_patch();
+    p["spec"]["environments"] = k8s.clone();
+    p["spec"]["products"]["edge"]["backendAllowIps"] = json!("private");
+    assert!(has(&errors(p.clone()), "BST-3009"));
+    p["spec"]["products"]["edge"]
+        .as_object_mut()
+        .unwrap()
+        .remove("backendAllowIps");
+    // unset means Edge's default `both`
+    assert!(has(&errors(p.clone()), "BST-3009"));
+    p["spec"]["products"]["nexus"]["allowPrivateUpstreams"] = json!(true);
+    assert!(!has(&errors(p.clone()), "BST-3009"));
+    p["spec"]["products"]["edge"]["backendAllowIps"] = json!("public");
+    assert!(has(&warnings(p.clone()), "BST-3012"));
+    // compose: the bundle decides (no error), but the stack is told
+    let mut p = nexus_patch();
+    p["spec"]["products"]["edge"]["backendAllowIps"] = json!("both");
+    assert!(!has(&errors(p.clone()), "BST-3009"));
+    assert!(has(&warnings(p), "BST-3096"));
+    // basic auth HMAC and secret key are required
+    let f = fixture(nexus_patch());
+    let mut l = f.loaded.clone();
+    if let Some(s) = l.raw.pointer_mut("/spec/secrets") {
+        s.as_object_mut().unwrap().remove("edgeBasicAuthHmac");
+        s.as_object_mut().unwrap().remove("nexusSecretKey");
+    }
+    let codes: Vec<String> = validate_stack(&l, &Catalog::load().unwrap(), None)
+        .into_iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        codes.iter().any(|m| m.contains("edgeBasicAuthHmac")),
+        "{codes:?}"
+    );
+    assert!(
+        codes.iter().any(|m| m.contains("nexusSecretKey")),
+        "{codes:?}"
+    );
+}
+
+#[test]
+fn nexus_cannot_set_namespace_or_replicas() {
+    // Nexus FERRUM_NAMESPACE is rendered from edge.namespace and replicas are fixed at 1:
+    // the schema has no field for either, so a stack cannot set them.
+    let mut doc = base();
+    doc["spec"]["products"]["nexus"] = json!({"enabled": true, "replicas": 2, "namespace": "x"});
+    let text = serde_norway::to_string(&doc).unwrap();
+    let err = parse_document(&text, Path::new("/tmp/x.yaml")).unwrap_err();
+    assert!(err.diagnostics.iter().all(|d| d.code == "BST-1001"));
+    assert!(!err.diagnostics.is_empty());
+}
+
+fn foundry_patch(auth: &str) -> Value {
+    json!({"spec": {
+        "products": {"foundry": {"enabled": true, "authMode": auth}},
+        "secrets": {"foundryBffToken": {"generate": {}}, "foundryTrustedProxy": {"generate": {}}}
+    }})
+}
+
+#[test]
+fn foundry_rules() {
+    ok(foundry_patch("static"));
+    let w = warnings(foundry_patch("static"));
+    assert!(has(&w, "BST-3095"));
+    let mut p = foundry_patch("static");
+    p["spec"]["products"]["edge"] = json!({"enabled": false});
+    assert!(has(&errors(p), "BST-3010"));
+    // static auth refused in protected envs (policy)
+    let mut p = foundry_patch("static");
+    p["spec"]["environments"] = json!([{"name": "prod", "protected": true, "targets": [{"name": "local", "type": "compose"}]}]);
+    p["spec"]["secrets"] = json!({"edgeAdminJwt": {"env": "A"}, "foundryBffToken": {"env": "B"}});
+    let e = errors(p);
+    assert!(has(&e, "BST-3011"), "{e:?}");
+    // oidc needs trusted-proxy
+    let mut p = foundry_patch("static");
+    p["spec"]["products"]["foundry"]["oidc"] =
+        json!({"issuerUrl": "https://id.example.com", "clientId": "x"});
+    assert!(has(&errors(p), "BST-3092"));
+}
+
+#[test]
+fn gitforgeops_exclusive_with_nexus_refused() {
+    let mut p = nexus_patch();
+    p["spec"]["products"]["gitforgeops"] = json!({"enabled": true, "ownershipMode": "exclusive"});
+    assert!(has(&errors(p.clone()), "BST-3020"));
+    p["spec"]["products"]["gitforgeops"]["ownershipMode"] = json!("shared");
+    ok(p);
+}
+
+fn k8s_env(protected: bool) -> Value {
+    json!([{"name": "prod", "protected": protected, "targets": [
+        {"name": "eks", "type": "kubernetes", "kubernetes": {"context": "prod-eks", "namespace": "ferrum"}}
+    ]}])
+}
+
+fn k8s_api_mgmt(protected: bool) -> Value {
+    json!({"spec": {
+        "profile": "api-management",
+        "products": {"edge": {"mode": "database", "database": "edge", "backendAllowIps": "public"},
+                     "nexus": {"image": {"reference": "registry.example.com/ferrum/nexus@sha256:1111111111111111111111111111111111111111111111111111111111111111"}}},
+        "databases": {
+            "edge": {"engine": "postgres", "ownership": "referenced", "url": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/edge-db"}}},
+            "nexus": {"engine": "postgres", "ownership": "referenced", "url": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/nexus-db"}}}
+        },
+        "secrets": {
+            "edgeAdminJwt": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/edge-admin-jwt"}},
+            "edgeBasicAuthHmac": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/edge-hmac"}},
+            "edgeMetricsBearer": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/edge-metrics"}},
+            "foundryTrustedProxy": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/foundry-tp"}},
+            "foundryOidcCookieSecret": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/foundry-cookie"}},
+            "nexusSecretKey": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/nexus-key"}},
+            "nexusBootstrapToken": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/nexus-bootstrap"}},
+            "postgresPassword": {"externalSecret": {"storeName": "aws", "remoteKey": "prod/pg"}}
+        },
+        "environments": k8s_env(protected)
+    }})
+}
+
+#[test]
+fn protected_kubernetes_needs_admin_tls() {
+    let e = errors(k8s_api_mgmt(true));
+    assert!(has(&e, "BST-3030"), "{e:?}");
+    let mut p = k8s_api_mgmt(true);
+    p["spec"]["products"]["edge"]["admin"] = json!({"tls": {"mode": "generated"}});
+    ok(p);
+    // not protected: no TLS requirement
+    ok(k8s_api_mgmt(false));
+}
+
+#[test]
+fn protected_refuses_managed_database_on_kubernetes() {
+    let mut p = k8s_api_mgmt(true);
+    p["spec"]["products"]["edge"]["admin"] = json!({"tls": {"mode": "generated"}});
+    p["spec"]["databases"]["edge"] = json!({"engine": "postgres", "ownership": "managed"});
+    p["spec"]["secrets"]["postgresPassword"] = json!({"generate": {}});
+    let e = errors(p);
+    assert!(has(&e, "BST-3032"), "{e:?}");
+}
+
+#[test]
+fn protected_refuses_generate_on_compose() {
+    let e = errors(json!({"spec": {"environments": [
+        {"name": "prod", "protected": true, "targets": [{"name": "local", "type": "compose"}]}
+    ]}}));
+    assert!(has(&e, "BST-3031"), "{e:?}");
+    ok(
+        json!({"spec": {"secrets": {"edgeAdminJwt": {"env": "JWT"}}, "environments": [
+            {"name": "prod", "protected": true, "targets": [{"name": "local", "type": "compose"}]}
+        ]}}),
+    );
+}
+
+fn cpdp(protected: bool, grpc: &str) -> Value {
+    json!({"spec": {
+        "products": {"edge": {"mode": "cp-dp", "database": "edge", "grpcTls": {"mode": grpc}}},
+        "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
+        "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}},
+        "environments": [{"name": "prod", "protected": protected, "targets": [
+            {"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}},
+            {"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [{"name": "dp1", "address": "10.0.1.1"}]}}
+        ]}]
+    }})
+}
+
+#[test]
+fn cp_dp_rules() {
+    ok(cpdp(true, "generated"));
+    assert!(has(&errors(cpdp(true, "disabled")), "BST-3033"));
+    ok(cpdp(false, "disabled"));
+    // roles coverage
+    let mut p = cpdp(false, "generated");
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [{"name": "dp1", "address": "10.0.1.1"}]}}
+    ]);
+    assert!(has(&errors(p), "BST-3070"));
+    // identical secrets refused
+    let mut p = cpdp(false, "generated");
+    p["spec"]["secrets"]["edgeCpDpJwt"] = json!({"env": "A"});
+    assert!(has(&errors(p), "BST-3046"));
+    // roles need cp-dp mode
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [
+            {"name": "local", "type": "compose", "role": "data-plane"}
+        ]}]}}),
+    );
+    assert!(has(&e, "BST-3071"));
+    // compose cannot run cp-dp
+    let mut p = cpdp(false, "generated");
+    p["spec"]["environments"][0]["targets"] = json!([{"name": "local", "type": "compose"}]);
+    assert!(has(&errors(p), "BST-3064"));
+    // cp-dp vm host without cp/dp group under role all
+    let mut p = cpdp(false, "generated");
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "fleet", "type": "vm", "vm": {"hosts": [{"name": "h1", "address": "10.0.0.1"}]}}
+    ]);
+    assert!(has(&errors(p), "BST-3065"));
+}
+
+#[test]
+fn cp_dp_kubernetes_dp_needs_reachable_cp() {
+    let mut p = cpdp(false, "generated");
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "cp", "type": "kubernetes", "role": "control-plane", "kubernetes": {"context": "a", "namespace": "ferrum"}},
+        {"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}}
+    ]);
+    p["spec"]["profile"] = json!("distributed");
+    assert!(has(&errors(p.clone()), "BST-3072"));
+    p["spec"]["environments"][0]["targets"][1]["kubernetes"]["context"] = json!("a");
+    p["spec"]["environments"][0]["targets"][1]["kubernetes"]["namespace"] = json!("ferrum");
+    // same context+namespace is a release collision
+    assert!(has(&errors(p), "BST-3066"));
+}
+
+#[test]
+fn rollout_waves() {
+    let mut p = cpdp(false, "generated");
+    p["spec"]["environments"][0]["rollout"] = json!({"waves": [["dp"], ["cp"]]});
+    assert!(has(&errors(p.clone()), "BST-3083"));
+    p["spec"]["environments"][0]["rollout"] = json!({"waves": [["cp"], ["dp", "ghost"]]});
+    assert!(has(&errors(p.clone()), "BST-3080"));
+    p["spec"]["environments"][0]["rollout"] = json!({"waves": [["cp"], ["dp", "cp"]]});
+    assert!(has(&errors(p.clone()), "BST-3082"));
+    p["spec"]["environments"][0]["rollout"] = json!({"waves": [["cp"], ["dp"]], "maxParallel": 2});
+    ok(p);
+}
+
+#[test]
+fn promotes_from_must_exist() {
+    let e = errors(json!({"spec": {"environments": [
+        {"name": "dev", "promotesFrom": "staging", "targets": [{"name": "local", "type": "compose"}]}
+    ]}}));
+    assert!(has(&e, "BST-3081"));
+    ok(json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "local", "type": "compose"}]},
+        {"name": "staging", "promotesFrom": "dev", "targets": [{"name": "local", "type": "compose", "compose": {"projectName": "demo-stg"}}]}
+    ]}}));
+}
+
+#[test]
+fn edge_env_reserved_and_secretish_names_refused() {
+    for name in [
+        "FERRUM_MODE",
+        "FERRUM_LOG_LEVEL",
+        "FERRUM_DB_URL",
+        "FERRUM_ADMIN_JWT_SECRET_FILE",
+        "FERRUM_FOO_VAULT",
+        "FERRUM_PLUGIN_SECRET_X",
+        "FERRUM_X_PASSWORD",
+        "FERRUM_API_TOKEN",
+        "FERRUM_SIGNING_KEY",
+        "FERRUM_HMAC_SECRET",
+    ] {
+        let e = errors(json!({"spec": {"products": {"edge": {"env": {name: "x"}}}}}));
+        assert!(has(&e, "BST-3050"), "{name}: {e:?}");
+    }
+    ok(
+        json!({"spec": {"products": {"edge": {"env": {"FERRUM_MAX_HEADER_SIZE_BYTES": "32768", "FERRUM_TLS_KEYLOG": "false"}}}}}),
+    );
+    assert!(edge_env_violation("FERRUM_POOL_MAX_IDLE_PER_HOST").is_none());
+}
+
+#[test]
+fn kubernetes_targets_need_explicit_context_block() {
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [{"name": "k", "type": "kubernetes"}]}]}}),
+    );
+    assert!(has(&e, "BST-3060"));
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [
+            {"name": "k", "type": "compose", "kubernetes": {"context": "c", "namespace": "n"}}
+        ]}]}}),
+    );
+    assert!(has(&e, "BST-3061"));
+}
+
+#[test]
+fn vm_needs_hosts_or_inventory() {
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {}}]}]}}),
+    );
+    assert!(has(&e, "BST-3062"));
+}
+
+#[test]
+fn compose_project_collision() {
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [
+            {"name": "a", "type": "compose"}, {"name": "b", "type": "compose"}
+        ]}]}}),
+    );
+    assert!(has(&e, "BST-3063"));
+}
+
+#[test]
+fn k8s_secret_refs_refused_on_compose() {
+    let e = errors(
+        json!({"spec": {"secrets": {"edgeAdminJwt": {"kubernetes": {"name": "x", "key": "y"}}}}}),
+    );
+    assert!(has(&e, "BST-3041"));
+}
+
+#[test]
+fn k8s_secret_grouping_rules() {
+    // mixing generate and externalSecret in ferrum-foundry-credentials is refused
+    let mut p = k8s_api_mgmt(false);
+    p["spec"]["secrets"]["foundryTrustedProxy"] = json!({"generate": {}});
+    assert!(has(&errors(p), "BST-3043"));
+    // adopting foundry credentials while the admin JWT comes from elsewhere would need a copy
+    let mut p = k8s_api_mgmt(false);
+    p["spec"]["secrets"]["foundryTrustedProxy"] =
+        json!({"kubernetes": {"name": "corp-foundry", "key": "trusted-proxy-secret"}});
+    assert!(has(&errors(p), "BST-3042"));
+    // fully adopted: OK
+    let mut p = k8s_api_mgmt(false);
+    p["spec"]["products"]["foundry"] = json!({"enabled": false});
+    p["spec"]["products"]["nexus"] = json!({"enabled": false});
+    p["spec"]["secrets"]["edgeAdminJwt"] =
+        json!({"kubernetes": {"name": "corp-edge", "key": "jwt"}});
+    ok(p);
+    // managed evaluation postgres needs a readable password
+    let mut p = k8s_api_mgmt(false);
+    p["spec"]["databases"]["edge"] = json!({"engine": "postgres", "ownership": "managed"});
+    assert!(has(&errors(p), "BST-3044"));
+}
+
+#[test]
+fn referenced_database_needs_url() {
+    let e = errors(json!({"spec": {
+        "products": {"edge": {"mode": "database", "database": "edge"}},
+        "databases": {"edge": {"engine": "postgres", "ownership": "referenced"}}
+    }}));
+    assert!(has(&e, "BST-3040"));
+    let e = errors(json!({"spec": {
+        "products": {"edge": {"mode": "database", "database": "edge"}},
+        "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"generate": {}}}}
+    }}));
+    assert!(has(&e, "BST-3047"));
+    let _ = DB_EDGE;
+}
+
+#[test]
+fn diagnostics_carry_pointers_and_hints() {
+    let f = fixture(json!({"spec": {"products": {"edge": {"mode": "database"}}}}));
+    let d = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    let x = d.iter().find(|d| d.code == "BST-3003").unwrap();
+    assert_eq!(x.path.as_deref(), Some("/spec/products/edge/database"));
+    assert_eq!(x.environment.as_deref(), Some("dev"));
+    assert_eq!(x.category, Category::Validation);
+}
+
+#[test]
+fn compose_limits_and_common_infra_variables() {
+    let e = errors(
+        json!({"spec": {"products": {"foundry": {"enabled": true, "authMode": "trusted-proxy"}},
+        "secrets": {"edgeAdminJwt": {"generate": {}}, "foundryTrustedProxy": {"generate": {}}}}}),
+    );
+    assert!(has(&e, "BST-3068"), "{e:?}");
+    let e = errors(
+        json!({"spec": {"environments": [{"name": "dev", "targets": [
+            {"name": "aws", "type": "vm", "region": "eu-west-1",
+             "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
+             "infrastructure": {"provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet",
+                                "variables": {"region": "x", "vpc_id": "vpc-1"}}}
+        ]}]}}),
+    );
+    assert!(has(&e, "BST-3093"), "{e:?}");
+}
+
+#[test]
+fn viewer_jwt_must_differ_from_admin_and_cp_dp_keys() {
+    ok(json!({"spec": {"secrets": {"edgeAdminJwtViewer": {"generate": {}}}}}));
+    ok(
+        json!({"spec": {"secrets": {"edgeAdminJwt": {"env": "A"}, "edgeAdminJwtViewer": {"env": "V"}}}}),
+    );
+    let e = errors(
+        json!({"spec": {"secrets": {"edgeAdminJwt": {"env": "A"}, "edgeAdminJwtViewer": {"env": "A"}}}}),
+    );
+    assert!(has(&e, "BST-3045"), "{e:?}");
+    let e = errors(
+        json!({"spec": {"secrets": {"edgeCpDpJwt": {"env": "C"}, "edgeAdminJwtViewer": {"env": "C"}}}}),
+    );
+    assert!(has(&e, "BST-3045"), "{e:?}");
+    // the viewer env name cannot be smuggled through edge.env
+    let e = errors(
+        json!({"spec": {"products": {"edge": {"env": {"FERRUM_ADMIN_JWT_VIEWER_SECRET": "x"}}}}}),
+    );
+    assert!(!e.is_empty());
+}
+
+#[test]
+fn http3_needs_frontend_tls() {
+    let e = errors(json!({"spec": {"products": {"edge": {"http3": true}}}}));
+    assert!(has(&e, "BST-3013"), "{e:?}");
+    let e = errors(
+        json!({"spec": {"products": {"edge": {"http3": true, "frontendTls": {"mode": "disabled"}}}}}),
+    );
+    assert!(has(&e, "BST-3013"), "{e:?}");
+    ok(
+        json!({"spec": {"products": {"edge": {"http3": true, "frontendTls": {"mode": "generated"}}}}}),
+    );
+}
+
+#[test]
+fn frontend_tls_sources_per_target_type() {
+    // compose: generated or existing with certFile + keyFile; never cert-manager.
+    let e = errors(
+        json!({"spec": {"products": {"edge": {"frontendTls": {"mode": "cert-manager", "issuerRef": {"name": "le"}}}}}}),
+    );
+    assert!(has(&e, "BST-3016"), "{e:?}");
+    let e = errors(
+        json!({"spec": {"products": {"edge": {"frontendTls": {"mode": "existing", "certFile": "tls.crt"}}}}}),
+    );
+    assert!(has(&e, "BST-3016"), "{e:?}");
+    ok(
+        json!({"spec": {"products": {"edge": {"frontendTls": {"mode": "existing", "certFile": "tls.crt", "keyFile": {"file": "tls.key"}}}}}}),
+    );
+    // kubernetes: existing names the kubernetes.io/tls Secret.
+    let k8s = json!([{"name": "dev", "targets": [{"name": "k", "type": "kubernetes", "kubernetes": {"context": "kind-x", "namespace": "ferrum"}}]}]);
+    let e = errors(
+        json!({"spec": {"environments": k8s, "products": {"edge": {"frontendTls": {"mode": "existing"}}}}}),
+    );
+    assert!(has(&e, "BST-3016"), "{e:?}");
+    ok(
+        json!({"spec": {"environments": k8s, "products": {"edge": {"frontendTls": {"mode": "existing", "kubernetesSecret": "edge-tls"}}}}}),
+    );
+    // VM hosts: not rendered, reported.
+    let vm = json!([{"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}]}]);
+    let w = warnings(
+        json!({"spec": {"environments": vm, "products": {"edge": {"frontendTls": {"mode": "generated"}}}}}),
+    );
+    assert!(has(&w, "BST-3017"), "{w:?}");
+}

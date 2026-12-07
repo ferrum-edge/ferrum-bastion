@@ -1,0 +1,20 @@
+{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "environment": "staging",
+  "generated": [
+    "README.md",
+    "infrastructure/blueprints/aws-vm-fleet/backend.tf",
+    "infrastructure/blueprints/aws-vm-fleet/bastion.auto.tfvars.json"
+  ],
+  "generator": {
+    "name": "ferrum-bastion",
+    "version": "0.1.0"
+  },
+  "kind": "RenderManifest",
+  "lockDigest": "<LOCK_DIGEST>",
+  "profile": "gateway",
+  "stack": "shop",
+  "suite": "2026.12.0",
+  "target": "eu-west-1",
+  "targetType": "vm"
+}

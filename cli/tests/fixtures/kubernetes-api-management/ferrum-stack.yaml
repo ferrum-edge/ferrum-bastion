@@ -1,0 +1,73 @@
+# API management on an existing Kubernetes cluster: Edge (database mode, admin API over TLS),
+# Foundry (trusted-proxy auth behind oauth2-proxy) and Nexus (developer portal).
+#
+#   ferrum-bastion lock
+#   ferrum-bastion plan --env staging
+#   ferrum-bastion deploy --env staging
+#   ferrum-bastion deploy --env production --confirm production
+#
+# Bastion never uses the kubeconfig's current context: every target names its context.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: api-management       # edge database mode x2, foundry trusted-proxy x2, nexus x1
+  products:
+    edge:
+      admin:
+        tls: {mode: generated}  # private CA + admin certificate, created as Secrets at deploy
+    foundry:
+      oidc:
+        issuerUrl: https://idp.example.com/
+        clientId: ferrum-foundry
+        redirectUrl: https://foundry.example.com/oauth2/callback
+        emailDomains: [example.com]
+    nexus:
+      publicUrl: https://portal.example.com
+      # Nexus publishes no image. Build it from the catalog-pinned commit and push it:
+      #   ferrum-bastion build nexus --push registry.example.com/ferrum/ferrum-nexus
+      # then paste the printed digest-pinned reference (placeholder digest below).
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  secrets:
+    # The OIDC client secret comes from the operator's environment at deploy time.
+    foundryOidcClientSecret: {env: FOUNDRY_OIDC_CLIENT_SECRET}
+  observability:
+    prometheus: {enabled: true, serviceMonitor: true}
+  environments:
+    - name: staging
+      # Evaluation PostgreSQL in the namespace (profile default: databases managed).
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes:
+            context: staging-eu-west
+            namespace: ferrum
+            serviceType: LoadBalancer
+    - name: production
+      protected: true
+      promotesFrom: staging
+      maintenanceWindow: {days: [tue, thu], start: "06:00", durationMinutes: 120, timezone: UTC}
+      overrides:
+        # Protected environments refuse the evaluation database: reference managed PostgreSQL
+        # whose URLs are synced by external-secrets.
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-db-url}}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/nexus-db-url}}
+      targets:
+        - name: eu-west
+          type: kubernetes
+          kubernetes:
+            context: prod-eu-west
+            namespace: ferrum
+            createNamespace: false
+            serviceType: LoadBalancer

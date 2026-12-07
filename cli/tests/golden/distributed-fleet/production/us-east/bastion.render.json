@@ -1,0 +1,23 @@
+{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "environment": "production",
+  "generated": [
+    "README.md",
+    "deploy.sh",
+    "manifests/external-secrets.yaml",
+    "manifests/namespace.yaml",
+    "values/ferrum-cp.yaml",
+    "values/ferrum-dp.yaml"
+  ],
+  "generator": {
+    "name": "ferrum-bastion",
+    "version": "0.1.0"
+  },
+  "kind": "RenderManifest",
+  "lockDigest": "<LOCK_DIGEST>",
+  "profile": "distributed",
+  "stack": "global-edge",
+  "suite": "2026.12.0",
+  "target": "us-east",
+  "targetType": "kubernetes"
+}

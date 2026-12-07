@@ -191,6 +191,12 @@ charts; names are fixed per release:
 With `externalSecret` refs the CLI renders `ExternalSecret` objects (external-secrets.io/v1)
 targeting the same Secret names instead of creating Secrets itself.
 
+Clarification (CLI): the upstream chart mounts the whole `tls.dpGrpc` Secret into data-plane pods,
+so mounting `ferrum-cp-grpc-tls` there would also hand every data plane the control plane's
+private key. With generated gRPC TLS the CLI therefore creates a second Secret
+`ferrum-cp-grpc-ca` (key `ca.crt` only, copied from `ferrum-cp-grpc-tls`) and points `ferrum-dp`
+at it; `ferrum-cp` mounts `ferrum-cp-grpc-tls` as listed above.
+
 ## 4. VM target (`ansible/`)
 
 Bundle files: `ansible/playbooks/`, `ansible/roles/`, `ansible/ansible.cfg`.

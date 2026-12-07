@@ -1,0 +1,19 @@
+{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "environment": "dev",
+  "generated": [
+    "README.md",
+    "bastion.env"
+  ],
+  "generator": {
+    "name": "ferrum-bastion",
+    "version": "0.1.0"
+  },
+  "kind": "RenderManifest",
+  "lockDigest": "<LOCK_DIGEST>",
+  "profile": "local",
+  "stack": "demo",
+  "suite": "2026.12.0",
+  "target": "local",
+  "targetType": "compose"
+}
