@@ -22,9 +22,10 @@ usually followed by a `hint:`. Warnings (`warning[BST-xxxx]`) never change the e
 | 1 | runtime or tool failure | BST-5001, BST-5002, BST-6004, BST-7001 |
 | 2 | usage or validation error | BST-1xxx, BST-3xxx, BST-6103 |
 | 3 | compatibility error: catalog, suite, lockfile missing or stale | BST-2xxx, BST-4001 |
-| 4 | partial failure: some targets succeeded, some failed | |
-| 5 | safety policy refused or approval required | BST-5101 to BST-5106, BST-5201, BST-5202, BST-4003 |
+| 4 | partial failure: some targets succeeded, some failed; or not verified: no check of a target passed and at least one was skipped | |
+| 5 | safety policy refused or approval required | BST-5101 to BST-5106, BST-5201 to BST-5203, BST-4003 |
 | 6 | missing dependency: a tool, a secret-store CLI, a Nexus image, or a bundle not embedded in this build | BST-6000, BST-6001, BST-6100, BST-6120, BST-4011 |
+| 130 | interrupted twice: the running tool was killed without waiting (a single interrupt exits 1, BST-6005) | |
 
 The ranges are a guide, not a rule: the exit code printed by the command is what counts.
 
@@ -39,9 +40,10 @@ Three switches help with any failure:
 
 ### `--env <environment> is required for this command` (BST-1020, exit 2)
 
-`render`, `plan`, `provision`, `deploy`, `apply`, `status`, `verify`, `diff`, `drift`, `destroy`
-and `history` act on one environment. Pass `--env <name>` (or `-e <name>`). An environment the
-stack does not declare fails with BST-1010 (`environment '<name>' is not defined in ...`).
+`render`, `plan`, `provision`, `deploy`, `apply`, `status`, `verify`, `diff`, `drift` and
+`destroy` act on one environment. Pass `--env <name>` (or `-e <name>`). `history` does not need
+it: without `--env` it lists the runs of every environment. An environment the stack does not
+declare fails with BST-1010 (`environment '<name>' is not defined in ...`).
 
 ### A schema error such as `"context" is a required property` (BST-1001, exit 2)
 
@@ -176,8 +178,10 @@ targets (BST-6120). Rebuild from a full checkout.
 
 ### `render` refuses a directory (BST-4101, exit 2)
 
-`render --out <dir>` writes only into a missing or empty directory, or one it rendered before
-(it contains `bastion.render.json`). Pick another directory or empty that one yourself.
+`render` writes each target to `<out>/<stack>/<env>/<target>/` (`--out` defaults to `rendered/`
+next to the stack file). The check applies to that target directory, not to `--out` itself: it
+must be missing or empty, or one Bastion rendered before (it contains `bastion.render.json`). Pick
+another `--out`, or empty that target directory yourself.
 
 ## Docker Compose on macOS
 
@@ -219,8 +223,9 @@ record behind, the next run prints `recovered the deployment lock left by run ..
 Kubernetes targets also take a `coordination.k8s.io` Lease in the target namespace, so two
 machines cannot deploy or destroy the same environment at once. `deploy` and `destroy` renew it
 before every step and stop if another run has taken it (`Lease ... lost`). Each run deletes its
-Lease when it finishes, whether it succeeded, failed or was interrupted with Ctrl-C. A Lease is
-left behind only when the process was killed (for example with SIGKILL).
+Lease when it finishes, whether it succeeded, failed or was interrupted once with Ctrl-C. A Lease
+is left behind when the process was killed (for example with SIGKILL) and after a second Ctrl-C,
+which kills the running tool and exits with status 130 at once.
 
 - If another deployment is running, wait for it.
 - A Lease counts as held until its `leaseDurationSeconds` have passed since it was last renewed:
@@ -280,12 +285,12 @@ Slow image pulls or a slow cluster can exceed it. Raise it with `--timeout <seco
 ### `verification failed` (BST-7001) or `nothing has been deployed` (BST-7002), exit 1
 
 `verify` runs the product health checks (Compose health status, `ferrum-edge health` inside an
-Edge pod, Foundry `/api/health/ready`, Nexus `/api/health`, `helm status`, or the Ansible verify
-playbook). The message lists the checks that failed. A check that cannot run from your machine is
-reported as `skipped` with a reason; it neither passes nor fails verification. When no check
-passed and at least one was skipped (for example every endpoint of a fleet behind an internal load
-balancer), the target is reported as not verified (`skipped`), and `verify` and `deploy` exit 4.
-Run `verify` from a machine that can reach the endpoints.
+Edge pod, Foundry `/api/health/ready`, Nexus `/api/health`, `helm status` of `ferrum-postgres`,
+or the Ansible verify playbook). The message lists the checks that failed. A check that cannot
+run from your machine is reported as `skipped` with a reason; it neither passes nor fails
+verification. When no check passed and at least one was skipped (for example every endpoint of a
+fleet behind an internal load balancer), the target is reported as not verified (`skipped`), and
+`verify` and `deploy` exit 4. Run `verify` from a machine that can reach the endpoints.
 
 BST-7002 means the state directory holds no deployment of this stack and environment. `verify`
 and `drift` compare with the last deployment recorded there, as do `status`, `diff` and
@@ -313,6 +318,22 @@ deleting the namespace would delete them.
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
 
+## Destroy
+
+### `<target> has managed infrastructure: ... destroy needs --delete-data` (BST-5203, exit 5)
+
+```text
+error[BST-5203]: eu-west-1 has managed infrastructure: destroying it removes the whole blueprint, including any database and disks it holds, so destroy needs --delete-data; nothing was removed
+  hint: pass --delete-data to destroy the blueprint, or --target to destroy only other targets
+```
+
+`destroy` removes managed infrastructure (`infrastructure.ownership: managed`) with
+`tofu plan -destroy` and `apply`, which take the whole blueprint: any database, disks and load
+balancer it created go with it. There is no variant that keeps the data, so `destroy` refuses
+before it asks for confirmation or removes anything, in any environment. Pass `--delete-data` to
+destroy the blueprint, or `--target <name>` to destroy only targets without managed
+infrastructure. Infrastructure with `ownership: existing` is never touched.
+
 ## Protected environments (exit 5)
 
 | Code | Refusal | What to do |
@@ -321,7 +342,7 @@ release names would collide.
 | BST-5102 | outside the maintenance window | wait for the window, or pass `--ignore-maintenance-window` |
 | BST-5103 | promotion: the source environment has no successful deployment with this lock | deploy the same lock to the `promotesFrom` environment first, from the same state directory |
 | BST-4003 | `--update-lock` | run `ferrum-bastion lock` and commit the change |
-| BST-5104 | infrastructure apply needs confirmation | pass `--confirm <env>` |
+| BST-5104 | infrastructure apply needs confirmation (outside protected environments, after the plan; a protected environment asks before the plan, BST-5101) | review the plan, then pass `--yes` (or `--confirm <env>`) |
 | BST-5105 | the saved infrastructure plan destroys or replaces resources | review the plan, then confirm interactively or pass `--allow-destroy` (current source) |
 | BST-5106 | experimental components | pass `--allow-experimental` (current source) |
 | BST-5201, BST-5202 | `destroy` | pass `--confirm <env>` and, for protected environments, `--allow-protected` |

@@ -134,8 +134,13 @@ Tools and libraries are integrated, not deployed. Follow `integrations/anvil/`,
 - the integration under `integrations/<product>/`, consuming the official release artifact by
   sha256;
 - if the CLI or an integration calls the tool, its minimum version under `spec.tools` in
-  `catalog/dependencies.yaml` (as `anvil` and `ferrum-migrate` are), so `doctor` can check it;
-- a test under `tests/integration/<product>/run.sh` that writes a `RESULTS.md` with what it ran.
+  `catalog/dependencies.yaml` (as `anvil` and `ferrum-migrate` are). `doctor` checks only the
+  tools hard-coded in `cmd_doctor` ([`cli/src/app.rs`](../../cli/src/app.rs)) and uses a catalog
+  minimum only for those: `anvil` is in that list, `ferrum-migrate` is not. For `doctor` to check
+  a new tool, add it to `cmd_doctor` too;
+- a test under `tests/integration/<product>/run.sh`, and a `RESULTS.md` next to it recording a
+  real run. The existing scripts print their checks or write them under `.work/`; their
+  `RESULTS.md` files are written by hand from that output.
 
 ### 3. A product that is deployed
 

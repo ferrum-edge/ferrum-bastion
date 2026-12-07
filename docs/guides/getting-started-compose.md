@@ -9,8 +9,10 @@ Its last recorded results are in [`tests/e2e/cli/RESULTS.md`](../../tests/e2e/cl
 Compose target's qualification status is listed in
 [`docs/matrices/providers.md`](../matrices/providers.md).
 
-This is an evaluation setup. Foundry runs with static token authentication and plaintext admin HTTP
-on the private Compose network, which Bastion refuses in protected environments (BST-3011).
+This is an evaluation setup. Foundry runs with static token authentication, which Bastion refuses
+in protected environments (BST-3011), and talks to the Edge admin API over plaintext HTTP on the
+private Compose network: the Compose bundle does not apply `products.edge.admin.tls` (warning
+BST-3097).
 
 ## Requirements
 
@@ -314,8 +316,10 @@ ferrum-bastion destroy --env dev --confirm dev --delete-data   # also the volume
 
 - Without `--confirm dev`, an interactive terminal asks you to type the environment name. A
   non-interactive run (no terminal, or `CI` set) refuses with BST-5202, exit 5, and removes nothing.
-- `destroy` only removes resources labelled `com.ferrumedge.bastion.ownership=managed` for this
-  stack and environment.
+- `destroy` runs `docker compose --project-name demo_dev down --remove-orphans` (with
+  `--delete-data`, also `--volumes`) for the Bastion project `<stack>_<env>` (or
+  `compose.projectName`). Compose removes what belongs to that project name; Bastion does not check
+  its own labels there, so keep other containers out of the project.
 - The CLI e2e (scenario 5) checked that `--delete-data` leaves no container, volume or network of
   the project behind.
 - `.bastion/secrets/demo/dev/` stays. If you kept the volumes, keep the secret store as well: the

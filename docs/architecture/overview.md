@@ -111,7 +111,7 @@ Bastion keeps no server-side state. Customer-owned state:
 | State | Location |
 |---|---|
 | Desired state | `ferrum-stack.yaml`, `ferrum-stack.lock` (commit both) |
-| Generated local secrets (evaluation) | `.bastion/secrets/` (0700/0600, git-ignored) |
+| Generated secret values (`generate`) | `.bastion/secrets/` (0700/0600; add `.bastion/` to your `.gitignore`) |
 | Deployment history, runs, locks, summaries | `.bastion/` |
 | Infrastructure state | the customer's Terraform/OpenTofu backend |
 | Application state | product databases (Edge, Nexus) |

@@ -6,10 +6,12 @@
 ## Decision
 - A secret is a `secretRef` with exactly one source: `generate`, `env`, `file`, `kubernetes`,
   `externalSecret`, `aws`, `azure`, `gcp`, `vault`, `sops`.
-- `generate` creates a random value once, in the target's secret store: a local store
-  (`.bastion/secrets/<stack>/<env>/`, directory 0700, files 0600, git-ignored) for compose/vm, or a
-  Kubernetes Secret created only if absent. Protected environments refuse `generate` for
-  compose/vm targets.
+- `generate` creates a random value once and keeps it in a local store
+  (`.bastion/secrets/<stack>/<env>/generated.env`, directory 0700, file 0600) so later deployments
+  reuse it, for every target type; on Kubernetes the value is also written to a Kubernetes Secret.
+  Generated Kubernetes TLS material (admin, frontend and control-plane certificates) stays in the
+  cluster only. The CLI writes no `.gitignore`: add `.bastion/` to the repository's. Protected
+  environments refuse `generate` for compose/vm targets.
 - Values are resolved only at deploy time and handed to native tools through the secret store,
   child-process environment, or Kubernetes Secrets - never through command-line arguments, never
   into `rendered/`, the lockfile, plan output, logs or deployment summaries.

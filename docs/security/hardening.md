@@ -16,10 +16,12 @@ sends no telemetry, so that machine is the only place it acts from.
 - Run a binary built from a reviewed commit of this repository. The catalog and bundles are embedded
   in the binary, so the binary decides which artifacts are deployable.
 - Treat the state directory (`.bastion/` by default, `--state-dir`) as sensitive. It holds run
-  history, deployed renders and, for Compose and VM targets, generated secret values in
-  `.bastion/secrets/<stack>/<env>/` (directory 0700, files 0600, git-ignored). Prefer an external
-  secret source (`env`, `file`, `vault`, `sops`, a cloud secret manager) so nothing important lives
-  there; protected environments already refuse `generate` for Compose and VM targets.
+  history, deployed renders and secret values in `.bastion/secrets/<stack>/<env>/` (directory
+  0700, files 0600): every `generate` value, Kubernetes targets included, and on Compose the env
+  files and generated TLS. The CLI writes no `.gitignore`; add `.bastion/` to your
+  repository's. Prefer an external secret source (`env`, `file`, `vault`, `sops`, a cloud secret
+  manager) so nothing important lives there; protected environments already refuse `generate` for
+  Compose and VM targets.
 - In CI, use the platform's secret store or OIDC for cloud and secret-store credentials. The
   templates under `pipelines/` run `plan` without cloud identity and never echo credentials; give the
   deploying job a protected CI environment with required reviewers.
@@ -29,6 +31,8 @@ sends no telemetry, so that machine is the only place it acts from.
 - Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops a run cleanly: the running tool receives one
   SIGINT, no further step starts, and the Kubernetes Lease is released (BST-6005). Prefer that to
   killing Bastion with SIGKILL, which leaves the tool running and the Lease held until it expires.
+  A second interrupt kills the tool without waiting and exits 130; the Lease then also stays until
+  it expires.
 - Tools run without a terminal and cannot prompt. Put SSH host keys in `known_hosts` and make
   credentials available non-interactively before a run; Bastion never disables host key checking,
   so an unknown host fails at once (`BatchMode=yes`).

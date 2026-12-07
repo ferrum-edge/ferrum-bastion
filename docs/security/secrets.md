@@ -30,8 +30,8 @@ every secret value. On Kubernetes they also check that no Secret carries a
 
 | Target | Delivery | At rest |
 |---|---|---|
-| Compose | Environment files referenced by the bundle (`edge.env`, `postgres.env` and others; the generated README lists the keys). | `.bastion/secrets/<stack>/<env>/`: directory 0700, files 0600, git-ignored. Values are also in the containers' environment. |
-| Kubernetes | Kubernetes Secrets, applied from standard input with server-side apply (no `last-applied` annotation). A `managed` Secret is created by Bastion; an `adopted` one is an existing Secret you name; an `external` one is materialized by the External Secrets Operator. | etcd. Enable encryption at rest in your cluster. |
+| Compose | Environment files referenced by the bundle (`edge.env`, `postgres.env` and others; the generated README lists the keys). | `.bastion/secrets/<stack>/<env>/`: directory 0700, files 0600. The CLI writes no `.gitignore`: add `.bastion/` to your repository's. Values are also in the containers' environment. |
+| Kubernetes | Kubernetes Secrets, applied from standard input with server-side apply (no `last-applied` annotation). A `managed` Secret is created by Bastion; an `adopted` one is an existing Secret you name; an `external` one is materialized by the External Secrets Operator. | etcd. Enable encryption at rest in your cluster. `generate` values are also kept in `.bastion/secrets/<stack>/<env>/generated.env` (below). |
 | VM (Ansible) | `BASTION_SECRET_*` variables in the `ansible-playbook` process environment. The role writes them to `<config dir>/<product>.secrets.env` (owner root, group of the service, mode 0640, `no_log`). | The host's disk. |
 | VM fleet from a blueprint | AWS and Google Cloud: Edge-native references (`*_AWS`, `*_GCP`) that Edge resolves at startup with the instance identity, so the instances get references, never values. Azure: Edge 1.0.1's `_AZURE` accepts only a service principal, so a boot-time helper reads Key Vault with the VM's managed identity and hands Edge `_FILE` settings (`docs/providers/azure.md`). | The provider's secret service; on Azure also files on the instance. |
 | Terraform/OpenTofu | Blueprints use provider-managed secrets (for example the RDS-managed master password) and write references, not values. | Your state backend. It must be encrypted, because providers can still record sensitive attributes. |
@@ -42,9 +42,10 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
 
 ## Generated values
 
-- `generate` creates a random value once and keeps it. Compose and VM values go to the local store
-  above; on Kubernetes, the Secret is created only if it does not exist. A later deploy never
-  rotates it.
+- `generate` creates a random value once and keeps it in the local store,
+  `.bastion/secrets/<stack>/<env>/generated.env` (directory 0700, file 0600), for every target
+  type, Kubernetes included, so later deploys reuse it. On Kubernetes the Secret is also created
+  only if it does not exist. A later deploy never rotates it.
 - Generated TLS for Kubernetes (`frontendTls`/`admin.tls` `mode: generated`) is issued by the CLI. The
   Secret holds `ca.crt`, `tls.crt` and `tls.key`. The CA private key is discarded right after
   issuance; nothing is written under `.bastion/`. Use `existing` or `cert-manager` for certificates
@@ -58,7 +59,8 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
   targets are for evaluation and single hosts.
 - **Kubernetes**: anyone allowed to `get` Secrets in the namespace can read them. Restrict that RBAC
   and enable etcd encryption.
-- **The machine running the CLI** holds generated Compose and VM values in `.bastion/secrets/`.
+- **The machine running the CLI** holds every generated value (Kubernetes targets included,
+  generated Kubernetes TLS excepted) and the Compose env files in `.bastion/secrets/`.
   Back up that directory as securely as the secrets themselves, or use an external store
   (`env`, `file`, `vault`, `sops` or a cloud secret manager) so nothing important lives there.
 - **CI**: pass store credentials through the CI platform's secret mechanism or OIDC. The pipeline

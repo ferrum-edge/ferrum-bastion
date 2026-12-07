@@ -42,23 +42,26 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
   call no cloud or cluster API.
 - `deploy` never runs `tofu`/`terraform`. Infrastructure steps run only in `provision` and `apply`.
 - `provision` (and the first half of `apply`) runs `tofu init` and `tofu plan -out=bastion.tfplan`,
-  prints a summary of the plan (with a warning when the plan destroys resources), and then stops
-  for confirmation:
-  - interactively, you type the environment name;
-  - non-interactively, you pass `--yes` (non-protected environments only) or `--confirm <env>`;
-  - in a protected environment only `--confirm <env>` or the typed name is accepted, never `--yes`;
-  - in a protected environment, a saved plan that destroys or replaces resources (or whose summary
-    cannot be read) needs a second confirmation: the typed name again, or `--allow-destroy`
-    (BST-5105, exit 5);
-  - otherwise the run stops with BST-5104 (exit 5) before anything is applied.
+  prints a summary of the plan (with a warning when the plan destroys resources), and applies it
+  only after confirmation:
+  - outside protected environments the confirmation comes after the plan: you type the
+    environment name interactively, or pass `--yes` or `--confirm <env>`; otherwise the run stops
+    with BST-5104 (exit 5) before anything is applied;
+  - in a protected environment the confirmation comes first, before `tofu init` and `tofu plan`:
+    `--confirm <env>` or the typed name, never `--yes` (BST-5101, exit 5). After the plan the run
+    stops again only for a saved plan that destroys or replaces resources, or whose summary cannot
+    be read: it then needs the typed name again, or `--allow-destroy` (BST-5105, exit 5).
 - A protected environment refuses experimental components (an experimental profile, target type,
   or infrastructure provider being applied) unless `--allow-experimental` is given (BST-5106,
   exit 5). Every cloud provider is `experimental` today.
 - After confirmation the CLI applies exactly the saved plan file (`tofu apply bastion.tfplan`),
   not a fresh plan.
 - `destroy` runs `tofu plan -destroy` and applies it only after `--confirm <env>` (and
-  `--allow-protected` for protected environments). Targets with `ownership: existing` render no
-  infrastructure and are never touched.
+  `--allow-protected` for protected environments). That removes the target's whole blueprint,
+  including any database, disks and load balancer; there is no variant that keeps data. So a
+  target with managed infrastructure also needs `--delete-data`: without it, `destroy` refuses
+  before any prompt or removal (BST-5203, exit 5). Use `--target` to destroy only other targets.
+  Targets with `ownership: existing` render no infrastructure and are never touched.
 - Blueprints are brownfield first: pass the IDs of networks, databases and DNS zones you already
   have and they are looked up, not created or modified. Everything a blueprint creates is tagged
   `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.
@@ -176,8 +179,13 @@ ferrum-bastion lock
 ferrum-bastion plan --env staging        # local only: shows infra-init, infra-plan, infra-apply, verify
 ferrum-bastion provision --env staging   # tofu init + plan, summary, confirmation, apply of the saved plan
 ferrum-bastion verify --env staging      # checks the blueprint's gateway_endpoints output
-ferrum-bastion destroy --env staging --confirm staging
+ferrum-bastion destroy --env staging --confirm staging --delete-data   # the whole blueprint
 ```
+
+`examples/aws-vm-fleet` sets `lb_internal: true` (an internal NLB, also the blueprint's
+default). From outside that network, `verify` reports every endpoint `skipped`: a target in which
+no check passed and at least one was skipped is not verified, never `ok`, and `verify` exits 4.
+Verify from inside the network.
 
 `apply --env <env>` is `provision` followed by `deploy` (and its verification) in one run, with the
 same confirmation before anything is applied.
@@ -196,8 +204,10 @@ rendered/<stack>/<env>/<target>/
 Every `tofu` call runs with `-input=false`, `TF_IN_AUTOMATION=1` and the `default` workspace, in
 that working directory. Cloud credentials come from your normal provider configuration (AWS
 profile or SSO, Azure CLI login or `ARM_*`, Application Default Credentials); Bastion never stores
-them. The blueprint outputs Bastion reads are `gateway_endpoints`, `database_url_secret_ref` (a
-reference, never a value) and `ansible_inventory`.
+them. `provision` saves the blueprint outputs (`tofu output -json`, sensitive values left out) and
+`status` shows them as they are, but the only output the CLI uses is `gateway_endpoints` (for
+`verify`, Anvil acceptance and the proxy URL). Outputs such as `database_url_secret_ref` and
+`ansible_inventory` are for you; Bastion does not read them.
 
 Some blueprint READMEs state their own minimum tool version (for example `azure-vmss-fleet`:
 OpenTofu or Terraform 1.11 or later), which can be newer than the catalog minimum that `doctor`

@@ -58,9 +58,10 @@ Follow the existing providers (`terraform/modules/aws/`, `terraform/blueprints/a
   stack's `infrastructure.variables` may not set them (BST-3093).
 - Every resource a blueprint creates carries the labels `managed-by = ferrum-bastion`,
   `bastion-stack` and `bastion-environment`, and the caller cannot override them.
-- Blueprints emit the outputs the CLI reads, where they apply: `gateway_endpoints` (a list of
+- Blueprints emit the outputs every existing blueprint has: `gateway_endpoints` (a list of
   `{name, address, port, protocol}`), `database_url_secret_ref` (a provider-native reference,
-  never the value) and `ansible_inventory` (group to host list, for VM fleets).
+  never the value) and `ansible_inventory` (group to host list, for VM fleets). The CLI uses only
+  `gateway_endpoints` (`verify` probes every entry); the other two are for the operator.
 - Look up what the customer already has (networks, databases, DNS zones) by ID instead of
   creating it. Never create the state backend; `backend.tf` only points at the one the stack
   declares.
@@ -90,10 +91,13 @@ fleet. Add its Edge mode variable to `EDGE_MODE_VARIABLES` in
   `tests/terraform/aws/`. Add the script to the `test-terraform` target in the
   [`Makefile`](../../Makefile). The existing scripts run `tofu fmt`, `tofu validate`, mocked
   `tofu test`, checkov and trivy.
-- `make lint` runs `tofu validate` on every directory with `.tf` files tracked by git.
+- `make lint` checks OpenTofu code only under `terraform/`: `tofu fmt -check` on the tree, and
+  `tofu validate` on every directory there with `.tf` files tracked by git (`git add` new ones
+  first).
 - Add an example stack under `examples/` only if it is meant to be used. If you do, copy its
-  `ferrum-stack.yaml` byte for byte to `cli/tests/fixtures/<name>/` (the test
-  `fixtures_match_examples` compares them) and add golden files under `cli/tests/golden/`
+  `ferrum-stack.yaml` byte for byte to `cli/tests/fixtures/<name>/`, add `<name>` to the
+  hard-coded list in the test `fixtures_match_examples` (`cli/tests/cli.rs`), which compares only
+  the examples it names, and add golden files under `cli/tests/golden/`
   (`BASTION_UPDATE_GOLDEN=1 cargo test --test golden`).
 - Write a manual, opt-in procedure for a first real run, like
   [`tests/terraform/aws/REAL_CLOUD.md`](../../tests/terraform/aws/REAL_CLOUD.md): an isolated
@@ -167,6 +171,8 @@ Statuses move only with evidence, and the pull request that moves one includes i
 | `partial` | `qualified` | the full lifecycle (provision where applicable, deploy, verify, upgrade, rollback, destroy) exercised end to end, by a CI job or a dated record under `docs/qualification/` |
 
 The record format is in [qualification](../architecture/qualification.md#recording-evidence).
-Nothing can be `qualified` today, because `upgrade` and `rollback` are not implemented.
+Nothing is `qualified` yet: upgrade and rollback are procedures on the stack file, not commands
+(ADR-0011), and the catalog holds a single suite release, so no upgrade between real releases can
+be exercised.
 Downgrades need no evidence; make them as soon as a path is known to be broken. Update
 `docs/STATUS.md` in the same change.

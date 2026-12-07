@@ -35,18 +35,18 @@ ferrum-bastion deploy --env dev
 | `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, catalog digest, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale |
 | `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
 | `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves |
-| `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, `apply` of that saved plan; outputs saved for deploy/verify |
+| `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
 | `deploy --env E` | per target, in waves: secrets, database, Edge, Foundry, Nexus, verify (see below) |
 | `apply --env E [--yes] [--allow-destroy]` | `provision` then `deploy` |
 | `status --env E [--summary]` | live state of what was deployed (`compose ps`, `helm list`; VM hosts are listed, not queried) |
 | `verify --env E [--allow-load-test]` | health checks of a deployed environment (blueprint fleets: every `gateway_endpoints` entry is probed from this machine); Anvil acceptance when the profile asks for it (Compose and VM targets; reported `skipped` on Kubernetes, where this machine has no route to the in-cluster proxy). A target in which no check passed and at least one was skipped is not verified: status `skipped`, `ok: false`, exit 4 |
 | `diff --env E` | unified diff between a fresh render and the last deployed render |
 | `drift --env E [--fail-on-drift]` | live state against the last deployment, read-only (compose images/services; per Helm release the live values and the release's Deployments/StatefulSets: missing workloads, `spec.replicas`, container images; `tofu plan -detailed-exitcode`); VM hosts are reported `not-checked`. `--fail-on-drift` exits 1 on any `drifted` item and also on any `not-checked` one (fail closed: what could not be read, for example workloads RBAC does not let this machine list, may have drifted), naming them |
-| `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner, managed databases) only with `--delete-data` (see Safety rules) |
+| `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
 | `doctor` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses) |
 | `inventory` | environments, targets, waves |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog |
-| `history --env E [--limit N]` | finished runs |
+| `history [--env E] [--limit N]` | finished runs (of every environment without `--env`) |
 | `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
@@ -84,7 +84,7 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   contract order (`ferrum-postgres`, `ferrum-edge` or `ferrum-cp`/`ferrum-dp`, `ferrum-foundry`,
   `ferrum-nexus`). A same-named release without those labels is refused (BST-5302: adopting
   existing releases is not implemented). Verify runs inside the pods (`ferrum-edge health`,
-  Foundry `/api/health/ready`, Nexus `/api/health`) plus `helm status`.
+  Foundry `/api/health/ready`, Nexus `/api/health`) plus `helm status` of `ferrum-postgres`.
 - **vm**: `ansible-playbook -i inventory.yml --ssh-extra-args='-o BatchMode=yes' playbooks/site.yml`
   (see "Tools never prompt"); secrets reach Ansible only as
   `BASTION_SECRET_<NAME>` variables in its environment; verify runs `playbooks/verify.yml`.
@@ -117,12 +117,13 @@ network, or resume the run there.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | runtime or tool failure |
+| 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003) and a single interrupt (BST-6005) |
 | 2 | usage or validation error |
 | 3 | compatibility error (catalog, suite, lockfile missing or stale) |
-| 4 | partial failure (some targets succeeded, some failed), or nothing failed but a target could not be verified from this machine (its verify step `skipped`) |
-| 5 | safety policy refused or approval required (protected environment, maintenance window, promotion, destructive confirmation, deployment lock held) |
+| 4 | partial failure (some targets succeeded, some failed), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
+| 5 | safety policy refused or approval required (protected environment, maintenance window, promotion, destructive confirmation) |
 | 6 | missing dependency (docker, helm, kubectl, ansible-playbook, tofu, a secret-store CLI, or a bundle not embedded in this build) |
+| 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005) |
 
 ## JSON output
 
@@ -208,7 +209,7 @@ hits a Conflict stops the run before its next change (BST-5002, "Lease lost"). I
 the end only when a fresh read shows this run still holds it. That release runs whenever the
 Lease step was attempted (a `kubectl create` that timed out or was interrupted may still have
 succeeded), also after an interrupt (with a 30 s timeout), so an interrupted deployment does not
-block the next one. A namespace that does not exist has nothing to lock or destroy: destroy
+block the next one. A second interrupt exits 130 at once and leaves the Lease until it expires. A namespace that does not exist has nothing to lock or destroy: destroy
 reports it `skipped`.
 
 ## Tools never prompt
@@ -229,7 +230,17 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
 
 - Destructive operations act only on `managed` resources and need `--confirm <env>` (or an
   interactive confirmation); protected environments also need `--allow-protected` (BST-5201,
-  BST-5202). Compose volumes, PVCs and managed databases go only with `--delete-data`.
+  BST-5202). Compose volumes and PVCs go only with `--delete-data`.
+- Compose destroy runs `docker compose --project-name <project> down --remove-orphans` (plus
+  `--volumes` with `--delete-data`) for the Bastion project (`<stack>_<env>`, or
+  `compose.projectName`). Compose selects what to remove by project name; Bastion does not check
+  its own labels there.
+- Managed infrastructure (`infrastructure.ownership: managed`) is not gated per database:
+  `tofu plan -destroy` and `apply` remove the target's whole blueprint, including any database,
+  disks and load balancer, and there is no variant that keeps data. So when a selected target has
+  managed infrastructure and `--delete-data` is not given, destroy refuses before any prompt or
+  removal (BST-5203, exit 5). Pass `--delete-data` to destroy the blueprint, or `--target` to
+  destroy only other targets.
 - Kubernetes ownership: Helm releases carry the labels `bastion.ferrumedge.com/stack`,
   `/environment` and `/ownership=managed` (`helm upgrade --labels`). Destroy first takes the
   coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
@@ -293,6 +304,7 @@ Rules worth knowing:
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
+| BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 | a namespace, Helm release, Secret or the Edge resources ConfigMap (`ferrum-edge-resources`) of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it) |

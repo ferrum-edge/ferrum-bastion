@@ -106,7 +106,9 @@ How they are written:
 - **Values pass through stdin only.** Secret manifests go to `kubectl ... -f -`; values are never
   on a command line and never in `rendered/`, the lockfile, plans or history.
 - **Generated-only Secrets** (every key from `generate`, and generated TLS) are created with
-  `kubectl create -f -` only if they do not exist, and never overwritten. Their values live only in
+  `kubectl create -f -` only if they do not exist, and never overwritten. Every `generate` value is
+  also kept in `.bastion/secrets/<stack>/<env>/generated.env` (directory 0700, file 0600) so later
+  deploys reuse it. Generated TLS (the admin, frontend and cp-dp gRPC certificates) lives only in
   the cluster.
 - **Other Secrets** (values from `env`, `file`, `aws`, `azure`, `gcp`, `vault` or `sops`
   references) are written with
@@ -160,8 +162,8 @@ The plan for `staging` has these steps, in order:
 4. `helm upgrade --install --wait --timeout` for `ferrum-postgres`, `ferrum-edge`,
    `ferrum-foundry`, `ferrum-nexus` in that order. A release of the same name that Bastion did not
    install is refused (BST-5302);
-5. `verify`: `ferrum-edge health` inside an Edge pod, Foundry `/api/health/ready`, Nexus
-   `/api/health`, and `helm status` of every release.
+5. `verify`: health requests inside the pods (`ferrum-edge health` in an Edge pod, Foundry
+   `/api/health/ready`, Nexus `/api/health`), and `helm status` of the `ferrum-postgres` release.
 
 `render` warns BST-4107: the Edge NetworkPolicy admits the admin port only from Foundry,
 Nexus and data-plane pods. If Prometheus scrapes from another namespace, add it to
@@ -308,7 +310,7 @@ Examples:
 
 - [`gitops/argocd`](../../gitops/argocd/): an `AppProject`, an `Application` for `ferrum-edge`,
   and `ApplicationSet`s for the three releases and for the plain manifests. **Production is synced
-  manually**: the production Application has no `automated` block, and the ApplicationSet enables
+  manually**: the production Application has no `automated` block, and both ApplicationSets enable
   automated sync only for environments other than `prod`. The manifests ApplicationSet never
   prunes.
 - [`gitops/flux`](../../gitops/flux/): a `GitRepository` whose production ref is a release branch

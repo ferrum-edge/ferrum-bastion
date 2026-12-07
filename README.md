@@ -186,7 +186,7 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 | `verify` | Health-checks a deployed environment |
 | `diff` | Compares a fresh render with what was last deployed |
 | `drift` | Compares live state with the last deployment; reports only, never repairs |
-| `destroy` | Removes managed resources only, after confirmation; data only with `--delete-data` |
+| `destroy` | Removes managed resources only, after confirmation; data only with `--delete-data`. Managed infrastructure goes as a whole blueprint, so it needs `--delete-data` too |
 | `doctor` | Checks local tools against the catalog minimums |
 | `inventory` | Lists environments, targets and rollout waves |
 | `catalog` | Shows the embedded catalog |
@@ -214,9 +214,10 @@ Exit codes:
 | 1 | runtime or tool failure |
 | 2 | usage or validation error |
 | 3 | compatibility error (catalog, suite, lockfile missing or stale) |
-| 4 | partial failure (some targets succeeded, some failed) |
+| 4 | partial failure (some targets succeeded, some failed), or not verified (`verify`: a target where no check passed and at least one was skipped) |
 | 5 | safety policy refused or approval required |
 | 6 | missing dependency (a tool, a secret-store CLI, or a bundle not embedded in this build) |
+| 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires). A single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005) |
 
 With `-o json`, every command prints one JSON object to stdout.
 

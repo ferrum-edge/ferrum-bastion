@@ -31,7 +31,7 @@ commands are not advertised; running them is a usage error (exit 2).
 | Command | State | Evidence and limits |
 |---|---|---|
 | `init` | implemented | Writes a commented starter stack and resources file per target type. Unit and CLI tests (`cli/tests/cli.rs`). |
-| `doctor` | implemented | Checks local tool versions against catalog minimums. CLI tests. |
+| `doctor` | implemented | Checks local tool versions against catalog minimums. The tool list is fixed in code (`cmd_doctor`): a catalog minimum of a tool not in that list (for example `ferrum-migrate`) is not checked. Executor test `doctor_compares_tool_versions_with_the_catalog_minimums` (fake runner). |
 | `validate` | implemented | JSON Schema, precedence merge, semantic rules (BST-xxxx codes, `cli/README.md`). Unit tests per rule. |
 | `lock` (`--check`) | implemented | Writes or checks `ferrum-stack.lock`; a stale lock exits 3. CLI tests, both e2e suites. |
 | `render` | implemented | Deterministic parameter files per target; golden tests under `cli/tests/`. |
@@ -39,11 +39,11 @@ commands are not advertised; running them is a usage error (exit 2).
 | `provision` | implemented, **not exercised against a real cloud** | Runs `tofu`/`terraform` `init`, `plan -out`, `apply <plan>` after confirmation. Tested only with a fake runner. See [Real-cloud qualification](#real-cloud-qualification). |
 | `deploy` | implemented | Compose: real (tests/e2e/cli/compose.sh). Kubernetes: real on kind (tests/e2e/cli/kind.sh). VM (Ansible): fake runner only through the CLI; the role itself is converge-tested (tests/integration/ansible). |
 | `apply` | implemented | `provision` + `deploy` + `verify`. Same evidence as its parts. |
-| `status` | implemented | Compose and Kubernetes, real. |
+| `status` | implemented | Compose and Kubernetes, real (compose.sh and kind.sh scenario 1; kind.sh checks that every Helm release is listed as deployed). |
 | `verify` | implemented | Health checks per product; skipped checks are reported as `skipped`, never as passed. Real on Compose and kind. Blueprint-installed VM fleets: every `gateway_endpoints` entry is probed from the operator machine (HTTP(S) request, or TCP connect; UDP not probed; unreachable behind an internal load balancer is `skipped`), tested only with a fake runner. A target where no check passed and at least one was skipped is reported as not verified (`skipped`, exit 4), never as passed. |
-| `diff` | implemented | Fresh render against the last deployed render. CLI tests. |
+| `diff` | implemented | Fresh render against the last deployed render. Executor test `diff_compares_a_fresh_render_with_the_last_deployment` (fake runner). |
 | `drift` | implemented | Compose: live container drift, real (compose.sh scenario 3). Kubernetes: Helm release state and the live Deployments/StatefulSets (missing, replicas, images) against the rendered manifest, real on kind (kind.sh scenario 4: a Foundry scaled to 0 by hand is reported). `--fail-on-drift` also fails when something could not be checked. Report only; never repairs. |
-| `destroy` | implemented | Managed resources only; confirmation required; `--allow-protected` for protected environments; `--delete-data` for volumes/PVCs/a Bastion-created namespace (kept when it still holds objects Bastion does not own). Kubernetes: takes the deployment Lease first. Real on Compose and kind. |
+| `destroy` | implemented | Managed resources only; confirmation required; `--allow-protected` for protected environments; `--delete-data` for volumes/PVCs/a Bastion-created namespace (kept when it still holds objects Bastion does not own). Compose: `docker compose down` of the whole `<stack>_<env>` project (or `compose.projectName`). Kubernetes: takes the deployment Lease first. Managed infrastructure goes as a whole blueprint (`tofu plan -destroy` + `apply`, any database and disks included), so it needs `--delete-data` (BST-5203 without it); fake runner only. Real on Compose and kind. |
 | `inventory`, `catalog`, `history` | implemented | Read-only. CLI tests. |
 | `build nexus` | implemented | Builds the Nexus image from an upstream commit (Nexus publishes no image). CLI tests only; the image used by the e2e suites was built with `scripts/build-nexus-image.sh`. |
 | `scale` | **absent** (ADR-0011) | Change replica or instance counts in the stack, then `deploy`/`apply`. |
@@ -54,9 +54,9 @@ commands are not advertised; running them is a usage error (exit 2).
 | `adopt` | **absent** (ADR-0011) | Brownfield infrastructure is referenced with `ownership: existing` and never modified ([Cross-cutting](#cross-cutting-capabilities)). |
 
 Global behaviour: `--non-interactive` (implied by `CI=true` or no TTY), `-o json` (one JSON object per
-command), exit codes 0–6, per-command timeouts, bounded target concurrency (`--max-parallel`),
-deployment history and resumable runs (`--resume <run-id>`), and redaction of secret values in all
-captured tool output.
+command), exit codes 0–6 (and 130 after a second interrupt), per-command timeouts, bounded target
+concurrency (`--max-parallel`), deployment history and resumable runs (`--resume <run-id>`), and
+redaction of secret values in all captured tool output.
 
 ## Targets and infrastructure providers
 
@@ -67,7 +67,7 @@ From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with 
 |---|---|---|---|
 | Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy). | Nexus through the CLI; the production overlay. |
 | Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
-| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift, upgrade and remove into a systemd container (tests/integration/ansible). | The CLI VM path against real hosts (fake runner only); the container install method. |
+| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
 | AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
 | Azure | experimental | Same as AWS. | Any real apply. |
 | Google Cloud | experimental | Same as AWS. | Any real apply. |
