@@ -202,6 +202,12 @@ All notable changes to this project are documented here. The format follows
 - Destroy removes a destroyed target's deployed render together with its record, so a targeted or
   partial destroy no longer leaves a render that blocks a later whole-environment destroy
   (BST-5206) or shows as deployed in `status`, `drift` and `diff`.
+- Every deploy, provision, apply and destroy journals its start in the history (status `running`)
+  under the deployment lock before it changes anything, and deploy records its end before
+  releasing the lock. A run cut off before its end takes promotion evidence away (BST-5103) and
+  counts as a later run for `--resume`, which also refuses after a deployment lock another run
+  left (BST-5012). Planning no longer marks a run `succeeded`, so a run refused at its plan gate
+  can be resumed.
 
 ### Security
 
