@@ -276,6 +276,8 @@ struct Cluster {
     pvc_uids: BTreeMap<String, String>,
     /// Stored `BASTION_DATABASES` env value for owned StatefulSets (`sts_name -> value`).
     statefulset_databases: BTreeMap<String, String>,
+    /// Secret names referenced via `secretKeyRef` in owned Deployments (`deploy_name -> names`).
+    deployment_secret_refs: BTreeMap<String, Vec<String>>,
     /// Databases present in the live PostgreSQL `pg_database` catalog of `pod/ferrum-postgres-0`.
     pg_catalog_databases: std::collections::BTreeSet<String>,
     /// Current `postgres` role password accepted over TCP (`127.0.0.1:5432`) by `pod/ferrum-postgres-0`.
@@ -637,6 +639,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                     .map(String::as_str)
                     .unwrap_or(""),
             )
+        } else if kind == "deployment" && argv.iter().any(|a| a.contains("secretKeyRef.name")) {
+            let refs = c
+                .deployment_secret_refs
+                .get(name)
+                .map(|v| v.join(" "))
+                .unwrap_or_default();
+            CommandOutput::ok(&refs)
         } else if kind == "configmap" && argv.iter().any(|a| a == "jsonpath={.data.fingerprint}") {
             CommandOutput::ok(
                 c.cm_data
@@ -15385,6 +15394,13 @@ fn failed_edge_upgrade_during_referenced_db_switch_does_not_promote_nexus_storag
     let cluster = Shared::default();
     let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
+    // Model live SQLite Deployment/ferrum-nexus: references only `ferrum-nexus-credentials`
+    // (no `NEXUS_DB_URL` / `ferrum-nexus-db`).
+    object(&cluster, "deployment", "ferrum-nexus", OWNED);
+    cluster.lock().unwrap().deployment_secret_refs.insert(
+        "ferrum-nexus".into(),
+        vec!["ferrum-nexus-credentials".into()],
+    );
     assert_eq!(
         cluster
             .lock()
@@ -15397,8 +15413,10 @@ fn failed_edge_upgrade_during_referenced_db_switch_does_not_promote_nexus_storag
     );
 
     // Edit Nexus to referenced PostgreSQL, re-lock, and fail `helm upgrade --install ferrum-edge`
-    // AFTER `k8s_secrets` succeeds. Run twice to confirm the newly created `ferrum-nexus-db`
-    // Secret from attempt 1 does NOT cause attempt 2 to promote `"referenced"` either.
+    // AFTER `k8s_secrets` succeeds. Run attempt 1 from the original state dir and attempt 2 from
+    // a FRESH empty state dir (Round-26 Opus F1 + Sol F3): the leftover `ferrum-nexus-db` Secret
+    // from attempt 1 must NOT cause the fresh retry to promote the marker from `sqlite` to
+    // `referenced` while live Deployment/ferrum-nexus still runs SQLite.
     let db_url_file = f.dir.join("ref-nexus-url.txt");
     std::fs::write(
         &db_url_file,
@@ -15413,43 +15431,77 @@ fn failed_edge_upgrade_during_referenced_db_switch_does_not_promote_nexus_storag
     edit_stack(&f, sqlite_snippet, &ref_snippet);
     f.lock();
 
-    for attempt in 1..=2 {
-        let fail_fake = k8s_fake_on(&cluster);
-        fail_fake.fail(
-            &["helm", "upgrade", "--install", "ferrum-edge"],
-            1,
-            "simulated edge upgrade failure before nexus",
-        );
-        let (code, doc) = f.json(&fail_fake, &["deploy", "--env", "staging"]);
-        assert_ne!(
-            code, 0,
-            "attempt {attempt} must fail at ferrum-edge: {doc:#}"
-        );
-        assert_eq!(
-            cluster
-                .lock()
-                .unwrap()
-                .cm_data
-                .get("ferrum-nexus-key-marker")
-                .and_then(|d| d.get("storage"))
-                .and_then(Value::as_str),
-            Some("sqlite"),
-            "attempt {attempt}: marker must stay sqlite before ferrum-nexus upgrade runs"
-        );
-        let state = ferrum_bastion::state::StateDir::new(f.state());
-        let rec =
-            ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            rec.kubernetes
-                .as_ref()
-                .map(ferrum_bastion::state::KubernetesRecord::all_nexus_storages)
-                .unwrap_or_default(),
-            std::collections::BTreeSet::from(["sqlite".to_string()]),
-            "attempt {attempt}: DeploymentRecord must stay sqlite before ferrum-nexus upgrade runs"
-        );
-    }
+    let fail_fake_1 = k8s_fake_on(&cluster);
+    fail_fake_1.fail(
+        &["helm", "upgrade", "--install", "ferrum-edge"],
+        1,
+        "simulated edge upgrade failure before nexus",
+    );
+    let (code, doc) = f.json(&fail_fake_1, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "attempt 1 must fail at ferrum-edge: {doc:#}");
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("sqlite"),
+        "attempt 1: marker must stay sqlite before ferrum-nexus upgrade runs"
+    );
+
+    // Attempt 2 from a brand-new ephemeral runner state directory.
+    let fresh_state = tempfile::tempdir().unwrap();
+    let fail_fake_2 = k8s_fake_on(&cluster);
+    fail_fake_2.fail(
+        &["helm", "upgrade", "--install", "ferrum-edge"],
+        1,
+        "simulated edge upgrade failure before nexus on fresh runner",
+    );
+    let (code, stdout, stderr) = common::run_args(
+        &fail_fake_2,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "attempt 2 must fail at ferrum-edge: {stdout}\n{stderr}"
+    );
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("sqlite"),
+        "attempt 2 (fresh runner): marker must stay sqlite while Deployment/ferrum-nexus runs SQLite"
+    );
+    let state = ferrum_bastion::state::StateDir::new(f.state());
+    let rec = ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec.kubernetes
+            .as_ref()
+            .map(ferrum_bastion::state::KubernetesRecord::all_nexus_storages)
+            .unwrap_or_default(),
+        std::collections::BTreeSet::from(["sqlite".to_string()]),
+        "original DeploymentRecord must stay sqlite before ferrum-nexus upgrade runs"
+    );
 
     // Even WITHOUT reverting the stack file, `destroy --delete-data` uses deployed storage history
     // (`sqlite`) rather than the unexecuted referenced-DB edit, cleanly removing everything.
@@ -15480,5 +15532,298 @@ fn failed_edge_upgrade_during_referenced_db_switch_does_not_promote_nexus_storag
         !c.objects
             .contains_key(&("namespace".into(), "ferrum".into())),
         "clean SQLite --delete-data must delete Bastion-created namespace: {doc:#}"
+    );
+}
+
+/// Round-26 Sol F1: When an already-installed PostgreSQL `Deployment/ferrum-nexus` consumes
+/// `ferrum-nexus-db` and Bastion switches Nexus to a referenced PostgreSQL URL, Bastion MUST
+/// durably record `storage: referenced` in BOTH `ferrum-nexus-key-marker` and `DeploymentRecord`
+/// BEFORE updating `ferrum-nexus-db` (aborting the Secret write if marker persistence fails), so
+/// an interruption right after `ferrum-nexus-db` is written never lets `destroy --delete-data`
+/// delete the Nexus encryption key.
+#[test]
+fn pg_to_referenced_switch_records_storage_before_updating_nexus_db_secret() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n",
+        "            namespace: ferrum\n            createNamespace: true\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    // Model live PostgreSQL Deployment/ferrum-nexus consuming `ferrum-nexus-db`.
+    object(&cluster, "deployment", "ferrum-nexus", OWNED);
+    cluster.lock().unwrap().deployment_secret_refs.insert(
+        "ferrum-nexus".into(),
+        vec!["ferrum-nexus-credentials".into(), "ferrum-nexus-db".into()],
+    );
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("managed-postgres")
+    );
+    let orig_nexus_db_url = cluster
+        .lock()
+        .unwrap()
+        .secret_data
+        .get("ferrum-nexus-db")
+        .cloned()
+        .unwrap();
+
+    // Switch Nexus to a referenced PostgreSQL URL.
+    let db_url_file = f.dir.join("ref-nexus-url.txt");
+    std::fs::write(
+        &db_url_file,
+        "postgres://user:pass@rds.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {{file: {}}}\n",
+            db_url_file.display()
+        ),
+    );
+    f.lock();
+
+    // Part 1: If persisting `ferrum-nexus-key-marker` fails, `ferrum-nexus-db` MUST NOT be written.
+    let fail_marker = k8s_fake_on(&cluster);
+    fail_marker.on_fn(&["kubectl", "apply", "-f", "-"], {
+        let c = cluster.clone();
+        move |spec| {
+            let v = stdin_json(spec);
+            if v["kind"].as_str() == Some("ConfigMap")
+                && v["metadata"]["name"].as_str() == Some("ferrum-nexus-key-marker")
+            {
+                return CommandOutput::failed(1, "simulated marker apply failure");
+            }
+            if let (Some(kind), Some(name)) = (v["kind"].as_str(), v["metadata"]["name"].as_str()) {
+                let mut c = c.lock().unwrap();
+                let k = kind.to_ascii_lowercase();
+                if k == "secret" && v.get("data").is_some_and(Value::is_object) {
+                    c.secret_data.insert(name.to_string(), v["data"].clone());
+                }
+                c.objects
+                    .insert((k, name.to_string()), v["metadata"]["labels"].to_string());
+            }
+            CommandOutput::ok("applied")
+        }
+    });
+    let (code, doc) = f.json(&fail_marker, &["deploy", "--env", "staging"]);
+    assert_ne!(
+        code, 0,
+        "marker persistence failure must abort k8s_secrets: {doc:#}"
+    );
+    assert_eq!(
+        cluster.lock().unwrap().secret_data.get("ferrum-nexus-db"),
+        Some(&orig_nexus_db_url),
+        "ferrum-nexus-db must NOT be modified when marker persistence fails"
+    );
+
+    // Part 2: Marker persists BEFORE `ferrum-nexus-db` is updated; even if `k8s_secrets` is
+    // interrupted immediately after `ferrum-nexus-db` is written, BOTH marker and DeploymentRecord
+    // already record `"referenced"`, so `destroy --delete-data` preserves `ferrum-nexus-credentials`,
+    // marker, and namespace.
+    let interrupted_fake = k8s_fake_on(&cluster);
+    let write_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_cb = write_order.clone();
+    let cluster_cb = cluster.clone();
+    interrupted_fake.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        let kind = v["kind"].as_str().unwrap_or("");
+        let name = v["metadata"]["name"].as_str().unwrap_or("");
+        order_cb.lock().unwrap().push(format!("{kind}/{name}"));
+        {
+            let mut c = cluster_cb.lock().unwrap();
+            let k = kind.to_ascii_lowercase();
+            if k == "secret" && v.get("data").is_some_and(Value::is_object) {
+                c.secret_data.insert(name.to_string(), v["data"].clone());
+            } else if k == "configmap" && v.get("data").is_some_and(Value::is_object) {
+                c.cm_data.insert(name.to_string(), v["data"].clone());
+            }
+            c.objects
+                .insert((k, name.to_string()), v["metadata"]["labels"].to_string());
+        }
+        CommandOutput::ok("applied")
+    });
+    interrupted_fake.fail(
+        &["helm", "upgrade", "--install", "ferrum-edge"],
+        1,
+        "interrupted right after k8s_secrets updated ferrum-nexus-db",
+    );
+    let (code, doc) = f.json(&interrupted_fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "simulated interruption expected: {doc:#}");
+
+    let order = write_order.lock().unwrap().clone();
+    let marker_pos = order
+        .iter()
+        .position(|x| x == "ConfigMap/ferrum-nexus-key-marker")
+        .unwrap_or_else(|| panic!("marker not written: {order:?}"));
+    let db_pos = order
+        .iter()
+        .position(|x| x == "Secret/ferrum-nexus-db")
+        .unwrap_or_else(|| panic!("ferrum-nexus-db not written: {order:?}"));
+    assert!(
+        marker_pos < db_pos,
+        "ferrum-nexus-key-marker MUST be persisted BEFORE ferrum-nexus-db is written: {order:?}"
+    );
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("referenced")
+    );
+
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "interrupted PG->referenced switch MUST retain ferrum-nexus-credentials on --delete-data"
+    );
+    assert!(
+        c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "interrupted PG->referenced switch MUST retain ferrum-nexus-key-marker on --delete-data"
+    );
+    assert!(
+        c.objects
+            .contains_key(&("namespace".into(), "ferrum".into())),
+        "interrupted PG->referenced switch MUST retain namespace on --delete-data"
+    );
+}
+
+/// Round-26 Sol F2: Switching `nexusSecretKey` from `generate` to an external source (`file:`) into
+/// Bastion-managed `ferrum-nexus-credentials` MUST validate the resolved key against established
+/// target fingerprints (`ferrum-nexus-key-marker`, `DeploymentRecord`, and live Secret), refusing a
+/// mismatched key with BST-6113 before modifying `ferrum-nexus-credentials`, while permitting
+/// migration when the exact existing key value is supplied.
+#[test]
+fn external_nexus_secret_key_refuses_mismatch_and_allows_matching_migration() {
+    let f = k8s_fixture();
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let orig_b64 = cluster
+        .lock()
+        .unwrap()
+        .secret_data
+        .get("ferrum-nexus-credentials")
+        .and_then(|d| d.get("secret-key"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let orig_key = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&orig_b64)
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Point `nexusSecretKey` at a file containing a DIFFERENT (wrong-environment) key.
+    let key_file = f.dir.join("nexus-key.txt");
+    let wrong_key = "wrong-environment-nexus-key-value-32-bytes";
+    std::fs::write(&key_file, format!("{wrong_key}\n")).unwrap();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        secrets:\n          nexusSecretKey:\n            file: {}\n",
+            key_file.display()
+        ),
+    );
+    f.lock();
+
+    // From a fresh runner (only cluster marker + live Secret present), mismatched external key
+    // MUST fail closed with BST-6113 without overwriting `ferrum-nexus-credentials`.
+    let fresh_state = tempfile::tempdir().unwrap();
+    let fake_reject = k8s_fake_on(&cluster);
+    let (code, stdout, stderr) = common::run_args(
+        &fake_reject,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "mismatched external nexusSecretKey must fail: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("BST-6113") || stderr.contains("BST-6113"),
+        "mismatched external nexusSecretKey must fail with BST-6113: {stdout}\n{stderr}"
+    );
+    assert!(
+        !stdout.contains(wrong_key)
+            && !stderr.contains(wrong_key)
+            && !stdout.contains(&orig_key)
+            && !stderr.contains(&orig_key),
+        "nexusSecretKey values must never leak into output"
+    );
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .secret_data
+            .get("ferrum-nexus-credentials")
+            .and_then(|d| d.get("secret-key"))
+            .and_then(Value::as_str),
+        Some(orig_b64.as_str()),
+        "ferrum-nexus-credentials must remain untouched on mismatched external key"
+    );
+
+    // Supplying the EXACT existing key value allows migrating from `generate` to `file:` cleanly.
+    std::fs::write(&key_file, format!("{orig_key}\n")).unwrap();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "matching external nexusSecretKey migration must succeed: {doc:#}"
+    );
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .secret_data
+            .get("ferrum-nexus-credentials")
+            .and_then(|d| d.get("secret-key"))
+            .and_then(Value::as_str),
+        Some(orig_b64.as_str()),
+        "matching external key migration must preserve exact secret-key bytes"
     );
 }

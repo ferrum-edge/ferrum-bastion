@@ -3085,6 +3085,182 @@ impl<'a> Executor<'a> {
         Ok(!out.timed_out && out.success() && out.stdout.trim() == "1")
     }
 
+    /// Return `Ok(true)` iff an owned `Deployment/ferrum-nexus` exists in the target namespace and
+    /// its pod template references `secret_name` via `valueFrom.secretKeyRef.name` (e.g.
+    /// `NEXUS_DB_URL` -> `ferrum-nexus-db`). Fails closed with `BST-6113` if reading the Deployment
+    /// fails so an interrupted database switch never skips recording referenced storage.
+    fn owned_nexus_deployment_consumes_secret(
+        &self,
+        tc: &TargetCtx,
+        secret_name: &str,
+    ) -> Result<bool> {
+        if !matches!(
+            self.live_owner(tc, "deployment", "ferrum-nexus")?,
+            LiveOwner::Ours
+        ) {
+            return Ok(false);
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "deployment",
+            "ferrum-nexus",
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.spec.template.spec.containers[*].env[*].valueFrom.secretKeyRef.name}",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not inspect Deployment/ferrum-nexus secret references: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        Ok(out.stdout.split_whitespace().any(|n| n == secret_name))
+    }
+
+    /// Guard replacing an established Nexus master encryption key (`nexusSecretKey`) when the
+    /// current stack supplies it from an external source (`file:`, `env:`, cloud/Vault/SOPS) into a
+    /// Bastion-managed `ferrum-nexus-credentials` Secret. Validates the resolved key's SHA-256
+    /// fingerprint against `ferrum-nexus-key-marker`, `DeploymentRecord.kubernetes.secretFingerprints`,
+    /// and (when Nexus prior use exists) live owned `ferrum-nexus-credentials`, failing closed with
+    /// `BST-6113` on mismatch while allowing source migrations that preserve the exact key value.
+    fn verify_external_nexus_secret_key_change(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+    ) -> Result<()> {
+        let has_managed_nexus_creds = lay
+            .secrets
+            .iter()
+            .any(|s| s.name == "ferrum-nexus-credentials" && s.mode == K8sSecretMode::Managed);
+        if !has_managed_nexus_creds || self.uses_generated_nexus_key(lay) {
+            return Ok(());
+        }
+        let ns = lay.namespace.as_str();
+        let incoming = self
+            .resolver
+            .secret(self.ctx.eff, secretplan::NEXUS_SECRET_KEY)?;
+        let incoming_fp = format!(
+            "sha256:{}",
+            crate::util::sha256_hex(incoming.expose().as_bytes())
+        );
+        if let Some(marker_fp) = self.nexus_key_marker_fingerprint(tc, ns)?
+            && marker_fp != incoming_fp
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to overwrite Secret {ns}/ferrum-nexus-credentials: externally sourced nexusSecretKey does not match the fingerprint recorded in ConfigMap {ns}/{} for target {}",
+                    kubernetes::NEXUS_KEY_MARKER_CM,
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "supply the existing nexusSecretKey value when migrating to an external source; rotating nexusSecretKey breaks decryption of existing Nexus settings",
+            ));
+        }
+        let record_fp = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )?
+        .and_then(|r| r.kubernetes)
+        .and_then(|k| {
+            k.secret_fingerprints
+                .get(secretplan::NEXUS_SECRET_KEY)
+                .cloned()
+        });
+        if let Some(rec_fp) = record_fp
+            && rec_fp != incoming_fp
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to overwrite Secret {ns}/ferrum-nexus-credentials: externally sourced nexusSecretKey does not match the fingerprint recorded in the deployment record for target {}",
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "supply the existing nexusSecretKey value when migrating to an external source; rotating nexusSecretKey breaks decryption of existing Nexus settings",
+            ));
+        }
+        match self.live_owner(tc, "secret", "ferrum-nexus-credentials")? {
+            LiveOwner::Foreign(d) => {
+                return Err(self.foreign_secret(ns, "ferrum-nexus-credentials", &d));
+            }
+            LiveOwner::Ours => {
+                let spec = tc
+                    .kubectl(&[
+                        "get",
+                        "secret",
+                        "ferrum-nexus-credentials",
+                        "-o",
+                        "jsonpath={.data.secret-key}",
+                    ])
+                    .sensitive();
+                let out = self.probe(&spec)?;
+                if out.timed_out || !out.success() {
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "could not read owned Secret {ns}/ferrum-nexus-credentials before updating Nexus credentials: {}",
+                            self.redactor.redact(out.stderr.trim())
+                        ),
+                    ));
+                }
+                let raw_b64 = out.stdout.trim();
+                if !raw_b64.is_empty() {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(raw_b64)
+                        .map_err(|_| {
+                            BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "owned Secret {ns}/ferrum-nexus-credentials/secret-key is not valid base64; refusing to overwrite Nexus credentials"
+                                ),
+                            )
+                        })?;
+                    let live_key = String::from_utf8(bytes).map_err(|_| {
+                        BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "owned Secret {ns}/ferrum-nexus-credentials/secret-key is not valid UTF-8; refusing to overwrite Nexus credentials"
+                            ),
+                        )
+                    })?;
+                    if !live_key.is_empty() {
+                        let live_sv = SecretValue::new(live_key);
+                        self.redactor.add_secret(&live_sv);
+                        let live_fp = format!(
+                            "sha256:{}",
+                            crate::util::sha256_hex(live_sv.expose().as_bytes())
+                        );
+                        if live_fp != incoming_fp
+                            && self.nexus_prior_use_in_cluster(tc, ns, lay, None)?
+                        {
+                            return Err(BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "refusing to replace nexusSecretKey in owned Secret {ns}/ferrum-nexus-credentials while Nexus release or data exists for target {}",
+                                    tc.target.name
+                                ),
+                            )
+                            .with_hint(
+                                "supply the existing nexusSecretKey value when migrating to an external source; rotating nexusSecretKey breaks decryption of existing Nexus settings",
+                            ));
+                        }
+                    }
+                }
+            }
+            LiveOwner::Absent => {}
+        }
+        Ok(())
+    }
+
     /// Guard rotating an externally sourced `postgresPassword` against an already-initialized
     /// Bastion-managed PostgreSQL volume BEFORE mutating any Kubernetes Secret. Because the
     /// official PostgreSQL image only applies `POSTGRES_PASSWORD` on an empty PGDATA volume,
@@ -3614,21 +3790,18 @@ impl<'a> Executor<'a> {
             })
             .unwrap_or_default();
         self.verify_external_postgres_password_change(tc, lay)?;
-        // Check whether an owned `ferrum-nexus-db` Secret already exists AND previously deployed
-        // Nexus storage is not SQLite-only: only then can updating `ferrum-nexus-db` in
-        // `k8s_secrets` immediately cause a running Nexus pod to use a newly configured PostgreSQL
-        // backend before `StepKind::K8sRelease("ferrum-nexus")` runs.
-        let preexisting_owned_nexus_db = lay
+        self.verify_external_nexus_secret_key_change(tc, lay)?;
+        // Check from the live owned `Deployment/ferrum-nexus` pod template whether an already
+        // installed Nexus workload actually consumes `ferrum-nexus-db` via `secretKeyRef`: only
+        // then can updating `ferrum-nexus-db` in `k8s_secrets` immediately cause a running Nexus
+        // pod to use a newly configured PostgreSQL backend before `StepKind::K8sRelease("ferrum-nexus")`
+        // runs (never infer a consumer solely from an empty local DeploymentRecord or a leftover
+        // `ferrum-nexus-db` Secret from a failed SQLite switch).
+        let installed_nexus_consumes_db_secret = lay
             .secrets
             .iter()
             .any(|s| s.name == "ferrum-nexus-db" && s.mode == K8sSecretMode::Managed)
-            && matches!(
-                self.live_owner(tc, "secret", "ferrum-nexus-db")?,
-                LiveOwner::Ours
-            );
-        let installed_nexus_consumes_db_secret = preexisting_owned_nexus_db
-            && (prev_nexus_storages.is_empty()
-                || prev_nexus_storages.iter().any(|s| s != "sqlite"));
+            && self.owned_nexus_deployment_consumes_secret(tc, "ferrum-nexus-db")?;
         let (recovered, missing_keys_in) = self.recover_generated_k8s_secrets(tc, lay)?;
         let mut deployed_fingerprints: BTreeMap<String, String> = BTreeMap::new();
         let mut recorded_marker_storage: Option<String> = None;
@@ -3736,39 +3909,68 @@ impl<'a> Executor<'a> {
                 K8sSecretMode::External => {}
             }
         }
+        let current_nexus_storage = nexus_storage_mode(self.ctx.eff, lay);
+        let rank = |m: &str| match m {
+            "referenced" => 4,
+            "unknown-legacy" => 3,
+            "managed-postgres" => 2,
+            "sqlite" => 1,
+            _ => 0,
+        };
+        let highest_prev = prev_nexus_storages
+            .iter()
+            .map(String::as_str)
+            .max_by_key(|m| rank(m));
+        let mut marker_written = false;
+        // When an already-installed PostgreSQL Nexus workload consumes `ferrum-nexus-db`, durably
+        // record the new backend in BOTH `ferrum-nexus-key-marker` and `DeploymentRecord` BEFORE
+        // writing `ferrum-nexus-db`, so an interruption right after the Secret update can never
+        // leave destroy unaware of a newly active referenced database.
+        if installed_nexus_consumes_db_secret && let Some(current_st) = current_nexus_storage {
+            let mut eff_st = current_st;
+            if let Some(prev) = highest_prev
+                && rank(prev) > rank(eff_st)
+            {
+                eff_st = prev;
+            }
+            if let Some(fp) = nexus_marker_fp.as_deref() {
+                let (_, merged_st) = self.ensure_nexus_key_marker(
+                    tc,
+                    ns,
+                    Some(fp),
+                    Some(eff_st),
+                    !has_trusted_prior_nexus_storage,
+                    recovered.contains_key(secretplan::NEXUS_SECRET_KEY),
+                )?;
+                recorded_marker_storage = merged_st;
+                marker_written = true;
+            }
+            if let Some(mut rec) = crate::state::DeploymentRecord::load(
+                self.ctx.state,
+                self.ctx.stack(),
+                self.ctx.env(),
+                &tc.target.name,
+            )? && let Some(k) = rec.kubernetes.as_mut()
+            {
+                k.add_nexus_storage(recorded_marker_storage.as_deref().unwrap_or(eff_st));
+                k.nexus_storage_pending = false;
+                rec.save(self.ctx.state)?;
+            }
+        }
         for (secret_name, manifest, update) in prepared_managed {
             record(
                 self.put_secret(tc, ns, secret_name, manifest, update)?,
                 secret_name,
             );
         }
-        if let Some(fp) = nexus_marker_fp {
-            let current_storage = nexus_storage_mode(self.ctx.eff, lay).unwrap_or("sqlite");
-            let rank = |m: &str| match m {
-                "referenced" => 4,
-                "unknown-legacy" => 3,
-                "managed-postgres" => 2,
-                "sqlite" => 1,
-                _ => 0,
-            };
-            let highest_prev = prev_nexus_storages
-                .iter()
-                .map(String::as_str)
-                .max_by_key(|m| rank(m));
+        if !marker_written && let Some(fp) = nexus_marker_fp {
+            let current_storage = current_nexus_storage.unwrap_or("sqlite");
             // Do not promote a newly configured Nexus backend (e.g. SQLite -> referenced) in
-            // `k8s_secrets` before `StepKind::K8sRelease("ferrum-nexus")` unless an already
-            // installed PostgreSQL Nexus pod consumes `ferrum-nexus-db`. Preserve previously
-            // established storage here; `StepKind::K8sRelease("ferrum-nexus")` promotes the new
-            // driver right before `helm upgrade ferrum-nexus`.
-            let marker_storage_arg = if installed_nexus_consumes_db_secret {
-                let mut eff_st = current_storage;
-                if let Some(prev) = highest_prev
-                    && rank(prev) > rank(eff_st)
-                {
-                    eff_st = prev;
-                }
-                Some(eff_st)
-            } else if let Some(prev) = highest_prev {
+            // `k8s_secrets` before `StepKind::K8sRelease("ferrum-nexus")` when no installed
+            // Nexus pod consumes `ferrum-nexus-db`. Preserve previously established storage here;
+            // `StepKind::K8sRelease("ferrum-nexus")` promotes the new driver right before
+            // `helm upgrade ferrum-nexus`.
+            let marker_storage_arg = if let Some(prev) = highest_prev {
                 Some(prev)
             } else if current_storage != "referenced" {
                 Some(current_storage)
