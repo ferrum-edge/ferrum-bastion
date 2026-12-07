@@ -20,8 +20,55 @@ if [ -n "$owner" ] && [ "$owner" != shop/staging/managed ]; then
   echo "namespace $NAMESPACE exists and was not created for shop/staging; set kubernetes.createNamespace: false" >&2
   exit 1
 fi
+
+# Objects of the same name are never taken over (as `ferrum-bastion deploy` refuses them,
+# BST-5302 to BST-5306): each must be absent or carry this stack environment's ownership labels.
+# Absent objects are created (`kubectl create`, never replacing one), checked again, and only
+# then updated with apply; every release is checked again right before its upgrade.
+OWNER=shop/staging/managed
+RELEASE_LABELS=bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop
+LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
+refuse() { echo "$*" >&2; exit 1; }
+# check_object KIND RESOURCE NAME CODE [present]: refuse an object without the ownership labels
+# (with present, also one that does not exist).
+check_object() {
+  local kind=$1 resource=$2 name=$3 code=$4 present=${5:-} got
+  got=$(kubectl -n "$NAMESPACE" get "$resource" "$name" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS")
+  if [ -n "$got" ]; then
+    if [ "${got#*|}" != "$OWNER" ]; then
+      refuse "$kind $NAMESPACE/$name exists and was not created by Bastion for shop/staging ($code): remove or rename it, or deploy to another namespace"
+    fi
+  elif [ -n "$present" ]; then
+    refuse "$kind $NAMESPACE/$name was not created"
+  fi
+}
+# check_release NAME FILTER: refuse a Helm release NAME, in any state `helm list` shows, without
+# the ownership labels (`helm upgrade --install` would take it over). A listing that fails stops
+# the script.
+check_release() {
+  local name=$1 filter=$2 all owned
+  all=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --filter "$filter" -q)
+  if ! grep -qxF -- "$name" <<<"$all"; then
+    return 0
+  fi
+  owned=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --filter "$filter" --selector "$RELEASE_LABELS" -q)
+  if grep -qxF -- "$name" <<<"$owned"; then
+    return 0
+  fi
+  refuse "Helm release $NAMESPACE/$name exists and was not created by Bastion for shop/staging (it lacks the release labels $RELEASE_LABELS; BST-5302): uninstall or rename that release, or deploy this target to another namespace"
+}
+# Before anything is changed.
+check_release ferrum-postgres '^(ferrum-postgres)$'
+check_release ferrum-edge '^(ferrum-edge)$'
+check_release ferrum-foundry '^(ferrum-foundry)$'
+check_release ferrum-nexus '^(ferrum-nexus)$'
+
 apply -f manifests/namespace.yaml
+check_release ferrum-postgres '^(ferrum-postgres)$'
 helm upgrade --install ferrum-postgres helm/charts/bastion-postgres --namespace "$NAMESPACE" -f values/ferrum-postgres.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-edge '^(ferrum-edge)$'
 helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-foundry '^(ferrum-foundry)$'
 helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-nexus '^(ferrum-nexus)$'
 helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"

@@ -359,8 +359,10 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5308 | the coordination Lease `bastion.<stack>.<env>` | another controller or tool uses that name: check it, then remove or rename it yourself, or deploy to another namespace. `--force-unlock` does not take it over |
 
 The `preflight` step runs these checks before anything is changed. The rendered `deploy.sh`
-checks the namespace, ExternalSecrets, Certificates and the Secrets those write in the same way
-and stops with the same messages (BST-5305, BST-5306) before changing anything. `destroy` leaves objects
+checks the namespace, the Helm releases, the resources ConfigMap, ExternalSecrets, Certificates
+and the Secrets those write in the same way and stops with the same codes (BST-5302, BST-5304,
+BST-5305, BST-5306) before changing anything; it lists each release again right before its
+`helm upgrade --install`, and a `helm list` that fails stops it. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
 namespace Bastion created when that namespace still holds any object without the labels, because
 deleting the namespace would delete them.

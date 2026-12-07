@@ -3986,9 +3986,39 @@ esac
 exit 0
 "#;
 
-/// The rendered `deploy.sh` at `script`, run with [`FAKE_KUBECTL`] and a `helm` that only logs:
-/// `objects` exist (resource, name, what the script's jsonpath prints), `on_create` lists what
-/// `kubectl create -f <file name>` creates. Returns success, stderr and the call log.
+/// A fake `helm` for the rendered `deploy.sh`: every call is logged; `list --filter '^(<name>)$'`
+/// prints `<name>` when `$FAKE_STATE/objects/helm-release/<name>` exists and, with `--selector`,
+/// holds exactly that selector; every listing fails when `$FAKE_STATE/objects/helm/fail` exists.
+const FAKE_HELM: &str = r#"#!/usr/bin/env bash
+set -u
+printf 'helm %s\n' "$*" >>"$FAKE_STATE/log"
+list='' filter='' selector=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    list) list=1; shift ;;
+    --filter) filter=$2; shift 2 ;;
+    --selector) selector=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$list" ] || exit 0
+if [ -f "$FAKE_STATE/objects/helm/fail" ]; then
+  echo 'Error: list: the server is unavailable' >&2
+  exit 1
+fi
+name=${filter#'^('}
+name=${name%')$'}
+f="$FAKE_STATE/objects/helm-release/$name"
+if [ -f "$f" ] && { [ -z "$selector" ] || [ "$(cat "$f")" = "$selector" ]; }; then
+  echo "$name"
+fi
+exit 0
+"#;
+
+/// The rendered `deploy.sh` at `script`, run with [`FAKE_KUBECTL`] and [`FAKE_HELM`]: `objects`
+/// exist (resource, name, what the script's jsonpath prints; `helm-release` for Helm releases),
+/// `on_create` lists what `kubectl create -f <file name>` creates. Returns success, stderr and
+/// the call log.
 fn run_rendered_deploy(
     script: &Path,
     objects: &[(&str, &str, String)],
@@ -3998,13 +4028,7 @@ fn run_rendered_deploy(
     let state = tempfile::tempdir().unwrap();
     let bin = state.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for (name, body) in [
-        ("kubectl", FAKE_KUBECTL),
-        (
-            "helm",
-            "#!/usr/bin/env bash\nprintf 'helm %s\\n' \"$*\" >>\"$FAKE_STATE/log\"\n",
-        ),
-    ] {
+    for (name, body) in [("kubectl", FAKE_KUBECTL), ("helm", FAKE_HELM)] {
         let p = bin.join(name);
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4025,6 +4049,7 @@ fn run_rendered_deploy(
     let mut cmd = std::process::Command::new("bash");
     cmd.arg(script)
         .env_remove("KUBE_CONTEXT")
+        .env_remove("FERRUM_EDGE_CONFIG_FILE")
         .env("FAKE_STATE", state.path())
         .env(
             "PATH",
@@ -4143,7 +4168,9 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
     ];
     let changes = |log: &str| {
         log.lines()
-            .filter(|l| l.starts_with("helm") || l.contains("create -f") || l.contains("apply "))
+            .filter(|l| {
+                l.contains("upgrade --install") || l.contains("create -f") || l.contains("apply ")
+            })
             .count()
     };
 
@@ -4250,7 +4277,130 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
         !log.contains("apply --server-side --field-manager=ferrum-bastion --force-conflicts -f manifests/external-secrets.yaml"),
         "{log}"
     );
-    assert!(!log.contains("helm"), "{log}");
+    assert!(!log.contains("upgrade --install"), "{log}");
+}
+
+/// The standalone `deploy.sh` checks Helm releases and the Edge resources ConfigMap as
+/// `ferrum-bastion deploy` does (BST-5302, BST-5304) before it changes anything: a release of the
+/// same name must be absent or carry the ownership labels (checked again right before its
+/// upgrade), and the ConfigMap is created create-only with the labels, checked again, and only
+/// then applied.
+#[test]
+fn kubernetes_rendered_deploy_script_never_takes_over_releases_or_the_config_map() {
+    let f = k8s_file_mode_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let text = std::fs::read_to_string(&script).unwrap();
+    assert!(
+        text.contains("check_release ferrum-edge '^(ferrum-edge)$'\n"),
+        "{text}"
+    );
+    let config = f.dir.join("gateway/resources.yaml");
+    let config = config.to_str().unwrap();
+    let selector = "bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop";
+    let cm = "ferrum-edge-resources";
+    let owned_cm = format!("{cm}|shop/staging/managed");
+    let creates = [("edge-resources.yaml", "configmap", cm, owned_cm.clone())];
+    let changes = |log: &str| {
+        log.lines()
+            .filter(|l| {
+                l.contains("upgrade --install") || l.contains("create -f") || l.contains("apply ")
+            })
+            .count()
+    };
+    let run = |objects: &[(&str, &str, String)], on_create: &[(&str, &str, &str, String)]| {
+        run_rendered_deploy(
+            &script,
+            objects,
+            on_create,
+            &[("FERRUM_EDGE_CONFIG_FILE", config)],
+        )
+    };
+
+    // Nothing there yet: the ConfigMap is created with the labels (create-only), checked again,
+    // then applied; the release is listed before anything changes and again before its upgrade.
+    let (ok, err, log) = run(&[], &creates);
+    assert!(ok, "{err}\n{log}");
+    let at = |what: &str| {
+        log.lines()
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no {what}: {log}"))
+    };
+    let lists = |log: &str| {
+        log.lines()
+            .filter(|l| l.contains(" list ") && l.contains("^(ferrum-edge)$"))
+            .count()
+    };
+    assert!(
+        at(" list ") < at("get configmap ferrum-edge-resources")
+            && at("get configmap ferrum-edge-resources") < at("create -f")
+            && at("create -f") < at("--force-conflicts -f /")
+            && at("--force-conflicts -f /") < at("upgrade --install ferrum-edge"),
+        "{log}"
+    );
+    assert!(
+        log.contains("label --local -f - bastion.ferrumedge.com/environment=staging bastion.ferrumedge.com/ownership=managed bastion.ferrumedge.com/stack=shop -o yaml"),
+        "{log}"
+    );
+    assert_eq!(lists(&log), 2, "{log}");
+
+    // This stack environment's own release and ConfigMap: upgraded and updated.
+    let (ok, err, log) = run(
+        &[
+            ("helm-release", "ferrum-edge", selector.to_string()),
+            ("configmap", cm, owned_cm.clone()),
+        ],
+        &creates,
+    );
+    assert!(ok, "{err}\n{log}");
+    assert!(log.contains("upgrade --install ferrum-edge"), "{log}");
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains(" list ") && l.contains("--selector"))
+            .count(),
+        2,
+        "{log}"
+    );
+
+    // Refused before anything is changed: a release of the same name without the labels, a
+    // ConfigMap without them, a release listing that fails, and no resources document.
+    for (objects, why) in [
+        (
+            vec![("helm-release", "ferrum-edge", "foreign".to_string())],
+            "Helm release ferrum/ferrum-edge exists and was not created by Bastion for shop/staging (it lacks the release labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop; BST-5302)",
+        ),
+        (
+            vec![("configmap", cm, format!("{cm}|//"))],
+            "ConfigMap ferrum/ferrum-edge-resources exists and was not created by Bastion for shop/staging (BST-5304)",
+        ),
+        (
+            vec![("helm", "fail", String::new())],
+            "Error: list: the server is unavailable",
+        ),
+    ] {
+        let (ok, err, log) = run(&objects, &creates);
+        assert!(!ok, "{why}: {log}");
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!(changes(&log), 0, "{why}: {log}");
+    }
+    let (ok, err, log) = run_rendered_deploy(&script, &[], &creates, &[]);
+    assert!(!ok && err.contains("set FERRUM_EDGE_CONFIG_FILE"), "{err}");
+    assert!(log.is_empty(), "{log}");
+
+    // Absent when checked, but someone else's by the time it is created: the second check
+    // refuses it, and neither the ConfigMap nor the release is changed.
+    let racing = [(
+        "edge-resources.yaml",
+        "configmap",
+        cm,
+        format!("{cm}|other/staging/managed"),
+    )];
+    let (ok, err, log) = run(&[], &racing);
+    assert!(!ok, "{log}");
+    assert!(err.contains("(BST-5304)"), "{err}");
+    assert!(!log.contains("--force-conflicts -f /"), "{log}");
+    assert!(!log.contains("upgrade --install"), "{log}");
 }
 
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
