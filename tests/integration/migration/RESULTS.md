@@ -92,7 +92,11 @@ release build of commit `f47c2b9` (round-17 monotonic `nexusStorages` history, r
 kept-data Nexus backfill, authoritative live marker/fingerprint key protection, per-target
 Kubernetes Secret/Certificate scoping, managed-PG Nexus prior-use detection on restored Postgres
 PVCs, and retained `DeploymentRecord` while cluster data survives `--delete-data`): **exit 0, 41
-PASS, `failures: 0`**, 32 s.
+PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T16:42Z with the release build of commit `ebb714f`
+(round-18 first-time Nexus enablement on existing managed-PostgreSQL deployments, in-cluster
+`ferrum-nexus-key-marker` `data.storage`, deployed `nexus-key-source` and `managed-db-url` Secret
+annotations, checked `bastion-deploy.sh` plan normalization, and Flux `GitRepository` path
+inclusions): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
