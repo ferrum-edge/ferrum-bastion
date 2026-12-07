@@ -383,6 +383,79 @@ pub struct DeploymentRecord {
     /// successful `deploy` or `apply`, the infrastructure part from the last successful
     /// `provision` or `apply`.
     pub identity: Value,
+    /// Kubernetes targets: what destroy must remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesRecord>,
+}
+
+/// What the deployments of a Kubernetes target installed since the record began. A deployment
+/// never uninstalls a release, or deletes a Secret, that the stack no longer names, so each
+/// successful deployment adds to the record what it installed and keeps what earlier ones did
+/// (while the kube context and namespace stay the same). Destroy removes all of it, each object
+/// only after its ownership labels were read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KubernetesRecord {
+    #[serde(default)]
+    pub helm_releases: Vec<RecordedRelease>,
+    /// Secrets Bastion creates (managed and generated TLS Secrets).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// The Edge resources ConfigMap.
+    #[serde(default)]
+    pub config_map: bool,
+    /// Bastion created the namespace (`kubernetes.createNamespace`).
+    #[serde(default)]
+    pub namespace_created: bool,
+    /// The objects of the rendered `manifests/` (ExternalSecrets, Certificates).
+    #[serde(default)]
+    pub manifest_objects: Vec<RecordedObject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedRelease {
+    pub name: String,
+    /// Catalog product of the release (`postgres` and `nexus` hold data).
+    pub product: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedObject {
+    pub kind: String,
+    pub resource: String,
+    pub name: String,
+    /// The Secret its controller writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces: Option<String>,
+}
+
+impl KubernetesRecord {
+    /// Add what `earlier` recorded and `self` does not name, after `self`'s own entries.
+    pub fn keep(&mut self, earlier: &KubernetesRecord) {
+        for r in &earlier.helm_releases {
+            if !self.helm_releases.iter().any(|x| x.name == r.name) {
+                self.helm_releases.push(r.clone());
+            }
+        }
+        for n in &earlier.secrets {
+            if !self.secrets.contains(n) {
+                self.secrets.push(n.clone());
+            }
+        }
+        self.config_map |= earlier.config_map;
+        self.namespace_created |= earlier.namespace_created;
+        for o in &earlier.manifest_objects {
+            if !self
+                .manifest_objects
+                .iter()
+                .any(|x| x.resource == o.resource && x.name == o.name)
+            {
+                self.manifest_objects.push(o.clone());
+            }
+        }
+    }
 }
 
 impl DeploymentRecord {
@@ -398,6 +471,7 @@ impl DeploymentRecord {
             lock_digest: run.lock_digest.clone(),
             recorded_at: Utc::now().rfc3339(),
             identity,
+            kubernetes: None,
         }
     }
 

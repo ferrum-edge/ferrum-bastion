@@ -1268,6 +1268,95 @@ fn kubernetes_destroy_removes_only_what_bastion_owns() {
     assert!(released[0].after_interrupt);
 }
 
+/// Destroy removes what the target's deployments installed, not only what the stack names now:
+/// each deployment record keeps the releases and Secrets of the deployments before it (a
+/// deployment never removes what the stack dropped), and destroy adds them to the layout's.
+#[test]
+fn kubernetes_destroy_removes_the_recorded_releases_and_secrets() {
+    let f = k8s_fixture();
+    let (cluster, _) = deployed_cluster(&f, &[]);
+    let record_file = f.state().join("deployments/shop/staging/eu-west.json");
+    let mut record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+    let k = record["kubernetes"].clone();
+    let releases: Vec<&str> = k["helmReleases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        releases.contains(&"ferrum-edge") && releases.contains(&"ferrum-postgres"),
+        "{k:#}"
+    );
+    assert!(
+        k["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "ferrum-edge-credentials"),
+        "{k:#}"
+    );
+    // An earlier deployment installed a release and a Secret the stack no longer names.
+    record["kubernetes"]["helmReleases"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "ferrum-legacy", "product": "postgres"}));
+    record["kubernetes"]["secrets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("ferrum-legacy-credentials"));
+    std::fs::write(&record_file, record.to_string()).unwrap();
+    object(&cluster, "secret", "ferrum-legacy-credentials", OWNED);
+    // The next successful deployment keeps them in the record.
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
+    assert_eq!(record["runId"], doc["runId"]);
+    let text = record["kubernetes"].to_string();
+    assert!(
+        text.contains("ferrum-legacy") && text.contains("ferrum-legacy-credentials"),
+        "{record:#}"
+    );
+
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "list"], |_| {
+        CommandOutput::ok(
+            r#"[{"name":"ferrum-postgres"},{"name":"ferrum-edge"},{"name":"ferrum-legacy"}]"#,
+        )
+    });
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    let uninstalled: Vec<String> = find(&calls, &["helm", "uninstall"])
+        .iter()
+        .map(|c| c.args[1].clone())
+        .collect();
+    assert_eq!(
+        uninstalled,
+        ["ferrum-legacy", "ferrum-edge", "ferrum-postgres"],
+        "{:#?}",
+        fake.lines()
+    );
+    let pvc = find(&calls, &["delete", "pvc"]);
+    assert_eq!(pvc.len(), 1);
+    assert!(
+        pvc[0].argv().iter().any(|a| a.contains("ferrum-legacy")),
+        "{:?}",
+        pvc[0].argv()
+    );
+    let secrets = find(&calls, &["delete", "secret"]);
+    assert!(
+        secrets
+            .iter()
+            .any(|c| c.argv().iter().any(|a| a == "ferrum-legacy-credentials")),
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(!record_file.exists());
+}
+
 /// destroy takes the coordination Lease before it changes anything, as its own run, and a live
 /// Lease of another run (a deployment in progress) refuses it.
 #[test]

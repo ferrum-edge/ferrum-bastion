@@ -297,8 +297,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   `/environment` and `/ownership=managed` (`helm upgrade --labels`). Destroy first takes the
   coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
   destroy never takes over a live Lease), renews it before each removal and releases it at the
-  end. It uninstalls only the layout's releases that `helm list --selector <those labels>`
-  returns (if `helm list` fails, nothing at all is removed: the target's destroy is `failed`;
+  end. What it looks for is the layout's releases, Secrets, ConfigMap and rendered `manifests/`
+  objects plus those the target's deployment record lists: each successful deployment records
+  what it installed and keeps what earlier deployments to the same kube context and namespace
+  installed, because a deployment never removes a release or Secret the stack dropped. A record
+  that cannot be read removes nothing for the target (`failed`). It uninstalls only those
+  releases that `helm list --selector <those labels>` returns (if `helm list` fails, nothing at all is removed: the target's destroy is `failed`;
   if an uninstall fails, the target's PVCs, Secrets, ConfigMap and namespace stay, because the
   release's pods may still use them), deletes PVCs only of owned `ferrum-postgres`/`ferrum-nexus` releases, and deletes Secrets and
   the ConfigMap by name only after reading their labels; a release or object without them is

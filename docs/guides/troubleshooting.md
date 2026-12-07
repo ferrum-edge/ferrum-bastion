@@ -398,6 +398,12 @@ confirmation. Restore the values the message shows as deployed (or check out the
 was deployed), run `destroy`, then change them. Destroy then renders the target again from the
 restored stack when a failed deployment left a render for other names.
 
+Each record also lists the Helm releases, Secrets, ConfigMap and `manifests/` objects the
+target's deployments installed, including those the stack has since dropped (a deployment
+never removes them). Destroy removes those as well, after checking their ownership labels, so
+dropping a component from the stack does not hide it from destroy. The record keeps them only
+while the kube context and namespace stay the same.
+
 A failed deployment under the new names may have created something there too (a Compose project,
 objects in another namespace): after the destroy, deploy with the new names and destroy again,
 or remove it by hand.

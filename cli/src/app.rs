@@ -954,7 +954,7 @@ fn cmd_deploy(
         .collect();
     let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
     // Still under the deployment lock: what this run left running, for a later destroy.
-    let recorded = record_deployments(&p, &run, &tcs, mode);
+    let recorded = record_deployments(&exec, &p, &run, &tcs, mode);
     drop(dl);
     let (id, status) = (run.run_id.clone(), run.status.clone());
     let report = finish(s, &p, run, exit, &tcs)?;
@@ -971,7 +971,13 @@ fn cmd_deploy(
 /// ([`state::DeploymentRecord`]): a target with a failed, pending or interrupted step keeps the
 /// record of what ran before. A verification in which no check passed (`skipped`) does not
 /// undo what the target's other steps deployed.
-fn record_deployments(p: &Prepared, run: &RunRecord, tcs: &[TargetCtx], mode: Mode) -> Result<()> {
+fn record_deployments(
+    ex: &Executor,
+    p: &Prepared,
+    run: &RunRecord,
+    tcs: &[TargetCtx],
+    mode: Mode,
+) -> Result<()> {
     let (stack, env) = (run.stack.as_str(), run.environment.as_str());
     for tc in tcs {
         let t = &tc.target;
@@ -990,9 +996,65 @@ fn record_deployments(p: &Prepared, run: &RunRecord, tcs: &[TargetCtx], mode: Mo
             render::identity(&p.eff, t),
             previous.as_ref().map(|r| &r.identity),
         );
-        state::DeploymentRecord::new(run, &t.name, identity).save(&p.state)?;
+        let mut record = state::DeploymentRecord::new(run, &t.name, identity);
+        record.kubernetes = if mode == Mode::Provision {
+            previous.as_ref().and_then(|r| r.kubernetes.clone())
+        } else {
+            let mut k = kubernetes_record(ex, tc)?;
+            // What earlier deployments installed in the same place stays: a deployment never
+            // removes what the stack dropped.
+            if let (Some(k), Some(prev)) = (k.as_mut(), &previous)
+                && let Some(earlier) = &prev.kubernetes
+                && application_identity(&prev.identity) == application_identity(&record.identity)
+            {
+                k.keep(earlier);
+            }
+            k
+        };
+        record.save(&p.state)?;
     }
     Ok(())
+}
+
+/// What a deployment of a Kubernetes target installed: its layout's releases, the Secrets
+/// Bastion creates, the Edge resources ConfigMap, a namespace it creates, and the objects of
+/// the rendered `manifests/` it applied.
+fn kubernetes_record(ex: &Executor, tc: &TargetCtx) -> Result<Option<state::KubernetesRecord>> {
+    let Some(l) = &tc.layout else {
+        return Ok(None);
+    };
+    let objects = ex
+        .deployed_manifests(tc)
+        .and_then(|files| ex.rendered_objects(tc, &files))?;
+    Ok(Some(state::KubernetesRecord {
+        helm_releases: l
+            .releases
+            .iter()
+            .map(|r| state::RecordedRelease {
+                name: r.name.clone(),
+                product: r.product.to_string(),
+            })
+            .collect(),
+        secrets: exec::managed_secret_names(l),
+        config_map: l.config_file.is_some(),
+        namespace_created: l.create_namespace,
+        manifest_objects: objects
+            .into_iter()
+            .map(|o| state::RecordedObject {
+                kind: o.kind,
+                resource: o.resource,
+                name: o.name,
+                produces: o.produces,
+            })
+            .collect(),
+    }))
+}
+
+/// An identity without its infrastructure part.
+fn application_identity(id: &Value) -> Value {
+    let mut m = id.as_object().cloned().unwrap_or_default();
+    m.remove("infrastructure");
+    Value::Object(m)
 }
 
 /// The identity a successful run leaves running: `provision` changes only the infrastructure,
@@ -1004,12 +1066,11 @@ fn deployed_identity(mode: Mode, current: Value, previous: Option<&Value>) -> Va
         (Mode::Provision, Some(prev)) => (prev, &current),
         (Mode::Deploy, Some(prev)) => (&current, prev),
     };
-    let mut id = app.as_object().cloned().unwrap_or_default();
-    id.remove(INFRA);
-    if let Some(i) = infra.get(INFRA) {
-        id.insert(INFRA.into(), i.clone());
+    let mut id = application_identity(app);
+    if let (Some(m), Some(i)) = (id.as_object_mut(), infra.get(INFRA)) {
+        m.insert(INFRA.into(), i.clone());
     }
-    Value::Object(id)
+    id
 }
 
 fn opts_clone(o: &RunOptions) -> RunOptions {
@@ -2103,12 +2164,71 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
     a.act(&t.name, action, r);
 }
 
+/// What a Kubernetes destroy removes: what the stack's layout and the target's render name,
+/// and what the target's deployment record lists that they no longer name (a release, Secret or
+/// manifest object the stack dropped since, or that a later, failed deployment rendered away).
+struct K8sRemovals {
+    /// Release names, and whether the release holds data (`postgres`, `nexus`).
+    releases: Vec<(String, bool)>,
+    secrets: Vec<String>,
+    config_map: bool,
+    create_namespace: bool,
+    /// Recorded objects of `manifests/`, added to those of the render.
+    objects: Vec<exec::RenderedObject>,
+}
+
+impl K8sRemovals {
+    fn new(l: &render::kubernetes::Layout, rec: Option<&state::KubernetesRecord>) -> Self {
+        let data = |product: &str| matches!(product, "postgres" | "nexus");
+        let mut rm = K8sRemovals {
+            releases: l
+                .releases
+                .iter()
+                .map(|r| (r.name.clone(), data(r.product)))
+                .collect(),
+            secrets: exec::managed_secret_names(l),
+            config_map: l.config_file.is_some(),
+            create_namespace: l.create_namespace,
+            objects: Vec::new(),
+        };
+        let Some(rec) = rec else {
+            return rm;
+        };
+        for r in &rec.helm_releases {
+            if !rm.releases.iter().any(|(n, _)| *n == r.name) {
+                rm.releases.push((r.name.clone(), data(&r.product)));
+            }
+        }
+        for n in &rec.secrets {
+            if !rm.secrets.contains(n) {
+                rm.secrets.push(n.clone());
+            }
+        }
+        rm.config_map |= rec.config_map;
+        rm.create_namespace |= rec.namespace_created;
+        rm.objects = rec
+            .manifest_objects
+            .iter()
+            .map(|o| exec::RenderedObject {
+                kind: o.kind.clone(),
+                resource: o.resource.clone(),
+                name: o.name.clone(),
+                produces: o.produces.clone(),
+                doc: Value::Null,
+            })
+            .collect();
+        rm
+    }
+}
+
 /// Kubernetes destroy: only objects that carry this stack environment's ownership labels
 /// (Helm releases listed by `--selector`, the ExternalSecrets and Certificates of `manifests/`
 /// with the Secrets their controllers wrote for them, Secrets, the ConfigMap and a namespace
-/// Bastion created) are removed; anything else is reported `skipped` and left in place. The destroy
-/// holds the coordination Lease like a deployment (BST-5002 when another run holds it), renews
-/// it before each change and releases it at the end (a deleted namespace takes it along).
+/// Bastion created) are removed; anything else is reported `skipped` and left in place. What
+/// it looks for is the stack's layout and the target's deployment record together
+/// ([`K8sRemovals`]). The destroy holds the coordination Lease like a deployment (BST-5002 when
+/// another run holds it), renews it before each change and releases it at the end (a deleted
+/// namespace takes it along).
 fn destroy_kubernetes(
     a: &mut Actions,
     tc: &TargetCtx,
@@ -2118,6 +2238,17 @@ fn destroy_kubernetes(
     let ex = a.ex;
     let name = tc.target.name.as_str();
     let ns = l.namespace.as_str();
+    let rm = match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name) {
+        Ok(r) => K8sRemovals::new(l, r.as_ref().and_then(|r| r.kubernetes.as_ref())),
+        Err(e) => {
+            a.act(
+                name,
+                "read the deployment record: nothing was removed".into(),
+                Err(e),
+            );
+            return;
+        }
+    };
     let lease = format!("Lease {ns}/{}", ex.lease_name());
     let absent = |a: &mut Actions| {
         a.skip(
@@ -2150,7 +2281,7 @@ fn destroy_kubernetes(
         let _ = ex.k8s_release_lease(tc);
         return;
     }
-    if !destroy_kubernetes_locked(a, tc, l, delete_data)
+    if !destroy_kubernetes_locked(a, tc, l, &rm, delete_data)
         && let Err(e) = ex.k8s_release_lease(tc)
     {
         a.act(name, format!("release {lease}"), Err(e));
@@ -2181,6 +2312,7 @@ fn destroy_kubernetes_locked(
     a: &mut Actions,
     tc: &TargetCtx,
     l: &render::kubernetes::Layout,
+    rm: &K8sRemovals,
     delete_data: bool,
 ) -> bool {
     let ex = a.ex;
@@ -2188,7 +2320,7 @@ fn destroy_kubernetes_locked(
     // Objects this destroy left in place (not Bastion's, or ownership unreadable): deleting the
     // namespace would delete them.
     let mut kept: Vec<String> = Vec::new();
-    let rel_names: Vec<&str> = l.releases.iter().map(|r| r.name.as_str()).collect();
+    let rel_names: Vec<&str> = rm.releases.iter().map(|(n, _)| n.as_str()).collect();
     if !rel_names.is_empty() {
         let filter = exec::exact_filter(&rel_names);
         let listed = ex
@@ -2210,14 +2342,14 @@ fn destroy_kubernetes_locked(
                 return false;
             }
         };
-        for r in l.releases.iter().rev() {
-            if owned.contains(&r.name) {
+        for (release, _) in rm.releases.iter().rev() {
+            if owned.contains(release) {
                 if !renew_lease(a, tc) {
                     return false;
                 }
                 let spec = tc.helm(&[
                     "uninstall",
-                    &r.name,
+                    release,
                     "--ignore-not-found",
                     "--wait",
                     "--timeout",
@@ -2230,33 +2362,32 @@ fn destroy_kubernetes_locked(
                         name,
                         "remaining removals of this target".into(),
                         format!(
-                            "not attempted: helm uninstall {} failed, so its PersistentVolumeClaims, Secrets, ConfigMap and namespace are left in place; fix the cause and run destroy again",
-                            r.name
+                            "not attempted: helm uninstall {release} failed, so its PersistentVolumeClaims, Secrets, ConfigMap and namespace are left in place; fix the cause and run destroy again"
                         ),
                     );
                     return false;
                 }
-            } else if present.contains(&r.name) {
+            } else if present.contains(release) {
                 a.skip(
                     name,
-                    format!("helm release {}", r.name),
+                    format!("helm release {release}"),
                     format!(
                         "not installed by Bastion for this stack environment (no release labels {}): left in place",
                         tc.owner_selector
                     ),
                 );
-                kept.push(format!("helm release {}", r.name));
+                kept.push(format!("helm release {release}"));
             }
         }
         // PersistentVolumeClaims of the data-bearing releases, selected by this stack
         // environment's ownership labels as well (the charts put them on the claims), so claims
         // kept by an earlier destroy without --delete-data are found after their release is gone,
         // and a foreign release's claims never match.
-        let data: Vec<&str> = l
+        let data: Vec<&str> = rm
             .releases
             .iter()
-            .filter(|r| matches!(r.product, "postgres" | "nexus"))
-            .map(|r| r.name.as_str())
+            .filter(|(_, data)| *data)
+            .map(|(n, _)| n.as_str())
             .collect();
         if delete_data && !data.is_empty() {
             if !renew_lease(a, tc) {
@@ -2273,14 +2404,12 @@ fn destroy_kubernetes_locked(
             );
         }
     }
-    if !destroy_rendered_objects(a, tc, &l.namespace, &mut kept) {
+    if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects, &mut kept) {
         return false;
     }
-    let mut objects: Vec<(&str, String)> = exec::managed_secret_names(l)
-        .into_iter()
-        .map(|n| ("secret", n))
-        .collect();
-    if l.config_file.is_some() {
+    let mut objects: Vec<(&str, String)> =
+        rm.secrets.iter().map(|n| ("secret", n.clone())).collect();
+    if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
     let mut owned_by_kind: Vec<(&str, Vec<String>)> = Vec::new();
@@ -2315,14 +2444,15 @@ fn destroy_kubernetes_locked(
         args.extend(objs.iter().map(String::as_str));
         a.run(name, &tc.kubectl(&args));
     }
-    if delete_data && l.create_namespace {
+    if delete_data && rm.create_namespace {
         return destroy_namespace(a, tc, &l.namespace, &kept);
     }
     false
 }
 
 /// Remove the ExternalSecrets and Certificates of the rendered `manifests/` (what a deployment
-/// of the target directory applied) before the other Secrets, so their controllers stop
+/// of the target directory applied), and the `recorded` ones the render no longer has, before
+/// the other Secrets, so their controllers stop
 /// writing: each only when it carries this stack environment's ownership labels, then the
 /// Secret its controller wrote for it (read before the object goes; an ExternalSecret's also
 /// goes by garbage collection, cert-manager leaves a Certificate's behind). Anything else is
@@ -2331,6 +2461,7 @@ fn destroy_rendered_objects(
     a: &mut Actions,
     tc: &TargetCtx,
     ns: &str,
+    recorded: &[exec::RenderedObject],
     kept: &mut Vec<String>,
 ) -> bool {
     let ex = a.ex;
@@ -2339,7 +2470,17 @@ fn destroy_rendered_objects(
         .deployed_manifests(tc)
         .and_then(|files| ex.rendered_objects(tc, &files))
     {
-        Ok(o) => o,
+        Ok(mut o) => {
+            for r in recorded {
+                if !o
+                    .iter()
+                    .any(|x| x.resource == r.resource && x.name == r.name)
+                {
+                    o.push(r.clone());
+                }
+            }
+            o
+        }
         Err(e) => {
             a.act(
                 name,
