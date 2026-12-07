@@ -153,7 +153,7 @@ With `-o json` every command prints exactly one JSON object to stdout with
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
 | `Plan` | plan |
 | `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
-| `StatusReport` | status |
+| `StatusReport` | status (`targets[]` with `deployed`, and `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept) |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
 | `DiffReport` | diff |
 | `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items) |
@@ -199,7 +199,7 @@ With `-o json` every command prints exactly one JSON object to stdout with
   runs/<run-id>.json          resumable deployment runs (no secret values)
   history/<stack>/<env>.jsonl one JSON object per finished run
   deployed/<stack>/<env>/     the rendered output last deployed (diff, drift, status, destroy)
-  deployments/<stack>/<env>/<target>.json  what the target's last successful deployment runs (destroy)
+  deployments/<stack>/<env>/<target>.json  what the target's last successful deployment runs, or the data a destroy kept (destroy)
   outputs/<stack>/<env>/<target>.json   blueprint outputs (`tofu output -json`), no secret values
   reports/<run-id>/<target>/  Anvil acceptance reports
   summaries/<stack>/<env>.md  `status --summary` output
@@ -315,11 +315,38 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
     longer has.
 
   A record that cannot be read stops deploy and destroy (BST-5013). A target destroyed without
-  a failed action loses its record. `deploy`, `apply` and `provision` make the same comparison
+  a failed action loses its deployed render (`.bastion/deployed/<stack>/<env>/<target>`), so a
+  targeted or partial destroy leaves nothing that a later destroy, `status`, `drift` or `diff`
+  would take for a running deployment. With `--delete-data` it loses its record too. Without
+  it, the record stays, marked `dataKeptBy` (that destroy's run id): it describes the data the
+  destroy kept (Compose volumes, PersistentVolumeClaims and a namespace Bastion created, VM
+  data directories), so a later `destroy --delete-data` still finds the claims of a release the
+  stack has dropped since. A target whose deployment never succeeded gets such a record from
+  its deployed render. `status` reports the target as not deployed, with `dataKeptBy`. The next
+  successful deployment replaces the record. `deploy`, `apply` and `provision` make the same comparison
   before they change anything and refuse a target whose record names other values (BST-5207,
   exit 5): a second deployment under the new names would leave the first one running and
   untracked. Destroy the target with the stack as deployed first, or remove its record when that
-  deployment no longer exists.
+  deployment no longer exists. A target without a record (no deployment of it succeeded) is
+  compared, in full, with the render of its last attempt, which that attempt wrote before its
+  first step: it may have installed something under those names before it failed, the render is
+  the only trace of it, and the new run would overwrite it. Destroy the target with the stack
+  as that attempt rendered it, or remove its render directory when the attempt created nothing
+  (it failed at its preflight). Data a destroy kept is protected the same way: remove it with
+  `destroy --delete-data` and the stack as deployed, or remove the record to leave it in place
+  untracked.
+
+  A Kubernetes target's record also names the cluster, not only the kube context: the uid of
+  its `kube-system` namespace (`clusterUid`), which `deploy` and `apply` read before they change
+  anything (`kubectl --context <ctx> [--kubeconfig <file>] get namespace kube-system`; this
+  needs `get` on that namespace). The same context name in another kubeconfig can reach another
+  cluster. When the cluster the context reaches now is not the recorded one, or cannot be
+  identified, `deploy` and `apply` refuse (BST-5207), and `destroy` removes nothing for the
+  target and reports it `failed` (BST-5206), since in another cluster it would find nothing and
+  report success. Select the kubeconfig the target was deployed with, or remove the record if
+  that cluster no longer exists. When a deployment cannot read the uid (RBAC), it notes that and
+  records the context name only, as records of older builds do; the next deployment that can
+  read it records it.
 - A destroy for which nothing was deployed from this state directory (no deployed render of a
   selected target and no `deploy`, `apply` or `provision` in the history: another stack or
   environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
@@ -465,8 +492,8 @@ Rules worth knowing:
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
 | BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
-| BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
-| BST-5207 | deploy, apply, provision: a target's last successful deployment runs under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives; refused before anything changes (policy, exit 5) |
+| BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5). Also a Kubernetes target whose kube context now reaches another cluster than its record names (`clusterUid`), or one that cannot be identified: nothing is removed for it and it is `failed` |
+| BST-5207 | deploy, apply, provision: a target's last successful deployment, the data a destroy without `--delete-data` kept of it, or (without either) the render of its last, failed attempt is under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives, or its kube context now reaches another cluster than the record names (or one that cannot be identified); refused before anything changes (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |

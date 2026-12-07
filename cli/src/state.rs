@@ -369,8 +369,11 @@ impl RunRecord {
 /// What the last successful deployment of a target left running
 /// (`deployments/<stack>/<env>/<target>.json`): what `destroy` compares the stack with. It is
 /// written only after every step of the target in a run succeeded, so a deployment that fails at
-/// any point (its preflight included) leaves the record of what ran before in place. Holds no
-/// secret values.
+/// any point (its preflight included) leaves the record of what ran before in place. A destroy
+/// without `--delete-data` keeps it (marked [`DeploymentRecord::data_kept_by`]): the data it
+/// kept (volumes, PersistentVolumeClaims, a namespace Bastion created, VM data directories) is
+/// found through it by a later `destroy --delete-data`, which removes it. Holds no secret
+/// values.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentRecord {
@@ -391,6 +394,12 @@ pub struct DeploymentRecord {
     /// Kubernetes targets: what destroy must remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesRecord>,
+    /// The destroy run without `--delete-data` that removed the application and kept its
+    /// data: the record then describes what remains of the deployment. A destroy of a
+    /// deployment that never succeeded writes the record itself (its `runId` and `command`
+    /// are then that destroy's). Cleared by the next successful deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_kept_by: Option<String>,
 }
 
 /// What the deployments of a Kubernetes target installed since the record began. A deployment
@@ -415,6 +424,11 @@ pub struct KubernetesRecord {
     /// The objects of the rendered `manifests/` (ExternalSecrets, Certificates).
     #[serde(default)]
     pub manifest_objects: Vec<RecordedObject>,
+    /// The cluster the deployment went to: the uid of its `kube-system` namespace, read
+    /// through the target's kube context and kubeconfig. Absent when it could not be read
+    /// (RBAC) and in records of older builds; then only the context name binds the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -451,6 +465,9 @@ impl KubernetesRecord {
         }
         self.config_map |= earlier.config_map;
         self.namespace_created |= earlier.namespace_created;
+        if self.cluster_uid.is_none() {
+            self.cluster_uid = earlier.cluster_uid.clone();
+        }
         for o in &earlier.manifest_objects {
             if !self
                 .manifest_objects
@@ -477,6 +494,7 @@ impl DeploymentRecord {
             recorded_at: Utc::now().rfc3339(),
             identity,
             kubernetes: None,
+            data_kept_by: None,
         }
     }
 
