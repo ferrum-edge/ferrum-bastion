@@ -111,7 +111,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Ansible role `ferrum_host` | partial: converge-tested in a systemd container. |
 | Helm charts (Foundry, Nexus, bastion-postgres) and the vendored upstream charts | partial: installed on kind. |
 | Kustomize base and overlays | experimental: built and schema-checked only. |
-| Argo CD and Flux examples (`gitops/`) | experimental: schema-checked only; no sync was run. |
+| Argo CD and Flux examples (`gitops/`) | experimental: schema-checked, and the Argo CD destinations are checked to be one per environment; no sync was run. |
 | CI templates (`pipelines/`: GitHub Actions, GitLab CI, Azure DevOps, Jenkins) | experimental: linted; never run on the real CI platforms. |
 | Observability examples (`integrations/observability/`) | partial: validated with the tools' own config checkers, plus a one-off live Prometheus scrape of Edge; see its README. |
 

@@ -35,7 +35,7 @@ spec:
       valueFiles:
         - ../../../values/ferrum-edge.yaml
   destination:
-    server: https://kubernetes.default.svc
+    server: https://prod.k8s.example.com   # the production cluster as registered in Argo CD
     namespace: ferrum
   # Production is synced MANUALLY (no `automated` block): a merge to the deployment repo must not
   # roll out to a protected environment without an operator choosing when (approval, maintenance

@@ -10,6 +10,14 @@
 #
 # Ordering: Argo CD does not order separate Applications by default. Foundry and Nexus stay
 # NotReady (readiness checks the Edge admin API) until Edge is up and then converge on their own.
+#
+# Destinations: every environment has its own destination, copied from that environment's
+# Kubernetes target in the stack (`kubernetes.context` -> the cluster as registered in Argo CD,
+# `kubernetes.namespace` -> namespace). The releases have fixed names (render contract), so two
+# environments that share a cluster AND a namespace would manage the same Deployments and Secrets:
+# staging's automated sync would then overwrite production. tests/e2e/kubernetes/static.sh refuses
+# such a pair and checks that the AppProject admits each destination. The example stack
+# (examples/kubernetes-api-management) uses separate clusters with namespace `ferrum` in both.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
@@ -23,8 +31,8 @@ spec:
         generators:
           - list:
               elements:
-                - {environment: staging, revision: main}
-                - {environment: prod, revision: main}
+                - {environment: staging, revision: main, server: "https://staging.k8s.example.com", namespace: ferrum}
+                - {environment: prod, revision: main, server: "https://prod.k8s.example.com", namespace: ferrum}
           - list:
               elements:
                 - {release: ferrum-edge, chart: helm/vendor/ferrum-gateway}
@@ -47,8 +55,8 @@ spec:
           valueFiles:
             - '../../../values/{{.release}}.yaml'
       destination:
-        server: https://kubernetes.default.svc
-        namespace: ferrum
+        server: '{{.server}}'
+        namespace: '{{.namespace}}'
       syncPolicy:
         syncOptions:
           - CreateNamespace=false
@@ -75,8 +83,9 @@ spec:
   generators:
     - list:
         elements:
-          - {environment: staging}
-          - {environment: prod}
+          # Same destinations as ferrum-suite above.
+          - {environment: staging, server: "https://staging.k8s.example.com", namespace: ferrum}
+          - {environment: prod, server: "https://prod.k8s.example.com", namespace: ferrum}
   template:
     metadata:
       name: 'ferrum-manifests-{{.environment}}'
@@ -89,8 +98,8 @@ spec:
         directory:
           recurse: true
       destination:
-        server: https://kubernetes.default.svc
-        namespace: ferrum
+        server: '{{.server}}'
+        namespace: '{{.namespace}}'
   # As above: automated sync only outside production (NetworkPolicies and ExternalSecrets change
   # what production admits). Never prune the Namespace or retained Secrets automatically.
   templatePatch: |
