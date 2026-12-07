@@ -20,10 +20,12 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 1. `yamllint` (ansible/, vm/, this directory), `ansible-lint --offline --strict --profile production`
    in `ansible/`, `ansible-playbook --syntax-check` of all five playbooks. Then
    `existing-install.yml` runs `ferrum_host`'s check for a host without an ownership record on the
-   controller, against fixture directories (no target, no Docker): empty directories pass; a
-   configuration file or a data file is refused with a message naming it and `bastion_adopt_host`;
-   `-e bastion_adopt_host=true` passes; data marked as kept by this stack passes, and data marked
-   for another stack is refused.
+   controller, against fixture directories and fixture unit states (no target, no Docker): empty
+   directories pass; a configuration file (also in a custom `ferrum_edge_config_dir`), a data file
+   or the Edge binary is refused with a message naming it and `bastion_adopt_host`; so is a
+   `ferrum-*` unit that runs or is installed (stopped and enabled, or disabled), while a unit
+   systemd reports as not-found passes; `-e bastion_adopt_host=true` passes; data marked as kept by
+   this stack passes, and data marked for another stack is refused.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,

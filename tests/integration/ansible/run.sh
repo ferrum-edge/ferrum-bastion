@@ -120,9 +120,10 @@ for playbook in "$bundle"/playbooks/*.yml; do
 done
 record "ansible-playbook --syntax-check (5 playbooks)" pass "$(elapsed "$t0" "$(now)")"
 
-# ferrum_host's existing-installation check, on the controller against fixture directories (no
-# target, no Docker): a host without an ownership record is refused when it already holds Ferrum
-# files, unless the data was kept by this stack's own removal or bastion_adopt_host is set.
+# ferrum_host's existing-installation check, on the controller against fixture directories and
+# fixture unit states (no target, no Docker): a host without an ownership record is refused when it
+# already holds Ferrum files or units, unless the data was kept by this stack's own removal or
+# bastion_adopt_host is set.
 t0=$(now)
 fx="$work/existing-install"
 existing() { # existing <name> <pass|refuse> [ansible-playbook args...]
@@ -144,8 +145,12 @@ kept_marker() { # kept_marker <stack> <environment>: what ferrum_host's remove.y
   printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "%s"}\n' \
     "$2" "$1" >"$fx/var-lib-ferrum/.bastion-kept.json"
 }
+unit() { # unit <name> <state> <status>: one unit as service_facts reports it under systemd
+  printf '{"fixture_services": {"%s": {"name": "%s", "state": "%s", "status": "%s", "source": "systemd"}}}' \
+    "$1" "$1" "$2" "$3"
+}
 reset_fixture
-existing empty pass # empty directories, as on a fresh host or a Packer-built image
+existing empty pass # empty directories, as on a fresh host
 touch "$fx/etc-ferrum/ferrum-edge.env"
 existing standalone-config refuse
 grep -qF "$fx/etc-ferrum/ferrum-edge.env" "$work/existing-standalone-config.log" || die "the refusal does not name the file it found"
@@ -157,7 +162,24 @@ kept_marker it ansible
 existing kept-by-this-stack pass
 kept_marker other-stack ansible
 existing kept-by-other-stack refuse
-record "ferrum_host on a host without a record: refuses existing config or data (also another stack's kept data), takes back its own kept data, adopts with bastion_adopt_host=true (6 scenarios on the controller)" \
+# The paths the product roles replace or remove: a custom ferrum_edge_config_dir, the binary.
+reset_fixture
+mkdir -p "$fx/etc-ferrum-edge" && touch "$fx/etc-ferrum-edge/resources.yaml"
+existing custom-edge-config refuse
+grep -qF "$fx/etc-ferrum-edge/resources.yaml" "$work/existing-custom-edge-config.log" || die "the refusal does not name the custom config file"
+reset_fixture
+mkdir -p "$fx/usr-local-bin" && touch "$fx/usr-local-bin/ferrum-edge"
+existing binary refuse
+grep -qF "$fx/usr-local-bin/ferrum-edge" "$work/existing-binary.log" || die "the refusal does not name the binary"
+# A unit counts when it runs or is installed in any state (a stopped install, the Packer image's
+# enabled unit); a unit systemd reports as not-found does not.
+reset_fixture
+existing stopped-unit refuse -e "$(unit ferrum-edge.service stopped enabled)"
+grep -qF "ferrum-edge.service (stopped, enabled)" "$work/existing-stopped-unit.log" || die "the refusal does not name the unit"
+existing disabled-unit refuse -e "$(unit ferrum-nexus.service inactive disabled)"
+existing running-unit refuse -e "$(unit ferrum-edge.service running not-found)"
+existing absent-unit pass -e "$(unit ferrum-edge.service inactive not-found)"
+record "ferrum_host on a host without a record: refuses existing config (also in a custom ferrum_edge_config_dir), data (also another stack's kept data), the binary, and a running or installed unit; takes back its own kept data, adopts with bastion_adopt_host=true (12 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 if [[ $static_only -eq 1 ]]; then
