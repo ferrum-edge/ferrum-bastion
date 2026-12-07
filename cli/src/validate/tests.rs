@@ -600,6 +600,32 @@ fn cp_dp_kubernetes_dp_needs_reachable_cp() {
     assert!(has(&errors(p), "BST-3066"));
 }
 
+/// Data planes Bastion configures get their CP gRPC URLs from inline control-plane hosts: a VM
+/// control plane defined only by `vm.inventoryFile` gives Bastion nothing to derive.
+#[test]
+fn cp_dp_data_planes_need_control_plane_urls_bastion_can_derive() {
+    let cp_inline = json!({"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}});
+    let cp_file = json!({"name": "cp", "type": "vm", "role": "control-plane", "vm": {"inventoryFile": "cp.yml"}});
+    let k8s_dp = json!({"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}});
+    let vm_dp_inline = json!({"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [{"name": "dp1", "address": "10.0.1.1"}]}});
+    let vm_dp_file = json!({"name": "dp", "type": "vm", "role": "data-plane", "vm": {"inventoryFile": "dp.yml"}});
+    let codes = |cp: &Value, dp: &Value| {
+        let mut p = cpdp(false, "disabled");
+        p["spec"]["profile"] = json!("distributed");
+        p["spec"]["environments"][0]["targets"] = json!([cp, dp]);
+        errors(p)
+    };
+    // Inline control-plane hosts: the URLs are derived for both kinds of data plane.
+    assert!(!has(&codes(&cp_inline, &k8s_dp), "BST-3072"));
+    assert!(!has(&codes(&cp_inline, &vm_dp_inline), "BST-3072"));
+    // An inventory-file control plane: a Kubernetes data plane cannot read it ...
+    assert!(has(&codes(&cp_file, &k8s_dp), "BST-3072"));
+    // ... nor can a VM data plane whose inventory Bastion generates ...
+    assert!(has(&codes(&cp_file, &vm_dp_inline), "BST-3072"));
+    // ... while a VM data plane with its own inventory file sets the URLs there.
+    assert!(!has(&codes(&cp_file, &vm_dp_file), "BST-3072"));
+}
+
 /// cp-dp on one Kubernetes target (role all) with the given grpcTls source.
 fn k8s_cpdp(grpc: Value) -> Value {
     let mut p = cpdp(false, "generated");

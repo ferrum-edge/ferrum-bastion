@@ -107,6 +107,12 @@ two, BST-3062). Bastion then writes its group variables next to the playbooks
 Ansible precedence applies: they override your inventory's `group_vars/all`, but a group or host
 variable of your inventory (`group_vars/ferrum_edge/`, `host_vars/`) still overrides them, so do
 not set the variables Bastion writes there.
+In cp-dp mode Bastion derives the data planes' `ferrum_edge_cp_grpc_urls` from inline
+control-plane `vm.hosts` only. With an inventory file for the control plane, set
+`ferrum_edge_cp_grpc_urls` for the `ferrum_dp` hosts in your inventory: Bastion then leaves it
+out of `playbooks/group_vars/ferrum_dp/`. A Kubernetes data-plane target, or a VM data-plane
+target with inline hosts, cannot read that inventory and needs a control plane with inline
+`vm.hosts` (BST-3072).
 `installMethod` is `binary` or `container`.
 
 ```bash

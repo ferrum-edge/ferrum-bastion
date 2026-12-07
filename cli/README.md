@@ -352,7 +352,7 @@ Rules worth knowing:
 | BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets |
 | BST-3063 | two compose targets would share a Compose project (`compose.projectName`, default `<stack>_<env>`, the name `deploy` passes) |
 | BST-3064 | cp-dp mode is not offered on compose |
-| BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
+| BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`; a Kubernetes data plane, or a VM data plane with inline hosts, needs control-plane hosts inline in `vm.hosts`, since Bastion does not read a `vm.inventoryFile`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
 | BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
 | BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix), as OpenTofu resolves it in the default workspace Bastion uses: an s3 `workspace_key_prefix` does not make two states distinct |

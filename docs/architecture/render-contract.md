@@ -253,7 +253,9 @@ Generated parameter files: `inventory.yml` and `group_vars/all/bastion.yml` (plu
 `group_vars/ferrum_cp/` and `group_vars/ferrum_dp/` in cp-dp mode). With `vm.inventoryFile` there is
 no `inventory.yml` and the group variables go to `playbooks/group_vars/` instead: Ansible reads
 `group_vars/` next to the inventory source or next to the playbook, and the external inventory
-lives elsewhere.
+lives elsewhere. `group_vars/ferrum_dp/` carries `ferrum_edge_cp_grpc_urls` only when Bastion derives
+it from inline control-plane `vm.hosts`; otherwise the external inventory sets it (an empty
+generated value would override it).
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:
