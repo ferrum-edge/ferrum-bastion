@@ -42,7 +42,7 @@ ferrum-bastion deploy --env dev
 | `verify --env E [--allow-load-test]` | health checks of a deployed environment (blueprint fleets: every `gateway_endpoints` entry is probed from this machine); Anvil acceptance when the profile asks for it (Compose and VM targets; reported `skipped` on Kubernetes, where this machine has no route to the in-cluster proxy). A target in which no check passed and at least one was skipped is not verified: status `skipped`, `ok: false`, exit 4 |
 | `diff --env E` | unified diff between a fresh render and the last deployed render |
 | `drift --env E [--fail-on-drift]` | live state against the last deployment, read-only (compose images/services; per Helm release the live values and the release's Deployments/StatefulSets: missing workloads, `spec.replicas`, container images; `tofu plan -detailed-exitcode`); VM hosts are reported `not-checked`. `--fail-on-drift` exits 1 on any `drifted` item and also on any `not-checked` one (fail closed: what could not be read, for example workloads RBAC does not let this machine list, may have drifted), naming them |
-| `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
+| `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`, only when everything in it carries the ownership labels, BST-5307; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
 | `doctor` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses) |
 | `inventory` | environments, targets, waves |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog |
@@ -245,8 +245,15 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   BST-5202). Compose volumes and PVCs go only with `--delete-data`.
 - Compose destroy runs `docker compose --project-name <project> down --remove-orphans` (plus
   `--volumes` with `--delete-data`) for the Bastion project (`<stack>_<env>`, or
-  `compose.projectName`). Compose selects what to remove by project name; Bastion does not check
-  its own labels there.
+  `compose.projectName`). Compose selects what to remove by project name, so Bastion first lists
+  the project (`docker ps --all --filter label=com.docker.compose.project=<project>`,
+  `docker network ls`, `docker volume ls`; names and labels only). Networks and volumes count
+  when they carry that project label or, without any project label, are named `<project>_*`
+  (Compose would use a same-named one it did not create). If any of them lacks this stack
+  environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`),
+  `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
+  fails or cannot be parsed (BST-6013). Deploy runs the same check right before
+  `docker compose up` (refused with BST-5307, exit 5).
 - Managed infrastructure (`infrastructure.ownership: managed`) is not gated per database:
   `tofu plan -destroy` and `apply` remove the target's whole blueprint, including any database,
   disks and load balancer, and there is no variant that keeps data. So when a selected target has
@@ -331,8 +338,9 @@ Rules worth knowing:
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
+| BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels; `up` and `down` act on the whole project, so neither is run |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
-| BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it) |
+| BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |
 | BST-6014 | a rendered manifest of `manifests/` cannot be read as Kubernetes objects of the target's namespace (edited by hand?): render again |
 | BST-6301 | infrastructure destroy found no state although a provision succeeded |
 

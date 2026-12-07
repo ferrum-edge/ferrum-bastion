@@ -1696,7 +1696,15 @@ pub fn destroy_targets(
                 if delete_data {
                     args.push("--volumes");
                 }
-                a.run(&t.name, &tc.compose_cmd(&args));
+                let down = tc.compose_cmd(&args);
+                // `down` acts on the whole project: never on one that holds objects of another
+                // owner (BST-5307).
+                match ex.compose_ownership(tc) {
+                    Ok(_) => {
+                        a.run(&t.name, &down);
+                    }
+                    Err(e) => a.act(&t.name, format!("{} (not run)", down.display()), Err(e)),
+                }
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {

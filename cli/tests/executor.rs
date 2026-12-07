@@ -2962,3 +2962,146 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
             .contains_key(&("secret".into(), "ferrum-edge-admin-tls".into()))
     );
 }
+
+/// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
+/// project: name, Compose project, Bastion stack, environment and ownership labels.
+fn compose_objects(fake: &FakeRunner, containers: &str, networks: &str, volumes: &str) {
+    fake.ok(&["docker", "ps", "--all", "--filter"], containers);
+    fake.ok(&["docker", "network", "ls"], networks);
+    fake.ok(&["docker", "volume", "ls"], volumes);
+}
+
+const DEMO_CONTAINERS: &str = "demo_dev-edge-1\tdemo_dev\tdemo\tdev\tmanaged\ndemo_dev-postgres-1\tdemo_dev\tdemo\tdev\tmanaged\n";
+const DEMO_NETWORKS: &str = "bridge\t\t\t\t\ndemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\n";
+const DEMO_VOLUMES: &str = "demo_dev_postgres-data\tdemo_dev\tdemo\tdev\tmanaged\nother_postgres-data\tother\t\t\t\ndemo_dev2_postgres-data\tdemo_dev2\t\t\t\n";
+
+/// `docker compose up` and `down` act on the whole project: both run only when every container,
+/// network and volume of the project (or a same-named network or volume Compose would use)
+/// carries this stack environment's ownership labels.
+#[test]
+fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let up = |fake: &FakeRunner| find(&fake.calls(), &["up", "-d", "--wait"]).len();
+
+    // Bastion's own project (another project's volumes, and unrelated networks, do not count).
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(up(&fake), 1);
+    // Names and labels only, and the containers by the project label.
+    let calls = fake.calls();
+    let ps = find(&calls, &["docker", "ps", "--all", "--filter"]);
+    assert_eq!(ps.len(), 1);
+    let argv = ps[0].argv();
+    assert!(
+        argv.iter()
+            .any(|a| a == "label=com.docker.compose.project=demo_dev"),
+        "{argv:?}"
+    );
+    for listing in [
+        &["docker", "network", "ls"][..],
+        &["docker", "volume", "ls"][..],
+    ] {
+        let l = find(&calls, listing);
+        assert_eq!(l.len(), 1, "{listing:?}");
+        let format = after(&l[0].argv(), "--format", 1).to_string();
+        assert!(
+            format.contains("com.ferrumedge.bastion.ownership"),
+            "{format}"
+        );
+    }
+
+    // Another project's container under the same name, a container of another Bastion stack
+    // environment, and a same-named volume Compose did not create: deploy is refused before
+    // `up`, destroy before `down`, and nothing is changed.
+    for (containers, volumes, why) in [
+        (
+            format!("{DEMO_CONTAINERS}demo_dev-web-1\tdemo_dev\t\t\t\n"),
+            DEMO_VOLUMES.to_string(),
+            "container demo_dev-web-1 (no Bastion ownership labels)",
+        ),
+        (
+            "demo_dev-edge-1\tdemo_dev\tshop\tdev\tmanaged\n".to_string(),
+            DEMO_VOLUMES.to_string(),
+            "container demo_dev-edge-1 (labels stack=shop, environment=dev, ownership=managed)",
+        ),
+        (
+            DEMO_CONTAINERS.to_string(),
+            "demo_dev_nexus-data\t\t\t\t\n".to_string(),
+            "volume demo_dev_nexus-data (no Bastion ownership labels)",
+        ),
+    ] {
+        let fake = FakeRunner::new();
+        fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+        compose_objects(&fake, &containers, DEMO_NETWORKS, &volumes);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        assert_eq!(code, 5, "{doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-5307") && text.contains(why),
+            "{why}: {doc:#}"
+        );
+        assert_eq!(up(&fake), 0);
+
+        let fake = FakeRunner::new();
+        compose_objects(&fake, &containers, DEMO_NETWORKS, &volumes);
+        let (code, doc) = f.json(
+            &fake,
+            &[
+                "destroy",
+                "--env",
+                "dev",
+                "--confirm",
+                "dev",
+                "--delete-data",
+            ],
+        );
+        assert_eq!(code, 1, "{doc:#}");
+        assert_eq!(doc["status"], "failed", "{doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-5307") && text.contains(why),
+            "{why}: {doc:#}"
+        );
+        assert!(
+            find(&fake.calls(), &["down"]).is_empty(),
+            "{:#?}",
+            fake.lines()
+        );
+    }
+
+    // A listing that cannot be read is not taken as an empty project.
+    let fake = FakeRunner::new();
+    compose_objects(
+        &fake,
+        "<html>proxy error</html>",
+        DEMO_NETWORKS,
+        DEMO_VOLUMES,
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
+    assert_eq!(up(&fake), 0);
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["docker", "volume", "ls"],
+        1,
+        "Cannot connect to the Docker daemon",
+    );
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "destroy",
+            "--env",
+            "dev",
+            "--confirm",
+            "dev",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(find(&fake.calls(), &["down"]).is_empty());
+}

@@ -349,7 +349,11 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                 "deploy",
                 "deploy",
                 "docker",
-                tc.compose_up().display(),
+                format!(
+                    "{} once `docker ps --all`, `docker network ls` and `docker volume ls` show that every container, network and volume of project {} carries this stack environment's ownership labels (otherwise refused, BST-5307)",
+                    tc.compose_up().display(),
+                    render::compose::project_name(eff, t)
+                ),
                 StepKind::ComposeUp,
             ));
         }

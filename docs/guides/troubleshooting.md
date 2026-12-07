@@ -322,6 +322,20 @@ deleting the namespace would delete them.
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
 
+## Docker Compose ownership
+
+### `Compose project <project> holds objects not created by Bastion` (BST-5307)
+
+`docker compose up` and `down` act on every container, network and volume of a project name, so
+Bastion runs them only when everything in the project carries its ownership labels for this
+stack and environment (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`). A
+network or volume named `<project>_*` without any Compose project label counts too: Compose
+would use it. The message names the first objects without them. Usually another deployment, or
+a project started by hand, uses the same name (an explicit `compose.projectName`). Set
+`compose.projectName` on this target to a name nothing else uses, or, after checking what that
+project is, remove it yourself (`docker compose --project-name <project> down`). Deploy refuses
+with exit 5; destroy removes nothing for that target and reports it `failed`.
+
 ## Destroy
 
 ### `<target> has managed infrastructure: ... destroy needs --delete-data` (BST-5203, exit 5)

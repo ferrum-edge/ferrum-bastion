@@ -329,6 +329,95 @@ pub fn lease_delete_options(resource_version: &str) -> Vec<u8> {
 }
 
 /// Detect the compose CLI: `docker compose` (plugin) or the standalone `docker-compose`.
+/// The labels `docker` prints for each object of a Compose project listing, after its name:
+/// the Compose project, then Bastion's stack, environment and ownership labels.
+const COMPOSE_LABEL_FIELDS: &str = "\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.ferrumedge.bastion.stack\"}}\t{{.Label \"com.ferrumedge.bastion.environment\"}}\t{{.Label \"com.ferrumedge.bastion.ownership\"}}";
+
+/// How long one `docker` listing of a Compose project may take.
+const COMPOSE_LISTING_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The `docker` listings (kind, argv after `docker`) that find what `docker compose up` or
+/// `down` of Compose project `project` acts on: its containers (by the project label), and the
+/// networks and volumes with that project label or, without any project label, named
+/// `<project>_*` (Compose would use a same-named network or volume it did not create). Each line
+/// is the name and [`COMPOSE_LABEL_FIELDS`], tab-separated; names and labels only.
+pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
+    let row = |name: &str| format!("{{{{{name}}}}}{COMPOSE_LABEL_FIELDS}");
+    vec![
+        (
+            "container",
+            vec![
+                "ps".into(),
+                "--all".into(),
+                "--filter".into(),
+                format!("label=com.docker.compose.project={project}"),
+                "--format".into(),
+                row(".Names"),
+            ],
+        ),
+        (
+            "network",
+            vec![
+                "network".into(),
+                "ls".into(),
+                "--format".into(),
+                row(".Name"),
+            ],
+        ),
+        (
+            "volume",
+            vec![
+                "volume".into(),
+                "ls".into(),
+                "--format".into(),
+                row(".Name"),
+            ],
+        ),
+    ]
+}
+
+/// The objects of Compose project `project` in a [`compose_listings`] output of `kind`: how
+/// many there are, and those without this stack environment's three ownership labels (as
+/// `kind name (detail)`). A line that is not five tab-separated fields is an error (BST-6013):
+/// what the project holds is never guessed.
+pub fn parse_compose_listing(
+    eff: &crate::model::Effective,
+    project: &str,
+    kind: &str,
+    text: &str,
+) -> Result<(usize, Vec<String>)> {
+    let prefix = format!("{project}_");
+    let mut found = 0;
+    let mut foreign = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [name, proj, stack, env, own] = f[..] else {
+            return Err(BastionError::failure(
+                "BST-6013",
+                format!(
+                    "cannot read the {kind}s of Compose project {project}: unexpected line '{}'",
+                    line.chars().take(120).collect::<String>()
+                ),
+            ));
+        };
+        let name = name.trim();
+        if !(proj == project || (proj.is_empty() && name.starts_with(&prefix))) {
+            continue;
+        }
+        found += 1;
+        if stack == eff.stack() && env == eff.env.name && own == "managed" {
+            continue;
+        }
+        let detail = if stack.is_empty() && env.is_empty() && own.is_empty() {
+            "no Bastion ownership labels".to_string()
+        } else {
+            format!("labels stack={stack}, environment={env}, ownership={own}")
+        };
+        foreign.push(format!("{kind} {name} ({detail})"));
+    }
+    Ok((found, foreign))
+}
+
 pub fn detect_compose(runner: &dyn Runner) -> Result<Vec<String>> {
     // An operator interrupt during a probe stops the run; it is not "Compose is missing".
     let interrupted = |e: RunError| BastionError::failure("BST-6005", e.to_string());
@@ -455,6 +544,7 @@ impl<'a> Executor<'a> {
             }
             StepKind::ComposeSecrets => self.compose_secrets(),
             StepKind::ComposeUp => {
+                self.compose_ownership(tc)?;
                 self.run(&tc.compose_up())?;
                 Ok(format!(
                     "compose project {} is up",
@@ -679,6 +769,50 @@ impl<'a> Executor<'a> {
             written.join(", "),
             dir.display()
         ))
+    }
+
+    /// Ownership check of the Compose project of `tc` (read-only), right before `up` or
+    /// `down`, which act on the whole project: every container, network and volume
+    /// [`compose_listings`] finds must carry this stack environment's ownership labels, or the
+    /// command is refused (BST-5307): another deployment that uses the same project name (an
+    /// explicit `compose.projectName`, or a project started by hand) is never recreated or
+    /// removed. Returns how many objects the project has.
+    pub fn compose_ownership(&self, tc: &TargetCtx) -> Result<usize> {
+        let project = compose::project_name(self.ctx.eff, &tc.target);
+        let mut found = 0;
+        let mut foreign = Vec::new();
+        for (kind, args) in compose_listings(&project) {
+            let spec = CommandSpec::new("docker", args).timeout(COMPOSE_LISTING_TIMEOUT);
+            let out = self.run_read(&spec)?;
+            let (n, f) = parse_compose_listing(self.ctx.eff, &project, kind, &out.stdout)?;
+            found += n;
+            foreign.extend(f);
+        }
+        if foreign.is_empty() {
+            return Ok(found);
+        }
+        let shown: Vec<&String> = foreign.iter().take(5).collect();
+        let more = if foreign.len() > shown.len() {
+            format!(" and {} more", foreign.len() - shown.len())
+        } else {
+            String::new()
+        };
+        Err(BastionError::policy(
+            "BST-5307",
+            format!(
+                "Compose project {project} holds objects not created by Bastion for {}/{}: {}{more}",
+                self.ctx.stack(),
+                self.ctx.env(),
+                shown
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .with_hint(format!(
+            "`docker compose up` and `down` act on the whole project, so Bastion never runs them on a project it does not own: set `compose.projectName` on this target to a name no other deployment uses, or remove that project yourself (`docker compose --project-name {project} down`) after checking it"
+        )))
     }
 
     // --- kubernetes --------------------------------------------------------------------------
