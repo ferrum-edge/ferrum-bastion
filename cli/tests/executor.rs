@@ -3873,6 +3873,66 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
             .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
     );
 
+    // Who wrote the Secret cannot be read (RBAC, a transient API error): the Certificate is
+    // kept as well, so a later destroy can still read, label and remove both.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    fake.fail(
+        &[
+            "kubectl",
+            "get",
+            "secret",
+            "ferrum-edge-admin-tls",
+            ferrum_bastion::exec::PRODUCED_SECRET_FIELDS,
+        ],
+        1,
+        "Error from server (Forbidden): secrets \"ferrum-edge-admin-tls\" is forbidden",
+    );
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 4, "{doc:#}");
+    assert_eq!(
+        action(
+            &doc,
+            "Secret ferrum/ferrum-edge-admin-tls (origin): Certificate ferrum/ferrum-edge-admin-tls left in place"
+        )["status"],
+        "failed"
+    );
+    let calls = fake.calls();
+    assert!(find(&calls, &["delete", "certificate.cert-manager.io"]).is_empty());
+    assert!(find(&calls, &["kubectl", "label"]).is_empty());
+    assert!(find(&calls, &["delete", "secret", "ferrum-edge-admin-tls"]).is_empty());
+    // The ExternalSecret, whose Secret's origin was read, is still removed.
+    assert_eq!(
+        find(
+            &calls,
+            &[
+                "delete",
+                "externalsecret.external-secrets.io",
+                "ferrum-edge-db"
+            ]
+        )
+        .len(),
+        1
+    );
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    {
+        let c = cluster.lock().unwrap();
+        for kind in ["certificate", "secret"] {
+            assert!(
+                !c.objects
+                    .contains_key(&(kind.into(), "ferrum-edge-admin-tls".into())),
+                "{kind}: {doc:#}"
+            );
+        }
+    }
+
     // Someone else's Certificate of the same name: left in place with its Secret; the namespace
     // is kept. The ExternalSecret is still removed.
     let (cluster, fake) = deployed_cluster(&f, &[]);

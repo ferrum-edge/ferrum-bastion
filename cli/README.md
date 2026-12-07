@@ -332,7 +332,8 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   ownership labels to that Secret (`kubectl label secret <name> <labels> --resource-version <rv>`,
   at the version it just read, never overwriting another value; this needs `patch` on Secrets).
   A retry after a failed Secret delete then still removes it. If the labels cannot be added, the
-  Certificate is not deleted either.
+  Certificate is not deleted either; nor is an ExternalSecret or Certificate whose Secret cannot
+  be read (`failed`), so a later destroy can still read, label and remove both.
 - `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
   fresh listing finds no object without this stack environment's ownership labels. The listing

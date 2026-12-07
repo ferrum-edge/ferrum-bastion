@@ -2669,9 +2669,10 @@ fn destroy_kubernetes_locked(
 /// Certificate is deleted, the Secret cert-manager issued for it gets this stack environment's
 /// ownership labels ([`exec::Executor::claim_secret`], at the resourceVersion of that read):
 /// once the Certificate is gone nothing else shows who the Secret belongs to, so a retry after
-/// a failed Secret delete still removes it. When the labels cannot be added, the Certificate is
-/// not deleted. Anything else is reported `skipped` and added to `kept`. Returns false when the
-/// Lease was lost.
+/// a failed Secret delete still removes it. When the labels cannot be added, or who wrote the
+/// Secret cannot be read, the object is not deleted (a later destroy reads, labels and removes
+/// both). Anything else is reported `skipped` and added to `kept`. Returns false when the Lease
+/// was lost.
 fn destroy_rendered_objects(
     a: &mut Actions,
     tc: &TargetCtx,
@@ -2727,15 +2728,25 @@ fn destroy_rendered_objects(
             continue;
         }
         let ours = owner == exec::LiveOwner::Ours;
-        // Who wrote its Secret, read while the object still exists.
+        // Who wrote its Secret, read while the object still exists. When that read fails, the
+        // object stays too: once it is gone, nothing may show who wrote the Secret, so a later
+        // destroy could no longer remove it.
         let origin = match &o.produces {
             None => None,
             Some(s) => match ex.secret_origin(tc, s) {
                 Ok(x) => Some((s.as_str(), x)),
                 Err(e) => {
-                    a.act(name, format!("Secret {ns}/{s} (origin)"), Err(e));
+                    let action = if ours {
+                        format!("Secret {ns}/{s} (origin): {what} left in place")
+                    } else {
+                        format!("Secret {ns}/{s} (origin)")
+                    };
+                    a.act(name, action, Err(e));
                     kept.push(format!("secret {s} (origin unreadable)"));
-                    None
+                    if ours {
+                        kept.push(what);
+                    }
+                    continue;
                 }
             },
         };
