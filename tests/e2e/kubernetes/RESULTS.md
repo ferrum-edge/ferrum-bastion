@@ -23,7 +23,9 @@ Images were loaded from the local Docker store into the node and run by digest (
 `evidence/pod-images-installed.txt` match the digests above). Values: the `api-management` profile
 plus `tests/e2e/kubernetes/values/*.yaml` (ClusterIP Service, oauth2-proxy and Ingress off, test
 NetworkPolicy peers, Edge `FERRUM_BACKEND_ALLOW_IPS=both` + `FERRUM_DB_POLL_INTERVAL=5`, Nexus
-`allowPrivateUpstreams=true`).
+`allowPrivateUpstreams=true`). From run 5 a second Edge release, `ferrum-edge-h3`, runs the
+`gateway-http3` profile plus `values/http3/ferrum-edge.yaml`: 1 replica, ClusterIP, one file-mode
+test proxy to the e2e backend, frontend TLS from the e2e CA.
 
 ## Runs
 
@@ -33,32 +35,39 @@ NetworkPolicy peers, Edge `FERRUM_BACKEND_ALLOW_IPS=both` + `FERRUM_DB_POLL_INTE
 | 2 | 2026-12-07T00:22:00Z | `make e2e-kind` | PASS | 29 passed, 0 failed | 130 s |
 | 3 | 2026-12-07T00:25:02Z | `make e2e-kind` (final script) | PASS | 29 passed, 0 failed | 129 s |
 | 4 | 2026-12-07T00:28:08Z | `tests/e2e/kubernetes/run.sh` (independent rerun by the integrating reviewer) | PASS | 29 passed, 0 failed | 129 s |
+| 5 | 2026-12-07T00:43:16Z | `make e2e-kind` (with the HTTP/3 release and assertions) | PASS | 34 passed, 0 failed | 142 s |
+| 6 | 2026-12-07T00:46:53Z | `tests/e2e/kubernetes/run.sh` (independent rerun by the integrating reviewer, includes the HTTP/3 release) | PASS | 34 passed, 0 failed | 137 s |
 
 ### Phase timings (seconds)
 
-| Phase | Run 1 | Run 2 | Run 3 |
-|---|---|---|---|
-| preflight (tools, digest drift, vendored-chart verification) | 0 | 0 | 0 |
-| create-cluster | 24 | 24 | 25 |
-| load-images (4 images) | 10 | 10 | 10 |
-| namespace-and-secrets (Secrets + admin CA/cert) | 1 | 0 | 1 |
-| install-postgres (`--wait`) | 8 | 9 | 7 |
-| install-edge (2 replicas, `--wait`) | 6 | 6 | 6 |
-| install-foundry-nexus (parallel, `--wait`) | 6 | 6 | 6 |
-| test-fixtures (backend + client pod) | 1 | 1 | 1 |
-| assert-ready | 1 | 1 | 1 |
-| assert-edge | 8 | 8 | 8 |
-| assert-foundry | 0 | 0 | 0 |
-| assert-nexus | 2 | 2 | 2 |
-| noop-upgrade (4 releases + 15 s settle) | 16 | 16 | 16 |
-| uninstall (fixtures, 4 releases, leftovers check) | 46 | 46 | 45 |
-| delete-cluster | 1 | 1 | 1 |
+| Phase | Run 1 | Run 2 | Run 3 | Run 5 |
+|---|---|---|---|---|
+| preflight (tools, digest drift, vendored-chart verification) | 0 | 0 | 0 | 1 |
+| create-cluster | 24 | 24 | 25 | 24 |
+| load-images (4 images) | 10 | 10 | 10 | 10 |
+| namespace-and-secrets (Secrets + admin CA/cert; run 5 also the frontend cert) | 1 | 0 | 1 | 0 |
+| install-postgres (`--wait`) | 8 | 9 | 7 | 8 |
+| install-edge (2 replicas, `--wait`) | 6 | 6 | 6 | 6 |
+| install-foundry-nexus (parallel, `--wait`) | 6 | 6 | 6 | 7 |
+| test-fixtures (backend + client pod) | 1 | 1 | 1 | 1 |
+| install-edge-http3 (1 replica, `--wait`) | - | - | - | 6 |
+| assert-ready | 1 | 1 | 1 | 1 |
+| assert-edge | 8 | 8 | 8 | 12 |
+| assert-http3 | - | - | - | 0 |
+| assert-foundry | 0 | 0 | 0 | 1 |
+| assert-nexus | 2 | 2 | 2 | 2 |
+| noop-upgrade (4 releases, run 5: 5 releases; + 15 s settle) | 16 | 16 | 16 | 16 |
+| uninstall (fixtures, 4 releases, run 5: 5 releases; leftovers check) | 46 | 46 | 45 | 46 |
+| delete-cluster | 1 | 1 | 1 | 1 |
 
-### Assertions (identical in all three runs)
+### Assertions
 
-| Assertion | Observed (run 2; runs 1 and 3 identical apart from pod names) |
+Runs 1-4 recorded the 29 assertions below without the `http3-*` rows. Run 5 recorded all 34: the 4
+`http3-*` rows and a fifth `upgrade-revision-bumped` for `ferrum-edge-h3`.
+
+| Assertion | Observed (run 2, and run 5 where marked; other runs identical apart from pod names) |
 |---|---|
-| all-pods-ready | 7/7 pods Ready (2 Edge, 2 Foundry, 1 Nexus, 1 PostgreSQL, 1 test client) |
+| all-pods-ready | 7/7 pods Ready (2 Edge, 2 Foundry, 1 Nexus, 1 PostgreSQL, 1 test client); run 5: 8/8 with the HTTP/3 Edge pod |
 | edge-two-replicas-ready | `readyReplicas=2` |
 | image-pinned-by-digest (x4) | every pod image is `repo@sha256:<catalog digest>` |
 | edge-cli-health | `ferrum-edge health --tls --tls-no-verify --host 127.0.0.1` exit 0 inside an Edge pod |
@@ -69,17 +78,21 @@ NetworkPolicy peers, Edge `FERRUM_BACKEND_ALLOW_IPS=both` + `FERRUM_DB_POLL_INTE
 | proxied-request-replica (x2) | each Edge pod IP `:8000` directly: 200 `bastion-e2e-ok` (proxy propagated to the 2nd replica through the database) |
 | admin-networkpolicy-blocks-unlisted-pod | unlisted client pod -> admin 9443: `blocked:timeout` |
 | proxy-port-open-to-client | client pod -> proxy Service port 80: open |
+| http3-service-udp-port-equals-proxy-https-port (run 5) | Service `ferrum-edge-h3-ferrum-gateway`: `http=TCP/80 https=TCP/443 https-quic=UDP/443`; Deployment `FERRUM_PROXY_HTTPS_PORT=443` |
+| http3-nonroot-container-binds-443 (run 5) | pod Ready, 0 restarts, `runAsNonRoot=true`, `runAsUser=65532`, sysctl `net.ipv4.ip_unprivileged_port_start=443`; the pod log shows `Proxy listener started on 0.0.0.0:443` and `HTTP/3 (QUIC) listener started on 0.0.0.0:443` |
+| http3-alt-svc-port-equals-service-port (run 5) | client pod -> `https://ferrum-edge-h3-ferrum-gateway.ferrum.svc:443/bastion-e2e/h3`, certificate verified against the e2e CA: 200 `bastion-e2e-ok /h3`, TLSv1.3, `Alt-Svc: h3=":443"; ma=86400`; port 443 == Service UDP port 443 |
+| http3-quic-answers-on-service-udp-port (run 5) | a 1200-byte QUIC long-header datagram with reserved version 0x1a2a3a4a sent to the Service (ClusterIP) UDP 443 got a Version Negotiation reply after 1 datagram, connection IDs echoed, versions `0a1a2a3a` (grease), `00000001` (QUIC v1), `ff00001d`-`ff000022` (drafts) |
 | foundry-ready | `/api/health/ready` through the Service: 200 `{"status":"ready","ready":true}` |
 | foundry-session-without-proof-401 | `/api/auth/session` without the proxy proof: 401 |
 | foundry-trusted-proxy-session | with `X-Ferrum-Auth-Secret` + identity headers: 200, principal `e2e-user@example.test`, role viewer, authMode trusted-proxy |
 | nexus-health-ok | `/api/health`: HTTP 200, top-level `status=ok`, database ok, edge ok |
 | nexus-edge-reachable | `/api/health/edge`: HTTP 200, `status=ok`, `ready=true` |
-| upgrade-revision-bumped (x4) | every release at revision 2 after an identical `helm upgrade` |
-| upgrade-no-pod-restarts | 6 release pods: same UIDs and restart counts before/after |
+| upgrade-revision-bumped (x4; run 5 x5) | every release at revision 2 after an identical `helm upgrade` |
+| upgrade-no-pod-restarts | 6 release pods (run 5: 7): same UIDs and restart counts before/after |
 | helm-releases-gone | `helm list` empty after uninstall |
 | uninstall-removes-all-but-pvcs | only `persistentvolumeclaim/data-ferrum-postgres-0` carries a release label |
 | pvcs-retained | `data-ferrum-postgres-0` kept |
-| evidence-free-of-secret-values | no generated secret or JWT found in the 35 evidence files |
+| evidence-free-of-secret-values | no generated secret or JWT found in the 35 evidence files (run 5: 39) |
 
 ### Recorded findings (not assertions)
 
@@ -91,7 +104,9 @@ NetworkPolicy peers, Edge `FERRUM_BACKEND_ALLOW_IPS=both` + `FERRUM_DB_POLL_INTE
 ## Not covered
 
 oauth2-proxy with a real IdP; the `local`, `gateway`, `enterprise`, `distributed` and `ai-gateway`
-profiles; Nexus SQLite + PVC; multi-node scheduling (PDB, topology spread); ServiceMonitor scraping;
+profiles; a full QUIC handshake and HTTP/3 request (there is no pinned HTTP/3 client in the e2e; the
+Version Negotiation reply proves only that a QUIC endpoint answers on the Service UDP port); a
+`LoadBalancer` Service with mixed TCP/UDP; Nexus SQLite + PVC; multi-node scheduling (PDB, topology spread); ServiceMonitor scraping;
 ExternalSecrets; Argo CD / Flux; managed Kubernetes services; amd64 nodes (CI runs the same script
 on ubuntu amd64, where images not present locally are pulled by digest and Nexus is built with
 `scripts/build-nexus-image.sh`; no CI result is recorded here yet).

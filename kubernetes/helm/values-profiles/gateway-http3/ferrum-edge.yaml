@@ -1,0 +1,75 @@
+# Profile: gateway-http3 - the `gateway` profile with HTTP/3 (QUIC) on 443. Release ferrum-edge.
+#
+# Rule: the port clients reach over UDP MUST equal FERRUM_PROXY_HTTPS_PORT. Edge advertises
+# `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"; ma=86400` once its QUIC listener is live
+# (ferrum-edge v1.0.1 docs/http3.md:44-49, src/proxy/mod.rs:11262-11266,12216-12231). The chart sets
+# FERRUM_PROXY_HTTPS_PORT from ports.proxyHttps and publishes Service port service.httpsPort
+# (default 443) for both TCP `https` and UDP `https-quic`. With the chart defaults (8443 -> 443)
+# clients are told to dial UDP 8443 on the load balancer, where nothing listens. So here
+# ports.proxyHttps == service.httpsPort == 443, and the container binds 443 as non-root through the
+# namespaced safe sysctl net.ipv4.ip_unprivileged_port_start (allowed by default by the kubelet and
+# by Pod Security baseline/restricted since Kubernetes 1.22). tests/e2e/kubernetes/static.sh
+# fails any render whose Service UDP port differs from FERRUM_PROXY_HTTPS_PORT.
+#
+# Requires: Secret ferrum-edge-frontend-tls (type kubernetes.io/tls, keys tls.crt/tls.key) for the
+# public host names, and a LoadBalancer that carries TCP and UDP on the same port (Kubernetes
+# MixedProtocolLBService, GA in 1.26, plus cloud-provider support). An L7 load balancer or Ingress
+# terminates TCP only and cannot carry QUIC.
+mode: file
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 2
+ferrumNamespace: ferrum
+admin:
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+file:
+  inlineConfig: |
+    version: "1"
+    proxies: []
+    consumers: []
+    plugin_configs: []
+# Container HTTPS (TCP) and QUIC (UDP) port; the chart derives FERRUM_PROXY_HTTPS_PORT from it
+# (vendor/ferrum-gateway/templates/_helpers.tpl) - never set that variable in env.
+ports:
+  proxyHttps: 443
+service:
+  type: LoadBalancer
+  # MUST equal ports.proxyHttps (see the rule above).
+  httpsPort: 443
+# Merged into the chart's default podSecurityContext (runAsNonRoot, UID/GID 65532, seccomp
+# RuntimeDefault stay). Lets the non-root process bind 443 inside the pod's network namespace only.
+podSecurityContext:
+  sysctls:
+    - name: net.ipv4.ip_unprivileged_port_start
+      value: "443"
+tls:
+  frontend:
+    # Mounted at /etc/ferrum/tls/frontend; the chart sets FERRUM_FRONTEND_TLS_{CERT,KEY}_PATH.
+    # Without frontend TLS Edge starts no HTTPS or QUIC listener (docs/http3.md:46-49).
+    enabled: true
+    secretName: ferrum-edge-frontend-tls
+env:
+  # ferrum-edge v1.0.1 docs/http3.md:32-49, docs/configuration.md:1021.
+  FERRUM_ENABLE_HTTP3: "true"
+  FERRUM_LOG_LEVEL: warn
+extraEnv:
+  - name: FERRUM_BASIC_AUTH_HMAC_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: ferrum-edge-credentials
+        key: basic-auth-hmac-secret
+resources:
+  requests: {cpu: 250m, memory: 64Mi}
+  limits: {cpu: "2", memory: 256Mi}
+networkPolicy:
+  enabled: true
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: production
+  bastion.ferrumedge.com/ownership: managed

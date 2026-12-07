@@ -1,0 +1,30 @@
+# kind e2e overrides for release ferrum-edge-h3, layered on
+# kubernetes/helm/values-profiles/gateway-http3/ferrum-edge.yaml. Port layout (container 443 via the
+# unprivileged-port sysctl, Service TCP+UDP 443), frontend TLS, FERRUM_ENABLE_HTTP3 and the
+# NetworkPolicy are the profile under test. run.sh creates Secret ferrum-edge-frontend-tls from the
+# e2e CA for the ferrum-edge-h3-ferrum-gateway Service names.
+replicaCount: 1
+service:
+  type: ClusterIP   # kind has no LoadBalancer implementation
+file:
+  # TEST SCAFFOLDING ONLY (Bastion never writes gateway resources, ADR-0005): one proxy to the e2e
+  # backend so HTTPS responses come from a real proxied request. Fields: ferrum-edge v1.0.1
+  # docs/configuration.md:1399-1449.
+  inlineConfig: |
+    version: "1"
+    proxies:
+      - id: bastion-e2e-h3
+        name: bastion-e2e-h3
+        listen_path: /bastion-e2e
+        backend_scheme: http
+        backend_host: backend.bastion-e2e-backend.svc.cluster.local
+        backend_port: 8080
+        auth_mode: single
+    consumers: []
+    plugin_configs: []
+env:
+  # The e2e test backend is an in-cluster Service (private IP). docs/configuration.md:1084.
+  FERRUM_BACKEND_ALLOW_IPS: both
+  FERRUM_LOG_LEVEL: info
+commonLabels:
+  bastion.ferrumedge.com/environment: e2e

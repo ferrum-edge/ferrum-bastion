@@ -2,8 +2,10 @@
 # Static checks for the Kubernetes bundle (no cluster needed):
 #   1. vendored charts are byte-identical to UPSTREAM.md;
 #   2. `helm lint --strict` on every bridge chart (each ci/*.yaml) and the vendored gateway chart;
-#   3. `helm template` for every values profile (+ the kind e2e overrides) -> kubeconform -strict;
-#   4. negative renders: unsafe or unbootable values must be refused;
+#   3. `helm template` for every values profile (+ the kind e2e overrides) -> kubeconform -strict,
+#      and the HTTP/3 port rule on every render that publishes a QUIC (UDP) Service port;
+#   4. negative renders: unsafe or unbootable values must be refused, and HTTP/3 port mismatches
+#      must be flagged;
 #   5. kustomize base is current and every overlay builds -> kubeconform;
 #   6. kubernetes/manifests and gitops examples -> kubeconform.
 # CRDs (ServiceMonitor, HTTPRoute, ExternalSecret, Argo CD, Flux, ...) are validated against the
@@ -112,7 +114,45 @@ for values in "$E2E"/*.yaml; do
   release=$(basename "$values" .yaml)
   render "e2e-$release" "$release" "$K8S/helm/values-profiles/api-management/$release.yaml" "$values"
 done
+render e2e-http3-ferrum-edge ferrum-edge "$K8S/helm/values-profiles/gateway-http3/ferrum-edge.yaml" \
+  "$E2E/http3/ferrum-edge.yaml"
 kubeconform_dir profiles "$OUT/rendered"
+
+# 3b. HTTP/3 port rule. Edge advertises `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (ferrum-edge
+# v1.0.1 docs/http3.md:44-49), so the Service UDP port clients are sent to MUST equal
+# FERRUM_PROXY_HTTPS_PORT. With the vendored chart that means service.httpsPort == ports.proxyHttps.
+# Prints "none" (no UDP https-quic port), "ok <port>" or "mismatch <ports>".
+h3_port_rule() {   # h3_port_rule RENDERED-FILE
+  awk '
+    /^---/ { kind = "" }
+    /^kind: / { kind = $2 }
+    kind == "Service" && prev ~ /- name: https-quic$/ && $1 == "port:" { udp = $2 }
+    kind == "Service" && prev ~ /- name: https$/ && $1 == "port:" { tcp = $2 }
+    prev ~ /- name: proxy-h3-udp$/ && $1 == "containerPort:" { cport = $2 }
+    prev ~ /- name: FERRUM_PROXY_HTTPS_PORT$/ && $1 == "value:" { env = $2; gsub(/"/, "", env) }
+    { prev = $0 }
+    END {
+      if (udp == "") { print "none"; exit }
+      if (udp == tcp && udp == cport && udp == env) { print "ok " udp; exit }
+      printf "mismatch Service-UDP=%s Service-TCP=%s containerPort=%s FERRUM_PROXY_HTTPS_PORT=%s\n", udp, tcp, cport, env
+    }' "$1"
+}
+H3_RENDERS=0
+for f in "$OUT"/rendered/*.yaml; do
+  verdict=$(h3_port_rule "$f")
+  case "$verdict" in
+    none) ;;
+    ok*) H3_RENDERS=$((H3_RENDERS + 1)); ok "HTTP/3 port rule $(basename "$f" .yaml): Service UDP == FERRUM_PROXY_HTTPS_PORT (${verdict#ok })" ;;
+    *) bad "HTTP/3 port rule $(basename "$f" .yaml): $verdict" ;;
+  esac
+done
+for label in gateway-http3-ferrum-edge e2e-http3-ferrum-edge; do
+  if [ -f "$OUT/rendered/$label.yaml" ] && [ "$(h3_port_rule "$OUT/rendered/$label.yaml")" != none ]; then
+    ok "$label publishes a UDP (QUIC) Service port"
+  else
+    bad "$label publishes no UDP (QUIC) Service port (HTTP/3 or frontend TLS missing?)"
+  fi
+done
 
 # 4. Negative renders: each must FAIL with the expected message --------------------------------------
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"
@@ -145,6 +185,26 @@ expect_refused "nexus postgres without db secret" "requires database.existingSec
 expect_refused "nexus empty image digest" "digest is required" "$NEXUS" -f "$NEXUS_CI" --set image.digest=
 expect_refused "postgres missing existingSecret" "existingSecret is required" "$POSTGRES" --set existingSecret=
 expect_refused "gateway image.digest key (upstream schema)" "additional properties" "$GATEWAY" --set image.digest=sha256:abc
+# The HTTP/3 port rule must flag a Service UDP port that differs from FERRUM_PROXY_HTTPS_PORT.
+expect_port_mismatch() {   # expect_port_mismatch DESCRIPTION helm-template-args...
+  local desc=$1 f="$OUT/rendered-negative-h3.yaml" verdict
+  shift
+  if ! helm template neg "$@" --namespace ferrum --kube-version "$KUBE_VERSION" >"$f" 2>"$f.err"; then
+    bad "HTTP/3 port rule negative did not render: $desc ($(head -2 "$f.err"))"
+    return
+  fi
+  verdict=$(h3_port_rule "$f")
+  case "$verdict" in
+    mismatch*) ok "HTTP/3 port rule flags: $desc (${verdict#mismatch })" ;;
+    *) bad "HTTP/3 port rule missed: $desc ($verdict)" ;;
+  esac
+}
+H3_PROFILE="$K8S/helm/values-profiles/gateway-http3/ferrum-edge.yaml"
+expect_port_mismatch "HTTP/3 on chart default ports (container 8443, Service 443)" "$GATEWAY" \
+  -f "$K8S/helm/values-profiles/gateway/ferrum-edge.yaml" --set-string env.FERRUM_ENABLE_HTTP3=true \
+  --set tls.frontend.enabled=true --set-string tls.frontend.secretName=ferrum-edge-frontend-tls
+expect_port_mismatch "gateway-http3 with ports.proxyHttps=8443" "$GATEWAY" -f "$H3_PROFILE" --set ports.proxyHttps=8443
+expect_port_mismatch "gateway-http3 with service.httpsPort=8443" "$GATEWAY" -f "$H3_PROFILE" --set service.httpsPort=8443
 
 # 5. Kustomize --------------------------------------------------------------------------------------
 if "$K8S/kustomize/regenerate-base.sh" --check >"$OUT/kustomize-check.log" 2>&1; then

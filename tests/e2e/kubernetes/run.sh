@@ -9,11 +9,14 @@
 #     by both Edge replicas to a test backend;
 #   - Foundry readiness and trusted-proxy authentication; Nexus /api/health and /api/health/edge;
 #   - the admin NetworkPolicy blocks an unlisted pod;
+#   - HTTP/3 (gateway-http3 profile, release ferrum-edge-h3): the non-root container binds 443, the
+#     Service publishes TCP+UDP 443 == FERRUM_PROXY_HTTPS_PORT, the Alt-Svc header's port equals the
+#     Service port, and a QUIC datagram sent to the Service UDP port gets a Version Negotiation reply;
 #   - a no-change `helm upgrade` bumps the revision without restarting pods;
 #   - `helm uninstall` removes everything except PersistentVolumeClaims.
 #
-# The proxy created through the admin API is TEST SCAFFOLDING ONLY: Bastion itself never writes
-# gateway resources (ADR-0005).
+# The proxy created through the admin API and the one in values/http3/ferrum-edge.yaml are TEST
+# SCAFFOLDING ONLY: Bastion itself never writes gateway resources (ADR-0005).
 #
 # Secrets are generated here, never printed, never passed on a command line, and redacted from
 # the evidence. Scratch output: tests/e2e/kubernetes/.work/ (git-ignored). CI evidence:
@@ -45,6 +48,11 @@ OVERRIDES="$HERE/values"
 CHARTS="$ROOT/kubernetes/helm/charts"
 VENDOR="$ROOT/kubernetes/helm/vendor"
 ADMIN_PORT="${BASTION_E2E_ADMIN_PORT:-19443}"
+# HTTP/3 release: gateway-http3 profile + values/http3 overrides (file mode, 1 replica).
+H3_RELEASE=ferrum-edge-h3
+H3_PROFILE="$ROOT/kubernetes/helm/values-profiles/gateway-http3/ferrum-edge.yaml"
+H3_OVERRIDES="$HERE/values/http3/ferrum-edge.yaml"
+H3_SVC="$H3_RELEASE-ferrum-gateway"
 
 # kindest/node v1.36.1 (kind v0.32.0 default), pinned by digest. Kubernetes >= 1.29 is required by
 # the gateway chart's preStop sleep action and by the bridge charts' kubeVersion.
@@ -60,7 +68,7 @@ NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.0.0-40e21d0}"
 NEXUS_REPO=""
 NEXUS_DIGEST=""
 
-RELEASES="ferrum-postgres ferrum-edge ferrum-foundry ferrum-nexus"
+RELEASES="ferrum-postgres ferrum-edge ferrum-foundry ferrum-nexus $H3_RELEASE"
 CLUSTER_CREATED=0
 EVIDENCE_DONE=0
 PF_PID=""
@@ -412,6 +420,68 @@ s.setTimeout(4000, () => { console.log("blocked:timeout"); s.destroy(); process.
 s.on("connect", () => { console.log("open"); s.destroy(); process.exit(0); });
 s.on("error", (e) => { console.log("blocked:" + e.code); process.exit(0); });'
 
+# HTTPS GET verifying the server certificate against CA (PEM text; public material). Retries until
+# HTTP 200; prints "status=<code> tls=<version> alt-svc=<header> body=<text>".
+JS_HTTPS='
+const https = require("https");
+const [url, ca, tries] = process.argv.slice(1);
+const once = () => new Promise((resolve) => {
+  const req = https.get(url, { ca, timeout: 5000 }, (res) => {
+    const tls = res.socket && res.socket.getProtocol ? res.socket.getProtocol() : "?";
+    let body = "";
+    res.setEncoding("utf8");
+    res.on("data", (d) => { body += d; });
+    res.on("end", () => resolve({ status: res.statusCode, tls, altSvc: res.headers["alt-svc"] || "", body }));
+  });
+  req.on("timeout", () => req.destroy(new Error("timeout")));
+  req.on("error", (e) => resolve({ status: "ERR", tls: "-", altSvc: "", body: e.code || e.message }));
+});
+(async () => {
+  let r;
+  for (let i = 0; i < Number(tries || 1); i++) {
+    r = await once();
+    if (r.status === 200) break;
+    await new Promise((s) => setTimeout(s, 2000));
+  }
+  console.log("status=" + r.status + " tls=" + r.tls + " alt-svc=" + r.altSvc + " body=" +
+    String(r.body).slice(0, 200).replace(/\s+/g, " "));
+  process.exit(r.status === 200 ? 0 : 1);
+})();'
+
+# QUIC reachability over UDP without an HTTP/3 client: a 1200-byte long-header packet with the
+# reserved version 0x1a2a3a4a (RFC 9000 sections 15, 17.2) must be answered by any QUIC server with
+# a Version Negotiation packet (RFC 9000 section 6.1) echoing our connection IDs and listing its
+# versions. Exit 0 only when the reply lists QUIC v1 (00000001).
+JS_QUIC_VN='
+const dgram = require("dgram");
+const crypto = require("crypto");
+const [host, port, tries] = process.argv.slice(1);
+const dcid = crypto.randomBytes(8), scid = crypto.randomBytes(8);
+const pkt = Buffer.alloc(1200);
+pkt[0] = 0xc0;
+pkt.writeUInt32BE(0x1a2a3a4a, 1);
+pkt[5] = 8; dcid.copy(pkt, 6);
+pkt[14] = 8; scid.copy(pkt, 15);
+const s = dgram.createSocket("udp4");
+let sent = 0;
+const send = () => { sent++; s.send(pkt, Number(port), host); };
+s.on("message", (m, rinfo) => {
+  if (m.length < 7 || !(m[0] & 0x80) || m.readUInt32BE(1) !== 0) return;
+  const dl = m[5], d = m.subarray(6, 6 + dl), sl = m[6 + dl], sc = m.subarray(7 + dl, 7 + dl + sl);
+  if (!d.equals(scid) || !sc.equals(dcid)) { console.log("version negotiation with wrong connection IDs"); process.exit(1); }
+  const v = [];
+  for (let o = 7 + dl + sl; o + 4 <= m.length; o += 4) v.push(m.readUInt32BE(o).toString(16).padStart(8, "0"));
+  console.log("version negotiation from " + rinfo.address + ":" + rinfo.port + " after " + sent +
+    " datagram(s), versions=" + v.join(","));
+  process.exit(v.includes("00000001") ? 0 : 1);
+});
+s.on("error", (e) => { console.log("ERR " + e.code); process.exit(1); });
+setInterval(() => {
+  if (sent >= Number(tries || 5)) { console.log("no reply after " + sent + " datagram(s)"); process.exit(1); }
+  send();
+}, 1000);
+send();'
+
 # ================================================================================================
 mkdir -p "$WORK"
 rm -rf "$EVIDENCE" "$PKI" "$WORK/rendered"
@@ -425,6 +495,7 @@ done
 grep -q "$EDGE_DIGEST" "$PROFILE/ferrum-edge.yaml" || die "Edge digest drifted from $PROFILE/ferrum-edge.yaml"
 grep -q "$FOUNDRY_DIGEST" "$PROFILE/ferrum-foundry.yaml" || die "Foundry digest drifted from the profile"
 grep -q "$POSTGRES_DIGEST" "$PROFILE/ferrum-postgres.yaml" || die "PostgreSQL digest drifted from the profile"
+grep -q "$EDGE_DIGEST" "$H3_PROFILE" || die "Edge digest drifted from $H3_PROFILE"
 "$ROOT/scripts/verify-vendored-charts.sh" >/dev/null || die "vendored charts do not match UPSTREAM.md"
 if in_lines "$CLUSTER" "$(kind get clusters 2>/dev/null)"; then
   die "a kind cluster named $CLUSTER already exists; delete it first (kind delete cluster --name $CLUSTER)"
@@ -498,6 +569,23 @@ chmod 600 "$PKI"/*.key
 k create secret generic ferrum-edge-admin-tls -n "$NS" --type=kubernetes.io/tls \
   --from-file=tls.crt="$PKI/tls.crt" --from-file=tls.key="$PKI/tls.key" --from-file=ca.crt="$PKI/ca.crt" >/dev/null
 k label secret ferrum-edge-admin-tls -n "$NS" bastion.ferrumedge.com/e2e=true >/dev/null
+
+# Frontend (proxy) TLS for the HTTP/3 release, from the same private CA. QUIC requires TLS 1.3 and
+# Edge starts no HTTPS/QUIC listener without frontend TLS material (docs/http3.md:32-49).
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$H3_SVC" \
+  -keyout "$PKI/frontend.key" -out "$PKI/frontend.csr" 2>/dev/null
+cat >"$PKI/frontend.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:$H3_SVC,DNS:$H3_SVC.$NS,DNS:$H3_SVC.$NS.svc,DNS:$H3_SVC.$NS.svc.cluster.local
+EOF
+openssl x509 -req -in "$PKI/frontend.csr" -CA "$PKI/ca.crt" -CAkey "$PKI/ca.key" -CAcreateserial \
+  -days 2 -extfile "$PKI/frontend.ext" -out "$PKI/frontend.crt" 2>/dev/null
+chmod 600 "$PKI"/*.key
+k create secret tls ferrum-edge-frontend-tls -n "$NS" \
+  --cert="$PKI/frontend.crt" --key="$PKI/frontend.key" >/dev/null
+k label secret ferrum-edge-frontend-tls -n "$NS" bastion.ferrumedge.com/e2e=true >/dev/null
 
 phase install-postgres
 h install ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
@@ -601,6 +689,11 @@ EOF
 k rollout status deployment/backend -n "$BACKEND_NS" --timeout=180s >/dev/null
 k wait --for=condition=Ready pod/bastion-e2e-client -n "$NS" --timeout=180s >/dev/null
 
+phase install-edge-http3
+# After the fixtures: the file-mode test proxy points at the e2e backend Service.
+h install "$H3_RELEASE" "$VENDOR/ferrum-gateway" -n "$NS" \
+  -f "$H3_PROFILE" -f "$H3_OVERRIDES" --wait --timeout 5m >/dev/null
+
 # ================================================================================================
 phase assert-ready
 if k wait --for=condition=Ready pod --all -n "$NS" --timeout=300s >/dev/null 2>&1; then
@@ -688,6 +781,46 @@ case "$out" in blocked:*) pass admin-networkpolicy-blocks-unlisted-pod "$out" ;;
 out=$(client_node "$JS_TCP" "ferrum-edge-ferrum-gateway.$NS.svc" 80 2>&1 || true)
 if [ "$out" = open ]; then pass proxy-port-open-to-client "$out"; else fail proxy-port-open-to-client "$out"; fi
 
+phase assert-http3
+# Rule: the UDP port clients are sent to (Alt-Svc) must be the Service's UDP port.
+H3_SVC_PORTS=$(k get service "$H3_SVC" -n "$NS" -o jsonpath='{range .spec.ports[*]}{.name}={.protocol}/{.port} {end}')
+H3_UDP=$(printf '%s' "$H3_SVC_PORTS" | tr ' ' '\n' | sed -n 's|^https-quic=UDP/||p')
+H3_TCP=$(printf '%s' "$H3_SVC_PORTS" | tr ' ' '\n' | sed -n 's|^https=TCP/||p')
+H3_ENV=$(k get deployment "$H3_SVC" -n "$NS" \
+  -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FERRUM_PROXY_HTTPS_PORT")].value}')
+if [ -n "$H3_UDP" ] && [ "$H3_UDP" = "$H3_TCP" ] && [ "$H3_UDP" = "$H3_ENV" ]; then
+  pass http3-service-udp-port-equals-proxy-https-port "Service $H3_SVC_PORTS; FERRUM_PROXY_HTTPS_PORT=$H3_ENV"
+else
+  fail http3-service-udp-port-equals-proxy-https-port "Service $H3_SVC_PORTS; FERRUM_PROXY_HTTPS_PORT=${H3_ENV:-?}"
+fi
+H3_POD=$(k get pods -n "$NS" -l "app.kubernetes.io/instance=$H3_RELEASE" -o jsonpath='{.items[0].metadata.name}')
+H3_POD_SC=$(k get pod "$H3_POD" -n "$NS" \
+  -o jsonpath='runAsNonRoot={.spec.securityContext.runAsNonRoot} runAsUser={.spec.securityContext.runAsUser} sysctls={.spec.securityContext.sysctls} ready={.status.containerStatuses[0].ready} restarts={.status.containerStatuses[0].restartCount}')
+case "$H3_POD_SC" in
+  *runAsNonRoot=true*runAsUser=65532*ip_unprivileged_port_start*ready=true*) pass http3-nonroot-container-binds-443 "$H3_POD: $H3_POD_SC" ;;
+  *) fail http3-nonroot-container-binds-443 "$H3_POD: $H3_POD_SC" ;;
+esac
+H3_URL="https://$H3_SVC.$NS.svc:$H3_TCP/bastion-e2e/h3"
+if out=$(client_node "$JS_HTTPS" "$H3_URL" "$(cat "$PKI/ca.crt")" 30); then
+  alt_port=$(printf '%s' "$out" | sed -n 's/.*alt-svc=h3=":\([0-9][0-9]*\)".*/\1/p')
+  case "$out" in
+    *bastion-e2e-ok*)
+      if [ -n "$alt_port" ] && [ "$alt_port" = "$H3_UDP" ]; then
+        pass http3-alt-svc-port-equals-service-port "Alt-Svc port $alt_port == Service UDP port $H3_UDP ($out)"
+      else
+        fail http3-alt-svc-port-equals-service-port "Alt-Svc port ${alt_port:-none} != Service UDP port ${H3_UDP:-none} ($out)"
+      fi ;;
+    *) fail http3-alt-svc-port-equals-service-port "$out" ;;
+  esac
+else
+  fail http3-alt-svc-port-equals-service-port "$out"
+fi
+if out=$(client_node "$JS_QUIC_VN" "$H3_SVC.$NS.svc" "$H3_UDP" 10); then
+  pass http3-quic-answers-on-service-udp-port "$out"
+else
+  fail http3-quic-answers-on-service-udp-port "$out"
+fi
+
 phase assert-foundry
 FOUNDRY_URL="http://ferrum-foundry.$NS.svc"
 if out=$(client_node "$JS_GET" "$FOUNDRY_URL/api/health/ready" 200 plain 30); then
@@ -727,7 +860,7 @@ collect_evidence installed
 # ================================================================================================
 phase noop-upgrade
 pod_state() {
-  k get pods -n "$NS" -l "app.kubernetes.io/instance in (ferrum-postgres,ferrum-edge,ferrum-foundry,ferrum-nexus)" \
+  k get pods -n "$NS" -l "app.kubernetes.io/instance in (ferrum-postgres,ferrum-edge,ferrum-foundry,ferrum-nexus,$H3_RELEASE)" \
     -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {range .status.containerStatuses[*]}{.restartCount}{","}{end}{"\n"}{end}' | sort
 }
 BEFORE=$(pod_state)
@@ -735,6 +868,8 @@ h upgrade ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
   -f "$PROFILE/ferrum-postgres.yaml" -f "$OVERRIDES/ferrum-postgres.yaml" --wait --timeout 5m >/dev/null
 h upgrade ferrum-edge "$VENDOR/ferrum-gateway" -n "$NS" \
   -f "$PROFILE/ferrum-edge.yaml" -f "$OVERRIDES/ferrum-edge.yaml" --wait --timeout 5m >/dev/null
+h upgrade "$H3_RELEASE" "$VENDOR/ferrum-gateway" -n "$NS" \
+  -f "$H3_PROFILE" -f "$H3_OVERRIDES" --wait --timeout 5m >/dev/null
 h upgrade ferrum-foundry "$CHARTS/ferrum-foundry" -n "$NS" \
   -f "$PROFILE/ferrum-foundry.yaml" -f "$OVERRIDES/ferrum-foundry.yaml" --wait --timeout 5m >/dev/null
 # shellcheck disable=SC2086
@@ -758,10 +893,10 @@ printf 'before:\n%s\nafter:\n%s\n' "$BEFORE" "$AFTER" >"$EVIDENCE/upgrade-pod-ui
 phase uninstall
 k delete pod bastion-e2e-client -n "$NS" --wait=true --timeout=120s >/dev/null
 k delete namespace "$BACKEND_NS" --wait=true --timeout=180s >/dev/null
-for rel in ferrum-nexus ferrum-foundry ferrum-edge ferrum-postgres; do
+for rel in ferrum-nexus ferrum-foundry "$H3_RELEASE" ferrum-edge ferrum-postgres; do
   h uninstall "$rel" -n "$NS" --wait --timeout 5m >/dev/null || fail helm-uninstall "$rel"
 done
-SEL="app.kubernetes.io/instance in (ferrum-postgres,ferrum-edge,ferrum-foundry,ferrum-nexus)"
+SEL="app.kubernetes.io/instance in (ferrum-postgres,ferrum-edge,ferrum-foundry,ferrum-nexus,$H3_RELEASE)"
 k wait --for=delete pod -l "$SEL" -n "$NS" --timeout=180s >/dev/null 2>&1 || true
 LEFT=$(k get deployments,statefulsets,replicasets,pods,services,configmaps,secrets,serviceaccounts,networkpolicies,poddisruptionbudgets,roles,rolebindings,ingresses,horizontalpodautoscalers,persistentvolumeclaims \
   -n "$NS" -l "$SEL" -o name 2>/dev/null | sort || true)

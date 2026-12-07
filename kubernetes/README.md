@@ -48,6 +48,7 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, co
   `admin.service.enabled: true`). For `cp-dp` the admin API is the CP's:
   `ferrum-cp-ferrum-gateway-admin`.
 - Edge proxy: Service `ferrum-edge-ferrum-gateway`, port 80 -> 8000 (443 -> 8443 only with frontend TLS).
+  With HTTP/3 the Service must not remap the HTTPS port: see [HTTP/3 (QUIC)](#http3-quic-port-rule).
 - Foundry `ferrum-foundry:80`, Nexus `ferrum-nexus:80`, PostgreSQL `ferrum-postgres:5432`.
 - The admin certificate's SANs must cover the admin Service names (`<svc>`, `<svc>.<ns>`,
   `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster.local`), `localhost` and `127.0.0.1`; Foundry and Nexus
@@ -55,8 +56,51 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, co
   (Foundry) and `admin-jwt-secret` (Nexus) must hold the same value.
 - Create Secrets with `kubectl create` or server-side apply, never client-side `kubectl apply`
   (it copies the values into the `last-applied-configuration` annotation).
-- `cp-dp` additionally needs the gRPC TLS Secret `ferrum-cp-grpc-tls` (profile `distributed`),
-  which render contract 3.4 does not list yet.
+- `cp-dp` additionally needs the gRPC TLS Secret `ferrum-cp-grpc-tls` (profile `distributed`), and
+  `gateway-http3` the proxy TLS Secret `ferrum-edge-frontend-tls` (`kubernetes.io/tls`, SANs for
+  your public host names); render contract 3.4 lists neither yet.
+
+## HTTP/3 (QUIC) port rule
+
+**The UDP port clients reach must equal `FERRUM_PROXY_HTTPS_PORT`.** Once its QUIC listener is
+live, Edge adds `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"; ma=86400` to HTTP/1.1 and HTTP/2
+responses (ferrum-edge v1.0.1 `docs/http3.md:44-49`, `src/proxy/mod.rs:11262-11266`).
+`docs/configuration.md` has no setting to advertise a different port. The vendored chart sets
+`FERRUM_PROXY_HTTPS_PORT` from `ports.proxyHttps` (default 8443). It publishes the Service TCP
+`https` and UDP `https-quic` ports on `service.httpsPort` (default 443). So with the chart defaults, a client that connects to 443 is told
+to switch to UDP 8443 on the load balancer, where nothing listens. The QUIC attempt fails, clients
+stay on TCP, and HTTP/3 is never used, without any error on the server.
+
+With this chart, **`service.httpsPort` must equal `ports.proxyHttps`**. Profile
+`helm/values-profiles/gateway-http3/` does this on 443 (verified on kind, see Tests):
+
+- `ports.proxyHttps: 443` and `service.httpsPort: 443` (TCP and UDP);
+- `podSecurityContext.sysctls: [{name: net.ipv4.ip_unprivileged_port_start, value: "443"}]` lets the
+  non-root container (UID 65532, all capabilities dropped) bind 443 in its own network namespace.
+  It is a namespaced "safe" sysctl, which the kubelet allows by default and Pod Security
+  `baseline`/`restricted` permit (Kubernetes >= 1.22). The chart's other `podSecurityContext`
+  defaults stay because Helm merges maps;
+- `tls.frontend` from Secret `ferrum-edge-frontend-tls`. Without frontend TLS, Edge starts no HTTPS
+  or QUIC listener and the chart publishes neither port. QUIC always uses TLS 1.3;
+- `env.FERRUM_ENABLE_HTTP3: "true"`.
+
+The alternative is 8443 everywhere (`service.httpsPort: 8443`). It needs no sysctl, but client URLs
+must then carry `:8443`.
+
+Infrastructure requirements:
+
+- `Alt-Svc` names only a port, so TCP and UDP must share the client-facing address. A
+  `LoadBalancer` Service with both protocols on one port needs `MixedProtocolLBService` (GA in
+  Kubernetes 1.26) and a cloud load balancer that supports it.
+- L7 load balancers and Ingress controllers terminate TCP and cannot carry QUIC. Expose Edge
+  through an L4 (network) load balancer.
+- With `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTPS`, QUIC clients are identified by their UDP source
+  address. That is the load balancer's address unless the load balancer preserves client IPs for
+  UDP (ferrum-edge v1.0.1 `docs/client_ip_resolution.md:204`).
+
+`static.sh` fails any render whose Service UDP port differs from the Service TCP HTTPS port, the
+container port or `FERRUM_PROXY_HTTPS_PORT`. Its negative checks show that the rule catches the
+chart defaults and both one-sided overrides.
 
 ## Findings about the upstream ferrum-gateway chart (v1.0.1)
 
@@ -90,6 +134,10 @@ Verified by reading the chart and, where marked, on the kind e2e.
    within seconds.
 9. Edge never uses Kubernetes Leases; `k8s://` secret sources need the Role in
    `manifests/rbac/edge-k8s-secret-sources.yaml` (upstream minimum: get/list/watch Secrets).
+10. **HTTP/3 with the default ports advertises an unreachable port.** `ports.proxyHttps` (8443) and
+    `service.httpsPort` (443) differ by default, but Edge advertises `FERRUM_PROXY_HTTPS_PORT` in
+    `Alt-Svc`. The chart neither derives one value from the other nor refuses the combination. See
+    [HTTP/3 (QUIC) port rule](#http3-quic-port-rule).
 
 Cross-product finding: Edge `FERRUM_BACKEND_ALLOW_IPS` and Nexus `allowPrivateUpstreams` must agree.
 With Edge allowing private backends (`both`) and Nexus left at its default, Nexus reports the
@@ -99,7 +147,8 @@ is in-cluster.
 
 ## Values profiles
 
-`helm/values-profiles/<profile>/<release>.yaml` mirror `profiles/` and use namespace `ferrum` and
+`helm/values-profiles/<profile>/<release>.yaml` mirror `profiles/` (`gateway-http3` is a variant of
+`gateway`) and use namespace `ferrum` and
 the `bastion.ferrumedge.com/{stack,environment,ownership}` labels. Replace example hosts, IdP and
 registry values before use.
 
@@ -107,6 +156,7 @@ registry values before use.
 |---|---|---|
 | `local` | edge (file mode, 1 replica), foundry (static auth, `allowInsecureStatic`), nexus (sqlite) | laptop/kind only |
 | `gateway` | edge (file mode, 2 replicas, admin on loopback, LoadBalancer) | gateway only |
+| `gateway-http3` | `gateway` plus HTTP/3: frontend TLS, container and Service TCP+UDP 443 (unprivileged-port sysctl) | kind e2e evidence (1 replica, ClusterIP; see Tests) |
 | `api-management` | postgres, edge (database, admin TLS, 2 replicas), foundry (oauth2-proxy sidecar, Ingress), nexus (postgres, Ingress) | kind e2e evidence (oauth2-proxy and Ingress disabled there; see Tests) |
 | `enterprise` | edge (3 replicas, PDB 2, zone spread, ServiceMonitor), foundry (oauth2-proxy Deployment, HTTPRoute), nexus (managed DB, SMTP, HTTPRoute) | render + kubeconform only |
 | `distributed` | ferrum-cp, ferrum-dp (gRPC TLS + JWT), foundry against the CP admin API | render + kubeconform only |
@@ -214,19 +264,26 @@ Kustomizations, HelmReleases) deploy the rendered charts and values from **your*
 ## Tests and qualification
 
 - `tests/e2e/kubernetes/static.sh`: vendored-chart verification, `helm lint --strict` (every
-  `ci/*.yaml`), `helm template` of every profile and the e2e overrides, 13 negative renders, kustomize
-  freshness and builds, and kubeconform `-strict` for all of it plus `manifests/` and `gitops/` (CRDs
-  from the datreeio CRDs-catalog; nothing skipped).
+  `ci/*.yaml`), `helm template` of every profile and the e2e overrides, the HTTP/3 port rule on every
+  render that publishes a UDP port, 13 negative renders plus 3 HTTP/3 port mismatches that must be
+  flagged, kustomize freshness and builds, and kubeconform `-strict` for all of it plus `manifests/`
+  and `gitops/` (CRDs from the datreeio CRDs-catalog; nothing skipped).
 - `tests/e2e/kubernetes/run.sh` (`make e2e-kind`): a throwaway kind cluster running the
   api-management profile (database-mode Edge with admin TLS and 2 replicas, Foundry trusted-proxy,
   Nexus on PostgreSQL, evaluation PostgreSQL) with assertions on readiness, digests, CLI health,
   verified admin TLS, a proxied request through both replicas, NetworkPolicy, Foundry auth, Nexus
-  health, no-op upgrade and uninstall. Evidence goes to `tests/e2e/kubernetes/.work/evidence/`;
+  health, no-op upgrade and uninstall. A second Edge release (`ferrum-edge-h3`, profile
+  `gateway-http3`) checks HTTP/3. The non-root pod binds 443 and the Service TCP and UDP ports equal
+  `FERRUM_PROXY_HTTPS_PORT`. A verified-TLS request through the Service returns an `Alt-Svc` port
+  equal to the Service UDP port. A QUIC packet sent to the Service UDP port gets a QUIC Version
+  Negotiation reply. Evidence goes to `tests/e2e/kubernetes/.work/evidence/`;
   recorded runs are in [`tests/e2e/kubernetes/RESULTS.md`](../tests/e2e/kubernetes/RESULTS.md).
 
 Not proven by any test: oauth2-proxy against a real IdP (configuration validated with
 `oauth2-proxy --config-test` only), the `enterprise`, `distributed`, `ai-gateway`, `gateway` and
-`local` profiles on a cluster, Nexus SQLite + PVC, ServiceMonitor scraping, the Gateway API example,
+`local` profiles on a cluster, a full QUIC handshake and HTTP/3 request (no pinned HTTP/3 client in
+the e2e; the Version Negotiation reply only proves a QUIC endpoint answers on that UDP port), a
+mixed-protocol `LoadBalancer`, Nexus SQLite + PVC, ServiceMonitor scraping, the Gateway API example,
 ExternalSecrets against real providers, Argo CD/Flux syncs, and any managed Kubernetes service.
 
 ## Upstream gaps to propose
@@ -242,3 +299,6 @@ See also `docs/upstream-proposals.md`.
 4. Official Helm charts for Foundry and Nexus (the bridge charts here can be adopted), and a
    published, signed Nexus image.
 5. Optional Gateway API/Ingress templates or documented pairing for the gateway chart outside mesh.
+6. Gateway chart: when HTTP/3 is enabled, default `service.httpsPort` to `ports.proxyHttps` or
+   refuse a mismatch, so `Alt-Svc` never advertises a port the Service does not publish. Document
+   the `net.ipv4.ip_unprivileged_port_start` sysctl for serving 443 without root.
