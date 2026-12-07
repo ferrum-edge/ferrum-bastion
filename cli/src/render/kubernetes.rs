@@ -538,6 +538,16 @@ fn edge_values(
             } else {
                 crate::render::vm::cp_grpc_urls(eff).join(",")
             };
+            if urls.is_empty() {
+                return Err(BastionError::usage(
+                    "BST-4113",
+                    format!(
+                        "data-plane target {} has no control plane to connect to",
+                        t.name
+                    ),
+                )
+                .with_hint("validate reports the topology (BST-3072)"));
+            }
             v["dp"] = json!({"cpGrpcUrls": urls});
             if let Some(dp) = &edge.data_plane {
                 if let Some(s) = dp.config_max_stale_seconds {

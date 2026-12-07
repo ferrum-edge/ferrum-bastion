@@ -352,7 +352,7 @@ Rules worth knowing:
 | BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets |
 | BST-3063 | two compose targets would share a Compose project (`compose.projectName`, default `<stack>_<env>`, the name `deploy` passes) |
 | BST-3064 | cp-dp mode is not offered on compose |
-| BST-3072 / 3074 | a data-plane target needs a reachable control plane; Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
+| BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
 | BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
 | BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix) |
@@ -366,6 +366,7 @@ Rules worth knowing:
 | BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus/DP pods |
 | BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
 | BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
+| BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |

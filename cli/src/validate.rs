@@ -895,30 +895,19 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                         .hint("use grpcTls.mode existing with kubernetesSecret holding the CP CA (key ca.crt)"),
                     );
                 }
-                if t.kind == TargetType::Kubernetes {
-                    let ctx = t
-                        .kubernetes
-                        .as_ref()
-                        .map(|k| (k.context.clone(), k.namespace.clone()));
-                    let colocated = eff.env.targets.iter().any(|c| {
-                        c.runs_cp()
-                            && c.kind == TargetType::Kubernetes
-                            && c.kubernetes
-                                .as_ref()
-                                .map(|k| (k.context.clone(), k.namespace.clone()))
-                                == ctx
-                    });
-                    if !colocated && !vm_cp {
-                        push(
-                            Diagnostic::error(
-                                "BST-3072",
-                                Category::Validation,
-                                "this data-plane target has no reachable control plane: no control-plane target in the same cluster and namespace, and no VM control plane",
-                            )
-                            .target(&t.name)
-                            .hint("co-locate a control-plane target in the same context/namespace or run the control plane on VMs"),
-                        );
-                    }
+                // A Kubernetes data-plane-only target reaches VM control planes only: a control
+                // plane in its own context and namespace would be a second target there, which
+                // BST-3066 refuses, and cross-cluster CP endpoints are not expressible.
+                if t.kind == TargetType::Kubernetes && !vm_cp {
+                    push(
+                        Diagnostic::error(
+                            "BST-3072",
+                            Category::Validation,
+                            "this Kubernetes data-plane target has no reachable control plane: a data-plane-only Kubernetes target connects to VM control planes only",
+                        )
+                        .target(&t.name)
+                        .hint("give one Kubernetes target role all (it runs the control plane and the data planes together), or add a vm target with role control-plane"),
+                    );
                 }
             }
         }

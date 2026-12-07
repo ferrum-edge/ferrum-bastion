@@ -167,6 +167,9 @@ All notable changes to this project are documented here. The format follows
 - `destroy --delete-data` checks every namespaced type the API server can list (RBAC objects,
   NetworkPolicies, custom resources) before deleting a namespace, and keeps it when discovery or a
   listing fails.
+- BST-3072 no longer suggests a second Kubernetes target in the control plane's namespace (BST-3066
+  refuses it): a Kubernetes data-plane-only target needs VM control planes, otherwise use one target
+  with role `all`. Render refuses a data plane with no control-plane URL (BST-4113).
 - A repeated destroy of local-state infrastructure no longer fails with BST-6301 after a succeeded
   destroy; destroy renders selected targets that have no rendered directory.
 
