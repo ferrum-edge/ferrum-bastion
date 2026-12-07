@@ -70,8 +70,8 @@ jobs:
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
         with:
           tool: shellcheck
-      - name: Install pinned helm and tofu (sha256-verified)
-        run: scripts/ci/install-tools.sh helm tofu
+      - name: Install pinned helm, tofu, kubectl and kubeconform (sha256-verified)
+        run: scripts/ci/install-tools.sh helm tofu kubectl kubeconform
       - run: make lint
 
   security:

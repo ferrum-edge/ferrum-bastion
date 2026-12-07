@@ -52,7 +52,7 @@ cli-test: ## cargo fmt, clippy (deny warnings), test and deny for cli/
 	@if $(call have,cargo-deny); then $(CARGO) deny --manifest-path $(CLI_MANIFEST) check; fi
 
 .PHONY: lint
-lint: lint-yaml lint-shell lint-helm lint-ansible lint-terraform ## All linters
+lint: lint-yaml lint-shell lint-helm lint-kubernetes lint-ansible lint-terraform ## All linters
 
 .PHONY: lint-yaml
 lint-yaml:
@@ -68,6 +68,10 @@ lint-helm:
 	  for chart in $(BASTION_CHARTS); do helm lint --strict "$$chart"; done; \
 	  if [ -d kubernetes/helm/vendor/ferrum-gateway ]; then helm lint kubernetes/helm/vendor/ferrum-gateway; fi; \
 	fi
+
+.PHONY: lint-kubernetes
+lint-kubernetes: ## helm template every values profile + kustomize + manifests through kubeconform -strict
+	@if $(call have,helm) && $(call have,kubectl) && $(call have,kubeconform); then tests/e2e/kubernetes/static.sh; fi
 
 .PHONY: lint-ansible
 lint-ansible:
