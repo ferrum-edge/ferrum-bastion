@@ -113,7 +113,11 @@ tolerance): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T18:27Z w
 build of commit `9c6fdd2` (round-22 established vs pending Nexus history, pre-marker live key
 `unknown-legacy` initialization, confirmed-ownership marker retention before namespace deletion,
 target-bound fingerprint verification on live Nexus Secrets, and honest cloud-qualification
-time-budget/billing guidance): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+time-budget/billing guidance): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T18:46Z
+with the release build of commit `f24eee2` (round-23 typed marker retention on fresh runners,
+pre-marker live Nexus check before destroy retention, unanimous local fingerprint agreement, AWS
+VPC CIDR capacity validation, and complete curl exit-status check in cloud qualification probe):
+**exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
