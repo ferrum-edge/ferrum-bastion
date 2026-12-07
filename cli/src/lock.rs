@@ -1,12 +1,12 @@
 //! `ferrum-stack.lock`: exact artifacts for a stack (render contract section 6, ADR-0004).
 //! JSON with sorted keys; deterministic for identical inputs.
 
-use crate::catalog::{Catalog, ImageRef, ProductVersion};
+use crate::catalog::{Catalog, ImageRef, ProductVersion, SuiteRelease, suite_order};
 use crate::embedded;
 use crate::error::{BastionError, Exit, Result};
 use crate::load::LoadedStack;
 use crate::model::API_VERSION;
-use crate::util::{canonical_json, pretty_json, sha256_hex, write_atomic};
+use crate::util::{canonical_json, parse_yaml, pretty_json, sha256_hex, write_atomic};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
@@ -129,6 +129,121 @@ fn product_entry(pv: &ProductVersion) -> Value {
     Value::Object(m)
 }
 
+/// Digest of the catalog facts a suite uses: its release file, the version entry it pins for
+/// each of its products (with each product's version-independent facts), and the shared
+/// dependency and provider lists. Adding another suite or another product version leaves it
+/// unchanged, so existing locks stay current when the catalog grows (ADR-0012).
+pub fn suite_catalog_sha256(suite_id: &str) -> Result<String> {
+    let mut suite: Option<Value> = None;
+    for f in embedded::under("catalog/releases") {
+        if f.path.ends_with(".yaml") {
+            let v = parse_yaml(&String::from_utf8_lossy(f.contents), f.path)?;
+            if v.pointer("/metadata/id").and_then(Value::as_str) == Some(suite_id) {
+                suite = Some(v);
+            }
+        }
+    }
+    let suite = suite.ok_or_else(|| {
+        BastionError::compat(
+            "BST-2001",
+            format!("suite release '{suite_id}' is not in the catalog"),
+        )
+    })?;
+    let mut products = Vec::new();
+    for f in embedded::under("catalog/products") {
+        if f.path.ends_with(".yaml") {
+            products.push(parse_yaml(&String::from_utf8_lossy(f.contents), f.path)?);
+        }
+    }
+    let mut shared = Map::new();
+    for path in ["catalog/dependencies.yaml", "catalog/providers.yaml"] {
+        let text = embedded::text(path).ok_or_else(|| {
+            BastionError::failure(
+                "BST-9010",
+                format!("embedded catalog file {path} is missing"),
+            )
+        })?;
+        shared.insert(path.into(), parse_yaml(text, path)?);
+    }
+    Ok(suite_facts_sha256(&suite, products, shared))
+}
+
+/// The digest of [`suite_catalog_sha256`] over already parsed documents: product documents
+/// the suite does not pin are dropped, the others keep only the pinned version entry.
+fn suite_facts_sha256(suite: &Value, products: Vec<Value>, shared: Map<String, Value>) -> String {
+    let pins = suite
+        .pointer("/spec/products")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut used = Map::new();
+    for mut v in products {
+        let Some(id) = v
+            .pointer("/metadata/id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(pinned) = pins.get(&id).cloned() else {
+            continue;
+        };
+        if let Some(Value::Array(versions)) = v.pointer_mut("/spec/versions") {
+            versions.retain(|e| e.get("version") == Some(&pinned));
+        }
+        used.insert(id, v);
+    }
+    let doc = json!({"suite": suite, "products": used, "shared": shared});
+    format!("sha256:{}", sha256_hex(canonical_json(&doc).as_bytes()))
+}
+
+/// Refuse to move a stack between suites the catalog has no in-place path for (ADR-0012).
+/// `on_disk` is the committed lock; `to` is the suite the stack file now names.
+pub fn check_transition(on_disk: Option<&Lock>, to: &SuiteRelease) -> Result<()> {
+    let Some(from) = on_disk.and_then(|l| l.str_at("/suite")) else {
+        return Ok(());
+    };
+    let to_id = to.metadata.id.as_str();
+    if from == to_id || to.spec.upgrade_from.iter().any(|s| s == from) {
+        return Ok(());
+    }
+    let restart = "if no environment of this stack has ever run the old suite, delete ferrum-stack.lock and run `ferrum-bastion lock` again";
+    if suite_order(to_id) < suite_order(from) {
+        return Err(BastionError::compat(
+            "BST-2005",
+            format!("the lock pins suite {from}; moving the stack back to {to_id} is a downgrade, which is not supported"),
+        )
+        .with_hint(format!("product migrations are forward-only: a rollback is a restore of the backup taken before the upgrade (ADR-0011); {restart}")));
+    }
+    let paths = if to.spec.upgrade_from.is_empty() {
+        "none".to_string()
+    } else {
+        to.spec.upgrade_from.join(", ")
+    };
+    Err(BastionError::compat(
+        "BST-2004",
+        format!("suite {to_id} has no supported in-place upgrade from {from} (it upgrades from: {paths})"),
+    )
+    .with_hint(format!("upgrade through a suite that lists {from} in upgradeFrom (`ferrum-bastion catalog suites`), one suite at a time; {restart}")))
+}
+
+/// Compute, check against the committed lock (suite transitions) and write the lock.
+pub fn update_lock(loaded: &LoadedStack, catalog: &Catalog) -> Result<Lock> {
+    let to = catalog.suite(&loaded.stack.spec.suite).ok_or_else(|| {
+        BastionError::compat(
+            "BST-2001",
+            format!(
+                "suite release '{}' is not in the catalog",
+                loaded.stack.spec.suite
+            ),
+        )
+    })?;
+    check_transition(read(&lock_path(loaded))?.as_ref(), to)?;
+    let lock = compute(loaded, catalog)?;
+    write(loaded, &lock)?;
+    Ok(lock)
+}
+
 /// Compute the lock a stack should have with this binary's embedded catalog.
 pub fn compute(loaded: &LoadedStack, catalog: &Catalog) -> Result<Lock> {
     let suite_id = &loaded.stack.spec.suite;
@@ -178,7 +293,7 @@ pub fn compute(loaded: &LoadedStack, catalog: &Catalog) -> Result<Lock> {
         "kind": "StackLock",
         "stack": loaded.name(),
         "suite": suite_id,
-        "catalogSha256": embedded::tree_sha256("catalog"),
+        "suiteCatalogSha256": suite_catalog_sha256(suite_id)?,
         "contracts": suite.spec.products.get("contracts"),
         "bastionVersion": BASTION_VERSION,
         "specSha256": loaded.spec_digest(),
@@ -279,9 +394,7 @@ pub fn ensure(
                 LockState::Current(_) => String::new(),
             };
             if update {
-                let lock = compute(loaded, catalog)?;
-                write(loaded, &lock)?;
-                return Ok(lock);
+                return update_lock(loaded, catalog);
             }
             Err(BastionError::new(Exit::Compatibility, "BST-4001", why)
                 .with_hint("run `ferrum-bastion lock` (or pass --update-lock outside protected environments)"))
@@ -333,7 +446,7 @@ spec:
         assert!(a.dependency_image("postgres").is_some());
         assert!(
             a.value
-                .get("catalogSha256")
+                .get("suiteCatalogSha256")
                 .and_then(Value::as_str)
                 .is_some()
         );
@@ -342,6 +455,103 @@ spec:
         let api = text.find("\"apiVersion\"").unwrap();
         let suite = text.find("\"suite\"").unwrap();
         assert!(api < suite);
+    }
+
+    fn suite_doc(id: &str, edge: &str, upgrade_from: &[&str]) -> SuiteRelease {
+        serde_json::from_value(json!({
+            "metadata": {"id": id, "channel": "stable"},
+            "spec": {"products": {"edge": edge}, "upgradeFrom": upgrade_from, "supportStatus": "supported"}
+        }))
+        .unwrap()
+    }
+
+    fn lock_on(suite: &str) -> Lock {
+        Lock {
+            value: json!({"suite": suite}),
+        }
+    }
+
+    #[test]
+    fn suite_digest_ignores_catalog_growth_outside_the_suite() {
+        let suite =
+            json!({"metadata": {"id": "2026.12.0"}, "spec": {"products": {"edge": "1.0.1"}}});
+        let edge = |versions: Value| json!({"metadata": {"id": "edge"}, "spec": {"runtime": {"ports": [8000]}, "versions": versions}});
+        let v101 = json!({"version": "1.0.1", "digest": "sha256:a"});
+        let v110 = json!({"version": "1.1.0", "digest": "sha256:b"});
+        let other = json!({"metadata": {"id": "unrelated"}, "spec": {"versions": [v110.clone()]}});
+        let base = suite_facts_sha256(&suite, vec![edge(json!([v101.clone()]))], Map::new());
+        // a newer Edge version and a product the suite does not pin change nothing
+        let grown = suite_facts_sha256(
+            &suite,
+            vec![edge(json!([v110.clone(), v101.clone()])), other],
+            Map::new(),
+        );
+        assert_eq!(base, grown);
+        // a change to a fact the suite uses does
+        let changed = suite_facts_sha256(
+            &suite,
+            vec![edge(json!([{"version": "1.0.1", "digest": "sha256:c"}]))],
+            Map::new(),
+        );
+        assert_ne!(base, changed);
+        let mut shared = Map::new();
+        shared.insert("catalog/dependencies.yaml".into(), json!({"x": 1}));
+        assert_ne!(
+            base,
+            suite_facts_sha256(&suite, vec![edge(json!([v101]))], shared)
+        );
+        // and the embedded catalog's digest is stable and well formed
+        let d = suite_catalog_sha256("2026.12.0").unwrap();
+        assert!(d.starts_with("sha256:") && d.len() == 71);
+        assert_eq!(d, suite_catalog_sha256("2026.12.0").unwrap());
+        assert_eq!(
+            suite_catalog_sha256("1999.01.0").unwrap_err().code,
+            "BST-2001"
+        );
+    }
+
+    #[test]
+    fn suite_transitions_follow_upgrade_from() {
+        let next = suite_doc("2027.01.0", "1.1.0", &["2026.12.0"]);
+        // no committed lock, same suite, or a listed path: allowed
+        assert!(check_transition(None, &next).is_ok());
+        assert!(check_transition(Some(&lock_on("2027.01.0")), &next).is_ok());
+        assert!(check_transition(Some(&lock_on("2026.12.0")), &next).is_ok());
+        // a suite the new one does not upgrade from
+        let err = check_transition(Some(&lock_on("2026.11.0")), &next).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.exit),
+            ("BST-2004", Exit::Compatibility)
+        );
+        assert!(err.message.contains("2026.12.0"));
+        // numeric order: 2026.12.10 is newer than 2026.12.9, so going there is not a downgrade
+        let ten = suite_doc("2026.12.10", "1.0.2", &[]);
+        let err = check_transition(Some(&lock_on("2026.12.9")), &ten).unwrap_err();
+        assert_eq!(err.code, "BST-2004");
+        // going back is a downgrade
+        let old = suite_doc("2026.12.0", "1.0.1", &[]);
+        let err = check_transition(Some(&lock_on("2027.01.0")), &old).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.exit),
+            ("BST-2005", Exit::Compatibility)
+        );
+    }
+
+    #[test]
+    fn update_lock_refuses_an_unsupported_suite_change_and_keeps_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = loaded(dir.path(), DOC);
+        let c = Catalog::load().unwrap();
+        let path = lock_path(&l);
+        std::fs::write(&path, r#"{"suite": "2099.01.0"}"#).unwrap();
+        let err = update_lock(&l, &c).unwrap_err();
+        assert_eq!(err.code, "BST-2005");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"suite": "2099.01.0"}"#
+        );
+        let err = ensure(&l, &c, true, false).unwrap_err();
+        assert_eq!(err.code, "BST-2005");
     }
 
     #[test]

@@ -15,7 +15,26 @@ use crate::util::{deep_merge, parse_yaml, sha256_hex};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-pub const GATEWAY_CHART: &str = "kubernetes/helm/vendor/ferrum-gateway";
+/// The upstream gateway chart's name; its vendored copy for the pinned Edge version is
+/// `products.edge.charts.ferrum-gateway.vendoredPath` in the lock (ADR-0007, ADR-0012).
+pub const GATEWAY_CHART_NAME: &str = "ferrum-gateway";
+
+/// Embedded path of the vendored gateway chart the lock pins for this stack's Edge version.
+fn gateway_chart(ctx: &Context) -> Result<String> {
+    ctx.lock
+        .str_at(&format!(
+            "/products/edge/charts/{GATEWAY_CHART_NAME}/vendoredPath"
+        ))
+        .filter(|p| p.starts_with("kubernetes/helm/vendor/"))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            BastionError::compat(
+                "BST-4111",
+                format!("the lock records no vendored {GATEWAY_CHART_NAME} chart for Edge {}", ctx.product_version("edge").unwrap_or_default()),
+            )
+            .with_hint("the catalog entry of this Edge version must name the chart's vendoredPath under kubernetes/helm/vendor/")
+        })
+}
 pub const CHARTS: &str = "kubernetes/helm/charts";
 pub const ADMIN_TLS_SECRET: &str = "ferrum-edge-admin-tls";
 /// CP gRPC server certificate (`tls.crt`, `tls.key`, `ca.crt`) for cp/dp topologies.
@@ -1000,7 +1019,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
     for r in &lay.releases {
         let (prefix, overlay) = match r.product {
             "edge" => (
-                GATEWAY_CHART.to_string(),
+                gateway_chart(ctx)?,
                 edge_values(
                     ctx,
                     t,

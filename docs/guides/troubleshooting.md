@@ -58,7 +58,7 @@ error[BST-4001]: /home/you/ferrum-demo/ferrum-stack.lock is stale (changed: spec
   hint: run `ferrum-bastion lock` (or pass --update-lock outside protected environments)
 ```
 
-The lockfile records the suite, the catalog digest, every image digest and binary sha256, and a
+The lockfile records the suite, a digest of that suite's catalog facts, every image digest and binary sha256, and a
 digest of the normalized stack. Any change to `ferrum-stack.yaml` that affects the deployment
 makes it stale. Run `ferrum-bastion lock`, review the diff of `ferrum-stack.lock`, and commit
 both files.
@@ -73,6 +73,15 @@ both files.
 The catalog is compiled into the binary. A stack that names a newer suite than your build knows
 needs a newer build: pull and run `cargo build --release --locked` again. `ferrum-bastion catalog
 suites` lists the suites your build has.
+
+### `lock` refuses a suite change (BST-2004 or BST-2005, exit 3)
+
+A stack moves from the suite its lock names to a newer suite only when the newer suite lists it in
+`upgradeFrom` (`ferrum-bastion -o json catalog suites`). BST-2004 means there is no in-place path:
+go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock:
+a rollback after a forward-only migration is a restore of the pre-upgrade backup, not a re-lock.
+The lock is left as it was. If no environment of the stack has ever run the suite in the lock,
+delete `ferrum-stack.lock` and lock again. See [upgrading](upgrading.md).
 
 ### A profile, target type or provider is `planned` or `experimental` (BST-2010 to BST-2015)
 

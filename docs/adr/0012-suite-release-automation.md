@@ -1,0 +1,96 @@
+# ADR-0012: Several suite releases in one catalog, and a tool that adopts new upstream releases
+
+- Status: accepted
+- Date: 2026-12-07
+
+## Context
+ADR-0004 makes the catalog the only place a product version, digest or checksum is decided. With
+one suite release, moving to the next upstream release meant changing many things by hand:
+- every catalog fact (tag commits, image digests, release checksums and asset names, chart
+  versions and vendored chart trees) and the suite file;
+- about forty pin sites outside the catalog: stack examples, Ansible defaults, tfvars examples,
+  values profiles, the kustomize base, e2e scripts, the GitForgeOps bootstrap, the Alloy
+  reference service's Cargo pins, the Anvil and Migration scripts.
+
+The CLI also assumed a single suite:
+- the gateway chart path was a constant;
+- the lock's catalog digest covered the whole catalog, so adding a second suite would have made
+  every existing lock stale;
+- nothing said which suite new stacks start on, or from which suite a stack may move.
+
+## Decision
+- **Several suites coexist** in `catalog/releases/`.
+  - The **current suite** is the newest one, by numeric `YYYY.MM.N`, whose `channel` is `stable`
+    and whose `supportStatus` is `supported`.
+  - `ferrum-bastion init`, `ferrum-bastion catalog`, the generated docs and every pin site
+    outside the catalog follow it.
+  - Older suites stay, so stacks that locked them keep rendering exactly what they locked.
+  - A `candidate` suite is never current. A stack can still name it explicitly to test it in a
+    non-production environment.
+- **`upgradeFrom` defines the upgrade paths.** A suite's `upgradeFrom` lists the suites a stack
+  may move from in place.
+  - `ferrum-bastion lock` refuses any other change of `spec.suite` and leaves the lock untouched,
+    with exit 3:
+    - BST-2004: no supported path;
+    - BST-2005: a downgrade.
+  - `lock` reports a newer current suite (`newerSuite` in `-o json`). It never changes
+    `spec.suite` itself (ADR-0004: no automatic upgrades).
+- **`suiteCatalogSha256` replaces `catalogSha256` in the lock.** It covers the selected suite
+  file, the pinned version entry of each member product, `dependencies.yaml` and
+  `providers.yaml`. Adding suites or product versions no longer makes other suites' locks stale.
+  A lock written before this change reports as stale; `ferrum-bastion lock` rewrites it.
+- **The gateway chart comes from the lock.** Its path is the Edge version's
+  `charts[].vendoredPath`, which must lie under `kubernetes/helm/vendor/` (BST-4111).
+  - A chart that changed upstream is vendored beside the old one as
+    `kubernetes/helm/vendor/<chart>-<tag>`, with
+    `scripts/vendor-upstream-charts.sh --chart --dest --commit`.
+  - Each suite renders its own chart byte-for-byte (ADR-0007).
+- **`scripts/suite-release.py` turns published releases into catalog entries.**
+  - What it resolves:
+    - tag commits;
+    - image digests: both registry mirrors must agree, and every platform is checked;
+    - release asset checksums, from the release's own checksum files;
+    - chart versions and chart tree changes;
+    - each product's machine-readable compatibility declarations.
+  - It fails closed: a value it cannot resolve stops it, with nothing guessed. Facts upstream
+    publishes only in prose are carried from the previous version and listed under "verify by
+    hand".
+  - What it writes: only `catalog/` files and, on `promote` and `sync`, the pin sites.
+  - What it never does: push, tag, publish, pull images or authenticate.
+  - `new` writes a `candidate` suite with `upgradeFrom: [<current suite>]` and the evidence of
+    each pairing. It refuses a suite whose members do not declare each other.
+  - `promote` makes a candidate stable, which makes it the current suite.
+- **Pins and records.** A pin is a value that must equal the current suite. `scripts/pin-sites.yaml`
+  lists the pin sites with a rule each. Image digests, checksums, asset names and vendored chart
+  paths are unique enough to move without a rule.
+  - `sync` rewrites the pins.
+  - `sync --check` runs in `make catalog` (CI), so a pin left on an older suite fails the build.
+  - A rule that matches nothing also fails, so a moved pin site cannot silently stop
+    following the catalog.
+  - Not pins, and listed as `historical`:
+    - records of what was tested: results files, qualification records, `docs/STATUS.md`
+      product rows, benchmarks, the changelog;
+    - fixtures pinned to a named suite;
+    - vendored upstream bytes.
+  - Records change only when the tests run again.
+- **Citations are re-verified, not rewritten.** `review` lists Bastion lines citing upstream
+  files (`ferrum-edge@v1.0.1 docs/x.md`) whose files changed between the two tags.
+- `make suite-status` and the scheduled catalog-drift workflow report newer upstream releases.
+  Neither edits the catalog nor opens pull requests.
+
+## Consequences
+- Adopting a new upstream release is a reviewed pull request of tool output. The procedure is in
+  [docs/guides/new-suite-release.md](../guides/new-suite-release.md). The maintainer still checks:
+  - the "verify by hand" items;
+  - the bridge charts (`kubernetes/helm/charts/`) against the new releases;
+  - the Alloy `Cargo.lock` (`cargo update -p ferrum-alloy`);
+  - the regenerated kustomize base.
+  A new suite starts as `experimental` evidence-wise: the e2e suites run again on it before
+  promotion, and their results files record it.
+- Operators upgrade by changing `spec.suite` along `upgradeFrom` and re-locking
+  ([docs/guides/upgrading.md](../guides/upgrading.md)). Rollback stays a restore (ADR-0011).
+- Upstream products that declare compatibility only in prose (Migration today) need a manual
+  check of every release. A machine-readable declaration upstream would remove that step; it is
+  proposed separately ([docs/upstream-proposals.md](../upstream-proposals.md)).
+- Supersedes the "one suite" assumptions of ADR-0004 and the lock fields listed in the render
+  contract; ADR-0004's other decisions stand.

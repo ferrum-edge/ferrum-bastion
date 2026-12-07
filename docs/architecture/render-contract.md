@@ -80,7 +80,7 @@ Releases, installed in this order (Helm release names are fixed):
 | Order | Release | Chart | Notes |
 |---|---|---|---|
 | 0 | `ferrum-postgres` | `kubernetes/helm/charts/bastion-postgres` (evaluation only) | only when a database has `ownership: managed` on a kubernetes target; refused in protected environments (use a referenced managed cloud database) |
-| 1 | `ferrum-edge` (or `ferrum-cp` + `ferrum-dp` for `cp-dp`) | `kubernetes/helm/vendor/ferrum-gateway` (upstream, vendored) | values written by the CLI |
+| 1 | `ferrum-edge` (or `ferrum-cp` + `ferrum-dp` for `cp-dp`) | the vendored upstream `ferrum-gateway` chart the lock names (the Edge version's `charts[].vendoredPath`, under `kubernetes/helm/vendor/`; BST-4111 otherwise) | values written by the CLI |
 | 2 | `ferrum-foundry` | `kubernetes/helm/charts/ferrum-foundry` (Bastion bridge chart) | |
 | 3 | `ferrum-nexus` | `kubernetes/helm/charts/ferrum-nexus` (Bastion bridge chart) | |
 
@@ -310,7 +310,8 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 
 ## 6. Plans and lockfiles
 
-- `ferrum-stack.lock` (JSON, sorted keys) pins: suite id, catalog digest, per product the
+- `ferrum-stack.lock` (JSON, sorted keys) pins: suite id, `suiteCatalogSha256` (the suite file,
+  the pinned entry of each member product, `dependencies.yaml` and `providers.yaml`; ADR-0012), per product the
   version, tag, commit, image digests, binary sha256 values, chart source+sha256 of the vendored
   tree, contracts version, the Bastion version that wrote it, and the sha256 of the normalized
   stack spec. `render`, `plan` and `deploy` refuse to run if the lock is missing or stale unless

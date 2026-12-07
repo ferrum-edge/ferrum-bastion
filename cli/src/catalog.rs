@@ -26,6 +26,9 @@ pub struct SuiteMeta {
 #[serde(rename_all = "camelCase")]
 pub struct SuiteSpec {
     pub products: BTreeMap<String, String>,
+    /// Suites a stack can move from to this one in place (ADR-0012). Empty: no in-place path.
+    #[serde(default)]
+    pub upgrade_from: Vec<String>,
     #[serde(default)]
     pub support_status: Option<String>,
     #[serde(default)]
@@ -254,6 +257,18 @@ impl Catalog {
         self.suites.get(id)
     }
 
+    /// The current suite release: the newest `stable`, `supported` one (ADR-0012). New stacks
+    /// start on it; `ferrum-bastion lock` names it when a stack is on an older suite.
+    pub fn current_suite(&self) -> Option<&SuiteRelease> {
+        self.suites
+            .values()
+            .filter(|s| {
+                s.metadata.channel.as_deref() == Some("stable")
+                    && s.spec.support_status.as_deref() == Some("supported")
+            })
+            .max_by_key(|s| suite_order(&s.metadata.id))
+    }
+
     /// The catalog entry of `product` at the version the suite pins.
     pub fn product_version(&self, suite: &SuiteRelease, product: &str) -> Option<&ProductVersion> {
         let version = suite.spec.products.get(product)?;
@@ -332,6 +347,16 @@ impl Catalog {
     }
 }
 
+/// Sort key of a suite id `YYYY.MM.N`, compared numerically (so `2026.12.10` follows
+/// `2026.12.9`). Ids that do not parse sort first.
+pub fn suite_order(id: &str) -> (u32, u32, u32) {
+    let mut parts = id.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Some(y)), Some(Some(m)), Some(Some(n)), None) => (y, m, n),
+        _ => (0, 0, 0),
+    }
+}
+
 /// An image reference split into repository and digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageRef {
@@ -407,6 +432,44 @@ mod tests {
         assert!(c.database_engines("edge").contains(&"postgres".to_string()));
         assert!(c.database_engines("nexus").contains(&"sqlite".to_string()));
         assert!(c.sizing("edge", "small").is_some());
+        assert_eq!(c.current_suite().unwrap().metadata.id, "2026.12.0");
+    }
+
+    #[test]
+    fn suites_order_numerically() {
+        assert!(suite_order("2026.12.10") > suite_order("2026.12.9"));
+        assert!(suite_order("2027.01.0") > suite_order("2026.12.10"));
+        assert_eq!(suite_order("2026.12"), (0, 0, 0));
+        assert_eq!(suite_order("2026.12.x"), (0, 0, 0));
+    }
+
+    fn suite(id: &str, channel: &str, status: &str) -> SuiteRelease {
+        SuiteRelease {
+            metadata: SuiteMeta {
+                id: id.into(),
+                channel: Some(channel.into()),
+            },
+            spec: SuiteSpec {
+                products: BTreeMap::new(),
+                upgrade_from: vec![],
+                support_status: Some(status.into()),
+                notes: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn current_suite_is_the_newest_stable_supported_one() {
+        let mut c = Catalog::load().unwrap();
+        for s in [
+            suite("2026.12.9", "stable", "supported"),
+            suite("2026.12.10", "stable", "supported"),
+            suite("2027.01.0", "candidate", "supported"),
+            suite("2027.02.0", "stable", "end-of-support"),
+        ] {
+            c.suites.insert(s.metadata.id.clone(), s);
+        }
+        assert_eq!(c.current_suite().unwrap().metadata.id, "2026.12.10");
     }
 
     #[test]

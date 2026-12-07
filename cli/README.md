@@ -30,9 +30,9 @@ ferrum-bastion deploy --env dev
 
 | Command | What it does |
 |---|---|
-| `init [--profile P] [--name N] [--org O] [--target compose\|kubernetes\|vm]` | writes a commented starter stack and `gateway/resources.yaml`; refuses to overwrite (BST-8001) |
+| `init [--profile P] [--name N] [--org O] [--target compose\|kubernetes\|vm]` | writes a commented starter stack on the current suite (the newest stable, supported suite release) and `gateway/resources.yaml`; refuses to overwrite (BST-8001) |
 | `validate` | JSON Schema, precedence merge (catalog < profile < spec < environment < target) and semantic rules; exit 2 on errors |
-| `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, catalog digest, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale |
+| `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, `suiteCatalogSha256` of that suite's catalog facts, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale. A suite change must follow the new suite's `upgradeFrom` (BST-2004) and never go back (BST-2005); the lock is then left untouched. Reports a newer current suite (`newerSuite` in JSON) without changing the stack ([upgrading](../docs/guides/upgrading.md)) |
 | `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
 | `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves |
 | `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
@@ -45,7 +45,7 @@ ferrum-bastion deploy --env dev
 | `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
 | `doctor` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses) |
 | `inventory` | environments, targets, waves |
-| `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog |
+| `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
 | `history [--env E] [--limit N]` | finished runs (of every environment without `--env`) |
 | `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
 
@@ -284,6 +284,7 @@ Rules worth knowing:
 
 | Code | Rule |
 |---|---|
+| BST-2004 / 2005 | `lock`: the new suite does not list the locked suite in `upgradeFrom` / the stack names an older suite than the lock (downgrade); exit 3, lock unchanged (ADR-0012) |
 | BST-2010 / 2011 | profile status (ADR-0009): `planned`/`unsupported` is an error (exit 3), `experimental` a warning |
 | BST-3009 / 3012 | Edge `backendAllowIps` and Nexus `allowPrivateUpstreams` must agree (Nexus publishes only with public-only Edge egress or the private opt-in) |
 | BST-3013 | `products.edge.http3` needs frontend TLS (Edge starts no HTTPS/QUIC listener without it) |
@@ -301,6 +302,7 @@ Rules worth knowing:
 | BST-4101 | render refuses a directory Bastion did not write |
 | BST-4104 | frontend TLS cert-manager is not rendered |
 | BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus/DP pods |
+| BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |

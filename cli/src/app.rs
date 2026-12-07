@@ -431,16 +431,29 @@ fn cmd_lock(s: &Session, check: bool) -> Result<Report> {
     }
     let (status, l) = match st {
         LockState::Current(l) => ("unchanged", l),
-        _ => {
-            let l = lock::compute(&loaded, &catalog)?;
-            lock::write(&loaded, &l)?;
-            ("written", l)
-        }
+        _ => ("written", lock::update_lock(&loaded, &catalog)?),
     };
+    // Name a newer current suite the stack can move to (ADR-0012); never move it.
+    let newer = catalog
+        .current_suite()
+        .filter(|c| {
+            crate::catalog::suite_order(&c.metadata.id)
+                > crate::catalog::suite_order(&loaded.stack.spec.suite)
+        })
+        .map(|c| {
+            json!({"id": c.metadata.id, "upgradesFromThisSuite": c.spec.upgrade_from.contains(&loaded.stack.spec.suite)})
+        });
+    let mut human = format!("{} {status} ({})\n", path.display(), l.digest());
+    if let Some(n) = &newer {
+        human.push_str(&format!(
+            "suite {} is available; see docs/guides/upgrading.md\n",
+            n["id"].as_str().unwrap_or_default()
+        ));
+    }
     Ok(report(
         "LockResult",
-        json!({"stack": loaded.name(), "path": path.display().to_string(), "status": status, "digest": l.digest(), "suite": loaded.stack.spec.suite}),
-        format!("{} {status} ({})\n", path.display(), l.digest()),
+        json!({"stack": loaded.name(), "path": path.display().to_string(), "status": status, "digest": l.digest(), "suite": loaded.stack.spec.suite, "newerSuite": newer}),
+        human,
         Exit::Success,
     ))
 }
@@ -2343,12 +2356,24 @@ fn cmd_catalog(section: CatalogSection) -> Result<Report> {
     let mut body = json!({});
     let mut human = String::new();
     if all || section == CatalogSection::Suites {
-        body["suites"] = json!(c.suites.values().map(|s| json!({"id": s.metadata.id, "channel": s.metadata.channel, "supportStatus": s.spec.support_status, "products": s.spec.products})).collect::<Vec<_>>());
-        for s in c.suites.values() {
+        let current = c.current_suite().map(|s| s.metadata.id.clone());
+        let mut suites: Vec<_> = c.suites.values().collect();
+        suites.sort_by_key(|s| crate::catalog::suite_order(&s.metadata.id));
+        body["suites"] = json!(suites.iter().map(|s| json!({"id": s.metadata.id, "channel": s.metadata.channel, "supportStatus": s.spec.support_status, "current": current.as_deref() == Some(s.metadata.id.as_str()), "upgradeFrom": s.spec.upgrade_from, "products": s.spec.products})).collect::<Vec<_>>());
+        for s in suites {
             human.push_str(&format!(
-                "suite {} ({}): {}\n",
+                "suite {} ({}{}{}): {}\n",
                 s.metadata.id,
-                s.spec.support_status.clone().unwrap_or_default(),
+                s.metadata.channel.clone().unwrap_or_default(),
+                match s.spec.support_status.as_deref() {
+                    Some(st) => format!(", {st}"),
+                    None => String::new(),
+                },
+                if current.as_deref() == Some(s.metadata.id.as_str()) {
+                    ", current"
+                } else {
+                    ""
+                },
                 s.spec
                     .products
                     .iter()
@@ -2458,7 +2483,7 @@ fn cmd_build_nexus(
     let suite_id = loaded
         .as_ref()
         .map(|l| l.stack.spec.suite.clone())
-        .or_else(|| catalog.suites.keys().next_back().cloned())
+        .or_else(|| catalog.current_suite().map(|s| s.metadata.id.clone()))
         .ok_or_else(|| BastionError::compat("BST-2001", "the catalog has no suite release"))?;
     let suite = catalog.suite(&suite_id).ok_or_else(|| {
         BastionError::compat(
@@ -2763,11 +2788,14 @@ fn cmd_init(
     );
     let org = dns_label(org);
     let suite = catalog
-        .suites
-        .keys()
-        .next_back()
-        .cloned()
-        .ok_or_else(|| BastionError::compat("BST-2001", "the catalog has no suite release"))?;
+        .current_suite()
+        .map(|s| s.metadata.id.clone())
+        .ok_or_else(|| {
+            BastionError::compat(
+                "BST-2001",
+                "the catalog has no stable, supported suite release",
+            )
+        })?;
     // Two passes: find the secrets and file mode the effective configuration needs.
     let draft = starter_stack(&name, &org, &suite, profile, target, true, &[]);
     let draft_loaded = load::parse_document(&draft, &path)?;

@@ -11,7 +11,10 @@ must run an identical build. ferrum-contracts publishes no cross-product matrix.
 ## Decision
 - `catalog/releases/<YYYY.MM.N>.yaml` defines a **suite release**: one version per product, each
   pairing backed by evidence from the product's own release (`evidence:`). A stack selects exactly
-  one suite. Bastion refuses product versions outside the selected suite.
+  one suite. Bastion refuses product versions outside the selected suite. (Amended by ADR-0012: the
+  catalog holds several suites, the current one is the newest stable, supported suite, a suite's
+  `upgradeFrom` defines the moves `lock` accepts, and the lock's catalog digest covers only the
+  selected suite's facts.)
 - `ferrum-stack.lock` records exact artifacts (digests, sha256, commits, vendored chart hashes,
   contracts version, spec digest). Deploys use only the lock. The lock changes only through
   `ferrum-bastion lock` (`deploy --update-lock` is refused for protected environments) and is
