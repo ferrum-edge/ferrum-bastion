@@ -51,10 +51,11 @@ ferrum-bastion deploy --env dev
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
-`--force-unlock` (take over a Kubernetes Lease of a dead run; `destroy` has no such flag and never
-takes over a live Lease), `--resume <run-id>` (skip the
-succeeded steps of a failed run with the same lock, command and target selection, BST-5012;
-infrastructure is planned and gated again unless its apply succeeded), `--allow-load-test`,
+`--force-unlock` (take over a Kubernetes Lease of a dead run, never one without this stack
+environment's ownership labels, BST-5308; `destroy` has no such flag and never takes over a live
+Lease), `--resume <run-id>` (skip the succeeded steps of a failed run with the same lock, command
+and target selection, BST-5012; infrastructure is planned and gated again unless its apply
+succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
 apply a saved plan that destroys or replaces resources, or whose summary cannot be read; BST-5105).
@@ -212,7 +213,9 @@ Kubernetes deployments and destroys additionally hold a cluster-side Lease
 absent, `kubectl replace -f -` with the observed `resourceVersion` when expired (or, on deploy,
 with `--force-unlock`), so of two concurrent runs exactly one wins. A live Lease of another run,
 or a lost race, refuses the run (BST-5002); a Lease that cannot be parsed is never treated as
-free (BST-5003). Its duration is `max(300, timeout x (releases + 2))` seconds, and it is renewed
+free (BST-5003). A Lease of that name without this stack environment's ownership labels belongs to
+someone else: it is never acquired (expired or not, and with `--force-unlock` too), renewed or
+deleted (BST-5308, exit 5), and the run changes nothing. Its duration is `max(300, timeout x (releases + 2))` seconds, and it is renewed
 before every later step (and before each removal of a destroy): re-read, then `kubectl replace`
 with the observed `resourceVersion` and a new `renewTime`. A Lease this run no longer holds
 (another run took it after it expired, or with `--force-unlock`), that is gone, or whose renewal
@@ -250,8 +253,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   `compose.projectName`). Compose selects what to remove by project name, so Bastion first lists
   the project (`docker ps --all --filter label=com.docker.compose.project=<project>`,
   `docker network ls`, `docker volume ls`; names and labels only). Networks and volumes count
-  when they carry that project label or, without any project label, are named `<project>_*`
-  (Compose would use a same-named one it did not create). If any of them lacks this stack
+  when they carry that project label, when they have no project label and are named
+  `<project>_*`, or when their name is one the rendered Compose files resolve to (`name:`, else
+  `<project>_<key>`, and `<project>_default`; external ones excluded), whatever project label
+  they carry: Compose would use a same-named one it did not create, and `down --volumes` would
+  delete it. A Compose file that cannot be read, or a network or volume `name:` that Compose
+  would interpolate, fails the check (BST-6013). If any of them lacks this stack
   environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`),
   `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
   fails or cannot be parsed (BST-6013). Deploy runs the same check right before
@@ -314,7 +321,13 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   Certificates of the rendered `manifests/` that carry the labels, then the Secret each one's
   controller wrote for it (read before the object goes: owned by that ExternalSecret, or issued
   by cert-manager for that Certificate; a Secret of that name written otherwise, and a foreign
-  ExternalSecret or Certificate, are `skipped` and keep the namespace).
+  ExternalSecret or Certificate, are `skipped` and keep the namespace). cert-manager leaves a
+  Certificate's Secret behind, and once the Certificate is gone nothing shows that it was issued
+  for Bastion's object, so before deleting the Certificate Bastion adds this stack environment's
+  ownership labels to that Secret (`kubectl label secret <name> <labels> --resource-version <rv>`,
+  at the version it just read, never overwriting another value; this needs `patch` on Secrets).
+  A retry after a failed Secret delete then still removes it. If the labels cannot be added, the
+  Certificate is not deleted either.
 - `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
   fresh listing finds no object without this stack environment's ownership labels. The listing
@@ -329,7 +342,13 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   collector: destroy re-lists every 3 s for up to 30 s, and counts them if they remain.
   Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
   fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
-  empty).
+  empty). The Lease is renewed before that listing, so `kubectl delete namespace` is the next
+  call after the listing that found the namespace clean. Kubernetes cannot keep other writers
+  out of a namespace, so an object that another tool or person creates in the namespace in that
+  short window (one API round trip) is deleted with it, and once the delete is issued nothing can
+  undo it. This affects only `destroy --delete-data` and only a namespace Bastion created
+  (`createNamespace`, labels checked): keep other tools' objects out of that namespace, or set
+  `kubernetes.createNamespace: false` so Bastion never deletes the namespace.
 - Infrastructure destroy of a target whose provision succeeded according to the history, and
   that no later destroy undid, reports `failed` instead of "destroying" nothing:
   - with local state (no remote `infrastructure.backend`) whose state file is missing (BST-6301:
@@ -341,7 +360,8 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   destroy. A target whose application teardown failed (a failed `helm uninstall`, Ansible
   removal or `docker compose down`, or a removal not attempted because ownership could not be
   read) keeps its infrastructure: its workloads may still run on it, so the infrastructure
-  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. A destroy undoes a provision when it succeeded for the target, or when the target's
+  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. A
+  destroy undoes a provision when it succeeded for the target, or when the target's
   infrastructure destroy succeeded within a partial or failed destroy: each destroy records
   `<target>/infra-destroy` in the history.
 - Destroy works from the deployed render (`deployed/<stack>/<env>/<target>`). A selected target
@@ -407,7 +427,8 @@ Rules worth knowing:
 | BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
-| BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels; `up` and `down` act on the whole project, so neither is run |
+| BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
+| BST-5308 | the Kubernetes Lease `bastion.<stack>.<env>` exists without this stack environment's ownership labels; it is never taken over, expired or not and with `--force-unlock`, renewed or deleted |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |

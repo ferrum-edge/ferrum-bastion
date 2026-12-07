@@ -261,6 +261,15 @@ which kills the running tool and exits with status 130 at once.
 If the Lease exists but cannot be parsed, Bastion does not treat it as free (BST-5003): inspect
 it with `kubectl` and delete it by hand only when no deployment is running.
 
+### `Lease <namespace>/<name> exists and was not created by Bastion` (BST-5308, exit 5)
+
+A Lease with the coordination name `bastion.<stack>.<env>` exists in the target namespace without
+this stack environment's ownership labels (`bastion.ferrumedge.com/stack`, `.environment`,
+`.ownership=managed`), so another controller or tool may use that name. Bastion never takes it
+over, renews it or deletes it, even when it has expired and even with `--force-unlock`; the run
+changes nothing. Check what uses that Lease (`kubectl get lease <name> -n <namespace> -o yaml`),
+then remove or rename it yourself, or deploy this target to another namespace.
+
 ## Failed and partial deployments
 
 ### A deployment failed halfway: `resume with: ...`
@@ -347,11 +356,20 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5304 | the file-mode resources ConfigMap `ferrum-edge-resources` | remove or rename that ConfigMap (GitForgeOps or another tool may manage it), or deploy to another namespace |
 | BST-5305 | an ExternalSecret or cert-manager Certificate of `manifests/` with the same name | remove or rename that object, or deploy to another namespace |
 | BST-5306 | a Secret with the name a rendered ExternalSecret (`spec.target.name`) or Certificate (`spec.secretName`) writes, which that controller did not write for Bastion's object (no owner reference to that ExternalSecret, no `cert-manager.io/certificate-name` annotation naming that Certificate); the External Secrets Operator or cert-manager would overwrite it | remove or rename that Secret, or deploy to another namespace. If it was written for Bastion's ExternalSecret and that ExternalSecret was just deleted, wait for the garbage collector and deploy again |
+| BST-5308 | the coordination Lease `bastion.<stack>.<env>` | another controller or tool uses that name: check it, then remove or rename it yourself, or deploy to another namespace. `--force-unlock` does not take it over |
 
-The `preflight` step runs these checks before anything is changed. `destroy` leaves objects
+The `preflight` step runs these checks before anything is changed. The rendered `deploy.sh`
+checks the namespace, ExternalSecrets, Certificates and the Secrets those write in the same way
+and stops with the same messages (BST-5305, BST-5306) before changing anything. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
 namespace Bastion created when that namespace still holds any object without the labels, because
 deleting the namespace would delete them.
+
+`destroy` labels a Certificate's Secret as Bastion's before deleting the Certificate, so a failed
+`kubectl label` (for example no `patch` permission on Secrets) keeps both, and a Secret whose
+delete failed is removed by the next `destroy`. A Secret reported `skipped` as `issued for
+Certificate ..., which no longer exists` was left by a Certificate deleted outside Bastion (or by
+an earlier build): check it and delete it yourself.
 
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
@@ -363,8 +381,11 @@ release names would collide.
 `docker compose up` and `down` act on every container, network and volume of a project name, so
 Bastion runs them only when everything in the project carries its ownership labels for this
 stack and environment (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`). A
-network or volume named `<project>_*` without any Compose project label counts too: Compose
-would use it. The message names the first objects without them. Usually another deployment, or
+network or volume named `<project>_*` without any Compose project label counts too, and so does
+one whose name is exactly a name the project's Compose files resolve to (`<project>_<key>` or an
+explicit `name:`), even when it carries another Compose project's label (shown as
+`Compose project <other>` in the message): Compose would use it, and `down --volumes` would
+delete it. The message names the first objects without them. Usually another deployment, or
 a project started by hand, uses the same name (an explicit `compose.projectName`). Set
 `compose.projectName` on this target to a name nothing else uses, or, after checking what that
 project is, remove it yourself (`docker compose --project-name <project> down`). Deploy refuses

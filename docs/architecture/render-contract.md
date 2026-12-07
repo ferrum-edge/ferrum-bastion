@@ -108,7 +108,11 @@ Ownership (section 7) on Kubernetes:
   `manifests/` for the labels before anything changes (BST-5301 to BST-5305), and refuses a
   Secret one of those would write that its controller did not write for Bastion's object
   (BST-5306). The objects of `manifests/` are then created or updated one by one with the same
-  checks, never applied blindly. The Lease is renewed before every later step.
+  checks, never applied blindly. The Lease is renewed before every later step. The standalone
+  `deploy.sh` makes the same ExternalSecret and Certificate checks (and those of the Secrets they
+  write) before it changes anything, creates absent ones with `kubectl create` (an existing object
+  is never replaced), checks them again, and only then applies its server-side updates; it stops
+  with the BST-5305 or BST-5306 message instead of taking one over.
 - `destroy` takes the Lease, then removes only releases returned by
   `helm list --selector <ownership labels>` that belong to the layout (nothing at all when that
   listing fails), PVCs only of such `ferrum-postgres`/`ferrum-nexus` releases, and other objects

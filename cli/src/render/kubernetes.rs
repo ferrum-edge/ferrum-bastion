@@ -4,6 +4,7 @@
 use super::{Context, RenderedFile, copy_bundle, k8s_labels, sq, yaml_file};
 use crate::embedded;
 use crate::error::{BastionError, Category, Diagnostic, Result};
+use crate::exec::RenderedObject;
 use crate::model::{
     DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TargetType, TlsMode,
 };
@@ -1028,7 +1029,64 @@ fn multi_doc(ctx: &Context, target: &str, docs: &Value) -> Result<String> {
     Ok(out)
 }
 
-fn deploy_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
+/// The shell helpers of `deploy.sh` that keep it from taking over ExternalSecrets and
+/// Certificates (and the Secrets their controllers write) that this stack environment does not
+/// own, as `ferrum-bastion deploy` refuses them (BST-5305, BST-5306).
+fn controlled_helpers(ctx: &Context) -> String {
+    let who = format!("{}/{}", ctx.stack(), ctx.env());
+    let mut s = String::new();
+    s.push_str("\n# ExternalSecrets and Certificates are never taken over (as `ferrum-bastion deploy` refuses\n# them, BST-5305 and BST-5306): each must be absent or carry this stack environment's ownership\n# labels, and the Secret its controller writes must be absent, carry those labels, or have been\n# written by that controller for this stack environment's object. Absent objects are created\n# (`kubectl create`, never replacing one), checked again, and only then updated with apply.\n");
+    s.push_str(&format!("OWNER={}\n", sq(&format!("{who}/managed"))));
+    s.push_str("LABELS='{.metadata.labels.bastion\\.ferrumedge\\.com/stack}/{.metadata.labels.bastion\\.ferrumedge\\.com/environment}/{.metadata.labels.bastion\\.ferrumedge\\.com/ownership}'\n");
+    s.push_str("refuse() { echo \"$*\" >&2; exit 1; }\n");
+    s.push_str("# check_owned KIND RESOURCE NAME SECRET [present]: refuse an object or Secret Bastion does not own.\n");
+    s.push_str("check_owned() {\n");
+    s.push_str("  local kind=$1 resource=$2 name=$3 secret=$4 present=${5:-} got ours='' origin slabels owners cert\n");
+    s.push_str("  got=$(kubectl -n \"$NAMESPACE\" get \"$resource\" \"$name\" --ignore-not-found -o \"jsonpath={.metadata.name}|$LABELS\")\n");
+    s.push_str("  if [ -n \"$got\" ]; then\n");
+    s.push_str(&format!("    if [ \"${{got#*|}}\" != \"$OWNER\" ]; then\n      refuse \"$kind $NAMESPACE/$name exists and was not created by Bastion for {who} (BST-5305): remove or rename it, or deploy to another namespace\"\n    fi\n"));
+    s.push_str("    ours=1\n");
+    s.push_str("  elif [ -n \"$present\" ]; then\n    refuse \"$kind $NAMESPACE/$name was not created\"\n  fi\n");
+    s.push_str("  origin=$(kubectl -n \"$NAMESPACE\" get secret \"$secret\" --ignore-not-found -o \"jsonpath={.metadata.name}|$LABELS|{.metadata.ownerReferences[?(@.kind==\\\"ExternalSecret\\\")].name}|{.metadata.annotations.cert-manager\\.io/certificate-name}\")\n");
+    s.push_str("  if [ -z \"$origin\" ]; then\n    return 0\n  fi\n");
+    s.push_str("  IFS='|' read -r _ slabels owners cert <<<\"$origin\"\n");
+    s.push_str("  if [ \"$slabels\" = \"$OWNER\" ]; then\n    return 0\n  fi\n");
+    s.push_str("  if [ -n \"$ours\" ]; then\n");
+    s.push_str("    if [ \"$kind\" = ExternalSecret ] && [[ \" $owners \" == *\" $name \"* ]]; then\n      return 0\n    fi\n");
+    s.push_str("    if [ \"$kind\" = Certificate ] && [ \"$cert\" = \"$name\" ]; then\n      return 0\n    fi\n");
+    s.push_str("  fi\n");
+    s.push_str(&format!("  refuse \"Secret $NAMESPACE/$secret, which $kind $NAMESPACE/$name writes, exists and was neither created by Bastion for {who} nor written for that $kind (BST-5306): remove or rename it, or deploy to another namespace\"\n"));
+    s.push_str("}\n");
+    s.push_str("# create_absent FILE: create the objects of FILE that do not exist yet; an existing one is\n# left as it is (AlreadyExists), any other error stops the script.\n");
+    s.push_str("create_absent() {\n  local err\n  if ! err=$(kubectl create -f \"$1\" 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
+    s
+}
+
+/// The `check_owned` calls of `deploy.sh` for `objects` (see [`controlled_helpers`]).
+fn check_calls(objects: &[RenderedObject], present: bool) -> String {
+    let mut s = String::new();
+    for o in objects {
+        let Some(secret) = &o.produces else {
+            continue;
+        };
+        s.push_str(&format!(
+            "check_owned {} {} {} {}{}\n",
+            o.kind,
+            sq(&o.resource),
+            sq(&o.name),
+            sq(secret),
+            if present { " present" } else { "" }
+        ));
+    }
+    s
+}
+
+fn deploy_script(
+    ctx: &Context,
+    t: &Target,
+    lay: &Layout,
+    controlled: &[(String, Vec<RenderedObject>)],
+) -> String {
     let mut s = String::from("#!/usr/bin/env bash\n");
     s.push_str(&ctx.header(&t.name));
     s.push_str("# Applies this directory WITHOUT Bastion. Create the Secrets listed in README.md first.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n");
@@ -1049,7 +1107,19 @@ fn deploy_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
             ctx.env()
         ));
     }
+    if !controlled.is_empty() {
+        s.push_str(&controlled_helpers(ctx));
+        s.push_str("# Before anything is changed.\n");
+        for (_, objects) in controlled {
+            s.push_str(&check_calls(objects, false));
+        }
+        s.push('\n');
+    }
     for m in &lay.manifests {
+        if let Some((_, objects)) = controlled.iter().find(|(f, _)| f == m) {
+            s.push_str(&format!("create_absent {m}\n"));
+            s.push_str(&check_calls(objects, true));
+        }
         s.push_str(&format!("apply -f {m}\n"));
     }
     if lay.config_file.is_some() {
@@ -1144,29 +1214,29 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": lay.namespace, "labels": labels}});
         files.push(yaml_file(ctx, &t.name, "manifests/namespace.yaml", &ns)?);
     }
-    if lay
-        .manifests
-        .iter()
-        .any(|m| m == "manifests/certificates.yaml")
-    {
-        files.push(RenderedFile::generated(
-            "manifests/certificates.yaml",
-            multi_doc(ctx, &t.name, &certificates(ctx, t, &lay))?,
-        ));
-    }
-    if lay
-        .manifests
-        .iter()
-        .any(|m| m == "manifests/external-secrets.yaml")
-    {
-        files.push(RenderedFile::generated(
+    // The ExternalSecrets and Certificates, which deploy.sh checks for ownership as the CLI
+    // does, parsed from the rendered text the way the CLI reads them.
+    let mut controlled = Vec::new();
+    for (file, docs) in [
+        ("manifests/certificates.yaml", certificates(ctx, t, &lay)),
+        (
             "manifests/external-secrets.yaml",
-            multi_doc(ctx, &t.name, &external_secrets(ctx, &lay))?,
+            external_secrets(ctx, &lay),
+        ),
+    ] {
+        if !lay.manifests.iter().any(|m| m == file) {
+            continue;
+        }
+        let text = multi_doc(ctx, &t.name, &docs)?;
+        controlled.push((
+            file.to_string(),
+            crate::exec::parse_rendered_objects(&text, &lay.namespace, file)?,
         ));
+        files.push(RenderedFile::generated(file, text));
     }
     files.push(RenderedFile::script(
         "deploy.sh",
-        deploy_script(ctx, t, &lay),
+        deploy_script(ctx, t, &lay, &controlled),
     ));
     Ok((files, diags, readme(ctx, t, &lay)))
 }

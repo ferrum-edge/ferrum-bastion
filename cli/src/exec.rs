@@ -15,6 +15,7 @@ use crate::util::{Utc, create_dir_mode, parse_rfc3339, write_atomic};
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -132,7 +133,7 @@ pub fn managed_secret_names(lay: &kubernetes::Layout) -> Vec<String> {
 /// its name, labels, the names of its ExternalSecret owners and cert-manager's
 /// `certificate-name` annotation. Never its data, never another annotation
 /// (`last-applied-configuration` can hold values).
-pub const PRODUCED_SECRET_FIELDS: &str = r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}{"\t"}{.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}{"\t"}{.metadata.annotations.cert-manager\.io/certificate-name}"#;
+pub const PRODUCED_SECRET_FIELDS: &str = r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}{"\t"}{.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}{"\t"}{.metadata.annotations.cert-manager\.io/certificate-name}{"\t"}{.metadata.resourceVersion}"#;
 
 /// One object of a rendered manifest that Bastion applies with `kubectl` (an ExternalSecret or
 /// a cert-manager Certificate of `manifests/`).
@@ -229,10 +230,11 @@ pub enum SecretOrigin {
     /// Carries this stack environment's ownership labels.
     Ours,
     /// Exists without them: the ExternalSecrets that own it and the Certificate cert-manager
-    /// issued it for (empty when none).
+    /// issued it for (empty when none), and the resourceVersion of the read.
     Other {
         external_secrets: Vec<String>,
         certificate: String,
+        resource_version: String,
     },
 }
 
@@ -244,6 +246,7 @@ impl SecretOrigin {
             SecretOrigin::Other {
                 external_secrets,
                 certificate,
+                ..
             } => match o.kind.as_str() {
                 "ExternalSecret" => external_secrets.contains(&o.name),
                 "Certificate" => *certificate == o.name,
@@ -265,11 +268,11 @@ pub fn parse_secret_origin(
         return Ok(SecretOrigin::Absent);
     }
     let f: Vec<&str> = text.split('\t').collect();
-    if f.len() != 4 {
+    if f.len() != 5 {
         return Err(BastionError::failure(
             "BST-6011",
             format!(
-                "cannot read the origin of Secret {name}: expected 4 fields, got {}",
+                "cannot read the origin of Secret {name}: expected 5 fields, got {}",
                 f.len()
             ),
         ));
@@ -281,6 +284,7 @@ pub fn parse_secret_origin(
     Ok(SecretOrigin::Other {
         external_secrets: f[2].split_whitespace().map(str::to_string).collect(),
         certificate: f[3].trim().to_string(),
+        resource_version: f[4].trim().to_string(),
     })
 }
 
@@ -337,10 +341,10 @@ const COMPOSE_LABEL_FIELDS: &str = "\t{{.Label \"com.docker.compose.project\"}}\
 const COMPOSE_LISTING_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The `docker` listings (kind, argv after `docker`) that find what `docker compose up` or
-/// `down` of Compose project `project` acts on: its containers (by the project label), and the
-/// networks and volumes with that project label or, without any project label, named
-/// `<project>_*` (Compose would use a same-named network or volume it did not create). Each line
-/// is the name and [`COMPOSE_LABEL_FIELDS`], tab-separated; names and labels only.
+/// `down` of Compose project `project` acts on: its containers (by the project label), and all
+/// networks and volumes, which [`parse_compose_listing`] narrows to the project's (Compose would
+/// use a same-named network or volume it did not create, whatever its labels). Each line is the
+/// name and [`COMPOSE_LABEL_FIELDS`], tab-separated; names and labels only.
 pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
     let row = |name: &str| format!("{{{{{name}}}}}{COMPOSE_LABEL_FIELDS}");
     vec![
@@ -378,13 +382,18 @@ pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
 
 /// The objects of Compose project `project` in a [`compose_listings`] output of `kind`: how
 /// many there are, and those without this stack environment's three ownership labels (as
-/// `kind name (detail)`). A line that is not five tab-separated fields is an error (BST-6013):
-/// what the project holds is never guessed.
+/// `kind name (detail)`). An object is the project's when it carries the project label, when it
+/// has no project label and is named `<project>_*`, or when its name is one of `names`, the
+/// names the project's Compose files give their networks and volumes
+/// ([`compose_resource_names`]), whatever project label it carries: `up` would use it and
+/// `down --volumes` would delete it. A line that is not five tab-separated fields is an error
+/// (BST-6013): what the project holds is never guessed.
 pub fn parse_compose_listing(
     eff: &crate::model::Effective,
     project: &str,
     kind: &str,
     text: &str,
+    names: &BTreeSet<String>,
 ) -> Result<(usize, Vec<String>)> {
     let prefix = format!("{project}_");
     let mut found = 0;
@@ -401,21 +410,114 @@ pub fn parse_compose_listing(
             ));
         };
         let name = name.trim();
-        if !(proj == project || (proj.is_empty() && name.starts_with(&prefix))) {
+        if !(proj == project
+            || (proj.is_empty() && name.starts_with(&prefix))
+            || names.contains(name))
+        {
             continue;
         }
         found += 1;
         if stack == eff.stack() && env == eff.env.name && own == "managed" {
             continue;
         }
-        let detail = if stack.is_empty() && env.is_empty() && own.is_empty() {
+        let labels = if stack.is_empty() && env.is_empty() && own.is_empty() {
             "no Bastion ownership labels".to_string()
         } else {
             format!("labels stack={stack}, environment={env}, ownership={own}")
         };
+        let detail = if proj.is_empty() || proj == project {
+            labels
+        } else {
+            format!("Compose project {proj}, {labels}")
+        };
         foreign.push(format!("{kind} {name} ({detail})"));
     }
     Ok((found, foreign))
+}
+
+/// The Compose files `docker compose` loads from render directory `dir`: `COMPOSE_FILE` of
+/// `bastion.env` (`:`-separated), else `compose.yaml` and, when present, `compose.override.yaml`.
+fn compose_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let env_path = dir.join(compose::ENV_FILE);
+    let env = std::fs::read_to_string(&env_path).map_err(|e| {
+        BastionError::failure(
+            "BST-6013",
+            format!("cannot read {}: {e}", env_path.display()),
+        )
+    })?;
+    let listed = env
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("COMPOSE_FILE="))
+        .next_back()
+        .map(|v| v.trim().trim_matches('"').trim_matches('\''));
+    Ok(match listed {
+        Some(v) if !v.is_empty() => v
+            .split(':')
+            .filter(|f| !f.is_empty())
+            .map(|f| dir.join(f))
+            .collect(),
+        _ => {
+            let mut files = vec![dir.join("compose.yaml")];
+            let over = dir.join("compose.override.yaml");
+            if over.exists() {
+                files.push(over);
+            }
+            files
+        }
+    })
+}
+
+/// The names of the networks and volumes Compose project `project` uses, as Compose resolves
+/// them from the Compose files of render directory `dir` (see [`compose_files`]): a top-level
+/// network or volume is `name:` when set, else `<project>_<key>`; external ones are skipped
+/// (Compose neither creates nor removes them). The project's default network
+/// (`<project>_default`) is always included. A file that cannot be read or parsed, or a name
+/// Compose would interpolate, is an error (BST-6013): the names are never guessed.
+pub fn compose_resource_names(dir: &Path, project: &str) -> Result<BTreeSet<String>> {
+    let unreadable = |what: String| BastionError::failure("BST-6013", what);
+    let mut names = BTreeSet::from([format!("{project}_default")]);
+    for file in compose_files(dir)? {
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| unreadable(format!("cannot read {}: {e}", file.display())))?;
+        let doc: Value = serde_norway::from_str(&text).map_err(|e| {
+            unreadable(format!(
+                "cannot read the Compose file {}: {e}",
+                file.display()
+            ))
+        })?;
+        for section in ["networks", "volumes"] {
+            let entries = match doc.get(section) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Object(m)) => m,
+                Some(_) => {
+                    return Err(unreadable(format!(
+                        "cannot read the Compose file {}: top-level {section} is not a map",
+                        file.display()
+                    )));
+                }
+            };
+            for (key, spec) in entries {
+                if spec
+                    .get("external")
+                    .is_some_and(|x| x != &Value::Bool(false))
+                {
+                    continue;
+                }
+                let name = match spec.get("name") {
+                    None | Some(Value::Null) => format!("{project}_{key}"),
+                    Some(Value::String(n)) if !n.contains('$') => n.clone(),
+                    Some(other) => {
+                        return Err(unreadable(format!(
+                            "cannot resolve the name of {section} {key} in {} ({other}): Bastion does not interpolate Compose names",
+                            file.display()
+                        )));
+                    }
+                };
+                names.insert(name);
+            }
+        }
+    }
+    Ok(names)
 }
 
 pub fn detect_compose(runner: &dyn Runner) -> Result<Vec<String>> {
@@ -776,15 +878,18 @@ impl<'a> Executor<'a> {
     /// [`compose_listings`] finds must carry this stack environment's ownership labels, or the
     /// command is refused (BST-5307): another deployment that uses the same project name (an
     /// explicit `compose.projectName`, or a project started by hand) is never recreated or
-    /// removed. Returns how many objects the project has.
+    /// removed. Networks and volumes are matched by the exact names the project's Compose files
+    /// resolve to as well ([`compose_resource_names`]), whatever Compose project label they
+    /// carry. Returns how many objects the project has.
     pub fn compose_ownership(&self, tc: &TargetCtx) -> Result<usize> {
         let project = compose::project_name(self.ctx.eff, &tc.target);
+        let names = compose_resource_names(&tc.dir, &project)?;
         let mut found = 0;
         let mut foreign = Vec::new();
         for (kind, args) in compose_listings(&project) {
             let spec = CommandSpec::new("docker", args).timeout(COMPOSE_LISTING_TIMEOUT);
             let out = self.run_read(&spec)?;
-            let (n, f) = parse_compose_listing(self.ctx.eff, &project, kind, &out.stdout)?;
+            let (n, f) = parse_compose_listing(self.ctx.eff, &project, kind, &out.stdout, &names)?;
             found += n;
             foreign.extend(f);
         }
@@ -863,6 +968,18 @@ impl<'a> Executor<'a> {
 
     /// Who wrote the Secret `name` (labels, ExternalSecret owners, cert-manager annotation;
     /// never its data).
+    /// `kubectl label secret <name> <ownership labels> --resource-version <rv>`: give Secret
+    /// `name` this stack environment's ownership labels, only while it is still at the
+    /// resourceVersion `rv` of the read that showed who wrote it (Conflict otherwise), and
+    /// without `--overwrite` (a different value of one of those labels fails). Used before a
+    /// Certificate is deleted, so its Secret, which cert-manager leaves behind, is still known
+    /// to be Bastion's when deleting it has to be retried.
+    pub fn claim_secret(&self, tc: &TargetCtx, name: &str, rv: &str) -> CommandSpec {
+        let mut args = vec!["label", "secret", name, "--resource-version", rv];
+        args.extend(tc.owner_selector.split(',').filter(|l| !l.is_empty()));
+        tc.kubectl(&args)
+    }
+
     pub fn secret_origin(&self, tc: &TargetCtx, name: &str) -> Result<SecretOrigin> {
         let out = self.run_read(&tc.kubectl(&[
             "get",
@@ -936,6 +1053,7 @@ impl<'a> Executor<'a> {
         if let SecretOrigin::Other {
             external_secrets,
             certificate,
+            ..
         } = &origin
             && !(owner == LiveOwner::Ours && origin.written_for(o))
         {
@@ -1249,6 +1367,28 @@ impl<'a> Executor<'a> {
         Err(self.foreign_release(tc, &lay.namespace, name))
     }
 
+    /// Whether a Lease carries this stack environment's ownership labels. One that does not is
+    /// never acquired, renewed or released, expired or not, and `--force-unlock` does not change
+    /// that ([`Self::foreign_lease`]): another controller may use the name.
+    fn owns_lease(&self, l: &LeaseState) -> bool {
+        render::owns(self.ctx.eff, &l.labels)
+    }
+
+    /// The refusal of a Lease without this stack environment's ownership labels (BST-5308).
+    fn foreign_lease(&self, ns: &str, name: &str, l: &LeaseState) -> BastionError {
+        let detail = l
+            .labels
+            .as_object()
+            .map(foreign_label_detail)
+            .unwrap_or_else(|| "no Bastion ownership labels".into());
+        self.not_ours(
+            "BST-5308",
+            &format!("Lease {ns}/{name}"),
+            &detail,
+            "Bastion never takes over, renews or deletes a Lease it did not create, even an expired one or with --force-unlock: check what uses that Lease, then remove or rename it yourself, or deploy this target to another namespace",
+        )
+    }
+
     fn read_lease(&self, tc: &TargetCtx, ns: &str, name: &str) -> Result<Option<LeaseState>> {
         self.read_lease_spec(
             ns,
@@ -1327,6 +1467,9 @@ impl<'a> Executor<'a> {
     /// with `kubectl create` (AlreadyExists: someone else got there first, re-read), an expired
     /// one (or any with `--force-unlock`) with `kubectl replace` carrying the observed
     /// `resourceVersion`, so a concurrent taker makes exactly one of the two fail (BST-5002).
+    /// An existing Lease without this stack environment's ownership labels is refused, expired
+    /// or not and with `--force-unlock` too (BST-5308); the replace carries the resourceVersion
+    /// of the read that checked them.
     pub fn k8s_lease(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -1357,6 +1500,9 @@ impl<'a> Executor<'a> {
                     }
                 }
                 Some(l) => {
+                    if !self.owns_lease(&l) {
+                        return Err(self.foreign_lease(ns, &name, &l));
+                    }
                     if l.held_by_other(&self.run_id, Utc::now().epoch_seconds) && !self.force_unlock
                     {
                         return Err(held(&l.holder));
@@ -1392,7 +1538,8 @@ impl<'a> Executor<'a> {
     /// replace` it with the observed `resourceVersion` and a new renewTime. A Lease this run no
     /// longer holds (another run took it after it expired, or with `--force-unlock`), that is
     /// gone, or that changed concurrently (Conflict) stops the run before the step (BST-5002,
-    /// "Lease lost"): another run may be changing the cluster.
+    /// "Lease lost"): another run may be changing the cluster. A Lease without this stack
+    /// environment's ownership labels is not renewed (BST-5308).
     pub fn k8s_renew_lease(&self, tc: &TargetCtx) -> Result<()> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -1409,6 +1556,7 @@ impl<'a> Executor<'a> {
         };
         let l = match self.read_lease(tc, ns, &name)? {
             None => return Err(lost("it no longer exists")),
+            Some(l) if !self.owns_lease(&l) => return Err(self.foreign_lease(ns, &name, &l)),
             Some(l) if l.holder != self.run_id => {
                 return Err(lost(&format!(
                     "it is held by {}",
@@ -1439,7 +1587,8 @@ impl<'a> Executor<'a> {
 
     /// Release the Lease: deleted only when a fresh read shows this run still holds it, and only
     /// at the resourceVersion of that read (a DELETE with a precondition), so a run that took the
-    /// Lease over between the read and the delete keeps it (Conflict: left in place). Returns
+    /// Lease over between the read and the delete keeps it (Conflict: left in place). A Lease
+    /// without this stack environment's ownership labels is left in place (BST-5308). Returns
     /// whether it was deleted (`false`: absent, held by another run, or changed since the read).
     pub fn k8s_release_lease(&self, tc: &TargetCtx) -> Result<bool> {
         let name = self.lease_name();
@@ -1455,6 +1604,7 @@ impl<'a> Executor<'a> {
         };
         let get = cleanup(&["get", "lease", &name, "--ignore-not-found", "-o", "json"]);
         let res = match self.read_lease_spec(&ns, &name, get) {
+            Ok(Some(l)) if !self.owns_lease(&l) => Err(self.foreign_lease(&ns, &name, &l)),
             Ok(Some(l)) if l.holder == self.run_id => {
                 let spec = cleanup(&["delete", "--raw", &lease_path(&ns, &name), "-f", "-"])
                     .stdin(lease_delete_options(&l.resource_version));
@@ -2574,16 +2724,22 @@ pub fn parse_live_owner(
     if render::owns(eff, &labels) {
         return Ok(LiveOwner::Ours);
     }
-    let ours: Vec<String> = map
+    Ok(LiveOwner::Foreign(foreign_label_detail(map)))
+}
+
+/// The Bastion labels an object without this stack environment's ownership labels carries,
+/// for a refusal message: `no Bastion ownership labels`, or `labels k=v, ...`.
+fn foreign_label_detail(labels: &serde_json::Map<String, Value>) -> String {
+    let ours: Vec<String> = labels
         .iter()
         .filter(|(k, _)| k.starts_with("bastion.ferrumedge.com/"))
         .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
         .collect();
-    Ok(LiveOwner::Foreign(if ours.is_empty() {
+    if ours.is_empty() {
         "no Bastion ownership labels".into()
     } else {
         format!("labels {}", ours.join(", "))
-    }))
+    }
 }
 
 /// Parse `kubectl api-resources --verbs=list --namespaced -o name` (one `plural[.group]` per
@@ -2767,6 +2923,8 @@ pub struct LeaseState {
     pub transitions: i64,
     /// `spec.acquireTime` as written (kept when the holder renews the Lease).
     pub acquire_time: Option<String>,
+    /// `metadata.labels` (an empty object when it has none).
+    pub labels: Value,
 }
 
 impl LeaseState {
@@ -2809,6 +2967,11 @@ pub fn parse_lease(text: &str) -> Option<LeaseState> {
             .pointer("/spec/acquireTime")
             .and_then(Value::as_str)
             .map(str::to_string),
+        labels: v
+            .pointer("/metadata/labels")
+            .filter(|l| l.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     })
 }
 
@@ -3044,6 +3207,64 @@ mod tests {
     use super::*;
     use crate::runner::{FakeResponse, FakeRunner};
 
+    /// The names Compose gives the bundle's networks and volumes, an explicit `name:`, an
+    /// overlay from `COMPOSE_FILE`, and the failures that must not be read as "no names".
+    #[test]
+    fn compose_resource_names_resolve_like_compose() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let bundle = crate::embedded::text("containers/compose/compose.yaml").unwrap();
+        std::fs::write(d.join("compose.yaml"), bundle).unwrap();
+        std::fs::write(d.join("bastion.env"), "COMPOSE_PROJECT_NAME=demo_dev\n").unwrap();
+        let names = compose_resource_names(d, "demo_dev").unwrap();
+        let want: BTreeSet<String> = [
+            "demo_dev_bastion",
+            "demo_dev_default",
+            "demo_dev_edge-state",
+            "demo_dev_nexus-data",
+            "demo_dev_postgres-data",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(names, want);
+
+        // An overlay named by COMPOSE_FILE: an explicit name counts, an external one does not.
+        std::fs::write(
+            d.join("extra.yaml"),
+            "volumes:\n  pg:\n    name: shared-pg\n  ext:\n    external: true\n    name: customer-data\nnetworks:\n  front: {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("bastion.env"),
+            "COMPOSE_FILE=compose.yaml:extra.yaml\n",
+        )
+        .unwrap();
+        let names = compose_resource_names(d, "demo_dev").unwrap();
+        assert!(names.contains("shared-pg"), "{names:?}");
+        assert!(names.contains("demo_dev_front"), "{names:?}");
+        assert!(names.contains("demo_dev_postgres-data"), "{names:?}");
+        assert!(!names.contains("customer-data"), "{names:?}");
+
+        // A name Compose would interpolate, an unparsable file, a missing file: BST-6013.
+        for (extra, why) in [
+            ("volumes:\n  pg:\n    name: ${PG_VOLUME}\n", "interpolate"),
+            ("volumes: [pg]\n", "not a map"),
+            ("volumes:\n  pg: {name: [\n", "cannot read the Compose file"),
+        ] {
+            std::fs::write(d.join("extra.yaml"), extra).unwrap();
+            let e = compose_resource_names(d, "demo_dev").unwrap_err();
+            assert_eq!(e.code, "BST-6013", "{e}");
+            assert!(e.to_string().contains(why), "{why}: {e}");
+        }
+        std::fs::remove_file(d.join("extra.yaml")).unwrap();
+        let e = compose_resource_names(d, "demo_dev").unwrap_err();
+        assert_eq!(e.code, "BST-6013", "{e}");
+        std::fs::remove_file(d.join("bastion.env")).unwrap();
+        let e = compose_resource_names(d, "demo_dev").unwrap_err();
+        assert_eq!(e.code, "BST-6013", "{e}");
+    }
+
     #[test]
     fn compose_detection_reports_an_interrupt_not_a_missing_tool() {
         let f = FakeRunner::new();
@@ -3086,6 +3307,8 @@ mod tests {
         )
         .unwrap_or_else(|| panic!("lease"));
         assert_eq!(l.resource_version, "7");
+        // No labels: an empty object, so ownership checks see a foreign Lease.
+        assert_eq!(l.labels, json!({}));
         let renew = l.renew.unwrap_or_default();
         assert!(l.held_by_other("run-b", renew + 59));
         assert!(!l.held_by_other("run-b", renew + 61));
@@ -3094,6 +3317,9 @@ mod tests {
         let l = parse_lease(r#"{"metadata":{"resourceVersion":"1"},"spec":{"holderIdentity":"run-a","renewTime":"garbage"}}"#)
             .unwrap_or_else(|| panic!("lease"));
         assert!(l.held_by_other("run-b", i64::MAX / 2));
+        let l = parse_lease(r#"{"metadata":{"resourceVersion":"1","labels":{"a":"b"}},"spec":{}}"#)
+            .unwrap_or_else(|| panic!("lease"));
+        assert_eq!(l.labels, json!({"a": "b"}));
     }
 
     #[test]
@@ -3152,6 +3378,7 @@ mod tests {
         let written = |es: &[&str], cert: &str| SecretOrigin::Other {
             external_secrets: es.iter().map(|s| s.to_string()).collect(),
             certificate: cert.into(),
+            resource_version: "1".into(),
         };
         assert!(written(&["db"], "").written_for(&o[0]));
         assert!(!written(&["legacy"], "").written_for(&o[0]));

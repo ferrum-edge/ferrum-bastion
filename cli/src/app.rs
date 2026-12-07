@@ -2658,8 +2658,13 @@ fn destroy_kubernetes_locked(
 /// the other Secrets, so their controllers stop
 /// writing: each only when it carries this stack environment's ownership labels, then the
 /// Secret its controller wrote for it (read before the object goes; an ExternalSecret's also
-/// goes by garbage collection, cert-manager leaves a Certificate's behind). Anything else is
-/// reported `skipped` and added to `kept`. Returns false when the Lease was lost.
+/// goes by garbage collection, cert-manager leaves a Certificate's behind). Before Bastion's
+/// Certificate is deleted, the Secret cert-manager issued for it gets this stack environment's
+/// ownership labels ([`exec::Executor::claim_secret`], at the resourceVersion of that read):
+/// once the Certificate is gone nothing else shows who the Secret belongs to, so a retry after
+/// a failed Secret delete still removes it. When the labels cannot be added, the Certificate is
+/// not deleted. Anything else is reported `skipped` and added to `kept`. Returns false when the
+/// Lease was lost.
 fn destroy_rendered_objects(
     a: &mut Actions,
     tc: &TargetCtx,
@@ -2731,6 +2736,20 @@ fn destroy_rendered_objects(
             if !renew_lease(a, tc) {
                 return false;
             }
+            // Keep the evidence that cert-manager wrote the Secret for Bastion's Certificate on
+            // the Secret itself before the Certificate goes; if that fails, keep both.
+            if o.kind == "Certificate"
+                && let Some((
+                    secret,
+                    org @ exec::SecretOrigin::Other {
+                        resource_version, ..
+                    },
+                )) = &origin
+                && org.written_for(o)
+                && !a.run(name, &ex.claim_secret(tc, secret, resource_version))
+            {
+                continue;
+            }
             // A failed delete leaves the object, and the Secret it keeps writing, in place.
             if !a.run(
                 name,
@@ -2754,7 +2773,7 @@ fn destroy_rendered_objects(
                     name,
                     format!("Secret {secret}"),
                     if written {
-                        format!("issued for {what}, which no longer exists, so who wrote it cannot be verified: left in place")
+                        format!("issued for {what}, which no longer exists, and without this stack environment's ownership labels, so who wrote it cannot be verified: left in place")
                     } else {
                         format!("neither created by Bastion for this stack environment nor written for {what}: left in place")
                     },
@@ -2789,7 +2808,11 @@ fn first_of(items: &[String], n: usize) -> String {
 /// Delete the namespace Bastion created (`destroy --delete-data`), only when it carries this
 /// stack environment's ownership labels, this destroy left nothing of another owner in it
 /// (`kept`), and a fresh listing finds no object without those labels; a listing that fails or
-/// cannot be parsed keeps it (fail closed). Returns whether it was deleted.
+/// cannot be parsed keeps it (fail closed). The Lease is renewed before that listing, so the
+/// DELETE is the next call after the listing that found the namespace clean. Kubernetes cannot
+/// fence other writers out of a namespace, so an object another writer creates in that one
+/// round trip is deleted with it (documented in the threat model). Returns whether it was
+/// deleted.
 fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String]) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();
@@ -2803,6 +2826,10 @@ fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String])
                 first_of(kept, 10)
             ),
         );
+        return false;
+    }
+    // Renewed here, not between the listing and the delete: nothing may widen that window.
+    if !renew_lease(a, tc) {
         return false;
     }
     match ex.live_owner(tc, "namespace", ns) {
@@ -2842,9 +2869,6 @@ fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String])
             return false;
         }
         Ok(_) => {}
-    }
-    if !renew_lease(a, tc) {
-        return false;
     }
     a.run(
         name,

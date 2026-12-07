@@ -19,7 +19,63 @@ if [ -n "$owner" ] && [ "$owner" != global-edge/production/managed ]; then
   echo "namespace $NAMESPACE exists and was not created for global-edge/production; set kubernetes.createNamespace: false" >&2
   exit 1
 fi
+
+# ExternalSecrets and Certificates are never taken over (as `ferrum-bastion deploy` refuses
+# them, BST-5305 and BST-5306): each must be absent or carry this stack environment's ownership
+# labels, and the Secret its controller writes must be absent, carry those labels, or have been
+# written by that controller for this stack environment's object. Absent objects are created
+# (`kubectl create`, never replacing one), checked again, and only then updated with apply.
+OWNER=global-edge/production/managed
+LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
+refuse() { echo "$*" >&2; exit 1; }
+# check_owned KIND RESOURCE NAME SECRET [present]: refuse an object or Secret Bastion does not own.
+check_owned() {
+  local kind=$1 resource=$2 name=$3 secret=$4 present=${5:-} got ours='' origin slabels owners cert
+  got=$(kubectl -n "$NAMESPACE" get "$resource" "$name" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS")
+  if [ -n "$got" ]; then
+    if [ "${got#*|}" != "$OWNER" ]; then
+      refuse "$kind $NAMESPACE/$name exists and was not created by Bastion for global-edge/production (BST-5305): remove or rename it, or deploy to another namespace"
+    fi
+    ours=1
+  elif [ -n "$present" ]; then
+    refuse "$kind $NAMESPACE/$name was not created"
+  fi
+  origin=$(kubectl -n "$NAMESPACE" get secret "$secret" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.metadata.ownerReferences[?(@.kind==\"ExternalSecret\")].name}|{.metadata.annotations.cert-manager\.io/certificate-name}")
+  if [ -z "$origin" ]; then
+    return 0
+  fi
+  IFS='|' read -r _ slabels owners cert <<<"$origin"
+  if [ "$slabels" = "$OWNER" ]; then
+    return 0
+  fi
+  if [ -n "$ours" ]; then
+    if [ "$kind" = ExternalSecret ] && [[ " $owners " == *" $name "* ]]; then
+      return 0
+    fi
+    if [ "$kind" = Certificate ] && [ "$cert" = "$name" ]; then
+      return 0
+    fi
+  fi
+  refuse "Secret $NAMESPACE/$secret, which $kind $NAMESPACE/$name writes, exists and was neither created by Bastion for global-edge/production nor written for that $kind (BST-5306): remove or rename it, or deploy to another namespace"
+}
+# create_absent FILE: create the objects of FILE that do not exist yet; an existing one is
+# left as it is (AlreadyExists), any other error stops the script.
+create_absent() {
+  local err
+  if ! err=$(kubectl create -f "$1" 2>&1 >/dev/null); then
+    if grep -qv 'AlreadyExists' <<<"$err"; then
+      refuse "$err"
+    fi
+  fi
+}
+# Before anything is changed.
+check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials
+check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
+
 apply -f manifests/namespace.yaml
+create_absent manifests/external-secrets.yaml
+check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials present
+check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
 apply -f manifests/external-secrets.yaml
 helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
 helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"

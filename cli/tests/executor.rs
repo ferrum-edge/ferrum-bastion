@@ -353,7 +353,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             .any(|a| a == ferrum_bastion::exec::PRODUCED_SECRET_FIELDS)
         {
             let (es, cert) = c.origins.get(name).cloned().unwrap_or_default();
-            CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}"))
+            CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}\t{SECRET_RV}"))
         } else if argv
             .iter()
             .any(|a| a.starts_with("jsonpath={.metadata.name}"))
@@ -366,6 +366,51 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         }
     });
     fake.ok(&["kubectl", "api-resources"], DISCOVERY);
+    // `kubectl label secret <name> k=v... --resource-version <rv>`: adds the labels when the
+    // Secret is still at `rv` (every stored Secret is at SECRET_RV), never overwriting a value.
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "label", "secret"], move |spec| {
+        let argv = spec.argv();
+        let name = after(&argv, "secret", 1).to_string();
+        let mut c = c.lock().unwrap();
+        let Some(labels) = c
+            .objects
+            .get(&("secret".to_string(), name.clone()))
+            .cloned()
+        else {
+            return CommandOutput::failed(1, "Error from server (NotFound): secrets not found");
+        };
+        if after(&argv, "--resource-version", 1) != SECRET_RV {
+            return CommandOutput::failed(
+                1,
+                "Error from server (Conflict): the object has been modified",
+            );
+        }
+        let mut map: serde_json::Map<String, Value> =
+            serde_json::from_str(&labels).unwrap_or_default();
+        for kv in argv
+            .iter()
+            .filter(|a| a.contains('=') && !a.starts_with('-'))
+        {
+            let (k, v) = kv.split_once('=').unwrap();
+            match map.get(k) {
+                Some(old) if old != v => {
+                    return CommandOutput::failed(
+                        1,
+                        &format!(
+                            "error: '{k}' already has a value ({old}), and --overwrite is false"
+                        ),
+                    );
+                }
+                _ => {
+                    map.insert(k.to_string(), json!(v));
+                }
+            }
+        }
+        c.objects
+            .insert(("secret".into(), name), Value::Object(map).to_string());
+        CommandOutput::ok("secret labeled")
+    });
     // The namespace manifest (`create -f <file>`): labelled like everything Bastion creates.
     let c = cluster.clone();
     fake.on_fn(&["kubectl", "create", "-f"], move |spec| {
@@ -850,6 +895,96 @@ fn kubernetes_lease_release_never_deletes_a_lease_taken_over_meanwhile() {
         cluster.lock().unwrap().lease.as_ref().unwrap()["spec"]["holderIdentity"],
         "run-next"
     );
+}
+
+/// A Lease of the coordination name without this stack environment's ownership labels belongs
+/// to someone else: never taken over (expired, or with --force-unlock), renewed or deleted.
+#[test]
+fn kubernetes_foreign_lease_is_never_taken_over_or_deleted() {
+    let f = k8s_fixture();
+    let foreign = |labels: Value, renew: &str| {
+        let mut l = lease_json("controller-a", renew, "7");
+        l["metadata"]["labels"] = labels;
+        l
+    };
+    let lease_writes = |fake: &FakeRunner| {
+        fake.calls()
+            .iter()
+            .filter(|c| {
+                let argv = c.argv();
+                argv.iter().any(|a| a.contains("/leases/"))
+                    || (argv.iter().any(|a| a == "replace" || a == "create")
+                        && c.stdin.is_some()
+                        && stdin_json(c)["kind"] == "Lease")
+            })
+            .count()
+    };
+    for (labels, renew, args, why) in [
+        (
+            json!({}),
+            "2000-01-01T00:00:00.000000Z",
+            &["deploy", "--env", "staging"][..],
+            "no Bastion ownership labels",
+        ),
+        (
+            json!({"app": "x"}),
+            "2000-01-01T00:00:00.000000Z",
+            &["deploy", "--env", "staging", "--force-unlock"][..],
+            "no Bastion ownership labels",
+        ),
+        (
+            json!({"bastion.ferrumedge.com/stack": "other", "bastion.ferrumedge.com/environment": "staging", "bastion.ferrumedge.com/ownership": "managed"}),
+            "2999-01-01T00:00:00.000000Z",
+            &["deploy", "--env", "staging", "--force-unlock"][..],
+            "bastion.ferrumedge.com/stack=other",
+        ),
+    ] {
+        let cluster = Shared::default();
+        cluster.lock().unwrap().lease = Some(foreign(labels.clone(), renew));
+        let fake = k8s_fake_on(&cluster);
+        let (code, doc) = f.json(&fake, args);
+        assert_eq!(code, 5, "{args:?}: {doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-5308") && text.contains(why),
+            "{args:?}: {doc:#}"
+        );
+        assert_eq!(lease_writes(&fake), 0, "{:#?}", fake.lines());
+        assert!(find(&fake.calls(), &["helm", "upgrade"]).is_empty());
+        assert_eq!(
+            cluster.lock().unwrap().lease.as_ref().unwrap()["metadata"]["labels"],
+            labels
+        );
+    }
+
+    // Destroy: refused at the lock, nothing removed, the Lease left in place.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    cluster.lock().unwrap().lease = Some(foreign(json!({}), "2000-01-01T00:00:00.000000Z"));
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5308"), "{doc:#}");
+    assert_eq!(lease_writes(&fake), 0, "{:#?}", fake.lines());
+    assert!(mutations(&fake).is_empty(), "{:#?}", mutations(&fake));
+    assert!(cluster.lock().unwrap().lease.is_some());
+
+    // A Lease that loses its labels while this run holds it is not renewed: the run stops
+    // before its next step and leaves it in place.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["helm", "upgrade"], move |_| {
+        let mut c = c.lock().unwrap();
+        if let Some(l) = c.lease.as_mut() {
+            l["metadata"]["labels"] = json!({});
+        }
+        CommandOutput::ok("")
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5308"), "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["helm", "upgrade"]).len(), 1);
+    assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
+    assert!(cluster.lock().unwrap().lease.is_some());
 }
 
 /// Command lines that change the cluster.
@@ -1385,6 +1520,23 @@ fn kubernetes_destroy_holds_the_lease() {
     );
     // Clean namespace: deleted, and the Lease goes with it.
     assert_eq!(find(&calls, &["delete", "namespace", "ferrum"]).len(), 1);
+    // The delete follows the listing that found the namespace clean directly: the Lease is
+    // renewed before that listing, never in between.
+    let delete = calls
+        .iter()
+        .position(|c| {
+            let argv = c.argv();
+            argv.iter().any(|a| a == "delete") && argv.iter().any(|a| a == "namespace")
+        })
+        .unwrap();
+    assert!(
+        calls[delete - 1]
+            .argv()
+            .iter()
+            .any(|a| a == ferrum_bastion::exec::NAMESPACE_LISTING),
+        "{:#?}",
+        fake.lines()
+    );
     assert!(find(&calls, LEASE_RELEASE).is_empty());
     assert!(cluster.lock().unwrap().lease.is_none());
 
@@ -3362,6 +3514,9 @@ fn k8s_controller_fixture() -> Fixture {
     f
 }
 
+/// The resourceVersion the fake cluster reports for every Secret.
+const SECRET_RV: &str = "41";
+
 /// A Secret written by a controller (no Bastion labels) for an ExternalSecret owner `es` or a
 /// Certificate `cert`.
 fn written_secret(cluster: &Shared, name: &str, es: &str, cert: &str) {
@@ -3601,12 +3756,97 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
             .unwrap_or_else(|| panic!("no {what}: {lines:#?}"))
     };
     let es = at("delete externalsecret.external-secrets.io ferrum-edge-db");
+    let claim = at("label secret ferrum-edge-admin-tls --resource-version 41");
     let cert = at("delete certificate.cert-manager.io ferrum-edge-admin-tls");
     let tls = at("delete secret ferrum-edge-admin-tls");
     let managed = at("delete secret --ignore-not-found ferrum-edge-credentials");
     let ns = at("delete namespace ferrum");
-    assert!(es < managed && cert < tls && tls < ns, "{lines:#?}");
+    assert!(
+        es < managed && claim < cert && cert < tls && tls < ns,
+        "{lines:#?}"
+    );
     assert!(cluster.lock().unwrap().objects.is_empty(), "{doc:#}");
+    // Only the Certificate's Secret is claimed: the ExternalSecret's goes by garbage collection.
+    assert_eq!(find(&fake.calls(), &["kubectl", "label"]).len(), 1);
+
+    // The Certificate goes but deleting its Secret is denied: the Secret now carries the
+    // ownership labels, so a retry (after fixing RBAC) still removes it. Without --delete-data,
+    // so the namespace does not take the Secret with it.
+    let keep_data = &DESTROY[..DESTROY.len() - 1];
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    fake.fail(
+        &["kubectl", "delete", "secret", "ferrum-edge-admin-tls"],
+        1,
+        "Error from server (Forbidden): secrets \"ferrum-edge-admin-tls\" is forbidden",
+    );
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 4, "{doc:#}");
+    assert_eq!(doc["status"], "partial", "{doc:#}");
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            !c.objects
+                .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
+        );
+        let labels = &c.objects[&("secret".to_string(), "ferrum-edge-admin-tls".to_string())];
+        assert!(
+            labels.contains("\"bastion.ferrumedge.com/stack\":\"shop\""),
+            "{labels}"
+        );
+    }
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(
+        find(
+            &fake.calls(),
+            &["delete", "secret", "ferrum-edge-admin-tls"]
+        )
+        .len(),
+        1,
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-edge-admin-tls".into()))
+    );
+
+    // The Secret changed after it was read (Conflict on the claim): the Certificate is not
+    // deleted, so nothing loses its evidence.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    fake.fail(
+        &["kubectl", "label", "secret"],
+        1,
+        "Error from server (Conflict): the object has been modified",
+    );
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 4, "{doc:#}");
+    let calls = fake.calls();
+    assert!(find(&calls, &["delete", "certificate.cert-manager.io"]).is_empty());
+    assert!(find(&calls, &["delete", "secret", "ferrum-edge-admin-tls"]).is_empty());
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
+    );
 
     // Someone else's Certificate of the same name: left in place with its Secret; the namespace
     // is kept. The ExternalSecret is still removed.
@@ -3681,6 +3921,239 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
     );
 }
 
+/// A fake `kubectl` for the rendered `deploy.sh`: objects are files
+/// `$FAKE_STATE/objects/<resource>/<name>` holding what the script's jsonpath prints; `create -f
+/// <file>` creates the objects listed in `$FAKE_STATE/on-create/<file name>` (`resource name
+/// content` per line), AlreadyExists for one that exists. Every call is logged.
+const FAKE_KUBECTL: &str = r#"#!/usr/bin/env bash
+set -u
+printf '%s\n' "$*" >>"$FAKE_STATE/log"
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --context|--kubeconfig|-n|--namespace) shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+case "${args[0]}" in
+  get)
+    f="$FAKE_STATE/objects/${args[1]}/${args[2]}"
+    if [ -f "$f" ]; then printf '%s' "$(cat "$f")"; fi
+    ;;
+  create)
+    list="$FAKE_STATE/on-create/$(basename "${args[2]}")"
+    status=0
+    if [ -f "$list" ]; then
+      while read -r resource name content; do
+        f="$FAKE_STATE/objects/$resource/$name"
+        if [ -f "$f" ]; then
+          echo "Error from server (AlreadyExists): $resource \"$name\" already exists" >&2
+          status=1
+        else
+          mkdir -p "$(dirname "$f")"
+          printf '%s' "$content" >"$f"
+        fi
+      done <"$list"
+    fi
+    exit "$status"
+    ;;
+esac
+exit 0
+"#;
+
+/// The standalone `deploy.sh` checks ExternalSecrets, Certificates and the Secrets their
+/// controllers write as `ferrum-bastion deploy` does: it never takes one over, creates absent
+/// ones (create-only), checks again, and only then applies.
+#[test]
+fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
+    let f = k8s_controller_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.ends_with("deploy.sh") && p.contains("staging"))
+        .map(|p| f.dir.join(p))
+        .unwrap();
+    let text = std::fs::read_to_string(&script).unwrap();
+    assert!(
+        text.contains("check_owned Certificate certificate.cert-manager.io ferrum-edge-admin-tls ferrum-edge-admin-tls\n")
+            && text.contains("check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db\n"),
+        "{text}"
+    );
+
+    let owned = |name: &str| format!("{name}|shop/staging/managed");
+    let run = |objects: &[(&str, &str, String)], on_create: &[(&str, &str, &str, String)]| {
+        let state = tempfile::tempdir().unwrap();
+        let bin = state.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("kubectl", FAKE_KUBECTL),
+            (
+                "helm",
+                "#!/usr/bin/env bash\nprintf 'helm %s\\n' \"$*\" >>\"$FAKE_STATE/log\"\n",
+            ),
+        ] {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (resource, name, content) in objects {
+            let d = state.path().join("objects").join(resource);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(name), content).unwrap();
+        }
+        let oc = state.path().join("on-create");
+        std::fs::create_dir_all(&oc).unwrap();
+        for (file, resource, name, content) in on_create {
+            let p = oc.join(file);
+            let mut s = std::fs::read_to_string(&p).unwrap_or_default();
+            s.push_str(&format!("{resource} {name} {content}\n"));
+            std::fs::write(p, s).unwrap();
+        }
+        let out = std::process::Command::new("bash")
+            .arg(&script)
+            .env("FAKE_STATE", state.path())
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(state.path().join("log")).unwrap_or_default();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+            log,
+        )
+    };
+    let es = "externalsecret.external-secrets.io";
+    let cert = "certificate.cert-manager.io";
+    let creates = [
+        (
+            "external-secrets.yaml",
+            es,
+            "ferrum-edge-db",
+            owned("ferrum-edge-db"),
+        ),
+        (
+            "certificates.yaml",
+            cert,
+            "ferrum-edge-admin-tls",
+            owned("ferrum-edge-admin-tls"),
+        ),
+    ];
+    let changes = |log: &str| {
+        log.lines()
+            .filter(|l| l.starts_with("helm") || l.contains("create -f") || l.contains("apply "))
+            .count()
+    };
+
+    // Nothing there yet: created (create-only), checked again, then applied.
+    let (ok, err, log) = run(&[], &creates);
+    assert!(ok, "{err}\n{log}");
+    let at = |what: &str| {
+        log.lines()
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no {what}: {log}"))
+    };
+    assert!(
+        at("get certificate.cert-manager.io ferrum-edge-admin-tls")
+            < at("create -f manifests/certificates.yaml")
+            && at("create -f manifests/certificates.yaml")
+                < at(
+                    "apply --server-side --field-manager=ferrum-bastion --force-conflicts -f manifests/certificates.yaml"
+                ),
+        "{log}"
+    );
+
+    // Bastion's own objects and the Secrets their controllers wrote for them: accepted.
+    let (ok, err, log) = run(
+        &[
+            (es, "ferrum-edge-db", owned("ferrum-edge-db")),
+            (
+                cert,
+                "ferrum-edge-admin-tls",
+                owned("ferrum-edge-admin-tls"),
+            ),
+            (
+                "secret",
+                "ferrum-edge-db",
+                "ferrum-edge-db|//|ferrum-edge-db|".into(),
+            ),
+            (
+                "secret",
+                "ferrum-edge-admin-tls",
+                "ferrum-edge-admin-tls|//||ferrum-edge-admin-tls".into(),
+            ),
+        ],
+        &creates,
+    );
+    assert!(ok, "{err}\n{log}");
+
+    // Refused before anything is changed: a foreign ExternalSecret, a foreign Certificate, a
+    // Secret cert-manager issued for another Certificate, and one written for Bastion's
+    // Certificate while that Certificate does not exist.
+    for (objects, why) in [
+        (
+            vec![(
+                es,
+                "ferrum-edge-db",
+                "ferrum-edge-db|other/staging/managed".to_string(),
+            )],
+            "ExternalSecret ferrum/ferrum-edge-db exists and was not created by Bastion for shop/staging (BST-5305)",
+        ),
+        (
+            vec![(
+                cert,
+                "ferrum-edge-admin-tls",
+                "ferrum-edge-admin-tls|//".to_string(),
+            )],
+            "Certificate ferrum/ferrum-edge-admin-tls exists and was not created by Bastion",
+        ),
+        (
+            vec![
+                (
+                    cert,
+                    "ferrum-edge-admin-tls",
+                    owned("ferrum-edge-admin-tls"),
+                ),
+                (
+                    "secret",
+                    "ferrum-edge-admin-tls",
+                    "ferrum-edge-admin-tls|//||team-tls".to_string(),
+                ),
+            ],
+            "Secret ferrum/ferrum-edge-admin-tls, which Certificate ferrum/ferrum-edge-admin-tls writes, exists and was neither created by Bastion for shop/staging nor written for that Certificate (BST-5306)",
+        ),
+        (
+            vec![(
+                "secret",
+                "ferrum-edge-admin-tls",
+                "ferrum-edge-admin-tls|//||ferrum-edge-admin-tls".to_string(),
+            )],
+            "(BST-5306)",
+        ),
+    ] {
+        let (ok, err, log) = run(&objects, &creates);
+        assert!(!ok, "{why}: {log}");
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!(changes(&log), 0, "{why}: {log}");
+    }
+
+    // Absent when checked, but someone else's by the time it is created: AlreadyExists, then
+    // the second check refuses it, and nothing is applied.
+    let mut racing = creates.to_vec();
+    racing[0].3 = "ferrum-edge-db|other/staging/managed".into();
+    let (ok, err, log) = run(&[], &racing);
+    assert!(!ok, "{log}");
+    assert!(err.contains("(BST-5305)"), "{err}");
+    assert!(
+        !log.contains("apply --server-side --field-manager=ferrum-bastion --force-conflicts -f manifests/external-secrets.yaml"),
+        "{log}"
+    );
+    assert!(!log.contains("helm"), "{log}");
+}
+
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
 /// project: name, Compose project, Bastion stack, environment and ownership labels.
 fn compose_objects(fake: &FakeRunner, containers: &str, networks: &str, volumes: &str) {
@@ -3733,28 +4206,44 @@ fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
     }
 
     // Another project's container under the same name, a container of another Bastion stack
-    // environment, and a same-named volume Compose did not create: deploy is refused before
-    // `up`, destroy before `down`, and nothing is changed.
-    for (containers, volumes, why) in [
+    // environment, a same-named volume Compose did not create, and a volume or network with the
+    // exact name Compose resolves for this project but another project's label: deploy is
+    // refused before `up`, destroy before `down`, and nothing is changed.
+    for (containers, networks, volumes, why) in [
         (
             format!("{DEMO_CONTAINERS}demo_dev-web-1\tdemo_dev\t\t\t\n"),
+            DEMO_NETWORKS.to_string(),
             DEMO_VOLUMES.to_string(),
             "container demo_dev-web-1 (no Bastion ownership labels)",
         ),
         (
             "demo_dev-edge-1\tdemo_dev\tshop\tdev\tmanaged\n".to_string(),
+            DEMO_NETWORKS.to_string(),
             DEMO_VOLUMES.to_string(),
             "container demo_dev-edge-1 (labels stack=shop, environment=dev, ownership=managed)",
         ),
         (
             DEMO_CONTAINERS.to_string(),
+            DEMO_NETWORKS.to_string(),
             "demo_dev_nexus-data\t\t\t\t\n".to_string(),
             "volume demo_dev_nexus-data (no Bastion ownership labels)",
+        ),
+        (
+            DEMO_CONTAINERS.to_string(),
+            DEMO_NETWORKS.to_string(),
+            "demo_dev_postgres-data\tshop_dev\tshop\tdev\tmanaged\n".to_string(),
+            "volume demo_dev_postgres-data (Compose project shop_dev, labels stack=shop, environment=dev, ownership=managed)",
+        ),
+        (
+            DEMO_CONTAINERS.to_string(),
+            "demo_dev_bastion\tother\t\t\t\n".to_string(),
+            DEMO_VOLUMES.to_string(),
+            "network demo_dev_bastion (Compose project other, no Bastion ownership labels)",
         ),
     ] {
         let fake = FakeRunner::new();
         fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
-        compose_objects(&fake, &containers, DEMO_NETWORKS, &volumes);
+        compose_objects(&fake, &containers, &networks, &volumes);
         let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
         assert_eq!(code, 5, "{doc:#}");
         let text = doc.to_string();
@@ -3765,7 +4254,7 @@ fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
         assert_eq!(up(&fake), 0);
 
         let fake = FakeRunner::new();
-        compose_objects(&fake, &containers, DEMO_NETWORKS, &volumes);
+        compose_objects(&fake, &containers, &networks, &volumes);
         let (code, doc) = f.json(
             &fake,
             &[
