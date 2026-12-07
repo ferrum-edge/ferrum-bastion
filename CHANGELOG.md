@@ -106,6 +106,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
+  `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
+- VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
+  control-plane hosts, so an external inventory's value is kept, and `validate` reports BST-3072
+  for a data plane that would get no control-plane URL.
+- Cloud qualification bounds its checkout, toolchain and credential steps; the job timeout is
+  `ttl_minutes + 145`, so setup cannot consume the teardown's 45 minutes.
 - The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
   `make lint`) left in `terraform/`; they are also git-ignored.
 - `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
@@ -201,6 +208,30 @@ All notable changes to this project are documented here. The format follows
   fails (BST-6302) instead of reporting success; destroy records `<target>/infra-destroy`.
 - A target whose application teardown failed keeps its managed infrastructure until a later
   destroy removes the application.
+- `deploy`, `apply` and `provision` refuse a target whose last successful deployment runs under
+  other names (Compose project, kube context or namespace, VM inventory file, infrastructure
+  provider or blueprint) than the stack gives (BST-5207): the first deployment would keep running
+  with nothing that tracks it.
+- The Compose `up`/`down` ownership check also matches networks and volumes by the exact names the
+  rendered Compose files give them, whatever Compose project label they carry (BST-5307).
+- A Kubernetes coordination Lease without this stack environment's ownership labels is never
+  acquired, renewed or deleted, even when expired or with `--force-unlock` (BST-5308).
+- `destroy` labels a cert-manager Certificate's Secret as Bastion's before deleting the
+  Certificate, so a retried destroy still removes the Secret.
+- The rendered Kubernetes `deploy.sh` refuses ExternalSecrets, Certificates and controller-written
+  Secrets that Bastion does not own (the BST-5305/5306 checks), and creates absent ones without
+  replacing anything before applying.
+- `destroy --delete-data` deletes a Bastion-created namespace right after the listing that found
+  it clean; the remaining one-round-trip race is documented as a residual risk.
+- `--resume` refuses a run started by another command or with another target selection
+  (BST-5012). Promotion (`promotesFrom`, BST-5103) credits a source target only when its latest
+  successful `deploy` or `apply` records that target's own deployment and verify steps as
+  succeeded.
+- `lock` refuses a suite downgrade (BST-2005) before it reads `upgradeFrom`: an older suite that
+  lists a newer one does not permit a move to it.
+- `ferrum_host` refuses a host with no ownership record that already has files at the product
+  roles' configured paths or an installed Ferrum unit (stopped or disabled included). Hosts built
+  from the Packer image need `-e bastion_adopt_host=true` once.
 - `infrastructure.backend.config` accepts only the documented non-secret parameters of each backend
   type: credential keys (BST-3023) and unknown keys (BST-3024) are refused before `backend.tf` is
   written. Authenticate state backends natively.

@@ -442,6 +442,21 @@ read), the workloads may still run on that infrastructure, so destroy keeps it a
 `skipped`; the run exits 4 or 1. Fix the failure the target's other actions report, then run
 `destroy` again: it removes the rest of the application, then the infrastructure.
 
+### `target <name> runs at ... but the stack now names ...` (BST-5207, exit 5)
+
+`deploy`, `apply` and `provision` compare the stack with the record of the target's last
+successful deployment (`.bastion/deployments/<stack>/<env>/<target>.json`) before they change
+anything. A different Compose project, kube context, namespace or VM inventory file (`deploy`,
+`apply`), or another infrastructure provider or blueprint (`provision`, `apply`), would start a
+second deployment beside the first. The record would then name only the second, and no destroy
+would reach the first. To move a target:
+
+1. Keep the stack as it was deployed (or check out that version) and run `destroy` for the target.
+2. Change the names in the stack and deploy.
+
+If the old deployment no longer exists (removed by hand, or a kube context only renamed), remove
+the record file the hint names, then deploy.
+
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and
@@ -463,9 +478,10 @@ never removes them). Destroy removes those as well, after checking their ownersh
 dropping a component from the stack does not hide it from destroy. The record keeps them only
 while the kube context and namespace stay the same.
 
-A failed deployment under the new names may have created something there too (a Compose project,
-objects in another namespace): after the destroy, deploy with the new names and destroy again,
-or remove it by hand.
+Once a deployment of the target has succeeded, `deploy` refuses other names (BST-5207, below).
+Before that, a failed deployment under the new names may have created something there too (a
+Compose project, objects in another namespace): after the destroy, deploy with the new names and
+destroy again, or remove it by hand.
 
 The same code refuses:
 - a deployed render that records no identity, without a deployment record (written by an older

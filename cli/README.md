@@ -295,7 +295,11 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
     longer has.
 
   A record that cannot be read stops deploy and destroy (BST-5013). A target destroyed without
-  a failed action loses its record.
+  a failed action loses its record. `deploy`, `apply` and `provision` make the same comparison
+  before they change anything and refuse a target whose record names other values (BST-5207,
+  exit 5): a second deployment under the new names would leave the first one running and
+  untracked. Destroy the target with the stack as deployed first, or remove its record when that
+  deployment no longer exists.
 - A destroy for which nothing was deployed from this state directory (no deployed render of a
   selected target and no `deploy`, `apply` or `provision` in the history: another stack or
   environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
@@ -425,6 +429,7 @@ Rules worth knowing:
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
 | BST-5204 / 5205 | infrastructure destroy: the selected state (its ownership output, or a deleted resource's tags) names another stack or environment / its owner cannot be established; nothing is destroyed for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
+| BST-5207 | deploy, apply, provision: a target's last successful deployment runs under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives; refused before anything changes (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
