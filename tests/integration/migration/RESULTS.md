@@ -40,7 +40,9 @@ networks and volumes matched by name): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 2026-12-07T06:55Z with the release build of commit `a0652bd` (Compose configured only from
 `bastion.env`; records kept for kept data): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run
 2026-12-07T07:58Z with the release build of commit `0b9c50f` (deployment records written before
-the first step; run start journaled): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+the first step; run start journaled): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run
+2026-12-07T08:53Z with the release build of commit `38cbfe1` (under-lock identity and evidence
+checks, scoped renders, resume render digest): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 

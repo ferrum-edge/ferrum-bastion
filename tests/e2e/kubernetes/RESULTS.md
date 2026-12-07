@@ -43,6 +43,7 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 10 | 2026-12-07T06:03:22Z | `tests/e2e/kubernetes/run.sh` at commit `6bfc463` (review round 2 fixes; [record 3](../../../docs/qualification/2026-12-07-local-3.md)) | PASS | 34 passed, 0 failed | 136 s |
 | 11 | 2026-12-07T06:56:17Z | `tests/e2e/kubernetes/run.sh` at commit `a0652bd` (review round 3 fixes; [record 4](../../../docs/qualification/2026-12-07-local-4.md)) | PASS | 34 passed, 0 failed | 135 s |
 | 12 | 2026-12-07T08:00:33Z | `tests/e2e/kubernetes/run.sh` at commit `0b9c50f` (review round 4 fixes; [record 5](../../../docs/qualification/2026-12-07-local-5.md)) | PASS | 34 passed, 0 failed | 138 s |
+| 13 | 2026-12-07T08:53:52Z | `tests/e2e/kubernetes/run.sh` at commit `38cbfe1` (review round 5 fixes; [record 6](../../../docs/qualification/2026-12-07-local-6.md)) | PASS | 34 passed, 0 failed | 143 s |
 
 ### Phase timings (seconds)
 

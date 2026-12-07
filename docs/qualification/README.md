@@ -12,7 +12,8 @@ target, provider and profile is in [STATUS.md](../STATUS.md).
 | [2026-12-07-local-2.md](2026-12-07-local-2.md) | Commit `a5aae83` (after the first review's fixes), same scope, environment and suites as the record above; all runs pass. |
 | [2026-12-07-local-3.md](2026-12-07-local-3.md) | Commit `6bfc463` (after the second review's fixes), same scope, environment and suites; all runs pass. |
 | [2026-12-07-local-4.md](2026-12-07-local-4.md) | Commit `a0652bd` (after the third review's fixes; the CLI kind suite again at `fce2caa` with new record assertions), same scope, environment and suites; all runs pass. |
-| [2026-12-07-local-5.md](2026-12-07-local-5.md) | Commit `0b9c50f` (after the fourth review's fixes), same scope, environment and suites, with the Ansible two-step data removal added; all runs pass. The current evidence for the statuses above. |
+| [2026-12-07-local-5.md](2026-12-07-local-5.md) | Commit `0b9c50f` (after the fourth review's fixes), same scope, environment and suites, with the Ansible two-step data removal added; all runs pass. |
+| [2026-12-07-local-6.md](2026-12-07-local-6.md) | Commit `38cbfe1` (after the fifth review's fixes), same scope, environment and suites, with the Ansible interrupted kept-data marker step added; all runs pass. The current evidence for the statuses above. |
 
 No real-cloud run has been recorded. AWS, Azure and Google Cloud stay **experimental** until one is.
 
