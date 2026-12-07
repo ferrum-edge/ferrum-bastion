@@ -129,7 +129,11 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
 }
 
 pub fn secrets_dir(ctx: &Context) -> PathBuf {
-    ctx.state.secrets_dir(ctx.stack(), ctx.env())
+    if ctx.portable_state_display {
+        PathBuf::from(format!("./.bastion/secrets/{}/{}", ctx.stack(), ctx.env()))
+    } else {
+        ctx.state.secrets_dir(ctx.stack(), ctx.env())
+    }
 }
 
 /// The `bastion.env` variables (sorted).

@@ -6628,7 +6628,8 @@ fn legacy_deployed_render_releases_and_secrets_are_removed_and_kept() {
     object(&cluster, "secret", "ferrum-postgres-credentials", OWNED);
 
     // 3. Data-keeping destroy while stack is back in file mode: must uninstall ferrum-postgres,
-    // delete ferrum-postgres-credentials, and persist ferrum-postgres in the kept-data record.
+    // preserve ferrum-postgres-credentials alongside the kept PostgreSQL PVC, and persist
+    // ferrum-postgres in the kept-data record.
     let keep = ["destroy", "--env", "staging", "--confirm", "staging"];
     let fake = k8s_fake_on(&cluster);
     fake.ok(
@@ -6645,12 +6646,12 @@ fn legacy_deployed_render_releases_and_secrets_are_removed_and_kept() {
         fake.lines()
     );
     assert!(
-        !cluster
+        cluster
             .lock()
             .unwrap()
             .objects
             .contains_key(&("secret".into(), "ferrum-postgres-credentials".into())),
-        "ferrum-postgres-credentials from legacy deployed render was not deleted"
+        "ferrum-postgres-credentials must be preserved while ferrum-postgres data is kept"
     );
     let rec_kept: Value =
         serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap();
@@ -6659,7 +6660,8 @@ fn legacy_deployed_render_releases_and_secrets_are_removed_and_kept() {
         "kept-data record omitted ferrum-postgres: {rec_kept:#}"
     );
 
-    // 4. Subsequent `--delete-data` must delete ferrum-postgres's PVCs via the retained record.
+    // 4. Subsequent `--delete-data` must delete ferrum-postgres's PVCs and ferrum-postgres-credentials
+    // via the retained record.
     let fake = k8s_fake_on(&cluster);
     let (code, doc) = f.json(&fake, DESTROY);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
@@ -6669,6 +6671,14 @@ fn legacy_deployed_render_releases_and_secrets_are_removed_and_kept() {
             .any(|l| l.contains("delete pvc") && l.contains("ferrum-postgres")),
         "destroy --delete-data missed ferrum-postgres PVCs: {:#?}",
         fake.lines()
+    );
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-postgres-credentials".into())),
+        "ferrum-postgres-credentials was not deleted by --delete-data"
     );
 }
 
@@ -9137,15 +9147,18 @@ fn destroy_refreshes_legacy_remove_playbook_and_pins_external_inventory() {
     );
     assert_eq!(code, 0, "{doc:#}");
 
-    // Simulate a preserved legacy render from an older Bastion binary whose `playbooks/remove.yml`
-    // lacked `bastion_allowed_hosts` / `bastion_expected_host_ids`.
+    // Simulate a complete legacy render from an older Bastion binary (e.g. 7b8f859) whose
+    // `playbooks/remove.yml` lacked guards AND whose `roles/ferrum_host/tasks/verify_remove.yml`
+    // did not exist yet.
     let deployed = f.state().join("deployed/shop/staging/eu-west-1");
     let remove_pb = deployed.join("playbooks/remove.yml");
+    let verify_remove = deployed.join("roles/ferrum_host/tasks/verify_remove.yml");
     std::fs::write(
         &remove_pb,
         "---\n- name: Legacy unguarded remove\n  hosts: all\n",
     )
     .unwrap();
+    std::fs::remove_file(&verify_remove).unwrap();
 
     // Part 1 (Sol F3): If dynamic inventory leaks an extra sibling host `edge-b` into remove.yml's
     // completion output, destroy must fail closed with BST-6015 and NOT run tofu.
@@ -9182,12 +9195,17 @@ fn destroy_refreshes_legacy_remove_playbook_and_pins_external_inventory() {
     assert!(doc.to_string().contains("BST-6015"), "{doc:#}");
     assert!(doc.to_string().contains("edge-b"), "{doc:#}");
 
-    // Verify Sol F2: `playbooks/remove.yml` on disk was refreshed to the guarded playbook!
+    // Verify Round-12 Sol F2 + Round-13 Sol F5: BOTH `playbooks/remove.yml` AND
+    // `roles/ferrum_host/tasks/verify_remove.yml` were refreshed from the embedded bundle!
     let refreshed = std::fs::read_to_string(&remove_pb).unwrap();
     assert!(
         refreshed.contains("bastion_allowed_hosts")
             && refreshed.contains("bastion_expected_host_ids"),
         "destroy must refresh legacy playbooks/remove.yml with pre-mutation guards"
+    );
+    assert!(
+        verify_remove.is_file(),
+        "destroy must also refresh roles/ferrum_host/tasks/verify_remove.yml for legacy renders"
     );
 
     // Part 2: Clean removal on only `edge-a` succeeds cleanly.
@@ -9270,11 +9288,57 @@ fn fresh_runner_blocks_deleted_nexus_secret_when_release_or_pvc_survives() {
             && doc.to_string().contains("ferrum-nexus-credentials"),
         "surviving ferrum-nexus PVC with absent Secret must fail BST-6113 on fresh runner: {doc:#}"
     );
+
+    // Case C (Round-13 Sol F2): fresh workspace, PostgreSQL-backed Nexus uninstalled (no
+    // `ferrum-nexus` release and no Nexus PVC), `ferrum-nexus-credentials` deleted, ONLY the
+    // durable `ferrum-nexus-key-marker` ConfigMap survives -> MUST fail BST-6113!
+    let f3 = k8s_fixture();
+    f3.lock();
+    let cluster_cm = Shared::default();
+    {
+        let mut c = cluster_cm.lock().unwrap();
+        c.objects
+            .insert(("namespace".into(), "ferrum".into()), OWNED.into());
+        c.objects.insert(
+            ("configmap".into(), "ferrum-nexus-key-marker".into()),
+            OWNED.into(),
+        );
+    }
+    let (code, doc) = f3.json(&k8s_fake_on(&cluster_cm), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113")
+            && doc.to_string().contains("ferrum-nexus-credentials"),
+        "surviving ferrum-nexus-key-marker ConfigMap must fail BST-6113 on fresh runner: {doc:#}"
+    );
+
+    // Case D (Round-13 Opus F2 / Sol F4): fresh workspace, `ferrum-postgres` PVC survives while
+    // `ferrum-postgres-credentials` is absent -> MUST fail BST-6113 instead of regenerating
+    // a mismatched POSTGRES_PASSWORD!
+    let f4 = k8s_fixture();
+    f4.lock();
+    let cluster_pg = Shared::default();
+    {
+        let mut c = cluster_pg.lock().unwrap();
+        c.objects
+            .insert(("namespace".into(), "ferrum".into()), OWNED.into());
+        c.objects
+            .insert(("pvc".into(), "ferrum-postgres-0".into()), OWNED.into());
+    }
+    let (code, doc) = f4.json(&k8s_fake_on(&cluster_pg), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113") && doc.to_string().contains("postgresPassword"),
+        "surviving ferrum-postgres PVC with absent Secret must fail BST-6113 on fresh runner: {doc:#}"
+    );
 }
 
-/// Round-12 Sol F5: A data-keeping Kubernetes `destroy` (without `--delete-data`) must preserve
-/// `ferrum-nexus-credentials` so Nexus's encryption `secret-key` is not lost when `.bastion/secrets/`
-/// is absent; a subsequent `deploy` reuses the exact same key, and `destroy --delete-data` removes it.
+/// Round-12 Sol F5 + Round-13 Opus F2 / Sol F2 / Sol F4: A data-keeping Kubernetes `destroy`
+/// (without `--delete-data`) preserves BOTH `ferrum-nexus-credentials` (plus its durable
+/// `ferrum-nexus-key-marker` ConfigMap) AND `ferrum-postgres-credentials` so neither Nexus's
+/// encryption `secret-key` nor PostgreSQL's `POSTGRES_PASSWORD` is lost when `.bastion/secrets/`
+/// is absent; a subsequent `deploy` reuses BOTH exact values, and `destroy --delete-data` removes
+/// all three cleanly.
 #[test]
 fn data_keeping_k8s_destroy_preserves_nexus_credentials_until_delete_data() {
     let f = k8s_fixture();
@@ -9288,27 +9352,51 @@ fn data_keeping_k8s_destroy_preserves_nexus_credentials_until_delete_data() {
             .as_str()
             .unwrap()
             .to_string();
-
-    // Remove local `.bastion/secrets/` (e.g. restored state metadata without generated.env).
-    std::fs::remove_dir_all(f.state().join("secrets")).unwrap();
-
-    // Destroy WITHOUT `--delete-data`: keeps Nexus data AND keeps `ferrum-nexus-credentials`!
-    let (code, doc) = f.json(
-        &k8s_fake_on(&cluster),
-        &["destroy", "--env", "staging", "--confirm", "staging"],
-    );
-    assert_eq!(code, 0, "{doc:#}");
+    let original_pg_pw =
+        cluster.lock().unwrap().secret_data["ferrum-postgres-credentials"]["postgres-password"]
+            .as_str()
+            .unwrap()
+            .to_string();
     assert!(
         cluster
             .lock()
             .unwrap()
             .objects
-            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
-        "data-keeping destroy must preserve ferrum-nexus-credentials: {doc:#}"
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "deploy must create durable ferrum-nexus-key-marker ConfigMap"
     );
 
-    // Redeploy from the state dir without `.bastion/secrets/` succeeds and reuses the EXACT same
-    // Nexus `secret-key` from the preserved Secret!
+    // Remove local `.bastion/secrets/` (e.g. restored state metadata without generated.env).
+    std::fs::remove_dir_all(f.state().join("secrets")).unwrap();
+
+    // Destroy WITHOUT `--delete-data`: keeps data, `ferrum-nexus-credentials`,
+    // `ferrum-postgres-credentials`, AND `ferrum-nexus-key-marker`!
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            c.objects
+                .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+            "data-keeping destroy must preserve ferrum-nexus-credentials: {doc:#}"
+        );
+        assert!(
+            c.objects
+                .contains_key(&("secret".into(), "ferrum-postgres-credentials".into())),
+            "data-keeping destroy must preserve ferrum-postgres-credentials: {doc:#}"
+        );
+        assert!(
+            c.objects
+                .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+            "data-keeping destroy must preserve ferrum-nexus-key-marker: {doc:#}"
+        );
+    }
+
+    // Redeploy from the state dir without `.bastion/secrets/` succeeds and reuses BOTH the EXACT
+    // same Nexus `secret-key` AND the EXACT same PostgreSQL `password`!
     let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(
@@ -9318,8 +9406,15 @@ fn data_keeping_k8s_destroy_preserves_nexus_credentials_until_delete_data() {
         original_nexus_key,
         "redeploy after data-keeping destroy must preserve Nexus secret-key"
     );
+    assert_eq!(
+        cluster.lock().unwrap().secret_data["ferrum-postgres-credentials"]["postgres-password"]
+            .as_str()
+            .unwrap(),
+        original_pg_pw,
+        "redeploy after data-keeping destroy must preserve PostgreSQL password"
+    );
 
-    // Destroy WITH `--delete-data` removes `ferrum-nexus-credentials` cleanly.
+    // Destroy WITH `--delete-data` removes all three cleanly.
     let (code, doc) = f.json(
         &k8s_fake_on(&cluster),
         &[
@@ -9332,14 +9427,24 @@ fn data_keeping_k8s_destroy_preserves_nexus_credentials_until_delete_data() {
         ],
     );
     assert_eq!(code, 0, "{doc:#}");
-    assert!(
-        !cluster
-            .lock()
-            .unwrap()
-            .objects
-            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
-        "destroy --delete-data must delete ferrum-nexus-credentials: {doc:#}"
-    );
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            !c.objects
+                .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+            "destroy --delete-data must delete ferrum-nexus-credentials: {doc:#}"
+        );
+        assert!(
+            !c.objects
+                .contains_key(&("secret".into(), "ferrum-postgres-credentials".into())),
+            "destroy --delete-data must delete ferrum-postgres-credentials: {doc:#}"
+        );
+        assert!(
+            !c.objects
+                .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+            "destroy --delete-data must delete ferrum-nexus-key-marker: {doc:#}"
+        );
+    }
 }
 
 /// Round-12 Sol F6: `destroy_infrastructure` checks local state existence (`BST-6301`) against the
@@ -9402,5 +9507,282 @@ fn destroy_local_state_check_reads_preserved_backend_tf_path() {
     assert_eq!(
         code, 0,
         "destroy must check preserved backend.tf local path (state-a.tfstate), not edited stack path: {doc:#}"
+    );
+
+    // Part 2 (Round-13 Sol F6): OpenTofu local backend with HCL interpolation
+    // (`state-${var.stack_name}.tfstate`) resolves during `tofu init` into
+    // `.terraform/terraform.tfstate` (`state-shop.tfstate`) and does NOT falsely fail BST-6301
+    // looking for the literal uninterpolated string.
+    let f2 = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f2,
+        "              type: s3\n              config:\n                bucket: example-tofu-state\n                key: ferrum/shop/staging/eu-west-1.tfstate\n                region: eu-west-1\n                encrypt: true\n                use_lockfile: true\n",
+        "              type: local\n              config:\n                path: state-${var.stack_name}.tfstate\n",
+    );
+    f2.lock();
+    let fake_prov2 = fleet_fake("Plan: 2 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f2.json(
+        &fake_prov2,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--yes",
+            "--allow-experimental",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let infra_dir2 = f2
+        .state()
+        .join("deployed/shop/staging/eu-west-1/infrastructure/blueprints/aws-vm-fleet");
+    std::fs::write(infra_dir2.join("state-shop.tfstate"), "{}").unwrap();
+    let fake_des2 = FakeRunner::new();
+    let infra_dir2_clone = infra_dir2.clone();
+    fake_des2.on_fn(&["tofu", "init"], move |_| {
+        std::fs::create_dir_all(infra_dir2_clone.join(".terraform")).unwrap();
+        std::fs::write(
+            infra_dir2_clone.join(".terraform/terraform.tfstate"),
+            json!({"backend": {"type": "local", "config": {"path": "state-shop.tfstate"}}})
+                .to_string(),
+        )
+        .unwrap();
+        CommandOutput::ok("initialized")
+    });
+    fake_des2.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    fake_des2.ok(&["tofu", "state", "list"], "");
+    let (code, doc) = f2.json(
+        &fake_des2,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(
+        code, 0,
+        "interpolated local backend path resolved by tofu init must succeed without false BST-6301: {doc:#}"
+    );
+}
+
+/// Round-13 Opus F1 / Sol F3: `plan` and `deploy` with an external `--state-dir` (including spaces)
+/// must read `<state-dir>/builds/nexus-<v>.json` from the REAL `--state-dir` (never `<cwd>/.bastion`)
+/// while emitting portable `./.bastion/...` paths in `plan` regardless of mount path.
+#[test]
+fn plan_and_deploy_use_real_state_dir_for_nexus_build_record() {
+    let f = Fixture::new("local-compose");
+    edit_stack(
+        &f,
+        "    # nexus:\n    #   enabled: true         # Nexus publishes no image: `ferrum-bastion build nexus` first\n",
+        "    nexus:\n      enabled: true\n",
+    );
+    f.lock();
+
+    let state_parent = tempfile::tempdir().unwrap();
+    let state_a = state_parent.path().join("state-a");
+    let state_b = state_parent.path().join("shared state b");
+    for sd in [&state_a, &state_b] {
+        let builds = sd.join("builds");
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(
+            builds.join("nexus-1.0.0.json"),
+            json!({
+                "product": "nexus",
+                "version": "1.0.0",
+                "commit": "40e21d0",
+                "reference": "ferrum-bastion/nexus:1.0.0-local",
+                "builtAt": "2026-12-07T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    let run_plan = |sd: &Path| {
+        let args = vec![
+            "ferrum-bastion".to_string(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            sd.display().to_string(),
+            "--non-interactive".into(),
+            "-o".into(),
+            "json".into(),
+            "plan".into(),
+            "--env".into(),
+            "dev".into(),
+        ];
+        let (c, out, err) = common::run_args(&FakeRunner::new(), &args);
+        assert_eq!(
+            c, 0,
+            "plan must find Nexus build record in --state-dir: {out}\n{err}"
+        );
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let pa = run_plan(&state_a);
+    let pb = run_plan(&state_b);
+    assert_eq!(
+        pa, pb,
+        "plans using Nexus build record in external --state-dir (with/without spaces) must match"
+    );
+    assert!(
+        !pa.to_string().contains("shared state b") && !pa.to_string().contains("state-a"),
+        "portable plan must not leak external --state-dir path: {pa:#}"
+    );
+}
+
+/// Round-13 Sol F1: When every recorded host of a target is retired via `--retire-vm-host`,
+/// `destroy` must treat that empty set as authoritative and NEVER fall back to `ext` to remove
+/// a sibling target's host returned by a dynamic external inventory.
+#[test]
+fn retiring_last_recorded_vm_refuses_unrecorded_sibling_in_external_inventory() {
+    let f = Fixture::new("aws-vm-fleet");
+    let inv = f.dir.join("inventory.yml");
+    std::fs::write(
+        &inv,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        edge-a:\n          ansible_host: 10.20.0.11\n",
+    )
+    .unwrap();
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            inventoryFile: inventory.yml\n",
+    );
+    f.lock();
+
+    let fake_dep = FakeRunner::new();
+    fake_dep.ok(
+        &["ansible-inventory"],
+        &json!({"ferrum_edge": {"hosts": ["edge-a"]}}).to_string(),
+    );
+    fake_dep.on_fn(&["ansible-playbook"], |spec| {
+        let argv = spec.argv();
+        let pb = argv
+            .iter()
+            .find_map(|a| {
+                a.strip_prefix("playbooks/")
+                    .and_then(|s| s.strip_suffix(".yml"))
+            })
+            .unwrap_or("site");
+        CommandOutput::ok(&ansible_output(pb, &["edge-a"]))
+    });
+    let (code, doc) = f.json(
+        &fake_dep,
+        &["deploy", "--env", "staging", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Dynamic inventory now returns sibling target B's `edge-b` after `edge-a` was decommissioned.
+    let fake_des = FakeRunner::new();
+    fake_des.ok(
+        &["ansible-inventory"],
+        &json!({"ferrum_edge": {"hosts": ["edge-b"]}}).to_string(),
+    );
+    let (code, doc) = f.json(
+        &fake_des,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+            "--retire-vm-host",
+            "edge-a",
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6015") && doc.to_string().contains("edge-b"),
+        "retiring last recorded host must refuse unrecorded sibling edge-b: {doc:#}"
+    );
+    assert!(
+        fake_des
+            .calls()
+            .iter()
+            .all(|c| c.program != "ansible-playbook" && c.program != "tofu"),
+        "neither remove.yml nor tofu may run when unrecorded sibling host appears: {:#?}",
+        fake_des.calls()
+    );
+}
+
+/// Round-13 Sol F7: VM `deploy` must fail closed with `BST-6015` when `identify.yml` identifies
+/// all hosts (`gw-1`, `gw-2`) but `site.yml` only completes on a strict subset (`gw-1`).
+#[test]
+fn vm_deploy_fails_closed_when_site_skips_identified_host() {
+    let f = Fixture::new("vm-gateway");
+    std::fs::write(f.dir.join("secret.txt"), "0123456789abcdef0123456789abcdef").unwrap();
+    edit_stack(
+        &f,
+        "    edgeAdminJwt: {env: FERRUM_EDGE_ADMIN_JWT}\n    edgeBasicAuthHmac: {env: FERRUM_EDGE_BASIC_AUTH_HMAC}\n    edgeMetricsBearer: {env: FERRUM_EDGE_METRICS_BEARER}\n",
+        "    edgeAdminJwt: {file: secret.txt}\n    edgeBasicAuthHmac: {file: secret.txt}\n    edgeMetricsBearer: {file: secret.txt}\n",
+    );
+    f.lock();
+
+    let fake = FakeRunner::new();
+    fake.on_fn(&["ansible-playbook"], |spec| {
+        let argv = spec.argv();
+        if argv.iter().any(|a| a == "playbooks/identify.yml") {
+            CommandOutput::ok(&ansible_output("identify", &["gw-1", "gw-2"]))
+        } else {
+            // Dynamic inventory dropped gw-2 before site.yml ran!
+            CommandOutput::ok(&ansible_output("site", &["gw-1"]))
+        }
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6015") && doc.to_string().contains("gw-2"),
+        "site.yml completing on only a subset of identified hosts must fail BST-6015: {doc:#}"
+    );
+}
+
+/// Round-13 Sol F8: Relative `kubernetes.kubeconfig` resolves against the stack file directory
+/// once so both CLI `kubectl`/`helm` commands and rendered `deploy.sh` target the exact same file
+/// regardless of caller working directory, while `plan` normalizes it back to `./config/kube.yaml`.
+#[test]
+fn relative_kubeconfig_resolves_against_stack_dir_for_cli_and_deploy_script() {
+    let f = k8s_fixture();
+    std::fs::create_dir_all(f.dir.join("config")).unwrap();
+    std::fs::write(f.dir.join("config/kube.yaml"), "apiVersion: v1\n").unwrap();
+    edit_stack(
+        &f,
+        "            context: staging-eu-west\n",
+        "            context: staging-eu-west\n            kubeconfig: config/kube.yaml\n",
+    );
+    f.lock();
+
+    let expected_abs = f.dir.join("config/kube.yaml").display().to_string();
+    let (code, plan_doc) = f.json(&FakeRunner::new(), &["plan", "--env", "staging"]);
+    assert_eq!(code, 0, "{plan_doc:#}");
+    assert!(
+        plan_doc.to_string().contains("./config/kube.yaml"),
+        "plan must normalize resolved kubeconfig relative to stack dir: {plan_doc:#}"
+    );
+
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    let kcalls = find(&calls, &["kubectl"]);
+    assert!(
+        kcalls.iter().all(|c| {
+            c.argv()
+                .windows(2)
+                .any(|w| w[0] == "--kubeconfig" && w[1] == expected_abs)
+        }),
+        "every CLI kubectl call must use stack-dir-resolved kubeconfig {expected_abs}"
+    );
+    let deploy_sh =
+        std::fs::read_to_string(f.state().join("deployed/shop/staging/eu-west/deploy.sh")).unwrap();
+    assert!(
+        deploy_sh.contains(&expected_abs),
+        "rendered deploy.sh must carry resolved kubeconfig {expected_abs}: {deploy_sh}"
     );
 }

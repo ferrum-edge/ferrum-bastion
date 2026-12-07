@@ -275,16 +275,43 @@ pub fn local_state_path(infra: &Infrastructure) -> String {
         .to_string()
 }
 
-/// Effective local state path of the OpenTofu working directory `dir`, read from its actual
-/// `backend.tf` (if present). Returns `Ok(Some(path))` when OpenTofu uses a local backend
-/// (either no `backend.tf`, or `backend "local" { ... }`), and `Ok(None)` when `backend.tf`
-/// configures a remote backend (`s3`, `azurerm`, `gcs`, etc.).
-pub fn effective_local_state_path(dir: &std::path::Path) -> Result<Option<String>> {
+/// Effective local state path status of an OpenTofu working directory (`dir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveLocalState {
+    /// Remote backend (`s3`, `azurerm`, `gcs`, etc.).
+    Remote,
+    /// Concrete local state path (literal in `backend.tf`, default `terraform.tfstate`, or
+    /// already resolved by OpenTofu into `.terraform/terraform.tfstate`).
+    Path(String),
+    /// `backend "local"` whose `path` uses OpenTofu HCL interpolation (`${...}`) and has not yet
+    /// been initialized into `.terraform/terraform.tfstate`; re-check after `tofu init`.
+    Interpolated,
+}
+
+/// Read OpenTofu's initialized backend metadata (`.terraform/terraform.tfstate`) when present.
+fn initialized_local_state_path(dir: &std::path::Path) -> Option<String> {
+    let tf = dir.join(".terraform/terraform.tfstate");
+    let text = std::fs::read_to_string(tf).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    if v.pointer("/backend/type").and_then(Value::as_str) != Some("local") {
+        return None;
+    }
+    let path = v
+        .pointer("/backend/config/path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("terraform.tfstate");
+    (!path.contains("${")).then(|| path.to_string())
+}
+
+/// Effective local state path of the OpenTofu working directory `dir`, read from OpenTofu's
+/// initialized `.terraform/terraform.tfstate` (when present for a local backend) or `backend.tf`.
+pub fn effective_local_state_path(dir: &std::path::Path) -> Result<EffectiveLocalState> {
     let backend_tf = dir.join("backend.tf");
     let text = match std::fs::read_to_string(&backend_tf) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Some("terraform.tfstate".into()));
+            return Ok(EffectiveLocalState::Path("terraform.tfstate".into()));
         }
         Err(e) => return Err(BastionError::io(backend_tf.display(), e)),
     };
@@ -312,10 +339,19 @@ pub fn effective_local_state_path(dir: &std::path::Path) -> Result<Option<String
         }
     }
     match backend_kind {
-        None | Some("local") => Ok(Some(
-            local_path.unwrap_or_else(|| "terraform.tfstate".into()),
-        )),
-        Some(_) => Ok(None),
+        None | Some("local") => {
+            let p = local_path.unwrap_or_else(|| "terraform.tfstate".into());
+            if p.contains("${") {
+                if let Some(resolved) = initialized_local_state_path(dir) {
+                    Ok(EffectiveLocalState::Path(resolved))
+                } else {
+                    Ok(EffectiveLocalState::Interpolated)
+                }
+            } else {
+                Ok(EffectiveLocalState::Path(p))
+            }
+        }
+        Some(_) => Ok(EffectiveLocalState::Remote),
     }
 }
 
@@ -571,7 +607,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(
             effective_local_state_path(d.path()).unwrap(),
-            Some("terraform.tfstate".into())
+            EffectiveLocalState::Path("terraform.tfstate".into())
         );
 
         let mut local_cfg = BTreeMap::new();
@@ -579,7 +615,7 @@ mod tests {
         std::fs::write(d.path().join("backend.tf"), backend_tf("local", &local_cfg)).unwrap();
         assert_eq!(
             effective_local_state_path(d.path()).unwrap(),
-            Some("state-a.tfstate".into())
+            EffectiveLocalState::Path("state-a.tfstate".into())
         );
 
         std::fs::write(
@@ -589,13 +625,41 @@ mod tests {
         .unwrap();
         assert_eq!(
             effective_local_state_path(d.path()).unwrap(),
-            Some("terraform.tfstate".into())
+            EffectiveLocalState::Path("terraform.tfstate".into())
+        );
+
+        // Interpolated local path returns Interpolated before init, and Path once OpenTofu writes
+        // `.terraform/terraform.tfstate`.
+        let mut interp_cfg = BTreeMap::new();
+        interp_cfg.insert("path".into(), json!("state-${var.stack_name}.tfstate"));
+        std::fs::write(
+            d.path().join("backend.tf"),
+            backend_tf("local", &interp_cfg),
+        )
+        .unwrap();
+        assert_eq!(
+            effective_local_state_path(d.path()).unwrap(),
+            EffectiveLocalState::Interpolated
+        );
+        std::fs::create_dir_all(d.path().join(".terraform")).unwrap();
+        std::fs::write(
+            d.path().join(".terraform/terraform.tfstate"),
+            json!({"backend": {"type": "local", "config": {"path": "state-shop.tfstate"}}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            effective_local_state_path(d.path()).unwrap(),
+            EffectiveLocalState::Path("state-shop.tfstate".into())
         );
 
         let mut s3_cfg = BTreeMap::new();
         s3_cfg.insert("bucket".into(), json!("b"));
         s3_cfg.insert("key".into(), json!("k"));
         std::fs::write(d.path().join("backend.tf"), backend_tf("s3", &s3_cfg)).unwrap();
-        assert_eq!(effective_local_state_path(d.path()).unwrap(), None);
+        assert_eq!(
+            effective_local_state_path(d.path()).unwrap(),
+            EffectiveLocalState::Remote
+        );
     }
 }

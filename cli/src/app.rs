@@ -94,6 +94,7 @@ impl Prepared {
             eff: &self.eff,
             lock: &self.lock,
             state: &self.state,
+            portable_state_display: false,
         }
     }
 }
@@ -514,15 +515,15 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
     let p = s.prepare(update_lock, true)?;
     let ctx = p.ctx();
     let compose = s.compose_cmd(&p.eff, false)?;
-    // Use a portable logical state root (`./.bastion`) BEFORE formatting step commands and
-    // rendering files so external `--state-dir` paths containing spaces never leave spurious
-    // shell/dotenv quotes behind in approved plan comparisons (pipelines/scripts).
-    let portable_state = state::StateDir::new(PathBuf::from("./.bastion"));
+    // Keep the REAL `p.state` in `portable_ctx` for artifact lookups (such as
+    // `<state>/builds/nexus-<v>.json`) while formatting state-derived paths with a literal
+    // `./.bastion/...` display prefix (never absolutized against cwd, never quoting spaces in
+    // `--state-dir`) so approved plan comparisons match across checkouts, cwds, and mount paths.
     let portable_ctx = Context {
-        state: &portable_state,
+        portable_state_display: true,
         ..ctx
     };
-    let root = portable_state.deployed_dir(ctx.stack(), ctx.env());
+    let root = PathBuf::from(format!("./.bastion/deployed/{}/{}", ctx.stack(), ctx.env()));
     let tcs = s.target_ctxs(&p, &root, &compose)?;
     let mut steps = plan::build(&portable_ctx, &tcs, &s.g().targets, true);
     // Paths below the stack directory are normalized (and unquoted if only `base` needed quoting)
@@ -2967,12 +2968,14 @@ fn record_kept_data(
         }
     };
     if let Some(k) = record.kubernetes.as_mut() {
-        // Data-keeping Kubernetes destroy intentionally deletes owned Secrets except
-        // `ferrum-nexus-credentials` (kept with Nexus data); trim `secret_keys` to only the
-        // preserved Secret(s) so redeploy without local `.bastion/secrets/` recovers the kept
-        // Nexus encryption key without falsely refusing intentionally deleted Secrets.
-        k.secret_keys
-            .retain(|name, _| name == "ferrum-nexus-credentials");
+        // Data-keeping Kubernetes destroy intentionally deletes owned Secrets except the
+        // data-coupled credential Secrets (`ferrum-nexus-credentials` and
+        // `ferrum-postgres-credentials`, kept alongside their preserved data); trim `secret_keys`
+        // to only those preserved Secrets so redeploy without local `.bastion/secrets/` recovers
+        // them cleanly without falsely refusing intentionally deleted non-data Secrets.
+        k.secret_keys.retain(|name, _| {
+            name == "ferrum-nexus-credentials" || name == "ferrum-postgres-credentials"
+        });
     }
     if !retire_vm_host.is_empty() {
         record.vm_hosts.retain(|h| !retire_vm_host.contains(h));
@@ -3625,18 +3628,40 @@ pub fn destroy_targets(
                             ),
                             Ok(ext) => {
                                 // Authorized host set for this target:
-                                // - If this target has recorded/inline expected hosts, pin strictly
-                                //   to them so a dynamic external inventory update (or another
-                                //   target's hosts in the same stack/env) can never expand removal.
-                                // - Otherwise (legacy state with empty `vmHosts`), pin to the
-                                //   resolved external inventory snapshot.
+                                // - If this target has a non-empty recorded host set (`has_recorded`),
+                                //   `recorded_expected` is AUTHORITATIVE: never fall back to `ext`,
+                                //   even when every recorded host was retired (otherwise a dynamic
+                                //   inventory starting to return a sibling target's host would let
+                                //   `destroy --retire-vm-host` remove that sibling!).
+                                // - Only when no recorded host set exists (legacy state with empty
+                                //   `vmHosts`) do we fall back to the resolved external snapshot.
+                                let has_recorded =
+                                    rec.as_ref().is_some_and(|r| !r.vm_hosts.is_empty());
                                 let expected: std::collections::BTreeSet<String> =
-                                    if !recorded_expected.is_empty() {
+                                    if has_recorded || !recorded_expected.is_empty() {
                                         recorded_expected
                                     } else {
-                                        ext
+                                        ext.clone()
                                     };
-                                if expected.is_empty() && all_recorded_retired && inline_empty {
+                                if expected.is_empty() && all_recorded_retired && !ext.is_empty() {
+                                    let unexpected: Vec<String> = ext.into_iter().collect();
+                                    a.act(
+                                        &t.name,
+                                        "ansible-playbook playbooks/remove.yml".into(),
+                                        Err(BastionError::failure(
+                                            "BST-6015",
+                                            format!(
+                                                "all recorded VM host(s) for target {} were retired via --retire-vm-host, but external inventory still lists unrecorded host(s) {}: refusing to remove unrecorded hosts",
+                                                t.name,
+                                                unexpected.join(", ")
+                                            ),
+                                        )
+                                        .with_hint("fix the target's vm.inventoryFile so it does not include another target's hosts, then rerun destroy")),
+                                    );
+                                } else if expected.is_empty()
+                                    && all_recorded_retired
+                                    && inline_empty
+                                {
                                     // Keep DeploymentRecord.vm_hosts intact until destroy succeeds
                                     // for this target so an interrupted/transient infrastructure
                                     // failure can be retried with the same `--retire-vm-host`.
@@ -3905,29 +3930,43 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             return;
         }
     };
-    if let Some(local_path) = effective_local {
-        let state_file = dir.join(&local_path);
+    let check_local_state = |local_path: &str| -> Result<()> {
+        let state_file = dir.join(local_path);
         if !state_file.is_file() && applied {
-            a.infra_failed(
-                &t.name,
-                action,
-                BastionError::failure(
-                    "BST-6301",
-                    format!(
-                        "no state found ({} does not exist and effective backend is local), but the history records a succeeded provision of {}: resources may still exist",
-                        state_file.display(),
-                        t.name
-                    ),
+            Err(BastionError::failure(
+                "BST-6301",
+                format!(
+                    "no state found ({} does not exist and effective backend is local), but the history records a succeeded provision of {}: resources may still exist",
+                    state_file.display(),
+                    t.name
                 ),
-            );
-            return;
+            ))
+        } else {
+            Ok(())
         }
+    };
+    if let render::infra::EffectiveLocalState::Path(ref local_path) = effective_local
+        && let Err(e) = check_local_state(local_path)
+    {
+        a.infra_failed(&t.name, action, e);
+        return;
     }
     let init = tc.tofu(&["init", "-input=false"]);
     let mut apply_succeeded = false;
     let r = init
         .map(|i| ex.run(&i).map(|_| ()))
         .unwrap_or(Ok(()))
+        .and_then(|_| {
+            // If `backend "local"` used an HCL interpolation (`${...}`), OpenTofu resolved the
+            // actual path into `.terraform/terraform.tfstate` during `init`: check BST-6301 now.
+            if effective_local == render::infra::EffectiveLocalState::Interpolated
+                && let render::infra::EffectiveLocalState::Path(resolved) =
+                    render::infra::effective_local_state_path(&dir)?
+            {
+                check_local_state(&resolved)?;
+            }
+            Ok(())
+        })
         .and_then(|_| ex.run(&pl).map(|_| ()))
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
@@ -4422,19 +4461,37 @@ fn destroy_kubernetes_locked(
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
+    if delete_data {
+        // Delete the durable Nexus key-use marker ConfigMap on `--delete-data` so a full
+        // teardown leaves no leftover ConfigMap blocking namespace deletion or fresh redeploys.
+        objects.push((
+            "configmap",
+            render::kubernetes::NEXUS_KEY_MARKER_CM.to_string(),
+        ));
+    }
+    let has_postgres_data = rm
+        .releases
+        .iter()
+        .any(|(r, is_data)| *is_data && r == "ferrum-postgres");
     let mut owned_by_kind: Vec<(&str, Vec<String>)> = Vec::new();
     for (kind, obj) in objects {
-        // When keeping Nexus data (`!delete_data`), preserve `ferrum-nexus-credentials` because
-        // it may hold the only surviving copy of Nexus's encryption `secret-key` needed to read
-        // the preserved Nexus database on redeploy; `destroy --delete-data` removes it.
-        if !delete_data && kind == "secret" && obj == "ferrum-nexus-credentials" {
+        // When keeping data (`!delete_data`), preserve data-coupled credential Secrets:
+        // - `ferrum-nexus-credentials` (holds Nexus's encryption `secret-key` for preserved Nexus DB)
+        // - `ferrum-postgres-credentials` (holds `POSTGRES_PASSWORD` for the preserved PGDATA PVC)
+        // Both are removed on `destroy --delete-data`.
+        let keep_data_secret = !delete_data
+            && kind == "secret"
+            && (obj == "ferrum-nexus-credentials"
+                || (obj == "ferrum-postgres-credentials" && has_postgres_data));
+        if keep_data_secret {
+            let reason = if obj == "ferrum-nexus-credentials" {
+                "kept with Nexus data (pass --delete-data to remove it)"
+            } else {
+                "kept with PostgreSQL data (pass --delete-data to remove it)"
+            };
             match ex.live_owner(tc, kind, &obj) {
                 Ok(exec::LiveOwner::Ours) => {
-                    a.skip(
-                        name,
-                        format!("{kind} {obj}"),
-                        "kept with Nexus data (pass --delete-data to remove it)".into(),
-                    );
+                    a.skip(name, format!("{kind} {obj}"), reason.into());
                 }
                 Ok(exec::LiveOwner::Absent) => {}
                 Ok(exec::LiveOwner::Foreign(d)) => {

@@ -807,12 +807,12 @@ pub fn render_digest_for_scope(
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
-    // Render against a portable logical state root (`./.bastion`) BEFORE serialization so
-    // external `--state-dir` paths containing spaces never introduce spurious dotenv/shell quotes
-    // into Compose `BASTION_SECRETS_DIR` or `README.md`.
-    let portable_state = crate::state::StateDir::new(PathBuf::from("./.bastion"));
+    // Use the REAL `ctx.state` for artifact lookups (such as `<state>/builds/nexus-<v>.json`)
+    // while displaying state-derived paths with a portable `./.bastion/...` prefix BEFORE
+    // serialization so external `--state-dir` paths containing spaces never introduce spurious
+    // dotenv/shell quotes into Compose `BASTION_SECRETS_DIR` or `README.md`.
     let portable_ctx = Context {
-        state: &portable_state,
+        portable_state_display: true,
         ..*ctx
     };
     for t in targets {

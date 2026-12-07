@@ -113,6 +113,7 @@ fn vm_dp_group_vars(targets: Value) -> String {
         eff: &eff,
         lock: &lock,
         state: &state,
+        portable_state_display: false,
     };
     let (files, _, _) = super::vm::render(&ctx, &eff.env.targets[0]).unwrap();
     let file = files

@@ -78,6 +78,11 @@ pub struct Context<'a> {
     pub eff: &'a Effective,
     pub lock: &'a Lock,
     pub state: &'a StateDir,
+    /// When `true` (plan and render-digest computation only), rendered paths referencing the
+    /// state directory (such as Compose `BASTION_SECRETS_DIR`) use a portable `./.bastion/...`
+    /// display prefix while `state` still points to the REAL `--state-dir` for artifact lookups
+    /// (such as `<state>/builds/nexus-<v>.json`).
+    pub portable_state_display: bool,
 }
 
 impl Context<'_> {

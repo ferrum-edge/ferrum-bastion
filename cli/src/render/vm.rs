@@ -17,19 +17,29 @@ pub const PLAYBOOK: &str = "playbooks/site.yml";
 pub const VERIFY_PLAYBOOK: &str = "playbooks/verify.yml";
 pub const REMOVE_PLAYBOOK: &str = "playbooks/remove.yml";
 
-/// Ensure `dir/playbooks/remove.yml` carries the current guarded removal playbook (enforcing
-/// `bastion_allowed_hosts` and `bastion_expected_host_ids` before any host mutation) while
-/// preserving the deployed `inventory.yml`, `group_vars/`, `host_vars/`, and `roles/` in `dir`.
-/// Refuses to run an unguarded legacy playbook if the current embedded bundle is absent.
+/// Ensure `dir` carries the current guarded Ansible removal playbooks and compatible roles
+/// (enforcing `bastion_allowed_hosts`, `bastion_expected_host_ids`, and `ferrum_host/tasks/verify_remove.yml`
+/// before any host mutation) while preserving the deployed `inventory.yml`, `group_vars/`,
+/// `host_vars/`, and `bastion.env` in `dir`. Refuses to run an unguarded or incompatible legacy
+/// removal bundle if the current embedded bundle is absent.
 pub fn ensure_guarded_remove_playbook(dir: &std::path::Path) -> Result<()> {
-    let dest = dir.join(REMOVE_PLAYBOOK);
-    let embedded_path = format!("{BUNDLE}/{REMOVE_PLAYBOOK}");
-    if let Some(f) = crate::embedded::get(&embedded_path) {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| BastionError::io(parent.display(), e))?;
+    for sub in ["playbooks/", "roles/"] {
+        let prefix = format!("{BUNDLE}/{sub}");
+        for f in crate::embedded::under(BUNDLE) {
+            if let Some(rel) = f.path.strip_prefix(&format!("{BUNDLE}/"))
+                && f.path.starts_with(&prefix)
+            {
+                let dest = dir.join(rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| BastionError::io(parent.display(), e))?;
+                }
+                std::fs::write(&dest, f.contents)
+                    .map_err(|e| BastionError::io(dest.display(), e))?;
+            }
         }
-        std::fs::write(&dest, f.contents).map_err(|e| BastionError::io(dest.display(), e))?;
     }
+    let dest = dir.join(REMOVE_PLAYBOOK);
     let text = std::fs::read_to_string(&dest).map_err(|e| BastionError::io(dest.display(), e))?;
     if !text.contains("bastion_allowed_hosts") || !text.contains("bastion_expected_host_ids") {
         return Err(BastionError::failure(
@@ -40,6 +50,14 @@ pub fn ensure_guarded_remove_playbook(dir: &std::path::Path) -> Result<()> {
             ),
         )
         .with_hint("re-render with a Bastion build that embeds the guarded Ansible bundle before destroying"));
+    }
+    let verify_remove = dir.join("roles/ferrum_host/tasks/verify_remove.yml");
+    if !verify_remove.is_file() {
+        return Err(BastionError::failure(
+            "BST-6015",
+            "preserved Ansible bundle is missing roles/ferrum_host/tasks/verify_remove.yml required by playbooks/remove.yml; refusing to run incompatible VM removal",
+        )
+        .with_hint("re-render with a Bastion build that embeds the current Ansible bundle before destroying"));
     }
     Ok(())
 }

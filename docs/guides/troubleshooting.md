@@ -468,8 +468,10 @@ identifies its owner, and the plan would change them: inspect it with `tofu stat
 ### `no state found ...` (BST-6301), `the destroy plan deletes nothing ...` (BST-6302), or `state still holds ...` (BST-6303)
 
 - BST-6301: local state whose file is gone (checked against the effective `backend.tf` in the
-  OpenTofu working directory — e.g. a discarded CI workspace or another `--state-dir`), while the
-  history records a succeeded `provision` or `apply` that no destroy undid.
+  OpenTofu working directory, or against OpenTofu's initialized `.terraform/terraform.tfstate`
+  when `backend "local"` uses HCL interpolation — e.g. a discarded CI workspace or another
+  `--state-dir`), while the history records a succeeded `provision` or `apply` that no destroy
+  undid.
 - BST-6302: any backend, whose destroy plan deletes nothing after such a provision.
 - BST-6303: after `tofu apply` of the destroy plan, `tofu state list` still lists managed resources
   (or failed to read state). Bastion keeps the render directory, local `terraform.tfstate` and the
@@ -513,12 +515,14 @@ carry Bastion-generated credentials (`edgeAdminJwt`, `postgresPassword`,
 reuses the live cluster values instead of splitting shared credentials across Secrets. BST-6113
 fires before any Secret is updated if an owned Secret cannot be read, if a previously deployed
 Secret or generated key (tracked via `DeploymentRecord.kubernetes.secretKeys`, the
-`bastion.ferrumedge.com/managed-keys` annotation, or cluster-side prior-use evidence such as a
-surviving `ferrum-nexus` Helm release or PVC on a fresh runner) is missing and unrecoverable from
-other owned Secrets or local `.bastion/secrets/generated.env`, or if existing copies diverge. A
+`bastion.ferrumedge.com/managed-keys` annotation, or cluster-side prior-use evidence such as the
+durable `ferrum-nexus-key-marker` ConfigMap, `ferrum-nexus-db`, or a surviving `ferrum-nexus` /
+`ferrum-postgres` Helm release or PVC on a fresh runner) is missing and unrecoverable from other
+owned Secrets or local `.bastion/secrets/generated.env`, or if existing copies diverge. A
 data-keeping Kubernetes `destroy` (without `--delete-data`) preserves `ferrum-nexus-credentials`
-alongside Nexus data so the encryption key is not lost until `--delete-data` is passed. Restore the
-missing Secret or key from backup, run from the state directory that holds
+(plus `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials` alongside their kept data so
+neither Nexus's encryption key nor PostgreSQL's password is lost until `--delete-data` is passed.
+Restore the missing Secret or key from backup, run from the state directory that holds
 `.bastion/secrets/generated.env`, or align the divergent Secret in the namespace and re-run
 `deploy`.
 

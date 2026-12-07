@@ -1103,6 +1103,19 @@ impl<'a> Executor<'a> {
                     ));
                 }
                 let completed_names: BTreeSet<String> = completed.keys().cloned().collect();
+                let missing: Vec<String> = allowed_hosts
+                    .difference(&completed_names)
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(BastionError::failure(
+                        "BST-6015",
+                        format!(
+                            "playbook site.yml did not complete on identified VM host(s) {}: refusing to treat partial VM rollout as succeeded",
+                            missing.join(", ")
+                        ),
+                    ));
+                }
                 let extra: Vec<String> = completed_names
                     .difference(&allowed_hosts)
                     .cloned()
@@ -1696,6 +1709,17 @@ impl<'a> Executor<'a> {
             }
             checked.push_str(&format!(", ConfigMap {}", kubernetes::CONFIG_MAP));
         }
+        if self.uses_generated_nexus_key(lay)
+            && let LiveOwner::Foreign(d) =
+                self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM)?
+        {
+            return Err(self.not_ours(
+                "BST-5304",
+                &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
+                &d,
+                "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
+            ));
+        }
         let objects = self.rendered_objects(tc, &lay.manifests)?;
         for o in &objects {
             self.check_rendered(tc, ns, o)?;
@@ -2206,13 +2230,14 @@ impl<'a> Executor<'a> {
                 LiveOwner::Absent => {
                     // If DeploymentRecord.kubernetes.secretKeys already recorded deployed keys for
                     // this Secret (for example the Secret was accidentally deleted while persistent
-                    // data remains), OR if cluster-side prior-use evidence exists for Nexus
-                    // (a surviving `ferrum-nexus` Helm release or Nexus data PVC on a fresh runner
-                    // without local state), still subject its generated keys to the recovery /
-                    // BST-6113 check so an unrecoverable credential (like Nexus's `secret-key`) is
-                    // never silently regenerated.
+                    // data remains), OR if cluster-side prior-use evidence exists for Nexus or
+                    // managed PostgreSQL on a fresh runner without local state, still subject its
+                    // generated keys to the recovery / BST-6113 check so an unrecoverable
+                    // data-coupled credential (`nexusSecretKey`, `postgresPassword`) is never
+                    // silently regenerated.
                     let rec_keys = recorded_keys.get(s.name);
                     let mut nexus_prior_use: Option<bool> = None;
+                    let mut postgres_prior_use: Option<bool> = None;
                     for (k_name, _, gen_name) in gen_keys {
                         let in_record = rec_keys.is_some_and(|ks| ks.iter().any(|x| x == k_name));
                         let prev_deployed = if in_record {
@@ -2223,6 +2248,14 @@ impl<'a> Executor<'a> {
                             } else {
                                 let has_prior = self.nexus_prior_use_in_cluster(tc, ns)?;
                                 nexus_prior_use = Some(has_prior);
+                                has_prior
+                            }
+                        } else if gen_name == secretplan::POSTGRES_PASSWORD {
+                            if let Some(cached) = postgres_prior_use {
+                                cached
+                            } else {
+                                let has_prior = self.postgres_prior_use_in_cluster(tc, ns)?;
+                                postgres_prior_use = Some(has_prior);
                                 has_prior
                             }
                         } else {
@@ -2375,12 +2408,50 @@ impl<'a> Executor<'a> {
         ))
     }
 
+    /// Whether this Kubernetes layout manages `ferrum-nexus-credentials` with a Bastion-generated
+    /// `nexusSecretKey`.
+    fn uses_generated_nexus_key(&self, lay: &kubernetes::Layout) -> bool {
+        matches!(
+            self.ctx.eff.secrets.get(secretplan::NEXUS_SECRET_KEY),
+            Some(SecretRef::Generate(_))
+        ) && lay.secrets.iter().any(|s| {
+            s.mode == K8sSecretMode::Managed
+                && s.keys
+                    .iter()
+                    .any(|k| matches!(k.source, KeySource::Secret(secretplan::NEXUS_SECRET_KEY)))
+        })
+    }
+
     /// Cluster-side prior-use check for Ferrum Nexus when `ferrum-nexus-credentials` is absent
     /// and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI runner).
-    /// Returns `Ok(true)` if the `ferrum-nexus` Helm release or any Nexus data PVC exists in `ns`,
-    /// failing closed with `BST-6113` if either probe fails so Nexus's encryption `secret-key` is
-    /// never silently regenerated against surviving Nexus data.
+    /// Returns `Ok(true)` if the durable `ferrum-nexus-key-marker` ConfigMap (covers SQLite,
+    /// managed PostgreSQL, and referenced PostgreSQL), the `ferrum-nexus` Helm release, or any
+    /// Nexus data PVC exists in `ns`, failing closed with `BST-6113` if any probe fails so
+    /// Nexus's encryption `secret-key` is never silently regenerated against surviving Nexus data.
     fn nexus_prior_use_in_cluster(&self, tc: &TargetCtx, ns: &str) -> Result<bool> {
+        match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM) {
+            Ok(LiveOwner::Ours) => return Ok(true),
+            Ok(LiveOwner::Foreign(d)) => {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "ConfigMap {ns}/{} exists without this stack environment's ownership labels ({d}) while ferrum-nexus-credentials is absent; refusing to silently regenerate nexusSecretKey",
+                        kubernetes::NEXUS_KEY_MARKER_CM
+                    ),
+                ));
+            }
+            Ok(LiveOwner::Absent) => {}
+            Err(e) => {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "could not check ConfigMap {ns}/{} while ferrum-nexus-credentials is absent: {}",
+                        kubernetes::NEXUS_KEY_MARKER_CM,
+                        e.message
+                    ),
+                ));
+            }
+        }
         let releases = self
             .helm_releases(tc, "^ferrum-nexus$", false)
             .map_err(|e| {
@@ -2393,6 +2464,12 @@ impl<'a> Executor<'a> {
                 )
             })?;
         if !releases.is_empty() {
+            return Ok(true);
+        }
+        if matches!(
+            self.live_owner(tc, "secret", "ferrum-nexus-db")?,
+            LiveOwner::Ours
+        ) {
             return Ok(true);
         }
         let spec = tc.kubectl(&[
@@ -2409,6 +2486,47 @@ impl<'a> Executor<'a> {
                 "BST-6113",
                 format!(
                     "could not check for existing ferrum-nexus PVCs in {ns} while ferrum-nexus-credentials is absent: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        Ok(!out.stdout.trim().is_empty())
+    }
+
+    /// Cluster-side prior-use check for managed PostgreSQL when `ferrum-postgres-credentials` is
+    /// absent and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI
+    /// runner). Returns `Ok(true)` if the `ferrum-postgres` Helm release or any PostgreSQL data
+    /// PVC exists in `ns`, failing closed with `BST-6113` if either probe fails so a mismatched
+    /// `POSTGRES_PASSWORD` is never silently generated against an initialized PGDATA volume.
+    fn postgres_prior_use_in_cluster(&self, tc: &TargetCtx, ns: &str) -> Result<bool> {
+        let releases = self
+            .helm_releases(tc, "^ferrum-postgres$", false)
+            .map_err(|e| {
+                BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "could not check for an existing ferrum-postgres release in {ns} while ferrum-postgres-credentials is absent: {}",
+                        e.message
+                    ),
+                )
+            })?;
+        if !releases.is_empty() {
+            return Ok(true);
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "pvc",
+            "-l",
+            "app.kubernetes.io/instance=ferrum-postgres",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not check for existing ferrum-postgres PVCs in {ns} while ferrum-postgres-credentials is absent: {}",
                     self.redactor.redact(out.stderr.trim())
                 ),
             ));
@@ -2563,6 +2681,41 @@ impl<'a> Executor<'a> {
                     let manifest = self.secret_manifest(ns, s.name, "Opaque", &data);
                     let update = !all_generated || missing_keys_in.contains(s.name);
                     record(self.put_secret(tc, ns, s.name, manifest, update)?, s.name);
+                    if s.name == "ferrum-nexus-credentials" && self.uses_generated_nexus_key(lay) {
+                        let marker = json!({
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "metadata": {
+                                "name": kubernetes::NEXUS_KEY_MARKER_CM,
+                                "namespace": ns,
+                                "labels": render::k8s_labels(self.ctx.eff),
+                            },
+                            "data": {
+                                "secret": "ferrum-nexus-credentials",
+                                "key": "secret-key",
+                            },
+                        })
+                        .to_string()
+                        .into_bytes();
+                        self.put_owned(
+                            tc,
+                            (
+                                "configmap",
+                                kubernetes::NEXUS_KEY_MARKER_CM,
+                                &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
+                            ),
+                            marker,
+                            false,
+                            &|d| {
+                                self.not_ours(
+                                    "BST-5304",
+                                    &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
+                                    d,
+                                    "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
+                                )
+                            },
+                        )?;
+                    }
                 }
                 K8sSecretMode::Adopted(n) => {
                     if !self.secret_exists(tc, n)? {

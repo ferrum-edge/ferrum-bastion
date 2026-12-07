@@ -20,6 +20,12 @@ use std::path::{Path, PathBuf};
 /// `products.edge.charts.ferrum-gateway.vendoredPath` in the lock (ADR-0007, ADR-0012).
 pub const GATEWAY_CHART_NAME: &str = "ferrum-gateway";
 
+/// Owned non-secret ConfigMap marking that Bastion initialized Nexus's generated `secret-key`
+/// in this namespace (kept during data-keeping `destroy`, removed on `--delete-data`) so even
+/// a fresh CI runner deploying against PostgreSQL-backed Nexus detects prior key use if
+/// `ferrum-nexus-credentials` was deleted.
+pub const NEXUS_KEY_MARKER_CM: &str = "ferrum-nexus-key-marker";
+
 /// Embedded path of the vendored gateway chart the lock pins for this stack's Edge version.
 fn gateway_chart(ctx: &Context) -> Result<String> {
     ctx.lock
@@ -384,7 +390,10 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     Ok((
         Layout {
             context: k.context.clone(),
-            kubeconfig: k.kubeconfig.clone(),
+            kubeconfig: k
+                .kubeconfig
+                .as_deref()
+                .map(|p| ctx.loaded.resolve(p).display().to_string()),
             namespace: ns,
             create_namespace,
             releases,
