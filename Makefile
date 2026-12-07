@@ -110,6 +110,10 @@ test-ansible: ## Converge, drift, upgrade and remove against a systemd container
 e2e-compose: ## Deploy, verify and destroy a real stack with Docker Compose
 	tests/e2e/compose/run.sh
 
+.PHONY: e2e-cli-compose
+e2e-cli-compose: ## Drive the ferrum-bastion CLI end to end against real Docker Compose
+	tests/e2e/cli/compose.sh
+
 .PHONY: e2e-kind
 e2e-kind: ## Deploy, verify and destroy a real stack on a throwaway kind cluster
 	tests/e2e/kubernetes/run.sh
