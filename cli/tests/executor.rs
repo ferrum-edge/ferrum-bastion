@@ -176,7 +176,14 @@ struct Cluster {
     /// `certificate-name` annotation).
     origins: BTreeMap<String, (String, String)>,
     lease: Option<Value>,
+    /// The uid of the cluster's kube-system namespace, when it is not [`KUBE_SYSTEM_UID`];
+    /// [`FORBIDDEN`] makes reading it fail.
+    kube_system_uid: Option<String>,
 }
+
+/// The uid of the fake cluster's kube-system namespace (the cluster's identity).
+const KUBE_SYSTEM_UID: &str = "uid-kube-system-a";
+const FORBIDDEN: &str = "forbidden";
 
 /// What `kubectl api-resources --verbs=list --namespaced -o name` prints on a cluster with
 /// cert-manager and External Secrets Operator installed (and the metrics API).
@@ -293,6 +300,16 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         let argv = spec.argv();
         let (kind, name) = (after(&argv, "get", 1), after(&argv, "get", 2));
         let c = c.lock().unwrap();
+        if kind == "namespace" && name == "kube-system" {
+            return match c.kube_system_uid.as_deref() {
+                Some(FORBIDDEN) => CommandOutput::failed(
+                    1,
+                    "Error from server (Forbidden): namespaces \"kube-system\" is forbidden",
+                ),
+                Some(u) => CommandOutput::ok(u),
+                None => CommandOutput::ok(KUBE_SYSTEM_UID),
+            };
+        }
         // The objects of several resource types (`kubectl get a,b.group,c -o jsonpath=...`), one
         // line each in the shape of exec::NAMESPACE_LISTING.
         if kind.contains(',') && name == "-o" {
@@ -1358,6 +1375,73 @@ fn kubernetes_destroy_delete_data_after_a_keeping_destroy_still_removes_the_clai
     assert_pvc_selector(&pvc[0].argv());
     // The data is gone: so is its record.
     assert!(!record_file.exists());
+}
+
+/// A Kubernetes deployment record names the cluster (its kube-system namespace's uid), not only
+/// the kube context: the same context name in another kubeconfig reaches another cluster, where
+/// a deployment would start beside the recorded one (BST-5207) and a destroy would find nothing
+/// and report success (BST-5206). Neither changes anything there, nor when the cluster cannot
+/// be identified; a record without a uid (older, or RBAC) binds the context name only.
+#[test]
+fn kubernetes_records_are_bound_to_the_cluster() {
+    let f = k8s_fixture();
+    let (cluster, _) = deployed_cluster(&f, &[]);
+    let record_file = f.state().join("deployments/shop/staging/eu-west.json");
+    let record = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(&record_file).unwrap()).unwrap()
+    };
+    assert_eq!(record()["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID);
+    let before = std::fs::read_to_string(&record_file).unwrap();
+
+    for (uid, says) in [
+        (
+            "uid-kube-system-b",
+            "now selects another one (uid uid-kube-system-b)",
+        ),
+        (FORBIDDEN, "cannot be read"),
+    ] {
+        cluster.lock().unwrap().kube_system_uid = Some(uid.into());
+        let fake = k8s_fake_on(&cluster);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 5, "{doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-5207") && text.contains(KUBE_SYSTEM_UID) && text.contains(says),
+            "{doc:#}"
+        );
+        assert_eq!(mutations(&fake), Vec::<String>::new());
+        let fake = k8s_fake_on(&cluster);
+        let (code, doc) = f.json(&fake, DESTROY);
+        assert_eq!(code, 1, "{doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-5206") && text.contains(says), "{doc:#}");
+        assert_eq!(mutations(&fake), Vec::<String>::new());
+        assert_eq!(std::fs::read_to_string(&record_file).unwrap(), before);
+    }
+
+    // A record without a cluster uid binds the context name only; a deployment that cannot
+    // identify the cluster records none.
+    let mut r = record();
+    r["kubernetes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clusterUid");
+    std::fs::write(&record_file, r.to_string()).unwrap();
+    let fake = k8s_fake_on(&cluster);
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("cannot be identified"), "{err}");
+    assert!(
+        record()["kubernetes"].get("clusterUid").is_none(),
+        "{:#}",
+        record()
+    );
+    // Once it can be read again, the next deployment records it.
+    cluster.lock().unwrap().kube_system_uid = None;
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(record()["kubernetes"]["clusterUid"], KUBE_SYSTEM_UID);
 }
 
 fn action<'a>(doc: &'a Value, name: &str) -> &'a Value {

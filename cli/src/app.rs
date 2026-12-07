@@ -20,6 +20,7 @@ use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatu
 use crate::util::{Utc, absolute, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -834,17 +835,13 @@ fn cmd_deploy(
             r
         }
     };
-    let (root, rdiags) = render_deployed(s, &p)?;
-    for d in &rdiags {
-        (s.log)(&d.to_string());
-    }
+    let root = p.state.deployed_dir(&stack, &env);
     let any_compose = mode != Mode::Provision
         && s.selected(&p.eff)
             .iter()
             .any(|t| t.kind == TargetType::Compose);
     let compose = s.compose_cmd(&p.eff, any_compose)?;
     let tcs = s.target_ctxs(&p, &root, &compose)?;
-    let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
     let resolver = Resolver::new(
         s.runner,
         s.redactor.clone(),
@@ -861,6 +858,12 @@ fn cmd_deploy(
         allow_load_test: flags.allow_load_test,
         log: s.log,
     };
+    let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
+    let (_, rdiags) = render_deployed(s, &p)?;
+    for d in &rdiags {
+        (s.log)(&d.to_string());
+    }
+    let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
     let rollout = p.eff.env.rollout.clone().unwrap_or_default();
     let opts = RunOptions {
         max_parallel: s
@@ -1003,7 +1006,7 @@ fn cmd_deploy(
         .collect();
     let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
     // Still under the deployment lock: what this run left running, for a later destroy.
-    let recorded = record_deployments(&exec, &p, &run, &tcs, mode);
+    let recorded = record_deployments(&exec, &p, &run, &tcs, mode, &clusters);
     drop(dl);
     let (id, status) = (run.run_id.clone(), run.status.clone());
     let report = finish(s, &p, run, exit, &tcs)?;
@@ -1026,6 +1029,7 @@ fn record_deployments(
     run: &RunRecord,
     tcs: &[TargetCtx],
     mode: Mode,
+    clusters: &BTreeMap<String, String>,
 ) -> Result<()> {
     let (stack, env) = (run.stack.as_str(), run.environment.as_str());
     for tc in tcs {
@@ -1049,7 +1053,7 @@ fn record_deployments(
         record.kubernetes = if mode == Mode::Provision {
             previous.as_ref().and_then(|r| r.kubernetes.clone())
         } else {
-            let mut k = kubernetes_record(ex, tc)?;
+            let mut k = kubernetes_record(ex, tc, clusters.get(&t.name).cloned())?;
             // What earlier deployments installed in the same place stays: a deployment never
             // removes what the stack dropped.
             if let (Some(k), Some(prev)) = (k.as_mut(), &previous)
@@ -1067,8 +1071,12 @@ fn record_deployments(
 
 /// What a deployment of a Kubernetes target installed: its layout's releases, the Secrets
 /// Bastion creates, the Edge resources ConfigMap, a namespace it creates, and the objects of
-/// the rendered `manifests/` it applied.
-fn kubernetes_record(ex: &Executor, tc: &TargetCtx) -> Result<Option<state::KubernetesRecord>> {
+/// the rendered `manifests/` it applied; and the cluster it went to ([`read_cluster_uid`]).
+fn kubernetes_record(
+    ex: &Executor,
+    tc: &TargetCtx,
+    cluster_uid: Option<String>,
+) -> Result<Option<state::KubernetesRecord>> {
     let Some(l) = &tc.layout else {
         return Ok(None);
     };
@@ -1096,7 +1104,125 @@ fn kubernetes_record(ex: &Executor, tc: &TargetCtx) -> Result<Option<state::Kube
                 produces: o.produces,
             })
             .collect(),
+        cluster_uid,
     }))
+}
+
+/// `kubectl get namespace kube-system`, for its uid: the identity of the cluster a kube
+/// context and kubeconfig select. The namespace is created with the cluster and cannot be
+/// deleted, so its uid stays while the context name, which another kubeconfig may give to
+/// another cluster, proves nothing.
+const CLUSTER_UID: &[&str] = &[
+    "get",
+    "namespace",
+    "kube-system",
+    "-o",
+    "jsonpath={.metadata.uid}",
+];
+
+/// The uid of the cluster `tc`'s kube context selects ([`CLUSTER_UID`]), or why it could not
+/// be read. `required`: retried like other reads; otherwise one attempt (a context whose RBAC
+/// does not allow reading namespaces then costs no retries).
+fn read_cluster_uid(
+    ex: &Executor,
+    tc: &TargetCtx,
+    required: bool,
+) -> std::result::Result<String, String> {
+    let spec = tc.kubectl(CLUSTER_UID);
+    let out = if required {
+        ex.run_read(&spec).map_err(|e| e.message)?
+    } else {
+        let o = ex.probe_pub(&spec).map_err(|e| e.message)?;
+        if o.timed_out || !o.success() {
+            let why = o.stderr.trim();
+            return Err(if why.is_empty() {
+                "kubectl get namespace kube-system failed".to_string()
+            } else {
+                ex.redactor.redact(why)
+            });
+        }
+        o
+    };
+    let uid = out.stdout.trim();
+    if uid.is_empty() || uid.chars().any(char::is_whitespace) {
+        return Err("kubectl get namespace kube-system printed no uid".into());
+    }
+    Ok(uid.to_string())
+}
+
+/// The hint of a refusal for another cluster than the recorded one.
+fn cluster_hint(p: &Prepared, tc: &TargetCtx, then: &str) -> String {
+    format!(
+        "select the cluster the target was deployed to (the kubeconfig: kubernetes.kubeconfig or KUBECONFIG), then {then}; if that cluster no longer exists, remove {}",
+        p.state
+            .deployment_record_file(p.eff.stack(), &p.eff.env.name, &tc.target.name)
+            .display()
+    )
+}
+
+/// Before a deployment changes anything (`deploy`, `apply`): each selected Kubernetes target
+/// whose record names a cluster ([`state::KubernetesRecord::cluster_uid`]) must still reach
+/// that cluster through its kube context and kubeconfig. Another cluster (the same context name
+/// in another kubeconfig), or one whose identity cannot be read, is refused (BST-5207): the
+/// deployment would start beside the recorded one, whose record it would then replace. Returns
+/// the cluster uid of each Kubernetes target that could be read, for its new record; a target
+/// without a recorded uid whose cluster cannot be read is deployed and recorded without one
+/// (noted in the progress output).
+fn check_deploy_cluster(
+    s: &Session,
+    p: &Prepared,
+    ex: &Executor,
+    tcs: &[TargetCtx],
+    mode: Mode,
+) -> Result<BTreeMap<String, String>> {
+    let mut uids = BTreeMap::new();
+    if mode == Mode::Provision {
+        return Ok(uids);
+    }
+    let (stack, env) = (p.eff.stack(), p.eff.env.name.as_str());
+    for tc in tcs {
+        let (Some(l), name) = (&tc.layout, tc.target.name.as_str()) else {
+            continue;
+        };
+        let want = state::DeploymentRecord::load(&p.state, stack, env, name)?
+            .and_then(|r| r.kubernetes)
+            .and_then(|k| k.cluster_uid);
+        let required = want.is_some();
+        match (want, read_cluster_uid(ex, tc, required)) {
+            (Some(want), Ok(got)) if want == got => {
+                uids.insert(name.to_string(), got);
+            }
+            (Some(want), Ok(got)) => {
+                return Err(BastionError::policy(
+                    "BST-5207",
+                    format!(
+                        "target {name} was deployed to the cluster whose kube-system namespace has uid {want}, but kube context {} now selects another one (uid {got}): {} would start a second deployment there and leave the first running with nothing that tracks it; nothing was changed",
+                        l.context,
+                        mode.name()
+                    ),
+                )
+                .with_hint(cluster_hint(p, tc, mode.name())));
+            }
+            (Some(want), Err(why)) => {
+                return Err(BastionError::policy(
+                    "BST-5207",
+                    format!(
+                        "target {name} was deployed to the cluster whose kube-system namespace has uid {want}, and which cluster kube context {} selects now cannot be read ({why}); nothing was changed",
+                        l.context
+                    ),
+                )
+                .with_hint(cluster_hint(p, tc, mode.name())));
+            }
+            (None, Ok(got)) => {
+                uids.insert(name.to_string(), got);
+            }
+            (None, Err(why)) => (s.log)(&format!(
+                "note: the cluster of target {name} cannot be identified ({why}): its deployment record names kube context {} only",
+                l.context
+            )),
+        }
+    }
+    Ok(uids)
 }
 
 /// Before a deployment changes anything: a target whose last successful deployment runs under
@@ -2048,7 +2174,7 @@ fn record_kept_data(
             let identity =
                 render::recorded_identity(&tc.dir).unwrap_or_else(|| render::identity(&p.eff, t));
             let mut r = state::DeploymentRecord::new(run, &t.name, identity);
-            r.kubernetes = kubernetes_record(ex, tc)?;
+            r.kubernetes = kubernetes_record(ex, tc, None)?;
             r
         }
     };
@@ -2566,8 +2692,9 @@ fn destroy_kubernetes(
     let ex = a.ex;
     let name = tc.target.name.as_str();
     let ns = l.namespace.as_str();
-    let rm = match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name) {
-        Ok(r) => K8sRemovals::new(l, r.as_ref().and_then(|r| r.kubernetes.as_ref())),
+    let rec = match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name)
+    {
+        Ok(r) => r.and_then(|r| r.kubernetes),
         Err(e) => {
             a.act(
                 name,
@@ -2577,6 +2704,20 @@ fn destroy_kubernetes(
             return;
         }
     };
+    // The recorded cluster, before anything else: in another cluster under the same context
+    // name the namespace would be absent, and destroy would report success while the
+    // deployment keeps running.
+    if let Some(want) = rec.as_ref().and_then(|k| k.cluster_uid.as_deref())
+        && let Err(e) = check_destroy_cluster(a.ex, tc, l, want)
+    {
+        a.act(
+            name,
+            format!("cluster of kube context {}: nothing was removed", l.context),
+            Err(e),
+        );
+        return;
+    }
+    let rm = K8sRemovals::new(l, rec.as_ref());
     let lease = format!("Lease {ns}/{}", ex.lease_name());
     let absent = |a: &mut Actions| {
         a.skip(
@@ -2613,6 +2754,44 @@ fn destroy_kubernetes(
         && let Err(e) = ex.k8s_release_lease(tc)
     {
         a.act(name, format!("release {lease}"), Err(e));
+    }
+}
+
+/// The cluster `l.context` selects must be the recorded one (`want`, the uid of its
+/// kube-system namespace); another one, or one that cannot be identified, is BST-5206.
+fn check_destroy_cluster(
+    ex: &Executor,
+    tc: &TargetCtx,
+    l: &render::kubernetes::Layout,
+    want: &str,
+) -> Result<()> {
+    let name = tc.target.name.as_str();
+    let record = ex
+        .ctx
+        .state
+        .deployment_record_file(ex.ctx.stack(), ex.ctx.env(), name);
+    let hint = format!(
+        "select the cluster the target was deployed to (the kubeconfig: kubernetes.kubeconfig or KUBECONFIG), then run destroy again; if that cluster no longer exists, remove {}",
+        record.display()
+    );
+    match read_cluster_uid(ex, tc, true) {
+        Ok(got) if got == want => Ok(()),
+        Ok(got) => Err(BastionError::policy(
+            "BST-5206",
+            format!(
+                "target {name} was deployed to the cluster whose kube-system namespace has uid {want}, but kube context {} now selects another one (uid {got}): destroy would act there and leave the deployment running",
+                l.context
+            ),
+        )
+        .with_hint(hint)),
+        Err(why) => Err(BastionError::policy(
+            "BST-5206",
+            format!(
+                "target {name} was deployed to the cluster whose kube-system namespace has uid {want}, and which cluster kube context {} selects now cannot be read ({why})",
+                l.context
+            ),
+        )
+        .with_hint(hint)),
     }
 }
 

@@ -424,6 +424,11 @@ pub struct KubernetesRecord {
     /// The objects of the rendered `manifests/` (ExternalSecrets, Certificates).
     #[serde(default)]
     pub manifest_objects: Vec<RecordedObject>,
+    /// The cluster the deployment went to: the uid of its `kube-system` namespace, read
+    /// through the target's kube context and kubeconfig. Absent when it could not be read
+    /// (RBAC) and in records of older builds; then only the context name binds the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -460,6 +465,9 @@ impl KubernetesRecord {
         }
         self.config_map |= earlier.config_map;
         self.namespace_created |= earlier.namespace_created;
+        if self.cluster_uid.is_none() {
+            self.cluster_uid = earlier.cluster_uid.clone();
+        }
         for o in &earlier.manifest_objects {
             if !self
                 .manifest_objects

@@ -512,6 +512,18 @@ The same code refuses:
   --delete-data`, then remove it from the stack. Without `--delete-data` its record stays for the
   data it kept, and this check names the target until that data is removed (or its record is).
 
+### `target <name> was deployed to the cluster whose kube-system namespace has uid ...` (BST-5207, BST-5206)
+
+A Kubernetes target's deployment record names the cluster it went to: the uid of the cluster's
+`kube-system` namespace (`clusterUid`), not only the kube context, because the same context name
+in another kubeconfig can reach another cluster. `deploy` and `apply` refuse before they change
+anything (BST-5207, exit 5), and `destroy` removes nothing for the target and reports it `failed`
+(BST-5206), when the context now reaches another cluster or the cluster cannot be identified
+(`kubectl get namespace kube-system` failed: unreachable, or RBAC without `get` on that
+namespace). Point `kubernetes.kubeconfig` or `KUBECONFIG` at the kubeconfig the target was
+deployed with and run the command again. If that cluster no longer exists, remove the record file
+the hint names.
+
 ### `deployment record ... cannot be read` (BST-5013, exit 1)
 
 A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (truncated, or
