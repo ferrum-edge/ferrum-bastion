@@ -208,13 +208,20 @@ releases="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q | s
 run verify 0 verify --env dev -o json
 [ "$(json_get "$WORK/out/verify.out" 'd["ok"]')" = True ] || die "verify not ok"
 checks="$(json_get "$WORK/out/verify.out" '"; ".join(c["name"] + "=" + ("skipped" if c.get("skipped") else "ok" if c["ok"] else "FAIL") for c in d["checks"])')"
+# The deployment record names the cluster by the uid of its kube-system namespace.
+REC="$WORK/stack/.bastion/deployments/kindcli/dev/kind.json"
+RENDERED="$WORK/stack/.bastion/deployed/kindcli/dev/kind"
+cluster_uid="$(k get namespace kube-system -o jsonpath='{.metadata.uid}')"
+[ -n "$cluster_uid" ] || die "cannot read the kube-system uid"
+[ "$(json_get "$REC" 'd["kubernetes"].get("clusterUid", "")')" = "$cluster_uid" ] \
+  || die "the deployment record does not name the cluster (kube-system uid $cluster_uid)"
 run status 0 status --env dev -o json
 status_releases="$(json_get "$WORK/out/status.out" '" ".join(sorted(r["name"] + "=" + r["status"] for t in d["targets"] for r in t.get("releases", [])))')"
 [ "$(json_get "$WORK/out/status.out" '" ".join(sorted(r["name"] for t in d["targets"] for r in t.get("releases", []) if r["status"] == "deployed"))') " = "$releases" ] \
   || die "status does not list every release as deployed: $status_releases (helm: $releases)"
 t1="$(now)"
 record 1 "deploy through the CLI (Edge database + admin TLS + HTTP/3, Foundry, Nexus, PostgreSQL)" PASS "$(elapsed "$t0" "$t1")" \
-  "cluster + image import ${t_cluster}s (not included); validate; lock; lock --check; plan -o json; deploy exit 0; all pods Ready; releases: $releases; verify ok: $checks; status: $status_releases"
+  "cluster + image import ${t_cluster}s (not included); validate; lock; lock --check; plan -o json; deploy exit 0; all pods Ready; releases: $releases; verify ok: $checks; status: $status_releases; record clusterUid = kube-system uid"
 
 log "scenario 2: in-cluster HTTP/3 and admin TLS"
 t0="$(now)"
@@ -367,14 +374,18 @@ left_lease="$(k get lease -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')
 pvcs_after="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 [ "$pvcs_after" = "$pvcs_before" ] || die "destroy without --delete-data removed PVCs ($pvcs_before -> $pvcs_after)"
 [ "$left_lease" = 0 ] || die "deploy Lease left after destroy"
+# The record of the kept data stays (marked dataKeptBy); the deployed render goes.
+[ -n "$(json_get "$REC" 'd.get("dataKeptBy", "")')" ] || die "a data-keeping destroy dropped or did not mark the deployment record"
+[ ! -e "$RENDERED" ] || die "the deployed render is left after destroy: $RENDERED"
 run destroy-data 0 destroy --env dev --confirm dev --delete-data --non-interactive
+[ ! -e "$REC" ] || die "the deployment record is left after destroy --delete-data"
 pvcs_final="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 ns_phase="$(k get ns "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || echo gone)"
 t1="$(now)"
 [ "$pvcs_final" = 0 ] || die "PVCs left after --delete-data: $pvcs_final"
 case "$ns_phase" in gone|Terminating) ;; *) die "Bastion-created namespace $NS still $ns_phase after --delete-data" ;; esac
 record 6 "destroy" PASS "$(elapsed "$t0" "$t1")" \
-  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], Lease removed, PVCs kept ($pvcs_before); --delete-data: PVCs 0, namespace $ns_phase"
+  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data: PVCs 0, record removed, namespace $ns_phase"
 
 overall=PASS
 log "all scenarios passed (results: $results_file)"
