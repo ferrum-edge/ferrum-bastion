@@ -1,0 +1,35 @@
+# edge-cloud-init inputs for cloud-native/aws/render.sh (terraform/modules/common/edge-cloud-init/README.md).
+# Values are setting names and secret REFERENCES only; never put a secret value here.
+
+# Release and checksums: catalog/products/edge.yaml (spec.versions[].binaries).
+ferrum_edge_version = "1.0.1"
+binary_sha256 = {
+  aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+  x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+}
+
+stack_name  = "demo"
+environment = "dev"
+
+# file | database | dp
+mode = "file"
+
+# Non-secret settings (ferrum-edge docs/configuration.md). The HTTPS listener needs a frontend
+# certificate: aws:// sources are read from Secrets Manager with the instance role
+# (docs/configuration.md: FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE).
+env = {
+  AWS_REGION                      = "eu-west-1"
+  FERRUM_LOG_LEVEL                = "info"
+  FERRUM_FRONTEND_TLS_CERT_SOURCE = "aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:demo/edge-tls-AbCdEf#cert"
+  FERRUM_FRONTEND_TLS_KEY_SOURCE  = "aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:demo/edge-tls-AbCdEf#key"
+}
+
+# Secret references (<SETTING>_AWS = <secret-name-or-arn>[#json_key]); required in database/dp modes.
+secret_env = {}
+
+# File mode: the gateway resources (owned by the customer or GitForgeOps, not Bastion; ADR-0005).
+# Empty installs the minimal document.
+resources_yaml = ""
+
+# true also needs EnableHttp3=true on the stack (UDP 8443).
+enable_http3 = false

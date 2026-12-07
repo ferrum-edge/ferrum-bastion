@@ -1,0 +1,90 @@
+#!/bin/sh
+# Rendered by terraform/modules/common/edge-cloud-init (Ferrum Bastion). Do not edit on the host.
+# Installs the pinned Ferrum Edge release binary after verifying its sha256, prepares the
+# service account and configuration permissions, applies kernel tuning, and starts the unit.
+# Any failure exits non-zero, which cloud-init records as a failed runcmd (fail closed).
+set -eu
+
+FERRUM_EDGE_VERSION='${version}'
+BINARY_URL_BASE='${url_base}'
+SHA256_X86_64='${sha256_x86_64}'
+SHA256_AARCH64='${sha256_aarch64}'
+BIN=/usr/local/bin/ferrum-edge
+GLIBC_FLOOR=2.34
+
+log() { printf 'ferrum-edge-install: %s\n' "$*" >&2; }
+fail() { log "ERROR: $*"; exit 1; }
+
+arch=$(uname -m)
+case "$arch" in
+  x86_64) expected=$SHA256_X86_64 ;;
+  aarch64 | arm64) arch=aarch64; expected=$SHA256_AARCH64 ;;
+  *) fail "unsupported CPU architecture: $arch (release assets exist for x86_64 and aarch64)" ;;
+esac
+[ -n "$expected" ] || fail "no sha256 pinned for $arch; refusing to install an unverified binary"
+
+# Release binaries are glibc builds with a 2.34 floor and no musl variant (catalog/products/edge.yaml).
+glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}') || glibc=""
+[ -n "$glibc" ] || fail "glibc not detected; Ferrum Edge release binaries require glibc >= $GLIBC_FLOOR"
+lowest=$(printf '%s\n%s\n' "$GLIBC_FLOOR" "$glibc" | sort -V | head -n 1)
+[ "$lowest" = "$GLIBC_FLOOR" ] || fail "glibc $glibc is older than the required $GLIBC_FLOOR"
+
+command -v curl >/dev/null 2>&1 || fail "curl is required to download the release binary"
+command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required to verify the release binary"
+
+# Service account (system user without a login shell or home directory contents).
+if ! getent group ferrum >/dev/null 2>&1; then
+  groupadd --system ferrum
+fi
+if ! id -u ferrum >/dev/null 2>&1; then
+  nologin=$(command -v nologin 2>/dev/null || echo /sbin/nologin)
+  useradd --system --gid ferrum --home-dir /var/lib/ferrum --no-create-home --shell "$nologin" ferrum
+fi
+
+# Configuration: directory 0750 root:ferrum, env file and resources document 0640 root:ferrum.
+install -d -m 0750 -o root -g ferrum /etc/ferrum
+chown root:ferrum /etc/ferrum/ferrum-edge.env
+chmod 0640 /etc/ferrum/ferrum-edge.env
+if [ -f /etc/ferrum/config.yaml ]; then
+  chown root:ferrum /etc/ferrum/config.yaml
+  chmod 0640 /etc/ferrum/config.yaml
+fi
+chmod 0644 /etc/ferrum/bastion.json /etc/systemd/system/ferrum-edge.service
+
+# Kernel tuning from docs/infrastructure_sizing.md (OS-Level Tuning). Not fatal: tuning only.
+if ! sysctl -q -p /etc/sysctl.d/90-ferrum-edge.conf >/dev/null; then
+  log "warning: some settings in /etc/sysctl.d/90-ferrum-edge.conf could not be applied"
+fi
+
+verify() {
+  printf '%s  %s\n' "$expected" "$1" | sha256sum -c --status -
+}
+
+if [ -x "$BIN" ] && verify "$BIN"; then
+  log "ferrum-edge $FERRUM_EDGE_VERSION ($arch) already installed and verified"
+else
+  tmpdir=$(mktemp -d /var/tmp/ferrum-edge-install.XXXXXX)
+  trap 'rm -rf "$tmpdir"' EXIT
+  url="$${BINARY_URL_BASE}ferrum-edge-linux-$arch"
+  attempt=1
+  until curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 900 --output "$tmpdir/ferrum-edge" "$url"; do
+    if [ "$attempt" -ge 10 ]; then
+      fail "download of $url failed after $attempt attempts"
+    fi
+    log "download attempt $attempt failed; retrying"
+    sleep $((attempt * 6))
+    attempt=$((attempt + 1))
+  done
+  if ! verify "$tmpdir/ferrum-edge"; then
+    fail "sha256 mismatch for $url (expected $expected); refusing to install"
+  fi
+  install -m 0755 -o root -g root "$tmpdir/ferrum-edge" "$BIN.new"
+  mv -f "$BIN.new" "$BIN"
+  log "installed ferrum-edge $FERRUM_EDGE_VERSION ($arch) to $BIN"
+fi
+
+systemctl daemon-reload
+systemctl enable ferrum-edge.service
+systemctl restart ferrum-edge.service
+log "ferrum-edge.service enabled and started"

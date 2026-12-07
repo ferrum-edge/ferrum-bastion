@@ -1,0 +1,58 @@
+# Example inputs for aws-vm-fleet: brownfield network, database mode against an existing database.
+# ferrum-bastion writes the common variables to bastion.auto.tfvars.json; set them here only when
+# running the blueprint by hand. Values are IDs and secret REFERENCES, never secret values.
+
+# --- Common variables (render contract section 5) ---
+stack_name          = "shop"
+environment         = "prod"
+region              = "eu-west-1"
+labels              = { team = "platform" }
+ferrum_edge_version = "1.0.1"
+ferrum_edge_binary_sha256 = { # catalog/products/edge.yaml
+  x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+  aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+}
+enable_http3 = false
+
+# --- Network (existing; nothing is created) ---
+vpc_id             = "vpc-0123456789abcdef0"
+private_subnet_ids = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0aaaaaaaaaaaaaaa2", "subnet-0aaaaaaaaaaaaaaa3"]
+# public_subnet_ids = [...]   # only for lb_internal = false
+
+# --- Exposure ---
+lb_internal         = true
+proxy_ingress_cidrs = ["10.0.0.0/8"]
+admin_ingress_cidrs = [] # admin API stays on loopback; use SSM port forwarding
+health_check_mode   = "tcp"
+
+# --- Instances ---
+instance_type = "c7g.large"
+# ami_id      = "ami-0123456789abcdef0"   # pin in production
+min_size         = 2
+max_size         = 4
+desired_capacity = 2
+
+# --- Edge ---
+edge_mode = "database"
+edge_env = {
+  FERRUM_LOG_LEVEL = "info"
+  # TLS passthrough: Edge loads its certificate from Secrets Manager (docs/configuration.md:133-135).
+  FERRUM_FRONTEND_TLS_CERT_SOURCE = "aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#cert"
+  FERRUM_FRONTEND_TLS_KEY_SOURCE  = "aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#key"
+}
+edge_secret_env = {
+  FERRUM_ADMIN_JWT_SECRET_AWS = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf"
+}
+secret_arns = [
+  "arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf",
+  "arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf",
+]
+
+# --- Database (existing; the secret holds the full postgres:// URL) ---
+database_url_secret_arn = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/db-url-AbCdEf"
+# database_ca_bundle_secret_arn = "arn:aws:secretsmanager:...:secret:rds-ca-bundle-AbCdEf"  # -> verify-full
+# create_database = true   # instead: new RDS + empty URL secret (see README, "Database bootstrap")
+
+# --- DNS (existing zone; optional) ---
+# route53_zone_name = "example.com"
+# dns_record_names  = ["api"]
