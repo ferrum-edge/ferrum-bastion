@@ -35,6 +35,8 @@ results. Final re-run 2026-12-07T03:18Z with `BASTION_BIN` = the release build o
 `0b5f466`: **exit 0, 41 PASS, `failures: 0`**, 31 s; afterwards `docker ps -a` and `docker network ls`
 showed no container or network of the run. Re-run 2026-12-07T04:58Z with `BASTION_BIN` = the release build of
 commit `a5aae83` (Compose ownership checks before `up` and `down`): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+Re-run 2026-12-07T06:02Z with the release build of commit `6bfc463` (deployment records; Compose
+networks and volumes matched by name): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
