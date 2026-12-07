@@ -79,9 +79,10 @@ store, never from the command line.
 Put the printed `repository@sha256:...` reference into `products.nexus.image.reference`,
 replacing the example's all-zero placeholder digest, then re-lock. The reference becomes part of
 `ferrum-stack.lock`, so it works from any checkout. (Without it, the CLI falls back to the push
-record in the local `.bastion/builds/`.) A stack with no Nexus image gets warning BST-3091 from
-`validate`, and render stops with BST-4011 (exit 6). Kubernetes targets need a digest-pinned
-registry image; a local build is not enough.
+record in the local `.bastion/builds/`.) The image is locked once for the whole stack: an
+environment's `overrides` may not set `products.nexus.image` (BST-3026). A stack with no Nexus
+image gets warning BST-3091 from `validate`, and render stops with BST-4011 (exit 6). Kubernetes
+targets need a digest-pinned registry image; a local build is not enough.
 
 ## 4. Secrets on Kubernetes
 

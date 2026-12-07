@@ -255,6 +255,27 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
                     .path(format!("/spec/environments/{i}/promotesFrom")),
                 );
         }
+        // The lockfile pins one Nexus image for the stack (products.nexus.image of the stack
+        // spec): a per-environment image would be locked and deployed nowhere, so refuse it.
+        if e.overrides
+            .as_ref()
+            .and_then(|o| o.pointer("/products/nexus/image"))
+            .is_some()
+        {
+            out.push(
+                Diagnostic::error(
+                    "BST-3026",
+                    Category::Validation,
+                    format!(
+                        "environment '{}' overrides products.nexus.image: the Nexus image is locked once per stack and cannot differ between environments",
+                        e.name
+                    ),
+                )
+                .env(&e.name)
+                .path(format!("/spec/environments/{i}/overrides/products/nexus/image"))
+                .hint("set products.nexus.image in the stack spec only, then re-lock"),
+            );
+        }
         if let Some(parent) = &e.inherits
             && !spec.environments.iter().any(|x| &x.name == parent)
         {

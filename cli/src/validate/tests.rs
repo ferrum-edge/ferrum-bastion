@@ -118,6 +118,25 @@ fn backup_cannot_be_enabled() {
 }
 
 #[test]
+fn nexus_image_cannot_differ_between_environments() {
+    // The lockfile and render read the stack-level image only: an environment's own image would
+    // never be locked or deployed.
+    let mut p = k8s_api_mgmt(false);
+    let e = errors(p.clone());
+    assert!(!has(&e, "BST-3026"), "{e:?}");
+    p["spec"]["environments"][0]["overrides"] = json!({"products": {"nexus": {"image": {
+        "reference": "registry.example.com/ferrum/nexus@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }}}});
+    let e = errors(p.clone());
+    assert!(has(&e, "BST-3026"), "{e:?}");
+    // Other Nexus settings may still differ per environment.
+    p["spec"]["environments"][0]["overrides"] =
+        json!({"products": {"nexus": {"allowPrivateUpstreams": false}}});
+    let e = errors(p);
+    assert!(!has(&e, "BST-3026"), "{e:?}");
+}
+
+#[test]
 fn suite_must_exist() {
     assert!(has(
         &errors(json!({"spec": {"suite": "2099.01.0"}})),

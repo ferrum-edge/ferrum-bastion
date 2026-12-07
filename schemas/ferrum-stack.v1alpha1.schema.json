@@ -202,6 +202,7 @@
             "image": {
               "type": "object",
               "additionalProperties": false,
+              "description": "digest-pinned Nexus image, locked once for the whole stack: environment overrides may not set it (BST-3026)",
               "required": ["reference"],
               "properties": {"reference": {"type": "string", "pattern": "^[^\\s@]+@sha256:[0-9a-f]{64}$"}}
             },

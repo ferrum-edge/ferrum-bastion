@@ -308,6 +308,7 @@ Rules worth knowing:
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
 | BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
 | BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix) |
+| BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
 | BST-3094 | managed infrastructure in a protected environment needs a remote state backend (s3, azurerm, gcs) |
 | BST-3099 | Foundry static auth runs one replica (sessions live in process memory); set `products.foundry.replicas: 1` |
 | BST-4101 | render refuses a directory Bastion did not write |

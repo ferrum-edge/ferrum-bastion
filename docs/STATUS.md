@@ -119,7 +119,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 
 | Capability | State |
 |---|---|
-| Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides | implemented |
+| Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides (except `products.nexus.image`, which is stack-wide: BST-3026) | implemented |
 | Lockfile with digests, contract versions and a stack digest | implemented |
 | Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
 | Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
