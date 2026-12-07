@@ -1583,6 +1583,47 @@ fn kubernetes_destroy_holds_the_lease() {
 
 /// --delete-data deletes the namespace Bastion created only when nothing of another owner is
 /// left in it; Kubernetes-created defaults do not count, and a listing that fails keeps it.
+/// `kubernetes.createNamespace: false` is the operator's opt-out: a namespace an earlier
+/// deployment created (and recorded) is not deleted once the stack says so, and is not even
+/// scanned; Bastion's own objects in it still go.
+#[test]
+fn kubernetes_destroy_never_deletes_the_namespace_once_create_namespace_is_false() {
+    let f = k8s_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let opted_out = stack.replacen(
+        "            namespace: ferrum\n            serviceType: LoadBalancer",
+        "            namespace: ferrum\n            createNamespace: false\n            serviceType: LoadBalancer",
+        1,
+    );
+    assert_ne!(opted_out, stack);
+    std::fs::write(f.stack(), opted_out).unwrap();
+    f.lock();
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    assert_eq!(find(&calls, &["helm", "uninstall"]).len(), 2);
+    assert_eq!(find(&calls, &["delete", "pvc"]).len(), 1);
+    assert!(find(&calls, &["delete", "namespace"]).is_empty());
+    assert!(find(&calls, &["get", ferrum_bastion::exec::NAMESPACE_LISTING]).is_empty());
+    let ns = action(&doc, "namespace ferrum");
+    assert_eq!(ns["status"], "skipped", "{doc:#}");
+    assert!(
+        ns["detail"]
+            .as_str()
+            .unwrap()
+            .contains("kubernetes.createNamespace is false"),
+        "{doc:#}"
+    );
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("namespace".into(), "ferrum".into()))
+    );
+}
+
 #[test]
 fn kubernetes_destroy_keeps_a_namespace_holding_other_objects() {
     let f = k8s_fixture();
@@ -2982,6 +3023,73 @@ fn a_failed_application_teardown_keeps_the_infrastructure() {
     assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
 }
 
+/// An application object the teardown left in place although it still runs (here a release of
+/// Bastion's name without this stack environment's labels) keeps the target's managed
+/// infrastructure as well: it may still use the database the blueprint holds. The target's
+/// destroy is `failed` (BST-5309) and nothing of the infrastructure is planned or applied; once
+/// the release is gone, the infrastructure goes.
+#[test]
+fn an_application_object_left_in_place_keeps_the_infrastructure() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n",
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n            tool: tofu\n            backend:\n              type: s3\n              config:\n                bucket: example-tofu-state\n                key: ferrum/shop/staging/eu-west.tfstate\n                region: eu-west-1\n                encrypt: true\n                use_lockfile: true\n            variables:\n              vpc_id: vpc-0123456789abcdef0\n",
+    );
+    f.lock();
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", OWNED);
+    let fake = k8s_fake_on(&cluster);
+    // ferrum-edge is installed, but not by Bastion for shop/staging.
+    fake.on_fn(&["helm", "list"], |spec| {
+        let owned = spec.argv().iter().any(|a| a == "--selector");
+        CommandOutput::ok(if owned {
+            "[]"
+        } else {
+            r#"[{"name":"ferrum-edge"}]"#
+        })
+    });
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json_for("shop", "staging", "eu-west"),
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 4, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(
+        action(&doc, "helm release ferrum-edge")["status"],
+        "skipped"
+    );
+    let infra = action(&doc, "infrastructure (aws): not destroyed");
+    assert_eq!(infra["status"], "failed", "{doc:#}");
+    let why = infra["detail"].as_str().unwrap();
+    assert!(
+        why.contains("BST-5309") && why.contains("helm release ferrum-edge"),
+        "{why}"
+    );
+    assert!(
+        fake.calls().iter().all(|c| c.program != "tofu"),
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(find(&fake.calls(), &["helm", "uninstall"]).is_empty());
+    let history = std::fs::read_to_string(f.state().join("history/shop/staging.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(last["status"], "partial", "{last:#}");
+    assert_eq!(last["steps"][0]["id"], "eu-west/infra-destroy");
+    assert_eq!(last["steps"][0]["status"], "skipped");
+
+    // The release was removed by its owner: the infrastructure goes.
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "list"], |_| CommandOutput::ok("[]"));
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json_for("shop", "staging", "eu-west"),
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
 /// A fresh state directory (the cloud-qualification teardown dispatch on a new runner, tearing
 /// down what another runner provisioned) destroys managed infrastructure in a remote state: the
 /// destroy plan's owner check is the safeguard. Local state, which nothing can check, still
@@ -3971,6 +4079,66 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
             .objects
             .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
     );
+
+    // Who wrote the Secret cannot be read (RBAC, a transient API error): the Certificate is
+    // kept as well, so a later destroy can still read, label and remove both.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    fake.fail(
+        &[
+            "kubectl",
+            "get",
+            "secret",
+            "ferrum-edge-admin-tls",
+            ferrum_bastion::exec::PRODUCED_SECRET_FIELDS,
+        ],
+        1,
+        "Error from server (Forbidden): secrets \"ferrum-edge-admin-tls\" is forbidden",
+    );
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 4, "{doc:#}");
+    assert_eq!(
+        action(
+            &doc,
+            "Secret ferrum/ferrum-edge-admin-tls (origin): Certificate ferrum/ferrum-edge-admin-tls left in place"
+        )["status"],
+        "failed"
+    );
+    let calls = fake.calls();
+    assert!(find(&calls, &["delete", "certificate.cert-manager.io"]).is_empty());
+    assert!(find(&calls, &["kubectl", "label"]).is_empty());
+    assert!(find(&calls, &["delete", "secret", "ferrum-edge-admin-tls"]).is_empty());
+    // The ExternalSecret, whose Secret's origin was read, is still removed.
+    assert_eq!(
+        find(
+            &calls,
+            &[
+                "delete",
+                "externalsecret.external-secrets.io",
+                "ferrum-edge-db"
+            ]
+        )
+        .len(),
+        1
+    );
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    {
+        let c = cluster.lock().unwrap();
+        for kind in ["certificate", "secret"] {
+            assert!(
+                !c.objects
+                    .contains_key(&(kind.into(), "ferrum-edge-admin-tls".into())),
+                "{kind}: {doc:#}"
+            );
+        }
+    }
 
     // Someone else's Certificate of the same name: left in place with its Secret; the namespace
     // is kept. The ExternalSecret is still removed.

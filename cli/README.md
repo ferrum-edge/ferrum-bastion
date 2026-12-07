@@ -69,6 +69,10 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
 - **compose**: writes the 0600 env files in `<state>/secrets/<stack>/<env>/`, then
   `docker compose --project-name <stack>_<env> --project-directory <dir> --env-file <dir>/bastion.env up -d --wait --remove-orphans --wait-timeout <timeout>`;
   verify reads `compose ps` health. HTTP/3 selects `COMPOSE_FILE=compose.yaml:compose.http3.yaml`.
+  Only `bastion.env` configures Compose: no `COMPOSE_*` variable of Bastion's own environment
+  (`COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PATH_SEPARATOR`, ...) reaches `docker compose`,
+  because Compose ranks them above the env file and would load another model than the one the
+  ownership check read (see Safety rules).
 - **kubernetes**: every `kubectl`/`helm` call names `--context`/`--kube-context`. First a
   read-only ownership preflight (step `preflight`): the namespace (when Bastion creates it), every
   Helm release of the target, every Secret Bastion manages, the Edge resources ConfigMap, and the
@@ -263,7 +267,10 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`),
   `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
   fails or cannot be parsed (BST-6013). Deploy runs the same check right before
-  `docker compose up` (refused with BST-5307, exit 5).
+  `docker compose up` (refused with BST-5307, exit 5). The check reads the Compose files that
+  `COMPOSE_FILE` in `bastion.env` names, and Compose loads the same ones: Bastion passes no
+  `COMPOSE_*` variable of its own environment to the tools it runs (an exported `COMPOSE_FILE`
+  would take precedence over the env file and select files the check never read).
 - Managed infrastructure (`infrastructure.ownership: managed`) is not gated per database:
   `tofu plan -destroy` and `apply` remove the target's whole blueprint, including any database,
   disks and load balancer, and there is no variant that keeps data. So when a selected target has
@@ -333,8 +340,11 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   ownership labels to that Secret (`kubectl label secret <name> <labels> --resource-version <rv>`,
   at the version it just read, never overwriting another value; this needs `patch` on Secrets).
   A retry after a failed Secret delete then still removes it. If the labels cannot be added, the
-  Certificate is not deleted either.
-- `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
+  Certificate is not deleted either; nor is an ExternalSecret or Certificate whose Secret cannot
+  be read (`failed`), so a later destroy can still read, label and remove both.
+- `--delete-data` deletes a namespace Bastion created (by name, labels checked), and only while
+  the stack has `kubernetes.createNamespace` (the default; with `false`, destroy never deletes
+  the namespace, even one an earlier deployment created, and reports it `skipped`), only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
   fresh listing finds no object without this stack environment's ownership labels. The listing
   covers every namespaced resource type the API server can list
@@ -349,12 +359,16 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
   fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
   empty). The Lease is renewed before that listing, so `kubectl delete namespace` is the next
-  call after the listing that found the namespace clean. Kubernetes cannot keep other writers
-  out of a namespace, so an object that another tool or person creates in the namespace in that
-  short window (one API round trip) is deleted with it, and once the delete is issued nothing can
-  undo it. This affects only `destroy --delete-data` and only a namespace Bastion created
-  (`createNamespace`, labels checked): keep other tools' objects out of that namespace, or set
-  `kubernetes.createNamespace: false` so Bastion never deletes the namespace.
+  call after the listing that found the namespace clean. That listing is not one snapshot:
+  `kubectl get` lists each resource type with its own API request, one after another, and
+  Kubernetes cannot keep other writers out of a namespace. So an object that another tool or
+  person creates in the namespace from the start of the final listing to the delete (in a type
+  already listed: the whole listing, dozens of requests on a cluster with many custom resource
+  types, not one round trip) is deleted with it, and once the delete is issued nothing can undo
+  it. This affects only `destroy --delete-data`, and only a namespace Bastion created
+  (labels checked) while the stack has `createNamespace`: stop every other writer to that
+  namespace for the whole destroy, or set `kubernetes.createNamespace: false` so Bastion never
+  deletes the namespace.
 - Infrastructure destroy of a target whose provision succeeded according to the history, and
   that no later destroy undid, reports `failed` instead of "destroying" nothing:
   - with local state (no remote `infrastructure.backend`) whose state file is missing (BST-6301:
@@ -366,7 +380,17 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   destroy. A target whose application teardown failed (a failed `helm uninstall`, Ansible
   removal or `docker compose down`, or a removal not attempted because ownership could not be
   read) keeps its infrastructure: its workloads may still run on it, so the infrastructure
-  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. A
+  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. So
+  does a target whose teardown left an application object in place although it is still there
+  (a Helm release, Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without
+  this stack environment's ownership labels, or one whose ownership or Secret origin could not be
+  read): it may still run on, or use, that infrastructure (a release of Bastion's name on the
+  blueprint's database, for example), so the infrastructure destroy is `failed` (BST-5309,
+  naming what was left) and nothing of it is planned or applied. (Compose and Ansible removals
+  leave nothing in place without failing: `down` is refused for a project holding foreign
+  objects, BST-5307, and the remove playbook fails on a host that is not this stack
+  environment's.) Data kept on purpose is not in question, since infrastructure destroy needs
+  `--delete-data`. A
   destroy undoes a provision when it succeeded for the target, or when the target's
   infrastructure destroy succeeded within a partial or failed destroy: each destroy records
   `<target>/infra-destroy` in the history.
@@ -436,6 +460,7 @@ Rules worth knowing:
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
 | BST-5308 | the Kubernetes Lease `bastion.<stack>.<env>` exists without this stack environment's ownership labels; it is never taken over, expired or not and with `--force-unlock`, renewed or deleted |
+| BST-5309 | destroy: the application teardown of a target with managed infrastructure left an object in place although it is still there (not created by Bastion for this stack environment, or its ownership or Secret origin unreadable); it may still run on, or use, that infrastructure, so the infrastructure is not destroyed (the target's destroy is `failed`) |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |

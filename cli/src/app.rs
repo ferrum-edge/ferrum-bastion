@@ -2172,6 +2172,11 @@ struct Actions<'a> {
     /// Outcome of each target's infrastructure destroy (`<target>/infra-destroy` in the
     /// history, which [`state::infra_applied`] reads).
     infra: Vec<(String, StepStatus)>,
+    /// What the application teardown of each target left in place although it is still there
+    /// (not Bastion's, or its ownership or origin unreadable): (target, what). Deleting the
+    /// namespace would delete it, and it may still run on, or use, the target's managed
+    /// infrastructure.
+    kept: Vec<(String, String)>,
 }
 
 impl Actions<'_> {
@@ -2189,6 +2194,20 @@ impl Actions<'_> {
         self.list.push(
             json!({"target": target, "action": action, "status": "skipped", "detail": detail}),
         );
+    }
+
+    /// Record `what` as left in place by the application teardown of `target`.
+    fn keep(&mut self, target: &str, what: String) {
+        self.kept.push((target.to_string(), what));
+    }
+
+    /// What the application teardown of `target` left in place ([`Actions::keep`]).
+    fn kept(&self, target: &str) -> Vec<String> {
+        self.kept
+            .iter()
+            .filter(|(t, _)| t == target)
+            .map(|(_, w)| w.clone())
+            .collect()
     }
 
     /// How many actions of `target` failed so far.
@@ -2228,6 +2247,7 @@ pub fn destroy_targets(
         ex,
         list: Vec::new(),
         infra: Vec::new(),
+        kept: Vec::new(),
     };
     for tc in tcs.iter().rev() {
         let t = &tc.target;
@@ -2283,18 +2303,40 @@ pub fn destroy_targets(
             }
         }
         if let Some(infra) = t.managed_infra() {
-            // Workloads that may still run (an uninstall or removal that failed) keep the
-            // infrastructure they run on: destroying it under them would strand their data
-            // and leave their teardown impossible.
+            // Workloads that may still run keep the infrastructure they run on: destroying it
+            // under them would strand their data and leave their teardown impossible. That is
+            // an uninstall or removal that failed, and anything the teardown left in place
+            // although it is still there (a release without this stack environment's labels,
+            // for example). Data kept on purpose is not in question: infrastructure destroy
+            // needs --delete-data.
+            let left = a.kept(&t.name);
+            let not_destroyed = format!("infrastructure ({}): not destroyed", infra.provider);
             if a.failed(&t.name) > failed_before {
                 a.infra.push((t.name.clone(), StepStatus::Skipped));
                 a.skip(
                     &t.name,
-                    format!("infrastructure ({}): not destroyed", infra.provider),
+                    not_destroyed,
                     format!(
                         "the application teardown of {} failed, so its workloads may still run on it; fix the cause and run destroy again",
                         t.name
                     ),
+                );
+            } else if !left.is_empty() {
+                a.infra.push((t.name.clone(), StepStatus::Skipped));
+                a.act(
+                    &t.name,
+                    not_destroyed,
+                    Err(BastionError::policy(
+                        "BST-5309",
+                        format!(
+                            "the application teardown of {} left {} in place, which may still run on, or use, its managed infrastructure: the infrastructure was not destroyed",
+                            t.name,
+                            first_of(&left, 5)
+                        ),
+                    )
+                    .with_hint(
+                        "check what was left in place: remove it yourself, or move it off this infrastructure, once nothing needs it; then run destroy again",
+                    )),
                 );
             } else {
                 destroy_infrastructure(&mut a, tc, infra);
@@ -2412,7 +2454,11 @@ struct K8sRemovals {
     releases: Vec<(String, bool)>,
     secrets: Vec<String>,
     config_map: bool,
+    /// The current stack has `kubernetes.createNamespace` (only then may destroy delete the
+    /// namespace: `false` is the operator's opt-out, whatever an earlier deployment did).
     create_namespace: bool,
+    /// A recorded deployment created the namespace (reported when the opt-out keeps it).
+    namespace_recorded: bool,
     /// Recorded objects of `manifests/`, added to those of the render.
     objects: Vec<exec::RenderedObject>,
 }
@@ -2429,6 +2475,7 @@ impl K8sRemovals {
             secrets: exec::managed_secret_names(l),
             config_map: l.config_file.is_some(),
             create_namespace: l.create_namespace,
+            namespace_recorded: false,
             objects: Vec::new(),
         };
         let Some(rec) = rec else {
@@ -2445,7 +2492,7 @@ impl K8sRemovals {
             }
         }
         rm.config_map |= rec.config_map;
-        rm.create_namespace |= rec.namespace_created;
+        rm.namespace_recorded = rec.namespace_created;
         rm.objects = rec
             .manifest_objects
             .iter()
@@ -2557,9 +2604,8 @@ fn destroy_kubernetes_locked(
 ) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();
-    // Objects this destroy left in place (not Bastion's, or ownership unreadable): deleting the
-    // namespace would delete them.
-    let mut kept: Vec<String> = Vec::new();
+    // Objects this destroy leaves in place (not Bastion's, or ownership unreadable) go to
+    // `a.keep`: deleting the namespace would delete them.
     let rel_names: Vec<&str> = rm.releases.iter().map(|(n, _)| n.as_str()).collect();
     if !rel_names.is_empty() {
         let filter = exec::exact_filter(&rel_names);
@@ -2616,7 +2662,7 @@ fn destroy_kubernetes_locked(
                         tc.owner_selector
                     ),
                 );
-                kept.push(format!("helm release {release}"));
+                a.keep(name, format!("helm release {release}"));
             }
         }
         // PersistentVolumeClaims of the data-bearing releases, selected by this stack
@@ -2644,7 +2690,7 @@ fn destroy_kubernetes_locked(
             );
         }
     }
-    if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects, &mut kept) {
+    if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects) {
         return false;
     }
     let mut objects: Vec<(&str, String)> =
@@ -2668,11 +2714,11 @@ fn destroy_kubernetes_locked(
                         "not created by Bastion for this stack environment ({d}): left in place"
                     ),
                 );
-                kept.push(format!("{kind} {obj}"));
+                a.keep(name, format!("{kind} {obj}"));
             }
             Err(e) => {
                 a.act(name, format!("{kind} {obj} (ownership)"), Err(e));
-                kept.push(format!("{kind} {obj} (ownership unreadable)"));
+                a.keep(name, format!("{kind} {obj} (ownership unreadable)"));
             }
         }
     }
@@ -2685,7 +2731,15 @@ fn destroy_kubernetes_locked(
         a.run(name, &tc.kubectl(&args));
     }
     if delete_data && rm.create_namespace {
+        let kept = a.kept(name);
         return destroy_namespace(a, tc, &l.namespace, &kept);
+    }
+    if delete_data && rm.namespace_recorded {
+        a.skip(
+            name,
+            format!("namespace {}", l.namespace),
+            "left in place: kubernetes.createNamespace is false, so Bastion never deletes it, although a deployment of this stack environment created it; delete it yourself once nothing else uses it".into(),
+        );
     }
     false
 }
@@ -2699,15 +2753,15 @@ fn destroy_kubernetes_locked(
 /// Certificate is deleted, the Secret cert-manager issued for it gets this stack environment's
 /// ownership labels ([`exec::Executor::claim_secret`], at the resourceVersion of that read):
 /// once the Certificate is gone nothing else shows who the Secret belongs to, so a retry after
-/// a failed Secret delete still removes it. When the labels cannot be added, the Certificate is
-/// not deleted. Anything else is reported `skipped` and added to `kept`. Returns false when the
-/// Lease was lost.
+/// a failed Secret delete still removes it. When the labels cannot be added, or who wrote the
+/// Secret cannot be read, the object is not deleted (a later destroy reads, labels and removes
+/// both). Anything else is reported `skipped` and recorded with [`Actions::keep`]. Returns false
+/// when the Lease was lost.
 fn destroy_rendered_objects(
     a: &mut Actions,
     tc: &TargetCtx,
     ns: &str,
     recorded: &[exec::RenderedObject],
-    kept: &mut Vec<String>,
 ) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();
@@ -2733,7 +2787,7 @@ fn destroy_rendered_objects(
                     .into(),
                 Err(e),
             );
-            kept.push("the objects of manifests/ (unreadable)".into());
+            a.keep(name, "the objects of manifests/ (unreadable)".into());
             return true;
         }
     };
@@ -2743,7 +2797,7 @@ fn destroy_rendered_objects(
             Ok(x) => x,
             Err(e) => {
                 a.act(name, format!("{what} (ownership)"), Err(e));
-                kept.push(format!("{what} (ownership unreadable)"));
+                a.keep(name, format!("{what} (ownership unreadable)"));
                 continue;
             }
         };
@@ -2753,19 +2807,29 @@ fn destroy_rendered_objects(
                 what.clone(),
                 format!("not created by Bastion for this stack environment ({d}): left in place"),
             );
-            kept.push(what);
+            a.keep(name, what);
             continue;
         }
         let ours = owner == exec::LiveOwner::Ours;
-        // Who wrote its Secret, read while the object still exists.
+        // Who wrote its Secret, read while the object still exists. When that read fails, the
+        // object stays too: once it is gone, nothing may show who wrote the Secret, so a later
+        // destroy could no longer remove it.
         let origin = match &o.produces {
             None => None,
             Some(s) => match ex.secret_origin(tc, s) {
                 Ok(x) => Some((s.as_str(), x)),
                 Err(e) => {
-                    a.act(name, format!("Secret {ns}/{s} (origin)"), Err(e));
-                    kept.push(format!("secret {s} (origin unreadable)"));
-                    None
+                    let action = if ours {
+                        format!("Secret {ns}/{s} (origin): {what} left in place")
+                    } else {
+                        format!("Secret {ns}/{s} (origin)")
+                    };
+                    a.act(name, action, Err(e));
+                    a.keep(name, format!("secret {s} (origin unreadable)"));
+                    if ours {
+                        a.keep(name, what);
+                    }
+                    continue;
                 }
             },
         };
@@ -2815,7 +2879,7 @@ fn destroy_rendered_objects(
                         format!("neither created by Bastion for this stack environment nor written for {what}: left in place")
                     },
                 );
-                kept.push(format!("secret {secret}"));
+                a.keep(name, format!("secret {secret}"));
                 false
             }
         };
@@ -2842,14 +2906,15 @@ fn first_of(items: &[String], n: usize) -> String {
     s
 }
 
-/// Delete the namespace Bastion created (`destroy --delete-data`), only when it carries this
-/// stack environment's ownership labels, this destroy left nothing of another owner in it
-/// (`kept`), and a fresh listing finds no object without those labels; a listing that fails or
-/// cannot be parsed keeps it (fail closed). The Lease is renewed before that listing, so the
-/// DELETE is the next call after the listing that found the namespace clean. Kubernetes cannot
-/// fence other writers out of a namespace, so an object another writer creates in that one
-/// round trip is deleted with it (documented in the threat model). Returns whether it was
-/// deleted.
+/// Delete the namespace Bastion created (`destroy --delete-data`, and only while the stack has
+/// `kubernetes.createNamespace`), only when it carries this stack environment's ownership
+/// labels, this destroy left nothing of another owner in it (`kept`), and a fresh listing finds
+/// no object without those labels; a listing that fails or cannot be parsed keeps it (fail
+/// closed). The Lease is renewed before that listing, so the DELETE is the next call after the
+/// listing that found the namespace clean. That listing is one API list per resource type, one
+/// after another, and Kubernetes cannot fence other writers out of a namespace: an object
+/// another writer creates from the start of the listing to the DELETE (in a type already
+/// listed) is deleted with it (documented in the threat model). Returns whether it was deleted.
 fn destroy_namespace(a: &mut Actions, tc: &TargetCtx, ns: &str, kept: &[String]) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();

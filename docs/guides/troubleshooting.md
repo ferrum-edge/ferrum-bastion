@@ -395,6 +395,10 @@ a project started by hand, uses the same name (an explicit `compose.projectName`
 project is, remove it yourself (`docker compose --project-name <project> down`). Deploy refuses
 with exit 5; destroy removes nothing for that target and reports it `failed`.
 
+`COMPOSE_FILE`, `COMPOSE_PROFILES` and other `COMPOSE_*` variables exported in your shell or CI
+job do not reach `docker compose` when Bastion runs it: the rendered `bastion.env` alone selects
+the Compose files and profiles, so that the check above and Compose read the same model.
+
 ## Destroy
 
 ### `<target> has managed infrastructure: ... destroy needs --delete-data` (BST-5203, exit 5)
@@ -410,6 +414,18 @@ balancer it created go with it. There is no variant that keeps the data, so `des
 before it asks for confirmation or removes anything, in any environment. Pass `--delete-data` to
 destroy the blueprint, or `--target <name>` to destroy only targets without managed
 infrastructure. Infrastructure with `ownership: existing` is never touched.
+
+### `infrastructure (<provider>): not destroyed` (BST-5309, exit 4)
+
+The target's application teardown left something in place although it is still there: a Helm
+release, Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without this stack
+environment's ownership labels (reported `skipped`), or one whose ownership or Secret origin could
+not be read (reported `failed`). The message names them. Such a workload may still run on, or
+use, the target's managed infrastructure (a release of Bastion's name connected to the
+blueprint's database, for example), so `destroy` neither plans nor applies the infrastructure
+destroy, and the run is `partial`. Check what was left: remove it yourself, or move it off this
+infrastructure, once nothing needs it; for an unreadable one, fix the permission or API error.
+Then run destroy again.
 
 ### `the selected state belongs to another stack, environment or target` (BST-5204) or `the owner of the selected state cannot be established` (BST-5205)
 
@@ -521,6 +537,18 @@ removed. Common causes:
 Objects whose owner was just deleted (ReplicaSets, Pods, ControllerRevisions, EndpointSlices and
 Endpoints of Bastion's own workloads) are left to the garbage collector for up to 30 seconds; if
 one is still there after that, it is named and the namespace is kept. Run destroy again.
+
+That listing is one API request per resource type, so an object another writer creates during it
+(in a type already listed) or before the delete is deleted with the namespace. Stop every other
+writer to the namespace for the whole `destroy --delete-data`, or set
+`kubernetes.createNamespace: false` to keep the namespace.
+
+### `namespace <ns>: left in place: kubernetes.createNamespace is false`
+
+A deployment of this stack environment created the namespace, but the stack now sets
+`kubernetes.createNamespace: false`, so `destroy --delete-data` removed Bastion's objects in it
+and left the namespace. Delete it yourself once nothing else uses it, or set `createNamespace`
+back to `true` (the default) and destroy again.
 
 ## Protected environments (exit 5)
 

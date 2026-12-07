@@ -26,7 +26,9 @@ sends no telemetry, so that machine is the only place it acts from.
   templates under `pipelines/` run `plan` without cloud identity and never echo credentials; give the
   deploying job a protected CI environment with required reviewers.
 - Bastion passes only an allow-listed environment to the tools it runs (`PATH`, `HOME`, proxy and
-  certificate variables, `KUBECONFIG` and a few others) plus what a step needs. Secrets reach tools
+  certificate variables, `KUBECONFIG` and a few others) plus what a step needs. No `COMPOSE_*`
+  variable is passed: Compose is configured by the rendered `bastion.env` alone, the model the
+  Compose ownership check reads. Secrets reach tools
   through that environment or standard input, never through arguments. The GitHub Actions OIDC
   request variables (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) reach only
   the OpenTofu commands of Azure managed infrastructure that uses OIDC (`ARM_USE_OIDC` or the
