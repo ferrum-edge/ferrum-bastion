@@ -52,7 +52,7 @@ cli-test: ## cargo fmt, clippy (deny warnings), test and deny for cli/
 	@if $(call have,cargo-deny); then $(CARGO) deny --manifest-path $(CLI_MANIFEST) check; fi
 
 .PHONY: lint
-lint: lint-yaml lint-shell lint-helm lint-kubernetes lint-ansible lint-terraform ## All linters
+lint: lint-yaml lint-shell lint-actions lint-helm lint-kubernetes lint-ansible lint-terraform ## All linters
 
 .PHONY: lint-yaml
 lint-yaml:
@@ -61,6 +61,10 @@ lint-yaml:
 .PHONY: lint-shell
 lint-shell:
 	@if $(call have,shellcheck) && [ -n "$(SHELL_SCRIPTS)" ]; then shellcheck -x $(SHELL_SCRIPTS); fi
+
+.PHONY: lint-actions
+lint-actions: ## actionlint over .github/workflows and the reusable pipeline template (when installed)
+	@if $(call have,actionlint); then actionlint .github/workflows/*.yml pipelines/github-actions/bastion-reusable.yml; fi
 
 .PHONY: lint-helm
 lint-helm:
