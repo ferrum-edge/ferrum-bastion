@@ -356,6 +356,294 @@ fn manifest(ctx: &Context, t: &Target, files: &[RenderedFile]) -> Value {
     })
 }
 
+/// Which parts of a target render to write into a deployed directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderScope {
+    /// Application and managed infrastructure (full render: `render`, `apply`, `plan`).
+    Full,
+    /// Application files only (`deploy`), preserving any rendered `infrastructure/` subtree.
+    App,
+    /// Managed infrastructure files only (`provision`), preserving any rendered application
+    /// files (such as a VM target's deployed `inventory.yml`).
+    Infra,
+}
+
+/// Render only the files belonging to `scope` (without `bastion.render.json`), for digesting
+/// or scoped writes.
+pub fn render_target_scoped_files(
+    ctx: &Context,
+    t: &Target,
+    scope: RenderScope,
+) -> Result<(Vec<RenderedFile>, Vec<Diagnostic>)> {
+    let mut files = Vec::new();
+    let mut diags = Vec::new();
+    match scope {
+        RenderScope::Full => {
+            let tr = render_target(ctx, t)?;
+            return Ok((
+                tr.files
+                    .into_iter()
+                    .filter(|f| f.path != MANIFEST_FILE)
+                    .collect(),
+                tr.diagnostics,
+            ));
+        }
+        RenderScope::App => {
+            let (f, d, readme) = match t.kind {
+                TargetType::Compose => compose::render(ctx, t)?,
+                TargetType::Kubernetes => kubernetes::render(ctx, t)?,
+                TargetType::Vm => vm::render(ctx, t)?,
+            };
+            files.extend(f);
+            diags.extend(d);
+            files.push(RenderedFile::generated("README.md", readme));
+        }
+        RenderScope::Infra => {
+            if let Some(infra) = t.managed_infra() {
+                let (f, d, section) = infra::render(ctx, t, infra)?;
+                files.extend(f);
+                diags.extend(d);
+                files.push(RenderedFile::generated(
+                    "README.md",
+                    format!(
+                        "# {}/{}/{} (infrastructure)\n\n{section}",
+                        ctx.stack(),
+                        ctx.env(),
+                        t.name
+                    ),
+                ));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut unique: Vec<Diagnostic> = Vec::with_capacity(diags.len());
+    for d in diags {
+        if !unique.contains(&d) {
+            unique.push(d);
+        }
+    }
+    Ok((files, unique))
+}
+
+/// Whether a deployed render directory holds an application render (as opposed to an
+/// infrastructure-only render written by `provision`). Legacy renders without a `scope` field
+/// are treated as holding an application render.
+pub fn has_application_render(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST_FILE)) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    v.get("scope").and_then(Value::as_str) != Some("infrastructure")
+}
+
+/// Whether a deployed render directory holds rendered `infrastructure/` files.
+pub fn has_infra_render(dir: &Path) -> bool {
+    if let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST_FILE))
+        && let Ok(v) = serde_json::from_str::<Value>(&text)
+        && let Some(files) = v.get("files").and_then(Value::as_object)
+    {
+        return files.keys().any(|k| k.starts_with("infrastructure/"));
+    }
+    dir.join("infrastructure").is_dir()
+}
+
+/// Write only the files of `scope` into `dir`, preserving the other scope's files and manifest
+/// entries when `dir` already holds a Bastion render. A non-empty directory without
+/// `bastion.render.json` is never touched (BST-4101).
+pub fn write_target_scoped(
+    dir: &Path,
+    ctx: &Context,
+    t: &Target,
+    scope: RenderScope,
+) -> Result<Vec<Diagnostic>> {
+    if scope == RenderScope::Full || (scope == RenderScope::App && t.managed_infra().is_none()) {
+        let tr = render_target(ctx, t)?;
+        write_target_dir(dir, &tr)?;
+        return Ok(tr.diagnostics);
+    }
+    if scope == RenderScope::Infra && t.managed_infra().is_none() {
+        return Ok(Vec::new());
+    }
+    let old_manifest: Option<Value> = if dir.exists() {
+        let non_empty = std::fs::read_dir(dir)
+            .map_err(|e| BastionError::io(dir.display(), e))?
+            .next()
+            .is_some();
+        match std::fs::read_to_string(dir.join(MANIFEST_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|v| v.get("files").and_then(Value::as_object).is_some())
+        {
+            Some(v) => Some(v),
+            None if non_empty => {
+                return Err(BastionError::usage(
+                    "BST-4101",
+                    format!(
+                        "{} exists and is not a Bastion render (no {MANIFEST_FILE}); refusing to overwrite it",
+                        dir.display()
+                    ),
+                ));
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let (mut files, diags) = render_target_scoped_files(ctx, t, scope)?;
+    let has_prev_app = old_manifest
+        .as_ref()
+        .is_some_and(|v| v.get("scope").and_then(Value::as_str) != Some("infrastructure"));
+    // When `provision` updates infrastructure beside an existing application render, keep the
+    // application render's README.md intact as well as its other files.
+    if scope == RenderScope::Infra && has_prev_app {
+        files.retain(|f| f.path != "README.md");
+    }
+
+    let is_infra_path = |p: &str| p.starts_with("infrastructure/");
+    if let Some(old) = &old_manifest
+        && let Some(old_files) = old.get("files").and_then(Value::as_object)
+    {
+        for f in old_files.keys() {
+            let remove = match scope {
+                RenderScope::Infra => is_infra_path(f) || (!has_prev_app && f == "README.md"),
+                RenderScope::App => !is_infra_path(f),
+                RenderScope::Full => true,
+            };
+            if remove && safe_rel(f) {
+                let p = dir.join(f);
+                if p.is_file() {
+                    std::fs::remove_file(&p).map_err(|e| BastionError::io(p.display(), e))?;
+                }
+            }
+        }
+        remove_empty_dirs(dir);
+    }
+
+    create_dir_mode(dir, 0o755)?;
+    for f in &files {
+        if !safe_rel(&f.path) {
+            return Err(BastionError::failure(
+                "BST-4102",
+                format!("refusing to write outside the render directory: {}", f.path),
+            ));
+        }
+        let p = dir.join(&f.path);
+        write_atomic(
+            &p,
+            &f.contents,
+            Some(if f.executable { 0o755 } else { 0o644 }),
+        )?;
+    }
+
+    let mut sums = Map::new();
+    let mut generated: Vec<String> = Vec::new();
+    if let Some(old) = &old_manifest {
+        if let Some(old_files) = old.get("files").and_then(Value::as_object) {
+            for (k, v) in old_files {
+                let keep = match scope {
+                    RenderScope::Infra => !is_infra_path(k) && (has_prev_app || k != "README.md"),
+                    RenderScope::App => is_infra_path(k),
+                    RenderScope::Full => false,
+                };
+                if keep {
+                    sums.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(old_gen) = old.get("generated").and_then(Value::as_array) {
+            for g in old_gen.iter().filter_map(Value::as_str) {
+                let keep = match scope {
+                    RenderScope::Infra => !is_infra_path(g) && (has_prev_app || g != "README.md"),
+                    RenderScope::App => is_infra_path(g),
+                    RenderScope::Full => false,
+                };
+                if keep {
+                    generated.push(g.to_string());
+                }
+            }
+        }
+    }
+    for f in &files {
+        sums.insert(
+            f.path.clone(),
+            json!(format!("sha256:{}", sha256_hex(&f.contents))),
+        );
+        if f.generated && !generated.contains(&f.path) {
+            generated.push(f.path.clone());
+        }
+    }
+    generated.sort();
+
+    let current_id = identity(ctx.eff, t);
+    let old_id = old_manifest
+        .as_ref()
+        .and_then(|v| v.get("identity"))
+        .filter(|i| i.is_object());
+    let mut merged_id = Map::new();
+    match scope {
+        RenderScope::Infra => {
+            if has_prev_app && let Some(obj) = old_id.and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if k != "infrastructure" {
+                        merged_id.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(i) = current_id.get("infrastructure") {
+                merged_id.insert("infrastructure".into(), i.clone());
+            }
+        }
+        RenderScope::App => {
+            if let Some(obj) = current_id.as_object() {
+                for (k, v) in obj {
+                    if k != "infrastructure" {
+                        merged_id.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(i) = old_id.and_then(|o| o.get("infrastructure")) {
+                merged_id.insert("infrastructure".into(), i.clone());
+            }
+        }
+        RenderScope::Full => {}
+    }
+
+    let has_infra_files = sums.keys().any(|k| is_infra_path(k));
+    let mut mf = json!({
+        "apiVersion": API_VERSION,
+        "kind": "RenderManifest",
+        "stack": ctx.stack(),
+        "environment": ctx.env(),
+        "target": t.name,
+        "targetType": t.kind.as_str(),
+        "suite": ctx.eff.suite,
+        "profile": ctx.eff.profile,
+        "lockDigest": ctx.lock.digest(),
+        "identity": Value::Object(merged_id),
+        "generator": {"name": "ferrum-bastion", "version": BASTION_VERSION},
+        "generated": generated,
+        "files": Value::Object(sums),
+    });
+    match (scope, has_prev_app, has_infra_files) {
+        (RenderScope::Infra, false, _) => {
+            mf["scope"] = json!("infrastructure");
+        }
+        (RenderScope::App, _, false) => {
+            mf["scope"] = json!("application");
+        }
+        _ => {}
+    }
+    write_atomic(
+        &dir.join(MANIFEST_FILE),
+        pretty_json(&mf).as_bytes(),
+        Some(0o644),
+    )?;
+    Ok(diags)
+}
+
 /// Directory of one target below an output root.
 pub fn target_dir(out: &Path, stack: &str, env: &str, target: &str) -> PathBuf {
     out.join(stack).join(env).join(target)

@@ -88,6 +88,33 @@ impl Fixture {
         (code, v)
     }
 
+    /// Run interactively (without `--non-interactive`) with a custom prompt callback and `-o json`.
+    pub fn json_interactive(
+        &self,
+        runner: &FakeRunner,
+        rest: &[&str],
+        prompt: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> (u8, Value) {
+        let mut args = vec![
+            "ferrum-bastion".to_string(),
+            "--stack".into(),
+            self.stack().display().to_string(),
+            "--state-dir".into(),
+            self.state().display().to_string(),
+        ];
+        args.extend(rest.iter().map(|s| s.to_string()));
+        args.extend(["-o".into(), "json".into()]);
+        let cli = Cli::try_parse_from(&args).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = app::run(&cli, runner, &mut out, &mut err, true, prompt);
+        let out = String::from_utf8(out).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        let v: Value = serde_json::from_str(&out)
+            .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {out}\nstderr: {err}"));
+        (code, v)
+    }
+
     pub fn lock(&self) {
         let (code, out, err) = self.run(&FakeRunner::new(), &["lock"]);
         assert_eq!(code, 0, "lock failed: {out}{err}");

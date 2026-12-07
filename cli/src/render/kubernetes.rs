@@ -14,7 +14,7 @@ use crate::secretplan::{
 };
 use crate::util::{deep_merge, parse_yaml, sha256_hex};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The upstream gateway chart's name; its vendored copy for the pinned Edge version is
 /// `products.edge.charts.ferrum-gateway.vendoredPath` in the lock (ADR-0007, ADR-0012).
@@ -1410,4 +1410,229 @@ fn readme(ctx: &Context, t: &Target, lay: &Layout) -> String {
     }
     r.push_str("```\n");
     r
+}
+
+/// Read what a preserved Kubernetes render directory installs: releases from `values/*.yaml`,
+/// Bastion-managed Secrets from `README.md`'s `## Secrets` table (falling back to well-known
+/// Bastion Secret names in `values/*.yaml`), the Edge resources ConfigMap, `manifests/namespace.yaml`,
+/// and ExternalSecrets/Certificates from `manifests/*.yaml`. Used so legacy state directories
+/// written before per-attempt deployment records still remove and record everything the deployed
+/// render installed when the stack layout changed afterwards.
+pub fn deployed_inventory(
+    dir: &Path,
+    namespace: &str,
+) -> Result<Option<crate::state::KubernetesRecord>> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let values_dir = dir.join("values");
+    let manifests_dir = dir.join("manifests");
+    if !values_dir.is_dir() && !manifests_dir.is_dir() {
+        return Ok(None);
+    }
+    let mut release_names: Vec<String> = Vec::new();
+    let mut config_map = false;
+    let mut values_secrets: Vec<String> = Vec::new();
+    if values_dir.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&values_dir)
+            .map_err(|e| BastionError::io(values_dir.display(), e))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("yaml"))
+            .collect();
+        entries.sort();
+        for p in entries {
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            release_names.push(stem.to_string());
+            let text = std::fs::read_to_string(&p).map_err(|e| BastionError::io(p.display(), e))?;
+            if let Ok(doc) = parse_yaml(&text, &p.display().to_string()) {
+                if doc
+                    .get("file")
+                    .and_then(|f| f.get("existingConfigMap"))
+                    .and_then(Value::as_str)
+                    == Some(CONFIG_MAP)
+                {
+                    config_map = true;
+                }
+                collect_value_secrets(&doc, &mut values_secrets);
+            }
+        }
+    }
+    let order = |name: &str| match name {
+        POSTGRES_RELEASE => 0,
+        "ferrum-edge" | "ferrum-cp" => 1,
+        "ferrum-dp" => 2,
+        "ferrum-foundry" => 3,
+        "ferrum-nexus" => 4,
+        _ => 5,
+    };
+    let product = |name: &str| match name {
+        POSTGRES_RELEASE => "postgres",
+        "ferrum-foundry" => "foundry",
+        "ferrum-nexus" => "nexus",
+        _ => "edge",
+    };
+    release_names.sort_by(|a, b| order(a).cmp(&order(b)).then_with(|| a.cmp(b)));
+    let helm_releases: Vec<crate::state::RecordedRelease> = release_names
+        .iter()
+        .map(|name| crate::state::RecordedRelease {
+            name: name.clone(),
+            product: product(name).to_string(),
+        })
+        .collect();
+
+    let namespace_created = manifests_dir.join("namespace.yaml").is_file();
+    let mut manifest_objects = Vec::new();
+    if manifests_dir.is_dir() {
+        let mut files: Vec<String> = std::fs::read_dir(&manifests_dir)
+            .map_err(|e| BastionError::io(manifests_dir.display(), e))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".yaml") && n != "namespace.yaml")
+            .collect();
+        files.sort();
+        for name in files {
+            let rel = format!("manifests/{name}");
+            let path = dir.join(&rel);
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| BastionError::io(path.display(), e))?;
+            for o in crate::exec::parse_rendered_objects(&text, namespace, &rel)? {
+                manifest_objects.push(crate::state::RecordedObject {
+                    kind: o.kind,
+                    resource: o.resource,
+                    name: o.name,
+                    produces: o.produces,
+                });
+            }
+        }
+    }
+
+    let produced: Vec<&str> = manifest_objects
+        .iter()
+        .filter_map(|o| o.produces.as_deref())
+        .collect();
+    let mut secrets: Vec<String> = Vec::new();
+    if let Ok(readme) = std::fs::read_to_string(dir.join("README.md"))
+        && let Some(parsed) = parse_readme_bastion_secrets(&readme)
+    {
+        for s in parsed {
+            if !produced.contains(&s.as_str()) && !secrets.contains(&s) {
+                secrets.push(s);
+            }
+        }
+    } else {
+        const KNOWN_MANAGED: &[&str] = &[
+            "ferrum-postgres-credentials",
+            "ferrum-edge-credentials",
+            "ferrum-edge-db",
+            "ferrum-foundry-credentials",
+            "ferrum-foundry-oauth2-proxy",
+            "ferrum-nexus-credentials",
+            "ferrum-nexus-db",
+            ADMIN_TLS_SECRET,
+            GRPC_TLS_SECRET,
+            GRPC_CA_SECRET,
+            FRONTEND_TLS_SECRET,
+        ];
+        for s in values_secrets {
+            if KNOWN_MANAGED.contains(&s.as_str())
+                && !produced.contains(&s.as_str())
+                && !secrets.contains(&s)
+            {
+                secrets.push(s);
+            }
+        }
+    }
+
+    if helm_releases.is_empty()
+        && secrets.is_empty()
+        && !config_map
+        && !namespace_created
+        && manifest_objects.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(crate::state::KubernetesRecord {
+        helm_releases,
+        secrets,
+        config_map,
+        namespace_created,
+        manifest_objects,
+        cluster_uid: None,
+    }))
+}
+
+fn collect_value_secrets(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map {
+                match k.as_str() {
+                    "existingSecret" => {
+                        if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+                            out.push(s.to_string());
+                        } else if let Some(s) = val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.push(s.to_string());
+                        }
+                    }
+                    "secretName" => {
+                        if let Some(s) = val.as_str().filter(|s| !s.is_empty()) {
+                            out.push(s.to_string());
+                        }
+                    }
+                    "caSecret" | "passwordSecret" | "secretKeyRef" | "secret" => {
+                        if let Some(s) = val
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.push(s.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                collect_value_secrets(val, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_value_secrets(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract Bastion-managed and generated TLS Secret names from the `## Secrets` table of a
+/// rendered Kubernetes `README.md`. Returns `None` when no `## Secrets` section is present.
+fn parse_readme_bastion_secrets(readme: &str) -> Option<Vec<String>> {
+    let mut in_section = false;
+    let mut out = Vec::new();
+    for line in readme.lines() {
+        let trimmed = line.trim();
+        if trimmed == "## Secrets" {
+            in_section = true;
+            continue;
+        }
+        if in_section && trimmed.starts_with("## ") {
+            break;
+        }
+        if !in_section || !trimmed.starts_with('|') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        // Markdown row: | `name` | keys | Provided by |  -> cols = ["", "`name`", "keys", "Provided by", ""]
+        if cols.len() >= 4
+            && cols[3].starts_with("Bastion (")
+            && let Some(name) = cols[1].strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+            && !name.is_empty()
+        {
+            out.push(name.to_string());
+        }
+    }
+    in_section.then_some(out)
 }

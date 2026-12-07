@@ -53,10 +53,13 @@ Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (n
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
 `--force-unlock` (take over a Kubernetes Lease of a dead run, never one without this stack
 environment's ownership labels, BST-5308; `destroy` has no such flag and never takes over a live
-Lease), `--resume <run-id>` (skip the succeeded steps of a failed run with the same lock, command
+Lease), `--resume <run-id>` (skip the succeeded steps of a failed run with the same lock, render
+digest (catching edits to external inputs such as `products.edge.configFile`), command
 and target selection, BST-5012; a run that succeeded, or that another run of the environment
-followed (one cut off included, by its journaled start or the deployment lock it left), is not
-resumed; infrastructure is planned and gated again unless its apply
+followed (one cut off included, by its journaled start or the deployment lock it left — refusing
+`--resume` on a recovered lock keeps that lock record intact for retries), is not
+resumed; the infrastructure planning phase keeps the run `running` on disk rather than persisting
+`succeeded` before apply, and infrastructure is planned and gated again unless its apply
 succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
@@ -320,9 +323,14 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   `dataKeptBy`; `runId` then names that run. A failed or interrupted deployment, at its
   preflight or at any step, leaves the record it wrote before its first step: what it says of
   the last successful deployment (its run and lock) stays, and what the attempt may have created
-  is added. `provision` records only the infrastructure part, `deploy` only the application
-  part. A target without a record in a state directory written before attempts were recorded is
-  compared with the `identity` in its deployed render's `bastion.render.json`.
+  is added. `provision` renders and records only the infrastructure part (preserving any deployed
+  application files, such as a VM target's `inventory.yml`, and marking a provision-only target
+  `infraOnly` so destroying it skips application teardown); `deploy` renders and records only the
+  application part (preserving any provisioned `infrastructure/`). Only the parts recorded are
+  compared. Both deploy/apply/provision and destroy re-check deployment identity (and destroy
+  re-checks deployment evidence) after acquiring the deployment lock. A target without a record in
+  a state directory written before attempts were recorded is compared with the `identity` in its
+  deployed render's `bastion.render.json`.
   These refuse the destroy before any prompt or removal (BST-5206, exit 5):
   - a difference: restore those values (or check out the stack as deployed), destroy, then
     change them;
@@ -337,9 +345,13 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   it, the record stays, marked `dataKeptBy` (that destroy's run id): it describes the data the
   destroy kept (Compose volumes, PersistentVolumeClaims and a namespace Bastion created, VM
   data directories), so a later `destroy --delete-data` still finds the claims of a release the
-  stack has dropped since. That destroy adds to the record what the deployed render installs
-  and, when the record names no cluster, the cluster it can read; a target without a record (a
-  state directory written before attempts were recorded) gets one from its deployed render.
+  stack has dropped since. That destroy adds to the record what the preserved deployed render
+  installs (including releases from `values/*.yaml` and Bastion-managed Secrets from `README.md` /
+  `values/*.yaml`, so legacy state directories written before per-attempt records still remove and
+  retain releases added by an earlier failed upgrade) and, when the record names no cluster, the
+  cluster it can read (also when a repeated data-keeping destroy reconstructed the render); a
+  target without a record (a state directory written before attempts were recorded) gets one from
+  its deployed render.
   `status` reports the target as not deployed, with `dataKeptBy`. The next successful
   deployment replaces the record (a `provision` keeps `dataKeptBy`: it deploys no application).
   `deploy`, `apply` and `provision` make the same comparison before they change anything and
@@ -372,12 +384,12 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   Two Kubernetes targets of one environment must not reach the same namespace of the same
   cluster: they would install the same releases and Secrets, and a destroy of either would
   remove the other's. Validation refuses the same context and namespace (BST-3066), but two
-  context names can reach one cluster. `deploy` and `apply` therefore refuse, before they change
-  anything (BST-5210, exit 5), when two selected targets resolve to the same cluster uid and
-  namespace, or when a selected target does and the record of another target of the
-  environment names them (a `--target` run included). Give each target its own namespace, or
-  destroy the other target first. Where a cluster's uid cannot be read (RBAC), only the
-  context-name check of BST-3066 applies.
+  context names can reach one cluster. `deploy`, `apply` and `destroy` therefore refuse, before
+  they change or remove anything (BST-5210, exit 5), when two selected targets resolve to the same
+  cluster uid and namespace, or when a selected target (including an unrecorded target in
+  `destroy --target`) does and the record of another target of the environment names them. Give
+  each target its own namespace, or destroy the other target first. Where a cluster's uid cannot
+  be read (RBAC), only the context-name check of BST-3066 applies.
 - A destroy for which nothing was deployed from this state directory (no deployed render of a
   selected target and no `deploy`, `apply` or `provision` in the history: another stack or
   environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
@@ -531,7 +543,7 @@ Rules worth knowing:
 | BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target may run (`identity` in its deployment record, written before each deployment's first step, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5). Also a Kubernetes target whose kube context now reaches another cluster than its record names (`clusterUid`), or one that cannot be identified: nothing is removed for it and it is `failed` |
 | BST-5207 | deploy, apply, provision: a target's record (its last successful deployment, an attempt that did not succeed, marked `pendingRun`, or the data a destroy without `--delete-data` kept; without a record, the render of its last attempt) is under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives, or its kube context now reaches another cluster than the record names (or one that cannot be identified); refused before anything changes (policy, exit 5). Fail-closed: an attempt that created nothing (failed at its preflight) is refused the same way until its record is destroyed or removed |
-| BST-5210 | deploy, apply: two Kubernetes targets of the environment reach the same namespace of the same cluster (the same `kube-system` uid through different kube contexts): two selected targets, or a selected target and another target's record; refused before anything changes (policy, exit 5). Where the uid cannot be read only BST-3066 (same context and namespace) applies |
+| BST-5210 | deploy, apply, destroy: two Kubernetes targets of the environment reach the same namespace of the same cluster (the same `kube-system` uid through different kube contexts): two selected targets, or a selected target (including an unrecorded target in `destroy --target`) and another target's record; refused before anything changes or is removed (policy, exit 5). Where the uid cannot be read only BST-3066 (same context and namespace) applies |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step. In `destroy`, a Helm release of the target's names without the labels (BST-5302) fails the target before anything of it is removed |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |

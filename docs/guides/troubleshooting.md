@@ -291,8 +291,10 @@ the first attempt saved.
 conditions:
 
 - the run must exist in the state directory (`no run ...`, BST-5010);
-- it must belong to the same stack and environment (BST-5012, exit 2) and the lockfile must not
-  have changed since (BST-5012, exit 3, hint `start a new run instead of resuming`);
+- it must belong to the same stack and environment (BST-5012, exit 2), the lockfile must not
+  have changed since (BST-5012, exit 3, hint `start a new run instead of resuming`), and the
+  rendered deployment inputs (`renderDigest`, including `products.edge.configFile`) must match
+  what the run recorded (absent or changed refuses with BST-5012, exit 3);
 - it must be resumed with the command that started it (`run ... is a deploy run`) and select the
   same targets: repeat its `--target` flags, or give none for a run started without them
   (`run ... selected the targets [...]`; BST-5012, exit 2). A resumed run records its steps
@@ -300,9 +302,11 @@ conditions:
 - it must not have succeeded already (`run ... already succeeded`) and no other run of the
   environment may have followed it (`run ... was followed by <command> run ...`, also for a run
   that was cut off after journaling its start, or `run ... was cut off after run ... and left the
-  deployment lock`; BST-5012, exit 2): its succeeded steps may have been undone or changed since,
-  and resuming would record them as a new success. Start a new run. A run refused at its
-  infrastructure plan gate (BST-5104, BST-5105) has not finished and can be resumed.
+  deployment lock`; BST-5012, exit 2; refusing on a recovered lock keeps that lock record in place
+  so retries continue to refuse): its succeeded steps may have been undone or changed since,
+  and resuming would record them as a new success. Start a new run. The infrastructure planning
+  phase keeps the run `running` on disk until apply runs, so a run refused at its infrastructure
+  plan gate (BST-5104, BST-5105) or interrupted before apply has not finished and can be resumed.
 
 ### Exit 4: some targets succeeded, some failed
 
@@ -580,11 +584,11 @@ Two Kubernetes targets of one environment use the same Helm release names, Secre
 ownership labels, so in one namespace of one cluster they would install over each other, and a
 destroy of either would remove what the other runs. Validation refuses two targets with the same
 kube context and namespace (BST-3066), but two context names (in one kubeconfig, or the same name
-in two kubeconfigs) can reach one cluster. `deploy` and `apply` read each Kubernetes target's
-cluster uid (its `kube-system` namespace) before they change anything, and refuse when two
-selected targets reach the same cluster and namespace, or when a selected target does and
-another target's deployment record names the same pair (also with `--target`, which selects only
-one of them). Nothing is changed.
+in two kubeconfigs) can reach one cluster. `deploy`, `apply` and `destroy` read each Kubernetes
+target's cluster uid (its `kube-system` namespace) before they change or remove anything, and
+refuse when two selected targets reach the same cluster and namespace, or when a selected target
+(including an unrecorded target in `destroy --target`) does and another target's deployment record
+names the same pair. Nothing is changed or removed.
 
 Give each target its own namespace (or cluster), or keep one of them. If the other target no
 longer runs there, destroy it first (with the stack as it was deployed), or remove its record

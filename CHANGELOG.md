@@ -53,9 +53,10 @@ All notable changes to this project are documented here. The format follows
   `verify-catalog.py` ties every `UPSTREAM.md` to the catalog (and, with `--online`, every tree
   to upstream), and refuses an `upgradeFrom` that is not an older suite.
 
-- BST-5210: `deploy` and `apply` refuse two Kubernetes targets whose kube contexts reach the same
-  namespace of the same cluster (by `kube-system` uid), whether both are selected or one is only
-  in a record. Where the uid cannot be read, only BST-3066 applies.
+- BST-5210: `deploy`, `apply` and `destroy` refuse two Kubernetes targets whose kube contexts
+  reach the same namespace of the same cluster (by `kube-system` uid), whether both are selected or
+  one is only in a record (including an unrecorded `--target` in `destroy`). Where the uid cannot
+  be read, only BST-3066 applies.
 
 ### Changed
 
@@ -230,6 +231,26 @@ All notable changes to this project are documented here. The format follows
   cluster uid, so the later `destroy --delete-data` acts on the same cluster and finds every claim.
 - `provision` renders and records only targets with managed infrastructure, so a target it does not
   deploy no longer reads as deployed or blocks a destroy of the environment (BST-5206).
+- `provision` updates only `infrastructure/` in the deployed render (preserving any deployed
+  application render such as a VM target's `inventory.yml`) and records only the `infrastructure`
+  identity part (`infraOnly` when no application was deployed); `deploy` updates only the
+  application files and records only the application identity part, and `destroy` compares only the
+  recorded identity parts.
+- `deploy`, `apply`, `provision` and `destroy` re-check deployment identity (and `destroy`
+  re-checks deployment evidence) after acquiring the deployment lock, preventing an interactive
+  destroy paused at confirmation from acting on stale state.
+- `destroy` checks Kubernetes cluster/namespace aliasing (BST-5210) before any removal, including
+  for an unrecorded target selected with `--target`.
+- Legacy Kubernetes state without per-attempt records reads the preserved deployed render's
+  releases (`values/*.yaml`) and Bastion-managed Secrets (`README.md` / `values/*.yaml`) before
+  teardown and persists them into kept-data records; repeated data-keeping destroys also store any
+  newly readable `clusterUid` even when the render was reconstructed.
+- `--resume` verifies the run's saved `renderDigest` (catching edits to external inputs such as
+  `products.edge.configFile` under the same lock, BST-5012), refusing on a recovered deployment
+  lock keeps that lock record intact for retries, and the infrastructure planning phase never
+  persists a terminal `succeeded` status on disk before apply.
+- `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
+  `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
 
 ### Security
 

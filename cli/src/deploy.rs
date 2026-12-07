@@ -81,6 +81,11 @@ pub struct RunOptions {
     pub max_parallel: usize,
     pub halt_on_failure: bool,
     pub pause_between_waves: Duration,
+    /// Whether this call finishes the enclosing run. Set to `false` for an intermediate phase
+    /// (infrastructure planning before confirmation and apply): when every step of that phase
+    /// succeeds, the saved run stays `running` with no `finishedAt`, so a crash or refused gate
+    /// never persists a terminal `succeeded` run on disk.
+    pub finalize: bool,
 }
 
 /// Execute `steps` (already filtered) for `tcs`, updating and saving `run` as it goes.
@@ -165,6 +170,17 @@ pub fn execute(
         }
     }
     let mut run = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    let phase_ok = steps.iter().all(|st| {
+        run.steps
+            .iter()
+            .any(|r| r.id == st.id && r.status == StepStatus::Succeeded)
+    });
+    if !opts.finalize && phase_ok {
+        run.status = crate::state::RUN_STARTED.to_string();
+        run.finished_at = None;
+        let _ = run.save(state);
+        return (run, Exit::Success);
+    }
     let total = run.steps.len();
     let ok = run
         .steps
@@ -176,7 +192,7 @@ pub fn execute(
     // not verified, so the run is never `succeeded` (partial when nothing failed).
     let skipped = run.steps.iter().any(|s| s.status == StepStatus::Skipped);
     let targets_ok = targets_succeeded(&run);
-    let (status, exit) = if ok == total {
+    let (status, exit) = if opts.finalize && ok == total {
         ("succeeded", Exit::Success)
     } else if targets_ok > 0 || (skipped && !failed) {
         ("partial", Exit::Partial)

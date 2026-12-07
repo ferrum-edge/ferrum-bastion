@@ -562,6 +562,14 @@ impl Mode {
             Mode::Apply => "apply",
         }
     }
+
+    fn render_scope(self) -> render::RenderScope {
+        match self {
+            Mode::Provision => render::RenderScope::Infra,
+            Mode::Deploy => render::RenderScope::App,
+            Mode::Apply => render::RenderScope::Full,
+        }
+    }
 }
 
 /// Policy gates shared by mutating commands.
@@ -704,10 +712,11 @@ fn experimental_components(
     out
 }
 
-/// Render every selected target `mode` acts on into `<state>/deployed/<stack>/<env>/<target>`:
-/// `provision` acts only on targets with managed infrastructure, and leaves the deployed render
-/// of the others as it is (a render reads as a deployment to `status`, `drift`, `diff` and
-/// destroy's checks, so one must never appear for a target the run does not deploy).
+/// Render every selected target `mode` acts on into `<state>/deployed/<stack>/<env>/<target>`,
+/// scoped to what `mode` deploys: `provision` updates only `infrastructure/` (preserving any
+/// deployed application render such as a VM target's `inventory.yml`, and skipping targets
+/// without managed infrastructure), `deploy` updates only the application render (preserving
+/// any provisioned `infrastructure/`), and `apply` writes both.
 fn render_deployed(s: &Session, p: &Prepared, mode: Mode) -> Result<(PathBuf, Vec<Diagnostic>)> {
     let ctx = p.ctx();
     let root = p.state.deployed_dir(ctx.stack(), ctx.env());
@@ -716,9 +725,8 @@ fn render_deployed(s: &Session, p: &Prepared, mode: Mode) -> Result<(PathBuf, Ve
         if !acts_on(mode, t) {
             continue;
         }
-        let tr = render::render_target(&ctx, t)?;
-        render::write_target_dir(&root.join(&t.name), &tr)?;
-        diags.extend(tr.diagnostics);
+        let d = render::write_target_scoped(&root.join(&t.name), &ctx, t, mode.render_scope())?;
+        diags.extend(d);
     }
     Ok((root, diags))
 }
@@ -793,18 +801,23 @@ fn cmd_deploy(
         Some(r) => r.clone(),
         None => state::new_run_id()?,
     };
-    let dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, mode.name()))?;
+    let mut dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, mode.name()))?;
     if let Some(h) = &dl.recovered {
         (s.log)(&format!(
             "recovered the deployment lock left by run {} (pid {} on {})",
             h.run_id, h.pid, h.host
         ));
     }
-    let selected: Vec<String> = s.selected(&p.eff).iter().map(|t| t.name.clone()).collect();
+    let selected_targets = s.selected(&p.eff);
+    let selected: Vec<String> = selected_targets.iter().map(|t| t.name.clone()).collect();
+    let base = format!("{}/", p.loaded.dir.display());
+    let render_digest =
+        plan::render_digest_for_scope(&ctx, &selected_targets, &base, mode.render_scope())?;
     let run = match &flags.resume {
         Some(id) => {
             // A deployment lock left by another run means that run was cut off after this one:
-            // it may have changed what this run's succeeded steps did.
+            // it may have changed what this run's succeeded steps did. Leaving `dl` unconsumed
+            // restores the recovered holder on drop so retries still refuse.
             if let Some(h) = dl.recovered.as_ref().filter(|h| &h.run_id != id) {
                 return Err(BastionError::usage(
                     "BST-5012",
@@ -864,6 +877,27 @@ fn cmd_deploy(
                 )
                 .with_hint("resume with the run's own --target selection, or start a new run"));
             }
+            match r.render_digest.as_deref() {
+                Some(prev) if prev == render_digest => {}
+                Some(prev) => {
+                    return Err(BastionError::compat(
+                        "BST-5012",
+                        format!(
+                            "run {id} used render digest {prev}; the current deployment inputs produce {render_digest} (for example, the Edge resources document changed)"
+                        ),
+                    )
+                    .with_hint("start a new run instead of resuming"));
+                }
+                None => {
+                    return Err(BastionError::compat(
+                        "BST-5012",
+                        format!(
+                            "run {id} did not record its render digest; resume cannot verify that external deployment inputs (such as the Edge resources document) have not changed"
+                        ),
+                    )
+                    .with_hint("start a new run instead of resuming"));
+                }
+            }
             // A succeeded run has nothing left to do, and a run followed by another may have had
             // its succeeded steps undone or changed: resuming either would record old results
             // as a new success (and as promotion evidence) without running anything.
@@ -888,9 +922,13 @@ fn cmd_deploy(
         None => {
             let mut r = RunRecord::new(&run_id, mode.name(), &stack, &env, &p.lock.digest());
             r.targets = selected;
+            r.render_digest = Some(render_digest);
             r
         }
     };
+    // Re-check deployment identity under the lock: another invocation may have deployed the
+    // environment between the pre-lock check (or interactive prompt) and acquiring the lock.
+    check_deploy_identity(s, &p, mode)?;
     let root = p.state.deployed_dir(&stack, &env);
     let any_compose = mode != Mode::Provision
         && s.selected(&p.eff)
@@ -915,13 +953,26 @@ fn cmd_deploy(
         log: s.log,
     };
     let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
+    let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
+    let infra_prep: Vec<Step> = all
+        .iter()
+        .filter(|st| matches!(st.kind, StepKind::InfraInit | StepKind::InfraPlan))
+        .cloned()
+        .collect();
+    if mode == Mode::Provision && infra_prep.is_empty() {
+        return Ok(report(
+            "DeploymentRun",
+            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "steps": []}),
+            "no target of this environment has managed infrastructure\n".into(),
+            Exit::Success,
+        ));
+    }
     let (_, rdiags) = render_deployed(s, &p, mode)?;
     for d in &rdiags {
         (s.log)(&d.to_string());
     }
     // Before the first step: what this run may create is recorded, whatever happens next.
     record_attempts(&exec, &p, &run, &tcs, mode, &clusters)?;
-    let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
     let rollout = p.eff.env.rollout.clone().unwrap_or_default();
     let opts = RunOptions {
         max_parallel: s
@@ -932,14 +983,13 @@ fn cmd_deploy(
             .max(1),
         halt_on_failure: rollout.halt_on_failure.unwrap_or(true),
         pause_between_waves: Duration::from_secs(rollout.pause_between_waves_seconds.unwrap_or(0)),
+        finalize: true,
     };
-    let infra_prep: Vec<Step> = all
-        .iter()
-        .filter(|st| matches!(st.kind, StepKind::InfraInit | StepKind::InfraPlan))
-        .cloned()
-        .collect();
     let mut run = run;
     if mode != Mode::Deploy && !infra_prep.is_empty() {
+        // `finalize: false` keeps the saved run `running` (with no `finishedAt`) when every
+        // planning step passes, so a crash before confirmation or apply never leaves a terminal
+        // `succeeded` run on disk.
         let (r, exit) = deploy::execute(
             &exec,
             &p.state,
@@ -948,6 +998,7 @@ fn cmd_deploy(
             run,
             &RunOptions {
                 halt_on_failure: true,
+                finalize: false,
                 ..opts_clone(&opts)
             },
         );
@@ -965,13 +1016,9 @@ fn cmd_deploy(
             } else {
                 exit
             };
+            dl.consume_recovered();
             return finish(s, &p, run, exit, &tcs);
         }
-        // Planning is one phase of the run: until the rest has run, the run is not finished (a
-        // refused gate below or a crash leaves it resumable, never `succeeded`).
-        run.status = state::RUN_STARTED.into();
-        run.finished_at = None;
-        let _ = run.save(&p.state);
         // The plans this run just saved (a resumed run plans again; a target whose apply already
         // succeeded has nothing left to gate).
         let applied: Vec<String> = run
@@ -1054,13 +1101,6 @@ fn cmd_deploy(
                 ))
             })?;
         }
-    } else if mode == Mode::Provision && infra_prep.is_empty() {
-        return Ok(report(
-            "DeploymentRun",
-            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "steps": []}),
-            "no target of this environment has managed infrastructure\n".into(),
-            Exit::Success,
-        ));
     }
     let rest: Vec<Step> = all
         .into_iter()
@@ -1070,6 +1110,7 @@ fn cmd_deploy(
     // Journal the start under the deployment lock before anything changes: a run cut off before
     // its final entry then still counts as a change of its targets (promotion evidence, BST-5103)
     // and as a later run (resume, BST-5012).
+    dl.consume_recovered();
     let mut started = run.clone();
     started.status = state::RUN_STARTED.into();
     started.finished_at = None;
@@ -1134,15 +1175,21 @@ fn record_attempts(
             previous.as_ref(),
             &identity,
         )?;
+        let infra_only = mode == Mode::Provision
+            && previous
+                .as_ref()
+                .is_none_or(|r| r.infra_only && r.data_kept_by.is_none());
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
                 kubernetes,
+                infra_only,
                 ..prev
             },
             _ => {
                 let mut r = state::DeploymentRecord::new(run, &t.name, identity);
                 r.kubernetes = kubernetes;
+                r.infra_only = infra_only;
                 r
             }
         };
@@ -1215,8 +1262,13 @@ fn record_deployments(
             previous.as_ref(),
             &identity,
         )?;
+        let infra_only = mode == Mode::Provision
+            && previous
+                .as_ref()
+                .is_none_or(|r| r.infra_only && r.data_kept_by.is_none());
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
+        record.infra_only = infra_only;
         // A provision deploys no application: data a destroy kept is still only kept data.
         if mode == Mode::Provision {
             record.data_kept_by = previous.and_then(|r| r.data_kept_by);
@@ -1477,7 +1529,7 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
         let Some(record) = state::DeploymentRecord::load(&p.state, stack, env, &t.name)? else {
             let dir = root.join(&t.name);
             if let Some(rendered) = render::recorded_identity(&dir)
-                && rendered != current
+                && identity_differs(&rendered, &current)
             {
                 return Err(BastionError::policy(
                     "BST-5207",
@@ -1584,20 +1636,43 @@ fn application_identity(id: &Value) -> Value {
     Value::Object(m)
 }
 
+/// Whether `recorded` names an application or infrastructure identity that differs from
+/// `current`. Only parts recorded in `recorded` are compared (`provision` records only
+/// `infrastructure`; `deploy` records only the application part).
+fn identity_differs(recorded: &Value, current: &Value) -> bool {
+    let app_rec = application_identity(recorded);
+    let app_moved = app_rec.as_object().is_some_and(|m| !m.is_empty())
+        && app_rec != application_identity(current);
+    let infra_rec = recorded.get("infrastructure");
+    let infra_moved = infra_rec.is_some() && infra_rec != current.get("infrastructure");
+    app_moved || infra_moved
+}
+
 /// The identity a successful run leaves running: `provision` changes only the infrastructure,
-/// `deploy` only the application (on infrastructure provisioned before), `apply` both.
+/// `deploy` only the application (on infrastructure provisioned before), `apply` both. When no
+/// previous record exists, `provision` records only `infrastructure` and `deploy` records only
+/// the application part.
 fn deployed_identity(mode: Mode, current: Value, previous: Option<&Value>) -> Value {
     const INFRA: &str = "infrastructure";
-    let (app, infra) = match (mode, previous) {
-        (Mode::Apply, _) | (_, None) => return current,
-        (Mode::Provision, Some(prev)) => (prev, &current),
-        (Mode::Deploy, Some(prev)) => (&current, prev),
-    };
-    let mut id = application_identity(app);
-    if let (Some(m), Some(i)) = (id.as_object_mut(), infra.get(INFRA)) {
-        m.insert(INFRA.into(), i.clone());
+    match mode {
+        Mode::Apply => current,
+        Mode::Provision => {
+            let mut id = previous
+                .map(application_identity)
+                .unwrap_or_else(|| json!({}));
+            if let (Some(m), Some(i)) = (id.as_object_mut(), current.get(INFRA)) {
+                m.insert(INFRA.into(), i.clone());
+            }
+            id
+        }
+        Mode::Deploy => {
+            let mut id = application_identity(&current);
+            if let (Some(m), Some(i)) = (id.as_object_mut(), previous.and_then(|p| p.get(INFRA))) {
+                m.insert(INFRA.into(), i.clone());
+            }
+            id
+        }
     }
-    id
 }
 
 fn opts_clone(o: &RunOptions) -> RunOptions {
@@ -1605,6 +1680,7 @@ fn opts_clone(o: &RunOptions) -> RunOptions {
         max_parallel: o.max_parallel,
         halt_on_failure: o.halt_on_failure,
         pause_between_waves: Duration::ZERO,
+        finalize: o.finalize,
     }
 }
 
@@ -2288,29 +2364,14 @@ fn cmd_destroy(
         }
     );
     deploy::confirm_env(&env, confirm, s.interactive, s.prompt, &what, "BST-5202")?;
-    check_something_deployed(s, &p)?;
     p.state.ensure()?;
     let run_id = state::new_run_id()?;
-    let _dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, "destroy"))?;
+    let mut dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, "destroy"))?;
+    // Re-check identity and deployment evidence under the lock: another invocation may have
+    // deployed the environment while an interactive destroy waited at its confirmation prompt.
+    check_destroy_identity(s, &p)?;
+    check_something_deployed(s, &p)?;
     let root = p.state.deployed_dir(&stack, &env);
-    // A selected target without a rendered directory (never deployed from this state
-    // directory, or its directory is gone) is rendered from the current stack, and so is one
-    // whose render a later, failed deployment wrote for other names than its deployment record
-    // (the stack names the recorded ones: checked above). Otherwise the directory is what was
-    // deployed, and is kept as it is.
-    let mut rendered_here: Vec<String> = Vec::new();
-    for t in s.selected(&p.eff) {
-        let dir = root.join(&t.name);
-        let stale = dir.is_dir()
-            && state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?.is_some()
-            && render::recorded_identity(&dir) != Some(render::identity(&p.eff, t));
-        if !dir.is_dir() {
-            rendered_here.push(t.name.clone());
-        }
-        if !dir.is_dir() || stale {
-            render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
-        }
-    }
     let any_compose = s
         .selected(&p.eff)
         .iter()
@@ -2326,9 +2387,50 @@ fn cmd_destroy(
     let mut ex = executor(s, &ctx, &resolver, false);
     // The destroy run holds the Kubernetes Lease under its own id (destroy never forces it).
     ex.run_id = run_id.clone();
+    // Before rendering or removing anything: refuse two Kubernetes targets (selected or
+    // recorded) whose kube contexts reach the same namespace of the same cluster (BST-5210).
+    check_destroy_shared_namespaces(&p, &ex, &tcs)?;
+    // A selected target without a rendered directory (never deployed from this state
+    // directory, or its directory is gone) is rendered from the current stack, and so is one
+    // whose render a later, failed deployment wrote for other names than its deployment record
+    // (the stack names the recorded ones: checked above). A partial render (provision-only or
+    // deploy-only) gets only the missing half rendered, preserving any deployed application
+    // files (such as a VM target's deployed inventory.yml). Otherwise the directory is what was
+    // deployed, and is kept as it is.
+    let mut rendered_here: Vec<String> = Vec::new();
+    for t in s.selected(&p.eff) {
+        let dir = root.join(&t.name);
+        let rec = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?;
+        let infra_only = rec
+            .as_ref()
+            .is_some_and(|r| r.infra_only && r.data_kept_by.is_none());
+        let stale = dir.is_dir()
+            && rec.is_some()
+            && render::recorded_identity(&dir)
+                .is_none_or(|id| identity_differs(&id, &render::identity(&p.eff, t)));
+        if !dir.is_dir() {
+            rendered_here.push(t.name.clone());
+            if infra_only {
+                render::write_target_scoped(&dir, &ctx, t, render::RenderScope::Infra)?;
+            } else {
+                render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
+            }
+        } else if stale {
+            render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
+        } else {
+            if !infra_only && !render::has_application_render(&dir) {
+                rendered_here.push(t.name.clone());
+                render::write_target_scoped(&dir, &ctx, t, render::RenderScope::App)?;
+            }
+            if t.managed_infra().is_some() && !render::has_infra_render(&dir) {
+                render::write_target_scoped(&dir, &ctx, t, render::RenderScope::Infra)?;
+            }
+        }
+    }
     let names: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
     let mut run = RunRecord::new(&run_id, "destroy", &stack, &env, &p.lock.digest());
     // Journaled before anything is removed (see cmd_deploy).
+    dl.consume_recovered();
     state::append_history(&p.state, &stack, &env, &state::history_entry(&run, &names))?;
     let (actions, infra) = destroy_targets(&ex, &tcs, delete_data, allow_protected);
     let failed = actions.iter().filter(|a| a["status"] == "failed").count();
@@ -2443,15 +2545,42 @@ fn record_kept_data(
     let cluster = (tc.layout.is_some() && !named)
         .then(|| read_cluster_uid(ex, tc, false).ok())
         .flatten();
+    // What the preserved deployed render installs (values/*.yaml, README.md, manifests/),
+    // merged with the current layout: covers legacy state directories written before
+    // per-attempt records when the stack changed before destroy.
+    let from_render = |cluster_uid: Option<String>| -> Result<Option<state::KubernetesRecord>> {
+        let Some(l) = &tc.layout else {
+            return Ok(None);
+        };
+        let mut k = kubernetes_record(ex, tc, cluster_uid)?.unwrap_or_default();
+        if let Some(inv) = render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)? {
+            k.keep(&inv);
+        }
+        Ok(Some(k))
+    };
     let mut record = match previous {
         Some(mut r) => {
             // What the deployed render installs: the record of a deployment never removes what
             // a later, failed attempt in the same place added.
-            if !rendered_here && let Some(mut k) = kubernetes_record(ex, tc, cluster)? {
+            if !rendered_here && let Some(mut k) = from_render(cluster.clone())? {
                 if let Some(earlier) = &r.kubernetes {
                     k.keep(earlier);
                 }
                 r.kubernetes = Some(k);
+            } else if let Some(uid) = cluster {
+                // Even when destroy reconstructed the render (for example a repeated
+                // data-keeping destroy), keep the existing inventory and bind the newly read
+                // cluster uid.
+                match r.kubernetes.as_mut() {
+                    Some(k) if k.cluster_uid.is_none() => k.cluster_uid = Some(uid),
+                    None => {
+                        r.kubernetes = Some(state::KubernetesRecord {
+                            cluster_uid: Some(uid),
+                            ..Default::default()
+                        });
+                    }
+                    _ => {}
+                }
             }
             r
         }
@@ -2459,7 +2588,7 @@ fn record_kept_data(
             let identity =
                 render::recorded_identity(&tc.dir).unwrap_or_else(|| render::identity(&p.eff, t));
             let mut r = state::DeploymentRecord::new(run, &t.name, identity);
-            r.kubernetes = kubernetes_record(ex, tc, cluster)?;
+            r.kubernetes = from_render(cluster)?;
             r
         }
     };
@@ -2544,7 +2673,7 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
             },
             None => continue,
         };
-        if recorded != current {
+        if identity_differs(&recorded, &current) {
             return Err(BastionError::policy(
                 "BST-5206",
                 format!(
@@ -2738,6 +2867,71 @@ impl Actions<'_> {
     }
 }
 
+/// BST-5210 for `destroy`: before rendering or removing anything, resolve each selected
+/// Kubernetes target whose namespace can collide with another selected target or another
+/// target's recorded deployment (a `--target` destroy of an unrecorded target included), and
+/// refuse when two targets reach the same namespace of the same cluster.
+fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx]) -> Result<()> {
+    let (stack, env) = (p.eff.stack(), p.eff.env.name.as_str());
+    let mut k8s_tcs: Vec<&TargetCtx> = Vec::new();
+    for tc in tcs {
+        if tc.layout.is_none() {
+            continue;
+        }
+        let rec = state::DeploymentRecord::load(&p.state, stack, env, &tc.target.name)?;
+        if rec
+            .as_ref()
+            .is_some_and(|r| r.infra_only && r.data_kept_by.is_none())
+        {
+            continue;
+        }
+        k8s_tcs.push(tc);
+    }
+    if k8s_tcs.is_empty() {
+        return Ok(());
+    }
+    let selected_names: Vec<&str> = k8s_tcs.iter().map(|tc| tc.target.name.as_str()).collect();
+    let mut other_ns: Vec<String> = Vec::new();
+    for name in state::recorded_targets(&p.state, stack, env)? {
+        if selected_names.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(r) = state::DeploymentRecord::load(&p.state, stack, env, &name)? else {
+            continue;
+        };
+        if r.kubernetes
+            .as_ref()
+            .and_then(|k| k.cluster_uid.as_ref())
+            .is_some()
+            && let Some(ns) = r.identity.get("namespace").and_then(Value::as_str)
+        {
+            other_ns.push(ns.to_string());
+        }
+    }
+    let mut uids = BTreeMap::new();
+    for tc in &k8s_tcs {
+        let Some(l) = &tc.layout else {
+            continue;
+        };
+        let can_collide = k8s_tcs.iter().any(|o| {
+            o.target.name != tc.target.name
+                && o.layout
+                    .as_ref()
+                    .is_some_and(|ol| ol.namespace == l.namespace)
+        }) || other_ns.iter().any(|ns| ns == &l.namespace);
+        if !can_collide {
+            continue;
+        }
+        if let Ok(got) = read_cluster_uid(ex, tc, false) {
+            uids.insert(tc.target.name.clone(), got);
+        }
+    }
+    if uids.is_empty() {
+        return Ok(());
+    }
+    check_shared_namespaces(p, tcs, &uids)
+}
+
 /// Destroy actions per target, in reverse rollout order. Only managed resources are touched.
 /// Remove managed resources of `tcs`. The caller has already obtained the environment
 /// confirmation (and `--allow-protected` for protected environments); those decisions are
@@ -2757,53 +2951,80 @@ pub fn destroy_targets(
     for tc in tcs.iter().rev() {
         let t = &tc.target;
         let failed_before = a.failed(&t.name);
-        match t.kind {
-            TargetType::Compose => {
-                let mut args = vec!["down", "--remove-orphans"];
-                if delete_data {
-                    args.push("--volumes");
-                }
-                let down = tc.compose_cmd(&args);
-                // `down` acts on the whole project: never on one that holds objects of another
-                // owner (BST-5307).
-                match ex.compose_ownership(tc) {
-                    Ok(_) => {
-                        a.run(&t.name, &down);
-                    }
-                    Err(e) => a.act(&t.name, format!("{} (not run)", down.display()), Err(e)),
-                }
+        let rec = match state::DeploymentRecord::load(
+            ex.ctx.state,
+            ex.ctx.stack(),
+            ex.ctx.env(),
+            &t.name,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                a.act(
+                    &t.name,
+                    "read the deployment record: nothing was removed".into(),
+                    Err(e),
+                );
+                continue;
             }
-            TargetType::Kubernetes => {
-                if let Some(l) = &tc.layout {
-                    destroy_kubernetes(&mut a, tc, l, delete_data);
-                }
-            }
-            // Instances created by the blueprint go with `tofu destroy` below.
-            TargetType::Vm if render::vm::blueprint_installed(t) => {}
-            TargetType::Vm => {
-                if !tc.dir.join(render::vm::REMOVE_PLAYBOOK).is_file() {
-                    a.act(
-                        &t.name,
-                        "ansible-playbook playbooks/remove.yml".into(),
-                        Err(BastionError::missing(
-                            "BST-6120",
-                            "the Ansible bundle is not part of this build",
-                        )),
-                    );
-                } else {
-                    let env_name = ex.ctx.env().to_string();
-                    let mut extra: Vec<(&str, &str)> =
-                        vec![("bastion_remove_confirm", env_name.as_str())];
+        };
+        let infra_only = rec
+            .as_ref()
+            .is_some_and(|r| r.infra_only && r.data_kept_by.is_none());
+        if infra_only && !render::vm::blueprint_installed(t) {
+            a.skip(
+                &t.name,
+                "application".into(),
+                "not deployed (infrastructure provisioned only)".into(),
+            );
+        } else if !infra_only {
+            match t.kind {
+                TargetType::Compose => {
+                    let mut args = vec!["down", "--remove-orphans"];
                     if delete_data {
-                        extra.push(("bastion_remove_data", "true"));
+                        args.push("--volumes");
                     }
-                    if allow_protected {
-                        extra.push(("bastion_remove_protected", "true"));
+                    let down = tc.compose_cmd(&args);
+                    // `down` acts on the whole project: never on one that holds objects of another
+                    // owner (BST-5307).
+                    match ex.compose_ownership(tc) {
+                        Ok(_) => {
+                            a.run(&t.name, &down);
+                        }
+                        Err(e) => a.act(&t.name, format!("{} (not run)", down.display()), Err(e)),
                     }
-                    a.run(
-                        &t.name,
-                        &tc.ansible_with(ex.ctx, render::vm::REMOVE_PLAYBOOK, &extra),
-                    );
+                }
+                TargetType::Kubernetes => {
+                    if let Some(l) = &tc.layout {
+                        destroy_kubernetes(&mut a, tc, l, delete_data);
+                    }
+                }
+                // Instances created by the blueprint go with `tofu destroy` below.
+                TargetType::Vm if render::vm::blueprint_installed(t) => {}
+                TargetType::Vm => {
+                    if !tc.dir.join(render::vm::REMOVE_PLAYBOOK).is_file() {
+                        a.act(
+                            &t.name,
+                            "ansible-playbook playbooks/remove.yml".into(),
+                            Err(BastionError::missing(
+                                "BST-6120",
+                                "the Ansible bundle is not part of this build",
+                            )),
+                        );
+                    } else {
+                        let env_name = ex.ctx.env().to_string();
+                        let mut extra: Vec<(&str, &str)> =
+                            vec![("bastion_remove_confirm", env_name.as_str())];
+                        if delete_data {
+                            extra.push(("bastion_remove_data", "true"));
+                        }
+                        if allow_protected {
+                            extra.push(("bastion_remove_protected", "true"));
+                        }
+                        a.run(
+                            &t.name,
+                            &tc.ansible_with(ex.ctx, render::vm::REMOVE_PLAYBOOK, &extra),
+                        );
+                    }
                 }
             }
         }
@@ -3055,7 +3276,28 @@ fn destroy_kubernetes(
         );
         return;
     }
-    let rm = K8sRemovals::new(l, rec.as_ref());
+    // Incorporate what a preserved deployed render installs (values/*.yaml, README.md,
+    // manifests/), so legacy state directories written before per-attempt records still
+    // uninstall releases and Secrets the stack later dropped.
+    let mut merged_rec = rec;
+    match render::kubernetes::deployed_inventory(&tc.dir, ns) {
+        Ok(Some(mut inv)) => {
+            if let Some(earlier) = &merged_rec {
+                inv.keep(earlier);
+            }
+            merged_rec = Some(inv);
+        }
+        Ok(None) => {}
+        Err(e) => {
+            a.act(
+                name,
+                "read the deployed render inventory: nothing was removed".into(),
+                Err(e),
+            );
+            return;
+        }
+    }
+    let rm = K8sRemovals::new(l, merged_rec.as_ref());
     let lease = format!("Lease {ns}/{}", ex.lease_name());
     let absent = |a: &mut Actions| {
         a.skip(
@@ -4322,7 +4564,15 @@ mod tests {
             deployed_identity(Mode::Apply, cur.clone(), Some(&prev)),
             cur
         );
-        assert_eq!(deployed_identity(Mode::Deploy, cur.clone(), None), cur);
+        assert_eq!(deployed_identity(Mode::Apply, cur.clone(), None), cur);
+        assert_eq!(
+            deployed_identity(Mode::Deploy, cur.clone(), None),
+            json!({"namespace": "new"})
+        );
+        assert_eq!(
+            deployed_identity(Mode::Provision, cur.clone(), None),
+            json!({"infrastructure": infra("b")})
+        );
         assert_eq!(
             deployed_identity(Mode::Deploy, cur.clone(), Some(&prev)),
             json!({"namespace": "new", "infrastructure": infra("a")})

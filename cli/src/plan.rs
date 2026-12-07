@@ -706,15 +706,27 @@ pub fn plan_document(ctx: &Context, steps: &[Step], waves: &[Vec<String>]) -> Va
 /// trailing slash) is replaced by `./` in text files first, so the digest does not depend on
 /// where the deployment repository is checked out.
 pub fn render_digest(ctx: &Context, targets: &[&Target], base: &str) -> Result<String> {
+    render_digest_for_scope(ctx, targets, base, render::RenderScope::Full)
+}
+
+/// [`render_digest`] limited to `scope`: `provision` hashes only managed-infrastructure renders
+/// (so it does not depend on unbuilt application images), `deploy` hashes application renders
+/// and the Edge file-mode resources document, and `apply`/`plan` hash both.
+pub fn render_digest_for_scope(
+    ctx: &Context,
+    targets: &[&Target],
+    base: &str,
+    scope: render::RenderScope,
+) -> Result<String> {
     let mut h = Sha256::new();
     for part in [BASTION_VERSION, &ctx.lock.digest()] {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
     for t in targets {
-        let tr = render::render_target(ctx, t)?;
+        let (files, _) = render::render_target_scoped_files(ctx, t, scope)?;
         // The render manifest only repeats per-file hashes of un-normalized contents.
-        for f in tr.files.iter().filter(|f| f.path != render::MANIFEST_FILE) {
+        for f in files.iter().filter(|f| f.path != render::MANIFEST_FILE) {
             let contents = match std::str::from_utf8(&f.contents) {
                 Ok(text) if !base.is_empty() => text.replace(base, "./").into_bytes(),
                 _ => f.contents.clone(),
@@ -725,7 +737,9 @@ pub fn render_digest(ctx: &Context, targets: &[&Target], base: &str) -> Result<S
             }
         }
     }
-    if let Some(path) = ctx.edge_config_path() {
+    if scope != render::RenderScope::Infra
+        && let Some(path) = ctx.edge_config_path()
+    {
         let bytes = std::fs::read(&path).map_err(|e| BastionError::io(path.display(), e))?;
         h.update(b"edge-config");
         h.update((bytes.len() as u64).to_be_bytes());

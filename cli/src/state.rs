@@ -154,6 +154,11 @@ pub struct DeployLock {
     file: File,
     pub path: PathBuf,
     pub recovered: Option<LockHolder>,
+    /// Keep `recovered` in the lock file on drop until this run commits to starting
+    /// ([`DeployLock::consume_recovered`]), so an early refusal (for example BST-5012 on
+    /// `--resume`, or a failed identity check under the lock) never clears the evidence of an
+    /// earlier cut-off run.
+    keep_recovered: bool,
 }
 
 impl DeployLock {
@@ -213,14 +218,31 @@ impl DeployLock {
         Ok(DeployLock {
             file,
             path,
+            keep_recovered: recovered.is_some(),
             recovered,
         })
+    }
+
+    /// Clear `keep_recovered`: this run has started its own work (or journaled itself), so
+    /// dropping the lock may clear the file normally instead of restoring the recovered holder.
+    pub fn consume_recovered(&mut self) {
+        self.keep_recovered = false;
     }
 }
 
 impl Drop for DeployLock {
     fn drop(&mut self) {
-        let _ = self.file.set_len(0);
+        if self.keep_recovered
+            && let Some(h) = &self.recovered
+            && let Ok(data) = serde_json::to_string(h)
+            && self.file.set_len(0).is_ok()
+            && self.file.seek(SeekFrom::Start(0)).is_ok()
+            && self.file.write_all(data.as_bytes()).is_ok()
+        {
+            let _ = self.file.sync_all();
+        } else {
+            let _ = self.file.set_len(0);
+        }
         let _ = self.file.unlock();
     }
 }
@@ -303,6 +325,10 @@ pub struct RunRecord {
     /// same ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
+    /// Digest of the rendered inputs of this run's selected targets (including the Edge
+    /// file-mode resources document): `--resume` requires the current inputs to match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_digest: Option<String>,
 }
 
 impl RunRecord {
@@ -320,6 +346,7 @@ impl RunRecord {
             status: "running".to_string(),
             steps: Vec::new(),
             targets: Vec::new(),
+            render_digest: None,
         }
     }
 
@@ -412,6 +439,11 @@ pub struct DeploymentRecord {
     /// created. Cleared when a run's steps of the target all succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_run: Option<String>,
+    /// True when only `provision` has ever acted on this target (no `deploy` or `apply` and no
+    /// kept application data): `destroy` skips application teardown and destroys only the
+    /// managed infrastructure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub infra_only: bool,
 }
 
 /// What the deployments of a Kubernetes target installed since the record began. A deployment
@@ -508,6 +540,7 @@ impl DeploymentRecord {
             kubernetes: None,
             data_kept_by: None,
             pending_run: None,
+            infra_only: false,
         }
     }
 
@@ -996,6 +1029,15 @@ mod tests {
         .unwrap();
         let l = DeployLock::acquire(&state, "s", "dev", &holder("r2", "deploy")).unwrap();
         assert_eq!(l.recovered.as_ref().unwrap().run_id, "dead");
+        // Dropping without consuming keeps the recovered holder on disk so retries still see it.
+        drop(l);
+        let mut l2 = DeployLock::acquire(&state, "s", "dev", &holder("r3", "deploy")).unwrap();
+        assert_eq!(l2.recovered.as_ref().unwrap().run_id, "dead");
+        // Once consumed, dropping clears the lock file normally.
+        l2.consume_recovered();
+        drop(l2);
+        let l3 = DeployLock::acquire(&state, "s", "dev", &holder("r4", "deploy")).unwrap();
+        assert!(l3.recovered.is_none());
     }
 
     #[test]
