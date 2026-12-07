@@ -946,30 +946,28 @@ impl<'a> Executor<'a> {
                     )?
                     && let Some(k) = rec.kubernetes.as_mut()
                 {
-                    let live_uid = self
-                        .owned_pvc_uid(tc, "data-ferrum-postgres-0")
-                        .ok()
-                        .flatten();
                     // Only certify `postgres_pvc_uid` when this run actually created
                     // `data-ferrum-postgres-0` (absent before the Helm upgrade) and no different
-                    // UID was previously recorded. If an existing claim has a different UID (e.g.
-                    // a restored snapshot claim) or no UID was recorded before, clear/keep `None`
-                    // so first-time Nexus key initialization fails closed.
-                    let next_uid = if pre_upgrade_pvc_absent {
-                        match (&k.postgres_pvc_uid, &live_uid) {
-                            (None, Some(uid)) => Some(uid.clone()),
-                            (Some(prev), Some(uid)) if prev == uid => Some(uid.clone()),
-                            _ => None,
+                    // UID was previously recorded. Clear on affirmative absence, foreign
+                    // ownership, or UID mismatch; preserve any existing recorded UID on a
+                    // transient read error so a timeout does not erase valid creation proof.
+                    if let Ok(live_uid) = self.owned_pvc_uid(tc, "data-ferrum-postgres-0") {
+                        let next_uid = if pre_upgrade_pvc_absent {
+                            match (&k.postgres_pvc_uid, &live_uid) {
+                                (None, Some(uid)) => Some(uid.clone()),
+                                (Some(prev), Some(uid)) if prev == uid => Some(uid.clone()),
+                                _ => None,
+                            }
+                        } else {
+                            match (&k.postgres_pvc_uid, &live_uid) {
+                                (Some(prev), Some(uid)) if prev == uid => Some(uid.clone()),
+                                _ => None,
+                            }
+                        };
+                        if k.postgres_pvc_uid != next_uid {
+                            k.postgres_pvc_uid = next_uid;
+                            rec.save(self.ctx.state)?;
                         }
-                    } else {
-                        match (&k.postgres_pvc_uid, &live_uid) {
-                            (Some(prev), Some(uid)) if prev == uid => Some(uid.clone()),
-                            _ => None,
-                        }
-                    };
-                    if k.postgres_pvc_uid != next_uid {
-                        k.postgres_pvc_uid = next_uid;
-                        rec.save(self.ctx.state)?;
                     }
                 }
                 Ok(format!("release {name} deployed"))
@@ -3180,14 +3178,31 @@ impl<'a> Executor<'a> {
     /// `ns` so even a fresh CI runner or a second `destroy --delete-data` after a stack edit
     /// detects prior Nexus encryption-key initialization, verifies local recovery keys against the
     /// target's SHA-256 fingerprint, and remembers referenced external Nexus database storage.
+    /// When `preserve_existing_unknown` is true and an owned marker already exists in the cluster
+    /// without a `storage` field (a pre-storage legacy marker), its prior storage is treated as
+    /// `"unknown-legacy"` rather than overwritten with a weaker mode such as `"sqlite"`.
     pub fn ensure_nexus_key_marker(
         &self,
         tc: &TargetCtx,
         ns: &str,
         fingerprint: Option<&str>,
         storage: Option<&str>,
-    ) -> Result<bool> {
-        let (existing_fp, existing_storage) = self.nexus_key_marker_meta(tc, ns)?;
+        preserve_existing_unknown: bool,
+    ) -> Result<(bool, Option<String>)> {
+        let marker_exists = matches!(
+            self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM)?,
+            LiveOwner::Ours
+        );
+        let (existing_fp, existing_storage) = if marker_exists {
+            self.nexus_key_marker_meta(tc, ns)?
+        } else {
+            (None, None)
+        };
+        let effective_existing_storage = match existing_storage.as_deref() {
+            Some(s) => Some(s),
+            None if marker_exists && preserve_existing_unknown => Some("unknown-legacy"),
+            None => None,
+        };
         let merged_fp = fingerprint.map(str::to_string).or(existing_fp);
         let rank = |m: &str| match m {
             "referenced" => 4,
@@ -3196,7 +3211,7 @@ impl<'a> Executor<'a> {
             "sqlite" => 1,
             _ => 0,
         };
-        let merged_storage = match (existing_storage.as_deref(), storage) {
+        let merged_storage = match (effective_existing_storage, storage) {
             (Some(a), Some(b)) => Some(if rank(b) > rank(a) { b } else { a }.to_string()),
             (Some(a), None) => Some(a.to_string()),
             (None, Some(b)) => Some(b.to_string()),
@@ -3223,7 +3238,7 @@ impl<'a> Executor<'a> {
         })
         .to_string()
         .into_bytes();
-        self.put_owned(
+        let changed = self.put_owned(
             tc,
             (
                 "configmap",
@@ -3240,7 +3255,8 @@ impl<'a> Executor<'a> {
                     "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
                 )
             },
-        )
+        )?;
+        Ok((changed, merged_storage))
     }
 
     /// Create the Bastion-managed Secrets (contract 3.4) and generated TLS material. Secrets
@@ -3250,8 +3266,28 @@ impl<'a> Executor<'a> {
     pub fn k8s_secrets(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
+        let (prev_nexus_storages, has_trusted_prior_nexus_storage): (BTreeSet<String>, bool) =
+            crate::state::DeploymentRecord::load(
+                self.ctx.state,
+                self.ctx.stack(),
+                self.ctx.env(),
+                &tc.target.name,
+            )?
+            .and_then(|r| r.kubernetes)
+            .filter(|k| {
+                k.secret_keys.contains_key("ferrum-nexus-credentials")
+                    || k.secret_fingerprints
+                        .contains_key(secretplan::NEXUS_SECRET_KEY)
+            })
+            .map(|k| {
+                let s = k.all_nexus_storages();
+                let trusted = !s.is_empty();
+                (s, trusted)
+            })
+            .unwrap_or_default();
         let (recovered, missing_keys_in) = self.recover_generated_k8s_secrets(tc, lay)?;
         let mut deployed_fingerprints: BTreeMap<String, String> = BTreeMap::new();
+        let mut recorded_marker_storage: Option<String> = None;
         let mut created = Vec::new();
         let mut kept = Vec::new();
         let mut record = |written: bool, name: &str| {
@@ -3329,7 +3365,7 @@ impl<'a> Executor<'a> {
                         let fp = data.iter().find(|(k, _)| k == "secret-key").map(|(_, v)| {
                             format!("sha256:{}", crate::util::sha256_hex(v.expose().as_bytes()))
                         });
-                        let storage = if self
+                        let current_storage = if self
                             .ctx
                             .eff
                             .products
@@ -3345,13 +3381,33 @@ impl<'a> Executor<'a> {
                                         .iter()
                                         .any(|k| matches!(k.source, KeySource::DatabaseUrl(_)))
                             }) {
-                            Some("referenced")
+                            "referenced"
                         } else if lay.releases.iter().any(|r| r.product == "postgres") {
-                            Some("managed-postgres")
+                            "managed-postgres"
                         } else {
-                            Some("sqlite")
+                            "sqlite"
                         };
-                        self.ensure_nexus_key_marker(tc, ns, fp.as_deref(), storage)?;
+                        let rank = |m: &str| match m {
+                            "referenced" => 4,
+                            "unknown-legacy" => 3,
+                            "managed-postgres" => 2,
+                            "sqlite" => 1,
+                            _ => 0,
+                        };
+                        let mut effective_storage = current_storage;
+                        for prev_st in &prev_nexus_storages {
+                            if rank(prev_st) > rank(effective_storage) {
+                                effective_storage = prev_st.as_str();
+                            }
+                        }
+                        let (_, merged_st) = self.ensure_nexus_key_marker(
+                            tc,
+                            ns,
+                            fp.as_deref(),
+                            Some(effective_storage),
+                            !has_trusted_prior_nexus_storage,
+                        )?;
+                        recorded_marker_storage = merged_st;
                     }
                 }
                 K8sSecretMode::Adopted(n) => {
@@ -3464,6 +3520,9 @@ impl<'a> Executor<'a> {
             }
             for (gn, fp) in deployed_fingerprints {
                 k.secret_fingerprints.insert(gn, fp);
+            }
+            if let Some(st) = recorded_marker_storage {
+                k.add_nexus_storage(&st);
             }
             rec.save(self.ctx.state)?;
         }

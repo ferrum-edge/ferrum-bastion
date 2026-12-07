@@ -755,9 +755,6 @@ fn render_deployed(s: &Session, p: &Prepared, mode: Mode) -> Result<(PathBuf, Ve
         }
         let dir = root.join(&t.name);
         let d = render::write_target_scoped(&dir, &ctx, t, mode.render_scope())?;
-        if mode.render_scope() != render::RenderScope::Infra {
-            render::clear_destroy_synthesized(&dir);
-        }
         diags.extend(d);
     }
     Ok((root, diags))
@@ -1104,6 +1101,16 @@ fn cmd_deploy(
         &legacy_k8s,
         &flags.retire_vm_host,
     )?;
+    // Only clear any `.bastion-destroy-synthesized` marker AFTER `record_attempts` has durably
+    // persisted the replacement deployment attempt (including `unknown-legacy` for any prior
+    // storage-less Nexus record).
+    if mode.render_scope() != render::RenderScope::Infra {
+        for tc in &tcs {
+            if acts_on(mode, &tc.target) {
+                render::clear_destroy_synthesized(&tc.dir);
+            }
+        }
+    }
     let rollout = p.eff.env.rollout.clone().unwrap_or_default();
     let opts = RunOptions {
         max_parallel: s
@@ -2845,19 +2852,36 @@ fn cmd_destroy(
         let dir = root.join(&t.name);
         let rec = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?;
         let infra_only = is_infra_only(rec.as_ref(), &dir);
+        let local_infra_backend = t
+            .managed_infra()
+            .is_some_and(|i| i.backend.as_ref().is_none_or(|b| b.kind == "local"));
         let stale = dir.is_dir()
             && rec.is_some()
             && render::recorded_identity(&dir)
                 .is_none_or(|id| identity_differs(&id, &render::identity(&p.eff, t)));
         if !dir.is_dir() {
             rendered_here.push(t.name.clone());
-            let staged = destroy_stage.0.join(&t.name);
-            if infra_only {
-                render::write_target_scoped(&staged, &ctx, t, render::RenderScope::Infra)?;
+            if local_infra_backend {
+                // Keep the original deployed working directory for local OpenTofu backends so a
+                // relative `backend.config.path` resolves to the exact same state file that
+                // `provision` used. When application files are also synthesized, persist
+                // `DESTROY_SYNTHESIZED_MARKER` first so retries and subsequent deploys never read
+                // them as deployment history.
+                if infra_only {
+                    render::write_target_scoped(&dir, &ctx, t, render::RenderScope::Infra)?;
+                } else {
+                    render::mark_destroy_synthesized(&dir)?;
+                    render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
+                }
             } else {
-                render::write_target_dir(&staged, &render::render_target(&ctx, t)?)?;
+                let staged = destroy_stage.0.join(&t.name);
+                if infra_only {
+                    render::write_target_scoped(&staged, &ctx, t, render::RenderScope::Infra)?;
+                } else {
+                    render::write_target_dir(&staged, &render::render_target(&ctx, t)?)?;
+                }
+                tc.dir = staged;
             }
-            tc.dir = staged;
         } else if stale {
             rendered_here.push(t.name.clone());
             render::mark_destroy_synthesized(&dir)?;
@@ -4840,7 +4864,7 @@ fn destroy_kubernetes_locked(
                 return false;
             }
             if let Err(e) =
-                ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage)
+                ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage, false)
             {
                 a.act(
                     name,
@@ -4951,9 +4975,13 @@ fn destroy_kubernetes_locked(
                     || (nexus_marker_owned && !marker_storage_persisted))
                 && renew_lease(a, tc)
             {
-                if let Err(e) =
-                    ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage)
-                {
+                if let Err(e) = ex.ensure_nexus_key_marker(
+                    tc,
+                    &l.namespace,
+                    None,
+                    marker_backfill_storage,
+                    false,
+                ) {
                     a.act(
                         name,
                         format!(
@@ -4987,7 +5015,8 @@ fn destroy_kubernetes_locked(
         && nexus_marker_owned
         && !marker_storage_persisted
         && renew_lease(a, tc)
-        && let Err(e) = ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage)
+        && let Err(e) =
+            ex.ensure_nexus_key_marker(tc, &l.namespace, None, marker_backfill_storage, false)
     {
         a.act(
             name,

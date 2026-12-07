@@ -344,11 +344,20 @@ pub fn identity(eff: &Effective, t: &Target) -> Value {
 }
 
 /// The `identity` recorded in the `bastion.render.json` of a rendered target directory; `None`
-/// when there is no readable manifest or it records none (written by an older build).
+/// when there is no readable manifest or it records none (written by an older build). When `dir`
+/// carries [`DESTROY_SYNTHESIZED_MARKER`], application identity fields are excluded so neither
+/// `deploy`/`apply` nor `destroy` retries mistake a destroy-synthesized render for prior
+/// application deployment history (only any `"infrastructure"` part is retained).
 pub fn recorded_identity(dir: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    v.get("identity").filter(|i| i.is_object()).cloned()
+    let id = v.get("identity").filter(|i| i.is_object())?;
+    if is_destroy_synthesized(dir) {
+        return id
+            .get("infrastructure")
+            .map(|infra| json!({"infrastructure": infra.clone()}));
+    }
+    Some(id.clone())
 }
 
 fn manifest(ctx: &Context, t: &Target, files: &[RenderedFile]) -> Value {
@@ -445,10 +454,14 @@ pub fn render_target_scoped_files(
     Ok((files, unique))
 }
 
-/// Whether a deployed render directory holds an application render (as opposed to an
-/// infrastructure-only render written by `provision`). Legacy renders without a `scope` field
-/// are treated as holding an application render.
+/// Whether a deployed render directory holds a real deployed application render (as opposed to an
+/// infrastructure-only render written by `provision` or a destroy-synthesized render carrying
+/// [`DESTROY_SYNTHESIZED_MARKER`]). Legacy renders without a `scope` field are treated as holding
+/// an application render.
 pub fn has_application_render(dir: &Path) -> bool {
+    if is_destroy_synthesized(dir) {
+        return false;
+    }
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST_FILE)) else {
         return false;
     };
