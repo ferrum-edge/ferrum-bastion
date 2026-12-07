@@ -407,6 +407,18 @@ before it asks for confirmation or removes anything, in any environment. Pass `-
 destroy the blueprint, or `--target <name>` to destroy only targets without managed
 infrastructure. Infrastructure with `ownership: existing` is never touched.
 
+### `infrastructure (<provider>): not destroyed` (BST-5309, exit 4)
+
+The target's application teardown left something in place although it is still there: a Helm
+release, Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without this stack
+environment's ownership labels (reported `skipped`), or one whose ownership or Secret origin could
+not be read (reported `failed`). The message names them. Such a workload may still run on, or
+use, the target's managed infrastructure (a release of Bastion's name connected to the
+blueprint's database, for example), so `destroy` neither plans nor applies the infrastructure
+destroy, and the run is `partial`. Check what was left: remove it yourself, or move it off this
+infrastructure, once nothing needs it; for an unreadable one, fix the permission or API error.
+Then run destroy again.
+
 ### `the selected state belongs to another stack, environment or target` (BST-5204) or `the owner of the selected state cannot be established` (BST-5205)
 
 Before it applies a destroy plan, `destroy` checks that the state `infrastructure.backend`

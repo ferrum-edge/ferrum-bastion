@@ -2142,6 +2142,11 @@ struct Actions<'a> {
     /// Outcome of each target's infrastructure destroy (`<target>/infra-destroy` in the
     /// history, which [`state::infra_applied`] reads).
     infra: Vec<(String, StepStatus)>,
+    /// What the application teardown of each target left in place although it is still there
+    /// (not Bastion's, or its ownership or origin unreadable): (target, what). Deleting the
+    /// namespace would delete it, and it may still run on, or use, the target's managed
+    /// infrastructure.
+    kept: Vec<(String, String)>,
 }
 
 impl Actions<'_> {
@@ -2159,6 +2164,20 @@ impl Actions<'_> {
         self.list.push(
             json!({"target": target, "action": action, "status": "skipped", "detail": detail}),
         );
+    }
+
+    /// Record `what` as left in place by the application teardown of `target`.
+    fn keep(&mut self, target: &str, what: String) {
+        self.kept.push((target.to_string(), what));
+    }
+
+    /// What the application teardown of `target` left in place ([`Actions::keep`]).
+    fn kept(&self, target: &str) -> Vec<String> {
+        self.kept
+            .iter()
+            .filter(|(t, _)| t == target)
+            .map(|(_, w)| w.clone())
+            .collect()
     }
 
     /// How many actions of `target` failed so far.
@@ -2198,6 +2217,7 @@ pub fn destroy_targets(
         ex,
         list: Vec::new(),
         infra: Vec::new(),
+        kept: Vec::new(),
     };
     for tc in tcs.iter().rev() {
         let t = &tc.target;
@@ -2253,18 +2273,40 @@ pub fn destroy_targets(
             }
         }
         if let Some(infra) = t.managed_infra() {
-            // Workloads that may still run (an uninstall or removal that failed) keep the
-            // infrastructure they run on: destroying it under them would strand their data
-            // and leave their teardown impossible.
+            // Workloads that may still run keep the infrastructure they run on: destroying it
+            // under them would strand their data and leave their teardown impossible. That is
+            // an uninstall or removal that failed, and anything the teardown left in place
+            // although it is still there (a release without this stack environment's labels,
+            // for example). Data kept on purpose is not in question: infrastructure destroy
+            // needs --delete-data.
+            let left = a.kept(&t.name);
+            let not_destroyed = format!("infrastructure ({}): not destroyed", infra.provider);
             if a.failed(&t.name) > failed_before {
                 a.infra.push((t.name.clone(), StepStatus::Skipped));
                 a.skip(
                     &t.name,
-                    format!("infrastructure ({}): not destroyed", infra.provider),
+                    not_destroyed,
                     format!(
                         "the application teardown of {} failed, so its workloads may still run on it; fix the cause and run destroy again",
                         t.name
                     ),
+                );
+            } else if !left.is_empty() {
+                a.infra.push((t.name.clone(), StepStatus::Skipped));
+                a.act(
+                    &t.name,
+                    not_destroyed,
+                    Err(BastionError::policy(
+                        "BST-5309",
+                        format!(
+                            "the application teardown of {} left {} in place, which may still run on, or use, its managed infrastructure: the infrastructure was not destroyed",
+                            t.name,
+                            first_of(&left, 5)
+                        ),
+                    )
+                    .with_hint(
+                        "check what was left in place: remove it yourself, or move it off this infrastructure, once nothing needs it; then run destroy again",
+                    )),
                 );
             } else {
                 destroy_infrastructure(&mut a, tc, infra);
@@ -2532,9 +2574,8 @@ fn destroy_kubernetes_locked(
 ) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();
-    // Objects this destroy left in place (not Bastion's, or ownership unreadable): deleting the
-    // namespace would delete them.
-    let mut kept: Vec<String> = Vec::new();
+    // Objects this destroy leaves in place (not Bastion's, or ownership unreadable) go to
+    // `a.keep`: deleting the namespace would delete them.
     let rel_names: Vec<&str> = rm.releases.iter().map(|(n, _)| n.as_str()).collect();
     if !rel_names.is_empty() {
         let filter = exec::exact_filter(&rel_names);
@@ -2591,7 +2632,7 @@ fn destroy_kubernetes_locked(
                         tc.owner_selector
                     ),
                 );
-                kept.push(format!("helm release {release}"));
+                a.keep(name, format!("helm release {release}"));
             }
         }
         // PersistentVolumeClaims of the data-bearing releases, selected by this stack
@@ -2619,7 +2660,7 @@ fn destroy_kubernetes_locked(
             );
         }
     }
-    if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects, &mut kept) {
+    if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects) {
         return false;
     }
     let mut objects: Vec<(&str, String)> =
@@ -2643,11 +2684,11 @@ fn destroy_kubernetes_locked(
                         "not created by Bastion for this stack environment ({d}): left in place"
                     ),
                 );
-                kept.push(format!("{kind} {obj}"));
+                a.keep(name, format!("{kind} {obj}"));
             }
             Err(e) => {
                 a.act(name, format!("{kind} {obj} (ownership)"), Err(e));
-                kept.push(format!("{kind} {obj} (ownership unreadable)"));
+                a.keep(name, format!("{kind} {obj} (ownership unreadable)"));
             }
         }
     }
@@ -2660,6 +2701,7 @@ fn destroy_kubernetes_locked(
         a.run(name, &tc.kubectl(&args));
     }
     if delete_data && rm.create_namespace {
+        let kept = a.kept(name);
         return destroy_namespace(a, tc, &l.namespace, &kept);
     }
     if delete_data && rm.namespace_recorded {
@@ -2683,14 +2725,13 @@ fn destroy_kubernetes_locked(
 /// once the Certificate is gone nothing else shows who the Secret belongs to, so a retry after
 /// a failed Secret delete still removes it. When the labels cannot be added, or who wrote the
 /// Secret cannot be read, the object is not deleted (a later destroy reads, labels and removes
-/// both). Anything else is reported `skipped` and added to `kept`. Returns false when the Lease
-/// was lost.
+/// both). Anything else is reported `skipped` and recorded with [`Actions::keep`]. Returns false
+/// when the Lease was lost.
 fn destroy_rendered_objects(
     a: &mut Actions,
     tc: &TargetCtx,
     ns: &str,
     recorded: &[exec::RenderedObject],
-    kept: &mut Vec<String>,
 ) -> bool {
     let ex = a.ex;
     let name = tc.target.name.as_str();
@@ -2716,7 +2757,7 @@ fn destroy_rendered_objects(
                     .into(),
                 Err(e),
             );
-            kept.push("the objects of manifests/ (unreadable)".into());
+            a.keep(name, "the objects of manifests/ (unreadable)".into());
             return true;
         }
     };
@@ -2726,7 +2767,7 @@ fn destroy_rendered_objects(
             Ok(x) => x,
             Err(e) => {
                 a.act(name, format!("{what} (ownership)"), Err(e));
-                kept.push(format!("{what} (ownership unreadable)"));
+                a.keep(name, format!("{what} (ownership unreadable)"));
                 continue;
             }
         };
@@ -2736,7 +2777,7 @@ fn destroy_rendered_objects(
                 what.clone(),
                 format!("not created by Bastion for this stack environment ({d}): left in place"),
             );
-            kept.push(what);
+            a.keep(name, what);
             continue;
         }
         let ours = owner == exec::LiveOwner::Ours;
@@ -2754,9 +2795,9 @@ fn destroy_rendered_objects(
                         format!("Secret {ns}/{s} (origin)")
                     };
                     a.act(name, action, Err(e));
-                    kept.push(format!("secret {s} (origin unreadable)"));
+                    a.keep(name, format!("secret {s} (origin unreadable)"));
                     if ours {
-                        kept.push(what);
+                        a.keep(name, what);
                     }
                     continue;
                 }
@@ -2808,7 +2849,7 @@ fn destroy_rendered_objects(
                         format!("neither created by Bastion for this stack environment nor written for {what}: left in place")
                     },
                 );
-                kept.push(format!("secret {secret}"));
+                a.keep(name, format!("secret {secret}"));
                 false
             }
         };

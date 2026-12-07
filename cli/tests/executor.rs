@@ -2925,6 +2925,73 @@ fn a_failed_application_teardown_keeps_the_infrastructure() {
     assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
 }
 
+/// An application object the teardown left in place although it still runs (here a release of
+/// Bastion's name without this stack environment's labels) keeps the target's managed
+/// infrastructure as well: it may still use the database the blueprint holds. The target's
+/// destroy is `failed` (BST-5309) and nothing of the infrastructure is planned or applied; once
+/// the release is gone, the infrastructure goes.
+#[test]
+fn an_application_object_left_in_place_keeps_the_infrastructure() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n",
+        "            namespace: ferrum\n            serviceType: LoadBalancer\n          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n            tool: tofu\n            backend:\n              type: s3\n              config:\n                bucket: example-tofu-state\n                key: ferrum/shop/staging/eu-west.tfstate\n                region: eu-west-1\n                encrypt: true\n                use_lockfile: true\n            variables:\n              vpc_id: vpc-0123456789abcdef0\n",
+    );
+    f.lock();
+    let cluster = Shared::default();
+    object(&cluster, "namespace", "ferrum", OWNED);
+    let fake = k8s_fake_on(&cluster);
+    // ferrum-edge is installed, but not by Bastion for shop/staging.
+    fake.on_fn(&["helm", "list"], |spec| {
+        let owned = spec.argv().iter().any(|a| a == "--selector");
+        CommandOutput::ok(if owned {
+            "[]"
+        } else {
+            r#"[{"name":"ferrum-edge"}]"#
+        })
+    });
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json_for("shop", "staging", "eu-west"),
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 4, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(
+        action(&doc, "helm release ferrum-edge")["status"],
+        "skipped"
+    );
+    let infra = action(&doc, "infrastructure (aws): not destroyed");
+    assert_eq!(infra["status"], "failed", "{doc:#}");
+    let why = infra["detail"].as_str().unwrap();
+    assert!(
+        why.contains("BST-5309") && why.contains("helm release ferrum-edge"),
+        "{why}"
+    );
+    assert!(
+        fake.calls().iter().all(|c| c.program != "tofu"),
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(find(&fake.calls(), &["helm", "uninstall"]).is_empty());
+    let history = std::fs::read_to_string(f.state().join("history/shop/staging.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(last["status"], "partial", "{last:#}");
+    assert_eq!(last["steps"][0]["id"], "eu-west/infra-destroy");
+    assert_eq!(last["steps"][0]["status"], "skipped");
+
+    // The release was removed by its owner: the infrastructure goes.
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "list"], |_| CommandOutput::ok("[]"));
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json_for("shop", "staging", "eu-west"),
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
 /// A fresh state directory (the cloud-qualification teardown dispatch on a new runner, tearing
 /// down what another runner provisioned) destroys managed infrastructure in a remote state: the
 /// destroy plan's owner check is the safeguard. Local state, which nothing can check, still

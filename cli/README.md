@@ -372,7 +372,17 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   destroy. A target whose application teardown failed (a failed `helm uninstall`, Ansible
   removal or `docker compose down`, or a removal not attempted because ownership could not be
   read) keeps its infrastructure: its workloads may still run on it, so the infrastructure
-  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. A
+  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. So
+  does a target whose teardown left an application object in place although it is still there
+  (a Helm release, Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without
+  this stack environment's ownership labels, or one whose ownership or Secret origin could not be
+  read): it may still run on, or use, that infrastructure (a release of Bastion's name on the
+  blueprint's database, for example), so the infrastructure destroy is `failed` (BST-5309,
+  naming what was left) and nothing of it is planned or applied. (Compose and Ansible removals
+  leave nothing in place without failing: `down` is refused for a project holding foreign
+  objects, BST-5307, and the remove playbook fails on a host that is not this stack
+  environment's.) Data kept on purpose is not in question, since infrastructure destroy needs
+  `--delete-data`. A
   destroy undoes a provision when it succeeded for the target, or when the target's
   infrastructure destroy succeeded within a partial or failed destroy: each destroy records
   `<target>/infra-destroy` in the history.
@@ -442,6 +452,7 @@ Rules worth knowing:
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
 | BST-5308 | the Kubernetes Lease `bastion.<stack>.<env>` exists without this stack environment's ownership labels; it is never taken over, expired or not and with `--force-unlock`, renewed or deleted |
+| BST-5309 | destroy: the application teardown of a target with managed infrastructure left an object in place although it is still there (not created by Bastion for this stack environment, or its ownership or Secret origin unreadable); it may still run on, or use, that infrastructure, so the infrastructure is not destroyed (the target's destroy is `failed`) |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |
