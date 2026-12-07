@@ -1460,6 +1460,66 @@ fn secret_values_never_reach_output_untrimmed_or_encoded() {
 }
 
 #[test]
+fn external_inventories_get_group_vars_next_to_the_playbooks() {
+    let f = Fixture::new("vm-gateway");
+    let mut stack = std::fs::read_to_string(f.stack()).unwrap();
+    for (env, file) in [
+        ("FERRUM_EDGE_ADMIN_JWT", "admin.jwt"),
+        ("FERRUM_EDGE_BASIC_AUTH_HMAC", "hmac"),
+        ("FERRUM_EDGE_METRICS_BEARER", "bearer"),
+    ] {
+        std::fs::write(
+            f.dir.join(file),
+            format!("{file}-value-0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        stack = stack.replace(&format!("{{env: {env}}}"), &format!("{{file: {file}}}"));
+    }
+    std::fs::write(f.stack(), stack).unwrap();
+    edit_stack(
+        &f,
+        "            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
+        "            inventoryFile: inventory/hosts.yml\n",
+    );
+    std::fs::create_dir_all(f.dir.join("inventory")).unwrap();
+    std::fs::write(
+        f.dir.join("inventory/hosts.yml"),
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1: {ansible_host: 10.20.0.11}\n",
+    )
+    .unwrap();
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let dir = f.state().join("deployed/edge-gw/staging/dc1");
+    let files = common::files_under(&dir);
+    // Ansible finds group variables next to the inventory or the playbook: the external
+    // inventory lives elsewhere, so they are written next to the playbooks.
+    assert!(
+        files.contains(&"playbooks/group_vars/all/bastion.yml".to_string()),
+        "{files:#?}"
+    );
+    assert!(
+        !files.iter().any(|p| p.starts_with("group_vars/")),
+        "{files:#?}"
+    );
+    assert!(!files.contains(&"inventory.yml".to_string()), "{files:#?}");
+    let calls = fake.calls();
+    let site = find(&calls, &["ansible-playbook", "playbooks/site.yml"]);
+    assert_eq!(site.len(), 1);
+    let argv = site[0].argv();
+    let inventory = f.dir.join("inventory/hosts.yml").display().to_string();
+    assert!(
+        argv.windows(2).any(|w| w[0] == "-i" && w[1] == inventory),
+        "{argv:?}"
+    );
+    assert_eq!(site[0].cwd.as_deref(), Some(dir.as_path()));
+    // The generated variables are there for every Bastion playbook.
+    let vars = std::fs::read_to_string(dir.join("playbooks/group_vars/all/bastion.yml")).unwrap();
+    assert!(vars.contains("bastion_stack"), "{vars}");
+}
+
+#[test]
 fn promotion_needs_every_source_target_deployed_with_the_lock() {
     let f = Fixture::new("vm-gateway");
     let mut stack = std::fs::read_to_string(f.stack()).unwrap();

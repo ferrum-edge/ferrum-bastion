@@ -98,7 +98,12 @@ targets:
 ```
 
 `vm.inventoryFile` can name an existing Ansible inventory instead of `hosts` (exactly one of the
-two, BST-3062). `installMethod` is `binary` or `container`.
+two, BST-3062). Bastion then writes its group variables next to the playbooks
+(`playbooks/group_vars/`), where Ansible finds them whatever the inventory's location. Normal
+Ansible precedence applies: they override your inventory's `group_vars/all`, but a group or host
+variable of your inventory (`group_vars/ferrum_edge/`, `host_vars/`) still overrides them, so do
+not set the variables Bastion writes there.
+`installMethod` is `binary` or `container`.
 
 ```bash
 export FERRUM_EDGE_ADMIN_JWT=... FERRUM_EDGE_BASIC_AUTH_HMAC=... FERRUM_EDGE_METRICS_BEARER=...
