@@ -40,7 +40,7 @@ spec:
     validation: delegated to `ferrum-edge validate --settings ferrum.conf --spec resources.yaml`
   knownIssues:
     - v1.0.1 ferrum.conf can be overridden by the official Edge image environment (plaintext listener can reopen); fixed on main with ferrum.env. Bastion renders explicit env for migration environments.
-    - Output is file-mode resources, not GitForgeOps kind/spec trees; no documented bridge.
+    - "Output is file-mode resources, not GitForgeOps kind/spec trees; no documented bridge. (Bastion tests/integration/migration case I shows `gitforgeops import --from-file` accepts it and `gitforgeops validate` passes; upstream does not document the pairing.)"
   sources:
     - pyproject.toml
     - src/ferrum_migration/
