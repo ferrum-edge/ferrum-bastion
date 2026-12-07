@@ -1,0 +1,321 @@
+# Ferrum Bastion — Compose bundle (render contract section 2).
+#
+# Static file: every tunable comes from `bastion.env` (non-secret, `--env-file bastion.env`) and every
+# secret from per-service env files in ${BASTION_SECRETS_DIR}. Services are selected with Compose
+# profiles (COMPOSE_PROFILES): edge, postgres, foundry, nexus. Usable without Bastion: see README.md.
+#
+#   docker compose --env-file bastion.env up -d --wait
+#
+# Upstream sources cited below (release tags pinned by catalog/products/*.yaml):
+#   Edge    ferrum-edge@v1.0.1      docs/configuration.md, docs/docker.md, Dockerfile.release
+#   Foundry ferrum-foundry@v1.0.0   server/config.ts, docs/deployment.md, deploy/starter/compose.yaml
+#   Nexus   ferrum-nexus@v1.0.0     server/src/config/index.ts, docs/operations.md, docker/docker-compose.example.yml
+#
+# This base file is evaluation-grade for Foundry (static token auth, plaintext cookies on
+# http://127.0.0.1) and Nexus (non-Secure cookies, private upstreams allowed). For a single-host
+# production layout add compose.production.yaml (TLS-terminating nginx + oauth2-proxy).
+# HTTP/3: add compose.http3.yaml (publishes UDP on the HTTPS port; see README.md).
+
+name: ${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME (<stack>-<environment>) in bastion.env}
+
+x-bastion-labels: &bastion-labels
+  com.ferrumedge.bastion.stack: ${BASTION_STACK:?set BASTION_STACK in bastion.env}
+  com.ferrumedge.bastion.environment: ${BASTION_ENVIRONMENT:?set BASTION_ENVIRONMENT in bastion.env}
+  com.ferrumedge.bastion.ownership: managed
+
+x-hardening: &hardening
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  # One-shot: give the Edge state volume to the image's runtime UID 65532 (distroless :nonroot,
+  # ferrum-edge Dockerfile.release:16; docs/docker.md:161-189 — named/bind volumes need a chown).
+  # Reuses the catalog-pinned postgres (Alpine/busybox) image so the bundle needs no extra image.
+  edge-init:
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    profiles: [edge]
+    <<: *hardening
+    cap_add:
+      - CHOWN
+      - FOWNER
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        if [ "$$(stat -c %u:%g:%a /var/lib/ferrum)" != 65532:65532:750 ];
+        then chown 65532:65532 /var/lib/ferrum && chmod 0750 /var/lib/ferrum; fi
+    volumes:
+      - edge-state:/var/lib/ferrum
+    labels: *bastion-labels
+    restart: "no"
+
+  edge:
+    image: ${FERRUM_EDGE_IMAGE:?set FERRUM_EDGE_IMAGE to a digest-pinned image (repo@sha256:...)}
+    profiles: [edge]
+    <<: *hardening
+    # Release builds use panic=abort; a supervisor must restart the process (docs/configuration.md:1789).
+    restart: unless-stopped
+    # SIGTERM drain: worst case 78s at defaults; 110s grace like the upstream chart (docs/graceful_shutdown.md:80-107).
+    stop_signal: SIGTERM
+    stop_grace_period: 110s
+    environment:
+      # FERRUM_MODE is required; file or database here (docs/configuration.md:78).
+      FERRUM_MODE: ${FERRUM_EDGE_MODE:-file}
+      FERRUM_NAMESPACE: ${FERRUM_EDGE_NAMESPACE:-ferrum}
+      FERRUM_LOG_LEVEL: ${FERRUM_EDGE_LOG_LEVEL:-warn}
+      # HTTP/3 needs frontend TLS material as well (docs/http3.md:32-50); UDP is published by compose.http3.yaml.
+      FERRUM_ENABLE_HTTP3: ${FERRUM_EDGE_ENABLE_HTTP3:-false}
+      # Edge listens on the same port numbers it is published on (N:N below). Its HTTP/3
+      # advertisement is `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (docs/http3.md:41-45), so a
+      # container port that differs from the host port would send clients to the wrong UDP port.
+      # Ports below 1024 work for the non-root image without capabilities because Docker sets
+      # net.ipv4.ip_unprivileged_port_start=0 in container network namespaces.
+      FERRUM_PROXY_HTTP_PORT: ${FERRUM_EDGE_HTTP_PORT:-8000}
+      FERRUM_PROXY_HTTPS_PORT: ${FERRUM_EDGE_HTTPS_PORT:-8443}
+      # Admin API reachable by Foundry/Nexus over the private network. The allowlist is checked at
+      # TCP accept with no loopback exemption (src/admin/mod.rs:1120-1131), so it must include
+      # loopback or the image HEALTHCHECK (`ferrum-edge health` -> 127.0.0.1:9000) fails.
+      # A non-/0 allowlist also satisfies the database-mode exposure guard (env_config.rs:6717-6760).
+      FERRUM_ADMIN_BIND_ADDRESS: 0.0.0.0
+      FERRUM_ADMIN_ALLOWED_CIDRS: 127.0.0.1/32,::1/128,${BASTION_NETWORK_SUBNET:-10.231.0.0/24}
+      # file mode: the mounted resources document (docs/configuration.md:468). Ignored in database mode.
+      FERRUM_FILE_CONFIG_PATH: /etc/ferrum/resources.yaml
+      # database mode: this bundle targets PostgreSQL (bundled `postgres` profile or external);
+      # FERRUM_DB_URL comes from edge.env (docs/configuration.md:240-241). Ignored in file mode.
+      FERRUM_DB_TYPE: postgres
+      # Writable state on the edge-state volume (read-only root filesystem). Upstream defaults are
+      # relative to /app, which is root-owned in the image (docs/configuration.md:103,199,202).
+      FERRUM_TLS_MANAGED_STORE_PATH: /var/lib/ferrum/managed-tls
+      FERRUM_ADMIN_AUDIT_FALLBACK_PATH: /var/lib/ferrum/admin-audit
+      FERRUM_ADMIN_AUDIT_SPOOL_DIR: /var/lib/ferrum/audit-spool
+    # Secrets: FERRUM_ADMIN_JWT_SECRET, FERRUM_BASIC_AUTH_HMAC_SECRET, FERRUM_METRICS_BEARER_TOKEN,
+    # FERRUM_DB_URL (database mode). Never shared with Foundry: both read FERRUM_ALLOW_INSECURE_ADMIN_HTTP.
+    env_file:
+      - path: ${BASTION_SECRETS_DIR:?set BASTION_SECRETS_DIR (absolute path) in bastion.env}/edge.env
+        required: true
+    tmpfs:
+      # TMPDIR is needed for database TLS material (docs/configuration.md:372-415).
+      - /tmp:mode=1777,size=64m
+    volumes:
+      - edge-state:/var/lib/ferrum
+      - type: bind
+        source: ${FERRUM_EDGE_CONFIG_FILE:-./config/resources.yaml}
+        target: /etc/ferrum/resources.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      # host port == container port (see FERRUM_PROXY_HTTP_PORT / FERRUM_PROXY_HTTPS_PORT above)
+      - "${BASTION_BIND_ADDRESS:-127.0.0.1}:${FERRUM_EDGE_HTTP_PORT:-8000}:${FERRUM_EDGE_HTTP_PORT:-8000}/tcp"
+      - "${BASTION_BIND_ADDRESS:-127.0.0.1}:${FERRUM_EDGE_HTTPS_PORT:-8443}:${FERRUM_EDGE_HTTPS_PORT:-8443}/tcp"
+      # Plaintext admin is published on loopback only, whatever BASTION_BIND_ADDRESS is
+      # (docs/hardening.md:233-254: never expose plaintext admin beyond loopback in production).
+      - "127.0.0.1:${FERRUM_EDGE_ADMIN_PORT:-9000}:9000/tcp"
+    healthcheck:
+      # Same probe as the image HEALTHCHECK (Dockerfile.release:38-39), faster cadence for `up --wait`.
+      test: ["CMD", "/app/ferrum-edge", "health"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    depends_on:
+      edge-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+        required: false
+      # Also keeps `up --wait` from treating the finished one-shot as a failure when Nexus is off.
+      postgres-init:
+        condition: service_completed_successfully
+        required: false
+    networks:
+      - bastion
+    labels: *bastion-labels
+
+  # Evaluation-grade PostgreSQL (catalog/dependencies.yaml). Not published on the host.
+  postgres:
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    profiles: [postgres]
+    <<: *hardening
+    # The Alpine image's postgres user; the named volume inherits its ownership from the image.
+    user: "70:70"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    # POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB (+ NEXUS_DB_NAME, NEXUS_DB_PASSWORD for postgres-init).
+    env_file:
+      - path: ${BASTION_SECRETS_DIR}/postgres.env
+        required: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+      - /var/run/postgresql:uid=70,gid=70,mode=2775,size=8m
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+      start_interval: 2s
+    networks:
+      - bastion
+    labels: *bastion-labels
+
+  # One-shot, idempotent: create/refresh the Nexus role and database (config/postgres/nexus-init.sql).
+  postgres-init:
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    profiles: [postgres]
+    <<: *hardening
+    user: "70:70"
+    env_file:
+      - path: ${BASTION_SECRETS_DIR}/postgres.env
+        required: true
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - PGPASSWORD="$$POSTGRES_PASSWORD" exec psql -X -q -h postgres -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f /bastion/nexus-init.sql
+    volumes:
+      - ./config/postgres/nexus-init.sql:/bastion/nexus-init.sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - bastion
+    labels: *bastion-labels
+    restart: "no"
+
+  # EVALUATION ONLY: static token authentication (FERRUM_AUTH_MODE=static) is refused by Foundry
+  # under NODE_ENV=production unless FERRUM_ALLOW_INSECURE_STATIC_AUTH=true (server/config.ts:476-485).
+  # compose.production.yaml replaces this with trusted-proxy auth behind nginx + oauth2-proxy.
+  foundry:
+    image: ${FERRUM_FOUNDRY_IMAGE:-}
+    profiles: [foundry]
+    <<: *hardening
+    restart: unless-stopped
+    # The BFF drains for FERRUM_SHUTDOWN_TIMEOUT (10s); grace must exceed it (docs/deployment.md:596-597).
+    stop_grace_period: 20s
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      # Edge admin over the private network (plaintext); production mode refuses a non-loopback
+      # http:// origin unless FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true (server/config.ts:455-463).
+      FERRUM_ADMIN_URL: http://edge:9000
+      FERRUM_ALLOW_INSECURE_ADMIN_HTTP: "true"
+      FERRUM_AUTH_MODE: static
+      FERRUM_ALLOW_INSECURE_STATIC_AUTH: "true"
+      # Required in static mode: the static principal's namespace grants (server/config.ts:258-276).
+      FERRUM_JWT_NAMESPACES: ${FERRUM_EDGE_NAMESPACE:-ferrum}
+      # Plain-HTTP loopback evaluation: Secure/__Host- cookies would be dropped by some browsers
+      # (deploy/starter/compose.yaml foundry-demo; server/config.ts:566-567).
+      FERRUM_SECURE_COOKIES: "false"
+      FERRUM_ENABLE_HSTS: "false"
+      FERRUM_SHUTDOWN_TIMEOUT: "10000"
+    # FERRUM_JWT_SECRET (= Edge FERRUM_ADMIN_JWT_SECRET), FERRUM_BFF_AUTH_TOKEN.
+    env_file:
+      - path: ${BASTION_SECRETS_DIR}/foundry.env
+        required: true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    ports:
+      - "${BASTION_BIND_ADDRESS:-127.0.0.1}:${FERRUM_FOUNDRY_PORT:-3000}:8080/tcp"
+    healthcheck:
+      # Readiness signs a viewer JWT and calls Edge /health and /namespaces (server/routes/health.ts:62-143).
+      test:
+        - CMD
+        - /nodejs/bin/node
+        - -e
+        - "fetch('http://127.0.0.1:8080/api/health/ready').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    depends_on:
+      edge:
+        condition: service_healthy
+    networks:
+      - bastion
+    labels:
+      <<: *bastion-labels
+      com.ferrumedge.bastion.evaluation-only: "true"
+
+  # Single active writer only (docs/operations.md:2834-2845): never scale this service.
+  nexus:
+    image: ${FERRUM_NEXUS_IMAGE:-}
+    profiles: [nexus]
+    <<: *hardening
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      NODE_ENV: production
+      NEXUS_HOST: 0.0.0.0
+      NEXUS_PORT: "8787"
+      NEXUS_PUBLIC_URL: ${FERRUM_NEXUS_PUBLIC_URL:-http://127.0.0.1:8787}
+      # Plain-HTTP evaluation origin (docker/docker-compose.example.yml); production overlay sets true.
+      NEXUS_COOKIE_SECURE: "false"
+      NEXUS_DB_DRIVER: ${FERRUM_NEXUS_DB_DRIVER:-sqlite}
+      NEXUS_SQLITE_PATH: /app/data/nexus.sqlite
+      FERRUM_ADMIN_URL: http://edge:9000
+      # Nexus's own name for the plaintext opt-in (server/src/config/index.ts:736,795-816).
+      FERRUM_ADMIN_ALLOW_INSECURE_HTTP: "true"
+      # Must equal the Edge namespace (Nexus default is `nexus`, Edge default `ferrum`; docs/operations.md:326-345).
+      FERRUM_NAMESPACE: ${FERRUM_EDGE_NAMESPACE:-ferrum}
+      # Evaluation: let providers publish private/internal upstreams; Edge keeps its default
+      # FERRUM_BACKEND_ALLOW_IPS=both. Production overlay restores the public-only guarantee.
+      NEXUS_ALLOW_PRIVATE_UPSTREAMS: "true"
+    # NEXUS_SECRET_KEY, FERRUM_ADMIN_JWT_SECRET (= Edge's), NEXUS_BOOTSTRAP_TOKEN, NEXUS_DB_URL (postgres).
+    env_file:
+      - path: ${BASTION_SECRETS_DIR}/nexus.env
+        required: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    volumes:
+      # SQLite database (Dockerfile VOLUME /app/data, owned by `node`); unused with postgres.
+      - nexus-data:/app/data
+    ports:
+      - "${BASTION_BIND_ADDRESS:-127.0.0.1}:${FERRUM_NEXUS_PORT:-8787}:8787/tcp"
+    healthcheck:
+      # 503 only when the database probe fails; a gateway outage is 200 `degraded` (docker/Dockerfile:59-64).
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8787/api/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+      start_interval: 2s
+    depends_on:
+      edge:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+        required: false
+      postgres-init:
+        condition: service_completed_successfully
+        required: false
+    networks:
+      - bastion
+    labels:
+      <<: *bastion-labels
+      com.ferrumedge.bastion.evaluation-only: "true"
+
+networks:
+  bastion:
+    ipam:
+      config:
+        - subnet: ${BASTION_NETWORK_SUBNET:-10.231.0.0/24}
+    labels: *bastion-labels
+
+volumes:
+  edge-state:
+    labels: *bastion-labels
+  postgres-data:
+    labels: *bastion-labels
+  nexus-data:
+    labels: *bastion-labels

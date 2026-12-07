@@ -1,0 +1,238 @@
+# Compose bundle (single host)
+
+Docker Compose deployment of Ferrum Edge, with optional PostgreSQL (evaluation), Ferrum Foundry and
+Ferrum Nexus. This directory is the bundle the `ferrum-bastion` CLI renders parameters for
+(`docs/architecture/render-contract.md` section 2). It works without Bastion: everything below is
+plain Docker Compose.
+
+| File | Purpose |
+|---|---|
+| `compose.yaml` | Static base file. Services `edge`, `postgres`, `foundry`, `nexus` plus one-shot helpers `edge-init` and `postgres-init`. Profiles `edge`, `postgres`, `foundry`, `nexus`. |
+| `compose.http3.yaml` | Overlay: publishes UDP on the HTTPS port and forces `FERRUM_ENABLE_HTTP3=true`. |
+| `compose.production.yaml` | Overlay: TLS-terminating nginx + oauth2-proxy in front of Foundry (trusted-proxy auth) and Nexus; removes their host ports. |
+| `config/resources.yaml` | Default (empty, valid) file-mode resources document. |
+| `config/postgres/nexus-init.sql` | Idempotent Nexus role/database bootstrap run by `postgres-init`. |
+| `config/nginx/` | nginx templates for the production overlay (edit `server_name` and the group policy). |
+
+Requirements: Docker Engine 25+ (health check `start_interval`) with the Compose v2 plugin 2.24+
+(`env_file.required`, `!reset`/`!override` in the production overlay), `openssl`. Linux x86_64 or arm64 hosts (all images are
+multi-arch). Run every command from this directory: relative paths in `COMPOSE_FILE` and in
+`FERRUM_EDGE_CONFIG_FILE` defaults resolve against it.
+
+## Quick start without Bastion
+
+```bash
+cd containers/compose
+SECRETS=/etc/ferrum-bastion/demo-dev          # any absolute path OUTSIDE the rendered/ tree
+sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$SECRETS"
+umask 077
+
+ADMIN_JWT="$(openssl rand -hex 32)"           # shared by Edge, Foundry and Nexus (three names)
+PG_PASSWORD="$(openssl rand -hex 24)"
+NEXUS_DB_PASSWORD="$(openssl rand -hex 24)"
+
+cat > "$SECRETS/edge.env" <<EOF
+FERRUM_ADMIN_JWT_SECRET=$ADMIN_JWT
+FERRUM_BASIC_AUTH_HMAC_SECRET=$(openssl rand -hex 32)
+FERRUM_METRICS_BEARER_TOKEN=$(openssl rand -hex 32)
+# database mode only:
+FERRUM_DB_URL=postgres://ferrum:$PG_PASSWORD@postgres:5432/ferrum?sslmode=disable
+EOF
+
+cat > "$SECRETS/postgres.env" <<EOF
+POSTGRES_USER=ferrum
+POSTGRES_PASSWORD=$PG_PASSWORD
+POSTGRES_DB=ferrum
+NEXUS_DB_NAME=nexus
+NEXUS_DB_PASSWORD=$NEXUS_DB_PASSWORD
+EOF
+
+cat > "$SECRETS/foundry.env" <<EOF
+FERRUM_JWT_SECRET=$ADMIN_JWT
+FERRUM_BFF_AUTH_TOKEN=$(openssl rand -hex 32)
+EOF
+
+cat > "$SECRETS/nexus.env" <<EOF
+NEXUS_SECRET_KEY=$(openssl rand -hex 32)
+FERRUM_ADMIN_JWT_SECRET=$ADMIN_JWT
+NEXUS_BOOTSTRAP_TOKEN=$(openssl rand -hex 32)
+# FERRUM_NEXUS_DB_DRIVER=postgres only:
+NEXUS_DB_URL=postgres://nexus:$NEXUS_DB_PASSWORD@postgres:5432/nexus
+EOF
+unset ADMIN_JWT PG_PASSWORD NEXUS_DB_PASSWORD
+
+cat > bastion.env <<EOF
+BASTION_ENVIRONMENT=dev
+BASTION_SECRETS_DIR=$SECRETS
+BASTION_STACK=demo
+COMPOSE_PROFILES=edge,postgres,foundry,nexus
+COMPOSE_PROJECT_NAME=demo-dev
+FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+FERRUM_EDGE_MODE=database
+FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+FERRUM_NEXUS_DB_DRIVER=postgres
+FERRUM_NEXUS_IMAGE=ferrum-bastion/nexus:1.0.0-40e21d0
+EOF
+
+# Nexus publishes no image: build it from the exact release commit (prints the local image id).
+../../scripts/build-nexus-image.sh --commit 40e21d0fc16af459f0edb4b773d891421b61129a \
+  --tag ferrum-bastion/nexus:1.0.0-40e21d0
+
+docker compose --env-file bastion.env up -d --wait
+docker compose --env-file bastion.env ps
+```
+
+Then: Edge proxy `http://127.0.0.1:8000`, Edge admin `http://127.0.0.1:9000` (loopback only),
+Foundry `http://127.0.0.1:3000` (sign in with `FERRUM_BFF_AUTH_TOKEN`), Nexus `http://127.0.0.1:8787`
+(register the first user with `NEXUS_BOOTSTRAP_TOKEN` to become super_admin).
+
+Edge only, file mode: `COMPOSE_PROFILES=edge`, `FERRUM_EDGE_MODE=file`,
+`FERRUM_EDGE_CONFIG_FILE=/abs/path/resources.yaml`, and only `edge.env` (without `FERRUM_DB_URL`).
+The digests above are the suite release 2026.12.0 pins in `catalog/`; always take them from the
+catalog or your `ferrum-stack.lock`.
+
+Secret files are read by the Compose CLI on the host (mode 0600 is fine). Foundry and Nexus have no
+`_FILE` secret indirection, so these values reach the containers as environment variables. Edge
+accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `edge.env`
+(ferrum-edge `docs/configuration.md:8-9`), so the value never touches disk.
+
+## `bastion.env` variables
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `COMPOSE_PROJECT_NAME` | `<stack>-<environment>` | required |
+| `COMPOSE_PROFILES` | comma list of `edge`, `postgres`, `foundry`, `nexus` | `edge` (Compose itself has no default: set it) |
+| `COMPOSE_FILE` | optional overlays, e.g. `compose.yaml:compose.http3.yaml` | `compose.yaml` |
+| `BASTION_SECRETS_DIR` | absolute directory holding `edge.env`, `postgres.env`, `foundry.env`, `nexus.env` | required |
+| `BASTION_STACK`, `BASTION_ENVIRONMENT` | values of the `com.ferrumedge.bastion.*` labels | required |
+| `BASTION_BIND_ADDRESS` | host address for published ports (not the Edge admin port, see below) | `127.0.0.1` |
+| `BASTION_NETWORK_SUBNET` | subnet of the private network; also added to the Edge admin allowlist | `10.231.0.0/24` |
+| `FERRUM_EDGE_IMAGE` | Edge image, `repo@sha256:...` | required |
+| `FERRUM_EDGE_MODE` | `file` or `database` (PostgreSQL) | `file` |
+| `FERRUM_EDGE_NAMESPACE` | Edge `FERRUM_NAMESPACE`; also Nexus `FERRUM_NAMESPACE` and Foundry static grants | `ferrum` |
+| `FERRUM_EDGE_LOG_LEVEL` | Edge `FERRUM_LOG_LEVEL` | `warn` |
+| `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` | Edge proxy ports, published N:N (the same number on the host and in the container) | `8000` / `8443` |
+| `FERRUM_EDGE_ADMIN_PORT` | published host port of the admin API (loopback only; container port 9000) | `9000` |
+| `FERRUM_EDGE_ENABLE_HTTP3` | Edge `FERRUM_ENABLE_HTTP3`; UDP is published only by `compose.http3.yaml` | `false` |
+| `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document | `./config/resources.yaml` |
+| `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | none / `3000` |
+| `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin (`NEXUS_PUBLIC_URL`) | none / `8787` / `http://127.0.0.1:8787` |
+| `FERRUM_NEXUS_DB_DRIVER` | `sqlite` (volume `nexus-data`) or `postgres` (`NEXUS_DB_URL` in `nexus.env`) | `sqlite` |
+| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:f2f98726…` |
+
+Product settings this bundle fixes, with their upstream source, are commented inline in
+`compose.yaml`. Notable ones:
+
+- Edge admin binds `0.0.0.0` inside the container with `FERRUM_ADMIN_ALLOWED_CIDRS=127.0.0.1/32,::1/128,<subnet>`.
+  The allowlist must contain loopback, otherwise the image health probe is refused (Edge v1.0.1
+  checks the allowlist at accept time with no loopback exemption).
+- The admin port is published on `127.0.0.1` only, whatever `BASTION_BIND_ADDRESS` says: plaintext
+  admin must not leave the host.
+- Edge listens on the port numbers it is published on: `FERRUM_PROXY_HTTP_PORT` /
+  `FERRUM_PROXY_HTTPS_PORT` follow `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` and the
+  mappings are `N:N`. Edge advertises HTTP/3 as `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`, so a
+  container port different from the host port would point clients at the wrong UDP port. Ports
+  below 1024 (for example `80`/`443`) work for the non-root image with all capabilities dropped,
+  because Docker sets `net.ipv4.ip_unprivileged_port_start=0` in container network namespaces
+  (verified on Docker 29.5.2). An engine that does not do this (check with
+  `docker run --rm <image> sysctl net.ipv4.ip_unprivileged_port_start`) needs ports of 1024 or above.
+- Foundry (base file) runs `FERRUM_AUTH_MODE=static` with `FERRUM_ALLOW_INSECURE_STATIC_AUTH=true`,
+  `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true`, `FERRUM_SECURE_COOKIES=false` and
+  `FERRUM_JWT_NAMESPACES=<namespace>`. **Evaluation only** (label
+  `com.ferrumedge.bastion.evaluation-only=true`).
+- Nexus (base file) runs `NEXUS_COOKIE_SECURE=false`, `FERRUM_ADMIN_ALLOW_INSECURE_HTTP=true` and
+  `NEXUS_ALLOW_PRIVATE_UPSTREAMS=true`. **Evaluation only.** Exactly one Nexus instance: never scale it.
+
+## Security posture
+
+Every long-running service: read-only root filesystem with `tmpfs` scratch space,
+`no-new-privileges`, `cap_drop: [ALL]`, `restart: unless-stopped`, health checks
+(Edge `ferrum-edge health`, Foundry `/api/health/ready`, Nexus `/api/health`, PostgreSQL `pg_isready`).
+Edge state (`managed-tls`, admin audit spool/fallback) lives on the `edge-state` volume, chowned to
+UID 65532 by `edge-init` (the only service with `CHOWN`/`FOWNER`, no network). PostgreSQL runs as
+UID 70 and is not published. All resources carry `com.ferrumedge.bastion.stack`,
+`com.ferrumedge.bastion.environment` and `com.ferrumedge.bastion.ownership=managed`.
+
+## HTTP/3
+
+Compose cannot publish a port conditionally, so UDP lives in an overlay. Set both:
+
+```bash
+FERRUM_EDGE_ENABLE_HTTP3=true
+COMPOSE_FILE=compose.yaml:compose.http3.yaml
+```
+
+The QUIC listener also needs frontend TLS. Without extra mounts, put the certificate and key in
+`edge.env` as `FERRUM_FRONTEND_TLS_CERT_SOURCE` / `FERRUM_FRONTEND_TLS_KEY_SOURCE` (a double-quoted
+multi-line PEM value, or a `vault://` / `aws://` / `azure://` / `gcp://` reference). UDP on the HTTPS
+port must be open end to end.
+
+The overlay publishes UDP `FERRUM_EDGE_HTTPS_PORT:FERRUM_EDGE_HTTPS_PORT`, the port Edge advertises in
+`Alt-Svc` (for example `FERRUM_EDGE_HTTPS_PORT=443` gives `Alt-Svc: h3=":443"` and `443/udp`). Anything
+in front of the host that rewrites the port (NAT, a load balancer listening elsewhere) breaks the
+upgrade: clients then dial the advertised port.
+
+## Production overlay (single host)
+
+```bash
+COMPOSE_FILE=compose.yaml:compose.production.yaml   # in bastion.env; BASTION_BIND_ADDRESS=0.0.0.0
+```
+
+Adds `proxy` (nginx, the only service on `:443`; keep `FERRUM_EDGE_HTTPS_PORT` off `443` on the same
+bind address, or Docker refuses the second publish) and `oauth2-proxy` (OIDC). Foundry switches to
+`trusted-proxy` auth with Secure cookies and HSTS; Foundry and Nexus lose their host ports; Nexus
+gets Secure cookies, `NEXUS_TRUSTED_PROXIES=<subnet>` and `NEXUS_ALLOW_PRIVATE_UPSTREAMS=false`,
+and Edge gets `FERRUM_BACKEND_ALLOW_IPS=public` (Nexus's public-only guarantee; read the comment in
+the overlay if Edge must reach private backends). Additional files in `BASTION_SECRETS_DIR`:
+
+```bash
+TPS="$(openssl rand -hex 32)"
+printf 'FERRUM_TRUSTED_PROXY_SECRET=%s\n' "$TPS" >> "$SECRETS/foundry.env"   # and remove FERRUM_BFF_AUTH_TOKEN
+install -d -m 0700 "$SECRETS/nginx" "$SECRETS/tls"
+printf 'set $ferrum_proxy_secret "%s";\n' "$TPS" > "$SECRETS/nginx/ferrum-proxy-secret.conf"
+unset TPS
+# $SECRETS/tls/{foundry,portal}.{crt,key}: certificates for the two server_name values
+# $SECRETS/oauth2-proxy.env: see ferrum-foundry deploy/starter/oauth2-proxy.env.example
+#   (OAUTH2_PROXY_COOKIE_SECRET: openssl rand -base64 32 | tr -- '+/' '-_')
+```
+
+Edit `config/nginx/bastion.conf` (`server_name`; the portal name must match
+`FERRUM_NEXUS_PUBLIC_URL`) and `config/nginx/identity/policy.conf` (groups → role/namespaces).
+
+## Operations
+
+- Status: `docker compose --env-file bastion.env ps`; logs: `... logs -f edge`.
+- File mode, new resources document: validate it first
+  (`docker run --rm -v /abs/new.yaml:/r.yaml:ro <FERRUM_EDGE_IMAGE> validate --mode file --spec /r.yaml`),
+  replace the file atomically, then `docker compose --env-file bastion.env restart edge`. A single-file
+  bind mount pins the old inode after an atomic rename, so `docker compose kill -s HUP edge` only sees
+  in-place edits, which upstream warns against. The file must be readable by UID 65532 (0644 on
+  Docker Desktop/colima shares; Edge logs a world-readable warning).
+- Upgrade: change image digests in `bastion.env`, back up first (Edge `GET /backup`, `pg_dump`, Nexus
+  database), then `up -d --wait`. Nexus schema upgrades need `node server/dist/db/migrate-cli.js` from
+  the new image with Nexus stopped (ferrum-nexus `docs/operations.md`).
+- Remove: `docker compose --env-file bastion.env down` keeps volumes; `down -v` deletes all data.
+
+## What is verified
+
+`tests/e2e/compose/run.sh` (results in `tests/e2e/compose/RESULTS.md`) runs on real containers:
+file mode proxying to a backend, database mode with PostgreSQL (admin write + proxied request), the
+full suite (Foundry ready, Nexus healthy and reaching Edge), idempotent re-`up`, clean `down -v`,
+and the HTTP/3 overlay on a non-default port (18443 published N:N for TCP and UDP, QUIC listener
+started, `Alt-Svc: h3=":18443"` on a proxied HTTPS response). An actual HTTP/3 request over UDP was
+not made (no HTTP/3-capable client in the test environment). Binding ports 80/443 as UID 65532
+with all capabilities dropped was checked by hand on Docker 29.5.2. The production overlay passed
+`docker compose config` and `nginx -t`, and a manual run (2026-12-06) showed Nexus served through
+nginx/TLS and Foundry healthy in trusted-proxy mode; the OIDC login path was **not** exercised
+(no identity provider in the test environment).
+
+## Limitations
+
+- PostgreSQL here is evaluation-grade (single container, no backups, no TLS). Use a managed database
+  by pointing `FERRUM_DB_URL` / `NEXUS_DB_URL` elsewhere and dropping the `postgres` profile.
+- Database mode in this bundle is PostgreSQL only (`FERRUM_DB_TYPE=postgres`).
+- Edge admin traffic from Foundry/Nexus is plaintext on the private bridge network, also with the
+  production overlay (no admin TLS material in the render contract).
+- No CP/DP topology on Compose; use the VM (Ansible) or Kubernetes targets.
+- The production overlay publishes nginx on port 443 and has no port variable.
+- Compose resource limits are not set; size the host per ferrum-edge `docs/infrastructure_sizing.md`.
