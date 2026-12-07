@@ -1,0 +1,36 @@
+# ferrum_nexus: Ferrum Nexus (developer portal) from a digest-pinned image under systemd.
+# Nexus publishes no image: build one with scripts/build-nexus-image.sh and push it to your registry.
+# Variable names in the container: ferrum-nexus@v1.0.0 server/src/config/index.ts:630-767.
+ferrum_nexus_image: "" # repo@sha256:... (required)
+
+# ---- role defaults (not written by the CLI) ---------------------------------------------------
+ferrum_nexus_container_runtime: "{{ ferrum_container_runtime_engine | default('docker') }}"
+ferrum_nexus_container_name: ferrum-nexus
+ferrum_nexus_config_dir: /etc/ferrum
+ferrum_nexus_group: ferrum # group of the env files (shared with ferrum_edge)
+ferrum_nexus_gid: 65532
+# Data directory mounted at /app/data (SQLite database; docs/operations.md:1646-1647).
+ferrum_nexus_data_dir: /var/lib/ferrum-nexus
+# Runtime user of the image (`USER node` of node:22-bookworm-slim = 1000:1000).
+ferrum_nexus_uid: 1000
+ferrum_nexus_gid_runtime: 1000
+ferrum_nexus_host: 127.0.0.1 # NEXUS_HOST; a reverse proxy on the host terminates TLS
+ferrum_nexus_port: 8787 # NEXUS_PORT
+ferrum_nexus_public_url: "" # NEXUS_PUBLIC_URL, required in production (public https origin)
+ferrum_nexus_trusted_proxies: loopback # NEXUS_TRUSTED_PROXIES
+ferrum_nexus_admin_url: http://127.0.0.1:9000 # FERRUM_ADMIN_URL (Edge admin API)
+# FERRUM_NAMESPACE must equal the namespace of the Edge that serves traffic (Nexus default "nexus").
+ferrum_nexus_namespace: "{{ ferrum_edge_namespace | default('ferrum') }}"
+ferrum_nexus_db_driver: sqlite # NEXUS_DB_DRIVER: sqlite | postgres | mysql | mongodb
+# Further non-secret Nexus settings (for example NEXUS_SMTP_HOST, FERRUM_GATEWAY_PUBLIC_URL).
+ferrum_nexus_env: {}
+# Nexus variable -> BASTION_SECRET_<NAME> on the controller (render contract section 4).
+ferrum_nexus_secret_env_names:
+  NEXUS_SECRET_KEY: NEXUS_SECRET_KEY
+  FERRUM_ADMIN_JWT_SECRET: EDGE_ADMIN_JWT # must equal Edge FERRUM_ADMIN_JWT_SECRET
+  NEXUS_BOOTSTRAP_TOKEN: NEXUS_BOOTSTRAP_TOKEN
+  NEXUS_DB_URL: NEXUS_DB_URL
+  NEXUS_SMTP_PASSWORD: NEXUS_SMTP_PASSWORD
+  FERRUM_METRICS_BEARER_TOKEN: EDGE_METRICS_BEARER
+ferrum_nexus_health_retries: 90
+ferrum_nexus_health_delay: 2

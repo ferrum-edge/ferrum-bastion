@@ -1,0 +1,5 @@
+{# systemd EnvironmentFile value quoting: double quotes, backslash and quote escaped. #}
+{% macro q(value) -%}
+{%- set text = (value | lower) if value is boolean else (value | string) -%}
+"{{ text | replace('\\', '\\\\') | replace('"', '\\"') }}"
+{%- endmacro %}

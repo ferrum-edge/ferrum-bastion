@@ -1,0 +1,39 @@
+- name: Install Docker CE (Debian family)
+  ansible.builtin.include_tasks: docker_debian.yml
+  when:
+    - ferrum_container_runtime_install
+    - ferrum_container_runtime_engine == 'docker'
+    - ansible_facts['os_family'] == 'Debian'
+
+- name: Install Docker CE (RHEL family)
+  ansible.builtin.include_tasks: docker_redhat.yml
+  when:
+    - ferrum_container_runtime_install
+    - ferrum_container_runtime_engine == 'docker'
+    - ansible_facts['os_family'] == 'RedHat'
+
+- name: Install Podman
+  ansible.builtin.package:
+    name: "{{ ferrum_container_runtime_podman_packages }}"
+    state: present
+  when:
+    - ferrum_container_runtime_install
+    - ferrum_container_runtime_engine == 'podman'
+
+- name: Enable and start Docker
+  ansible.builtin.systemd_service:
+    name: docker.service
+    enabled: true
+    state: started
+  when: ferrum_container_runtime_engine == 'docker'
+
+- name: Check the engine binary
+  ansible.builtin.stat:
+    path: "/usr/bin/{{ ferrum_container_runtime_engine }}"
+  register: ferrum_container_runtime_bin
+
+- name: Require the engine binary
+  ansible.builtin.assert:
+    that: ferrum_container_runtime_bin.stat.executable | default(false) or ansible_check_mode
+    fail_msg: "/usr/bin/{{ ferrum_container_runtime_engine }} is missing."
+    quiet: true

@@ -1,0 +1,19 @@
+- name: Import Docker's repository key (fingerprint checked)
+  ansible.builtin.rpm_key:
+    key: "{{ ferrum_container_runtime_docker_repo_base }}/rhel/gpg"
+    fingerprint: "{{ ferrum_container_runtime_docker_rhel_fingerprint }}"
+    state: present
+
+- name: Add Docker's dnf repository
+  ansible.builtin.yum_repository:
+    name: docker-ce-stable
+    description: Docker CE Stable
+    baseurl: "{{ ferrum_container_runtime_docker_repo_base }}/rhel/$releasever/$basearch/stable"
+    gpgcheck: true
+    gpgkey: "{{ ferrum_container_runtime_docker_repo_base }}/rhel/gpg"
+    enabled: true
+
+- name: Install Docker CE
+  ansible.builtin.dnf:
+    name: "{{ ferrum_container_runtime_docker_packages }}"
+    state: present

@@ -1,0 +1,50 @@
+# Converge a Ferrum Bastion VM deployment (render contract section 4).
+#   cd ansible && ansible-playbook playbooks/site.yml
+# Secrets: export BASTION_SECRET_<NAME> in the controller environment first (see README.md).
+- name: Prepare Ferrum hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  roles:
+    - role: ferrum_host
+
+- name: Install the container runtime where a product runs from an image
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  tasks:
+    - name: Apply ferrum_container_runtime
+      ansible.builtin.include_role:
+        name: ferrum_container_runtime
+      when: >-
+        'ferrum_foundry' in group_names or 'ferrum_nexus' in group_names
+        or (ferrum_edge_install_method | default('binary')) == 'container'
+
+# Control planes first: data planes need a reachable CP to become ready.
+- name: Deploy Ferrum Edge control planes
+  hosts: ferrum_cp
+  pre_tasks:
+    - name: Require cp mode on ferrum_cp hosts
+      ansible.builtin.assert:
+        that: (ferrum_edge_mode | default('file')) == 'cp'
+        fail_msg: Hosts in ferrum_cp need ferrum_edge_mode=cp (set it in the group's vars).
+        quiet: true
+  roles:
+    - role: ferrum_edge
+
+- name: Deploy Ferrum Edge gateways and data planes
+  hosts: ferrum_edge:ferrum_dp:!ferrum_cp
+  pre_tasks:
+    - name: Require dp mode on ferrum_dp hosts
+      ansible.builtin.assert:
+        that: "'ferrum_dp' not in group_names or (ferrum_edge_mode | default('file')) == 'dp'"
+        fail_msg: Hosts in ferrum_dp need ferrum_edge_mode=dp (set it in the group's vars).
+        quiet: true
+  roles:
+    - role: ferrum_edge
+
+- name: Deploy Ferrum Foundry
+  hosts: ferrum_foundry
+  roles:
+    - role: ferrum_foundry
+
+- name: Deploy Ferrum Nexus
+  hosts: ferrum_nexus
+  roles:
+    - role: ferrum_nexus

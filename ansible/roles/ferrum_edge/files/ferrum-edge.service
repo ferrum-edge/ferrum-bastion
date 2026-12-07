@@ -1,0 +1,51 @@
+# Canonical systemd unit for Ferrum Edge installed from the release binary.
+# Upstream ships no unit file; this one follows upstream guidance: run under a supervisor
+# (release builds use panic=abort), raise LimitNOFILE, allow the SIGTERM drain budget
+# (worst case 78s at defaults; 110s grace like the upstream Helm chart), reload file mode on SIGHUP.
+# Used verbatim by ansible/roles/ferrum_edge and terraform/modules/common/edge-cloud-init;
+# tests/unit/systemd_unit_parity.sh fails if the copies diverge.
+[Unit]
+Description=Ferrum Edge gateway
+Documentation=https://github.com/ferrum-edge/ferrum-edge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ferrum
+Group=ferrum
+EnvironmentFile=/etc/ferrum/ferrum-edge.env
+EnvironmentFile=-/etc/ferrum/ferrum-edge.secrets.env
+WorkingDirectory=/var/lib/ferrum
+ExecStart=/usr/local/bin/ferrum-edge run
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=110
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+StateDirectory=ferrum
+StateDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/ferrum
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,39 @@
+argument_specs:
+  main:
+    short_description: Prepare a Linux host for Ferrum products
+    options:
+      bastion_stack:
+        type: str
+        required: true
+        description: Stack name (metadata.name); recorded in /etc/ferrum/bastion.json.
+      bastion_environment:
+        type: str
+        required: true
+        description: Environment name; recorded in /etc/ferrum/bastion.json.
+      ferrum_host_lock_digest:
+        type: str
+        description: sha256 of ferrum-stack.lock (from bastion_lock_digest); empty when deployed by hand.
+      ferrum_host_config_dir:
+        type: path
+      ferrum_host_packages_debian:
+        type: list
+        elements: str
+      ferrum_host_packages_redhat:
+        type: list
+        elements: str
+      ferrum_host_sysctls:
+        type: dict
+      ferrum_host_apply_sysctls:
+        type: bool
+      ferrum_host_nofile_limit:
+        type: int
+      ferrum_host_limits_user:
+        type: str
+      ferrum_host_time_sync:
+        type: bool
+      ferrum_host_hardening_enabled:
+        type: bool
+      ferrum_host_hardening_sysctls:
+        type: dict
+      ferrum_host_disable_core_dumps:
+        type: bool

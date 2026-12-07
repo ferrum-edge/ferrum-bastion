@@ -1,0 +1,20 @@
+- name: Read the ferrum-foundry unit state
+  ansible.builtin.command:
+    argv: [systemctl, show, ferrum-foundry.service, "--property=ActiveState,UnitFileState"]
+  register: ferrum_foundry_unit_state
+  changed_when: false
+  check_mode: false
+
+- name: Require ferrum-foundry enabled and active
+  ansible.builtin.assert:
+    that:
+      - "'ActiveState=active' in ferrum_foundry_unit_state.stdout_lines"
+      - "'UnitFileState=enabled' in ferrum_foundry_unit_state.stdout_lines"
+    fail_msg: "ferrum-foundry.service is not enabled and active: {{ ferrum_foundry_unit_state.stdout_lines | join(', ') }}"
+    quiet: true
+
+- name: Probe Foundry readiness
+  ansible.builtin.uri:
+    url: "http://{{ ferrum_foundry_probe_host }}:{{ ferrum_foundry_port }}/api/health/ready"
+    status_code: 200
+  check_mode: false

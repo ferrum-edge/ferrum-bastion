@@ -1,0 +1,21 @@
+# Dynamic inventory example: amazon.aws.aws_ec2 (ansible-galaxy collection install amazon.aws).
+# The file name must end in aws_ec2.yml. Credentials come from the usual AWS SDK chain.
+# Hosts are selected by the Bastion cloud tags (render contract section 7) and grouped by a
+# "ferrum-ansible-group" tag that you set to the inventory group name (an example convention:
+# Bastion's Terraform fleets do not set it).
+plugin: amazon.aws.aws_ec2
+regions: [eu-west-1]
+filters:
+  instance-state-name: running
+  tag:managed-by: ferrum-bastion
+  tag:bastion-stack: shop
+  tag:bastion-environment: prod
+keyed_groups:
+  - key: tags['ferrum-ansible-group'] | default('ungrouped')
+    prefix: ""
+    separator: ""
+groups:
+  ferrum_edge: "tags.get('ferrum-ansible-group', '') in ['ferrum_edge', 'ferrum_cp', 'ferrum_dp']"
+hostnames: [private-ip-address]
+compose:
+  ansible_host: private_ip_address

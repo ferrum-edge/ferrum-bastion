@@ -1,0 +1,58 @@
+# Read-only checks (playbooks/verify.yml). Reports, never changes.
+- name: Read the ferrum-edge unit state
+  ansible.builtin.command:
+    argv: [systemctl, show, ferrum-edge.service, "--property=ActiveState,UnitFileState"]
+  register: ferrum_edge_unit_state
+  changed_when: false
+  check_mode: false
+
+- name: Require ferrum-edge enabled and active
+  ansible.builtin.assert:
+    that:
+      - "'ActiveState=active' in ferrum_edge_unit_state.stdout_lines"
+      - "'UnitFileState=enabled' in ferrum_edge_unit_state.stdout_lines"
+    fail_msg: "ferrum-edge.service is not enabled and active: {{ ferrum_edge_unit_state.stdout_lines | join(', ') }}"
+    quiet: true
+
+- name: Check the installed binary
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_binary_path }}"
+    checksum_algorithm: sha256
+  register: ferrum_edge_binary_stat
+  when: ferrum_edge_install_method == 'binary'
+
+- name: Require the pinned binary digest
+  ansible.builtin.assert:
+    that: ferrum_edge_binary_stat.stat.checksum | default('') == ferrum_edge_expected_sha256
+    fail_msg: "{{ ferrum_edge_binary_path }} does not match the pinned sha256 for {{ ferrum_edge_arch }}."
+    quiet: true
+  when: ferrum_edge_install_method == 'binary'
+
+- name: Check the env file permissions
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_config_dir }}/{{ item }}"
+  loop: [ferrum-edge.env, ferrum-edge.secrets.env]
+  register: ferrum_edge_env_stat
+
+- name: Require 0640 root:ferrum env files
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.mode == '0640'
+      - item.stat.pw_name == 'root'
+      - item.stat.gr_name == ferrum_edge_group
+    fail_msg: "{{ item.item }} must exist with mode 0640, owner root, group {{ ferrum_edge_group }}."
+    quiet: true
+  loop: "{{ ferrum_edge_env_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Probe Ferrum Edge readiness
+  ansible.builtin.uri:
+    url: "{{ ferrum_edge_health_url }}"
+    validate_certs: "{{ ferrum_edge_health_validate_certs }}"
+    return_content: true
+    status_code: 200
+  register: ferrum_edge_verify_health
+  failed_when: ferrum_edge_verify_health.status != 200 or not (ferrum_edge_verify_health.json.ready | default(false))
+  check_mode: false

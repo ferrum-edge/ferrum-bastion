@@ -1,0 +1,62 @@
+- name: Check supported operating system
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] in ['Debian', 'RedHat']
+      - ansible_facts['system'] == 'Linux'
+    fail_msg: "ferrum_host supports Debian/Ubuntu and RHEL-family Linux, not {{ ansible_facts['distribution'] }}"
+    quiet: true
+
+- name: Install base packages (Debian family)
+  ansible.builtin.apt:
+    name: "{{ ferrum_host_packages_debian + (['systemd-timesyncd'] if ferrum_host_time_sync else []) }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Install base packages (RHEL family)
+  ansible.builtin.dnf:
+    name: "{{ ferrum_host_packages_redhat + (['chrony'] if ferrum_host_time_sync else []) }}"
+    state: present
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: Enable time synchronisation
+  ansible.builtin.systemd_service:
+    name: "{{ 'systemd-timesyncd' if ansible_facts['os_family'] == 'Debian' else 'chronyd' }}"
+    enabled: true
+    # Containers inherit the host clock; the service refuses to run there.
+    state: "{{ omit if ferrum_host_in_container else 'started' }}"
+  when: ferrum_host_time_sync
+
+- name: Write kernel tuning
+  ansible.builtin.template:
+    src: sysctl.conf.j2
+    dest: /etc/sysctl.d/90-ferrum-bastion.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Apply ferrum sysctls
+
+- name: Write resource limits
+  ansible.builtin.template:
+    src: limits.conf.j2
+    dest: /etc/security/limits.d/90-ferrum-bastion.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the Ferrum configuration directory
+  ansible.builtin.file:
+    path: "{{ ferrum_host_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the ownership record
+  ansible.builtin.template:
+    src: bastion.json.j2
+    dest: "{{ ferrum_host_config_dir }}/bastion.json"
+    owner: root
+    group: root
+    mode: "0644"

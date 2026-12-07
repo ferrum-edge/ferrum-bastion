@@ -1,0 +1,34 @@
+# Read-only verification: units enabled and active, health endpoints ready, binary digest,
+# env file permissions and the ownership record. Changes nothing (changed=0).
+#   cd ansible && ansible-playbook playbooks/verify.yml
+- name: Verify host ownership
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  tasks:
+    - name: Verify the ownership record
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify.yml
+
+- name: Verify Ferrum Edge
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp
+  tasks:
+    - name: Verify ferrum_edge
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: verify.yml
+
+- name: Verify Ferrum Foundry
+  hosts: ferrum_foundry
+  tasks:
+    - name: Verify ferrum_foundry
+      ansible.builtin.include_role:
+        name: ferrum_foundry
+        tasks_from: verify.yml
+
+- name: Verify Ferrum Nexus
+  hosts: ferrum_nexus
+  tasks:
+    - name: Verify ferrum_nexus
+      ansible.builtin.include_role:
+        name: ferrum_nexus
+        tasks_from: verify.yml

@@ -1,0 +1,127 @@
+- name: Validate Ferrum Nexus inputs
+  ansible.builtin.assert:
+    that:
+      - ferrum_nexus_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
+      - ferrum_nexus_public_url is match('^https?://[^/?#@]+/?$')
+      - (groups['ferrum_nexus'] | default([inventory_hostname])) | length == 1
+      - ferrum_nexus_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - ferrum_nexus_env.keys() | intersect(ferrum_nexus_reserved_env + (ferrum_nexus_secret_env_names.keys() | list)) | length == 0
+    fail_msg: >-
+      ferrum_nexus_image must be repo@sha256:<64 hex> (scripts/build-nexus-image.sh), ferrum_nexus_public_url an
+      origin, exactly one host may be in ferrum_nexus (one active writer), and ferrum_nexus_env may not set
+      role-owned or secret names.
+    quiet: true
+
+- name: Find required secrets missing from the controller environment
+  ansible.builtin.set_fact:
+    ferrum_nexus_missing_secrets: >-
+      {%- set missing = [] -%}
+      {%- for key in ferrum_nexus_required_secrets -%}
+      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_nexus_secret_env_names[key], default='') | length == 0 -%}
+      {%- set _ = missing.append('BASTION_SECRET_' ~ ferrum_nexus_secret_env_names[key] ~ ' (' ~ key ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ missing }}
+  no_log: true
+
+- name: Require Nexus's secrets
+  ansible.builtin.assert:
+    that: ferrum_nexus_missing_secrets | length == 0
+    fail_msg: "Ferrum Nexus needs {{ ferrum_nexus_missing_secrets | join(', ') }} in the controller environment."
+    quiet: true
+
+- name: Check the container runtime
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_runtime_bin }}"
+  register: ferrum_nexus_runtime_stat
+
+- name: Require the container runtime (role ferrum_container_runtime)
+  ansible.builtin.assert:
+    that: ferrum_nexus_runtime_stat.stat.executable | default(false)
+    fail_msg: "{{ ferrum_nexus_runtime_bin }} not found; apply ferrum_container_runtime first."
+    quiet: true
+
+- name: Create the ferrum group
+  ansible.builtin.group:
+    name: "{{ ferrum_nexus_group }}"
+    gid: "{{ ferrum_nexus_gid }}"
+    system: true
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ ferrum_nexus_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the data directory
+  ansible.builtin.file:
+    path: "{{ ferrum_nexus_data_dir }}"
+    state: directory
+    owner: "{{ ferrum_nexus_uid }}"
+    group: "{{ ferrum_nexus_gid_runtime }}"
+    mode: "0750"
+
+- name: Look up the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_nexus_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_nexus_image }}"]
+  register: ferrum_nexus_image_inspect
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Pull the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_nexus_runtime_bin }}", pull, "{{ ferrum_nexus_image }}"]
+  when: ferrum_nexus_image_inspect.rc != 0
+  changed_when: true
+  notify: Restart ferrum-nexus
+
+- name: Write non-secret settings
+  ansible.builtin.template:
+    src: ferrum-nexus.env.j2
+    dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+    owner: root
+    group: "{{ ferrum_nexus_group }}"
+    mode: "0640"
+  notify: Restart ferrum-nexus
+
+- name: Write secret settings
+  ansible.builtin.template:
+    src: ferrum-nexus.secrets.env.j2
+    dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    owner: root
+    group: "{{ ferrum_nexus_group }}"
+    mode: "0640"
+  no_log: true
+  notify: Restart ferrum-nexus
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: ferrum-nexus.service.j2
+    dest: /etc/systemd/system/ferrum-nexus.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart ferrum-nexus
+
+- name: Apply pending restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start ferrum-nexus
+  ansible.builtin.systemd_service:
+    name: ferrum-nexus.service
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait until Nexus reports healthy
+  ansible.builtin.uri:
+    url: "http://{{ ferrum_nexus_probe_host }}:{{ ferrum_nexus_port }}/api/health"
+    status_code: 200
+  register: ferrum_nexus_health
+  until: ferrum_nexus_health.status == 200
+  retries: "{{ ferrum_nexus_health_retries }}"
+  delay: "{{ ferrum_nexus_health_delay }}"
+  when: not ansible_check_mode

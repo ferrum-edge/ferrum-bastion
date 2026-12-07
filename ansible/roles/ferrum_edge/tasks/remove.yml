@@ -1,0 +1,36 @@
+# Removal of what this role created (playbooks/remove.yml checks ownership and confirmation first).
+- name: Stop and disable ferrum-edge
+  ansible.builtin.systemd_service:
+    name: ferrum-edge.service
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Remove ferrum-edge files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/ferrum-edge.service
+    - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+    - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+    - "{{ ferrum_edge_resources_path }}"
+    - "{{ ferrum_edge_binary_path }}"
+    - "{{ ferrum_edge_download_dir }}"
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  changed_when: false
+
+- name: Remove the state directory (bastion_remove_data=true only)
+  ansible.builtin.file:
+    path: "{{ ferrum_edge_state_dir }}"
+    state: absent
+  when: bastion_remove_data | default(false) | bool
+
+- name: Remove the ferrum user (bastion_remove_data=true only)
+  ansible.builtin.user:
+    name: "{{ ferrum_edge_user }}"
+    state: absent
+  when: bastion_remove_data | default(false) | bool

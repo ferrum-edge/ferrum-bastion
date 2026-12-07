@@ -1,0 +1,27 @@
+- name: Stop and disable ferrum-nexus
+  ansible.builtin.systemd_service:
+    name: ferrum-nexus.service
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Remove ferrum-nexus files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/ferrum-nexus.service
+    - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+    - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  changed_when: false
+
+# The SQLite database and uploads; Nexus encrypted settings are unreadable without NEXUS_SECRET_KEY.
+- name: Remove the data directory (bastion_remove_data=true only)
+  ansible.builtin.file:
+    path: "{{ ferrum_nexus_data_dir }}"
+    state: absent
+  when: bastion_remove_data | default(false) | bool

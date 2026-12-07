@@ -1,0 +1,331 @@
+#!/usr/bin/env bash
+# Integration test for the Ansible bundle (ansible/): static checks, then a real converge of the
+# binary-method Edge role into an Ubuntu 24.04 container that runs systemd as PID 1.
+#
+#   tests/integration/ansible/run.sh                # static checks + converge
+#   tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check
+#
+# Needs: docker, python3, ansible-core >= 2.16, ansible-lint, yamllint and the community.docker
+# collection (docker connection plugin). BASTION_IT_COLLECTIONS_PATH is passed to Ansible as
+# ANSIBLE_COLLECTIONS_PATH when set. The converge downloads the Edge release binary from GitHub.
+# Scratch output: tests/integration/ansible/.work/ (git-ignored); evidence (redacted logs and
+# RESULTS.md): tests/integration/ansible/.work/evidence/. The container and the test image tag
+# are removed at the end (BASTION_IT_KEEP_IMAGE=1 keeps the image for faster reruns).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+bundle="$repo/ansible"
+image="ferrum-bastion-test/ubuntu2404-systemd:local"
+work_parent="${BASTION_IT_TMPDIR:-$here/.work}"
+evidence="${BASTION_IT_EVIDENCE_DIR:-$here/.work/evidence}"
+keep_image="${BASTION_IT_KEEP_IMAGE:-0}"
+static_only=0
+if [[ "${1:-}" == "--static-only" ]]; then static_only=1; fi
+
+log() { printf '[ansible-it] %s\n' "$*" >&2; }
+die() { log "FAIL: $*"; exit 1; }
+now() { python3 -c 'import time; print(f"{time.time():.3f}")'; }
+elapsed() { python3 -c "import sys; print(f'{float(sys.argv[2]) - float(sys.argv[1]):.1f}')" "$1" "$2"; }
+
+for tool in docker python3 ansible-playbook ansible-lint yamllint ansible-galaxy; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+if [[ -n "${BASTION_IT_COLLECTIONS_PATH:-}" ]]; then
+  export ANSIBLE_COLLECTIONS_PATH="$BASTION_IT_COLLECTIONS_PATH"
+fi
+export ANSIBLE_NOCOLOR=1 ANSIBLE_FORCE_COLOR=0 ANSIBLE_RETRY_FILES_ENABLED=0
+ansible-galaxy collection list community.docker 2>/dev/null | grep -q '^community\.docker ' \
+  || die "the community.docker collection is required (ansible-galaxy collection install community.docker)"
+
+mkdir -p "$work_parent" "$evidence"
+find "$evidence" -maxdepth 1 -type f \( -name '*.log' -o -name '*.md' \) -exec rm -f {} +
+work=$(mktemp -d "$work_parent/bastion-ansible-it.XXXXXX")
+container="bastion-ansible-it-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr '[:upper:]' '[:lower:]')"
+results=()
+status="FAIL"
+image_built=0
+secret_values=()
+
+record() { results+=("| $1 | $2 | $3 |"); }
+
+# Redacted copy of a log into the evidence directory (every test secret value is replaced).
+capture() {
+  local src=$1 dest=$2
+  python3 -I -c '
+import os, sys
+data = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for key, value in os.environ.items():
+    if key.startswith("BASTION_SECRET_") and value:
+        data = data.replace(value, "[REDACTED]")
+open(sys.argv[2], "w", encoding="utf-8").write(data)
+' "$src" "$dest"
+}
+
+write_results() {
+  {
+    printf '# Ansible integration results\n\n'
+    printf 'Overall: **%s** (%s)\n\n' "$status" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf -- '- ansible-core: %s\n' "$(ansible --version 2>/dev/null | head -1)"
+    printf -- '- ansible-lint: %s\n' "$(ansible-lint --version 2>/dev/null | head -1)"
+    printf -- '- Docker: %s (%s)\n' "$(docker version --format '{{.Server.Version}}' 2>/dev/null || echo n/a)" \
+      "$(docker info --format '{{.OSType}}/{{.Architecture}}' 2>/dev/null || echo n/a)"
+    printf -- '- Target: %s (systemd PID 1, privileged container)\n\n' "$image"
+    printf '| Step | Result | Seconds |\n|---|---|---|\n'
+    printf '%s\n' "${results[@]}"
+  } >"$evidence/RESULTS.md"
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+  if [[ $rc -ne 0 ]]; then
+    for f in "$work"/*.log; do [[ -f "$f" ]] && capture "$f" "$evidence/$(basename "$f")"; done
+    if docker inspect "$container" >/dev/null 2>&1; then
+      docker exec "$container" journalctl -u ferrum-edge.service --no-pager -n 200 >"$work/journal.log" 2>&1
+      capture "$work/journal.log" "$evidence/journal.log"
+    fi
+  fi
+  if docker inspect "$container" >/dev/null 2>&1; then
+    docker rm -f "$container" >/dev/null 2>&1 || log "could not remove container $container"
+  fi
+  if [[ $image_built -eq 1 && "$keep_image" != "1" ]]; then
+    docker image rm "$image" >/dev/null 2>&1 || log "could not remove image $image"
+  fi
+  write_results
+  case "$work" in
+    "$work_parent"/bastion-ansible-it.?*) rm -rf -- "$work" ;;
+  esac
+  log "results: $evidence/RESULTS.md ($status)"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+# --- static checks --------------------------------------------------------------------------
+t0=$(now)
+(cd "$repo" && yamllint -s -c .yamllint.yaml ansible tests/integration/ansible vm) >"$work/yamllint.log" 2>&1 \
+  || { cat "$work/yamllint.log" >&2; die "yamllint"; }
+record "yamllint (ansible/, vm/, tests/integration/ansible/)" pass "$(elapsed "$t0" "$(now)")"
+
+t0=$(now)
+(cd "$bundle" && ansible-lint --offline --strict --profile production) >"$work/ansible-lint.log" 2>&1 \
+  || { cat "$work/ansible-lint.log" >&2; die "ansible-lint"; }
+record "ansible-lint --profile production --strict" pass "$(elapsed "$t0" "$(now)")"
+
+t0=$(now)
+for playbook in "$bundle"/playbooks/*.yml; do
+  (cd "$bundle" && ansible-playbook --syntax-check -i inventories/examples/static.yml "$playbook") \
+    >>"$work/syntax.log" 2>&1 || { cat "$work/syntax.log" >&2; die "syntax-check $(basename "$playbook")"; }
+done
+record "ansible-playbook --syntax-check (5 playbooks)" pass "$(elapsed "$t0" "$(now)")"
+
+if [[ $static_only -eq 1 ]]; then
+  status="PASS (static only)"
+  exit 0
+fi
+
+# --- converge target ------------------------------------------------------------------------
+t0=$(now)
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  image_built=1
+fi
+docker build --quiet --tag "$image" --file "$here/Dockerfile.ubuntu2404-systemd" "$here" >"$work/build.log" 2>&1 \
+  || { cat "$work/build.log" >&2; die "docker build"; }
+docker run --detach --name "$container" --hostname it-edge --privileged --cgroupns=private \
+  --tmpfs /run --tmpfs /run/lock --label com.ferrumedge.bastion.test=ansible-it "$image" >/dev/null
+for _ in $(seq 1 60); do
+  state=$(docker exec "$container" systemctl is-system-running 2>/dev/null || true)
+  [[ "$state" == "running" || "$state" == "degraded" ]] && break
+  sleep 1
+done
+[[ "$state" == "running" || "$state" == "degraded" ]] || die "systemd did not boot in $container ($state)"
+record "systemd target container boot" "pass ($state)" "$(elapsed "$t0" "$(now)")"
+
+mkdir -p "$work/group_vars/all"
+cat >"$work/inventory.yml" <<EOF
+all:
+  children:
+    ferrum_edge:
+      hosts:
+        it-edge:
+          ansible_connection: community.docker.docker
+          ansible_host: $container
+          ansible_python_interpreter: /usr/bin/python3
+      children:
+        ferrum_cp:
+        ferrum_dp:
+    ferrum_foundry:
+    ferrum_nexus:
+EOF
+cat >"$work/group_vars/all/bastion.yml" <<'EOF'
+bastion_stack: it
+bastion_environment: ansible
+ferrum_edge_mode: file
+ferrum_edge_env:
+  FERRUM_LOG_LEVEL: info
+EOF
+cat >"$work/resources.valid.yaml" <<'EOF'
+version: "1"
+resource_counts: {proxies: 1, consumers: 0, plugin_configs: 0, upstreams: 0}
+proxies:
+  - id: bastion-it
+    listen_path: /bastion-it
+    backend_scheme: http
+    backend_host: 127.0.0.1
+    backend_port: 9
+    strip_listen_path: true
+consumers: []
+plugin_configs: []
+upstreams: []
+EOF
+# Integrity seal declares two proxies but carries one: `ferrum-edge validate` must refuse it.
+sed 's/proxies: 1,/proxies: 2,/' "$work/resources.valid.yaml" >"$work/resources.invalid.yaml"
+
+# Secrets only through the controller environment; values are random and must never appear in logs.
+BASTION_SECRET_EDGE_ADMIN_JWT=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+BASTION_SECRET_EDGE_METRICS_BEARER=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export BASTION_SECRET_EDGE_ADMIN_JWT BASTION_SECRET_EDGE_METRICS_BEARER
+secret_values=("$BASTION_SECRET_EDGE_ADMIN_JWT" "$BASTION_SECRET_EDGE_METRICS_BEARER")
+
+# play <log name> <expect rc: 0|fail> <playbook> [args...]; sets play_changed and play_seconds.
+play() {
+  local name=$1 expect=$2 playbook=$3
+  shift 3
+  local start rc=0
+  start=$(now)
+  (cd "$bundle" && ansible-playbook -i "$work/inventory.yml" "playbooks/$playbook" "$@") >"$work/$name.log" 2>&1 || rc=$?
+  play_seconds=$(elapsed "$start" "$(now)")
+  capture "$work/$name.log" "$evidence/$name.log"
+  for value in "${secret_values[@]}"; do
+    if grep -qF -- "$value" "$work/$name.log"; then die "$name: a secret value appeared in Ansible output"; fi
+  done
+  if [[ "$expect" == "0" && $rc -ne 0 ]]; then tail -40 "$work/$name.log" >&2; die "$name exited $rc"; fi
+  if [[ "$expect" == "fail" && $rc -eq 0 ]]; then die "$name succeeded but must fail"; fi
+  play_changed=$(sed -nE 's/^it-edge[[:space:]]*:.*changed=([0-9]+).*/\1/p' "$work/$name.log" | tail -1)
+  play_changed=${play_changed:-0}
+}
+
+in_target() { docker exec "$container" "$@"; }
+http_code() {
+  in_target python3 -c '
+import sys, urllib.request, urllib.error
+try:
+    print(urllib.request.urlopen(sys.argv[1], timeout=5).status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print(0)
+' "$1"
+}
+
+# 1. First converge.
+play site-1 0 site.yml
+[[ "$(in_target systemctl is-active ferrum-edge.service)" == "active" ]] || die "ferrum-edge.service not active"
+ready=$(in_target python3 -c 'import json, urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:9000/health")).get("ready"))')
+[[ "$ready" == "True" ]] || die "/health not ready ($ready)"
+arch=$(in_target uname -m)
+want=$(awk -v a="ferrum-edge-linux-$arch" '$1 == "asset:" && $2 == a {getline; print $2; exit}' "$repo/catalog/products/edge.yaml")
+got=$(in_target sha256sum /usr/local/bin/ferrum-edge | awk '{print $1}')
+[[ -n "$want" && "$got" == "$want" ]] || die "installed binary sha256 $got != catalog $want"
+in_target cat /etc/systemd/system/ferrum-edge.service | cmp -s - "$repo/vm/systemd/ferrum-edge.service" \
+  || die "installed unit differs from vm/systemd/ferrum-edge.service"
+[[ "$(in_target stat -c '%a %U %G' /etc/ferrum/ferrum-edge.secrets.env)" == "640 root ferrum" ]] || die "secrets file mode/owner"
+[[ "$(in_target stat -c '%a %U %G' /etc/ferrum/ferrum-edge.env)" == "640 root ferrum" ]] || die "env file mode/owner"
+in_target grep -q '^FERRUM_ADMIN_JWT_SECRET=' /etc/ferrum/ferrum-edge.secrets.env || die "admin JWT secret not written"
+in_target python3 -c '
+import json
+r = json.load(open("/etc/ferrum/bastion.json"))
+assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
+' || die "/etc/ferrum/bastion.json"
+[[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "unexpected route before the resources change"
+record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, env files 0640 root:ferrum)" \
+  "pass (changed=$play_changed)" "$play_seconds"
+
+# 2. Idempotency.
+play site-2 0 site.yml
+[[ "$play_changed" == "0" ]] || die "second converge changed=$play_changed"
+record "site.yml second converge" "pass (changed=0)" "$play_seconds"
+
+# 3. Verify and drift (no changes).
+play verify-1 0 verify.yml
+[[ "$play_changed" == "0" ]] || die "verify.yml changed=$play_changed"
+record "verify.yml" "pass (changed=0)" "$play_seconds"
+play drift-1 0 drift.yml --check --diff
+[[ "$play_changed" == "0" ]] || die "drift.yml reported changed=$play_changed on a converged host"
+record "drift.yml --check --diff on a converged host" "pass (changed=0)" "$play_seconds"
+play drift-refuse fail drift.yml
+grep -q 'PLAY \[Prepare Ferrum hosts\]' "$work/drift-refuse.log" && die "drift.yml without --check went on to converge"
+record "drift.yml without --check refuses" pass "$play_seconds"
+
+# 4. Drift is detected, not applied, then repaired.
+in_target sh -c 'echo FERRUM_LOG_LEVEL=\"debug\" >> /etc/ferrum/ferrum-edge.env'
+play drift-2 0 drift.yml --check --diff
+[[ "$play_changed" -ge 1 ]] || die "drift.yml missed a modified env file"
+in_target grep -q 'FERRUM_LOG_LEVEL="debug"' /etc/ferrum/ferrum-edge.env || die "check mode modified the host"
+play site-3 0 site.yml
+in_target grep -q 'FERRUM_LOG_LEVEL="debug"' /etc/ferrum/ferrum-edge.env && die "site.yml did not repair drift"
+record "drift detected by drift.yml (changed=$play_changed), host untouched, repaired by site.yml" pass "$play_seconds"
+
+# 5. Resources document: validated before the swap, applied with SIGHUP (same PID).
+pid_before=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
+play site-invalid fail site.yml -e "ferrum_edge_config_src=$work/resources.invalid.yaml"
+grep -q 'failed to validate' "$work/site-invalid.log" || die "invalid document was not refused by validate"
+in_target grep -q 'proxies: 0' /etc/ferrum/resources.yaml || die "live document changed after a failed validation"
+record "invalid resources document refused by ferrum-edge validate; live file kept" pass "$play_seconds"
+play site-resources 0 site.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
+grep -q 'RUNNING HANDLER \[ferrum_edge : Reload ferrum-edge\]' "$work/site-resources.log" || die "reload handler did not run"
+pid_after=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
+[[ "$pid_before" == "$pid_after" ]] || die "resources change restarted Edge ($pid_before -> $pid_after) instead of reloading"
+code=""
+for _ in $(seq 1 20); do
+  code=$(http_code http://127.0.0.1:8000/bastion-it)
+  [[ "$code" == "502" ]] && break
+  sleep 0.5
+done
+[[ "$code" == "502" ]] || die "new route not served after reload (HTTP $code)"
+record "valid resources document installed and hot-reloaded (SIGHUP, same PID, new route answers 502 from closed backend)" \
+  "pass (changed=$play_changed)" "$play_seconds"
+
+# 6. Upgrade playbook (same version: health-gated no-op).
+play upgrade-1 0 upgrade.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
+[[ "$play_changed" == "0" ]] || die "upgrade.yml at the same version changed=$play_changed"
+record "upgrade.yml (serial, health gate, same version)" "pass (changed=0)" "$play_seconds"
+
+# 7. Removal: refused without confirmation, then removes what Bastion installed (data kept).
+play remove-refuse fail remove.yml
+grep -q 'PLAY \[Remove Ferrum' "$work/remove-refuse.log" && die "remove.yml without confirmation went on to remove"
+in_target test -f /usr/local/bin/ferrum-edge || die "remove.yml without confirmation removed files"
+record "remove.yml without confirmation refuses" pass "$play_seconds"
+play remove-1 0 remove.yml -e bastion_remove_confirm=ansible
+for path in /usr/local/bin/ferrum-edge /etc/systemd/system/ferrum-edge.service /etc/ferrum \
+  /etc/sysctl.d/90-ferrum-bastion.conf /etc/security/limits.d/90-ferrum-bastion.conf /var/cache/ferrum-bastion; do
+  in_target test ! -e "$path" || die "remove.yml left $path"
+done
+in_target test -d /var/lib/ferrum || die "remove.yml deleted data without bastion_remove_data=true"
+[[ "$(in_target systemctl show -p LoadState --value ferrum-edge.service)" == "not-found" ]] || die "unit still loaded"
+record "remove.yml -e bastion_remove_confirm=ansible (files, unit, ownership record gone; /var/lib/ferrum kept)" \
+  "pass (changed=$play_changed)" "$play_seconds"
+
+# 8. Standalone cloud-init user data (no Ansible roles): schema, then write_files + runcmd.
+t0=$(now)
+docker run --rm -i --network bridge --entrypoint /bin/sh "$image" -c \
+  'apt-get update -qq && apt-get install -y -qq --no-install-recommends cloud-init >/dev/null 2>&1 \
+   && cat >/tmp/user-data && cloud-init --version && cloud-init schema --config-file /tmp/user-data' \
+  <"$repo/vm/cloud-init/ferrum-edge.yaml" >"$work/cloud-init-schema.log" 2>&1 \
+  || { cat "$work/cloud-init-schema.log" >&2; die "cloud-init schema"; }
+capture "$work/cloud-init-schema.log" "$evidence/cloud-init-schema.log"
+record "vm/cloud-init/ferrum-edge.yaml: cloud-init schema ($(grep -m1 -o 'cloud-init [0-9][^ ]*' "$work/cloud-init-schema.log" || echo cloud-init))" \
+  pass "$(elapsed "$t0" "$(now)")"
+t0=$(now)
+(cd "$bundle" && ansible-playbook -i "$work/inventory.yml" "$here/cloud-init-apply.yml" \
+  -e "cloud_init_file=$repo/vm/cloud-init/ferrum-edge.yaml") >"$work/cloud-init-apply.log" 2>&1 \
+  || { tail -40 "$work/cloud-init-apply.log" >&2; die "cloud-init user data did not apply"; }
+capture "$work/cloud-init-apply.log" "$evidence/cloud-init-apply.log"
+[[ "$(in_target systemctl is-active ferrum-edge.service)" == "active" ]] || die "cloud-init: ferrum-edge.service not active"
+got=$(in_target sha256sum /usr/local/bin/ferrum-edge | awk '{print $1}')
+[[ "$got" == "$want" ]] || die "cloud-init: installed binary sha256 $got != catalog $want"
+[[ "$(http_code http://127.0.0.1:9000/health)" == "200" ]] || die "cloud-init: /health not 200"
+record "vm/cloud-init/ferrum-edge.yaml applied (write_files + runcmd): sha256 verified, unit active, /health 200" \
+  pass "$(elapsed "$t0" "$(now)")"
+
+status="PASS"

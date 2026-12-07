@@ -1,0 +1,45 @@
+argument_specs:
+  main:
+    short_description: Ferrum Foundry under systemd (container method)
+    description:
+      - Secrets come only from BASTION_SECRET_<NAME> in the controller environment (render contract section 4).
+      - The identity-aware proxy that publishes Foundry in trusted-proxy mode is not installed by this role.
+    options:
+      ferrum_foundry_image:
+        type: str
+        required: true
+        description: Digest-pinned image (repo@sha256:...).
+      ferrum_foundry_container_runtime:
+        type: str
+        choices: [docker, podman]
+      ferrum_foundry_container_name:
+        type: str
+      ferrum_foundry_config_dir:
+        type: path
+      ferrum_foundry_group:
+        type: str
+      ferrum_foundry_gid:
+        type: int
+      ferrum_foundry_bind_address:
+        type: str
+      ferrum_foundry_port:
+        type: int
+      ferrum_foundry_admin_url:
+        type: str
+      ferrum_foundry_auth_mode:
+        type: str
+        choices: [trusted-proxy, static]
+      ferrum_foundry_allow_insecure_static_auth:
+        type: bool
+      ferrum_foundry_namespaces:
+        type: str
+      ferrum_foundry_env:
+        type: dict
+      ferrum_foundry_secret_env_names:
+        type: dict
+      ferrum_foundry_shutdown_timeout_ms:
+        type: int
+      ferrum_foundry_health_retries:
+        type: int
+      ferrum_foundry_health_delay:
+        type: int

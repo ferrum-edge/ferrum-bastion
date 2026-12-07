@@ -1,0 +1,20 @@
+# Dynamic inventory example: google.cloud.gcp_compute (ansible-galaxy collection install google.cloud).
+# The file name must end in gcp_compute.yml. GCP labels allow only lower case, digits, "-" and
+# "_", so the grouping label "ferrum-ansible-group" holds the group name (example convention).
+plugin: google.cloud.gcp_compute
+projects: [shop-prod]
+auth_kind: application
+filters:
+  - status = RUNNING
+  - labels.managed-by = ferrum-bastion
+  - labels.bastion-stack = shop
+  - labels.bastion-environment = prod
+keyed_groups:
+  - key: labels['ferrum-ansible-group'] | default('ungrouped')
+    prefix: ""
+    separator: ""
+groups:
+  ferrum_edge: "labels.get('ferrum-ansible-group', '') in ['ferrum_edge', 'ferrum_cp', 'ferrum_dp']"
+hostnames: [name]
+compose:
+  ansible_host: networkInterfaces[0].networkIP

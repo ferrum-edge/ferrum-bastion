@@ -1,0 +1,15 @@
+galaxy_info:
+  role_name: ferrum_container_runtime
+  namespace: ferrum_bastion
+  author: Ferrum Bastion
+  description: Install Docker CE (official repositories, fingerprint-checked keys) or Podman for container-method products.
+  license: Apache-2.0
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions: [jammy, noble]
+    - name: Debian
+      versions: [bookworm]
+    - name: EL
+      versions: ["9"]
+dependencies: []

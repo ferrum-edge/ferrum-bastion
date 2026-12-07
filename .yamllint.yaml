@@ -6,9 +6,11 @@ ignore: |
   kubernetes/helm/vendor/
   **/templates/
   target/
-  target/
+  cli/target/
   rendered/
   .bastion/
+  .terraform/
+  .work/
   tests/e2e/compose/.work/
 
 rules:
@@ -21,6 +23,9 @@ rules:
     check-keys: false
   comments:
     min-spaces-from-content: 1
+    # cloud-init user data must start with the "#cloud-config" marker line.
+    ignore: |
+      vm/cloud-init/
   comments-indentation: disable
   braces:
     max-spaces-inside: 1

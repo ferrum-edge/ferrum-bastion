@@ -1,0 +1,165 @@
+#cloud-config
+# Ferrum Edge on a Linux VM without Ansible or Bastion: cloud-init user data that downloads the
+# release binary for the VM's architecture, verifies its sha256 BEFORE installing it, and runs it
+# with the canonical systemd unit (vm/systemd/ferrum-edge.service, embedded verbatim below;
+# tests/unit/systemd_unit_parity.sh checks the copy). Release: Ferrum Edge 1.0.1 (suite 2026.12.0,
+# catalog/products/edge.yaml). Needs glibc >= 2.34 and systemd (Ubuntu 22.04+, Debian 12, RHEL 9).
+#
+# Edit before use:
+#   - /etc/ferrum/bastion.json: stack and environment (ownership record, render contract section 7).
+#   - /etc/ferrum/ferrum-edge.env: non-secret settings (names: ferrum-edge docs/configuration.md).
+#     Database mode: FERRUM_MODE="database", FERRUM_DB_TYPE="postgres"; then FERRUM_DB_URL and
+#     FERRUM_ADMIN_JWT_SECRET are required. Prefer native references so no value lands in user data
+#     (user data is readable through the instance metadata service), for example
+#     FERRUM_ADMIN_JWT_SECRET_AWS="arn:aws:secretsmanager:..." (suffixes _AWS, _AZURE, _GCP, _VAULT).
+#   - /etc/ferrum/resources.yaml: file mode resources (GitForgeOps or your own process owns them).
+# A changed resources document is applied with `systemctl reload ferrum-edge` (SIGHUP) after
+# `ferrum-edge validate --mode file --spec <candidate>` passed and the file was replaced atomically.
+# Same package names on Debian/Ubuntu and RHEL; cloud-init installs them before runcmd.
+packages: [curl, ca-certificates]
+write_files:
+  - path: /etc/systemd/system/ferrum-edge.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      # Canonical systemd unit for Ferrum Edge installed from the release binary.
+      # Upstream ships no unit file; this one follows upstream guidance: run under a supervisor
+      # (release builds use panic=abort), raise LimitNOFILE, allow the SIGTERM drain budget
+      # (worst case 78s at defaults; 110s grace like the upstream Helm chart), reload file mode on SIGHUP.
+      # Used verbatim by ansible/roles/ferrum_edge and terraform/modules/common/edge-cloud-init;
+      # tests/unit/systemd_unit_parity.sh fails if the copies diverge.
+      [Unit]
+      Description=Ferrum Edge gateway
+      Documentation=https://github.com/ferrum-edge/ferrum-edge
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=simple
+      User=ferrum
+      Group=ferrum
+      EnvironmentFile=/etc/ferrum/ferrum-edge.env
+      EnvironmentFile=-/etc/ferrum/ferrum-edge.secrets.env
+      WorkingDirectory=/var/lib/ferrum
+      ExecStart=/usr/local/bin/ferrum-edge run
+      ExecReload=/bin/kill -HUP $MAINPID
+      KillSignal=SIGTERM
+      TimeoutStopSec=110
+      Restart=always
+      RestartSec=2
+      LimitNOFILE=65536
+      StateDirectory=ferrum
+      StateDirectoryMode=0750
+      NoNewPrivileges=true
+      PrivateTmp=true
+      PrivateDevices=true
+      ProtectSystem=strict
+      ProtectHome=true
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      ProtectClock=true
+      ProtectHostname=true
+      RestrictSUIDSGID=true
+      RestrictRealtime=true
+      RestrictNamespaces=true
+      LockPersonality=true
+      SystemCallArchitectures=native
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+      ReadWritePaths=/var/lib/ferrum
+      UMask=0027
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/ferrum/ferrum-edge.env
+    owner: root:root
+    permissions: "0640"
+    content: |
+      FERRUM_MODE="file"
+      FERRUM_NAMESPACE="ferrum"
+      FERRUM_FILE_CONFIG_PATH="/etc/ferrum/resources.yaml"
+      FERRUM_LOG_LEVEL="warn"
+  - path: /etc/ferrum/resources.yaml
+    owner: root:root
+    permissions: "0640"
+    content: |
+      # Valid, empty file-mode resources document (no proxies). Gateway resources are customer
+      # content (ADR-0005). Format: ferrum-edge docs/configuration.md "File Mode".
+      version: "1"
+      resource_counts:
+        proxies: 0
+        consumers: 0
+        plugin_configs: 0
+        upstreams: 0
+      proxies: []
+      consumers: []
+      plugin_configs: []
+      upstreams: []
+  - path: /etc/ferrum/bastion.json
+    owner: root:root
+    permissions: "0644"
+    content: |
+      {
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "environment": "dev",
+        "groups": ["ferrum_edge"],
+        "kind": "HostOwnership",
+        "lockDigest": null,
+        "managedBy": "ferrum-bastion",
+        "ownership": "managed",
+        "stack": "my-stack"
+      }
+  - path: /usr/local/sbin/ferrum-edge-install
+    owner: root:root
+    permissions: "0700"
+    content: |
+      #!/bin/sh
+      # Download, verify (sha256, before install) and start Ferrum Edge. Safe to re-run.
+      set -eu
+      version=1.0.1
+      case "$(uname -m)" in
+        x86_64 | amd64) arch=x86_64 sha256=42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6 ;;
+        aarch64 | arm64) arch=aarch64 sha256=cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28 ;;
+        *) echo "ferrum-edge: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+      esac
+      url="https://github.com/ferrum-edge/ferrum-edge/releases/download/v${version}/ferrum-edge-linux-${arch}"
+      install -d -o root -g root -m 0700 /var/cache/ferrum-bastion
+      staged="/var/cache/ferrum-bastion/ferrum-edge-${version}-linux-${arch}"
+      if ! echo "${sha256}  ${staged}" | sha256sum -c --status - 2>/dev/null; then
+        curl -fsSL --proto '=https' --retry 5 --retry-delay 2 --max-time 300 -o "${staged}.part" "$url"
+        if ! echo "${sha256}  ${staged}.part" | sha256sum -c --status -; then
+          rm -f "${staged}.part"
+          echo "ferrum-edge: sha256 mismatch for $url; nothing installed" >&2
+          exit 1
+        fi
+        mv -f "${staged}.part" "$staged"
+      fi
+      getent group ferrum >/dev/null || groupadd --system --gid 65532 ferrum
+      id -u ferrum >/dev/null 2>&1 || useradd --system --uid 65532 --gid ferrum --home-dir /var/lib/ferrum \
+        --no-create-home --shell /usr/sbin/nologin ferrum
+      install -d -o ferrum -g ferrum -m 0750 /var/lib/ferrum
+      chown root:ferrum /etc/ferrum/ferrum-edge.env /etc/ferrum/resources.yaml
+      chmod 0640 /etc/ferrum/ferrum-edge.env /etc/ferrum/resources.yaml
+      if [ -f /etc/ferrum/ferrum-edge.secrets.env ]; then
+        chown root:ferrum /etc/ferrum/ferrum-edge.secrets.env
+        chmod 0640 /etc/ferrum/ferrum-edge.secrets.env
+      fi
+      install -o root -g root -m 0755 "$staged" /usr/local/bin/ferrum-edge
+      mode=$(sed -n 's/^FERRUM_MODE="\{0,1\}\([a-z_]*\)"\{0,1\}$/\1/p' /etc/ferrum/ferrum-edge.env)
+      if [ "${mode:-file}" = "file" ]; then
+        (set -a; . /etc/ferrum/ferrum-edge.env; set +a; /usr/local/bin/ferrum-edge validate --mode file --spec /etc/ferrum/resources.yaml)
+      fi
+      systemctl daemon-reload
+      systemctl enable ferrum-edge.service
+      systemctl restart ferrum-edge.service
+      i=0
+      until curl -fsS --max-time 2 http://127.0.0.1:9000/health >/dev/null 2>&1; do
+        i=$((i + 1))
+        if [ "$i" -ge 60 ]; then echo "ferrum-edge: not ready after 120s" >&2; exit 1; fi
+        sleep 2
+      done
+      echo "ferrum-edge ${version} (${arch}) ready"
+runcmd:
+  - [/usr/local/sbin/ferrum-edge-install]

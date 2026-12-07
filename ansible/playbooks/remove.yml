@@ -1,0 +1,64 @@
+# Remove what Bastion installed on hosts whose /etc/ferrum/bastion.json records this stack and
+# environment as managed. Data (/var/lib/ferrum, /var/lib/ferrum-nexus) is kept unless
+# bastion_remove_data=true. Images pulled by the container runtime and the runtime itself are kept.
+#   cd ansible && ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>
+# Protected environments (bastion_environment_protected=true) also need -e bastion_remove_protected=true.
+- name: Check removal preconditions
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  any_errors_fatal: true
+  tasks:
+    - name: Require explicit confirmation
+      ansible.builtin.assert:
+        that:
+          - bastion_remove_confirm | default('') == bastion_environment
+          - not (bastion_environment_protected | default(false) | bool) or (bastion_remove_protected | default(false) | bool)
+        fail_msg: >-
+          Refusing to remove {{ bastion_stack }}/{{ bastion_environment }}: pass -e bastion_remove_confirm={{ bastion_environment }}
+          (and -e bastion_remove_protected=true for a protected environment).
+        quiet: true
+
+    - name: Require the host to be managed by this stack and environment
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify.yml
+
+- name: Remove Ferrum Nexus
+  hosts: ferrum_nexus
+  tasks:
+    - name: Remove ferrum_nexus
+      ansible.builtin.include_role:
+        name: ferrum_nexus
+        tasks_from: remove.yml
+
+- name: Remove Ferrum Foundry
+  hosts: ferrum_foundry
+  tasks:
+    - name: Remove ferrum_foundry
+      ansible.builtin.include_role:
+        name: ferrum_foundry
+        tasks_from: remove.yml
+
+# Data planes before control planes.
+- name: Remove Ferrum Edge gateways and data planes
+  hosts: ferrum_edge:ferrum_dp:!ferrum_cp
+  tasks:
+    - name: Remove ferrum_edge
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: remove.yml
+
+- name: Remove Ferrum Edge control planes
+  hosts: ferrum_cp
+  tasks:
+    - name: Remove ferrum_edge
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: remove.yml
+
+- name: Remove host preparation and the ownership record
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  tasks:
+    - name: Remove ferrum_host
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: remove.yml

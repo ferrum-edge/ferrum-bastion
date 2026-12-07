@@ -1,0 +1,41 @@
+# Test harness (tests/integration/ansible/run.sh): applies vm/cloud-init/ferrum-edge.yaml to the
+# systemd test container the way cloud-init would (packages, write_files, then runcmd). cloud-init itself is
+# not run in the privileged container: its datasource probe would read the Docker host VM's seed.
+- name: Apply the standalone cloud-init user data
+  hosts: ferrum_edge
+  gather_facts: false
+  become: true
+  vars:
+    cloud_config: "{{ lookup('ansible.builtin.file', cloud_init_file) | from_yaml }}"
+  tasks:
+    - name: Install packages (packages)
+      ansible.builtin.package:
+        name: "{{ cloud_config.packages }}"
+        state: present
+        update_cache: true
+
+    - name: Create parent directories (cloud-init creates them 0755)
+      ansible.builtin.file:
+        path: "{{ item.path | dirname }}"
+        state: directory
+        mode: "0755"
+      loop: "{{ cloud_config.write_files }}"
+      loop_control:
+        label: "{{ item.path | dirname }}"
+
+    - name: Write files (write_files)
+      ansible.builtin.copy:
+        dest: "{{ item.path }}"
+        content: "{{ item.content }}"
+        mode: "{{ item.permissions }}"
+        owner: "{{ item.owner.split(':')[0] }}"
+        group: "{{ item.owner.split(':')[1] }}"
+      loop: "{{ cloud_config.write_files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Run runcmd
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop: "{{ cloud_config.runcmd }}"
+      changed_when: true

@@ -1,0 +1,19 @@
+# Example group_vars/all/bastion.yml (the CLI generates this file; render contract section 4).
+# Copy to ansible/group_vars/all/bastion.yml when deploying by hand.
+bastion_stack: shop
+bastion_environment: prod
+ferrum_edge_version: "1.0.1"
+ferrum_edge_install_method: binary
+ferrum_edge_binary_url: ""
+ferrum_edge_binary_sha256:
+  x86_64: 42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6
+  aarch64: cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28
+ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+ferrum_edge_namespace: ferrum
+ferrum_edge_env:
+  FERRUM_LOG_LEVEL: warn
+ferrum_edge_config_src: ""
+ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+# Nexus publishes no image: build and push one (scripts/build-nexus-image.sh --push <repo>) and
+# paste the printed repo@sha256 reference. The role refuses an empty value.
+ferrum_nexus_image: ""

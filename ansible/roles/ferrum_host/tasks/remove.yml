@@ -1,0 +1,31 @@
+# Kernel settings stay in effect until reboot; the files are removed so they are not re-applied.
+- name: Remove host tuning files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/sysctl.d/90-ferrum-bastion.conf
+    - /etc/security/limits.d/90-ferrum-bastion.conf
+
+- name: Remove the ownership record
+  ansible.builtin.file:
+    path: "{{ ferrum_host_config_dir }}/bastion.json"
+    state: absent
+
+- name: Find what is left in the configuration directory
+  ansible.builtin.find:
+    paths: "{{ ferrum_host_config_dir }}"
+    file_type: any
+    hidden: true
+  register: ferrum_host_leftovers
+
+- name: Remove the configuration directory when it is empty
+  ansible.builtin.file:
+    path: "{{ ferrum_host_config_dir }}"
+    state: absent
+  when: ferrum_host_leftovers.matched == 0
+
+- name: Report files left in the configuration directory
+  ansible.builtin.debug:
+    msg: "Kept {{ ferrum_host_config_dir }}: not created by Bastion ({{ ferrum_host_leftovers.files | map(attribute='path') | join(', ') }})."
+  when: ferrum_host_leftovers.matched > 0

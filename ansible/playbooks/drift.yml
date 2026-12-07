@@ -1,0 +1,17 @@
+# Drift detection: converge in check mode and report what would change. Changes nothing.
+#   cd ansible && ansible-playbook playbooks/drift.yml --check --diff
+# Every "changed" task is drift. Secret env files are compared but never shown (no_log).
+# Export the same BASTION_SECRET_* values as for site.yml, or the secret files report as drift.
+- name: Require check mode
+  hosts: localhost
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Refuse to run without --check
+      ansible.builtin.assert:
+        that: ansible_check_mode
+        fail_msg: "drift.yml only reports: run it with --check --diff."
+        quiet: true
+
+- name: Converge in check mode
+  ansible.builtin.import_playbook: site.yml

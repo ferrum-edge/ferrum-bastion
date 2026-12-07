@@ -1,0 +1,13 @@
+# Test fixture only: an Ubuntu 24.04 "VM" with systemd as PID 1 and Python for Ansible.
+# Used by tests/integration/ansible/run.sh; never shipped. Base pinned by digest (resolved 2026-12-06).
+FROM docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+ENV DEBIAN_FRONTEND=noninteractive container=docker
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends systemd systemd-sysv dbus python3 python3-apt ca-certificates sudo procps \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/* \
+ && find /etc/systemd/system /lib/systemd/system -path '*.wants/*' \
+      \( -name '*getty*' -o -name '*udev*' -o -name 'systemd-remount-fs*' \) -delete \
+ && systemctl mask systemd-logind.service getty.target console-getty.service
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

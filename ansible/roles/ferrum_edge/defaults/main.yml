@@ -1,0 +1,62 @@
+# ferrum_edge: Ferrum Edge on a Linux host (systemd), from the release binary or the container image.
+#
+# Variables the CLI writes (render contract section 4) come first; their defaults let the role work
+# with hand-written parameters for suite release 2026.12.0 (catalog/products/edge.yaml).
+ferrum_edge_version: "1.0.1"
+ferrum_edge_install_method: binary # binary | container
+# Full release-asset URL, or the release base URL ending in "/" (the role appends
+# ferrum-edge-linux-<arch>). Empty: the GitHub release of ferrum_edge_version.
+ferrum_edge_binary_url: ""
+# Expected sha256 per architecture (catalog/products/edge.yaml, v1.0.1). Verified BEFORE install.
+ferrum_edge_binary_sha256:
+  x86_64: 42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6
+  aarch64: cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28
+# Container method only: digest-pinned image.
+ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+ferrum_edge_mode: file # file | database | cp | dp (per host via group vars)
+ferrum_edge_namespace: ferrum
+# Non-secret FERRUM_* settings written to /etc/ferrum/ferrum-edge.env (names: ferrum-edge
+# docs/configuration.md). FERRUM_MODE, FERRUM_NAMESPACE, FERRUM_FILE_CONFIG_PATH and
+# FERRUM_DP_CP_GRPC_URLS are set by the role. Secret names are refused here.
+ferrum_edge_env: {}
+# File mode: resources document on the controller. Empty: an empty (valid) document.
+ferrum_edge_config_src: ""
+ferrum_edge_cp_grpc_urls: "" # dp hosts: FERRUM_DP_CP_GRPC_URLS
+
+# ---- role defaults (not written by the CLI) ---------------------------------------------------
+ferrum_edge_user: ferrum
+ferrum_edge_group: ferrum
+# 65532 matches the image's runtime UID (distroless :nonroot), so files work for both methods.
+ferrum_edge_uid: 65532
+ferrum_edge_gid: 65532
+ferrum_edge_config_dir: /etc/ferrum
+ferrum_edge_state_dir: /var/lib/ferrum
+ferrum_edge_download_dir: /var/cache/ferrum-bastion
+ferrum_edge_binary_path: /usr/local/bin/ferrum-edge
+ferrum_edge_resources_path: "{{ ferrum_edge_config_dir }}/resources.yaml"
+ferrum_edge_download_timeout: 300
+
+# Secrets reach Ansible only through the controller environment as BASTION_SECRET_<NAME>
+# (render contract section 4; <NAME> is the stack secret id in SCREAMING_SNAKE_CASE).
+# Map: Edge variable -> <NAME>. A value is written to ferrum-edge.secrets.env (0640 root:ferrum).
+ferrum_edge_secret_env_names:
+  FERRUM_ADMIN_JWT_SECRET: EDGE_ADMIN_JWT
+  FERRUM_CP_DP_GRPC_JWT_SECRET: EDGE_CP_DP_JWT
+  FERRUM_BASIC_AUTH_HMAC_SECRET: EDGE_BASIC_AUTH_HMAC
+  FERRUM_METRICS_BEARER_TOKEN: EDGE_METRICS_BEARER
+  FERRUM_DB_URL: EDGE_DB_URL
+# Native Edge indirection instead of a value: {FERRUM_ADMIN_JWT_SECRET: {aws: "<secret arn>"}}
+# writes FERRUM_ADMIN_JWT_SECRET_AWS=<ref> (suffixes _VAULT, _AWS, _AZURE, _GCP; ferrum-edge
+# docs/configuration.md:8-9), so the value never lands on disk. Provider credentials (AWS_*, VAULT_*)
+# go in ferrum_edge_env or the instance identity.
+ferrum_edge_secret_refs: {}
+
+# Health gate after (re)start: GET /health on the admin listener must return 200 and ready.
+ferrum_edge_health_url: "http://127.0.0.1:{{ ferrum_edge_env['FERRUM_ADMIN_HTTP_PORT'] | default('9000') }}/health"
+ferrum_edge_health_validate_certs: true
+ferrum_edge_health_retries: 60
+ferrum_edge_health_delay: 2
+
+# Container method.
+ferrum_edge_container_runtime: "{{ ferrum_container_runtime_engine | default('docker') }}"
+ferrum_edge_container_name: ferrum-edge

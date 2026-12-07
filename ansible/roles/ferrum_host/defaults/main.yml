@@ -1,0 +1,42 @@
+# ferrum_host: OS preparation shared by every Ferrum host.
+# Inputs written by the CLI (render contract section 4): bastion_stack, bastion_environment.
+# Everything below is a role default documented here.
+
+# Ownership record (/etc/ferrum/bastion.json, render contract section 7).
+ferrum_host_lock_digest: "{{ bastion_lock_digest | default('') }}"
+ferrum_host_config_dir: /etc/ferrum
+
+# Packages installed on every host (Debian/Ubuntu and RHEL-family names).
+ferrum_host_packages_debian: [ca-certificates, gnupg]
+ferrum_host_packages_redhat: [ca-certificates, gnupg2]
+
+# Kernel/network tuning from ferrum-edge docs/infrastructure_sizing.md "OS-Level Tuning"
+# (somaxconn 4096+, tcp_tw_reuse 1, ip_local_port_range 1024 65535, rmem/wmem_max 16 MB+).
+ferrum_host_sysctls:
+  net.core.somaxconn: 4096
+  net.ipv4.tcp_tw_reuse: 1
+  net.ipv4.ip_local_port_range: "1024 65535"
+  net.core.rmem_max: 16777216
+  net.core.wmem_max: 16777216
+ferrum_host_apply_sysctls: true
+
+# File descriptors for the ferrum user (ulimit -n 65536+; the systemd unit sets LimitNOFILE=65536).
+ferrum_host_nofile_limit: 65536
+ferrum_host_limits_user: ferrum
+
+# Time sync: systemd-timesyncd (Debian family) or chrony (RHEL family). Not started inside containers.
+ferrum_host_time_sync: true
+
+# Optional generic OS hardening (not Ferrum upstream guidance; off by default).
+ferrum_host_hardening_enabled: false
+ferrum_host_hardening_sysctls:
+  kernel.kptr_restrict: 2
+  kernel.dmesg_restrict: 1
+  fs.suid_dumpable: 0
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv4.conf.all.rp_filter: 1
+  net.ipv4.tcp_syncookies: 1
+ferrum_host_disable_core_dumps: false

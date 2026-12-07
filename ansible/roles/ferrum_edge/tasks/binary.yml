@@ -1,0 +1,41 @@
+- name: Create the download directory
+  ansible.builtin.file:
+    path: "{{ ferrum_edge_download_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# get_url checks the sha256 of the downloaded file before it is moved into place; a staged
+# file with the right digest is not downloaded again. Nothing is installed from an unverified file.
+- name: Download the release binary and verify its sha256
+  ansible.builtin.get_url:
+    url: "{{ ferrum_edge_asset_url }}"
+    dest: "{{ ferrum_edge_staged_binary }}"
+    checksum: "sha256:{{ ferrum_edge_expected_sha256 }}"
+    owner: root
+    group: root
+    mode: "0600"
+    timeout: "{{ ferrum_edge_download_timeout }}"
+  register: ferrum_edge_download
+
+- name: Install the verified binary
+  ansible.builtin.copy:
+    src: "{{ ferrum_edge_staged_binary }}"
+    dest: "{{ ferrum_edge_binary_path }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  # In check mode a binary that was not downloaded yet cannot be compared.
+  when: not (ansible_check_mode and ferrum_edge_download is changed)
+  notify: Restart ferrum-edge
+
+- name: Install the canonical systemd unit (vm/systemd/ferrum-edge.service, verbatim)
+  ansible.builtin.copy:
+    src: ferrum-edge.service
+    dest: /etc/systemd/system/ferrum-edge.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart ferrum-edge

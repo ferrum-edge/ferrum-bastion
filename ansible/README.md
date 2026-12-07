@@ -1,0 +1,141 @@
+# Ferrum Bastion: Ansible bundle (VM target)
+
+Deploys Ferrum Edge, Foundry and Nexus onto Linux hosts you already run, under systemd. The
+bundle works without the Bastion CLI: write `inventory.yml` and `group_vars/all/bastion.yml` by
+hand (examples in `inventories/examples/`), export the secrets, run the playbooks. The CLI writes
+the same two files (render contract section 4) and runs the same playbooks.
+
+Requirements: ansible-core 2.16 or later on the controller; targets with systemd, Python 3 and
+sudo (Ubuntu 22.04/24.04, Debian 12, RHEL 9 family). The Edge release binary needs glibc 2.34 or later.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `ansible.cfg` | Inventory `inventory.yml`, roles from `roles/`, `become: true`, SSH pipelining |
+| `playbooks/site.yml` | Converge: host prep, container runtime (where needed), Edge control planes, then gateways/data planes, Foundry, Nexus |
+| `playbooks/verify.yml` | Read-only checks: units enabled and active, health endpoints, binary sha256, env file permissions, ownership record |
+| `playbooks/upgrade.yml` | Rolling upgrade: CP one at a time, then gateways/DPs (`serial`, default 1), health gate per host, `max_fail_percentage: 0` |
+| `playbooks/remove.yml` | Removes what Bastion installed; needs `-e bastion_remove_confirm=<environment>` |
+| `playbooks/drift.yml` | `site.yml` in check mode; refuses to run without `--check` |
+| `roles/ferrum_host` | Packages, time sync, kernel and file-descriptor tuning, `/etc/ferrum/bastion.json` |
+| `roles/ferrum_container_runtime` | Docker CE from Docker's repositories (key fingerprint checked) or Podman |
+| `roles/ferrum_edge` | Edge from the sha256-verified release binary (default) or the digest-pinned image |
+| `roles/ferrum_foundry` | Foundry from its digest-pinned image (trusted-proxy auth by default) |
+| `roles/ferrum_nexus` | One Nexus instance from a digest-pinned image you build (`scripts/build-nexus-image.sh`) |
+| `inventories/examples/` | Static inventory, `group_vars` example, AWS/Azure/GCP dynamic inventory examples |
+
+Each role documents its inputs in `meta/argument_specs.yml`; Ansible validates them when the role starts.
+
+## Quick start (by hand)
+
+```bash
+cd ansible
+cp inventories/examples/static.yml inventory.yml                       # edit hosts and groups
+mkdir -p group_vars/all
+cp inventories/examples/group_vars.all.bastion.yml group_vars/all/bastion.yml   # edit stack/environment
+
+# Secrets: only through the controller environment (never in files of this bundle).
+export BASTION_SECRET_EDGE_ADMIN_JWT="$(openssl rand -hex 32)"         # keep it: Foundry/Nexus need the same value
+ansible-playbook playbooks/site.yml
+ansible-playbook playbooks/verify.yml
+ansible-playbook playbooks/drift.yml --check --diff                     # any "changed" task is drift
+```
+
+## Inventory groups
+
+`ferrum_edge` holds every gateway host. cp-dp deployments put hosts into its children `ferrum_cp`
+(`ferrum_edge_mode: cp`) and `ferrum_dp` (`ferrum_edge_mode: dp`, `ferrum_edge_cp_grpc_urls`);
+`site.yml` refuses a host whose mode does not match its group. `ferrum_foundry` and `ferrum_nexus`
+hold the Foundry and Nexus hosts (Nexus: exactly one host). Declare all five groups, even empty
+ones, to avoid "Could not match supplied host pattern" warnings.
+
+## Variables the CLI writes (`group_vars/all/bastion.yml`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `bastion_stack`, `bastion_environment` | required | Recorded in `/etc/ferrum/bastion.json`; `remove.yml` acts only on matching hosts |
+| `ferrum_edge_version` | `1.0.1` | Edge release |
+| `ferrum_edge_install_method` | `binary` | `binary` or `container` |
+| `ferrum_edge_binary_url` | GitHub release | Asset URL, or a base URL ending in `/` (the role appends `ferrum-edge-linux-<arch>`) |
+| `ferrum_edge_binary_sha256` | catalog values | `{x86_64: …, aarch64: …}`; the download is checked before it is installed |
+| `ferrum_edge_image` | catalog digest | `repo@sha256:…` for the container method |
+| `ferrum_edge_mode` | `file` | `file`, `database`, `cp` or `dp` (per host through group vars) |
+| `ferrum_edge_namespace` | `ferrum` | `FERRUM_NAMESPACE` |
+| `ferrum_edge_env` | `{}` | Further non-secret Edge settings (names from ferrum-edge `docs/configuration.md`) |
+| `ferrum_edge_config_src` | empty document | File mode: resources document on the controller |
+| `ferrum_edge_cp_grpc_urls` | — | dp hosts: `FERRUM_DP_CP_GRPC_URLS` |
+| `ferrum_foundry_image` | catalog digest | Foundry image |
+| `ferrum_nexus_image` | — (required) | Nexus image; Nexus publishes none |
+| `bastion_lock_digest` | — | Optional: recorded as `lockDigest` in `bastion.json` |
+
+Role defaults (`roles/*/defaults/main.yml`) document everything else, for example
+`ferrum_foundry_admin_url`, `ferrum_foundry_auth_mode`, `ferrum_nexus_public_url` (required),
+`ferrum_nexus_db_driver`, `ferrum_host_hardening_enabled`.
+
+## Secrets
+
+Secrets reach Ansible only as `BASTION_SECRET_<NAME>` in the controller environment, are read with
+`lookup('ansible.builtin.env', …)` in `no_log` tasks and are written to
+`/etc/ferrum/<service>.secrets.env` (mode 0640, owner root, group `ferrum`), the second
+`EnvironmentFile` of each unit. Values never appear in task output or `--diff`. Required secrets are
+checked by name before anything changes.
+
+| `BASTION_SECRET_…` | Written as | Needed by |
+|---|---|---|
+| `EDGE_ADMIN_JWT` | Edge `FERRUM_ADMIN_JWT_SECRET`, Foundry `FERRUM_JWT_SECRET`, Nexus `FERRUM_ADMIN_JWT_SECRET` | Edge database/cp/dp; Foundry; Nexus |
+| `EDGE_DB_URL` | Edge `FERRUM_DB_URL` | Edge database/cp |
+| `EDGE_CP_DP_JWT` | Edge `FERRUM_CP_DP_GRPC_JWT_SECRET` | Edge cp/dp |
+| `EDGE_BASIC_AUTH_HMAC` | Edge `FERRUM_BASIC_AUTH_HMAC_SECRET` | optional (Nexus basic_auth APIs) |
+| `EDGE_METRICS_BEARER` | Edge and Nexus `FERRUM_METRICS_BEARER_TOKEN` | optional |
+| `FOUNDRY_TRUSTED_PROXY` | Foundry `FERRUM_TRUSTED_PROXY_SECRET` | Foundry trusted-proxy mode |
+| `FOUNDRY_BFF_TOKEN` | Foundry `FERRUM_BFF_AUTH_TOKEN` | Foundry static mode (evaluation) |
+| `NEXUS_SECRET_KEY` | Nexus `NEXUS_SECRET_KEY` | Nexus |
+| `NEXUS_BOOTSTRAP_TOKEN` | Nexus `NEXUS_BOOTSTRAP_TOKEN` | optional (recommended) |
+| `NEXUS_DB_URL` | Nexus `NEXUS_DB_URL` | Nexus with postgres/mysql/mongodb |
+| `NEXUS_SMTP_PASSWORD` | Nexus `NEXUS_SMTP_PASSWORD` | optional |
+
+Edge can avoid secrets on disk with its native references: set `ferrum_edge_secret_refs`, for
+example `{FERRUM_DB_URL: {aws: "arn:aws:secretsmanager:…"}}`, which writes `FERRUM_DB_URL_AWS=…`
+(suffixes `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) and skips `BASTION_SECRET_EDGE_DB_URL`. Provider
+credentials come from the instance identity or `ferrum_edge_env`. Foundry and Nexus read secrets
+from the environment only (no `_FILE` or reference support upstream).
+
+A secret that is unset on a later run is removed from the secrets file (the file is declarative).
+
+## Operations
+
+- **Resources (file mode).** Change the document behind `ferrum_edge_config_src` and run
+  `site.yml`. The candidate is checked with `ferrum-edge validate --mode file --spec` before it
+  replaces `/etc/ferrum/resources.yaml`; the change is applied with SIGHUP (`systemctl reload`),
+  without a restart. An invalid document fails the run and leaves the live file untouched.
+- **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
+  Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`).
+- **Upgrade.** Change versions/digests, then `ansible-playbook playbooks/upgrade.yml`. Edge in
+  database/cp mode and Nexus run forward-only migrations: take the paired backup first and add
+  `-e bastion_upgrade_backup_confirmed=true`. `-e bastion_upgrade_serial=25%` widens batches.
+  Remove a host from its load balancer yourself if you need zero-error drains.
+- **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
+  Hosts whose `/etc/ferrum/bastion.json` does not record this stack and environment as `managed`
+  are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless
+  `-e bastion_remove_data=true`. Set `bastion_environment_protected: true` to also require
+  `-e bastion_remove_protected=true`. Kernel settings stay in effect until reboot; images and the
+  container runtime are kept.
+- **Drift.** `ansible-playbook playbooks/drift.yml --check --diff` (same `BASTION_SECRET_*` as
+  for `site.yml`, or the secrets file reports as drift).
+
+## Security notes
+
+- Edge runs as `ferrum` (UID/GID 65532, the image's runtime UID) under the hardened canonical unit.
+- Foundry binds `127.0.0.1:8080` and Nexus `127.0.0.1:8787` by default; publish them through an
+  identity-aware TLS proxy (Foundry trusted-proxy mode needs one: for example the upstream
+  oauth2-proxy + nginx starter). The roles do not install that proxy.
+- Foundry's `FERRUM_ADMIN_URL` must be `https` unless Edge is on the same host (loopback).
+- Downloads are checked before use: the Edge binary by sha256, Docker's repository key by fingerprint.
+
+## Not covered or not proven
+
+See `tests/integration/ansible/README.md` for what the integration test proves. In short: the
+binary method in file mode on Ubuntu 24.04 is converge-tested; the container method, Foundry,
+Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are lint- and
+syntax-checked only.

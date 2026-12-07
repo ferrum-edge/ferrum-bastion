@@ -1,0 +1,30 @@
+# {{ ansible_managed }}
+# Ferrum Foundry from its digest-pinned image. Values reach the container by name (--env NAME).
+{% set bin = ferrum_foundry_runtime_bin %}
+[Unit]
+Description=Ferrum Foundry (container)
+Documentation=https://github.com/ferrum-edge/ferrum-foundry
+Wants=network-online.target
+After=network-online.target{{ ' docker.service' if ferrum_foundry_container_runtime == 'docker' else '' }}
+{% if ferrum_foundry_container_runtime == 'docker' %}
+Requires=docker.service
+{% endif %}
+
+[Service]
+Type=simple
+EnvironmentFile={{ ferrum_foundry_config_dir }}/ferrum-foundry.env
+EnvironmentFile=-{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env
+ExecStartPre=-{{ bin }} rm -f {{ ferrum_foundry_container_name }}
+ExecStart={{ bin }} run --rm --name {{ ferrum_foundry_container_name }} --network host --pull missing \
+  --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges \
+{% for name in ferrum_foundry_env_names %}
+  --env {{ name }} \
+{% endfor %}
+  {{ ferrum_foundry_image }}
+ExecStop={{ bin }} stop --time {{ ferrum_foundry_stop_seconds }} {{ ferrum_foundry_container_name }}
+TimeoutStopSec={{ ferrum_foundry_stop_seconds | int + 15 }}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

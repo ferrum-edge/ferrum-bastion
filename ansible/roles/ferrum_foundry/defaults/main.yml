@@ -1,0 +1,31 @@
+# ferrum_foundry: Ferrum Foundry (admin UI + BFF) from its digest-pinned image under systemd.
+# Variable names in the container: ferrum-foundry@v1.0.0 server/config.ts (facts: catalog/products/foundry.yaml).
+ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+
+# ---- role defaults (not written by the CLI) ---------------------------------------------------
+ferrum_foundry_container_runtime: "{{ ferrum_container_runtime_engine | default('docker') }}"
+ferrum_foundry_container_name: ferrum-foundry
+ferrum_foundry_config_dir: /etc/ferrum
+ferrum_foundry_group: ferrum # group of the env files (shared with ferrum_edge)
+ferrum_foundry_gid: 65532
+# FERRUM_BIND_ADDRESS / PORT (config.ts:341-347,589). Loopback: an identity-aware proxy on the
+# host (for example oauth2-proxy + nginx, upstream deploy/starter) publishes Foundry.
+ferrum_foundry_bind_address: 127.0.0.1
+ferrum_foundry_port: 8080
+# FERRUM_ADMIN_URL: Edge admin API origin; https is required unless it is loopback (config.ts:278-296).
+ferrum_foundry_admin_url: http://127.0.0.1:9000
+# FERRUM_AUTH_MODE: trusted-proxy (production) or static (evaluation; needs the flag below).
+ferrum_foundry_auth_mode: trusted-proxy
+ferrum_foundry_allow_insecure_static_auth: false # FERRUM_ALLOW_INSECURE_STATIC_AUTH
+# FERRUM_JWT_NAMESPACES: required in static mode, scopes the readiness probe in trusted-proxy mode.
+ferrum_foundry_namespaces: "{{ ferrum_edge_namespace | default('ferrum') }}"
+# Further non-secret Foundry settings (for example FERRUM_JWT_AUDIENCE, FERRUM_AUTH_LOGIN_URL).
+ferrum_foundry_env: {}
+# Foundry variable -> BASTION_SECRET_<NAME> on the controller (render contract section 4).
+ferrum_foundry_secret_env_names:
+  FERRUM_JWT_SECRET: EDGE_ADMIN_JWT # must equal Edge FERRUM_ADMIN_JWT_SECRET
+  FERRUM_TRUSTED_PROXY_SECRET: FOUNDRY_TRUSTED_PROXY
+  FERRUM_BFF_AUTH_TOKEN: FOUNDRY_BFF_TOKEN
+ferrum_foundry_shutdown_timeout_ms: 10000 # FERRUM_SHUTDOWN_TIMEOUT
+ferrum_foundry_health_retries: 60
+ferrum_foundry_health_delay: 2
