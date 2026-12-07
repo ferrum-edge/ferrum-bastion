@@ -125,7 +125,7 @@ The generated admin certificate covers the admin Service names, `localhost` and 
 generated frontend certificate covers only the in-cluster Service names, `localhost` and
 `127.0.0.1`. For clients that connect by your public host names, use
 `frontendTls: {mode: existing, kubernetesSecret: <your kubernetes.io/tls Secret>}`.
-`frontendTls.mode: cert-manager` is refused at render time (BST-4104).
+`validate` refuses `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104).
 
 In `cp-dp` mode the Edge chart mounts the whole gRPC trust Secret into data-plane pods, so they
 never mount the control plane's certificate Secret. `grpcTls.mode: generated` creates the CA-only

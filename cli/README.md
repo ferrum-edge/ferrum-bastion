@@ -301,7 +301,7 @@ Rules worth knowing:
 | BST-3094 | managed infrastructure in a protected environment needs a remote state backend (s3, azurerm, gcs) |
 | BST-3099 | Foundry static auth runs one replica (sessions live in process memory); set `products.foundry.replicas: 1` |
 | BST-4101 | render refuses a directory Bastion did not write |
-| BST-4104 | frontend TLS cert-manager is not rendered |
+| BST-4104 | frontend TLS cert-manager is not rendered on Kubernetes targets (refused by `validate` and `render`) |
 | BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus/DP pods |
 | BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |

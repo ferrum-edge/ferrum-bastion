@@ -849,6 +849,11 @@ fn frontend_tls_sources_per_target_type() {
     ok(
         json!({"spec": {"environments": k8s, "products": {"edge": {"frontendTls": {"mode": "existing", "kubernetesSecret": "edge-tls"}}}}}),
     );
+    // kubernetes: cert-manager is refused by validate, as render refuses it (BST-4104).
+    let e = errors(
+        json!({"spec": {"environments": k8s, "products": {"edge": {"frontendTls": {"mode": "cert-manager", "issuerRef": {"name": "le"}}}}}}),
+    );
+    assert_eq!(e, ["BST-4104"]);
     // VM hosts: not rendered, reported.
     let vm = json!([{"name": "dev", "targets": [{"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}]}]);
     let w = warnings(

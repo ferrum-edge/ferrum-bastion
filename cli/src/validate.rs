@@ -1440,6 +1440,26 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
         );
     }
     let Some(f) = ftls else { return };
+    // Render refuses this on every Kubernetes target (render::kubernetes::render); report it here.
+    if f.mode == TlsMode::CertManager {
+        for t in eff
+            .env
+            .targets
+            .iter()
+            .filter(|t| t.kind == TargetType::Kubernetes)
+        {
+            push(
+                Diagnostic::error(
+                    "BST-4104",
+                    Category::Compatibility,
+                    "frontendTls mode cert-manager is not rendered on kubernetes targets (the stack has no host names for the Certificate)",
+                )
+                .target(&t.name)
+                .path(format!("{pp}/mode"))
+                .hint("issue the Certificate yourself and use frontendTls.mode: existing with kubernetesSecret"),
+            );
+        }
+    }
     for t in &eff.env.targets {
         let runs_proxy = t.runs_dp() || edge.mode() != EdgeMode::CpDp;
         if !runs_proxy {
