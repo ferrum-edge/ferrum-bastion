@@ -124,11 +124,17 @@ spec:
       {{- end }}
   {{- if .Values.persistence.enabled }}
   # StatefulSet PVCs are not deleted by `helm uninstall`; delete data-<release>-0 explicitly.
+  # The claim carries the selector labels and commonLabels (Bastion's ownership labels), so it
+  # can still be identified after the release is gone. Only stable labels: volumeClaimTemplates
+  # cannot change on an existing StatefulSet, so no chart or app version here.
   volumeClaimTemplates:
     - metadata:
         name: data
         labels:
           {{- include "bastion-postgres.selectorLabels" (dict "root" .) | nindent 10 }}
+          {{- with .Values.commonLabels }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
         {{- with .Values.persistence.annotations }}
         annotations:
           {{- toYaml . | nindent 10 }}

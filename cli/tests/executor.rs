@@ -990,6 +990,53 @@ fn deployed_cluster(f: &Fixture, foreign: &[&str]) -> (Shared, FakeRunner) {
     (cluster, fake)
 }
 
+/// The `-l` selector of a PVC delete: the data-bearing release names plus the ownership labels.
+fn assert_pvc_selector(argv: &[String]) {
+    let sel = argv
+        .iter()
+        .skip_while(|a| *a != "-l")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no -l in {argv:?}"));
+    assert!(
+        sel.starts_with("app.kubernetes.io/instance in (") && sel.contains("ferrum-postgres"),
+        "{sel}"
+    );
+    for label in [
+        "bastion.ferrumedge.com/stack=shop",
+        "bastion.ferrumedge.com/environment=staging",
+        "bastion.ferrumedge.com/ownership=managed",
+    ] {
+        assert!(sel.contains(label), "{sel} lacks {label}");
+    }
+}
+
+#[test]
+fn kubernetes_destroy_delete_data_after_a_keeping_destroy_still_removes_the_claims() {
+    // destroy without --delete-data uninstalls the releases and keeps their claims; a later
+    // destroy --delete-data no longer sees the releases but must still find the claims by
+    // their ownership labels.
+    let f = k8s_fixture();
+    let (_cluster, fake) = deployed_cluster(&f, &[]);
+    let keep: Vec<&str> = DESTROY
+        .iter()
+        .copied()
+        .filter(|a| *a != "--delete-data")
+        .collect();
+    let (code, doc) = f.json(&fake, &keep);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(find(&fake.calls(), &["delete", "pvc"]).is_empty());
+    // Second pass: helm list now reports nothing installed.
+    fake.on_fn(&["helm", "list"], |_| CommandOutput::ok("[]"));
+    let before = fake.calls().len();
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls()[before..].to_vec();
+    assert!(find(&calls, &["helm", "uninstall"]).is_empty());
+    let pvc = find(&calls, &["delete", "pvc"]);
+    assert_eq!(pvc.len(), 1, "{:#?}", fake.lines());
+    assert_pvc_selector(&pvc[0].argv());
+}
+
 fn action<'a>(doc: &'a Value, name: &str) -> &'a Value {
     doc["actions"]
         .as_array()
@@ -1028,15 +1075,11 @@ fn kubernetes_destroy_removes_only_what_bastion_owns() {
         action(&doc, "helm release ferrum-foundry")["status"],
         "skipped"
     );
-    // PVCs only of the owned data-bearing release.
+    // PVCs only of the data-bearing releases, and only those carrying this stack environment's
+    // ownership labels (a foreign release's claims never match).
     let pvc = find(&calls, &["delete", "pvc"]);
     assert_eq!(pvc.len(), 1);
-    assert!(
-        pvc[0]
-            .argv()
-            .iter()
-            .any(|a| a == "app.kubernetes.io/instance in (ferrum-postgres)")
-    );
+    assert_pvc_selector(&pvc[0].argv());
     // Secrets deleted by name, the foreign one left in place.
     let secrets = find(&calls, &["delete", "secret"]);
     assert_eq!(secrets.len(), 1);

@@ -1913,19 +1913,25 @@ fn destroy_kubernetes_locked(
                 kept.push(format!("helm release {}", r.name));
             }
         }
-        // PersistentVolumeClaims only of data-bearing releases Bastion owns.
+        // PersistentVolumeClaims of the data-bearing releases, selected by this stack
+        // environment's ownership labels as well (the charts put them on the claims), so claims
+        // kept by an earlier destroy without --delete-data are found after their release is gone,
+        // and a foreign release's claims never match.
         let data: Vec<&str> = l
             .releases
             .iter()
             .filter(|r| matches!(r.product, "postgres" | "nexus"))
-            .filter(|r| owned.contains(&r.name))
             .map(|r| r.name.as_str())
             .collect();
         if delete_data && !data.is_empty() {
             if !renew_lease(a, tc) {
                 return false;
             }
-            let selector = format!("app.kubernetes.io/instance in ({})", data.join(","));
+            let selector = format!(
+                "app.kubernetes.io/instance in ({}),{}",
+                data.join(","),
+                tc.owner_selector
+            );
             a.run(
                 name,
                 &tc.kubectl(&["delete", "pvc", "--ignore-not-found", "-l", &selector]),

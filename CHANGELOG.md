@@ -108,10 +108,12 @@ All notable changes to this project are documented here. The format follows
   (BST-5303) or file-mode resources ConfigMap (BST-5304) of the same name that lacks this stack
   environment's ownership labels instead of taking it over. A new read-only first step, `preflight`,
   runs these checks before anything changes. `destroy` takes the deployment Lease, uninstalls only
-  releases `helm list --selector` returns (and removes nothing when that listing fails), deletes PVCs
-  only of those, deletes Secrets and the ConfigMap by name after a label check (no more
-  label-selector deletes), and with `--delete-data` deletes a Bastion-created namespace only when no
-  object without the labels remains in it; everything else is reported `skipped`.
+  releases `helm list --selector` returns (and removes nothing when that listing fails), deletes Secrets
+  and the ConfigMap by name after a label check (no more label-selector deletes for them), and with
+  `--delete-data` deletes the PostgreSQL and Nexus PVCs that carry this stack environment's ownership
+  labels (also when an earlier destroy without `--delete-data` kept them; the `bastion-postgres` claim
+  template now carries `commonLabels`) and a Bastion-created namespace only when no object without the
+  labels remains in it; everything else is reported `skipped`.
 - CLI Kubernetes Lease taken atomically (`kubectl create -f -`, or `kubectl replace -f -` with the
   observed `resourceVersion`) by `deploy` and `destroy`, and renewed before every step; a lost race or
   a Lease lost during the run is BST-5002 and stops the run, an unparsable Lease BST-5003 (never
