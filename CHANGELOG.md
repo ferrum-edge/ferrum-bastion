@@ -160,9 +160,27 @@ All notable changes to this project are documented here. The format follows
   `STRICT=1`).
 - `docs/STATUS.md` describes the GitForgeOps bootstrap script (dry run by default; `--execute` never
   run); the GitForgeOps README points the drift-check key at `spec.secrets.edgeAdminJwtViewer`.
+- Kubernetes destroy stops removing a target's claims, Secrets, ConfigMap and namespace when a Helm
+  uninstall fails.
+- The Kubernetes Lease is released only at the resourceVersion that run read; a Lease another run
+  took over is left in place.
+- `destroy --delete-data` checks every namespaced type the API server can list (RBAC objects,
+  NetworkPolicies, custom resources) before deleting a namespace, and keeps it when discovery or a
+  listing fails.
+- A repeated destroy of local-state infrastructure no longer fails with BST-6301 after a succeeded
+  destroy; destroy renders selected targets that have no rendered directory.
 
 ### Security
 
+- Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
+  their controllers would overwrite (BST-5306), and applies its manifests object by object;
+  destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
+- Compose deploy and destroy refuse a project holding containers, networks or volumes without this
+  stack environment's ownership labels (BST-5307).
+- `bastion.render.json` records each target's deployed identity (Compose project, kube context and
+  namespace, VM inventory file, infrastructure blueprint). Destroy refuses when the stack no longer
+  names what was deployed (BST-5206) and fails when nothing was deployed from the state directory
+  (BST-7002) instead of reporting success.
 - `infrastructure.backend.config` accepts only the documented non-secret parameters of each backend
   type: credential keys (BST-3023) and unknown keys (BST-3024) are refused before `backend.tf` is
   written. Authenticate state backends natively.
