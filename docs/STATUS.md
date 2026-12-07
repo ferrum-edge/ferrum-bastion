@@ -1,0 +1,147 @@
+# Implementation status
+
+The single implementation-status document for Ferrum Bastion (ADR-0009). It says what exists, what
+was exercised against real infrastructure, and what does not exist. A change that adds, removes or
+re-qualifies a capability updates this file in the same commit.
+
+Last updated: 2026-12-06 (branch `feat/bastion-foundation`, not yet released; suite release
+`2026.12.0`).
+
+Status words follow ADR-0009 ([qualification.md](architecture/qualification.md)):
+
+- **qualified**: the full lifecycle (provision, deploy, verify, upgrade, rollback, destroy) was
+  exercised end to end.
+- **partial**: some operations were exercised against real infrastructure; the evidence names which.
+- **experimental**: the artifacts exist and pass static checks but were never applied to real
+  infrastructure by the project.
+- **planned**: nothing ships.
+- **unsupported**: not planned.
+
+Nothing is **qualified**. Upgrades and rollbacks are procedures on the stack file (ADR-0011), and
+the catalog holds a single suite release, so no upgrade between real releases can be exercised yet.
+
+A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --check` is not counted
+as evidence of a working deployment anywhere in this document.
+
+## CLI commands
+
+`ferrum-bastion --help` lists exactly the commands below that are not marked *absent*. Absent
+commands are not advertised; running them is a usage error (exit 2).
+
+| Command | State | Evidence and limits |
+|---|---|---|
+| `init` | implemented | Writes a commented starter stack and resources file per target type. Unit and CLI tests (`cli/tests/cli.rs`). |
+| `doctor` | implemented | Checks local tool versions against catalog minimums. CLI tests. |
+| `validate` | implemented | JSON Schema, precedence merge, semantic rules (BST-xxxx codes, `cli/README.md`). Unit tests per rule. |
+| `lock` (`--check`) | implemented | Writes or checks `ferrum-stack.lock`; a stale lock exits 3. CLI tests, both e2e suites. |
+| `render` | implemented | Deterministic parameter files per target; golden tests under `cli/tests/`. |
+| `plan` (`-o json`) | implemented | Ordered steps, waves, ownership, `lockDigest` and `renderDigest`; portable across checkouts. CLI tests. |
+| `provision` | implemented, **not exercised against a real cloud** | Runs `tofu`/`terraform` `init`, `plan -out`, `apply <plan>` after confirmation. Tested only with a fake runner. See [Real-cloud qualification](#real-cloud-qualification). |
+| `deploy` | implemented | Compose: real (tests/e2e/cli/compose.sh). Kubernetes: real on kind (tests/e2e/cli/kind.sh). VM (Ansible): fake runner only through the CLI; the role itself is converge-tested (tests/integration/ansible). |
+| `apply` | implemented | `provision` + `deploy` + `verify`. Same evidence as its parts. |
+| `status` | implemented | Compose and Kubernetes, real. |
+| `verify` | implemented | Health checks per product; skipped checks are reported as `skipped`, never as passed. Real on Compose and kind. Blueprint-installed VM fleets: every `gateway_endpoints` entry is probed from the operator machine (HTTP(S) request, or TCP connect; UDP not probed; unreachable behind an internal load balancer is `skipped`), tested only with a fake runner. A target where no check passed and at least one was skipped is reported as not verified (`skipped`, exit 4), never as passed. |
+| `diff` | implemented | Fresh render against the last deployed render. CLI tests. |
+| `drift` | implemented | Compose: live container drift, real (compose.sh scenario 3). Kubernetes: Helm release state and the live Deployments/StatefulSets (missing, replicas, images) against the rendered manifest, real on kind (kind.sh scenario 4: a Foundry scaled to 0 by hand is reported). `--fail-on-drift` also fails when something could not be checked. Report only; never repairs. |
+| `destroy` | implemented | Managed resources only; confirmation required; `--allow-protected` for protected environments; `--delete-data` for volumes/PVCs/a Bastion-created namespace (kept when it still holds objects Bastion does not own). Kubernetes: takes the deployment Lease first. Real on Compose and kind. |
+| `inventory`, `catalog`, `history` | implemented | Read-only. CLI tests. |
+| `build nexus` | implemented | Builds the Nexus image from an upstream commit (Nexus publishes no image). CLI tests only; the image used by the e2e suites was built with `scripts/build-nexus-image.sh`. |
+| `scale` | **absent** (ADR-0011) | Change replica or instance counts in the stack, then `deploy`/`apply`. |
+| `upgrade` | **absent** (ADR-0011) | Change `spec.suite`, run `lock`, review `diff`/`plan`, `deploy`. Never automatic. |
+| `rollback` | **absent** (ADR-0011) | Revert the stack and lock commit, then `deploy`. Forward-only schema migrations need the pre-upgrade database backup. |
+| `backup`, `restore` | **absent** (ADR-0011) | Use the database service's own backups and Edge's `GET /backup`. `validate` refuses `spec.backup.enabled: true`. |
+| `migrate` | **absent** as a CLI command (ADR-0011) | The migration onboarding script covers it ([Products](#products)). |
+| `adopt` | **absent** (ADR-0011) | Brownfield infrastructure is referenced with `ownership: existing` and never modified ([Cross-cutting](#cross-cutting-capabilities)). |
+
+Global behaviour: `--non-interactive` (implied by `CI=true` or no TTY), `-o json` (one JSON object per
+command), exit codes 0–6, per-command timeouts, bounded target concurrency (`--max-parallel`),
+deployment history and resumable runs (`--resume <run-id>`), and redaction of secret values in all
+captured tool output.
+
+## Targets and infrastructure providers
+
+From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with exit 3 and warns on
+`experimental`).
+
+| Target / provider | Status | Exercised | Not exercised |
+|---|---|---|---|
+| Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy). | Nexus through the CLI; the production overlay. |
+| Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
+| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift, upgrade and remove into a systemd container (tests/integration/ansible). | The CLI VM path against real hosts (fake runner only); the container install method. |
+| AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
+| Azure | experimental | Same as AWS. | Any real apply. |
+| Google Cloud | experimental | Same as AWS. | Any real apply. |
+| kind | qualified-for-tests | Used by Bastion's own tests only. | Not a customer target. |
+| OCI, DigitalOcean, Hetzner, Akamai, OpenShift, Rancher, K3s, RKE2, vSphere, Proxmox, OpenStack, Nomad, k3d, minikube | planned | — | — |
+
+## Profiles
+
+Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evidence per profile.
+
+| Profile | Status |
+|---|---|
+| local, gateway, api-management, migration-evaluation | partial |
+| ai-gateway, enterprise, distributed, hybrid, custom, air-gapped | experimental |
+| mesh | planned |
+
+## Products
+
+| Product | What Bastion does | Exercised |
+|---|---|---|
+| Ferrum Edge 1.0.1 | File and database mode; frontend and admin TLS (generated or existing); HTTP/3 with N:N port publishing and Alt-Svc on the public port; secrets by reference. | Compose and kind (CLI and bundle): HTTPS with `Alt-Svc: h3`, and a QUIC version-negotiation probe answered by Edge inside the Docker network or cluster. A full HTTP/3 request from the host was skipped on the test machine (its Docker VM does not forward UDP). |
+| Ferrum Foundry 1.0.0 | Deployed behind Edge's admin API; static auth is refused with more than one replica (BST-3099). | Compose and kind. |
+| Ferrum Nexus 1.0.0 | Built locally from an upstream commit (`build nexus`); requires Edge public-only backends unless `allowPrivateUpstreams` (BST-3009). | Bundle on Compose and kind; not through the CLI on Compose. |
+| GitForgeOps 1.0.1 | Ownership boundary only (ADR-0005): validated `ownershipMode`, documented pipeline split. Bastion never writes gateway resources. | Validation tests. Repository bootstrap is **not implemented**. |
+| Anvil 1.0.0 | Post-deploy acceptance probe; load tests only with `products.anvil.load.enabled` **and** `--allow-load-test`, bounded by virtual users, duration and request rate. Acceptance runs against Compose and VM targets; on Kubernetes it is reported `skipped`. | tests/integration/anvil (the acceptance script `verify` runs). No e2e test runs acceptance through `verify`. |
+| Alloy 1.0.0 | Deployment examples and health checks. | tests/integration/alloy. |
+| Migration 1.0.1 | 8-step onboarding (`integrations/migration/onboard.sh`); evaluation through a hardened container or `ferrum-bastion`; never cuts traffic over. | tests/integration/migration (41 checks, including the `ferrum-bastion` path, case J). |
+| Contracts | Catalog entry and contract versions pinned in the lockfile. | Catalog verification. |
+
+## Infrastructure as code and pipelines
+
+| Area | Status |
+|---|---|
+| Terraform/OpenTofu modules and blueprints (`terraform/`) | experimental: validated offline only. |
+| VM fleets installed by a blueprint (`aws-vm-fleet`, `azure-vmss-fleet`, `gcp-mig-fleet`) | experimental: the CLI passes `products.edge.mode` and the `configFile` document to the blueprint and probes its `gateway_endpoints` in `verify`; tested with mocked `tofu test` and a fake runner only. No Ansible run and no delivery of `spec.secrets` to the instances (BST-3073); Edge credentials reach the instances as cloud secret references ([secrets](security/secrets.md)). |
+| Single-instance cloud-native templates (`cloud-native/`) | experimental: rendered and linted only. |
+| Ansible role `ferrum_host` | partial: converge-tested in a systemd container. |
+| Helm charts (Foundry, Nexus, bastion-postgres) and the vendored upstream charts | partial: installed on kind. |
+| Kustomize base and overlays | experimental: built and schema-checked only. |
+| Argo CD and Flux examples (`gitops/`) | experimental: schema-checked only; no sync was run. |
+| CI templates (`pipelines/`: GitHub Actions, GitLab CI, Azure DevOps, Jenkins) | experimental: linted; never run on the real CI platforms. |
+| Observability examples (`integrations/observability/`) | partial: validated with the tools' own config checkers, plus a one-off live Prometheus scrape of Edge; see its README. |
+
+## Cross-cutting capabilities
+
+| Capability | State |
+|---|---|
+| Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides | implemented |
+| Lockfile with digests, contract versions and a stack digest | implemented |
+| Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
+| Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
+| Deployment lock (Compose: state directory; Kubernetes: a Lease) | implemented |
+| Fleet orchestration (waves, `rollout.maxParallel`, partial-failure exit 4) | implemented; exercised with one target per environment only. |
+| Brownfield | `ownership: existing` infrastructure is read, never changed or destroyed. There is no `adopt` command. |
+| Observability | configuration examples only; Bastion ships no agent or telemetry. |
+| Licensing | documented ([licensing.md](licensing.md)); no product implements license keys, so Bastion has none. |
+| Windows orchestration hosts | not tested (Linux and macOS only). |
+
+## Real-cloud qualification
+
+Real-cloud runs create billable resources and never run automatically. The procedure and the
+manually dispatched workflow are described in [qualification/README.md](qualification/README.md).
+No real-cloud run has been recorded.
+
+## Test evidence
+
+| Suite | Command | Results |
+|---|---|---|
+| CLI unit, golden and integration tests | `make cli-test` | CI |
+| Catalog verification | `scripts/verify-catalog.py` | CI |
+| Compose bundle | `make e2e-compose` | [tests/e2e/compose/RESULTS.md](../tests/e2e/compose/RESULTS.md) |
+| Kubernetes bundle on kind | `make e2e-kind` | [tests/e2e/kubernetes/RESULTS.md](../tests/e2e/kubernetes/RESULTS.md) |
+| CLI on Compose | `make e2e-cli-compose` | [tests/e2e/cli/RESULTS.md](../tests/e2e/cli/RESULTS.md) |
+| CLI on kind | `make e2e-cli-kind` | [tests/e2e/cli/RESULTS-kind.md](../tests/e2e/cli/RESULTS-kind.md) |
+| Ansible role | `make test-ansible` | [tests/integration/ansible/README.md](../tests/integration/ansible/README.md) |
+| Anvil, Alloy, Migration integrations | `tests/integration/*/run.sh` | `tests/integration/*/RESULTS.md` |
+| Terraform (offline) | `tests/terraform/` | CI |

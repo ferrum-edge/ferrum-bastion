@@ -10,7 +10,8 @@
 #     (kubernetes/manifests/externalsecrets/), applied before these Applications sync.
 #
 # Repo layout assumed: `ferrum-bastion render` output committed under
-# rendered/<stack>/<environment>/kubernetes/ (render contract section 1), i.e.
+# rendered/<stack>/<environment>/<target>/ (render contract section 1). The examples use stack
+# `acme`, environment `prod` and a Kubernetes target NAMED `kubernetes`; use your target's name, i.e.
 #   rendered/acme/prod/kubernetes/helm/vendor/ferrum-gateway/   (chart, verbatim)
 #   rendered/acme/prod/kubernetes/values/ferrum-edge.yaml       (generated values)
 apiVersion: argoproj.io/v1alpha1

@@ -10,7 +10,7 @@ Bastion is software the customer runs; Ferrum Edge LLC operates nothing on the c
 | Kubernetes | Helm releases with security contexts, probes, PodDisruptionBudgets where upstream charts support them. | Cluster hardening, admission policy, etcd encryption, network policy engine, node patching, cert-manager or other PKI. |
 | Virtual machines | Ansible roles, a hardened systemd unit, file permissions. | OS patching, SSH access control, host firewall policy, disk encryption. |
 | Databases | Evaluation-only PostgreSQL; managed-database blueprints with backups enabled. | Production database operations: sizing, HA, backups, restore testing, retention. |
-| Upgrades | Ordered, compatibility-checked upgrades with pre-upgrade backups where products support them. | Deciding when to upgrade; maintenance windows; validating in lower environments. |
+| Upgrades | Compatibility-checked suite changes: change `spec.suite`, `lock`, review `diff`/`plan`, `deploy` (there is no `upgrade` command, ADR-0011); promotion order and maintenance windows enforced for protected environments. On VMs the Ansible upgrade playbook requires a confirmed backup for products with forward-only migrations. | Deciding when to upgrade; taking and testing the pre-upgrade database backups; validating in lower environments. |
 | Observability | Scrape configs, dashboards and OpenTelemetry examples. | Running and retaining the observability stack. |
 | Compliance | Documentation of controls Bastion implements. | Any certification. Bastion makes no SOC 2, HIPAA, PCI DSS or FedRAMP claim. |
 

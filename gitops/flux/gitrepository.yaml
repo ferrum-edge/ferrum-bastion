@@ -1,5 +1,6 @@
 # Flux source for YOUR deployment repo holding `ferrum-bastion render` output under
-# rendered/<stack>/<environment>/kubernetes/ (render contract section 1).
+# rendered/<stack>/<environment>/<target>/ (render contract section 1). These examples use stack
+# `acme`, environment `prod` and a Kubernetes target NAMED `kubernetes`; use your own names.
 apiVersion: source.toolkit.fluxcd.io/v1
 kind: GitRepository
 metadata:

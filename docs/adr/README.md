@@ -10,3 +10,4 @@
 - [ADR-0008](0008-terraform-blueprints.md): Provider-native Terraform/OpenTofu modules and blueprints
 - [ADR-0009](0009-qualification-status.md): Honest qualification status for providers and profiles
 - [ADR-0010](0010-licensing.md): License Bastion like the rest of the Ferrum suite (pending legal confirmation)
+- [ADR-0011](0011-lifecycle-through-the-stack-file.md): Lifecycle changes go through the stack file, not dedicated commands

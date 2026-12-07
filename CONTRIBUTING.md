@@ -6,7 +6,7 @@ non-negotiable boundaries and engineering rules.
 ## Ground rules
 
 - Every product fact in `catalog/` must cite its upstream source and be re-verified when changed
-  (`scripts/verify-catalog.sh`). Never invent environment variables, endpoints, versions or image names.
+  (`scripts/verify-catalog.py`, `make catalog`). Never invent environment variables, endpoints, versions or image names.
 - Native bundles must stay usable without the CLI. Change `docs/architecture/render-contract.md` in the
   same pull request as any interface change.
 - No success-shaped stubs. Unfinished functionality is absent or reports itself as unavailable, and

@@ -39,5 +39,6 @@ no backports.
 - Artifacts are pinned by digest/sha256 in `catalog/` and `ferrum-stack.lock`.
 - Destructive operations act only on resources Bastion manages and require explicit confirmation.
 
-See `docs/security/` for hardening guidance, the shared-responsibility model and where secrets can still
-exist (Terraform state, rendered Kubernetes Secrets, backups).
+See `docs/security/` for hardening guidance (`hardening.md`), the shared-responsibility model and where
+secrets can still exist (`secrets.md`: Terraform state, Kubernetes Secrets in etcd, the local
+`.bastion/secrets/` store for Compose and VM targets, and your backups).

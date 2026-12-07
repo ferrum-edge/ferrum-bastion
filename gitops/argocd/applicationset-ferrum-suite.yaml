@@ -1,6 +1,9 @@
 # Argo CD ApplicationSet: one Application per Bastion-rendered release and environment, plus one
 # for the plain manifests (Namespace, NetworkPolicies, ExternalSecrets).
 #
+# Paths are rendered/<stack>/<environment>/<target>/ with stack `acme` and a Kubernetes target named
+# `kubernetes` (see application-ferrum-edge.yaml); replace both with your own names.
+#
 # Ownership boundary: identical to application-ferrum-edge.yaml. Argo CD syncs the rendered
 # application releases; GitForgeOps owns gateway resources; never let Argo CD and another deployer
 # (deploy.sh, ferrum-bastion deploy, Flux, plain helm) manage the same release.

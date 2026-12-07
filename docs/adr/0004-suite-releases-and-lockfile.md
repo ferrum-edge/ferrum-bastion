@@ -16,8 +16,11 @@ must run an identical build. ferrum-contracts publishes no cross-product matrix.
   contracts version, spec digest). Deploys use only the lock. The lock changes only through
   `ferrum-bastion lock` (`deploy --update-lock` is refused for protected environments) and is
   reviewed like code; `lock --check` and every deploying command refuse a missing or stale lock.
-- New upstream releases never upgrade a stack automatically. A scheduled workflow proposes a new
-  suite release (pull request) after integration tests; customers adopt it by changing `suite:`
-  and re-locking.
+- New upstream releases never upgrade a stack automatically. A new suite release enters the catalog
+  only through a reviewed pull request after integration tests; customers adopt it by changing
+  `suite:` and re-locking. The scheduled `catalog-drift` workflow only re-verifies the pinned
+  digests and checksums; it never edits the catalog or opens pull requests.
 - Upgrade ordering is derived from the catalog: backups first; Edge CP before DPs (same window);
-  Edge before Foundry/Nexus; Nexus migrations with all Nexus instances stopped.
+  Edge before Foundry/Nexus; Nexus migrations with all Nexus instances stopped. (Amended by
+  ADR-0011: there is no `upgrade` command; a suite change is applied by `deploy`, and backups are
+  the operator's, taken with the database service's own tools.)

@@ -10,7 +10,11 @@ All notable changes to this project are documented here. The format follows
 
 - Verified product catalog for the Ferrum Edge v1.0 family and suite release `2026.12.0`.
 - `FerrumStack` v1alpha1 schema, eleven deployment profiles and the render contract.
-- Architecture decision records ADR-0001 to ADR-0010.
+- Architecture decision records ADR-0001 to ADR-0011 (ADR-0011: lifecycle changes such as upgrade,
+  rollback and scale go through the stack file and `deploy`; there are no dedicated commands).
+- Documentation: README, step-by-step guides (`docs/guides/`), measured end-to-end timings
+  (`docs/benchmarks.md`), the implementation-status page (`docs/STATUS.md`), secret handling
+  (`docs/security/secrets.md`) and hardening (`docs/security/hardening.md`).
 - Canonical systemd unit for Ferrum Edge on Linux hosts.
 - Migration onboarding (`integrations/migration/onboard.sh`) can deploy the step-5 evaluation with
   `ferrum-bastion` when the converted settings are expressible in `ferrum-stack.yaml`; listener ports and

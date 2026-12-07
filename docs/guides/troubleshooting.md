@@ -1,0 +1,337 @@
+# Troubleshooting
+
+This page is organized by what you see. Each entry names the diagnostic code (`BST-xxxx`), the
+exit code, and the fix. The codes and messages are taken from `cli/src`; the full list of rules
+is in the [CLI reference](../../cli/README.md#diagnostics).
+
+## Reading an error
+
+Validation problems are listed together, with the environment, the target and the stack path:
+
+```text
+error[BST-3099] env=staging: Foundry static auth keeps sessions in process memory and runs one replica; replicas is 2 (at /spec/products/foundry/replicas)
+  hint: set products.foundry.replicas: 1 (profiles such as api-management default to 2), or use authMode: trusted-proxy
+```
+
+Other errors stop the command at the first problem and print one `error[BST-xxxx]: ...` line,
+usually followed by a `hint:`. Warnings (`warning[BST-xxxx]`) never change the exit code.
+
+| Exit code | Meaning | Code ranges you will see |
+|---|---|---|
+| 0 | success | |
+| 1 | runtime or tool failure | BST-5001, BST-5002, BST-6004, BST-7001 |
+| 2 | usage or validation error | BST-1xxx, BST-3xxx, BST-6103 |
+| 3 | compatibility error: catalog, suite, lockfile missing or stale | BST-2xxx, BST-4001 |
+| 4 | partial failure: some targets succeeded, some failed | |
+| 5 | safety policy refused or approval required | BST-5101 to BST-5106, BST-5201, BST-5202, BST-4003 |
+| 6 | missing dependency: a tool, a secret-store CLI, a Nexus image, or a bundle not embedded in this build | BST-6000, BST-6001, BST-6100, BST-6120, BST-4011 |
+
+The ranges are a guide, not a rule: the exit code printed by the command is what counts.
+
+Three switches help with any failure:
+
+- `-v` prints every external command line (`docker`, `helm`, `kubectl`, `ansible-playbook`,
+  `tofu`) to stderr. Secret values are never on a command line, so this is safe to share.
+- `-o json` prints one JSON object per command; errors have `"kind": "Error"`.
+- `ferrum-bastion doctor` compares your installed tools with the catalog minimums.
+
+## Validation and the lockfile
+
+### `--env <environment> is required for this command` (BST-1020, exit 2)
+
+`render`, `plan`, `provision`, `deploy`, `apply`, `status`, `verify`, `diff`, `drift`, `destroy`
+and `history` act on one environment. Pass `--env <name>` (or `-e <name>`). An environment the
+stack does not declare fails with BST-1010 (`environment '<name>' is not defined in ...`).
+
+### A schema error such as `"context" is a required property` (BST-1001, exit 2)
+
+The stack does not match [`schemas/ferrum-stack.v1alpha1.schema.json`](../../schemas/ferrum-stack.v1alpha1.schema.json). The message names the missing or
+wrong property and its path. A Kubernetes target without `kubernetes.context` fails this way:
+Bastion never falls back to your kubeconfig's current context.
+
+### `ferrum-stack.lock is missing` or `is stale (changed: ...)` (BST-4001, exit 3)
+
+```text
+error[BST-4001]: /home/you/ferrum-demo/ferrum-stack.lock is stale (changed: specSha256)
+  hint: run `ferrum-bastion lock` (or pass --update-lock outside protected environments)
+```
+
+The lockfile records the suite, the catalog digest, every image digest and binary sha256, and a
+digest of the normalized stack. Any change to `ferrum-stack.yaml` that affects the deployment
+makes it stale. Run `ferrum-bastion lock`, review the diff of `ferrum-stack.lock`, and commit
+both files.
+
+- `ferrum-bastion lock --check` exits 3 when the lock is missing or stale. Use it in CI.
+- `--update-lock` on `render`, `plan`, `deploy`, `provision` or `apply` rewrites the lock. A
+  protected environment refuses it (BST-4003, exit 5): change the lock with `lock` and review it
+  like code.
+
+### `suite release '...' is not in the catalog of this Bastion build` (BST-2001, exit 3)
+
+The catalog is compiled into the binary. A stack that names a newer suite than your build knows
+needs a newer build: pull and run `cargo build --release --locked` again. `ferrum-bastion catalog
+suites` lists the suites your build has.
+
+### A profile, target type or provider is `planned` or `experimental` (BST-2010 to BST-2015)
+
+`planned` and `unsupported` entries are refused (BST-2010 for profiles, BST-2013 for target types,
+BST-2015 for infrastructure providers; exit 3). A profile that does not support the target type
+is refused with BST-2012. `experimental` ones produce warnings (BST-2011, BST-2014): their artifacts pass static
+checks but the project never applied them. In a protected environment, the current source refuses
+experimental components unless you pass `--allow-experimental` (BST-5106, exit 5). Statuses are
+listed in [`docs/matrices/providers.md`](../matrices/providers.md) and
+[`docs/profiles.md`](../profiles.md).
+
+## Product configuration
+
+### Foundry static auth: BST-3099 and BST-3040 (exit 2)
+
+```text
+error[BST-3099] env=staging: Foundry static auth keeps sessions in process memory and runs one replica; replicas is 2 (at /spec/products/foundry/replicas)
+  hint: set products.foundry.replicas: 1 (profiles such as api-management default to 2), or use authMode: trusted-proxy
+error[BST-3040] env=staging: secret 'foundryBffToken' is required: Foundry static auth requires FERRUM_BFF_AUTH_TOKEN (at /spec/secrets/foundryBffToken)
+  hint: declare it in spec.secrets (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault or sops)
+```
+
+Static authentication keeps Foundry sessions in process memory, so Foundry must run exactly one
+replica, and it needs the BFF token secret:
+
+```yaml
+spec:
+  products:
+    foundry:
+      enabled: true
+      authMode: static
+      replicas: 1
+  secrets:
+    foundryBffToken: {generate: {}}
+```
+
+Static auth is for evaluation. A protected environment refuses it (BST-3011, exit 5); use
+`authMode: trusted-proxy` behind an identity-aware proxy there. The `local-compose` example
+already satisfies both rules.
+
+### Nexus and Edge disagree about private backends (BST-3009, exit 2)
+
+```text
+error[BST-3009] env=staging: Nexus refuses to publish unless Edge allows public backends only: products.edge.backendAllowIps is both, products.nexus.allowPrivateUpstreams is not true (at /spec/products/edge/backendAllowIps)
+  hint: set products.edge.backendAllowIps: public, or products.nexus.allowPrivateUpstreams: true if Edge must reach private backends
+```
+
+Nexus publishes an API only when Edge's egress policy agrees with its own. Either restrict Edge
+to public backends (`products.edge.backendAllowIps: public`) or allow private upstreams in Nexus
+(`products.nexus.allowPrivateUpstreams: true`). The reverse mismatch (Nexus allows private
+upstreams, Edge allows public only) is a warning, BST-3012: Edge will refuse the private backends
+Nexus publishes.
+
+On Compose targets neither setting is applied (warning BST-3096): the Compose bundle has no
+channel for `backendAllowIps`, and its evaluation setup allows private upstreams.
+
+### Nexus has no image (BST-4011, exit 6)
+
+Ferrum Nexus publishes no container image. Build one from the catalog-pinned commit:
+
+```bash
+ferrum-bastion build nexus                                   # Compose: a local image
+ferrum-bastion build nexus --push registry.example.com/ferrum/nexus --platform linux/amd64
+```
+
+Kubernetes targets need a digest-pinned registry image: use `--push`, or set
+`products.nexus.image.reference` to `repository@sha256:...` yourself (it is recorded in the
+lockfile).
+
+### HTTP/3 is refused (BST-3013, exit 2)
+
+`products.edge.http3: true` needs frontend TLS: Edge starts no HTTPS or QUIC listener without a
+frontend certificate. Set `products.edge.frontendTls` (for example `{mode: generated}`). The
+sources allowed per target type are checked by BST-3016.
+
+### A secret value is missing (BST-6103, exit 2)
+
+```text
+error[BST-6103]: ...: environment variable FOUNDRY_OIDC_CLIENT_SECRET is not set
+```
+
+A secret declared as `{env: NAME}` is read from the environment of the process that runs
+`ferrum-bastion`. Export it, or change the reference. Reading `aws`, `azure`, `gcp`, `vault` or
+`sops` references needs that tool's CLI (BST-6100, exit 6).
+
+## Tools and the build
+
+### A tool is not installed (BST-6000, BST-6001, exit 6)
+
+```text
+error[BST-6001]: Docker Compose v2 is required (`docker compose` plugin or `docker-compose`) but was not found
+```
+
+Install the tool named in the message. Bastion uses `docker compose` when the plugin is present
+and falls back to a standalone `docker-compose`. Run `ferrum-bastion doctor` for the full list of
+minimum versions.
+
+### A bundle is not part of this build (BST-4103 warning, BST-6120, exit 6)
+
+The native bundles are compiled into the binary from the checkout it was built in. A binary
+built from an incomplete tree renders only parameter files (BST-4103) and refuses to deploy VM
+targets (BST-6120). Rebuild from a full checkout.
+
+### `render` refuses a directory (BST-4101, exit 2)
+
+`render --out <dir>` writes only into a missing or empty directory, or one it rendered before
+(it contains `bastion.render.json`). Pick another directory or empty that one yourself.
+
+## Docker Compose on macOS
+
+### Containers cannot see files from the stack directory
+
+The Compose bundle bind-mounts files that Bastion renders below the stack directory (the Edge
+resources document in file mode and `config/postgres/nexus-init.sql`, both under
+`.bastion/deployed/`). Docker Desktop and colima run containers in a Linux VM and share only some
+host paths with it: your home directory by default, not `/tmp` (`/private/tmp`). With a stack
+directory outside the shared paths, Docker cannot read those files, and `deploy` fails at the
+Compose step (BST-6004, or BST-6003 when a health wait times out).
+
+Keep the stack directory under your home directory, or add its path to the VM's file sharing.
+Bastion's own end-to-end scripts keep their work directories inside the repository checkout for
+this reason.
+
+### HTTPS works, but HTTP/3 from the host gets no answer
+
+colima's `ssh` port forwarder forwards TCP but not UDP. The host gets no QUIC answer on the
+published UDP port, although Edge is listening and the port is published N:N. This is what
+`tests/e2e/cli/RESULTS.md` records for scenario 6: HTTPS returned 200 with `Alt-Svc: h3`, a QUIC
+probe from inside the Compose network got a version negotiation reply, and the host HTTP/3 request
+was skipped.
+
+To test HTTP/3, use a client inside the Compose network, a Linux Docker host, or a VM port
+forwarder that carries UDP. This repository does not document a specific colima setting for it.
+
+## Locks and concurrent runs
+
+### `<stack>/<env> is locked by run ...` (BST-5001, exit 1)
+
+Another `ferrum-bastion` process on this machine, with the same state directory, is deploying
+the same stack and environment. The lock is an operating-system file lock, released when that
+process exits, even if it crashed. Wait for it to finish. When a crashed process left its holder
+record behind, the next run prints `recovered the deployment lock left by run ...` and continues.
+
+### `Lease <namespace>/<name> is held by run <run-id>` or `... lost` (BST-5002, exit 1)
+
+Kubernetes targets also take a `coordination.k8s.io` Lease in the target namespace, so two
+machines cannot deploy or destroy the same environment at once. `deploy` and `destroy` renew it
+before every step and stop if another run has taken it (`Lease ... lost`). Each run deletes its
+Lease when it finishes, whether it succeeded, failed or was interrupted with Ctrl-C. A Lease is
+left behind only when the process was killed (for example with SIGKILL).
+
+- If another deployment is running, wait for it.
+- A Lease counts as held until its `leaseDurationSeconds` have passed since it was last renewed:
+  `--timeout` × (number of Helm releases + 2) seconds, and at least 300 seconds. After that,
+  the next run takes it over without a flag.
+- If you know the holder is dead, take the Lease over:
+
+  ```bash
+  ferrum-bastion deploy --env staging --force-unlock
+  ```
+
+- Resuming the run that holds the Lease (`--resume <run-id>`, below) takes it back without
+  `--force-unlock`.
+- `destroy` takes the Lease too, and removes nothing while another run holds it.
+
+If the Lease exists but cannot be parsed, Bastion does not treat it as free (BST-5003): inspect
+it with `kubectl` and delete it by hand only when no deployment is running.
+
+## Failed and partial deployments
+
+### A deployment failed halfway: `resume with: ...`
+
+A failed or interrupted `deploy`, `provision` or `apply` prints each step's status and a line
+like:
+
+```text
+resume with: ferrum-bastion deploy --env staging --resume <run-id>
+```
+
+`--resume` re-runs the failed and pending steps of that run and skips the steps that succeeded.
+`ferrum-bastion history --env <env>` lists finished runs if you lost the output. Resuming has two
+conditions:
+
+- the run must exist in the state directory (`no run ...`, BST-5010);
+- it must belong to the same stack and environment (BST-5012, exit 2) and the lockfile must not
+  have changed since (BST-5012, exit 3, hint `start a new run instead of resuming`).
+
+### Exit 4: some targets succeeded, some failed
+
+With several targets, `deploy` runs them in waves (`rollout.waves`), up to `rollout.maxParallel`
+(default 4) or `--max-parallel` at a time. When a target fails, later waves are skipped
+(`rollout.haltOnFailure`, default `true`); targets that already succeeded are not rolled back.
+Fix the cause and resume the run.
+
+### An external command failed (BST-6004, exit 1)
+
+The message names the command and its exit status, followed by the end of its output with
+secret values redacted. Rerun with `-v` to see every command line. For Helm, `helm status
+<release>` and `kubectl get events` in the target namespace usually show the cause; for Compose,
+`docker compose --project-name <stack>_<env> logs`.
+
+### A command timed out (BST-6003, exit 1)
+
+Every external command, and every Helm and Compose wait, has a timeout of 600 seconds by default.
+Slow image pulls or a slow cluster can exceed it. Raise it with `--timeout <seconds>`.
+
+### `verification failed` (BST-7001) or `nothing has been deployed` (BST-7002), exit 1
+
+`verify` runs the product health checks (Compose health status, `ferrum-edge health` inside an
+Edge pod, Foundry `/api/health/ready`, Nexus `/api/health`, `helm status`, or the Ansible verify
+playbook). The message lists the checks that failed. A check that cannot run from your machine is
+reported as `skipped` with a reason; it neither passes nor fails verification. When no check
+passed and at least one was skipped (for example every endpoint of a fleet behind an internal load
+balancer), the target is reported as not verified (`skipped`), and `verify` and `deploy` exit 4.
+Run `verify` from a machine that can reach the endpoints.
+
+BST-7002 means the state directory holds no deployment of this stack and environment. `verify`
+and `drift` compare with the last deployment recorded there, as do `status`, `diff` and
+`destroy`, so run them with the same `--state-dir` (default `.bastion/` next to the stack file)
+as the deploy.
+
+## Kubernetes ownership
+
+Bastion acts only on objects it created for the same stack and environment, identified by its
+ownership labels. In the current source, an existing object without those labels is refused
+(exit 5) instead of being taken over:
+
+| Code | Object | Fix |
+|---|---|---|
+| BST-5301 | the namespace | set `kubernetes.createNamespace: false` to deploy into a namespace you manage (Bastion then never modifies or deletes it), or choose another namespace |
+| BST-5302 | a Helm release with the same name | uninstall or rename that release, or deploy to another namespace. Adopting existing releases is not implemented |
+| BST-5303 | a Secret with the same name | remove or rename that Secret, or deploy to another namespace |
+| BST-5304 | the file-mode resources ConfigMap `ferrum-edge-resources` | remove or rename that ConfigMap (GitForgeOps or another tool may manage it), or deploy to another namespace |
+
+The `preflight` step runs these checks before anything is changed. `destroy` leaves objects
+without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
+namespace Bastion created when that namespace still holds any object without the labels, because
+deleting the namespace would delete them.
+
+Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
+release names would collide.
+
+## Protected environments (exit 5)
+
+| Code | Refusal | What to do |
+|---|---|---|
+| BST-5101 | deploying needs confirmation | pass `--confirm <env>`, or type the environment name at the prompt |
+| BST-5102 | outside the maintenance window | wait for the window, or pass `--ignore-maintenance-window` |
+| BST-5103 | promotion: the source environment has no successful deployment with this lock | deploy the same lock to the `promotesFrom` environment first, from the same state directory |
+| BST-4003 | `--update-lock` | run `ferrum-bastion lock` and commit the change |
+| BST-5104 | infrastructure apply needs confirmation | pass `--confirm <env>` |
+| BST-5105 | the saved infrastructure plan destroys or replaces resources | review the plan, then confirm interactively or pass `--allow-destroy` (current source) |
+| BST-5106 | experimental components | pass `--allow-experimental` (current source) |
+| BST-5201, BST-5202 | `destroy` | pass `--confirm <env>` and, for protected environments, `--allow-protected` |
+
+Non-interactive runs (`--non-interactive`, `CI=true`, or no terminal) never prompt; they fail
+with exit 5 instead.
+
+## Reporting a problem
+
+Include the output of `ferrum-bastion --version`, the command with `-v`, the exit code, and the
+relevant part of `ferrum-stack.yaml` with secret values removed. Do not include `.bastion/`
+(it holds generated secrets), Terraform state or rendered Kubernetes Secrets. Report security
+problems privately as described in [`SECURITY.md`](../../SECURITY.md).
