@@ -1953,6 +1953,11 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
 /// Something must have been deployed from this state directory for a destroy to report
 /// anything but failure: a deployed render of a selected target, or a deployment (`deploy`,
 /// `apply` or `provision`, succeeded or partial) in the history (BST-7002, nothing removed).
+/// Managed infrastructure in a remote state backend is the exception: it is destroyed from any
+/// state directory (a fresh CI runner tearing down what another one provisioned), because the
+/// destroy plan's owner check (BST-5204, BST-5205) establishes that the state is this stack
+/// environment's before anything goes. A selection that mixes such targets with others still
+/// fails when nothing was deployed from here, naming the others.
 fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack(), ctx.env());
@@ -1968,6 +1973,33 @@ fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
                 Some("succeeded") | Some("partial")
             )
         });
+        let (remote, others): (Vec<&Target>, Vec<&Target>) = selected
+            .iter()
+            .copied()
+            .partition(|t| t.managed_infra().is_some_and(render::infra::remote_backend));
+        let names = |ts: &[&Target], sep: &str| {
+            ts.iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        if !deployed && others.is_empty() {
+            return Ok(());
+        }
+        if !deployed && !remote.is_empty() {
+            return Err(BastionError::failure(
+                "BST-7002",
+                format!(
+                    "nothing has been deployed for {stack}/{env} from this state directory ({} holds no deployed render, and the history records no deployment), and {} has no managed infrastructure in a remote state that destroy could check: nothing was removed",
+                    root.display(),
+                    names(&others, ", ")
+                ),
+            )
+            .with_hint(format!(
+                "pass --target {} to destroy the managed infrastructure in its remote state (its owner is checked from the destroy plan); destroy the others from the state directory that deployed them",
+                names(&remote, " --target ")
+            )));
+        }
         if !deployed {
             return Err(BastionError::failure(
                 "BST-7002",

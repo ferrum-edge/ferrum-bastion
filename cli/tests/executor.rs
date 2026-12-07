@@ -2549,6 +2549,62 @@ fn destroy_refuses_a_state_that_belongs_to_another_environment() {
     assert!(!doc.to_string().contains("tags_all"), "{doc:#}");
 }
 
+/// A fresh state directory (the cloud-qualification teardown dispatch on a new runner, tearing
+/// down what another runner provisioned) destroys managed infrastructure in a remote state: the
+/// destroy plan's owner check is the safeguard. Local state, which nothing can check, still
+/// fails with BST-7002.
+#[test]
+fn destroy_from_a_fresh_state_directory_reaches_a_remote_state() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    assert!(!f.state().join("history").exists());
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    assert_eq!(find(&calls, &["tofu", "plan", "-destroy"]).len(), 1);
+    assert_eq!(find(&calls, &["tofu", "apply"]).len(), 1);
+    // Another environment's state is refused from a fresh directory as well.
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "production"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5204"), "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // A state that holds nothing (torn down already): nothing to destroy.
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        r#"{"format_version":"1.2","resource_changes":[]}"#,
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(&f, S3_BACKEND, "");
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-7002"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+}
+
 /// Destroy renders a selected target that has no rendered directory although the environment
 /// directory exists (another target was deployed before), and keeps a directory that exists.
 #[test]

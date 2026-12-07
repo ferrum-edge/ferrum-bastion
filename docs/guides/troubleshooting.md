@@ -319,6 +319,14 @@ as the deploy. `destroy` fails with it (and removes nothing) when there is neith
 render of a selected target nor a deployment in the history, instead of reporting a success
 that left the real deployment running; a renamed stack or environment has its own state.
 
+Managed infrastructure in a remote state backend (`s3`, `azurerm`, `gcs`) is the exception:
+destroy reaches it from any state directory, for example a fresh CI runner tearing down what
+another runner provisioned. The destroy plan's owner check (BST-5204, BST-5205) then stands
+between the operator and another environment's state. When such targets are selected together
+with others and nothing was deployed from this state directory, destroy still fails with
+BST-7002 and names the others: pass `--target` for the remote-state targets, and destroy the
+others from the state directory that deployed them.
+
 ## Kubernetes ownership
 
 Bastion acts only on objects it created for the same stack and environment, identified by its

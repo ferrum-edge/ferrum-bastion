@@ -289,10 +289,14 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
 
   A record that cannot be read stops deploy and destroy (BST-5013). A target destroyed without
   a failed action loses its record.
-  A destroy for which nothing was deployed from this state directory (no deployed render of a
+- A destroy for which nothing was deployed from this state directory (no deployed render of a
   selected target and no `deploy`, `apply` or `provision` in the history: another stack or
   environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
-  reporting success, and removes nothing.
+  reporting success, and removes nothing. The exception is a selection whose every target has
+  managed infrastructure in a remote state backend (`s3`, `azurerm`, `gcs`). That destroy runs
+  from any state directory, for example a fresh CI runner (the cloud-qualification teardown
+  dispatch), and the destroy plan's owner check (BST-5204, BST-5205) is its safeguard. A
+  selection that mixes such targets with others fails with BST-7002 naming the others.
 - Kubernetes ownership: Helm releases carry the labels `bastion.ferrumedge.com/stack`,
   `/environment` and `/ownership=managed` (`helm upgrade --labels`). Destroy first takes the
   coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
