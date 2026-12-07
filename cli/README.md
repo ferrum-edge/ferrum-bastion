@@ -355,7 +355,7 @@ Rules worth knowing:
 | BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
 | BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
-| BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix) |
+| BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix), as OpenTofu resolves it in the default workspace Bastion uses: an s3 `workspace_key_prefix` does not make two states distinct |
 | BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
 | BST-3077 / 3078 | cp-dp gRPC TLS on Kubernetes: data-plane pods mount a CA-only Secret (`grpcTls.caKubernetesSecret` for `cert-manager`, and for `existing` with a Kubernetes control plane, which also needs `kubernetesSecret`) / `caKubernetesSecret` is grpcTls-only, not for `generated`, and never the server Secret |
 | BST-3086 / 3087 | Foundry OIDC on Kubernetes: `redirectUrl` is `https://<host>/oauth2/callback` and `emailDomains` is not empty / a generated `foundryOidcCookieSecret` length oauth2-proxy accepts (omit `length`: 32 characters) |

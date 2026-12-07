@@ -320,7 +320,7 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
                     .path(format!(
                         "/spec/environments/{i}/targets/{j}/infrastructure/backend/config"
                     ))
-                    .hint("give each target its own key (s3, azurerm) or prefix (gcs)"),
+                    .hint("give each target its own key (s3, azurerm) or prefix (gcs); Bastion runs OpenTofu in the default workspace, where workspace_key_prefix does not apply"),
                 );
             } else {
                 states.push((e.name.clone(), t.name.clone(), loc));

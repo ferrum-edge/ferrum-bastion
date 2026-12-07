@@ -221,9 +221,12 @@ pub fn backend_key_problems(
         .collect()
 }
 
-/// The location of a remote state (`s3://bucket/[workspace_key_prefix/]key`,
-/// `azurerm://account/container/key`, `gcs://bucket/prefix`), to tell two targets that share
-/// one. None for local state, which lives in each target's own render directory.
+/// The location of a remote state as OpenTofu resolves it in the workspace Bastion selects
+/// (`TF_WORKSPACE=default`, plan.rs), to tell two targets that share one: `s3://bucket/key`
+/// (`workspace_key_prefix` applies only to non-default workspaces), `azurerm://account/container/key`
+/// and `gcs://bucket/prefix/` (the default workspace's `default.tfstate` lives under `prefix`, with
+/// leading and trailing slashes normalized as the gcs backend does). None for local state, which
+/// lives in each target's own render directory.
 pub fn remote_state_location(b: &crate::model::Backend) -> Option<String> {
     let get = |k: &str| {
         b.config.get(k).map(|v| match v {
@@ -233,23 +236,23 @@ pub fn remote_state_location(b: &crate::model::Backend) -> Option<String> {
     };
     let or_empty = |k: &str| get(k).unwrap_or_default();
     match b.kind.as_str() {
-        "s3" => Some(format!(
-            "s3://{}/{}/{}",
-            or_empty("bucket"),
-            or_empty("workspace_key_prefix"),
-            or_empty("key")
-        )),
+        "s3" => Some(format!("s3://{}/{}", or_empty("bucket"), or_empty("key"))),
         "azurerm" => Some(format!(
             "azurerm://{}/{}/{}",
             or_empty("storage_account_name"),
             or_empty("container_name"),
             or_empty("key")
         )),
-        "gcs" => Some(format!(
-            "gcs://{}/{}",
-            or_empty("bucket"),
-            or_empty("prefix")
-        )),
+        "gcs" => {
+            let prefix = or_empty("prefix");
+            let prefix = prefix.trim_matches('/');
+            Some(format!(
+                "gcs://{}/{}{}",
+                or_empty("bucket"),
+                prefix,
+                if prefix.is_empty() { "" } else { "/" }
+            ))
+        }
         _ => None,
     }
 }
