@@ -459,6 +459,15 @@ would reach the first. To move a target:
 If the old deployment no longer exists (removed by hand, or a kube context only renamed), remove
 the record file the hint names, then deploy.
 
+Before any deployment of the target has succeeded there is no record, and the message says
+`no deployment of target <name> has succeeded, but its last attempt was rendered for ...`. That
+attempt wrote its render (`.bastion/deployed/<stack>/<env>/<target>/`) before its first step and
+may have installed something (a Helm release, Secrets, a Compose project) before it failed. A
+deployment under other names would overwrite the render, the only trace of that attempt. Destroy
+the target with the stack as the attempt rendered it, then deploy the new names. If the attempt
+created nothing (it failed at its preflight), remove the render directory the hint names
+instead.
+
 A destroy without `--delete-data` keeps the target's data (Compose volumes, PersistentVolumeClaims
 and a namespace Bastion created, VM data directories) and keeps its record, which then says
 `holds data that destroy run ... kept`. Deploying under other names would leave that data with
@@ -487,10 +496,10 @@ never removes them). Destroy removes those as well, after checking their ownersh
 dropping a component from the stack does not hide it from destroy. The record keeps them only
 while the kube context and namespace stay the same.
 
-Once a deployment of the target has succeeded, `deploy` refuses other names (BST-5207, below).
-Before that, a failed deployment under the new names may have created something there too (a
-Compose project, objects in another namespace): after the destroy, deploy with the new names and
-destroy again, or remove it by hand.
+`deploy` refuses other names than the record's, or without a record than the last attempt's
+render (BST-5207, above), so a deployment attempt under the new names exists only if its render
+was removed by hand: anything it created there (a Compose project, objects in another namespace)
+must then be removed by hand too.
 
 The same code refuses:
 - a deployed render that records no identity, without a deployment record (written by an older

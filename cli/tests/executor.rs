@@ -4653,6 +4653,87 @@ fn a_failed_deployment_keeps_the_record_of_what_runs() {
     assert_eq!(std::fs::read_to_string(&record_file).unwrap(), before);
 }
 
+/// A first deployment that fails after installing something leaves no record, only its render:
+/// a deployment under other names is refused before it overwrites that render (BST-5207), so
+/// what the attempt installed is not orphaned.
+#[test]
+fn a_failed_first_deployment_is_not_overwritten_under_other_names() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(&["helm", "upgrade", "ferrum-foundry"], 1, "boom");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        fake.lines()
+            .iter()
+            .any(|l| l.contains("upgrade") && l.contains("ferrum-edge")),
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(
+        !f.state()
+            .join("deployments/shop/staging/eu-west.json")
+            .exists()
+    );
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n            serviceType",
+        "            namespace: ferrum-v2\n            serviceType",
+    );
+    f.lock();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5207")
+            && text.contains("no deployment of target eu-west has succeeded")
+            && text.contains("namespace=ferrum and")
+            && text.contains("namespace=ferrum-v2"),
+        "{doc:#}"
+    );
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    assert_eq!(
+        deployed_identity(&f, "shop", "staging", "eu-west")["namespace"],
+        "ferrum"
+    );
+
+    // Compose, failed at its preflight: refused too; the hint names the render to remove when
+    // the attempt created nothing, after which the deployment under the new name proceeds.
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.fail(&["ps", "--all", "--format", "json"], 1, "cannot connect");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    edit_stack(
+        &f,
+        "          compose:\n",
+        "          compose:\n            projectName: demo-next\n",
+    );
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5207") && text.contains("composeProject=demo_dev"),
+        "{doc:#}"
+    );
+    assert!(text.contains("deployed/demo/dev/local"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    std::fs::remove_dir_all(f.state().join("deployed/demo/dev/local")).unwrap();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        deployed_identity(&f, "demo", "dev", "local"),
+        json!({"composeProject": "demo-next"})
+    );
+}
+
 /// A first deployment that failed after starting something has no record; a destroy without
 /// --delete-data of it writes one from the deployed render (which goes), so the volumes it kept
 /// stay tracked: a deployment under another project is refused, and destroy --delete-data with

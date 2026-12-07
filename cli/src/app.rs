@@ -1106,14 +1106,41 @@ fn kubernetes_record(ex: &Executor, tc: &TargetCtx) -> Result<Option<state::Kube
 /// would then name only the new one: the first would keep running with nothing that tracks it,
 /// and no destroy would reach it. Only the parts the mode changes are compared, and only a part
 /// the record holds.
+///
+/// A target without a record (no deployment of it succeeded) is compared with the render of its
+/// last attempt, written before that attempt's first step: the attempt may have created
+/// something under those names before it failed, the render is then the only trace of it, and
+/// this run is about to overwrite it as a whole, so any difference refuses (BST-5207). A
+/// render that records no identity (an older build) cannot be compared and is not.
 fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack(), ctx.env());
+    let root = p.state.deployed_dir(stack, env);
     for t in s.selected(&p.eff) {
+        let current = render::identity(&p.eff, t);
         let Some(record) = state::DeploymentRecord::load(&p.state, stack, env, &t.name)? else {
+            let dir = root.join(&t.name);
+            if let Some(rendered) = render::recorded_identity(&dir)
+                && rendered != current
+            {
+                return Err(BastionError::policy(
+                    "BST-5207",
+                    format!(
+                        "no deployment of target {} has succeeded, but its last attempt was rendered for {} and may have created something there before it failed; the stack now names {}: {} would overwrite that render, the only trace of the attempt, and leave what it created with nothing that tracks it; nothing was changed",
+                        t.name,
+                        show_identity(&rendered),
+                        show_identity(&current),
+                        mode.name()
+                    ),
+                )
+                .with_hint(format!(
+                    "destroy the target first with the stack as that attempt rendered it, then {} the new names; if the attempt created nothing (it failed at its preflight, say), remove {}",
+                    mode.name(),
+                    dir.display()
+                )));
+            }
             continue;
         };
-        let current = render::identity(&p.eff, t);
         let app = |id: &Value| application_identity(id);
         let infra = |id: &Value| id.get("infrastructure").cloned();
         let app_moved = mode != Mode::Provision
