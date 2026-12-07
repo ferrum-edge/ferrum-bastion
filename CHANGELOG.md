@@ -18,3 +18,34 @@ All notable changes to this project are documented here. The format follows
   `ferrum-bastion destroy`. Covered by tests/integration/migration case J.
 - CLI end-to-end tests against real Docker Compose (`make e2e-cli-compose`) and a throwaway kind cluster
   (`make e2e-cli-kind`): deploy, verify, idempotency, drift, secret-leak scan, HTTP/3 (QUIC) and destroy.
+
+### Security
+
+- Ansible `ferrum_host` reads `/etc/ferrum/bastion.json` before changing a host and refuses one recorded
+  for another stack or environment (or not `managed`) instead of overwriting the record; take a host over
+  deliberately with `-e bastion_adopt_host=true`. `upgrade.yml` now also requires a matching record.
+- CI templates: pull-request plans run with no cloud identity (GitHub plan job without `id-token`, the
+  `plan-cloud` job removed; GitLab plan jobs without ID tokens; Azure DevOps plan without a service
+  connection, `serviceConnectionPlan` removed). Cloud login happens only in approval-gated deploy jobs.
+  `BASTION_AWS_PLAN_ROLE_ARN` is no longer used.
+- GitHub Actions version comments now name the exact release (`actions/upload-artifact` v7.0.2,
+  `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3); `dtolnay/rust-toolchain` publishes
+  no release tags, so its pin is annotated as the `stable` branch commit it is.
+- AWS edge fleet and the CloudFormation single instance grant Session Manager through an inline policy
+  with only `ssm:UpdateInstanceInformation` and the four `ssmmessages` channel actions instead of
+  `AmazonSSMManagedInstanceCore` (which also allows `ssm:GetParameter(s)` on every parameter). Existing
+  fleets: the plan replaces the policy attachment with an inline role policy.
+- CloudFormation `SecretArns` and `SecretKmsKeyArns` accept full ARNs only (no `*`).
+- `cloud-native/aws/render.sh` reads the tfvars file with `-var-file` against edge-cloud-init's own
+  variable declarations instead of pasting it into HCL, so it cannot add blocks or call functions.
+- Admin and SSH CIDR inputs of the AWS, Azure and GCP fleets reject prefixes shorter than `/8` (IPv4)
+  or `/32` (IPv6) (accidental-exposure guard, not a security boundary).
+- GCP fleet refuses the Compute Engine and App Engine default service accounts as
+  `existing_service_account_email`.
+- Azure cloud-native render accepts only Key Vault hosts as `key_vault_uri` (public cloud vaults in
+  this render).
+- Documented known limitations with tightening steps: database TLS `require` (AWS blueprint, GCP fleet)
+  and the Cloud SQL Edge user's `cloudsqlsuperuser` membership (`docs/security/shared-responsibility.md`).
+- Opt-in real-cloud qualification: `.github/workflows/cloud-qualification.yml` (manual dispatch only,
+  authorization phrase, protected environment with reviewers, OIDC, hard time limit, unconditional
+  teardown with an empty-state check) and `tests/qualification/cloud/`. No run has been recorded.

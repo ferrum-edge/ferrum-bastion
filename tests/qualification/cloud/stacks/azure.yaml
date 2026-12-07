@@ -1,0 +1,48 @@
+# Cloud qualification stack for Azure (tests/qualification/cloud/run.sh fills in the placeholders).
+# Smallest fleet: one instance in a created resource group, created network with a NAT gateway,
+# public load balancer open to the runner's address only, HTTP only. The SSH key is generated per
+# run and its private half is deleted immediately (port 22 stays closed).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: "@RUN_LABEL@"
+  organization: ferrum-bastion-qualification
+  labels:
+    bastion-qualification: "@RUN_LABEL@"
+    bastion-expires: "@EXPIRES@"
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+  environments:
+    - name: qual
+      targets:
+        - name: fleet
+          type: vm
+          region: "@REGION@"
+          infrastructure:
+            provider: azure
+            ownership: managed
+            blueprint: azure-vmss-fleet
+            tool: tofu
+            backend:
+              type: azurerm
+              config:
+                resource_group_name: "@STATE_RESOURCE_GROUP@"
+                storage_account_name: "@STATE_ACCOUNT@"
+                container_name: "@STATE_CONTAINER@"
+                key: "bastion-qualification/@RUN_LABEL@.tfstate"
+                use_oidc: true
+                use_azuread_auth: true
+            variables:
+              resource_group_name: "@RUN_LABEL@"
+              create_resource_group: true
+              vm_sku: Standard_B2s
+              instance_count: 1
+              zones: []
+              admin_ssh_public_key: "@SSH_PUBLIC_KEY@"
+              load_balancer_type: public
+              proxy_ingress_cidrs: ["@CLIENT_CIDR@"]
+              mode: file

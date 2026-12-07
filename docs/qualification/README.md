@@ -1,0 +1,131 @@
+# Qualification records and real-cloud runs
+
+This directory holds the dated qualification records required by ADR-0009
+([architecture/qualification.md](../architecture/qualification.md)). The current status of every
+target, provider and profile is in [STATUS.md](../STATUS.md).
+
+## Records
+
+| Record | Scope |
+|---|---|
+
+No real-cloud run has been recorded. AWS, Azure and Google Cloud stay **experimental** until one is.
+
+A record states the Bastion commit, suite release and lock digest; the environment and tool
+versions; the exact commands and exit codes; the verification results; timings; the teardown result
+including a check that no managed resource remains; and the limitations observed. A record
+summarizes results files written by the tests themselves (`tests/**/RESULTS*.md`); it never
+replaces them with hand-written numbers.
+
+## Real-cloud qualification
+
+Real-cloud runs create **billable** resources in an account you own. They never run on push, pull
+request or schedule. The only way to start one is the manually dispatched
+[`cloud-qualification`](../../.github/workflows/cloud-qualification.yml) workflow, which drives
+[`tests/qualification/cloud/run.sh`](../../tests/qualification/cloud/run.sh).
+
+### What a run does
+
+1. `authorize`: a job with no cloud access checks the inputs, the branch (default branch only) and
+   the authorization phrase, which must read exactly
+   `I authorize billable <provider> resources in <region> for <ttl> minutes`.
+2. The `qualify` job waits for the required reviewers of the protected `cloud-qualification`
+   environment, then obtains short-lived OIDC credentials.
+3. `prepare`: fills in a fixed stack (`tests/qualification/cloud/stacks/<provider>.yaml`) with a unique
+   label `bq-<run id>`, the runner's public IPv4 address as the only allowed client (`/32`), and
+   an expiry label. It then runs `ferrum-bastion validate` and `lock`.
+4. `deploy`: `ferrum-bastion plan` and `apply --yes` (tofu init, plan, apply), then `verify`.
+5. `probe`: an HTTP request through the load balancer must get a complete answer from Edge within 15
+   minutes. A 404 is expected, because the qualification resources document has no routes.
+6. `teardown` (always, also after failure, timeout or cancellation):
+   `ferrum-bastion destroy --env qual --confirm qual --delete-data`, then a fresh render, `tofu init`
+   against the same remote state, and a check that the state holds no managed resource.
+7. `record`: a Markdown record with the commit, versions, lock digest, per-step exit codes and
+   timings, and the probe result. It is uploaded with the redacted CLI JSON output as a workflow
+   artifact (30 days). Copy it into this directory as `<date>-<provider>.md` in the pull request
+   that changes the provider's status.
+
+### What a run proves and what it does not
+
+It proves that the blueprint provisions a working Edge fleet from the pinned release binary through
+`ferrum-bastion`, that the load balancer reaches it, and that `destroy` removes everything it
+created. It does **not** cover database mode, frontend TLS, HTTP/3, multi-instance scaling,
+upgrades or the database blueprints (`*-postgres*`). Those need their own stacks before the
+provider can be called more than `partial`.
+
+### Spending safeguards
+
+- Sizes are fixed in the stack files, not workflow inputs:
+  - AWS: one `t4g.small`, one NAT gateway, one internet-facing NLB.
+  - Azure: one `Standard_B2s`, a NAT gateway, one public load balancer, a resource group created for the run.
+  - Google Cloud: one `e2-small`, Cloud NAT, one passthrough network load balancer.
+- The deploy phase has a hard step timeout (`ttl_minutes`). The job has `ttl_minutes + 60`, which
+  leaves room for teardown.
+- One run per provider at a time (workflow concurrency group). A running qualification is never
+  cancelled automatically.
+- Every resource carries `managed-by=ferrum-bastion`, `bastion-stack=<label>`,
+  `bastion-qualification=<label>` and `bastion-expires=<UTC time>`. These labels let you find
+  leftovers by hand.
+- The workflow cannot raise its own limits: changing a size or a limit is a reviewed change to
+  this repository.
+- Set a budget alarm on the qualification account, subscription or project. Bastion cannot do this
+  for you.
+
+Costs are whatever your provider charges for those resources for at most `ttl_minutes + 45`
+minutes. This repository quotes no prices.
+
+### One-time setup (repository administrators)
+
+Use a dedicated sandbox account, subscription or project with nothing else in it.
+
+1. Create the GitHub environment `cloud-qualification`:
+   - add required reviewers;
+   - set the deployment branch policy to the default branch only;
+   - disallow self-review if your plan supports it.
+2. Create the state backend the stack files use, with versioning and encryption:
+   - AWS: an S3 bucket;
+   - Azure: a storage account container, reached with Entra ID authentication;
+   - Google Cloud: a GCS bucket.
+   State belongs to you (ADR-0008); qualification runs write keys under
+   `bastion-qualification/`.
+3. Configure OIDC trust for GitHub Actions. Restrict it to this repository **and** the
+   `cloud-qualification` environment (subject `repo:<org>/<repo>:environment:cloud-qualification`).
+   - AWS: an IAM role trusted by the `token.actions.githubusercontent.com` OIDC provider. Set its
+     maximum session duration to at least 3 hours (the workflow asks for `ttl + 45` minutes).
+   - Azure: an app registration or user-assigned identity with a federated credential. Give it
+     rights on the sandbox subscription and `Storage Blob Data Contributor` on the state container.
+   - Google Cloud: a workload identity pool and provider with an attribute condition on the repository
+     and environment, and a service account it may impersonate.
+
+   Grant only what the blueprint's resources need. The resource lists are in each blueprint's
+   README under `terraform/blueprints/`.
+4. Set these environment **variables** (identifiers, not secrets) on `cloud-qualification`:
+
+   | Provider | Variables |
+   |---|---|
+   | AWS | `BASTION_QUAL_AWS_ROLE_ARN`, `BASTION_QUAL_AWS_ACCOUNT_ID`, `BASTION_QUAL_AWS_STATE_BUCKET`, `BASTION_QUAL_AWS_STATE_REGION` |
+   | Azure | `BASTION_QUAL_AZURE_CLIENT_ID`, `BASTION_QUAL_AZURE_TENANT_ID`, `BASTION_QUAL_AZURE_SUBSCRIPTION_ID`, `BASTION_QUAL_AZURE_STATE_RESOURCE_GROUP`, `BASTION_QUAL_AZURE_STATE_ACCOUNT`, `BASTION_QUAL_AZURE_STATE_CONTAINER` |
+   | Google Cloud | `BASTION_QUAL_GCP_WORKLOAD_IDENTITY_PROVIDER`, `BASTION_QUAL_GCP_SERVICE_ACCOUNT`, `BASTION_QUAL_GCP_PROJECT_ID`, `BASTION_QUAL_GCP_STATE_BUCKET` |
+
+   No long-lived cloud secret is stored. Azure uses the azurerm provider's and backend's own
+   GitHub OIDC support (`ARM_USE_OIDC`). AWS uses `aws-actions/configure-aws-credentials`, and Google
+   Cloud uses `google-github-actions/auth`, both pinned by commit.
+
+### Running it
+
+Actions → Cloud qualification → Run workflow on the default branch: pick the provider, region and
+TTL, and type the authorization phrase. A reviewer approves the `qualify` job.
+
+### Recovering from a run that did not tear down
+
+If the runner died before the teardown step (the only case `if: always()` does not cover), dispatch
+the workflow again with `mode: teardown` and `run_label: bq-<run id>`, plus the same provider,
+region and a matching authorization phrase. It regenerates the stack under the same label, which
+points at the same remote state, then runs the same destroy and empty-state check. As a last
+resort, the labels above identify every resource of the run in the provider's console.
+
+### Running it outside GitHub Actions
+
+`tests/qualification/cloud/run.sh` takes the same inputs as environment variables (see its header).
+It uses whatever cloud credentials the shell has, and it needs the same authorization phrase.
+`QUAL_CLIENT_CIDR` overrides the automatic `/32`.
