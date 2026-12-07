@@ -371,3 +371,10 @@ All notable changes to this project are documented here. The format follows
 - Kubernetes deployment records name the cluster (`clusterUid`, the uid of its `kube-system`
   namespace). Deploy refuses (BST-5207), and destroy fails the target with BST-5206 and removes
   nothing, when the kube context now reaches another cluster or the cluster cannot be identified.
+- Kubernetes destroy removes nothing of a target (no uninstall, PersistentVolumeClaim, Secret,
+  ConfigMap, manifest object or namespace) while a Helm release of its names exists without this
+  stack environment's ownership labels (BST-5302): that release may use the claims and Secrets
+  destroy would delete.
+- helm no longer gets the caller's `HELM_KUBE*` connection overrides, `HELM_NAMESPACE` or
+  `HELM_DRIVER` (`HELM_DRIVER_SQL_CONNECTION_STRING`): it reaches the same cluster, namespace and
+  release records as kubectl, through the same kubeconfig and context.
