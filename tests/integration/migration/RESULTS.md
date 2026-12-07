@@ -50,7 +50,10 @@ destroy, legacy upgrade, Ansible zero-host guard, OpenTofu/Helm env and CI promo
 fixes): **exit 0, 41 PASS, `failures: 0`**, 33 s. Re-run 2026-12-07T10:48Z with the release build
 of commit `b3bb06b` (round-8 BST-5210 refinement, VM host coverage, K8s generated secret reuse,
 durable legacy record upgrade, post-destroy retry and CI release serialization): **exit 0, 41 PASS,
-`failures: 0`**, 32 s.
+`failures: 0`**, 32 s. Re-run 2026-12-07T11:30Z with the release build of commit `3f94852` (round-9
+VM host retirement, pre-deploy external-inventory recording, Ansible role coverage, K8s generated-key
+additions, immediate identity-bound `infra-destroy-apply`, pipeline freshness checks and Terraform
+hardening): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
