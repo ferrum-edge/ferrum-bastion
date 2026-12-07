@@ -215,10 +215,10 @@ cmd_teardown() {
   if [ -n "$left" ]; then
     printf '%s\n' "$left" >"$WORK/state-left.txt"
     printf 'state-empty\t1\t0\n' >>"$STEPS"
-    die "managed resources remain in state after destroy (see state-left.txt)"
+    die "managed resources remain in state after destroy (see state-left.txt); charges continue until deleted — re-run cloud-qualification with mode=teardown and run_label=$LABEL or remove resources labelled bastion-qualification=$LABEL manually (see docs/qualification/README.md)"
   fi
   printf 'state-empty\t0\t0\n' >>"$STEPS"
-  [ "$rc" = 0 ] || die "ferrum-bastion destroy exited $rc"
+  [ "$rc" = 0 ] || die "ferrum-bastion destroy exited $rc; verify no billable resources remain and re-run cloud-qualification with mode=teardown and run_label=$LABEL if needed (see docs/qualification/README.md)"
   log "teardown complete: no managed resources left in state"
 }
 

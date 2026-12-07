@@ -42,8 +42,11 @@ artifacts; the status in `catalog/providers.yaml` names the job in `evidence`.
 
 Real-cloud runs create billable resources and are therefore never automatic. They run only through
 the `cloud-qualification` workflow, which requires a manual dispatch, an explicit authorization
-phrase, a protected GitHub environment with required reviewers, short-lived OIDC credentials, a
-hard time-to-live and an unconditional teardown step. See `docs/qualification/README.md`.
+phrase, a protected GitHub environment with required reviewers, short-lived OIDC credentials,
+per-step workflow time budgets and an `if: always()` teardown step. These are workflow budgets, not
+provider-enforced auto-termination: if teardown fails or times out, billable resources remain and
+charges continue until recovery teardown or manual deletion succeeds. See
+`docs/qualification/README.md`.
 
 ## Changing a status
 

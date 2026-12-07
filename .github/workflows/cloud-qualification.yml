@@ -4,8 +4,10 @@
 # only a manual dispatch from the default branch, with an exact authorization phrase, starts it.
 # The `qualify` job then waits for the required reviewers of the protected `cloud-qualification`
 # environment. Credentials are short-lived OIDC tokens; no long-lived cloud secret is stored.
-# Teardown runs unconditionally after the deploy steps (also on failure, timeout or cancellation),
-# and a separate dispatch with mode=teardown removes a run whose runner died.
+# Teardown runs in an if: always() step after deploy/probe (also on failure, timeout or
+# cancellation), and a separate dispatch with mode=teardown recovers a failed or interrupted run.
+# These timeouts are workflow step budgets, not cloud-enforced auto-termination: if teardown fails
+# or times out, billable resources remain and charges continue until deletion succeeds.
 #
 # Time budget (minutes): every step of the qualify job has its own timeout, and the job timeout
 # is their sum plus a margin, so however long the earlier steps take, teardown always gets its full
@@ -29,7 +31,7 @@ on:
         type: string
         required: true
       ttl_minutes:
-        description: Hard limit for the deploy phase; teardown follows within 45 minutes
+        description: Workflow step timeout for deploy (minutes); charges continue if teardown fails until deleted
         type: choice
         options: ["30", "60", "90", "120"]
         default: "60"

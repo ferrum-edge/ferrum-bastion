@@ -81,11 +81,12 @@ provider can be called more than `partial`.
   - AWS: one `t4g.small`, one NAT gateway, one internet-facing NLB.
   - Azure: one `Standard_B2s`, a NAT gateway, one public load balancer, a resource group created for the run.
   - Google Cloud: one `e2-small`, Cloud NAT, one passthrough network load balancer.
-- The deploy phase has a hard step timeout (`ttl_minutes`), and every other step of the job has
-  its own timeout, setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5,
-  prepare 10, probe 20 minutes). The job timeout, `ttl_minutes + 145`, is the sum of all step
-  timeouts (teardown, record and upload included) plus a margin, so teardown always gets its full
-  45 minutes, however long the earlier steps took.
+- The workflow enforces per-step time budgets (not cloud-provider auto-termination): the deploy
+  phase has a step timeout of `ttl_minutes`, and every other step of the job has its own timeout,
+  setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5, prepare 10, probe 20
+  minutes). The job timeout, `ttl_minutes + 145`, is the sum of all step timeouts (teardown, record
+  and upload included) plus a margin, so teardown always gets its full 45-minute budget, however
+  long the earlier steps took.
 - Teardown runs with fresh credentials. On AWS it assumes the role again for a one-hour session
   right before teardown, so an expired deploy session cannot stop the cleanup. Google Cloud
   (workload identity federation) and Azure (`ARM_USE_OIDC`) obtain new tokens from the job's OIDC
@@ -93,15 +94,20 @@ provider can be called more than `partial`.
 - One run per provider at a time (workflow concurrency group). A running qualification is never
   cancelled automatically.
 - Every resource carries `managed-by=ferrum-bastion`, `bastion-stack=<label>`,
-  `bastion-qualification=<label>` and `bastion-expires=<UTC time>`. These labels let you find
-  leftovers by hand.
+  `bastion-qualification=<label>` and `bastion-expires=<UTC time>`. `bastion-expires` is an
+  identification label for manual recovery (cloud providers do not delete resources automatically
+  when it passes); these labels let you find leftovers by hand.
 - The workflow cannot raise its own limits: changing a size or a limit is a reviewed change to
   this repository.
 - Set a budget alarm on the qualification account, subscription or project. Bastion cannot do this
   for you.
 
-Costs are whatever your provider charges for those resources for at most `ttl_minutes + 65`
-minutes (deploy, then at most 20 minutes of probing and 45 minutes of teardown). This repository quotes no prices.
+When teardown succeeds within its budget, resources run for up to `ttl_minutes + 65` minutes
+(deploy, then up to 20 minutes of probing and 45 minutes of teardown). **If teardown fails or times
+out (for example due to a remote state lock, quota/API outage, or runner crash), billable resources
+can remain after the workflow ends and charges continue until deletion succeeds.** Follow
+[Recovering from a run that did not tear down](#recovering-from-a-run-that-did-not-tear-down)
+immediately whenever teardown fails. This repository quotes no prices.
 
 ### One-time setup (repository administrators)
 
@@ -149,9 +155,10 @@ TTL, and type the authorization phrase. A reviewer approves the `qualify` job.
 
 ### Recovering from a run that did not tear down
 
-If the runner died before the teardown step (the only case `if: always()` does not cover), dispatch
-the workflow again with `mode: teardown` and `run_label: bq-<run id>`, plus the same provider,
-region and a matching authorization phrase. It regenerates the stack under the same label, which
+If teardown fails, times out, or the runner dies before teardown completes, **billable resources
+may still exist and charges continue until they are deleted.** Dispatch the workflow again with
+`mode: teardown` and `run_label: bq-<run id>`, plus the same provider, region and a matching
+authorization phrase. It regenerates the stack under the same label, which
 points at the same remote state, then runs the same destroy and empty-state check. Destroy runs
 from the new runner's empty state directory because the blueprint's state is remote: the owner
 check of the destroy plan (BST-5204, BST-5205) confirms that state belongs to the run's stack

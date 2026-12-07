@@ -2548,6 +2548,47 @@ impl<'a> Executor<'a> {
         // target's recorded fingerprint (from `ferrum-nexus-key-marker` or this target's own
         // `DeploymentRecord.kubernetes.secretFingerprints`); key names alone are never sufficient.
         let mut cached_marker_fp: Option<Option<String>> = None;
+        // Before accepting a live recovered generated `nexusSecretKey` (e.g. from a Secret-only
+        // restore that preserved ownership labels but restored the wrong key), verify it against
+        // any existing target-bound fingerprint in `ferrum-nexus-key-marker` or `DeploymentRecord`
+        // so redeploy never silently overwrites either recovery fingerprint with a mismatched key.
+        if let Some((live_val, live_loc)) = found.get(secretplan::NEXUS_SECRET_KEY) {
+            let live_fp = format!(
+                "sha256:{}",
+                crate::util::sha256_hex(live_val.expose().as_bytes())
+            );
+            let marker_fp = self.nexus_key_marker_fingerprint(tc, ns)?;
+            cached_marker_fp = Some(marker_fp);
+            if let Some(exp) = cached_marker_fp.as_ref().and_then(|o| o.as_deref())
+                && exp != live_fp
+            {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "owned Secret {live_loc} holds a nexusSecretKey that does not match the fingerprint recorded in ConfigMap {ns}/{} for target {}; refusing to accept the mismatched Secret or overwrite the recorded recovery fingerprint",
+                        kubernetes::NEXUS_KEY_MARKER_CM,
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "restore the ferrum-nexus-credentials Secret matching the Nexus database, or delete the mismatched Secret to recover from the state directory that deployed this target",
+                ));
+            }
+            if let Some(exp) = recorded_fps.get(secretplan::NEXUS_SECRET_KEY)
+                && exp != &live_fp
+            {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "owned Secret {live_loc} holds a nexusSecretKey that does not match the fingerprint recorded in the deployment record for target {}; refusing to accept the mismatched Secret or overwrite the recorded recovery fingerprint",
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "restore the ferrum-nexus-credentials Secret matching the Nexus database, or delete the mismatched Secret to recover from the state directory that deployed this target",
+                ));
+            }
+        }
         for (secret_name, k_name, gen_name, prev_deployed) in missing_entries {
             if prev_deployed && !found.contains_key(gen_name) {
                 let local_val = self.resolver.store.get_generated(gen_name)?;
@@ -3203,7 +3244,22 @@ impl<'a> Executor<'a> {
             None if marker_exists && preserve_existing_unknown => Some("unknown-legacy"),
             None => None,
         };
-        let merged_fp = fingerprint.map(str::to_string).or(existing_fp);
+        if let (Some(existing), Some(incoming)) = (existing_fp.as_deref(), fingerprint)
+            && existing != incoming
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to overwrite existing nexusSecretKey fingerprint in ConfigMap {ns}/{} with a mismatched key fingerprint for target {}",
+                    kubernetes::NEXUS_KEY_MARKER_CM,
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "restore the original ferrum-nexus-credentials Secret matching the Nexus database",
+            ));
+        }
+        let merged_fp = existing_fp.or_else(|| fingerprint.map(str::to_string));
         let rank = |m: &str| match m {
             "referenced" => 4,
             "unknown-legacy" => 3,
@@ -3399,6 +3455,17 @@ impl<'a> Executor<'a> {
                             if rank(prev_st) > rank(effective_storage) {
                                 effective_storage = prev_st.as_str();
                             }
+                        }
+                        // Recovering `nexusSecretKey` from an existing cluster Secret on a
+                        // pre-marker cluster without established prior local storage proves prior
+                        // Nexus use on an unknown backend: initialize the marker with
+                        // `unknown-legacy` (unless current storage is already stronger, i.e.
+                        // `referenced`) rather than stamping legacy data as `sqlite`.
+                        if recovered.contains_key(secretplan::NEXUS_SECRET_KEY)
+                            && !has_trusted_prior_nexus_storage
+                            && rank("unknown-legacy") > rank(effective_storage)
+                        {
+                            effective_storage = "unknown-legacy";
                         }
                         let (_, merged_st) = self.ensure_nexus_key_marker(
                             tc,
