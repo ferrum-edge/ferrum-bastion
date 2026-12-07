@@ -386,16 +386,34 @@ anything by hand.
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and
-namespace, the VM inventory file, the infrastructure blueprint. Every deployment records those
-values as `identity` in the deployed render (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
+namespace, the VM inventory file, the infrastructure blueprint. Each target's last successful
+deployment records those values as `identity` in
+`.bastion/deployments/<stack>/<env>/<target>.json`. That record is written only after every step
+of the target succeeded, so a deployment that failed (at its preflight or at any step) leaves
+the record of what runs in place. A target with no successful deployment is compared with the
+render of its last attempt (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
 When the stack names something else, a destroy would look in the wrong place, find nothing,
 and report success while the deployment keeps running, so it refuses before it asks for
 confirmation. Restore the values the message shows as deployed (or check out the stack as it
-was deployed), run `destroy`, then change them. The same code refuses a deployed render that
-records no identity (written by an older build: deploy again with this version first), and a
-destroy of the whole environment while the deployed render holds a target the stack no longer
-has (destroy that target with the stack as it was, pass `--target` for the others, or remove its
-directory if that deployment is gone).
+was deployed), run `destroy`, then change them. Destroy then renders the target again from the
+restored stack when a failed deployment left a render for other names.
+
+A failed deployment under the new names may have created something there too (a Compose project,
+objects in another namespace): after the destroy, deploy with the new names and destroy again,
+or remove it by hand.
+
+The same code refuses:
+- a deployed render that records no identity, without a deployment record (written by an older
+  build): deploy again with this version first;
+- a destroy of the whole environment while the state directory holds a deployment of a target
+  the stack no longer has: destroy that target with the stack as it was, or pass `--target` for
+  the others. If that deployment is gone, remove its record and its deployed directory.
+
+### `deployment record ... cannot be read` (BST-5013, exit 1)
+
+A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (truncated, or
+edited by hand). Deploy and destroy stop rather than guess what runs. Restore it from a backup
+of the state directory, or deploy the target again, which writes it anew.
 
 ### `namespace <ns>: left in place, its remaining objects could not be listed`
 

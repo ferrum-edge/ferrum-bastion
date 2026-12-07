@@ -3596,6 +3596,8 @@ fn destroy_refuses_when_the_stack_no_longer_names_what_was_deployed() {
     let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
     m.as_object_mut().unwrap().remove("identity");
     std::fs::write(&manifest, m.to_string()).unwrap();
+    // (An older build wrote no deployment record either.)
+    std::fs::remove_file(f.state().join("deployments/demo/dev/local.json")).unwrap();
     let fake = FakeRunner::new();
     let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
     assert_eq!(code, 5, "{doc:#}");
@@ -3616,11 +3618,103 @@ fn destroy_refuses_when_the_stack_no_longer_names_what_was_deployed() {
     assert_eq!(code, 5, "{doc:#}");
     let text = doc.to_string();
     assert!(
-        text.contains("BST-5206") && text.contains("deployed render of local"),
+        text.contains("BST-5206") && text.contains("a deployment of local"),
         "{doc:#}"
     );
     assert!(fake.calls().is_empty());
     assert!(f.state().join("deployed/demo/dev/local").is_dir());
+}
+
+/// The deployed identity is that of the last successful deployment of each target: a deployment
+/// that fails (at its preflight or at any step) leaves the record of what runs in place, so
+/// destroy still compares the stack with what runs, and acts on it.
+#[test]
+fn a_failed_deployment_keeps_the_record_of_what_runs() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let record_file = f.state().join("deployments/demo/dev/local.json");
+    let record = |f: &Fixture| -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(f.state().join("deployments/demo/dev/local.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(record(&f)["kind"], "DeploymentRecord");
+    assert_eq!(record(&f)["runId"], doc["runId"]);
+    assert_eq!(
+        record(&f)["identity"],
+        json!({"composeProject": "demo_dev"})
+    );
+    let deployed_run = doc["runId"].clone();
+
+    // Another project name, and a deployment that fails at `up`: the render of the attempt
+    // names the new project, the record still the old one.
+    edit_stack(
+        &f,
+        "          compose:\n",
+        "          compose:\n            projectName: demo-next\n",
+    );
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(&["docker", "up"], 1, "boom");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert_eq!(
+        deployed_identity(&f, "demo", "dev", "local"),
+        json!({"composeProject": "demo-next"})
+    );
+    assert_eq!(record(&f)["runId"], deployed_run);
+    assert_eq!(
+        record(&f)["identity"],
+        json!({"composeProject": "demo_dev"})
+    );
+
+    // Destroy compares the stack with the record, not with the failed attempt's render.
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5206")
+            && text.contains("composeProject=demo_dev but")
+            && text.contains("last successful deployment"),
+        "{doc:#}"
+    );
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+
+    // With the stack restored, destroy renders the recorded project again and takes it down.
+    edit_stack(&f, "            projectName: demo-next\n", "");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    let down = find(&calls, &["down", "--remove-orphans"]);
+    assert_eq!(down.len(), 1);
+    assert!(
+        down[0].argv().iter().any(|a| a == "demo_dev"),
+        "{:?}",
+        down[0].argv()
+    );
+    assert!(!down[0].argv().iter().any(|a| a == "demo-next"));
+    assert!(!record_file.exists());
+
+    // A failure at the preflight (before any step) keeps the record as well.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    let before = std::fs::read_to_string(&record_file).unwrap();
+    let fake = FakeRunner::new();
+    fake.fail(&["ps", "--all", "--format", "json"], 1, "cannot connect");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert_eq!(std::fs::read_to_string(&record_file).unwrap(), before);
 }
 
 /// Without a deployed render and without a deployment in the history (another stack or

@@ -953,8 +953,63 @@ fn cmd_deploy(
         .filter(|st| mode != Mode::Provision || st.is_infra())
         .collect();
     let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
+    // Still under the deployment lock: what this run left running, for a later destroy.
+    let recorded = record_deployments(&p, &run, &tcs, mode);
     drop(dl);
-    finish(s, &p, run, exit, &tcs)
+    let (id, status) = (run.run_id.clone(), run.status.clone());
+    let report = finish(s, &p, run, exit, &tcs)?;
+    if let Err(e) = recorded {
+        (s.log)(&format!(
+            "run {id} finished ({status}), but the record of what it deployed could not be written"
+        ));
+        return Err(e);
+    }
+    Ok(report)
+}
+
+/// Record what each target of `run` whose steps all succeeded now runs
+/// ([`state::DeploymentRecord`]): a target with a failed, pending or interrupted step keeps the
+/// record of what ran before. A verification in which no check passed (`skipped`) does not
+/// undo what the target's other steps deployed.
+fn record_deployments(p: &Prepared, run: &RunRecord, tcs: &[TargetCtx], mode: Mode) -> Result<()> {
+    let (stack, env) = (run.stack.as_str(), run.environment.as_str());
+    for tc in tcs {
+        let t = &tc.target;
+        let steps: Vec<&state::StepRecord> =
+            run.steps.iter().filter(|st| st.target == t.name).collect();
+        if steps.is_empty()
+            || !steps
+                .iter()
+                .all(|st| matches!(st.status, StepStatus::Succeeded | StepStatus::Skipped))
+        {
+            continue;
+        }
+        let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
+        let identity = deployed_identity(
+            mode,
+            render::identity(&p.eff, t),
+            previous.as_ref().map(|r| &r.identity),
+        );
+        state::DeploymentRecord::new(run, &t.name, identity).save(&p.state)?;
+    }
+    Ok(())
+}
+
+/// The identity a successful run leaves running: `provision` changes only the infrastructure,
+/// `deploy` only the application (on infrastructure provisioned before), `apply` both.
+fn deployed_identity(mode: Mode, current: Value, previous: Option<&Value>) -> Value {
+    const INFRA: &str = "infrastructure";
+    let (app, infra) = match (mode, previous) {
+        (Mode::Apply, _) | (_, None) => return current,
+        (Mode::Provision, Some(prev)) => (prev, &current),
+        (Mode::Deploy, Some(prev)) => (&current, prev),
+    };
+    let mut id = app.as_object().cloned().unwrap_or_default();
+    id.remove(INFRA);
+    if let Some(i) = infra.get(INFRA) {
+        id.insert(INFRA.into(), i.clone());
+    }
+    Value::Object(id)
 }
 
 fn opts_clone(o: &RunOptions) -> RunOptions {
@@ -1641,11 +1696,16 @@ fn cmd_destroy(
     let _dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, "destroy"))?;
     let root = p.state.deployed_dir(&stack, &env);
     // A selected target without a rendered directory (never deployed from this state
-    // directory, or its directory is gone) is rendered from the current stack; a directory
-    // that exists is what was deployed, and is kept as it is.
+    // directory, or its directory is gone) is rendered from the current stack, and so is one
+    // whose render a later, failed deployment wrote for other names than its deployment record
+    // (the stack names the recorded ones: checked above). Otherwise the directory is what was
+    // deployed, and is kept as it is.
     for t in s.selected(&p.eff) {
         let dir = root.join(&t.name);
-        if !dir.is_dir() {
+        let stale = dir.is_dir()
+            && state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)?.is_some()
+            && render::recorded_identity(&dir) != Some(render::identity(&p.eff, t));
+        if !dir.is_dir() || stale {
             render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
         }
     }
@@ -1688,6 +1748,20 @@ fn cmd_destroy(
     state::append_history(&p.state, &stack, &env, &state::history_entry(&run, &names))?;
     if failed == 0 && s.g().targets.is_empty() {
         let _ = std::fs::remove_dir_all(&root);
+    }
+    // A target this destroy removed without a failure no longer runs what its record names.
+    for name in &names {
+        if !actions
+            .iter()
+            .any(|a| a["target"] == name.as_str() && a["status"] == "failed")
+        {
+            let f = p.state.deployment_record_file(&stack, &env, name);
+            match std::fs::remove_file(&f) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(BastionError::io(f.display(), e)),
+            }
+        }
     }
     let mut human = String::new();
     for a in &actions {
@@ -1732,62 +1806,82 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
     let (stack, env) = (ctx.stack(), ctx.env());
     let root = p.state.deployed_dir(stack, env);
     let selected = s.selected(&p.eff);
-    let restore = "restore those values in the stack (or check out the stack as it was deployed), run destroy, then change them; if that deployment no longer exists, remove its directory under the deployed render";
     for t in &selected {
         let dir = root.join(&t.name);
-        if !dir.is_dir() {
-            continue;
-        }
+        let record_file = p.state.deployment_record_file(stack, env, &t.name);
         let current = render::identity(&p.eff, t);
-        match render::recorded_identity(&dir) {
-            Some(r) if r == current => {}
-            Some(r) => {
-                return Err(BastionError::policy(
-                    "BST-5206",
-                    format!(
-                        "target {} was deployed to {} but the stack now names {}: destroy would act on the new names and leave that deployment running; nothing was removed",
-                        t.name,
-                        show_identity(&r),
-                        show_identity(&current)
-                    ),
-                )
-                .with_hint(format!("{restore} ({})", dir.display())));
-            }
-            None => {
-                return Err(BastionError::policy(
-                    "BST-5206",
-                    format!(
-                        "the deployed render of target {} ({}) does not record what it was deployed to; nothing was removed",
-                        t.name,
-                        dir.join(render::MANIFEST_FILE).display()
-                    ),
-                )
-                .with_hint(
-                    "it was written by an older ferrum-bastion or by hand: deploy the environment again with this version, which records it, then destroy",
-                ));
-            }
+        // The record of the last successful deployment; without one (no deployment of the
+        // target succeeded), the render of the last attempt.
+        let (recorded, source) = match state::DeploymentRecord::load(&p.state, stack, env, &t.name)?
+        {
+            Some(r) => (
+                r.identity,
+                format!(
+                    "the record of its last successful deployment, run {}",
+                    r.run_id
+                ),
+            ),
+            None if dir.is_dir() => match render::recorded_identity(&dir) {
+                Some(i) => (i, "the render of its last deployment attempt".to_string()),
+                None => {
+                    return Err(BastionError::policy(
+                        "BST-5206",
+                        format!(
+                            "the deployed render of target {} ({}) does not record what it was deployed to; nothing was removed",
+                            t.name,
+                            dir.join(render::MANIFEST_FILE).display()
+                        ),
+                    )
+                    .with_hint(
+                        "it was written by an older ferrum-bastion or by hand: deploy the environment again with this version, which records it, then destroy",
+                    ));
+                }
+            },
+            None => continue,
+        };
+        if recorded != current {
+            return Err(BastionError::policy(
+                "BST-5206",
+                format!(
+                    "target {} was deployed to {} but the stack now names {} (what was deployed comes from {source}): destroy would act on the new names and leave that deployment running; nothing was removed",
+                    t.name,
+                    show_identity(&recorded),
+                    show_identity(&current)
+                ),
+            )
+            .with_hint(format!(
+                "restore those values in the stack (or check out the stack as it was deployed), run destroy, then change them; if that deployment no longer exists, remove {} and {}",
+                record_file.display(),
+                dir.display()
+            )));
         }
     }
-    if s.g().targets.is_empty() && root.is_dir() {
+    if s.g().targets.is_empty() {
         let names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
-        let mut gone: Vec<String> = std::fs::read_dir(&root)
-            .map_err(|e| BastionError::io(root.display(), e))?
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().join(render::MANIFEST_FILE).is_file())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| !names.contains(&n.as_str()))
-            .collect();
+        let mut gone: Vec<String> = state::recorded_targets(&p.state, stack, env)?;
+        if root.is_dir() {
+            gone.extend(
+                std::fs::read_dir(&root)
+                    .map_err(|e| BastionError::io(root.display(), e))?
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().join(render::MANIFEST_FILE).is_file())
+                    .map(|e| e.file_name().to_string_lossy().to_string()),
+            );
+        }
+        gone.retain(|n| !names.contains(&n.as_str()));
         gone.sort();
+        gone.dedup();
         if !gone.is_empty() {
             return Err(BastionError::policy(
                 "BST-5206",
                 format!(
-                    "{stack}/{env} has a deployed render of {} that the stack no longer has: destroying the environment would remove that render and leave the deployment running; nothing was removed",
+                    "{stack}/{env} has a deployment of {} that the stack no longer has: destroying the environment would remove its record and leave the deployment running; nothing was removed",
                     gone.join(", ")
                 ),
             )
             .with_hint(format!(
-                "destroy them first with the stack as it was deployed, or pass --target for the targets the stack still has; if they no longer exist, remove their directories under {}",
+                "destroy them first with the stack as it was deployed, or pass --target for the targets the stack still has; if they no longer exist, remove their records under {} and their directories under {}",
+                p.state.deployments_dir(stack, env).display(),
                 root.display()
             )));
         }
@@ -3158,4 +3252,34 @@ fn cmd_init(
         human,
         Exit::Success,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_records_the_identity_parts_it_deployed() {
+        let infra = |b: &str| json!({"provider": "aws", "blueprint": b});
+        let prev = json!({"namespace": "old", "infrastructure": infra("a")});
+        let cur = json!({"namespace": "new", "infrastructure": infra("b")});
+        assert_eq!(
+            deployed_identity(Mode::Apply, cur.clone(), Some(&prev)),
+            cur
+        );
+        assert_eq!(deployed_identity(Mode::Deploy, cur.clone(), None), cur);
+        assert_eq!(
+            deployed_identity(Mode::Deploy, cur.clone(), Some(&prev)),
+            json!({"namespace": "new", "infrastructure": infra("a")})
+        );
+        assert_eq!(
+            deployed_identity(Mode::Provision, cur.clone(), Some(&prev)),
+            json!({"namespace": "old", "infrastructure": infra("b")})
+        );
+        // Infrastructure added to the stack: a deploy does not provision it.
+        assert_eq!(
+            deployed_identity(Mode::Deploy, cur, Some(&json!({"namespace": "old"}))),
+            json!({"namespace": "new"})
+        );
+    }
 }

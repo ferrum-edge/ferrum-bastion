@@ -7,6 +7,7 @@
 //!   runs/<run-id>.json            resumable deployment runs (no secret values)
 //!   history/<stack>/<env>.jsonl   one JSON object per finished run
 //!   deployed/<stack>/<env>/       copy of the rendered output last deployed (for diff/drift)
+//!   deployments/<stack>/<env>/<target>.json  record of the target's last successful deployment
 //!   outputs/<stack>/<env>/<target>.json  blueprint outputs (no sensitive values)
 //!   summaries/<stack>/<env>.md    `status --summary` output
 //!   builds/nexus-<version>.json   local Nexus image build records
@@ -85,6 +86,14 @@ impl StateDir {
             .join("outputs")
             .join(stack)
             .join(env)
+            .join(format!("{target}.json"))
+    }
+    /// Records of the last successful deployment of each target ([`DeploymentRecord`]).
+    pub fn deployments_dir(&self, stack: &str, env: &str) -> PathBuf {
+        self.root.join("deployments").join(stack).join(env)
+    }
+    pub fn deployment_record_file(&self, stack: &str, env: &str, target: &str) -> PathBuf {
+        self.deployments_dir(stack, env)
             .join(format!("{target}.json"))
     }
     pub fn builds_dir(&self) -> PathBuf {
@@ -352,6 +361,104 @@ impl RunRecord {
     }
 }
 
+/// What the last successful deployment of a target left running
+/// (`deployments/<stack>/<env>/<target>.json`): what `destroy` compares the stack with. It is
+/// written only after every step of the target in a run succeeded, so a deployment that fails at
+/// any point (its preflight included) leaves the record of what ran before in place. Holds no
+/// secret values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentRecord {
+    pub api_version: String,
+    pub kind: String,
+    pub stack: String,
+    pub environment: String,
+    pub target: String,
+    /// The run that deployed it, and its command (`deploy`, `apply` or `provision`).
+    pub run_id: String,
+    pub command: String,
+    pub lock_digest: String,
+    pub recorded_at: String,
+    /// [`crate::render::identity`] of what is running: the application part from the last
+    /// successful `deploy` or `apply`, the infrastructure part from the last successful
+    /// `provision` or `apply`.
+    pub identity: Value,
+}
+
+impl DeploymentRecord {
+    pub fn new(run: &RunRecord, target: &str, identity: Value) -> Self {
+        DeploymentRecord {
+            api_version: API_VERSION.to_string(),
+            kind: "DeploymentRecord".to_string(),
+            stack: run.stack.clone(),
+            environment: run.environment.clone(),
+            target: target.to_string(),
+            run_id: run.run_id.clone(),
+            command: run.command.clone(),
+            lock_digest: run.lock_digest.clone(),
+            recorded_at: Utc::now().rfc3339(),
+            identity,
+        }
+    }
+
+    /// The record of `target`; `None` when there is none. A record that cannot be read is an
+    /// error (BST-5013): what is running is never guessed.
+    pub fn load(
+        state: &StateDir,
+        stack: &str,
+        env: &str,
+        target: &str,
+    ) -> Result<Option<DeploymentRecord>> {
+        let p = state.deployment_record_file(stack, env, target);
+        let text = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(BastionError::io(p.display(), e)),
+        };
+        serde_json::from_str(&text).map(Some).map_err(|e| {
+            BastionError::failure(
+                "BST-5013",
+                format!("deployment record {} cannot be read: {e}", p.display()),
+            )
+            .with_hint("restore it from a backup of the state directory, or deploy the target again, which writes it anew")
+        })
+    }
+
+    pub fn save(&self, state: &StateDir) -> Result<()> {
+        create_dir_mode(
+            &state.deployments_dir(&self.stack, &self.environment),
+            0o700,
+        )?;
+        let v = serde_json::to_value(self)
+            .map_err(|e| BastionError::failure("BST-1100", e.to_string()))?;
+        write_atomic(
+            &state.deployment_record_file(&self.stack, &self.environment, &self.target),
+            pretty_json(&v).as_bytes(),
+            Some(0o600),
+        )
+    }
+}
+
+/// The targets of an environment that have a deployment record.
+pub fn recorded_targets(state: &StateDir, stack: &str, env: &str) -> Result<Vec<String>> {
+    let dir = state.deployments_dir(stack, env);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(BastionError::io(dir.display(), e)),
+    };
+    let mut names = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| BastionError::io(dir.display(), e))?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(t) = name.strip_suffix(".json") {
+            names.push(t.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Append one line to `history/<stack>/<env>.jsonl`.
 pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -> Result<()> {
     let p = state.history_file(stack, env);
@@ -481,6 +588,30 @@ pub fn history_entry(run: &RunRecord, targets: &[String]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deployment_record_round_trips_and_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        assert_eq!(
+            DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap(),
+            None
+        );
+        let run = RunRecord::new("r1", "deploy", "shop", "staging", "sha256:x");
+        let rec = DeploymentRecord::new(&run, "eu", json!({"namespace": "ferrum"}));
+        rec.save(&state).unwrap();
+        assert_eq!(
+            DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap(),
+            Some(rec)
+        );
+        assert_eq!(
+            recorded_targets(&state, "shop", "staging").unwrap(),
+            vec!["eu".to_string()]
+        );
+        std::fs::write(state.deployment_record_file("shop", "staging", "eu"), "{").unwrap();
+        let e = DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap_err();
+        assert_eq!(e.code, "BST-5013");
+    }
 
     #[test]
     fn infra_applied_follows_the_last_provision_or_destroy_of_the_target() {
