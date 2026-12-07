@@ -752,6 +752,49 @@ pub fn compose_resource_names(dir: &Path, project: &str) -> Result<BTreeSet<Stri
     Ok(names)
 }
 
+/// Classify Nexus's configured Kubernetes database storage mode (`"referenced"`,
+/// `"managed-postgres"`, or `"sqlite"`), returning `None` when Nexus is not in `lay`.
+/// Inspects only Nexus's own database and `ferrum-nexus-db` Secret — never whether Edge or
+/// another product in `lay` uses Bastion-managed PostgreSQL.
+pub fn nexus_storage_mode(
+    eff: &crate::model::Effective,
+    lay: &kubernetes::Layout,
+) -> Option<&'static str> {
+    if !lay.releases.iter().any(|r| r.product == "nexus") {
+        return None;
+    }
+    if eff
+        .products
+        .nexus
+        .database
+        .as_deref()
+        .and_then(|k| eff.databases.get(k))
+        .is_some_and(|d| d.ownership == crate::model::Ownership::Referenced)
+        || lay.secrets.iter().any(|sec| {
+            sec.name == "ferrum-nexus-db"
+                && sec
+                    .keys
+                    .iter()
+                    .any(|k| matches!(k.source, KeySource::DatabaseUrl(_)))
+        })
+    {
+        Some("referenced")
+    } else if eff.nexus_database().is_some_and(|(_, d)| {
+        d.engine == crate::model::DbEngine::Postgres
+            && d.ownership == crate::model::Ownership::Managed
+    }) || lay.secrets.iter().any(|sec| {
+        sec.name == "ferrum-nexus-db"
+            && sec
+                .keys
+                .iter()
+                .any(|k| matches!(k.source, KeySource::ManagedDatabaseUrl { .. }))
+    }) {
+        Some("managed-postgres")
+    } else {
+        Some("sqlite")
+    }
+}
+
 pub fn detect_compose(runner: &dyn Runner) -> Result<Vec<String>> {
     // An operator interrupt during a probe stops the run; it is not "Compose is missing".
     let interrupted = |e: RunError| BastionError::failure("BST-6005", e.to_string());
@@ -928,6 +971,20 @@ impl<'a> Executor<'a> {
                     BastionError::failure("BST-6010", format!("unknown release {name}"))
                 })?;
                 self.check_release_owner(tc, l, name)?;
+                if rel.product == "nexus"
+                    && let Some(st) = nexus_storage_mode(self.ctx.eff, l)
+                    && let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                    && let Some(k) = rec.kubernetes.as_mut()
+                {
+                    k.add_nexus_storage(st);
+                    k.nexus_storage_pending = false;
+                    rec.save(self.ctx.state)?;
+                }
                 let pre_upgrade_pvc_absent = if rel.product == "postgres" {
                     matches!(
                         self.live_owner(tc, "pvc", "data-ferrum-postgres-0"),
@@ -2916,6 +2973,127 @@ impl<'a> Executor<'a> {
         Ok(Some(!out.stdout.trim().is_empty()))
     }
 
+    /// Verify that `password` authenticates as role `postgres` over TCP (`127.0.0.1:5432`) against
+    /// owned `pod/ferrum-postgres-0`, passing the password only on standard input (never argv).
+    fn owned_postgres_accepts_password(
+        &self,
+        tc: &TargetCtx,
+        password: &SecretValue,
+    ) -> Result<bool> {
+        if password.expose().contains(['\n', '\r']) {
+            return Ok(false);
+        }
+        if !matches!(
+            self.live_owner(tc, "pod", "ferrum-postgres-0")?,
+            LiveOwner::Ours
+        ) {
+            return Ok(false);
+        }
+        let mut stdin_bytes = password.expose().as_bytes().to_vec();
+        stdin_bytes.push(b'\n');
+        let spec = tc
+            .kubectl(&[
+                "exec",
+                "-i",
+                "pod/ferrum-postgres-0",
+                "-c",
+                "postgres",
+                "--",
+                "/bin/sh",
+                "-ec",
+                "IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -tAc 'SELECT 1'",
+            ])
+            .stdin(stdin_bytes)
+            .sensitive();
+        let out = self.probe(&spec)?;
+        Ok(!out.timed_out && out.success() && out.stdout.trim() == "1")
+    }
+
+    /// Guard rotating an externally sourced `postgresPassword` against an already-initialized
+    /// Bastion-managed PostgreSQL volume BEFORE mutating any Kubernetes Secret. Because the
+    /// official PostgreSQL image only applies `POSTGRES_PASSWORD` on an empty PGDATA volume,
+    /// overwriting `ferrum-postgres-credentials` and application DB URL Secrets without updating
+    /// the `postgres` role password inside PostgreSQL breaks client authentication.
+    fn verify_external_postgres_password_change(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+    ) -> Result<()> {
+        let uses_managed_pg = lay.secrets.iter().any(|s| {
+            s.mode == K8sSecretMode::Managed
+                && (s.name == "ferrum-postgres-credentials"
+                    || s.keys
+                        .iter()
+                        .any(|k| matches!(k.source, KeySource::ManagedDatabaseUrl { .. })))
+        });
+        if !uses_managed_pg
+            || matches!(
+                self.ctx.eff.secrets.get(secretplan::POSTGRES_PASSWORD),
+                Some(SecretRef::Generate(_))
+            )
+        {
+            return Ok(());
+        }
+        let ns = lay.namespace.as_str();
+        let incoming = self
+            .resolver
+            .secret(self.ctx.eff, secretplan::POSTGRES_PASSWORD)?;
+        match self.live_owner(tc, "secret", "ferrum-postgres-credentials")? {
+            LiveOwner::Foreign(d) => {
+                return Err(self.foreign_secret(ns, "ferrum-postgres-credentials", &d));
+            }
+            LiveOwner::Ours => {
+                let spec = tc
+                    .kubectl(&[
+                        "get",
+                        "secret",
+                        "ferrum-postgres-credentials",
+                        "-o",
+                        "jsonpath={.data.postgres-password}",
+                    ])
+                    .sensitive();
+                let out = self.probe(&spec)?;
+                if out.timed_out || !out.success() {
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "could not read owned Secret {ns}/ferrum-postgres-credentials before updating managed PostgreSQL credentials: {}",
+                            self.redactor.redact(out.stderr.trim())
+                        ),
+                    ));
+                }
+                let raw_b64 = out.stdout.trim();
+                if !raw_b64.is_empty()
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_b64)
+                    && let Ok(live_pw) = String::from_utf8(bytes)
+                    && !live_pw.is_empty()
+                {
+                    let live_sv = SecretValue::new(live_pw);
+                    self.redactor.add_secret(&live_sv);
+                    if live_sv.expose() == incoming.expose() {
+                        return Ok(());
+                    }
+                }
+            }
+            LiveOwner::Absent => {}
+        }
+        if !self.postgres_prior_use_in_cluster(tc, ns)? {
+            return Ok(());
+        }
+        if self.owned_postgres_accepts_password(tc, &incoming)? {
+            return Ok(());
+        }
+        Err(BastionError::failure(
+            "BST-6113",
+            format!(
+                "refusing to update managed PostgreSQL credentials in namespace {ns}: replacement postgresPassword does not authenticate over TCP (127.0.0.1:5432) against owned pod/ferrum-postgres-0 (an initialized PGDATA volume ignores POSTGRES_PASSWORD)"
+            ),
+        )
+        .with_hint(
+            "update the postgres role password inside pod/ferrum-postgres-0 first (ALTER USER postgres WITH PASSWORD ...), then re-run deploy and restart application workloads",
+        ))
+    }
+
     /// Cluster-side prior-use check for managed PostgreSQL when `ferrum-postgres-credentials` is
     /// absent and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI
     /// runner). Returns `Ok(true)` if the `ferrum-postgres` Helm release or any PostgreSQL data
@@ -3348,9 +3526,10 @@ impl<'a> Executor<'a> {
             )?
             .and_then(|r| r.kubernetes)
             .filter(|k| {
-                k.secret_keys.contains_key("ferrum-nexus-credentials")
-                    || k.secret_fingerprints
-                        .contains_key(secretplan::NEXUS_SECRET_KEY)
+                !k.nexus_storage_pending
+                    && (k.secret_keys.contains_key("ferrum-nexus-credentials")
+                        || k.secret_fingerprints
+                            .contains_key(secretplan::NEXUS_SECRET_KEY))
             })
             .map(|k| {
                 let s = k.all_nexus_storages();
@@ -3358,6 +3537,7 @@ impl<'a> Executor<'a> {
                 (s, trusted)
             })
             .unwrap_or_default();
+        self.verify_external_postgres_password_change(tc, lay)?;
         let (recovered, missing_keys_in) = self.recover_generated_k8s_secrets(tc, lay)?;
         let mut deployed_fingerprints: BTreeMap<String, String> = BTreeMap::new();
         let mut recorded_marker_storage: Option<String> = None;
@@ -3370,6 +3550,12 @@ impl<'a> Executor<'a> {
                 kept.push(name.to_string());
             }
         };
+        // Resolve all Managed secret values and validate Adopted Secrets BEFORE mutating any
+        // Secret or `ferrum-nexus-key-marker` in the cluster, so a missing env var, unreadable
+        // file, or missing Adopted Secret (for example while attempting a referenced-DB switch)
+        // never partially writes Secrets or promotes `ferrum-nexus-key-marker` storage.
+        let mut prepared_managed: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        let mut nexus_marker_fp: Option<String> = None;
         for s in &lay.secrets {
             match &s.mode {
                 K8sSecretMode::Managed => {
@@ -3420,6 +3606,15 @@ impl<'a> Executor<'a> {
                                 "external"
                             },
                         ));
+                        if self.uses_generated_nexus_key(lay) {
+                            nexus_marker_fp =
+                                data.iter().find(|(k, _)| k == "secret-key").map(|(_, v)| {
+                                    format!(
+                                        "sha256:{}",
+                                        crate::util::sha256_hex(v.expose().as_bytes())
+                                    )
+                                });
+                        }
                     } else if s.name == "ferrum-edge-db" || s.name == "ferrum-nexus-db" {
                         let is_managed_pg = s
                             .keys
@@ -3433,64 +3628,7 @@ impl<'a> Executor<'a> {
                     let manifest =
                         self.secret_manifest(ns, s.name, "Opaque", &data, &extra_annotations);
                     let update = !all_generated || missing_keys_in.contains(s.name);
-                    record(self.put_secret(tc, ns, s.name, manifest, update)?, s.name);
-                    if s.name == "ferrum-nexus-credentials" && self.uses_generated_nexus_key(lay) {
-                        let fp = data.iter().find(|(k, _)| k == "secret-key").map(|(_, v)| {
-                            format!("sha256:{}", crate::util::sha256_hex(v.expose().as_bytes()))
-                        });
-                        let current_storage = if self
-                            .ctx
-                            .eff
-                            .products
-                            .nexus
-                            .database
-                            .as_deref()
-                            .and_then(|k| self.ctx.eff.databases.get(k))
-                            .is_some_and(|d| d.ownership == crate::model::Ownership::Referenced)
-                            || lay.secrets.iter().any(|sec| {
-                                sec.name == "ferrum-nexus-db"
-                                    && sec
-                                        .keys
-                                        .iter()
-                                        .any(|k| matches!(k.source, KeySource::DatabaseUrl(_)))
-                            }) {
-                            "referenced"
-                        } else if self.ctx.eff.nexus_database().is_some_and(|(_, d)| {
-                            d.engine == crate::model::DbEngine::Postgres
-                                && d.ownership == crate::model::Ownership::Managed
-                        }) || lay.secrets.iter().any(|sec| {
-                            sec.name == "ferrum-nexus-db"
-                                && sec.keys.iter().any(|k| {
-                                    matches!(k.source, KeySource::ManagedDatabaseUrl { .. })
-                                })
-                        }) {
-                            "managed-postgres"
-                        } else {
-                            "sqlite"
-                        };
-                        let rank = |m: &str| match m {
-                            "referenced" => 4,
-                            "unknown-legacy" => 3,
-                            "managed-postgres" => 2,
-                            "sqlite" => 1,
-                            _ => 0,
-                        };
-                        let mut effective_storage = current_storage;
-                        for prev_st in &prev_nexus_storages {
-                            if rank(prev_st) > rank(effective_storage) {
-                                effective_storage = prev_st.as_str();
-                            }
-                        }
-                        let (_, merged_st) = self.ensure_nexus_key_marker(
-                            tc,
-                            ns,
-                            fp.as_deref(),
-                            Some(effective_storage),
-                            !has_trusted_prior_nexus_storage,
-                            recovered.contains_key(secretplan::NEXUS_SECRET_KEY),
-                        )?;
-                        recorded_marker_storage = merged_st;
-                    }
+                    prepared_managed.push((s.name, manifest, update));
                 }
                 K8sSecretMode::Adopted(n) => {
                     if !self.secret_exists(tc, n)? {
@@ -3506,6 +3644,37 @@ impl<'a> Executor<'a> {
                 }
                 K8sSecretMode::External => {}
             }
+        }
+        for (secret_name, manifest, update) in prepared_managed {
+            record(
+                self.put_secret(tc, ns, secret_name, manifest, update)?,
+                secret_name,
+            );
+        }
+        if let Some(fp) = nexus_marker_fp {
+            let current_storage = nexus_storage_mode(self.ctx.eff, lay).unwrap_or("sqlite");
+            let rank = |m: &str| match m {
+                "referenced" => 4,
+                "unknown-legacy" => 3,
+                "managed-postgres" => 2,
+                "sqlite" => 1,
+                _ => 0,
+            };
+            let mut effective_storage = current_storage;
+            for prev_st in &prev_nexus_storages {
+                if rank(prev_st) > rank(effective_storage) {
+                    effective_storage = prev_st.as_str();
+                }
+            }
+            let (_, merged_st) = self.ensure_nexus_key_marker(
+                tc,
+                ns,
+                Some(fp.as_str()),
+                Some(effective_storage),
+                !has_trusted_prior_nexus_storage,
+                recovered.contains_key(secretplan::NEXUS_SECRET_KEY),
+            )?;
+            recorded_marker_storage = merged_st;
         }
         for g in &lay.generated_tls {
             // Refuse before generating anything when either name belongs to someone else.
@@ -3605,6 +3774,15 @@ impl<'a> Executor<'a> {
             }
             if let Some(st) = recorded_marker_storage {
                 k.add_nexus_storage(&st);
+                k.nexus_storage_pending = false;
+            } else if lay
+                .secrets
+                .iter()
+                .any(|s| s.name == "ferrum-nexus-db" && s.mode == K8sSecretMode::Managed)
+                && let Some(st) = nexus_storage_mode(self.ctx.eff, lay)
+            {
+                k.add_nexus_storage(st);
+                k.nexus_storage_pending = false;
             }
             rec.save(self.ctx.state)?;
         }

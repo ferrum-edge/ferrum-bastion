@@ -510,13 +510,19 @@ pub struct KubernetesRecord {
     /// alongside [`Self::nexus_storages`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nexus_storage: Option<String>,
-    /// All historical Nexus database storage modes deployed or attempted for this target (e.g.
+    /// All historical Nexus database storage modes deployed for this target (e.g.
     /// `"referenced"`, `"managed-postgres"`, `"sqlite"`, `"unknown-legacy"`). Preserved
     /// monotonically across inventory merges so switching Nexus storage (for example from managed
     /// PostgreSQL to SQLite) without confirming prior data removal never drops credential
     /// protection for an earlier backend.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nexus_storages: BTreeSet<String>,
+    /// True when `record_attempts` added Nexus to this record before `k8s_secrets` or the
+    /// `ferrum-nexus` Helm upgrade established any Nexus storage mode. Distinguishes an
+    /// unexecuted attempt from a pre-tracking legacy record (which deserializes as `false` and
+    /// escalates to `"unknown-legacy"`). Cleared once Nexus storage is established.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nexus_storage_pending: bool,
     /// Kubernetes `.metadata.uid` of `PVC/data-ferrum-postgres-0` recorded only when this
     /// deployment created the claim (absent before the `ferrum-postgres` upgrade), never replaced
     /// on a pre-existing or restored claim, and cleared if a live claim's UID differs.
@@ -619,7 +625,7 @@ impl KubernetesRecord {
                 .secrets
                 .iter()
                 .any(|s| s == "ferrum-nexus-credentials");
-        if earlier_had_nexus && earlier_storages.is_empty() {
+        if earlier_had_nexus && earlier_storages.is_empty() && !earlier.nexus_storage_pending {
             // Pre-tracking legacy record (e.g. kept-data record whose render dir is already gone):
             // never let a subsequent deploy attempt overwrite unknown historical storage.
             storages.insert("unknown-legacy".to_string());
@@ -630,6 +636,8 @@ impl KubernetesRecord {
         for mode in storages {
             self.add_nexus_storage(&mode);
         }
+        self.nexus_storage_pending = (self.nexus_storage_pending || earlier.nexus_storage_pending)
+            && self.all_nexus_storages().is_empty();
         for o in &earlier.manifest_objects {
             if !self
                 .manifest_objects

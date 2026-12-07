@@ -1030,6 +1030,7 @@ fn cmd_deploy(
             let needs_legacy_nexus_storage = prev.as_ref().is_some_and(|r| {
                 r.kubernetes.as_ref().is_some_and(|k| {
                     k.all_nexus_storages().is_empty()
+                        && !k.nexus_storage_pending
                         && (k.helm_releases.iter().any(|rel| rel.name == "ferrum-nexus")
                             || k.secrets.iter().any(|s| s == "ferrum-nexus-credentials"))
                 })
@@ -1320,6 +1321,7 @@ fn record_attempts(
             clusters.get(&t.name).cloned(),
             previous.as_ref(),
             legacy_k8s.get(&t.name),
+            false,
         )?;
         let vm_hosts = merged_vm_hosts(t, previous.as_ref(), retire_vm_host);
         // Keep existing `vmHostIds` intact until `identify.yml` actually succeeds and observes
@@ -1523,6 +1525,7 @@ fn validate_retire_vm_hosts(
 /// Preserves the other half from `bastion.render.json` when upgrading a legacy state directory
 /// without a record (in both `provision` and `deploy` directions) or repairing a previously
 /// miswritten `infraOnly` record that coexists with an application render on disk.
+#[allow(clippy::too_many_arguments)]
 fn record_parts(
     ex: &Executor,
     p: &Prepared,
@@ -1531,6 +1534,7 @@ fn record_parts(
     cluster: Option<String>,
     previous: Option<&state::DeploymentRecord>,
     legacy_k8s: Option<&state::KubernetesRecord>,
+    include_nexus_storage: bool,
 ) -> Result<(Value, Option<state::KubernetesRecord>, bool)> {
     let t = &tc.target;
     let has_app = render::has_application_render(&tc.dir);
@@ -1544,7 +1548,15 @@ fn record_parts(
         None => None,
     };
     let identity = deployed_identity(mode, render::identity(&p.eff, t), prev_identity.as_ref());
-    let mut kubernetes = next_kubernetes_record(ex, tc, mode, cluster, previous, &identity)?;
+    let mut kubernetes = next_kubernetes_record(
+        ex,
+        tc,
+        mode,
+        cluster,
+        previous,
+        &identity,
+        include_nexus_storage,
+    )?;
     if (legacy_app || miswritten_infra_only)
         && kubernetes.is_none()
         && let Some(l) = &tc.layout
@@ -1604,11 +1616,12 @@ fn next_kubernetes_record(
     cluster: Option<String>,
     previous: Option<&state::DeploymentRecord>,
     identity: &Value,
+    include_nexus_storage: bool,
 ) -> Result<Option<state::KubernetesRecord>> {
     if mode == Mode::Provision {
         return Ok(previous.and_then(|r| r.kubernetes.clone()));
     }
-    let mut k = kubernetes_record(ex, tc, cluster)?;
+    let mut k = kubernetes_record(ex, tc, cluster, include_nexus_storage)?;
     if let (Some(k), Some(prev)) = (k.as_mut(), previous)
         && let Some(earlier) = &prev.kubernetes
         && application_identity(&prev.identity) == application_identity(identity)
@@ -1654,6 +1667,7 @@ fn record_deployments(
             clusters.get(&t.name).cloned(),
             previous.as_ref(),
             legacy_k8s.get(&t.name),
+            true,
         )?;
         let vm_hosts = merged_vm_hosts(t, previous.as_ref(), retire_vm_host);
         // `identify.yml` / `site.yml` already persisted the new host_id for any host accepted via
@@ -1685,6 +1699,7 @@ fn kubernetes_record(
     ex: &Executor,
     tc: &TargetCtx,
     cluster_uid: Option<String>,
+    include_nexus_storage: bool,
 ) -> Result<Option<state::KubernetesRecord>> {
     let Some(l) = &tc.layout else {
         return Ok(None);
@@ -1692,29 +1707,9 @@ fn kubernetes_record(
     let objects = ex
         .deployed_manifests(tc)
         .and_then(|files| ex.rendered_objects(tc, &files))?;
-    let nexus_storage = if l.releases.iter().any(|r| r.product == "nexus") {
-        let is_ref = ex
-            .ctx
-            .eff
-            .products
-            .nexus
-            .database
-            .as_deref()
-            .and_then(|k| ex.ctx.eff.databases.get(k))
-            .is_some_and(|d| d.ownership == crate::model::Ownership::Referenced)
-            || l.secrets.iter().any(|s| {
-                s.name == "ferrum-nexus-db"
-                    && s.keys
-                        .iter()
-                        .any(|k| matches!(k.source, crate::secretplan::KeySource::DatabaseUrl(_)))
-            });
-        if is_ref {
-            Some("referenced".to_string())
-        } else if l.releases.iter().any(|r| r.product == "postgres") {
-            Some("managed-postgres".to_string())
-        } else {
-            Some("sqlite".to_string())
-        }
+    let has_nexus = l.releases.iter().any(|r| r.product == "nexus");
+    let nexus_storage = if include_nexus_storage {
+        exec::nexus_storage_mode(ex.ctx.eff, l).map(str::to_string)
     } else {
         None
     };
@@ -1744,6 +1739,7 @@ fn kubernetes_record(
         cluster_uid,
         nexus_storages: nexus_storage.iter().cloned().collect(),
         nexus_storage,
+        nexus_storage_pending: !include_nexus_storage && has_nexus,
         postgres_pvc_uid: None,
     }))
 }
@@ -3062,23 +3058,24 @@ fn record_kept_data(
         let Some(l) = &tc.layout else {
             return Ok(None);
         };
-        let mut k = kubernetes_record(ex, tc, cluster_uid)?.unwrap_or_default();
-        let inv = render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)?;
-        // Destroy never deploys the current stack layout: when a prior Kubernetes record or
-        // preserved deployed render exists, do not let an undeployed stack edit replace or
-        // pollute the deployed Nexus storage history.
-        if earlier.is_some() || inv.is_some() {
-            k.nexus_storage = None;
-            k.nexus_storages.clear();
-        }
+        // Destroy never deploys the current stack layout: never promote an undeployed stack edit
+        // into Nexus storage history.
+        let mut k = kubernetes_record(ex, tc, cluster_uid, false)?.unwrap_or_default();
+        let inv = if rendered_here {
+            None
+        } else {
+            render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)?
+        };
         if let Some(mut inv) = inv {
             // Do not let a render-inferred `unknown-legacy` downgrade a modern
-            // DeploymentRecord's explicit Nexus storage mode(s).
+            // DeploymentRecord's explicit Nexus storage mode(s) or inject storage into a pending
+            // first-time attempt whose render came from that unexecuted attempt.
             if let Some(earlier) = earlier
-                && !earlier.all_nexus_storages().is_empty()
+                && (!earlier.all_nexus_storages().is_empty() || earlier.nexus_storage_pending)
             {
                 inv.nexus_storage = earlier.nexus_storage.clone();
                 inv.nexus_storages = earlier.nexus_storages.clone();
+                inv.nexus_storage_pending = earlier.nexus_storage_pending;
             }
             k.keep(&inv);
         }
@@ -4369,10 +4366,13 @@ struct K8sRemovals {
     /// Whether a prior deployment record or legacy render recorded Nexus (`ferrum-nexus` release
     /// or `ferrum-nexus-credentials` Secret).
     prior_nexus_recorded: bool,
+    /// Whether `prior_nexus_recorded` came only from an unexecuted `record_attempts` before
+    /// `k8s_secrets` or `ferrum-nexus` Helm upgrade established Nexus storage.
+    nexus_storage_pending: bool,
     /// Whether historical Nexus storage in `nexus_storages` comes from an established prior
-    /// deployment (completed `k8s_secrets` recorded in `secret_keys` / `secret_fingerprints`, or a
-    /// preserved legacy render with `ferrum-nexus`), as opposed to a fresh runner's pending
-    /// `record_attempts` that never reached `k8s_secrets`.
+    /// deployment (completed `k8s_secrets` / `ferrum-nexus` Helm upgrade / `record_deployments`,
+    /// or a preserved legacy render with `ferrum-nexus`), as opposed to a fresh runner's pending
+    /// `record_attempts` that never mutated the cluster.
     established_nexus_history: bool,
 }
 
@@ -4397,6 +4397,7 @@ impl K8sRemovals {
             nexus_storages: std::collections::BTreeSet::new(),
             nexus_key_fingerprint_recorded: false,
             prior_nexus_recorded: false,
+            nexus_storage_pending: false,
             established_nexus_history: legacy_render_nexus_history,
         };
         let Some(rec) = rec else {
@@ -4404,11 +4405,13 @@ impl K8sRemovals {
         };
         rm.prior_nexus_recorded = rec.helm_releases.iter().any(|r| r.name == "ferrum-nexus")
             || rec.secrets.iter().any(|s| s == "ferrum-nexus-credentials");
+        rm.nexus_storage_pending = rec.nexus_storage_pending;
         rm.nexus_key_fingerprint_recorded = rec
             .secret_fingerprints
             .contains_key(crate::secretplan::NEXUS_SECRET_KEY);
         rm.established_nexus_history |= rec.secret_keys.contains_key("ferrum-nexus-credentials")
-            || rm.nexus_key_fingerprint_recorded;
+            || rm.nexus_key_fingerprint_recorded
+            || (!rec.nexus_storage_pending && !rec.all_nexus_storages().is_empty());
         for r in &rec.helm_releases {
             if !rm.releases.iter().any(|(n, _)| *n == r.name) {
                 rm.releases.push((r.name.clone(), data(&r.product)));
@@ -4497,10 +4500,10 @@ fn destroy_kubernetes(
                 }
                 if let Some(earlier) = &merged_rec {
                     // Only use the render's inferred `nexus_storage` when the DeploymentRecord
-                    // itself did not record any storage mode (a legacy pre-tracking record); a
-                    // modern record's explicit storage mode(s) must not be downgraded to
-                    // `unknown-legacy`.
-                    if !earlier.all_nexus_storages().is_empty() {
+                    // itself did not record any storage mode and is not a pending unexecuted
+                    // attempt (i.e. a legacy pre-tracking record); a modern record's explicit
+                    // storage mode(s) or pending attempt must not be overwritten from `tc.dir`.
+                    if !earlier.all_nexus_storages().is_empty() || earlier.nexus_storage_pending {
                         inv.nexus_storage = None;
                         inv.nexus_storages.clear();
                     }
@@ -4723,49 +4726,120 @@ fn destroy_kubernetes_locked(
     } else {
         Vec::new()
     };
-    let owned_nexus_release = owned_releases.iter().any(|r| r == "ferrum-nexus");
+    let owned_nexus_release = if owned_releases.iter().any(|r| r == "ferrum-nexus") {
+        true
+    } else if rel_names.contains(&"ferrum-nexus") {
+        false
+    } else {
+        // Check for an owned `ferrum-nexus` Helm release even when the current layout and
+        // DeploymentRecord omit Nexus (e.g. a fresh runner deployed Edge-only into a namespace
+        // that still holds a legacy Nexus release).
+        match ex.helm_releases(tc, "^ferrum-nexus$", true) {
+            Ok(found) => found.iter().any(|r| r == "ferrum-nexus"),
+            Err(e) => {
+                a.act(
+                    name,
+                    format!(
+                        "helm list --selector {} (legacy Nexus check): nothing was removed",
+                        tc.owner_selector
+                    ),
+                    Err(e),
+                );
+                return false;
+            }
+        }
+    };
+    let nexus_in_current_layout = l.releases.iter().any(|r| r.product == "nexus");
+    let nexus_layout_non_managed_creds = l.secrets.iter().any(|s| {
+        s.name == "ferrum-nexus-credentials" && s.mode != crate::secretplan::K8sSecretMode::Managed
+    });
+    // Probe live ownership and provenance of `ferrum-nexus-credentials` under the Lease even when
+    // the current layout and DeploymentRecord omit Nexus, so a retained legacy pre-marker key
+    // Secret is never erased by namespace cascade deletion after Nexus is dropped from the stack.
+    let nexus_creds_owner = match ex.live_owner(tc, "secret", "ferrum-nexus-credentials") {
+        Ok(o) => o,
+        Err(e) => {
+            a.act(
+                name,
+                "secret ferrum-nexus-credentials (ownership): nothing was removed".into(),
+                Err(e),
+            );
+            return false;
+        }
+    };
+    let owned_nexus_creds_secret = matches!(nexus_creds_owner, exec::LiveOwner::Ours);
+    let owned_nexus_creds_source = if owned_nexus_creds_secret {
+        match ex.secret_annotation(
+            tc,
+            "ferrum-nexus-credentials",
+            exec::NEXUS_KEY_SOURCE_ANNOTATION,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                a.act(
+                    name,
+                    "secret ferrum-nexus-credentials (key source): nothing was removed".into(),
+                    Err(e),
+                );
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+    let owned_nexus_creds_untyped_or_generated =
+        owned_nexus_creds_secret && owned_nexus_creds_source.as_deref() != Some("external");
+    let owned_nexus_creds_confirmed_external =
+        owned_nexus_creds_secret && owned_nexus_creds_source.as_deref() == Some("external");
+    let owned_nexus_db_secret = if !nexus_marker_owned
+        && !owned_nexus_creds_untyped_or_generated
+        && !nexus_layout_non_managed_creds
+        && !owned_nexus_creds_confirmed_external
+        && !owned_nexus_release
+    {
+        match ex.live_owner(tc, "secret", "ferrum-nexus-db") {
+            Ok(exec::LiveOwner::Ours) => true,
+            Ok(_) => false,
+            Err(e) => {
+                a.act(
+                    name,
+                    "secret ferrum-nexus-db (legacy Nexus prior-use check): nothing was removed"
+                        .into(),
+                    Err(e),
+                );
+                return false;
+            }
+        }
+    } else {
+        false
+    };
     let mut effective_nexus_storages = rm.nexus_storages.clone();
     if let Some(st) = &marker_storage {
         effective_nexus_storages.insert(st.clone());
     }
-    let nexus_in_current_layout = l.releases.iter().any(|r| r.product == "nexus");
     let nexus_was_deployed = rm.releases.iter().any(|(n, _)| n == "ferrum-nexus")
         || rm.secrets.iter().any(|n| n == "ferrum-nexus-credentials")
         || rm.prior_nexus_recorded
         || nexus_marker_owned
-        || owned_nexus_release;
-    // Check live pre-marker Nexus prior-use evidence BEFORE deciding storage retention, so an
-    // owned legacy `ferrum-nexus` release or owned `ferrum-nexus-credentials`/`ferrum-nexus-db`
-    // Secret on a pre-marker cluster without established deployment history is treated as
-    // `unknown-legacy` even if a fresh runner's failed deploy attempt recorded `sqlite`.
-    let mut live_pre_marker_nexus_evidence = !nexus_marker_owned && owned_nexus_release;
-    if !nexus_marker_owned
-        && !live_pre_marker_nexus_evidence
-        && nexus_was_deployed
-        && !rm.established_nexus_history
-    {
-        for sec in ["ferrum-nexus-credentials", "ferrum-nexus-db"] {
-            match ex.live_owner(tc, "secret", sec) {
-                Ok(exec::LiveOwner::Ours) => {
-                    live_pre_marker_nexus_evidence = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    a.act(
-                        name,
-                        format!("secret {sec} (legacy Nexus prior-use check): nothing was removed"),
-                        Err(e),
-                    );
-                    return false;
-                }
-            }
-        }
-    }
+        || owned_nexus_release
+        || owned_nexus_creds_untyped_or_generated
+        || owned_nexus_db_secret;
+    // Check live pre-marker Nexus prior-use evidence BEFORE deciding storage retention.
+    // Non-managed (`Adopted` / `External`) Nexus keys and confirmed `nexus-key-source=external`
+    // Secrets never get a Bastion marker, so an owned `ferrum-nexus` release or `ferrum-nexus-db`
+    // Secret alone does NOT indicate a pre-marker generated-key deployment in those modes unless
+    // an owned generated/untyped `ferrum-nexus-credentials` Secret is actually present.
+    let live_pre_marker_nexus_evidence = !nexus_marker_owned
+        && (owned_nexus_creds_untyped_or_generated
+            || (!nexus_layout_non_managed_creds
+                && !owned_nexus_creds_confirmed_external
+                && (owned_nexus_release || owned_nexus_db_secret)));
     let live_untyped_legacy_nexus =
         (nexus_marker_owned && marker_storage.is_none()) || live_pre_marker_nexus_evidence;
     let legacy_unknown_nexus_storage = effective_nexus_storages.contains("unknown-legacy")
-        || (rm.prior_nexus_recorded && effective_nexus_storages.is_empty())
+        || (rm.prior_nexus_recorded
+            && effective_nexus_storages.is_empty()
+            && !rm.nexus_storage_pending)
         || (live_untyped_legacy_nexus
             && (!rm.established_nexus_history || effective_nexus_storages.is_empty()))
         || (!nexus_in_current_layout && nexus_was_deployed && effective_nexus_storages.is_empty());
@@ -4803,7 +4877,9 @@ fn destroy_kubernetes_locked(
             ex.ctx.eff.secrets.get(crate::secretplan::NEXUS_SECRET_KEY),
             Some(r) if !matches!(r, crate::model::SecretRef::Generate(_))
         );
-    let nexus_deployed_generated_key = nexus_marker_owned || rm.nexus_key_fingerprint_recorded;
+    let nexus_deployed_generated_key = nexus_marker_owned
+        || rm.nexus_key_fingerprint_recorded
+        || (owned_nexus_creds_secret && owned_nexus_creds_source.as_deref() == Some("generated"));
     let marker_backfill_storage = if nexus_uses_referenced_db && !legacy_unknown_nexus_storage {
         Some("referenced")
     } else if legacy_unknown_nexus_storage {
@@ -4813,59 +4889,25 @@ fn destroy_kubernetes_locked(
     } else {
         Some("sqlite")
     };
-    // Deployed generated-key evidence (live owned marker or recorded generated-key fingerprint)
-    // always governs preservation. Even when absent (e.g. a pre-marker legacy Nexus deployment),
-    // an external key reference in the current stack may disable key protection ONLY when live
-    // owned `ferrum-nexus-credentials` confirms `bastion.ferrumedge.com/nexus-key-source=external`,
-    // OR when `ferrum-nexus-credentials` is foreign/absent AND neither an owned `ferrum-nexus`
-    // Helm release nor an owned `ferrum-nexus-db` Secret establishes prior Nexus use.
+    // Deployed generated-key evidence (live owned marker, recorded generated-key fingerprint, or
+    // owned `ferrum-nexus-credentials` with `nexus-key-source=generated` / missing annotation)
+    // always governs preservation. When absent, an external key reference in the current stack
+    // disables key protection when:
+    // - owned `ferrum-nexus-credentials` confirms `nexus-key-source=external`, OR
+    // - `ferrum-nexus-credentials` is non-managed (`Adopted` / `External`) and no owned
+    //   `ferrum-nexus-credentials` exists, OR
+    // - `ferrum-nexus-credentials` is `Managed` (`file:`/`env:`), absent/foreign, and neither an
+    //   owned `ferrum-nexus` Helm release nor an owned `ferrum-nexus-db` Secret exists.
     let nexus_confirmed_external_key =
         if nexus_explicitly_external_key && !nexus_deployed_generated_key && nexus_was_deployed {
-            match ex.live_owner(tc, "secret", "ferrum-nexus-credentials") {
-                Ok(exec::LiveOwner::Ours) => match ex.secret_annotation(
-                    tc,
-                    "ferrum-nexus-credentials",
-                    exec::NEXUS_KEY_SOURCE_ANNOTATION,
-                ) {
-                    Ok(Some(v)) => v == "external",
-                    Ok(None) => false,
-                    Err(e) => {
-                        a.act(
-                            name,
-                            "secret ferrum-nexus-credentials (key source): nothing was removed"
-                                .into(),
-                            Err(e),
-                        );
-                        return false;
-                    }
-                },
-                Ok(exec::LiveOwner::Foreign(_)) | Ok(exec::LiveOwner::Absent) => {
-                    if owned_nexus_release {
-                        false
-                    } else {
-                        match ex.live_owner(tc, "secret", "ferrum-nexus-db") {
-                            Ok(exec::LiveOwner::Ours) => false,
-                            Ok(_) => true,
-                            Err(e) => {
-                                a.act(
-                                name,
-                                "secret ferrum-nexus-db (legacy Nexus check): nothing was removed"
-                                    .into(),
-                                Err(e),
-                            );
-                                return false;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    a.act(
-                        name,
-                        "secret ferrum-nexus-credentials (ownership): nothing was removed".into(),
-                        Err(e),
-                    );
-                    return false;
-                }
+            if owned_nexus_creds_confirmed_external {
+                true
+            } else if owned_nexus_creds_untyped_or_generated {
+                false
+            } else if nexus_layout_non_managed_creds {
+                true
+            } else {
+                !owned_nexus_release && !owned_nexus_db_secret
             }
         } else {
             false
@@ -4874,67 +4916,46 @@ fn destroy_kubernetes_locked(
         || (nexus_was_deployed && !nexus_confirmed_external_key)
         || (!nexus_explicitly_external_key && nexus_generated_key);
     let mut marker_storage_persisted = marker_storage.is_some();
+    // Backfill the durable `ferrum-nexus-key-marker` ConfigMap BEFORE tearing down releases or
+    // deleting the namespace whenever legacy pre-marker Nexus evidence exists (even if Nexus was
+    // omitted from the current layout and DeploymentRecord) and data is being kept or external
+    // storage may survive, and upgrade any existing storage-less marker with known storage before
+    // the DeploymentRecord can be discarded.
+    let nexus_data_survives_preflight =
+        !delete_data || (nexus_uses_referenced_db && nexus_needs_key_protection);
+    let had_legacy_nexus_evidence =
+        live_pre_marker_nexus_evidence || (nexus_deployed_generated_key && owned_nexus_release);
+    let need_marker_write = nexus_data_survives_preflight
+        && nexus_needs_key_protection
+        && ((!nexus_marker_owned && had_legacy_nexus_evidence)
+            || (nexus_marker_owned && !marker_storage_persisted));
+    if need_marker_write {
+        if !renew_lease(a, tc) {
+            return false;
+        }
+        if let Err(e) = ex.ensure_nexus_key_marker(
+            tc,
+            &l.namespace,
+            None,
+            marker_backfill_storage,
+            false,
+            false,
+        ) {
+            a.act(
+                name,
+                format!(
+                    "configmap {} (backfill)",
+                    render::kubernetes::NEXUS_KEY_MARKER_CM
+                ),
+                Err(e),
+            );
+            return false;
+        }
+        nexus_marker_owned = true;
+        marker_storage_persisted = true;
+    }
     if !rel_names.is_empty() {
         let owned = &owned_releases;
-        // Backfill the durable `ferrum-nexus-key-marker` ConfigMap BEFORE tearing down a legacy
-        // pre-marker Nexus deployment whose data is being kept (data-keeping destroy or referenced
-        // external Nexus DB), and upgrade any existing storage-less marker with known storage
-        // before the DeploymentRecord can be discarded.
-        let nexus_data_survives_preflight =
-            !delete_data || (nexus_uses_referenced_db && nexus_needs_key_protection);
-        let mut legacy_evidence = owned_nexus_release || live_pre_marker_nexus_evidence;
-        if !legacy_evidence && nexus_needs_key_protection && !nexus_marker_owned {
-            for sec in ["ferrum-nexus-credentials", "ferrum-nexus-db"] {
-                match ex.live_owner(tc, "secret", sec) {
-                    Ok(exec::LiveOwner::Ours) => {
-                        legacy_evidence = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e) if nexus_data_survives_preflight => {
-                        a.act(
-                            name,
-                            format!(
-                                "secret {sec} (legacy Nexus prior-use check): nothing was removed"
-                            ),
-                            Err(e),
-                        );
-                        return false;
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-        let had_legacy_nexus_evidence = legacy_evidence;
-        let need_marker_write = nexus_data_survives_preflight
-            && nexus_needs_key_protection
-            && ((!nexus_marker_owned && had_legacy_nexus_evidence)
-                || (nexus_marker_owned && !marker_storage_persisted));
-        if need_marker_write {
-            if !renew_lease(a, tc) {
-                return false;
-            }
-            if let Err(e) = ex.ensure_nexus_key_marker(
-                tc,
-                &l.namespace,
-                None,
-                marker_backfill_storage,
-                false,
-                false,
-            ) {
-                a.act(
-                    name,
-                    format!(
-                        "configmap {} (backfill)",
-                        render::kubernetes::NEXUS_KEY_MARKER_CM
-                    ),
-                    Err(e),
-                );
-                return false;
-            }
-            nexus_marker_owned = true;
-            marker_storage_persisted = true;
-        }
         for (release, _) in rm.releases.iter().rev() {
             if owned.contains(release) {
                 if !renew_lease(a, tc) {
@@ -5057,6 +5078,52 @@ fn destroy_kubernetes_locked(
     if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects) {
         return false;
     }
+    // If Nexus was omitted from the current layout and DeploymentRecord, still check for a
+    // surviving owned `ferrum-nexus` Helm release or surviving Nexus/backing-PostgreSQL PVCs
+    // before deciding whether Nexus credentials, marker, and namespace may be deleted.
+    let uninventoried_nexus_release_survives =
+        owned_nexus_release && !rm.releases.iter().any(|(n, _)| n == "ferrum-nexus");
+    if uninventoried_nexus_release_survives {
+        nexus_pvc_survives = true;
+        a.keep(
+            name,
+            "helm release ferrum-nexus (owned release outside this stack)".into(),
+        );
+    }
+    if delete_data
+        && nexus_was_deployed
+        && nexus_needs_key_protection
+        && !rm
+            .releases
+            .iter()
+            .any(|(n, is_data)| *is_data && n == "ferrum-nexus")
+    {
+        match ex.list_pvcs_with_instance(tc) {
+            Ok(remaining) => {
+                if remaining
+                    .iter()
+                    .any(|(n, inst)| inst == "ferrum-nexus" || n.contains("ferrum-nexus"))
+                {
+                    nexus_pvc_survives = true;
+                }
+                if nexus_may_use_managed_pg
+                    && remaining
+                        .iter()
+                        .any(|(n, inst)| inst == "ferrum-postgres" || n.contains("ferrum-postgres"))
+                {
+                    postgres_pvc_survives = true;
+                }
+            }
+            Err(e) => {
+                a.act(
+                    name,
+                    "verify remaining Nexus PersistentVolumeClaims".into(),
+                    Err(e),
+                );
+                nexus_pvc_survives = true;
+            }
+        }
+    }
     let has_postgres_data = rm
         .releases
         .iter()
@@ -5154,6 +5221,12 @@ fn destroy_kubernetes_locked(
     }
     let mut objects: Vec<(&str, String)> =
         rm.secrets.iter().map(|n| ("secret", n.clone())).collect();
+    if keep_nexus_creds
+        && owned_nexus_creds_secret
+        && !rm.secrets.iter().any(|s| s == "ferrum-nexus-credentials")
+    {
+        objects.push(("secret", "ferrum-nexus-credentials".to_string()));
+    }
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
