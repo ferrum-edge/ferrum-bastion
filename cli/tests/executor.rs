@@ -1976,6 +1976,49 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
 }
 
 #[test]
+fn a_run_resumes_only_under_its_own_command_and_targets() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        2,
+        "fatal: gw-1 unhealthy",
+    );
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_ne!(code, 0, "{out}{err}");
+    let hint = out
+        .lines()
+        .find(|l| l.starts_with("resume with: "))
+        .unwrap_or_else(|| panic!("{out}{err}"));
+    assert!(hint.contains(" --target dc1 --resume "), "{hint}");
+    let run_id = hint.rsplit(' ').next().unwrap().to_string();
+    let resume = |rest: &[&str]| {
+        let mut args = rest.to_vec();
+        args.extend(["--resume", run_id.as_str()]);
+        f.json(&FakeRunner::new(), &args)
+    };
+    // Another command: its steps were never planned by this run.
+    let (code, doc) = resume(&["apply", "--env", "staging", "--target", "dc1", "--yes"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5012"), "{doc:#}");
+    assert!(text.contains("is a deploy run"), "{doc:#}");
+    // Another target selection (here: every target): refused too.
+    let (code, doc) = resume(&["deploy", "--env", "staging"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5012"), "{doc:#}");
+    assert!(text.contains("[dc1]"), "{doc:#}");
+    let (code, doc) = resume(&["deploy", "--env", "staging", "--target", "dc2"]);
+    assert_eq!(code, 2, "{doc:#}");
+    // The same command and targets resume the run.
+    let (code, doc) = resume(&["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["runId"], run_id.as_str());
+}
+
+#[test]
 fn vm_deploy_passes_secrets_through_the_environment_only() {
     let f = Fixture::new("vm-gateway");
     // Point the secret refs at files instead of the operator's environment.

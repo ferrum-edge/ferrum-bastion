@@ -59,8 +59,9 @@ commands are not advertised; running them is a usage error (exit 2).
 
 Global behaviour: `--non-interactive` (implied by `CI=true` or no TTY), `-o json` (one JSON object per
 command), exit codes 0–6 (and 130 after a second interrupt), per-command timeouts, bounded target
-concurrency (`--max-parallel`), deployment history and resumable runs (`--resume <run-id>`), and
-redaction of secret values in all captured tool output.
+concurrency (`--max-parallel`), deployment history and resumable runs (`--resume <run-id>`, bound
+to the run's lock, command and targets), and redaction of secret values in all captured tool
+output.
 
 ## Targets and infrastructure providers
 

@@ -53,8 +53,8 @@ Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (n
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
 `--force-unlock` (take over a Kubernetes Lease of a dead run; `destroy` has no such flag and never
 takes over a live Lease), `--resume <run-id>` (skip the
-succeeded steps of a failed run with the same lock; infrastructure is planned and gated again
-unless its apply succeeded), `--allow-load-test`,
+succeeded steps of a failed run with the same lock, command and target selection, BST-5012;
+infrastructure is planned and gated again unless its apply succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
 apply a saved plan that destroys or replaces resources, or whose summary cannot be read; BST-5105).
@@ -146,7 +146,7 @@ With `-o json` every command prints exactly one JSON object to stdout with
 | `LockResult` | lock |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
 | `Plan` | plan |
-| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
 | `StatusReport` | status |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
 | `DiffReport` | diff |
