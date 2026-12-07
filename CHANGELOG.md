@@ -119,9 +119,65 @@ All notable changes to this project are documented here. The format follows
   generated kustomize base joins the vendored chart in `skip-path`; the entropy-only CKV_SECRET_6
   is off (it flagged Secret names; gitleaks scans values). The `ferrum-foundry` and `ferrum-nexus`
   charts do not render with their default values, so checkov does not scan them.
+- Kubernetes data-plane pods no longer mount the control plane's gRPC server Secret (and its private
+  key) with `grpcTls.mode` cert-manager or existing: the new `grpcTls.caKubernetesSecret` names a
+  CA-only Secret (BST-3077, BST-3078; render BST-4112). `existing` without `kubernetesSecret` on a
+  Kubernetes control plane no longer renders plaintext gRPC.
+- Foundry OIDC on Kubernetes renders values the bridge chart accepts (`oauth2Proxy.role`,
+  `namespaces`); new `foundry.oidc.role`, `roleClaim` and `namespacesClaim`. Validation checks the
+  callback URL and `emailDomains` (BST-3086) and the oauth2-proxy cookie secret length (BST-3087,
+  BST-6112); generated cookie secrets default to 32 characters. A cookie secret generated earlier
+  at 48 characters fails deploy with BST-6112: delete its `generated.env` line and the
+  `ferrum-foundry-oauth2-proxy` Secret to regenerate it.
+- The `ferrum-nexus` chart's `bootstrap-token` Secret reference is optional, as upstream treats
+  `NEXUS_BOOTSTRAP_TOKEN`.
+- An omitted `externalSecret.storeKind` / `issuerRef.kind` renders as `ClusterSecretStore` /
+  `ClusterIssuer`, the schema defaults (was `SecretStore` / `Issuer`).
+- `validate` reports `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104) instead of
+  leaving it to `render`.
+- `--resume` plans and gates infrastructure again before applying, and every run uses its own plan
+  file (`bastion-<run-id>.tfplan`), so a resumed run never applies a plan that was not gated.
+  Resuming a provision whose apply had failed now reaches apply.
+- `promotesFrom` needs every target of the source environment to have a successful deployment
+  recorded under the current lock digest; a `--target` subset is no longer promotion evidence
+  (BST-5103 lists the missing targets).
+- With `vm.inventoryFile`, generated group variables are written to `playbooks/group_vars/`, where
+  Ansible finds them.
+- Targets running in the same wave no longer share an Anvil runtime directory or collide on
+  atomic-write temporary files.
+- Compose renders `products.edge.backendAllowIps` and `products.nexus.allowPrivateUpstreams`
+  (`FERRUM_EDGE_BACKEND_ALLOW_IPS`, `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` in `bastion.env`), and
+  BST-3009/BST-3012 cover Compose (where an unset `allowPrivateUpstreams` keeps the bundle's
+  default, `true`).
+- Argo CD staging and production use separate destinations; a static check
+  (`check-gitops-destinations.py`, run by `tests/e2e/kubernetes/static.sh`) rejects a destination
+  shared by two environments.
+- The cloud-qualification endpoint probe parsed its endpoints with invalid Python; the parsing is
+  now in helpers with offline tests (`tests/unit/qualification_helpers.sh`, `make test-unit`).
+- Cloud-qualification teardown takes a fresh AWS OIDC session within a computed job timeout, so slow
+  deletes cannot outlive the deploy session.
+- The CI lint job installs a pinned, checksum-verified actionlint (`make lint` requires it under
+  `STRICT=1`).
+- `docs/STATUS.md` describes the GitForgeOps bootstrap script (dry run by default; `--execute` never
+  run); the GitForgeOps README points the drift-check key at `spec.secrets.edgeAdminJwtViewer`.
 
 ### Security
 
+- `infrastructure.backend.config` accepts only the documented non-secret parameters of each backend
+  type: credential keys (BST-3023) and unknown keys (BST-3024) are refused before `backend.tf` is
+  written. Authenticate state backends natively.
+- Infrastructure destroy reads the saved destroy plan and applies it only when the state belongs to
+  this stack and environment (BST-5204), refusing a state whose owner cannot be established
+  (BST-5205). Two targets may not share a remote state (BST-3025).
+- Azure provisioning with `ARM_USE_OIDC` (or a backend's `use_oidc`) passes the GitHub Actions OIDC
+  request variables to OpenTofu only; the token is redacted and never printed or put in argv.
+- Ansible `site.yml` refuses a host without an ownership record that already holds a Ferrum
+  installation (files, a running service, a Foundry or Nexus container) unless
+  `-e bastion_adopt_host=true`; data kept by this stack's own `remove.yml` is marked and taken back.
+- Destroying an Azure PostgreSQL server refuses while its deletion lock exists
+  (`prevent_destroy`); the two-step removal is documented.
+- Environment overrides may not set `products.nexus.image`: the lockfile pins one Nexus image per
+  stack (BST-3026).
 - CLI `destroy` refuses a target with managed infrastructure unless `--delete-data` is given (BST-5203,
   before any confirmation or removal): `tofu destroy` removes the whole blueprint, including a database
   and disks it holds, and has no data-keeping variant. Previously the blueprint was destroyed without
