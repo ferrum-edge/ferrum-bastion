@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Integration test for integrations/migration/onboard.sh on the bundled upstream examples
+# (ferrum-migration v1.0.1 tests/fixtures; examples/README.md lists them as the examples).
+#
+#   tests/integration/migration/run.sh --migration-checkout <ferrum-migration checkout at v1.0.1>
+#
+# Requires: docker, curl, openssl, ferrum-migrate 1.0.1 on PATH (or FERRUM_MIGRATE), the Edge image of
+# catalog/products/edge.yaml. Optional: ANVIL_BIN (Anvil 1.0.0 CLI) for the Anvil acceptance case;
+# PYTHON_JSONSCHEMA (a Python with jsonschema + PyYAML) for the stack-schema check; PYTHON_YAML (PyYAML)
+# for reading the catalog (defaults to PYTHON_JSONSCHEMA, then python3).
+#
+# Cases (real containers, everything bound to 127.0.0.1, all removed on exit):
+#   A  NGINX example, steps 1-8, direct-container path, backends simulated at the addresses the example
+#      names (10.0.0.11/12:8080, uploads.internal:9000) on a throwaway Docker network -> expect exit 0
+#   B  NGINX example, same, but backends unreachable -> expect exit 7 (acceptance fails honestly)
+#   C  Kong example (contains refused routes) without --accept-review-required -> expect exit 4, no deploy
+#   D  v1.0.1 env-precedence evidence: validate WITHOUT ferrum.env runs in database mode (fails), and the
+#      evaluation container of case A logs the plaintext listener as disabled
+#   E  generated ferrum-stack.yaml validates against schemas/ferrum-stack.v1alpha1.schema.json
+#   F  the source files are unchanged (sha256)
+#   G  (ANVIL_BIN set) case A with --acceptance anvil
+#   H  Kong example WITH --accept-review-required, plaintext listener, host-based route, refused route;
+#      backends simulated by Docker network aliases -> expect exit 0, refused placeholder answers 503
+#   I  hand-off to GitForgeOps: `gitforgeops import --from-file` of case A's resources.yaml into a scratch
+#      resource tree, then `gitforgeops validate` on it (pinned GitForgeOps v1.0.1 image, --network none)
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../../.." && pwd)"
+readonly here repo
+onboard="$repo/integrations/migration/onboard.sh"
+# Pinned fixtures: ferrum-migration v1.0.1 (commit 77d5f430e4c46913db709c200ed7e820552c95e2).
+readonly NGINX_FIXTURE_SHA="0c583df0806b1bdc9785d9a3c3d3122a7298a7df78871440116c623d5d03faa8"
+# Stub backend image (digest-pinned): python:3.13-alpine.
+readonly STUB_IMAGE="python:3.13-alpine@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8"
+readonly NET="bastion-mig-it-backends"
+
+checkout=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --migration-checkout) checkout="$2"; shift 2 ;;
+    *) echo "usage: run.sh --migration-checkout DIR" >&2; exit 2 ;;
+  esac
+done
+[ -d "$checkout/tests/fixtures/nginx" ] || { echo "run.sh: --migration-checkout must be a ferrum-migration v1.0.1 checkout" >&2; exit 2; }
+
+work="$here/.work/run"     # under the repository: Docker Desktop does not share every temp directory
+rm -rf "$work"; mkdir -p "$work"
+results="$work/results.txt"
+: >"$results"
+failures=0
+note() { printf '%s\n' "$*" | tee -a "$results"; }
+expect_true() {  # expect_true <case> <text> <command...>
+  local c="$1" t="$2"; shift 2
+  if "$@"; then note "PASS $c: $t"; else note "FAIL $c: $t"; failures=$((failures + 1)); fi
+}
+check() {  # check <case> <expected> <actual> <text>
+  if [ "$2" = "$3" ]; then note "PASS $1: $4 (expected $2, got $3)"; else note "FAIL $1: $4 (expected $2, got $3)"; failures=$((failures + 1)); fi
+}
+
+shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+
+cleanup() {
+  for n in it-a it-b it-g it-h; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
+  docker rm -f bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
+    bastion-mig-it-kong9000 >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+nginx_src="$checkout/tests/fixtures/nginx/nginx.conf"
+kong_src="$checkout/tests/fixtures/kong/kong.yaml"
+# Copy the fixtures so the checkout is never touched; the copies are the "source configuration".
+cp "$nginx_src" "$work/nginx.conf"; cp "$kong_src" "$work/kong.yaml"
+check fixture "$NGINX_FIXTURE_SHA" "$(shasum256 "$work/nginx.conf")" "NGINX fixture is the pinned v1.0.1 file"
+nginx_sha="$(shasum256 "$work/nginx.conf")"; kong_sha="$(shasum256 "$work/kong.yaml")"
+
+note "ferrum-migrate: $("${FERRUM_MIGRATE:-ferrum-migrate}" --version)"
+note "docker: $(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')"
+
+# A Python with PyYAML (ferrum-migrate's own interpreter has it) for reading catalog files.
+PYTHON_YAML="${PYTHON_YAML:-${PYTHON_JSONSCHEMA:-python3}}"
+"$PYTHON_YAML" -I -c 'import yaml' || { echo "run.sh: set PYTHON_YAML to a Python with PyYAML" >&2; exit 2; }
+
+# --- simulated backends at the addresses the NGINX example names -----------------------------------
+docker network create --driver bridge --subnet 10.0.0.0/24 --label com.ferrumedge.bastion.purpose=integration-test "$NET" >/dev/null
+stub() {  # stub <name> <ip-or-empty> <aliases (space separated) or empty> <port>
+  local args=(--network "$NET") a
+  [ -n "$2" ] && args+=(--ip "$2")
+  for a in $3; do args+=(--network-alias "$a"); done
+  docker run -d --name "$1" "${args[@]}" --read-only --cap-drop ALL --security-opt no-new-privileges --user 65532:65532 \
+    -e "NAME=$1" -e "PORT=$4" "$STUB_IMAGE" python -I -c '
+import http.server, json, os
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"backend": os.environ["NAME"], "path": self.path}).encode()
+        self.send_response(200); self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), H).serve_forever()' >/dev/null
+}
+stub bastion-mig-it-app1 10.0.0.11 "" 8080
+stub bastion-mig-it-app2 10.0.0.12 "" 8080
+stub bastion-mig-it-uploads "" uploads.internal 9000
+# Kong example backends (tests/fixtures/kong/kong.yaml): orders/catalog on 8080, legacy on 9000.
+stub bastion-mig-it-kong8080 "" "orders.internal catalog-a.internal catalog-b.internal" 8080
+stub bastion-mig-it-kong9000 "" legacy.internal 9000
+
+run_case() {  # run_case <name> <log> <args...>; prints exit code
+  local n="$1" logf="$2"; shift 2
+  set +e
+  "$onboard" --name "$n" --workdir "$work/$n" "$@" >"$logf" 2>&1
+  local rc=$?
+  set -e
+  echo "$rc"
+}
+
+# --- case A ------------------------------------------------------------------------------------------
+rc="$(run_case it-a "$work/case-a.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+  --acceptance curl --eval-network "$NET" --http-port 18180 --https-port 18543)"
+check A 0 "$rc" "NGINX example: steps 1-8, direct container, curl acceptance with simulated backends"
+for f in 01-inspect/check-report.json 02-convert/migration-report.json 02-convert/migration-report.md \
+         02-convert/resources.yaml 02-convert/ferrum.conf 03-config/ferrum.env 04-validate/validate.log \
+         05-evaluation/ferrum-stack.yaml 06-acceptance/results.tsv cutover-plan.md rollback.md onboarding-summary.md; do
+  expect_true A "wrote $f" test -s "$work/it-a/$f"
+done
+expect_true A "cutover plan has human approval gates" grep -q 'REQUIRES HUMAN APPROVAL' "$work/it-a/cutover-plan.md"
+# Evaluation container still running at this point (no --teardown-after): published ports are loopback only.
+ports="$(docker port it-a-mig-eval-edge 2>/dev/null | tr '\n' ' ')"
+note "INFO A: published ports: $ports"
+case "$ports" in *0.0.0.0*|*::*) note "FAIL A: a port is published beyond loopback"; failures=$((failures + 1)) ;; *) note "PASS A: loopback-only publishing" ;; esac
+docker logs it-a-mig-eval-edge >"$work/it-a/05-evaluation/edge.log" 2>&1 || true
+
+# --- case D ------------------------------------------------------------------------------------------
+expect_true D "evaluation Edge logs the plaintext listener as disabled (FERRUM_PROXY_HTTP_PORT=0 from ferrum.conf held)" \
+  grep -q 'plaintext HTTP proxy listener disabled' "$work/it-a/05-evaluation/edge.log"
+image="$(docker inspect -f '{{.Config.Image}}' it-a-mig-eval-edge)"
+note "INFO: Edge image used: $image"
+set +e
+docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
+  -v "$work/it-a/02-convert/resources.yaml:/cfg/resources.yaml:ro" -v "$work/it-a/02-convert/ferrum.conf:/cfg/ferrum.conf:ro" \
+  -v "$work/it-a/03-config/tls/eval.crt:/etc/nginx/tls/example.crt:ro" -v "$work/it-a/03-config/tls/eval.key:/etc/nginx/tls/example.key:ro" \
+  "$image" validate --settings /cfg/ferrum.conf --spec /cfg/resources.yaml >"$work/case-d-no-env.log" 2>&1
+d_rc=$?
+set -e
+check D 1 "$d_rc" "validate WITHOUT ferrum.env fails (image env FERRUM_MODE=database overrides ferrum.conf)"
+expect_true D "the failure is the database-mode requirement" grep -q 'required in database/cp/dp mode' "$work/case-d-no-env.log"
+note "INFO D: $(grep -o '"message":"[^"]*"' "$work/case-d-no-env.log" | head -n1)"
+"$onboard" --teardown --name it-a --workdir "$work/it-a" >/dev/null 2>&1 || true
+
+# --- case B ------------------------------------------------------------------------------------------
+rc="$(run_case it-b "$work/case-b.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+  --acceptance curl --http-port 18181 --https-port 18544 --teardown-after)"
+check B 7 "$rc" "NGINX example with unreachable backends: acceptance fails (exit 7)"
+note "INFO B: $(grep -c 'FAIL' "$work/it-b/06-acceptance/results.tsv" || true) FAIL rows; X-Gateway-Error tokens: $(cut -f8 "$work/it-b/06-acceptance/results.tsv" | grep -v -e '^-$' -e x-gateway-error | sort -u | tr '\n' ' ')"
+
+# --- case C ------------------------------------------------------------------------------------------
+rc="$(run_case it-c "$work/case-c.log" --from kong --input "$work/kong.yaml")"
+check C 4 "$rc" "Kong example (refused route) stops at review required without --accept-review-required"
+expect_true C "nothing validated or deployed after exit 4" test ! -d "$work/it-c/04-validate"
+
+# --- case E ------------------------------------------------------------------------------------------
+if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
+  set +e
+  "$PYTHON_JSONSCHEMA" -I -c '
+import json, sys, yaml, jsonschema
+schema = json.load(open(sys.argv[1])); doc = yaml.safe_load(open(sys.argv[2]))
+jsonschema.Draft202012Validator(schema).validate(doc); print("valid")' \
+    "$repo/schemas/ferrum-stack.v1alpha1.schema.json" "$work/it-a/05-evaluation/ferrum-stack.yaml" >"$work/case-e.log" 2>&1
+  e_rc=$?
+  set -e
+  check E 0 "$e_rc" "ferrum-stack.yaml validates against schemas/ferrum-stack.v1alpha1.schema.json"
+else
+  note "SKIP E: set PYTHON_JSONSCHEMA to a Python with jsonschema and PyYAML"
+fi
+
+# --- case F ------------------------------------------------------------------------------------------
+check F "$nginx_sha" "$(shasum256 "$work/nginx.conf")" "NGINX source unchanged"
+check F "$kong_sha" "$(shasum256 "$work/kong.yaml")" "Kong source unchanged"
+
+# --- case G ------------------------------------------------------------------------------------------
+if [ -n "${ANVIL_BIN:-}" ]; then
+  rc="$(run_case it-g "$work/case-g.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+    --acceptance anvil --eval-network "$NET" --http-port 18182 --https-port 18545 --teardown-after)"
+  check G 0 "$rc" "NGINX example with Anvil acceptance (run-acceptance.sh, BASTION_ANVIL_OPENAPI)"
+else
+  note "SKIP G: ANVIL_BIN not set"
+fi
+
+# --- case H ------------------------------------------------------------------------------------------
+rc="$(run_case it-h "$work/case-h.log" --from kong --input "$work/kong.yaml" --accept-review-required \
+  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18183 --https-port 18546 --teardown-after)"
+check H 0 "$rc" "Kong example with --accept-review-required: plaintext listener, Host-based and refused routes"
+expect_true H "refused placeholder kong-legacy-admin-refused answered 503" \
+  grep -q "^kong-legacy-admin-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-h/06-acceptance/results.tsv"
+expect_true H "summary records review-required output accepted for evaluation only" \
+  grep -q 'for evaluation only' "$work/it-h/onboarding-summary.md"
+if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
+  set +e
+  "$PYTHON_JSONSCHEMA" -I -c '
+import json, sys, yaml, jsonschema
+jsonschema.Draft202012Validator(json.load(open(sys.argv[1]))).validate(yaml.safe_load(open(sys.argv[2])))' \
+    "$repo/schemas/ferrum-stack.v1alpha1.schema.json" "$work/it-h/05-evaluation/ferrum-stack.yaml" >"$work/case-h-schema.log" 2>&1
+  h_rc=$?
+  set -e
+  check H 0 "$h_rc" "Kong evaluation ferrum-stack.yaml validates against the stack schema"
+fi
+expect_true H "Kong settings are expressible by ferrum-stack.yaml (ferrum-bastion path eligible)" \
+  grep -qx yes "$work/it-h/05-evaluation/expressible.txt"
+
+# --- case I ------------------------------------------------------------------------------------------
+gfo_image="$("$PYTHON_YAML" -I -c '
+import sys, yaml
+d = yaml.safe_load(open(sys.argv[1]))
+v = [x for x in d["spec"]["versions"] if x["version"] == "1.0.1"][0]
+i = [x for x in v["images"] if x["variant"] == "default"][0]
+print(i["repositories"][0] + "@" + i["digest"])' "$repo/catalog/products/gitforgeops.yaml")"
+mkdir -p "$work/gfo/repo/resources"
+cp "$work/it-a/02-convert/resources.yaml" "$work/gfo/resources.yaml"
+chmod 0644 "$work/gfo/resources.yaml"
+gfo() { docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$work/gfo:/work" -w "$1" "$gfo_image" "${@:2}"; }
+set +e
+# response_transformer rules[].key holds header names (strict-transport-security), reviewed: not credentials.
+gfo /work import --from-file /work/resources.yaml --output-dir /work/tree \
+  --allow-plaintext-plugin-config response_transformer >"$work/case-i-import.log" 2>&1
+i_rc=$?
+set -e
+check I 0 "$i_rc" "gitforgeops import --from-file turns the migrated resources.yaml into a resource tree"
+note "INFO I: $(grep '^Imported:' "$work/case-i-import.log" || true)"
+if [ "$i_rc" = 0 ]; then
+  cp -R "$work/gfo/tree/ferrum" "$work/gfo/repo/resources/ferrum"
+  set +e
+  gfo /work/repo validate >"$work/case-i-validate.log" 2>&1
+  i_rc=$?
+  set -e
+  check I 0 "$i_rc" "gitforgeops validate accepts the imported tree"
+fi
+
+note "failures: $failures"
+[ "$failures" -eq 0 ]

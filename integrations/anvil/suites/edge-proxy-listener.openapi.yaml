@@ -1,0 +1,45 @@
+# Ferrum Bastion default gateway acceptance suite (proxy listener).
+#
+# Imported by integrations/anvil/run-acceptance.sh with
+#   anvil import-spec --new-workspace --file <this file>
+# then the environment variable `baseUrl` is replaced with the --base-url given to the script
+# (`anvil env set <workspace> baseUrl <url>`). Anvil turns each OpenAPI server into an environment
+# holding `baseUrl` and writes every request URL as `{{baseUrl}}<path>`
+# (ferrum-anvil@anvil-v1.0.0 docs/import.md:815-817; crates/anvil-import/src/openapi/mod.rs:362-436,1193-1203).
+#
+# What this suite can honestly check against an arbitrary Ferrum Edge gateway:
+#   Bastion never creates gateway routes (ADR-0005), so it cannot know a path that is routed.
+#   The single request below targets a path that is very unlikely to be routed. Ferrum Edge answers
+#   an unrouted path with HTTP 404 (observed with ferrumedge/ferrum-edge v1.0.1), which Anvil counts as an
+#   "application" failure (HTTP >= 400; docs/runner.md:117-118). run-acceptance.sh therefore runs this
+#   suite with `--fail-on transport`: the step passes when the proxy listener accepted the connection
+#   (and, for https, completed a TLS handshake the client trusts) and returned a complete HTTP response
+#   of any status. It does NOT prove that any customer route works, and it cannot assert the status code:
+#   OpenAPI import generates no assertions (only the MCP importer does: crates/anvil-import/src/mcp.rs),
+#   and the CLI has no command that adds assertions.
+#
+# Route-level acceptance needs a suite that names real routes: set BASTION_ANVIL_OPENAPI (see README.md).
+# The server URL below is a placeholder; it is always replaced before anything is sent.
+openapi: 3.0.3
+info:
+  title: Ferrum Edge proxy listener acceptance
+  version: 1.0.0
+  description: >-
+    Proves that the Ferrum Edge proxy listener at the given base URL accepts a connection and answers
+    with a complete HTTP response. Generated requests carry no credentials and no body.
+servers:
+  - url: http://127.0.0.1:8000
+    description: gateway
+paths:
+  /ferrum-bastion-acceptance-probe:
+    get:
+      operationId: proxyListenerAnswers
+      summary: Proxy listener answers
+      description: >-
+        GET of a path no customer route is expected to use. Ferrum Edge answers an unrouted path with 404;
+        any complete HTTP response passes when run with --fail-on transport.
+      responses:
+        "404":
+          description: No route matched (Ferrum Edge default for an unrouted path).
+        default:
+          description: Any other complete response (a customer catch-all route may answer).

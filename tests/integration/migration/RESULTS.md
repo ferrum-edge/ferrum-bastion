@@ -1,0 +1,100 @@
+# Migration onboarding integration test: results
+
+Real run of [`run.sh`](run.sh) against [`integrations/migration/onboard.sh`](../../../integrations/migration/onboard.sh).
+Everything below is copied from `.work/run/results.txt` and the per-case outputs of that run. Nothing is
+estimated.
+
+## Environment
+
+| | |
+|---|---|
+| Date | 2026-12-06 (local), run started 2026-12-07T00:13Z |
+| Host | macOS on Apple silicon; Docker 29.5.2, linux/arm64 |
+| ferrum-migrate | `ferrum-migration 1.0.1 (Ferrum Edge reference a2974b9f1594)`, fixtures from the v1.0.1 checkout (commit `77d5f430e4c46913db709c200ed7e820552c95e2`) |
+| Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631` (catalog, Edge 1.0.1) |
+| GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6` (catalog, 1.0.1) |
+| Anvil | 1.0.0 `anvil-cli-1.0.0-aarch64-apple-darwin`, SHA256 checked against the release `SHA256SUMS` (see tests/integration/anvil/RESULTS.md) |
+| Stub backends | `python:3.13-alpine@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8` on network `bastion-mig-it-backends` (10.0.0.0/24), standing in for the backends the fixtures name |
+
+## Command
+
+```bash
+S=<scratch dir with the tool environments>
+PATH="$S/venv-migration/bin:$PATH" \
+PYTHON_YAML="$S/venv-migration/bin/python" PYTHON_JSONSCHEMA="$S/venv-tools/bin/python" \
+ANVIL_BIN="$S/anvil/x/anvil-cli-1.0.0-aarch64-apple-darwin/anvil" \
+  tests/integration/migration/run.sh --migration-checkout "$S/rel/ferrum-migration"
+```
+
+Result: **exit 0, 33 PASS, `failures: 0`**, about 26 s. The trap removed every container and network it
+created (checked with `docker ps -a` and `docker network ls` afterwards). The suite was re-run at
+2026-12-07T00:29Z, after the cutover-plan wording about the GitForgeOps hand-off changed, with identical
+results.
+
+## Cases
+
+| Case | What | Result |
+|---|---|---|
+| A | NGINX example, steps 1-8, container deploy, curl acceptance against stub backends (`--eval-network`) | exit 0; every step output written; cutover plan has the approval gates; only `443/tcp -> 127.0.0.1:18543` published |
+| B | Same input, no backends reachable | exit 7, as expected; 2 FAIL rows with `X-Gateway-Error: connection_failure` |
+| C | Kong example without `--accept-review-required` | exit 4, as expected; nothing validated or deployed |
+| D | Edge image environment-precedence issue | without `ferrum.env`, validate exit 1: `Settings validation failed: FERRUM_ADMIN_JWT_SECRET is required in database/cp/dp mode`; with it, Edge logs `FERRUM_PROXY_HTTP_PORT=0 — plaintext HTTP proxy listener disabled` |
+| E | Generated `ferrum-stack.yaml` against `schemas/ferrum-stack.v1alpha1.schema.json` | valid |
+| F | Source files unchanged (sha256 before = after) | NGINX `0c583df0…faa8`, Kong `d2845ac9…5f6f`: unchanged |
+| G | NGINX example with Anvil acceptance (`run-acceptance.sh`, generated OpenAPI suite) | exit 0; `summary.json` `exitCode: 0`, suite `custom`, `proxyFailOn: transport`; 9/9 routes non-5xx |
+| H | Kong example with `--accept-review-required` (plaintext listener, Host routing, refused route) | exit 0; refused placeholder `kong-legacy-admin-refused` answered 503; stack schema-valid; settings expressible by `ferrum-stack.yaml` |
+| I | Hand-off: `gitforgeops import --from-file` of case A's `resources.yaml`, then `gitforgeops validate` | `Imported: 9 proxies, 0 consumers, 1 upstreams, 13 plugin_configs`; validate exit 0, `Validation passed.` |
+
+### Case A: route probes (`06-acceptance/results.tsv`)
+
+| Route | Status | Probe | Expect | Result | HTTP |
+|---|---|---|---|---|---|
+| nginx-example-com-api | migrated | `/api/` | non-5xx | PASS | 200 |
+| nginx-example-com-internal | migrated | `/internal/` | non-5xx | PASS | 200 |
+| nginx-example-com-healthz | terminated | `/healthz` | non-5xx | PASS | 200 |
+| nginx-example-com-uploads | migrated | `/uploads/` | non-5xx | PASS | 200 |
+| nginx-example-com-private | terminated | `/private/` | non-5xx | PASS | 403 |
+| nginx-example-com-{api,internal,uploads,private}-bare | exact guards | `/api` … | non-5xx | PASS | 404 |
+
+`/internal/` answers 200 here because the probe enters from the evaluation network (10.0.0.0/24), which the
+source's `allow 10.0.0.0/8; deny all;` admits. In case B, where the probe enters from Docker's default network, it answers 403.
+
+### Case B: unreachable backends
+
+| Route | Result | HTTP | X-Gateway-Error |
+|---|---|---|---|
+| nginx-example-com-api | FAIL | 504 | `connection_failure` |
+| nginx-example-com-uploads | FAIL | 502 | `connection_failure` |
+| other 7 routes (no backend call, or access-denied) | PASS | 200/403/404 | - |
+
+### Case H: Kong with review accepted
+
+| Route | Status | Probe | Expect | Result | HTTP |
+|---|---|---|---|---|---|
+| kong-orders-api | migrated | `/orders/` | non-5xx | PASS | 401 (key-auth; credentials withheld by design) |
+| kong-catalog-public | migrated | `shop.example.com/catalog/` | non-5xx | PASS | 200 |
+| kong-legacy-admin-refused | refused | `/admin/` | 503 | PASS | 503 |
+| kong-legacy-root | migrated | `/` | non-5xx | PASS | 200 |
+| kong-catalog-public-bare | exact guard | `shop.example.com/catalog` | non-5xx | PASS | 404 |
+
+The conversion summary for H recorded 3 error caveats (`kong-basicauth-credentials`,
+`prefix-string-siblings`, `route-refused`). The onboarding summary records that review-required output was
+accepted for evaluation only.
+
+### Case I notes
+
+- Import needed `--allow-plaintext-plugin-config response_transformer`. The three values it lists are
+  `rules[].key` header names (`strict-transport-security`), reviewed as not credentials.
+- `gitforgeops validate` printed `Validation passed.`, then said it had withheld the validator's diagnostic
+  stream (its redaction guard). The exit code was 0.
+- Upstream documents `import --from-file` for gateway backup files, not for ferrum-migration output. This
+  case shows that it works on the example. It is not a supported-pairing claim.
+
+## Not tested
+
+- **`--deploy-via bastion`**: the `ferrum-bastion` CLI is not available (`cli/src/main.rs` is a stub), so
+  `lock --update` / `deploy --env evaluation` never ran. Both evaluations used the container path
+  (`05-evaluation/deploy-path.txt`: `ferrum-bastion is not on PATH.`).
+- Traefik, Envoy and Istio inputs were checked with `ferrum-migrate check` only (table in
+  docs/migration/README.md), not through steps 4-8.
+- Real (non-synthetic) source configurations, and backends other than the stubs.

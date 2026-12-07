@@ -1,0 +1,50 @@
+# Ferrum Bastion admin-listener health suite (optional; runs only when BASTION_ANVIL_ADMIN_URL is set).
+#
+# Ferrum Edge serves its probes on the ADMIN listener, not on the proxy listener the --base-url points at
+# (ferrum-edge@v1.0.1 docs/admin_api.md:19-20): GET /live is liveness (always 200 while the process runs)
+# and GET /health is readiness (200 when ready; 503 while starting, draining or, on a data plane, when
+# its configuration is stale). Both answer without credentials. The admin listener binds 127.0.0.1 by
+# default (FERRUM_ADMIN_BIND_ADDRESS), so this suite can only run where that address is reachable.
+#
+# run-acceptance.sh runs this suite with Anvil's default failure dimensions (transport, application,
+# assertions; docs/runner.md:112-125): a 503 from /health is an application failure (HTTP >= 400), so a
+# gateway that is not ready fails the run with exit code 1. No assertions are imported from OpenAPI.
+# The server URL below is a placeholder; run-acceptance.sh replaces `baseUrl` before anything is sent.
+openapi: 3.0.3
+info:
+  title: Ferrum Edge admin health acceptance
+  version: 1.0.0
+  description: Liveness and readiness of a Ferrum Edge instance through its unauthenticated admin probes.
+servers:
+  - url: http://127.0.0.1:9000
+    description: admin
+paths:
+  /live:
+    get:
+      operationId: edgeLiveness
+      summary: Edge liveness
+      responses:
+        "200":
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, example: ok}
+  /health:
+    get:
+      operationId: edgeReadiness
+      summary: Edge readiness
+      responses:
+        "200":
+          description: Ready to serve.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, example: ok}
+                  ready: {type: boolean, example: true}
+        "503":
+          description: Starting, draining, unavailable or (data plane) configuration stale.
