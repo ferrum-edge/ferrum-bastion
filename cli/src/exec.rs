@@ -2980,13 +2980,20 @@ pub fn parse_lease(text: &str) -> Option<LeaseState> {
 const OWNER_KEYS: [&str; 3] = ["managed-by", "bastion-stack", "bastion-environment"];
 
 /// Establish, from a saved destroy plan (`tofu show -json <plan>`), that the selected state
-/// belongs to this stack and environment before anything is destroyed. The identity comes from
+/// belongs to this stack, environment and target before anything is destroyed (`target` is
+/// [`crate::render::infra::target_label`] of the target's name: another target's state, selected
+/// by a backend edited to point at it, is refused too). The identity comes from
 /// the blueprint's ownership output in the state (`prior_state`), or, when the state has no such
 /// output (an apply that failed early), from the ownership tags of the resources the plan
 /// deletes. Any resource or output naming another stack or environment, or a state whose owner
 /// cannot be established, refuses the destroy. A plan that deletes nothing passes (the caller
 /// judges that against the history). Returns how many resources the plan deletes.
-pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Result<usize> {
+pub fn check_destroy_plan_owner(
+    plan_json: &str,
+    stack: &str,
+    env: &str,
+    target: &str,
+) -> Result<usize> {
     let refuse = |code: &str, why: String| {
         Err(
             BastionError::policy(code, format!("{why}; nothing was destroyed")).with_hint(
@@ -3009,6 +3016,7 @@ pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Resu
         ("managed-by", "ferrum-bastion"),
         ("bastion-stack", stack),
         ("bastion-environment", env),
+        ("bastion-target", target),
     ];
     // A map of tags/labels: Some(true) when it names this stack environment, Some(false) when it
     // names another one, None when it carries no ownership key at all.
@@ -3056,7 +3064,7 @@ pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Resu
                         return refuse(
                             "BST-5204",
                             format!(
-                                "the destroy plan deletes {address}, whose ownership tags do not name {stack}/{env}"
+                                "the destroy plan deletes {address}, whose ownership tags do not name {stack}/{env} target {target}"
                             ),
                         );
                     }
@@ -3074,14 +3082,14 @@ pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Resu
         Some(false) => refuse(
             "BST-5204",
             format!(
-                "the selected state belongs to another stack or environment: its ownership output does not name {stack}/{env}"
+                "the selected state belongs to another stack, environment or target: its ownership output does not name {stack}/{env} target {target}"
             ),
         ),
         None if matching > 0 => Ok(deleted.len()),
         None => refuse(
             "BST-5205",
             format!(
-                "the owner of the selected state cannot be established: it has no ownership output and none of the {} resource(s) the plan deletes carries ownership tags for {stack}/{env}",
+                "the owner of the selected state cannot be established: it has no ownership output and none of the {} resource(s) the plan deletes carries ownership tags for {stack}/{env} target {target}",
                 deleted.len()
             ),
         ),
@@ -3434,10 +3442,10 @@ mod tests {
 
     #[test]
     fn destroy_plans_must_name_this_stack_environment() {
-        let ours = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "team": "x"});
-        let theirs = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "production"});
+        let ours = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "bastion-target": "eu-west", "team": "x"});
+        let theirs = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "production", "bastion-target": "eu-west"});
         let untagged = deleted("aws_iam_role_policy_attachment.ssm", json!({"role": "r"}));
-        let check = |p: String| check_destroy_plan_owner(&p, "shop", "staging");
+        let check = |p: String| check_destroy_plan_owner(&p, "shop", "staging", "eu-west");
         // The blueprint's ownership output names this stack environment (AWS/GCP `labels`,
         // Azure `tags`).
         for key in ["labels", "tags"] {
@@ -3447,6 +3455,13 @@ mod tests {
             );
             assert!(check(p).is_ok(), "{key}");
         }
+        // Another target's state of the same stack environment.
+        let sibling = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "bastion-target": "us-east"});
+        let p = destroy_plan(
+            json!({"labels": {"sensitive": false, "value": sibling}}),
+            json!([deleted("aws_lb.this", json!({"tags_all": sibling}))]),
+        );
+        assert_eq!(check(p).unwrap_err().code, "BST-5204");
         // The production state selected by a staging stack (shared account, wrong key).
         let p = destroy_plan(
             json!({"labels": {"sensitive": false, "value": theirs}}),

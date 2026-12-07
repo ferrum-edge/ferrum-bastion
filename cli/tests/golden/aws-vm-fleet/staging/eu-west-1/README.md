@@ -13,7 +13,7 @@ the blueprint variables).
 
 Working directory `infrastructure/blueprints/aws-vm-fleet` (modules in `infrastructure/modules`). `bastion.auto.tfvars.json` holds the
 common variables plus `infrastructure.variables` verbatim, plus `edge_mode` and `resources_yaml` (the content of `products.edge.configFile`) from `products.edge`; `backend.tf` holds the declared state backend. Every resource is tagged
-`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.
+`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.
 
 ```sh
 tofu -chdir=infrastructure/blueprints/aws-vm-fleet init -input=false

@@ -131,6 +131,7 @@ maintenance window, then roll the fleet:
 |---|---|---|---|
 | `stack_name` | `string` | required | Bastion stack name (metadata.name), a DNS label. |
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
+| `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | GCP region. |
 | `labels` | `map(string)` | `{}` | Labels (sanitized to GCP rules); ownership labels are always added. |
 | `ferrum_edge_image` | `string` | `""` | Accepted for the common interface; unused by this database blueprint. |

@@ -101,7 +101,8 @@ run "vm_fleet_existing_network_file_mode" {
   }
 
   variables {
-    labels = { "managed-by" = "someone-else", team = "edge" }
+    labels      = { "managed-by" = "someone-else", "bastion-target" = "other", team = "edge" }
+    target_name = "eu-west-1"
   }
 
   assert {
@@ -114,9 +115,10 @@ run "vm_fleet_existing_network_file_mode" {
       output.labels["managed-by"] == "ferrum-bastion" &&
       output.labels["bastion-stack"] == "demo" &&
       output.labels["bastion-environment"] == "prod" &&
+      output.labels["bastion-target"] == "eu-west-1" &&
       output.labels["team"] == "edge"
     )
-    error_message = "ownership tags are enforced and caller labels kept"
+    error_message = "ownership tags (the target's included) are enforced and caller labels kept"
   }
 
   assert {

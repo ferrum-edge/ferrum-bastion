@@ -310,8 +310,9 @@ Common variables every blueprint accepts (and may ignore if irrelevant):
 |---|---|---|
 | `stack_name` | string | metadata.name |
 | `environment` | string | environment name |
+| `target_name` | string | the target's name as a cloud label (lowercase letters, digits, `-`; at most 63), tagged `bastion-target` |
 | `region` | string | target region / location |
-| `labels` | map(string) | merged tags/labels, always including `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` |
+| `labels` | map(string) | merged tags/labels, always including `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` |
 | `ferrum_edge_image` | string | digest-pinned image reference |
 | `ferrum_edge_version` | string | e.g. `1.0.1` |
 | `ferrum_edge_binary_sha256` | map(string) | arch -> sha256 (VM blueprints installing the binary) |
@@ -372,7 +373,7 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 |---|---|
 | Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` on objects Bastion creates and as Helm release labels (`helm upgrade --labels`) |
 | Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed` |
-| Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` |
+| Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` (the target name as a label) |
 | Hosts | `/etc/ferrum/bastion.json` records stack, environment and the lock digest |
 
 Ownership values: `managed` (created and may be destroyed by Bastion), `referenced` (used, never

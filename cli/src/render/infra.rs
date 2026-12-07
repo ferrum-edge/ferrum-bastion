@@ -28,6 +28,7 @@ pub fn run_plan_file(run_id: &str) -> String {
 pub const COMMON_VARIABLES: &[&str] = &[
     "stack_name",
     "environment",
+    "target_name",
     "region",
     "labels",
     "ferrum_edge_image",
@@ -274,11 +275,34 @@ pub fn local_state_path(infra: &Infrastructure) -> String {
         .to_string()
 }
 
+/// The target name as a cloud label value (`target_name`, tagged `bastion-target`): lowercase
+/// letters, digits and `-`, at most 63 characters, starting and ending alphanumeric. Target names
+/// also allow upper case, `.` and `_`, which GCP labels do not.
+pub fn target_label(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .map(|c| match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9') => c,
+            _ => '-',
+        })
+        .collect();
+    let mut label: String = mapped.trim_matches('-').chars().take(63).collect();
+    while label.ends_with('-') {
+        label.pop();
+    }
+    if label.is_empty() {
+        "target".into()
+    } else {
+        label
+    }
+}
+
 pub fn common_variables(ctx: &Context, t: &Target) -> Result<Map<String, Value>> {
     let eff = ctx.eff;
     let mut m = Map::new();
     m.insert("stack_name".into(), json!(eff.stack()));
     m.insert("environment".into(), json!(eff.env.name));
+    m.insert("target_name".into(), json!(target_label(&t.name)));
     if let Some(r) = &t.region {
         m.insert("region".into(), json!(r));
     }
@@ -435,7 +459,7 @@ pub fn render(
     }
     let tool = infra.tool();
     let section = format!(
-        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Every resource is tagged\n`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
+        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Every resource is tagged\n`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
         provider = infra.provider,
         edge = match edge_binding(ctx.eff, t) {
             Some(b) if b.resources => format!(
@@ -457,6 +481,19 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_labels_are_cloud_label_values() {
+        assert_eq!(target_label("eu-west-1"), "eu-west-1");
+        assert_eq!(target_label("EU.West_1"), "eu-west-1");
+        assert_eq!(target_label("-a-"), "a");
+        assert_eq!(target_label("..."), "target");
+        assert_eq!(target_label(&"x".repeat(100)).len(), 63);
+        assert_eq!(
+            target_label(&format!("{}.y", "x".repeat(62))),
+            "x".repeat(62)
+        );
+    }
 
     #[test]
     fn edge_variables_exist_in_the_blueprints() {

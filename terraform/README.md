@@ -36,9 +36,9 @@ Every blueprint accepts these common variables and may ignore the ones that do n
 
 | Variable | Meaning |
 |---|---|
-| `stack_name`, `environment` | Stack metadata |
+| `stack_name`, `environment`, `target_name` | Stack metadata; `target_name` is the target's name as a label, tagged `bastion-target` |
 | `region` | Region or location |
-| `labels` | Extra tags/labels. Each blueprint always sets `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and these cannot be overridden. |
+| `labels` | Extra tags/labels. Each blueprint always sets `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` and, with `target_name`, `bastion-target`, and these cannot be overridden. |
 | `ferrum_edge_image` | Digest-pinned image (container blueprints) |
 | `ferrum_edge_version`, `ferrum_edge_binary_sha256` | Release binary and checksum per architecture (VM blueprints) |
 | `enable_http3` | Open UDP on the HTTPS port end to end |

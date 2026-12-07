@@ -134,6 +134,7 @@ and the second fails until the first is done.
 |---|---|---|---|
 | `stack_name` | `string` | required | Bastion stack name (metadata.name), a DNS label. |
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
+| `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | Azure location. |
 | `labels` | `map(string)` | `{}` | Tags for every resource; ownership tags are always added. |
 | `ferrum_edge_image` | `string` | `""` | Accepted for the common interface; unused by this database blueprint. |

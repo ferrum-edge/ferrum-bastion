@@ -10,7 +10,7 @@ locals {
     "managed-by"          = "ferrum-bastion"
     "bastion-stack"       = var.stack_name
     "bastion-environment" = var.environment
-  })
+  }, var.target_name == null ? {} : { "bastion-target" = var.target_name })
 
   lb_subnet_ids = var.lb_internal ? module.network.private_subnet_ids : module.network.public_subnet_ids
 

@@ -236,8 +236,8 @@ All notable changes to this project are documented here. The format follows
   type: credential keys (BST-3023) and unknown keys (BST-3024) are refused before `backend.tf` is
   written. Authenticate state backends natively.
 - Infrastructure destroy reads the saved destroy plan and applies it only when the state belongs to
-  this stack and environment (BST-5204), refusing a state whose owner cannot be established
-  (BST-5205). Two targets may not share a remote state (BST-3025).
+  this stack, environment and target (BST-5204), refusing a state whose owner cannot be
+  established (BST-5205). Blueprints take `target_name` and tag every resource `bastion-target`. Two targets may not share a remote state (BST-3025).
 - Azure provisioning with `ARM_USE_OIDC` (or a backend's `use_oidc`) passes the GitHub Actions OIDC
   request variables to OpenTofu only; the token is redacted and never printed or put in argv.
 - Ansible `site.yml` refuses a host without an ownership record that already holds a Ferrum

@@ -8,7 +8,7 @@ locals {
     "managed-by"          = "ferrum-bastion"
     "bastion-stack"       = var.stack_name
     "bastion-environment" = var.environment
-  })
+  }, var.target_name == null ? {} : { "bastion-target" = var.target_name })
 }
 
 module "network" {

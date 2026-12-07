@@ -53,11 +53,12 @@ Follow the existing providers (`terraform/modules/aws/`, `terraform/blueprints/a
 - Blueprints call modules through relative paths (`../../modules/<provider>/...`). `render` copies
   the tree with the same layout, so keep the paths relative.
 - Every blueprint accepts the common variables of render contract section 5: `stack_name`,
-  `environment`, `region`, `labels`, `ferrum_edge_image`, `ferrum_edge_version`,
+  `environment`, `target_name`, `region`, `labels`, `ferrum_edge_image`, `ferrum_edge_version`,
   `ferrum_edge_binary_sha256`, `enable_http3`. It may ignore the ones that do not apply. The
   stack's `infrastructure.variables` may not set them (BST-3093).
 - Every resource a blueprint creates carries the labels `managed-by = ferrum-bastion`,
-  `bastion-stack` and `bastion-environment`, and the caller cannot override them.
+  `bastion-stack`, `bastion-environment` and `bastion-target` (from `target_name`), and the
+  caller cannot override them. Destroy requires all four on the state it removes.
 - Blueprints emit the outputs every existing blueprint has: `gateway_endpoints` (a list of
   `{name, address, port, protocol}`), `database_url_secret_ref` (a provider-native reference,
   never the value) and `ansible_inventory` (group to host list, for VM fleets). The CLI uses only
