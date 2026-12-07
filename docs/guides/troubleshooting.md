@@ -260,6 +260,15 @@ which kills the running tool and exits with status 130 at once.
 If the Lease exists but cannot be parsed, Bastion does not treat it as free (BST-5003): inspect
 it with `kubectl` and delete it by hand only when no deployment is running.
 
+### `Lease <namespace>/<name> exists and was not created by Bastion` (BST-5308, exit 5)
+
+A Lease with the coordination name `bastion.<stack>.<env>` exists in the target namespace without
+this stack environment's ownership labels (`bastion.ferrumedge.com/stack`, `.environment`,
+`.ownership=managed`), so another controller or tool may use that name. Bastion never takes it
+over, renews it or deletes it, even when it has expired and even with `--force-unlock`; the run
+changes nothing. Check what uses that Lease (`kubectl get lease <name> -n <namespace> -o yaml`),
+then remove or rename it yourself, or deploy this target to another namespace.
+
 ## Failed and partial deployments
 
 ### A deployment failed halfway: `resume with: ...`
@@ -333,6 +342,7 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5304 | the file-mode resources ConfigMap `ferrum-edge-resources` | remove or rename that ConfigMap (GitForgeOps or another tool may manage it), or deploy to another namespace |
 | BST-5305 | an ExternalSecret or cert-manager Certificate of `manifests/` with the same name | remove or rename that object, or deploy to another namespace |
 | BST-5306 | a Secret with the name a rendered ExternalSecret (`spec.target.name`) or Certificate (`spec.secretName`) writes, which that controller did not write for Bastion's object (no owner reference to that ExternalSecret, no `cert-manager.io/certificate-name` annotation naming that Certificate); the External Secrets Operator or cert-manager would overwrite it | remove or rename that Secret, or deploy to another namespace. If it was written for Bastion's ExternalSecret and that ExternalSecret was just deleted, wait for the garbage collector and deploy again |
+| BST-5308 | the coordination Lease `bastion.<stack>.<env>` | another controller or tool uses that name: check it, then remove or rename it yourself, or deploy to another namespace. `--force-unlock` does not take it over |
 
 The `preflight` step runs these checks before anything is changed. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a

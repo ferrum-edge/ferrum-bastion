@@ -125,7 +125,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. No new upstream release has been adopted with it yet. |
 | Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
 | Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
-| Deployment lock (Compose: state directory; Kubernetes: a Lease) | implemented |
+| Deployment lock (Compose: state directory; Kubernetes: a Lease, never one without this stack environment's ownership labels, BST-5308) | implemented |
 | Fleet orchestration (waves, `rollout.maxParallel`, partial-failure exit 4) | implemented; exercised with one target per environment only. |
 | Brownfield | `ownership: existing` infrastructure is read, never changed or destroyed. There is no `adopt` command. |
 | Observability | configuration examples only; Bastion ships no agent or telemetry. |

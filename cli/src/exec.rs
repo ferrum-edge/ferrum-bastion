@@ -1351,6 +1351,28 @@ impl<'a> Executor<'a> {
         Err(self.foreign_release(tc, &lay.namespace, name))
     }
 
+    /// Whether a Lease carries this stack environment's ownership labels. One that does not is
+    /// never acquired, renewed or released, expired or not, and `--force-unlock` does not change
+    /// that ([`Self::foreign_lease`]): another controller may use the name.
+    fn owns_lease(&self, l: &LeaseState) -> bool {
+        render::owns(self.ctx.eff, &l.labels)
+    }
+
+    /// The refusal of a Lease without this stack environment's ownership labels (BST-5308).
+    fn foreign_lease(&self, ns: &str, name: &str, l: &LeaseState) -> BastionError {
+        let detail = l
+            .labels
+            .as_object()
+            .map(foreign_label_detail)
+            .unwrap_or_else(|| "no Bastion ownership labels".into());
+        self.not_ours(
+            "BST-5308",
+            &format!("Lease {ns}/{name}"),
+            &detail,
+            "Bastion never takes over, renews or deletes a Lease it did not create, even an expired one or with --force-unlock: check what uses that Lease, then remove or rename it yourself, or deploy this target to another namespace",
+        )
+    }
+
     fn read_lease(&self, tc: &TargetCtx, ns: &str, name: &str) -> Result<Option<LeaseState>> {
         self.read_lease_spec(
             ns,
@@ -1429,6 +1451,9 @@ impl<'a> Executor<'a> {
     /// with `kubectl create` (AlreadyExists: someone else got there first, re-read), an expired
     /// one (or any with `--force-unlock`) with `kubectl replace` carrying the observed
     /// `resourceVersion`, so a concurrent taker makes exactly one of the two fail (BST-5002).
+    /// An existing Lease without this stack environment's ownership labels is refused, expired
+    /// or not and with `--force-unlock` too (BST-5308); the replace carries the resourceVersion
+    /// of the read that checked them.
     pub fn k8s_lease(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -1459,6 +1484,9 @@ impl<'a> Executor<'a> {
                     }
                 }
                 Some(l) => {
+                    if !self.owns_lease(&l) {
+                        return Err(self.foreign_lease(ns, &name, &l));
+                    }
                     if l.held_by_other(&self.run_id, Utc::now().epoch_seconds) && !self.force_unlock
                     {
                         return Err(held(&l.holder));
@@ -1494,7 +1522,8 @@ impl<'a> Executor<'a> {
     /// replace` it with the observed `resourceVersion` and a new renewTime. A Lease this run no
     /// longer holds (another run took it after it expired, or with `--force-unlock`), that is
     /// gone, or that changed concurrently (Conflict) stops the run before the step (BST-5002,
-    /// "Lease lost"): another run may be changing the cluster.
+    /// "Lease lost"): another run may be changing the cluster. A Lease without this stack
+    /// environment's ownership labels is not renewed (BST-5308).
     pub fn k8s_renew_lease(&self, tc: &TargetCtx) -> Result<()> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -1511,6 +1540,7 @@ impl<'a> Executor<'a> {
         };
         let l = match self.read_lease(tc, ns, &name)? {
             None => return Err(lost("it no longer exists")),
+            Some(l) if !self.owns_lease(&l) => return Err(self.foreign_lease(ns, &name, &l)),
             Some(l) if l.holder != self.run_id => {
                 return Err(lost(&format!(
                     "it is held by {}",
@@ -1541,7 +1571,8 @@ impl<'a> Executor<'a> {
 
     /// Release the Lease: deleted only when a fresh read shows this run still holds it, and only
     /// at the resourceVersion of that read (a DELETE with a precondition), so a run that took the
-    /// Lease over between the read and the delete keeps it (Conflict: left in place). Returns
+    /// Lease over between the read and the delete keeps it (Conflict: left in place). A Lease
+    /// without this stack environment's ownership labels is left in place (BST-5308). Returns
     /// whether it was deleted (`false`: absent, held by another run, or changed since the read).
     pub fn k8s_release_lease(&self, tc: &TargetCtx) -> Result<bool> {
         let name = self.lease_name();
@@ -1557,6 +1588,7 @@ impl<'a> Executor<'a> {
         };
         let get = cleanup(&["get", "lease", &name, "--ignore-not-found", "-o", "json"]);
         let res = match self.read_lease_spec(&ns, &name, get) {
+            Ok(Some(l)) if !self.owns_lease(&l) => Err(self.foreign_lease(&ns, &name, &l)),
             Ok(Some(l)) if l.holder == self.run_id => {
                 let spec = cleanup(&["delete", "--raw", &lease_path(&ns, &name), "-f", "-"])
                     .stdin(lease_delete_options(&l.resource_version));
@@ -2676,16 +2708,22 @@ pub fn parse_live_owner(
     if render::owns(eff, &labels) {
         return Ok(LiveOwner::Ours);
     }
-    let ours: Vec<String> = map
+    Ok(LiveOwner::Foreign(foreign_label_detail(map)))
+}
+
+/// The Bastion labels an object without this stack environment's ownership labels carries,
+/// for a refusal message: `no Bastion ownership labels`, or `labels k=v, ...`.
+fn foreign_label_detail(labels: &serde_json::Map<String, Value>) -> String {
+    let ours: Vec<String> = labels
         .iter()
         .filter(|(k, _)| k.starts_with("bastion.ferrumedge.com/"))
         .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("?")))
         .collect();
-    Ok(LiveOwner::Foreign(if ours.is_empty() {
+    if ours.is_empty() {
         "no Bastion ownership labels".into()
     } else {
         format!("labels {}", ours.join(", "))
-    }))
+    }
 }
 
 /// Parse `kubectl api-resources --verbs=list --namespaced -o name` (one `plural[.group]` per
@@ -2869,6 +2907,8 @@ pub struct LeaseState {
     pub transitions: i64,
     /// `spec.acquireTime` as written (kept when the holder renews the Lease).
     pub acquire_time: Option<String>,
+    /// `metadata.labels` (an empty object when it has none).
+    pub labels: Value,
 }
 
 impl LeaseState {
@@ -2911,6 +2951,11 @@ pub fn parse_lease(text: &str) -> Option<LeaseState> {
             .pointer("/spec/acquireTime")
             .and_then(Value::as_str)
             .map(str::to_string),
+        labels: v
+            .pointer("/metadata/labels")
+            .filter(|l| l.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     })
 }
 
@@ -3245,6 +3290,8 @@ mod tests {
         )
         .unwrap_or_else(|| panic!("lease"));
         assert_eq!(l.resource_version, "7");
+        // No labels: an empty object, so ownership checks see a foreign Lease.
+        assert_eq!(l.labels, json!({}));
         let renew = l.renew.unwrap_or_default();
         assert!(l.held_by_other("run-b", renew + 59));
         assert!(!l.held_by_other("run-b", renew + 61));
@@ -3253,6 +3300,9 @@ mod tests {
         let l = parse_lease(r#"{"metadata":{"resourceVersion":"1"},"spec":{"holderIdentity":"run-a","renewTime":"garbage"}}"#)
             .unwrap_or_else(|| panic!("lease"));
         assert!(l.held_by_other("run-b", i64::MAX / 2));
+        let l = parse_lease(r#"{"metadata":{"resourceVersion":"1","labels":{"a":"b"}},"spec":{}}"#)
+            .unwrap_or_else(|| panic!("lease"));
+        assert_eq!(l.labels, json!({"a": "b"}));
     }
 
     #[test]

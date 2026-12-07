@@ -852,6 +852,96 @@ fn kubernetes_lease_release_never_deletes_a_lease_taken_over_meanwhile() {
     );
 }
 
+/// A Lease of the coordination name without this stack environment's ownership labels belongs
+/// to someone else: never taken over (expired, or with --force-unlock), renewed or deleted.
+#[test]
+fn kubernetes_foreign_lease_is_never_taken_over_or_deleted() {
+    let f = k8s_fixture();
+    let foreign = |labels: Value, renew: &str| {
+        let mut l = lease_json("controller-a", renew, "7");
+        l["metadata"]["labels"] = labels;
+        l
+    };
+    let lease_writes = |fake: &FakeRunner| {
+        fake.calls()
+            .iter()
+            .filter(|c| {
+                let argv = c.argv();
+                argv.iter().any(|a| a.contains("/leases/"))
+                    || (argv.iter().any(|a| a == "replace" || a == "create")
+                        && c.stdin.is_some()
+                        && stdin_json(c)["kind"] == "Lease")
+            })
+            .count()
+    };
+    for (labels, renew, args, why) in [
+        (
+            json!({}),
+            "2000-01-01T00:00:00.000000Z",
+            &["deploy", "--env", "staging"][..],
+            "no Bastion ownership labels",
+        ),
+        (
+            json!({"app": "x"}),
+            "2000-01-01T00:00:00.000000Z",
+            &["deploy", "--env", "staging", "--force-unlock"][..],
+            "no Bastion ownership labels",
+        ),
+        (
+            json!({"bastion.ferrumedge.com/stack": "other", "bastion.ferrumedge.com/environment": "staging", "bastion.ferrumedge.com/ownership": "managed"}),
+            "2999-01-01T00:00:00.000000Z",
+            &["deploy", "--env", "staging", "--force-unlock"][..],
+            "bastion.ferrumedge.com/stack=other",
+        ),
+    ] {
+        let cluster = Shared::default();
+        cluster.lock().unwrap().lease = Some(foreign(labels.clone(), renew));
+        let fake = k8s_fake_on(&cluster);
+        let (code, doc) = f.json(&fake, args);
+        assert_eq!(code, 5, "{args:?}: {doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-5308") && text.contains(why),
+            "{args:?}: {doc:#}"
+        );
+        assert_eq!(lease_writes(&fake), 0, "{:#?}", fake.lines());
+        assert!(find(&fake.calls(), &["helm", "upgrade"]).is_empty());
+        assert_eq!(
+            cluster.lock().unwrap().lease.as_ref().unwrap()["metadata"]["labels"],
+            labels
+        );
+    }
+
+    // Destroy: refused at the lock, nothing removed, the Lease left in place.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    cluster.lock().unwrap().lease = Some(foreign(json!({}), "2000-01-01T00:00:00.000000Z"));
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5308"), "{doc:#}");
+    assert_eq!(lease_writes(&fake), 0, "{:#?}", fake.lines());
+    assert!(mutations(&fake).is_empty(), "{:#?}", mutations(&fake));
+    assert!(cluster.lock().unwrap().lease.is_some());
+
+    // A Lease that loses its labels while this run holds it is not renewed: the run stops
+    // before its next step and leaves it in place.
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let c = cluster.clone();
+    fake.on_fn(&["helm", "upgrade"], move |_| {
+        let mut c = c.lock().unwrap();
+        if let Some(l) = c.lease.as_mut() {
+            l["metadata"]["labels"] = json!({});
+        }
+        CommandOutput::ok("")
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5308"), "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["helm", "upgrade"]).len(), 1);
+    assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
+    assert!(cluster.lock().unwrap().lease.is_some());
+}
+
 /// Command lines that change the cluster.
 fn mutations(fake: &FakeRunner) -> Vec<String> {
     fake.calls()

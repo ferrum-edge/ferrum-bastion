@@ -51,8 +51,9 @@ ferrum-bastion deploy --env dev
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
-`--force-unlock` (take over a Kubernetes Lease of a dead run; `destroy` has no such flag and never
-takes over a live Lease), `--resume <run-id>` (skip the
+`--force-unlock` (take over a Kubernetes Lease of a dead run, never one without this stack
+environment's ownership labels, BST-5308; `destroy` has no such flag and never takes over a live
+Lease), `--resume <run-id>` (skip the
 succeeded steps of a failed run with the same lock; infrastructure is planned and gated again
 unless its apply succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
@@ -211,7 +212,9 @@ Kubernetes deployments and destroys additionally hold a cluster-side Lease
 absent, `kubectl replace -f -` with the observed `resourceVersion` when expired (or, on deploy,
 with `--force-unlock`), so of two concurrent runs exactly one wins. A live Lease of another run,
 or a lost race, refuses the run (BST-5002); a Lease that cannot be parsed is never treated as
-free (BST-5003). Its duration is `max(300, timeout x (releases + 2))` seconds, and it is renewed
+free (BST-5003). A Lease of that name without this stack environment's ownership labels belongs to
+someone else: it is never acquired (expired or not, and with `--force-unlock` too), renewed or
+deleted (BST-5308, exit 5), and the run changes nothing. Its duration is `max(300, timeout x (releases + 2))` seconds, and it is renewed
 before every later step (and before each removal of a destroy): re-read, then `kubectl replace`
 with the observed `resourceVersion` and a new `renewTime`. A Lease this run no longer holds
 (another run took it after it expired, or with `--force-unlock`), that is gone, or whose renewal
@@ -380,6 +383,7 @@ Rules worth knowing:
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
+| BST-5308 | the Kubernetes Lease `bastion.<stack>.<env>` exists without this stack environment's ownership labels; it is never taken over, expired or not and with `--force-unlock`, renewed or deleted |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |
