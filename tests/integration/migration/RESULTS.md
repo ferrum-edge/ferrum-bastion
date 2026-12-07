@@ -96,7 +96,12 @@ PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T16:42Z with the release build of 
 (round-18 first-time Nexus enablement on existing managed-PostgreSQL deployments, in-cluster
 `ferrum-nexus-key-marker` `data.storage`, deployed `nexus-key-source` and `managed-db-url` Secret
 annotations, checked `bastion-deploy.sh` plan normalization, and Flux `GitRepository` path
-inclusions): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+inclusions): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T17:12Z with the release
+build of commit `d3c64fc` (round-19 pre-storage marker upgrade and synthesized-render isolation,
+PVC-UID and `BASTION_DATABASES` verification for first-time Nexus enablement, `bastion-postgres`
+`lifecycle.postStart` database reconciliation, release-checked pre-marker external-key opt-out,
+fail-closed fallback ownership probe, safe referenced-to-managed PostgreSQL URL transition, and
+apostrophe-preserving Compose dotenv quoting): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
