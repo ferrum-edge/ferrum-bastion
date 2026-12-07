@@ -3059,25 +3059,31 @@ fn cmd_destroy(
                 .iter()
                 .filter(|other| other.kind == TargetType::Compose && other.name != name)
                 .any(|other| {
+                    let check_deployed_render = || {
+                        let dep_dir = root.join(&other.name);
+                        if !dep_dir.exists() {
+                            return false;
+                        }
+                        let env_file = dep_dir.join(render::compose::ENV_FILE);
+                        match std::fs::read_to_string(&env_file) {
+                            Ok(text) => text.lines().any(|l| {
+                                l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
+                                    v.trim_matches(|c| c == '"' || c == '\'')
+                                        .split(',')
+                                        .any(|p| p.trim() == "nexus")
+                                })
+                            }),
+                            Err(_) => true,
+                        }
+                    };
                     match state::DeploymentRecord::load(&p.state, &stack, &env, &other.name) {
                         Err(_) => true,
-                        Ok(None) => false,
+                        Ok(None) => check_deployed_render(),
                         Ok(Some(r)) => {
                             if r.nexus_key_fingerprint.is_some() || !r.nexus_storages.is_empty() {
                                 return true;
                             }
-                            let env_file = root.join(&other.name).join(render::compose::ENV_FILE);
-                            match std::fs::read_to_string(&env_file) {
-                                Ok(text) => text.lines().any(|l| {
-                                    l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
-                                        v.trim_matches(|c| c == '"' || c == '\'')
-                                            .split(',')
-                                            .any(|p| p.trim() == "nexus")
-                                    })
-                                }),
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                                Err(_) => true,
-                            }
+                            check_deployed_render()
                         }
                     }
                 });
@@ -3228,6 +3234,8 @@ fn record_kept_data(
             k.helm_releases.clear();
             k.secrets.clear();
             k.secret_keys.clear();
+            k.secret_fingerprints
+                .retain(|key, _| key == crate::secretplan::NEXUS_SECRET_KEY);
             k.manifest_objects.clear();
             k.config_map = false;
             k.postgres_pvc_uid = None;
@@ -3800,13 +3808,16 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
 /// forwarded to the VM remove playbook as its explicit confirmation variables.
 /// Persist a backfilled non-Kubernetes Nexus key fingerprint and storage mode into
 /// `DeploymentRecord` (creating a record from preserved render identity when a legacy render-only
-/// deployment has none). Never overwrites an existing fingerprint on disagreement.
+/// deployment has none). Never overwrites an existing fingerprint on disagreement. When
+/// `replace_preflight_unknown` is true and `storage != "unknown-legacy"`, removes an earlier
+/// preflight-inferred `"unknown-legacy"` entry once `remove.yml` reports an authoritative driver.
 fn backfill_non_k8s_nexus_binding(
     ex: &Executor,
     run: &RunRecord,
     tc: &TargetCtx,
     fp: String,
     storage: &str,
+    replace_preflight_unknown: bool,
 ) -> Result<()> {
     let mut rec = match state::DeploymentRecord::load(
         ex.ctx.state,
@@ -3821,6 +3832,9 @@ fn backfill_non_k8s_nexus_binding(
             state::DeploymentRecord::new(run, &tc.target.name, identity)
         }
     };
+    if replace_preflight_unknown && storage != "unknown-legacy" {
+        rec.nexus_storages.retain(|s| s != "unknown-legacy");
+    }
     if let Some(existing_fp) = rec.nexus_key_fingerprint.as_deref()
         && existing_fp != fp
     {
@@ -3828,6 +3842,72 @@ fn backfill_non_k8s_nexus_binding(
         return rec.save(ex.ctx.state);
     }
     rec.set_nexus_binding(fp, Some(storage));
+    rec.save(ex.ctx.state)
+}
+
+/// Inspect preserved rendered VM `group_vars/all/bastion.yml` or `playbooks/group_vars/all/bastion.yml`
+/// for Nexus presence and configured `ferrum_nexus_db_driver`. Returns `(has_nexus_vars, driver)`.
+fn read_vm_rendered_nexus_vars(dir: &Path) -> (bool, Option<String>) {
+    for rel in [
+        "group_vars/all/bastion.yml",
+        "playbooks/group_vars/all/bastion.yml",
+    ] {
+        let p = dir.join(rel);
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        if let Ok(val) = serde_norway::from_str::<Value>(&text)
+            && let Some(map) = val.as_object()
+        {
+            let driver = map
+                .get("ferrum_nexus_db_driver")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let has_nexus = driver.is_some()
+                || map.contains_key("ferrum_nexus_image")
+                || map.contains_key("ferrum_nexus_public_url");
+            if has_nexus {
+                return (true, driver);
+            }
+        }
+    }
+    (false, None)
+}
+
+/// Durably persist a Kubernetes target's captured external/adopted `NEXUS_SECRET_KEY` fingerprint
+/// and storage mode into `DeploymentRecord` before teardown deletes the live workload/Secret.
+fn backfill_k8s_external_nexus_binding(
+    ex: &Executor,
+    run: &RunRecord,
+    tc: &TargetCtx,
+    fp: String,
+    storage: Option<&str>,
+) -> Result<()> {
+    let mut rec = match state::DeploymentRecord::load(
+        ex.ctx.state,
+        ex.ctx.stack(),
+        ex.ctx.env(),
+        &tc.target.name,
+    )? {
+        Some(r) => r,
+        None => {
+            let identity = render::recorded_identity(&tc.dir)
+                .unwrap_or_else(|| render::identity(ex.ctx.eff, &tc.target));
+            state::DeploymentRecord::new(run, &tc.target.name, identity)
+        }
+    };
+    let k = rec.kubernetes.get_or_insert_with(Default::default);
+    if k.cluster_uid.is_none() {
+        k.cluster_uid = read_cluster_uid(ex, tc, false).ok();
+    }
+    if k.external_nexus_key_fingerprint.is_none() {
+        k.external_nexus_key_fingerprint = Some(fp);
+    }
+    if let Some(st) = storage {
+        k.add_nexus_storage(st);
+        k.nexus_storage_pending = false;
+    }
     rec.save(ex.ctx.state)
 }
 
@@ -3907,7 +3987,7 @@ pub fn destroy_targets(
                         });
                         let may_have_nexus = match deployed_env.as_deref() {
                             Some(_) => deployed_has_nexus,
-                            None => true,
+                            None => rec.is_some(),
                         };
                         if may_have_nexus {
                             let nexus_env = render::compose::secrets_dir(ex.ctx).join("nexus.env");
@@ -3964,9 +4044,14 @@ pub fn destroy_targets(
                                     } else {
                                         "unknown-legacy"
                                     };
-                                    if let Err(e) =
-                                        backfill_non_k8s_nexus_binding(ex, run, tc, fp, inferred_st)
-                                    {
+                                    if let Err(e) = backfill_non_k8s_nexus_binding(
+                                        ex,
+                                        run,
+                                        tc,
+                                        fp,
+                                        inferred_st,
+                                        false,
+                                    ) {
                                         a.act(
                                             &t.name,
                                             "backfill Compose nexus.env key binding".into(),
@@ -4005,6 +4090,7 @@ pub fn destroy_targets(
                     if let Some(l) = &tc.layout {
                         destroy_kubernetes(
                             &mut a,
+                            run,
                             tc,
                             l,
                             delete_data,
@@ -4102,9 +4188,9 @@ pub fn destroy_targets(
                                 .and_then(|v| v.inventory_file.as_ref())
                                 .is_some();
                         let ext_res = if is_external {
-                            ex.resolve_external_vm_hosts(tc, all_recorded_retired)
+                            ex.resolve_external_vm_hosts_with_nexus(tc, all_recorded_retired)
                         } else {
-                            Ok(std::collections::BTreeSet::new())
+                            Ok((std::collections::BTreeSet::new(), false))
                         };
                         match ext_res {
                             Err(e) => a.act(
@@ -4113,7 +4199,7 @@ pub fn destroy_targets(
                                     .display(),
                                 Err(e),
                             ),
-                            Ok(ext) => {
+                            Ok((ext, ext_has_nexus)) => {
                                 // Authorized host set for this target:
                                 // - If this target has a recorded host binding (`has_recorded`,
                                 //   including an authoritative empty set persisted after retiring
@@ -4202,52 +4288,70 @@ pub fn destroy_targets(
                                             json!(expected.iter().collect::<Vec<_>>()),
                                         );
                                     }
-                                    let guard_val = Value::Object(guard_map);
+                                    let guard_val = Value::Object(guard_map.clone());
+                                    let target_rendered_here =
+                                        rendered_here.iter().any(|n| n == &t.name);
+                                    let (gv_has_nexus, gv_nexus_driver) = if !target_rendered_here {
+                                        read_vm_rendered_nexus_vars(&tc.dir)
+                                    } else {
+                                        (false, None)
+                                    };
                                     // For legacy VM targets (no `nexusKeyFingerprint` recorded yet)
-                                    // that may run Nexus, run read-only `identify.yml` BEFORE
-                                    // destructive `remove.yml` deletes `ferrum-nexus.secrets.env`
-                                    // and `.bastion-nexus-key.sha256`, persisting the verified key
+                                    // that may run Nexus, run read-only `identify.yml` (with
+                                    // `bastion_verify_remove_ownership=true` so foreign hosts are
+                                    // rejected before reading any key state) BEFORE destructive
+                                    // `remove.yml` deletes `ferrum-nexus.secrets.env` (on BOTH
+                                    // data-keeping destroy and `--delete-data`) or
+                                    // `.bastion-nexus-key.sha256`, persisting the verified key
                                     // binding durably so an interrupted or partially failed removal
                                     // never loses the binding for a surviving referenced database.
                                     let vm_may_have_nexus = ex.ctx.eff.nexus_enabled()
+                                        || ext_has_nexus
                                         || std::fs::read_to_string(tc.dir.join("inventory.yml"))
                                             .is_ok_and(|s| s.contains("ferrum_nexus"))
-                                        || tc.dir.join("group_vars/ferrum_nexus.yml").is_file();
-                                    let needs_vm_nexus_preflight = delete_data
-                                        && vm_may_have_nexus
+                                        || gv_has_nexus;
+                                    let needs_vm_nexus_preflight = vm_may_have_nexus
                                         && rec
                                             .as_ref()
                                             .is_none_or(|r| r.nexus_key_fingerprint.is_none())
                                         && tc.dir.join(render::vm::IDENTIFY_PLAYBOOK).is_file()
                                         && !expected.is_empty();
                                     let mut preflight_failed = false;
+                                    let mut preflight_inferred_unknown = false;
                                     if needs_vm_nexus_preflight {
+                                        let mut id_guard_map = guard_map.clone();
+                                        id_guard_map.insert(
+                                            "bastion_verify_remove_ownership".into(),
+                                            json!(true),
+                                        );
+                                        let id_guard_val = Value::Object(id_guard_map);
                                         let id_spec = tc.ansible_with_opts(
                                             ex.ctx,
                                             render::vm::IDENTIFY_PLAYBOOK,
-                                            &[],
-                                            Some(&guard_val),
+                                            &extra,
+                                            Some(&id_guard_val),
                                             limit.as_deref(),
                                         );
                                         let pre_res = ex.run(&id_spec).and_then(|id_out| {
                                             match exec::parse_ansible_nexus_key_state(&id_out.stdout) {
-                                                Some(exec::AnsibleNexusKeyState::Present(fp)) => {
-                                                    let st = if std::fs::read_to_string(
-                                                        tc.dir.join("group_vars/ferrum_nexus.yml"),
-                                                    )
-                                                    .is_ok_and(|s| {
-                                                        s.lines().any(|l| {
-                                                            let t = l.trim();
-                                                            t == "ferrum_nexus_db_driver: sqlite"
-                                                                || t == "ferrum_nexus_db_driver: \"sqlite\""
-                                                                || t == "ferrum_nexus_db_driver: 'sqlite'"
-                                                        })
-                                                    }) {
-                                                        "sqlite"
-                                                    } else {
-                                                        "referenced"
+                                                Some(exec::AnsibleNexusKeyState::Present {
+                                                    fingerprint: fp,
+                                                    driver,
+                                                }) => {
+                                                    let st = match driver
+                                                        .as_deref()
+                                                        .or(gv_nexus_driver.as_deref())
+                                                    {
+                                                        Some("sqlite") => "sqlite",
+                                                        Some(d) if !d.is_empty() => "referenced",
+                                                        _ => {
+                                                            preflight_inferred_unknown = true;
+                                                            "unknown-legacy"
+                                                        }
                                                     };
-                                                    backfill_non_k8s_nexus_binding(ex, run, tc, fp, st)?;
+                                                    backfill_non_k8s_nexus_binding(
+                                                        ex, run, tc, fp, st, false,
+                                                    )?;
                                                 }
                                                 Some(exec::AnsibleNexusKeyState::Conflict) => {
                                                     return Err(BastionError::failure(
@@ -4354,10 +4458,19 @@ pub fn destroy_targets(
                                             {
                                                 let st = if driver == "sqlite" {
                                                     "sqlite"
+                                                } else if driver == "unknown" || driver.is_empty() {
+                                                    "unknown-legacy"
                                                 } else {
                                                     "referenced"
                                                 };
-                                                backfill_non_k8s_nexus_binding(ex, run, tc, fp, st)?;
+                                                backfill_non_k8s_nexus_binding(
+                                                    ex,
+                                                    run,
+                                                    tc,
+                                                    fp,
+                                                    st,
+                                                    preflight_inferred_unknown,
+                                                )?;
                                             }
                                             Ok(())
                                         });
@@ -4801,6 +4914,7 @@ impl K8sRemovals {
 /// namespace takes it along).
 fn destroy_kubernetes(
     a: &mut Actions,
+    run: &RunRecord,
     tc: &TargetCtx,
     l: &render::kubernetes::Layout,
     delete_data: bool,
@@ -4906,7 +5020,7 @@ fn destroy_kubernetes(
         let _ = ex.k8s_release_lease(tc);
         return;
     }
-    if !destroy_kubernetes_locked(a, tc, l, &rm, delete_data)
+    if !destroy_kubernetes_locked(a, run, tc, l, &rm, delete_data)
         && let Err(e) = ex.k8s_release_lease(tc)
     {
         a.act(name, format!("release {lease}"), Err(e));
@@ -4973,6 +5087,7 @@ fn renew_lease(a: &mut Actions, tc: &TargetCtx) -> bool {
 /// namespace (and the Lease with it) was deleted.
 fn destroy_kubernetes_locked(
     a: &mut Actions,
+    run: &RunRecord,
     tc: &TargetCtx,
     l: &render::kubernetes::Layout,
     rm: &K8sRemovals,
@@ -5357,6 +5472,143 @@ fn destroy_kubernetes_locked(
         nexus_marker_owned = true;
         marker_storage_persisted = true;
     }
+    // For non-generated Kubernetes Nexus installations (ExternalSecret or legacy all-Adopted
+    // deployments lacking a recorded `externalNexusKeyFingerprint`), capture and durably persist
+    // the live `NEXUS_SECRET_KEY` fingerprint under the Lease BEFORE `helm uninstall` or
+    // `destroy_rendered_objects` removes `Deployment/ferrum-nexus`, `ExternalSecret`, and its
+    // materialized Secret. Fail closed (`BST-6113`) when an established installation whose data
+    // survives teardown has no trustworthy key evidence.
+    let mut k8s_ext_fp_recorded =
+        match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name) {
+            Ok(r) => r
+                .and_then(|r| r.kubernetes)
+                .is_some_and(|k| k.external_nexus_key_fingerprint.is_some()),
+            Err(e) => {
+                a.act(
+                    name,
+                    "read deployment record before external Nexus key capture: nothing was removed"
+                        .into(),
+                    Err(e),
+                );
+                return false;
+            }
+        };
+    let nexus_es_obj = rm.objects.iter().find(|o| {
+        o.kind == "ExternalSecret" && o.produces.as_deref() == Some("ferrum-nexus-credentials")
+    });
+    let may_have_ext_nexus = !k8s_ext_fp_recorded
+        && !nexus_deployed_generated_key
+        && !nexus_marker_owned
+        && (!nexus_needs_key_protection
+            || nexus_layout_non_managed_creds
+            || owned_nexus_creds_confirmed_external
+            || nexus_es_obj.is_some());
+    let mut pre_uninstall_live_dep_secret: Option<String> = None;
+    let mut pre_uninstall_owned_nexus_es = false;
+    if may_have_ext_nexus {
+        pre_uninstall_live_dep_secret = match ex.owned_nexus_deployment_secret_key_secret(tc) {
+            Ok(s) => s,
+            Err(e) => {
+                a.act(
+                    name,
+                    "inspect Deployment/ferrum-nexus secret reference: nothing was removed".into(),
+                    Err(e),
+                );
+                return false;
+            }
+        };
+        if let Some(es) = nexus_es_obj {
+            pre_uninstall_owned_nexus_es = match ex.live_owner(tc, &es.resource, &es.name) {
+                Ok(exec::LiveOwner::Ours) => true,
+                Ok(_) => false,
+                Err(e) => {
+                    a.act(
+                        name,
+                        format!(
+                            "ExternalSecret {} (ownership): nothing was removed",
+                            es.name
+                        ),
+                        Err(e),
+                    );
+                    return false;
+                }
+            };
+        }
+        let established_ext_nexus = owned_nexus_release
+            || pre_uninstall_live_dep_secret.is_some()
+            || owned_nexus_creds_confirmed_external
+            || pre_uninstall_owned_nexus_es;
+        if established_ext_nexus && (nexus_uses_referenced_db || !delete_data) {
+            let adopted_layout_secret = l.secrets.iter().find_map(|s| {
+                (s.name == "ferrum-nexus-credentials")
+                    .then_some(&s.mode)
+                    .and_then(|m| match m {
+                        crate::secretplan::K8sSecretMode::Adopted(n) => Some(n.as_str()),
+                        _ => None,
+                    })
+            });
+            let secret_to_read = pre_uninstall_live_dep_secret
+                .as_deref()
+                .or_else(|| {
+                    (owned_nexus_creds_confirmed_external || pre_uninstall_owned_nexus_es)
+                        .then_some("ferrum-nexus-credentials")
+                })
+                .or(adopted_layout_secret);
+            let captured = match secret_to_read {
+                Some(sec) => ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, sec).and_then(
+                    |opt| {
+                        opt.ok_or_else(|| {
+                            BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "refusing to destroy target {name}: established Nexus Secret {}/{sec} is missing a usable secret-key before teardown would erase the last key evidence",
+                                    l.namespace
+                                ),
+                            )
+                            .with_hint(
+                                "restore the live Nexus secret-key in the cluster (or ensure External Secrets Operator has synced ferrum-nexus-credentials) so Bastion can persist its fingerprint before teardown",
+                            )
+                        })
+                    },
+                ),
+                None => Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "refusing to destroy target {name}: established Nexus installation has no identifiable Secret from which to capture NEXUS_SECRET_KEY before teardown"
+                    ),
+                )),
+            };
+            match captured {
+                Ok(fp) => {
+                    if let Err(e) = backfill_k8s_external_nexus_binding(
+                        ex,
+                        run,
+                        tc,
+                        fp,
+                        marker_backfill_storage,
+                    ) {
+                        a.act(
+                            name,
+                            "persist external Nexus key fingerprint before teardown: nothing was removed"
+                                .into(),
+                            Err(e),
+                        );
+                        return false;
+                    }
+                    k8s_ext_fp_recorded = true;
+                }
+                Err(e) => {
+                    a.act(
+                        name,
+                        "capture external Nexus key fingerprint before teardown: nothing was removed"
+                            .into(),
+                        Err(e),
+                    );
+                    return false;
+                }
+            }
+        }
+    }
     if !rel_names.is_empty() {
         let owned = &owned_releases;
         for (release, _) in rm.releases.iter().rev() {
@@ -5474,6 +5726,68 @@ fn destroy_kubernetes_locked(
                 } else {
                     nexus_marker_owned = true;
                     marker_storage_persisted = true;
+                }
+            }
+            // If PVC deletion failed (or an unowned PVC survived) on an ESO/Adopted Nexus target
+            // whose fingerprint was not captured before `helm uninstall`, capture it NOW before
+            // `destroy_rendered_objects` deletes `ExternalSecret/ferrum-nexus-credentials` and its
+            // materialized Secret.
+            if nexus_data_pvc_survives_now
+                && !k8s_ext_fp_recorded
+                && !nexus_deployed_generated_key
+                && (owned_nexus_creds_confirmed_external
+                    || pre_uninstall_owned_nexus_es
+                    || pre_uninstall_live_dep_secret.is_some())
+            {
+                let sec = pre_uninstall_live_dep_secret
+                    .as_deref()
+                    .unwrap_or("ferrum-nexus-credentials");
+                match ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, sec) {
+                    Ok(Some(fp)) => {
+                        if let Err(e) = backfill_k8s_external_nexus_binding(
+                            ex,
+                            run,
+                            tc,
+                            fp,
+                            marker_backfill_storage,
+                        ) {
+                            a.act(
+                                name,
+                                "persist external Nexus key fingerprint alongside surviving PVC"
+                                    .into(),
+                                Err(e),
+                            );
+                            return false;
+                        }
+                    }
+                    Ok(None) => {
+                        a.act(
+                            name,
+                            format!(
+                                "capture external Nexus key fingerprint from Secret {}/{sec}",
+                                l.namespace
+                            ),
+                            Err(BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "refusing to delete ExternalSecret/ferrum-nexus-credentials for target {name}: Nexus data PVC survived but Secret {}/{sec} is missing secret-key",
+                                    l.namespace
+                                ),
+                            )),
+                        );
+                        return false;
+                    }
+                    Err(e) => {
+                        a.act(
+                            name,
+                            format!(
+                                "capture external Nexus key fingerprint from Secret {}/{sec}",
+                                l.namespace
+                            ),
+                            Err(e),
+                        );
+                        return false;
+                    }
                 }
             }
         }

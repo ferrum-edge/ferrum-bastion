@@ -146,7 +146,8 @@ pub const NEXUS_MARKER_META_FIELDS: &str = r#"jsonpath={.data.fingerprint}{"\t"}
 /// (`ferrum_edge`, `ferrum_cp`, `ferrum_dp`, `ferrum_foundry`, `ferrum_nexus`), following nested
 /// `children` groups. Refuses hostnames containing Ansible host-pattern metacharacters so
 /// `--limit` can safely target the exact resolved host set.
-pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
+/// Parse `ansible-inventory --list` JSON and return `(all_ferrum_hosts, has_nexus_hosts)`.
+pub fn parse_ansible_inventory_hosts_with_nexus(stdout: &str) -> Result<(BTreeSet<String>, bool)> {
     const FERRUM_GROUPS: &[&str] = &[
         "ferrum_edge",
         "ferrum_cp",
@@ -191,6 +192,9 @@ pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
     for g in FERRUM_GROUPS {
         collect(&root, g, &mut seen, &mut hosts);
     }
+    let mut nexus_seen = BTreeSet::new();
+    let mut nexus_hosts = BTreeSet::new();
+    collect(&root, "ferrum_nexus", &mut nexus_seen, &mut nexus_hosts);
     for h in &hosts {
         let unsafe_host = h.starts_with('-')
             || h.chars().any(|c| {
@@ -209,7 +213,11 @@ pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
             ));
         }
     }
-    Ok(hosts)
+    Ok((hosts, !nexus_hosts.is_empty()))
+}
+
+pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
+    Ok(parse_ansible_inventory_hosts_with_nexus(stdout)?.0)
 }
 
 /// Parse hosts (and optional `host_id` machine identities) that completed a Bastion lifecycle
@@ -799,7 +807,10 @@ fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnsibleNexusKeyState {
-    Present(String),
+    Present {
+        fingerprint: String,
+        driver: Option<String>,
+    },
     Conflict,
     UnverifiedData,
     Fresh,
@@ -809,7 +820,7 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parse `BASTION_NEXUS_KEY_STATE host=<h> state=<present|conflict|unverified_data|fresh> [sha256=<64hex>]`
+/// Parse `BASTION_NEXUS_KEY_STATE host=<h> state=<present|conflict|unverified_data|fresh> [sha256=<64hex>] [driver=<driver>]`
 /// emitted by read-only `playbooks/identify.yml`.
 pub fn parse_ansible_nexus_key_state(stdout: &str) -> Option<AnsibleNexusKeyState> {
     let mut result: Option<AnsibleNexusKeyState> = None;
@@ -820,22 +831,28 @@ pub fn parse_ansible_nexus_key_state(stdout: &str) -> Option<AnsibleNexusKeyStat
         let rest = &line[pos + "BASTION_NEXUS_KEY_STATE ".len()..];
         let mut state: Option<&str> = None;
         let mut sha: Option<&str> = None;
+        let mut driver: Option<&str> = None;
         for tok in rest.split_whitespace() {
             let tok = tok.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == '}');
             if let Some(v) = tok.strip_prefix("state=") {
                 state = Some(v);
             } else if let Some(v) = tok.strip_prefix("sha256=") {
                 sha = Some(v);
+            } else if let Some(v) = tok.strip_prefix("driver=")
+                && !v.is_empty()
+                && v != "unknown"
+            {
+                driver = Some(v);
             }
         }
         match state {
             Some("conflict") => return Some(AnsibleNexusKeyState::Conflict),
             Some("present") => {
                 if let Some(hex) = sha.filter(|h| is_sha256_hex(h)) {
-                    result = Some(AnsibleNexusKeyState::Present(format!(
-                        "sha256:{}",
-                        hex.to_ascii_lowercase()
-                    )));
+                    result = Some(AnsibleNexusKeyState::Present {
+                        fingerprint: format!("sha256:{}", hex.to_ascii_lowercase()),
+                        driver: driver.map(str::to_string),
+                    });
                 } else {
                     return Some(AnsibleNexusKeyState::Conflict);
                 }
@@ -1056,13 +1073,14 @@ impl<'a> Executor<'a> {
         Err(last.unwrap_or_else(|| BastionError::failure("BST-6004", "command failed")))
     }
 
-    /// Resolve eligible Ferrum hosts from an external Ansible inventory (`ansible-inventory --list`).
-    /// Set `allow_empty` only during `destroy` when every recorded host is explicitly retired.
-    pub fn resolve_external_vm_hosts(
+    /// Resolve eligible Ferrum hosts (and whether `ferrum_nexus` has any host) from an external
+    /// Ansible inventory (`ansible-inventory --list`). Set `allow_empty` only during `destroy`
+    /// when every recorded host is explicitly retired.
+    pub fn resolve_external_vm_hosts_with_nexus(
         &self,
         tc: &TargetCtx,
         allow_empty: bool,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<(BTreeSet<String>, bool)> {
         let inv_spec = tc.ansible_inventory(self.ctx);
         let inv_out = self.probe(&inv_spec)?;
         if inv_out.timed_out || !inv_out.success() {
@@ -1074,14 +1092,26 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
-        let resolved = parse_ansible_inventory_hosts(&inv_out.stdout)?;
+        let (resolved, has_nexus) = parse_ansible_inventory_hosts_with_nexus(&inv_out.stdout)?;
         if resolved.is_empty() && !allow_empty {
             return Err(BastionError::failure(
                 "BST-6015",
                 "external VM inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus)",
             ));
         }
-        Ok(resolved)
+        Ok((resolved, has_nexus))
+    }
+
+    /// Resolve eligible Ferrum hosts from an external Ansible inventory (`ansible-inventory --list`).
+    /// Set `allow_empty` only during `destroy` when every recorded host is explicitly retired.
+    pub fn resolve_external_vm_hosts(
+        &self,
+        tc: &TargetCtx,
+        allow_empty: bool,
+    ) -> Result<BTreeSet<String>> {
+        Ok(self
+            .resolve_external_vm_hosts_with_nexus(tc, allow_empty)?
+            .0)
     }
 
     /// Like `run` but returns the output of a failed command instead of an error.
@@ -1384,7 +1414,10 @@ impl<'a> Executor<'a> {
                 let mut pre_persist_vm_nexus_fp = false;
                 if let Some(fp) = vm_nexus_fp.as_deref() {
                     match identified_nexus_state.as_ref() {
-                        Some(AnsibleNexusKeyState::Present(host_fp)) => {
+                        Some(AnsibleNexusKeyState::Present {
+                            fingerprint: host_fp,
+                            ..
+                        }) => {
                             if host_fp != fp {
                                 return Err(BastionError::failure(
                                     "BST-6113",
@@ -3047,7 +3080,10 @@ impl<'a> Executor<'a> {
                     let mut postgres_prior_use: Option<bool> = None;
                     for (k_name, _, gen_name) in gen_keys {
                         let in_record = rec_keys.is_some_and(|ks| ks.iter().any(|x| x == k_name));
-                        let prev_deployed = if in_record {
+                        let has_recorded_nexus_fp = gen_name == secretplan::NEXUS_SECRET_KEY
+                            && (recorded_fps.contains_key(gen_name)
+                                || recorded_ext_nexus_fp.is_some());
+                        let prev_deployed = if in_record || has_recorded_nexus_fp {
                             true
                         } else if gen_name == secretplan::NEXUS_SECRET_KEY {
                             if let Some(cached) = nexus_prior_use {
@@ -3168,8 +3204,11 @@ impl<'a> Executor<'a> {
                     }
                 };
                 let Some(raw_val) = decoded_nonempty else {
+                    let has_recorded_nexus_fp = gen_name == secretplan::NEXUS_SECRET_KEY
+                        && (recorded_fps.contains_key(gen_name) || recorded_ext_nexus_fp.is_some());
                     let mut prev_deployed = live_managed_keys.contains(k_name)
-                        || rec_for_secret.is_some_and(|ks| ks.iter().any(|x| x == k_name));
+                        || rec_for_secret.is_some_and(|ks| ks.iter().any(|x| x == k_name))
+                        || has_recorded_nexus_fp;
                     if !prev_deployed {
                         if gen_name == secretplan::NEXUS_SECRET_KEY {
                             prev_deployed = if let Some(cached) = nexus_prior_use {
@@ -3722,7 +3761,10 @@ impl<'a> Executor<'a> {
     /// for `NEXUS_SECRET_KEY` (`valueFrom.secretKeyRef.name`), or `Ok(None)` when no owned
     /// `Deployment/ferrum-nexus` exists. Fails closed with `BST-6113` if reading the Deployment
     /// fails.
-    fn owned_nexus_deployment_secret_key_secret(&self, tc: &TargetCtx) -> Result<Option<String>> {
+    pub fn owned_nexus_deployment_secret_key_secret(
+        &self,
+        tc: &TargetCtx,
+    ) -> Result<Option<String>> {
         if !matches!(
             self.live_owner(tc, "deployment", "ferrum-nexus")?,
             LiveOwner::Ours
@@ -4194,6 +4236,72 @@ impl<'a> Executor<'a> {
             ));
         }
         Ok(adopted_fp)
+    }
+
+    /// Read and validate (`>= 32` chars) `secret-key` from a live Kubernetes Secret in `ns`,
+    /// returning its non-secret `sha256:<hex>` fingerprint (`Ok(None)` when the Secret or key is
+    /// absent/empty; fails closed with `BST-6112`/`BST-6113` on invalid or unreadable data).
+    pub fn read_k8s_nexus_secret_key_fp(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        secret_name: &str,
+    ) -> Result<Option<String>> {
+        let spec = tc
+            .kubectl(&[
+                "get",
+                "secret",
+                secret_name,
+                "--ignore-not-found",
+                "-o",
+                "jsonpath={.data.secret-key}",
+            ])
+            .sensitive();
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read Secret {ns}/{secret_name}/secret-key to capture Nexus master encryption key fingerprint: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let raw_b64 = out.stdout.trim();
+        if raw_b64.is_empty() {
+            return Ok(None);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .map_err(|_| {
+                BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "Secret {ns}/{secret_name}/secret-key contains invalid base64; refusing to proceed without trustworthy Nexus key evidence"
+                    ),
+                )
+            })?;
+        let val = String::from_utf8(bytes).map_err(|_| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "Secret {ns}/{secret_name}/secret-key is not valid UTF-8; refusing to proceed without trustworthy Nexus key evidence"
+                ),
+            )
+        })?;
+        if val.is_empty() {
+            return Ok(None);
+        }
+        let sv = SecretValue::new(val);
+        self.redactor.add_secret(&sv);
+        validate_nexus_key_length(
+            &format!("Secret {ns}/{secret_name}/secret-key"),
+            sv.expose(),
+        )?;
+        Ok(Some(format!(
+            "sha256:{}",
+            crate::util::sha256_hex(sv.expose().as_bytes())
+        )))
     }
 
     /// Refuse handing off an already Bastion-bound Nexus installation to `externalSecret:` mode

@@ -17821,3 +17821,685 @@ fn round30_compose_backfill_mount_guard_and_vm_pre_remove_backfill() {
         Some(vm_orig_fp.as_str())
     );
 }
+
+/// Round-31 Sol F1 + Sol F3:
+/// 1) Switching Kubernetes Nexus from Adopted + referenced PG to `generate: {}` after
+///    `destroy --delete-data` MUST fail `BST-6113` against the retained
+///    `externalNexusKeyFingerprint` without writing `ferrum-nexus-credentials` or marker.
+/// 2) ExternalSecret (`externalSecret:`) Nexus on referenced PG captures and durably persists its
+///    live materialized `secret-key` fingerprint BEFORE `destroy --delete-data` deletes the
+///    ExternalSecret/Secret (refusing `BST-6113` if missing), and blocks rebuilding with a
+///    different `externalSecret:`.
+/// 3) Legacy all-Adopted Nexus on referenced PG lacking a recorded fingerprint captures it from
+///    live `Deployment/ferrum-nexus` BEFORE `helm uninstall` removes the Deployment.
+#[test]
+fn round31_k8s_generate_switch_and_eso_legacy_adopted_destroy_capture() {
+    let orig_key = "round31-k8s-original-nexus-key-32ch!";
+    let orig_b64 = base64::engine::general_purpose::STANDARD.encode(orig_key);
+
+    // Part 1 (Sol F1): Adopted + referenced PG -> destroy --delete-data -> rebuild with generate
+    // MUST fail BST-6113 before creating ferrum-nexus-credentials or ferrum-nexus-key-marker.
+    let f1 = k8s_fixture();
+    let adopted_ref = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              kubernetes: {name: adopted-edge-db, key: database-url}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url:
+              kubernetes: {name: adopted-nexus-db, key: url}
+        secrets:
+          edgeAdminJwt:
+            kubernetes: {name: adopted-r31, key: admin-jwt-secret}
+          edgeBasicAuthHmac:
+            kubernetes: {name: adopted-r31, key: basic-auth-hmac-secret}
+          edgeMetricsBearer:
+            kubernetes: {name: adopted-r31, key: metrics-bearer-token}
+          nexusSecretKey:
+            kubernetes: {name: adopted-r31, key: secret-key}
+          nexusBootstrapToken:
+            kubernetes: {name: adopted-r31, key: bootstrap-token}
+";
+    edit_stack(&f1, "    - name: staging\n", adopted_ref);
+    f1.lock();
+
+    let c1 = Shared::default();
+    object(&c1, "secret", "existing-admin-tls", "{}");
+    object(&c1, "secret", "adopted-edge-db", "{}");
+    object(&c1, "secret", "adopted-nexus-db", "{}");
+    object(&c1, "secret", "adopted-r31", "{}");
+    c1.lock()
+        .unwrap()
+        .secret_data
+        .insert("adopted-r31".into(), json!({"secret-key": orig_b64}));
+    let (code, doc) = f1.json(&k8s_fake_on(&c1), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f1.json(&k8s_fake_on(&c1), DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Switch all adopted secrets to `generate: {}` and redeploy.
+    edit_stack(
+        &f1,
+        "        secrets:\n          edgeAdminJwt:\n            kubernetes: {name: adopted-r31, key: admin-jwt-secret}\n          edgeBasicAuthHmac:\n            kubernetes: {name: adopted-r31, key: basic-auth-hmac-secret}\n          edgeMetricsBearer:\n            kubernetes: {name: adopted-r31, key: metrics-bearer-token}\n          nexusSecretKey:\n            kubernetes: {name: adopted-r31, key: secret-key}\n          nexusBootstrapToken:\n            kubernetes: {name: adopted-r31, key: bootstrap-token}\n",
+        "        secrets:\n          edgeAdminJwt:\n            generate: {}\n          edgeBasicAuthHmac:\n            generate: {}\n          edgeMetricsBearer:\n            generate: {}\n          nexusSecretKey:\n            generate: {}\n          nexusBootstrapToken:\n            generate: {}\n",
+    );
+    f1.lock();
+    let (code, doc) = f1.json(&k8s_fake_on(&c1), &["deploy", "--env", "staging"]);
+    assert_ne!(
+        code, 0,
+        "switching to generate after destroy --delete-data must fail against retained externalNexusKeyFingerprint: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        !c1.lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "ferrum-nexus-credentials must not be created when generate violates retained fingerprint"
+    );
+
+    // Part 2 (Sol F3 — ExternalSecret + referenced PG): destroy --delete-data captures live
+    // ESO-materialized `ferrum-nexus-credentials/secret-key` (refusing when absent) and blocks
+    // rebuild with a different ExternalSecret.
+    let f2 = k8s_fixture();
+    let eso_ref = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-db}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-db}
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key-v1}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f2, "    - name: staging\n", eso_ref);
+    f2.lock();
+
+    let c2 = Shared::default();
+    object(&c2, "secret", "existing-admin-tls", "{}");
+    let (code, doc) = f2.json(&k8s_fake_on(&c2), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "ESO deploy must succeed: {doc:#}");
+    // ESO controller materializes `ferrum-nexus-credentials` with ExternalSecret ownerReference.
+    written_secret(
+        &c2,
+        "ferrum-nexus-credentials",
+        "ferrum-nexus-credentials",
+        "",
+    );
+    object(&c2, "secret", "ferrum-nexus-credentials", OWNED);
+
+    // Without usable secret-key data, destroy --delete-data MUST refuse BST-6113 before removing
+    // the ExternalSecret or Helm release.
+    let (code, doc) = f2.json(&k8s_fake_on(&c2), DESTROY);
+    assert_ne!(
+        code, 0,
+        "ESO destroy without readable secret-key must fail closed: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        c2.lock()
+            .unwrap()
+            .objects
+            .contains_key(&("externalsecret".into(), "ferrum-nexus-credentials".into())),
+        "ExternalSecret/ferrum-nexus-credentials must remain untouched on refused capture"
+    );
+
+    // Populate the live ESO Secret with a valid 32-char key -> destroy --delete-data captures it
+    // and retains DeploymentRecord.kubernetes.externalNexusKeyFingerprint.
+    c2.lock().unwrap().secret_data.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": orig_b64}),
+    );
+    let (code, doc) = f2.json(&k8s_fake_on(&c2), DESTROY);
+    assert_eq!(code, 0, "ESO destroy with live key must succeed: {doc:#}");
+    let rec2 = ferrum_bastion::state::DeploymentRecord::load(
+        &ferrum_bastion::state::StateDir::new(f2.state()),
+        "shop",
+        "staging",
+        "eu-west",
+    )
+    .unwrap()
+    .expect("ESO referenced-PG record must survive destroy --delete-data");
+    let expected_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(orig_key.as_bytes())
+    );
+    assert_eq!(
+        rec2.kubernetes
+            .as_ref()
+            .and_then(|k| k.external_nexus_key_fingerprint.as_deref()),
+        Some(expected_fp.as_str())
+    );
+
+    // Rebuilding with a different remote ESO key ref MUST fail BST-6113.
+    edit_stack(&f2, "staging/nexus-key-v1", "staging/nexus-key-v2");
+    f2.lock();
+    let (code, doc) = f2.json(&k8s_fake_on(&c2), &["deploy", "--env", "staging"]);
+    assert_ne!(
+        code, 0,
+        "rebuilding ESO with different remote key after destroy --delete-data must fail: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+
+    // Part 3 (Sol F3 — legacy all-Adopted without recorded fingerprint): destroy --delete-data
+    // captures the key from Deployment/ferrum-nexus's secretKeyRef BEFORE helm uninstall.
+    let f3 = k8s_fixture();
+    edit_stack(&f3, "    - name: staging\n", adopted_ref);
+    f3.lock();
+    let c3 = Shared::default();
+    object(&c3, "secret", "existing-admin-tls", "{}");
+    object(&c3, "secret", "adopted-edge-db", "{}");
+    object(&c3, "secret", "adopted-nexus-db", "{}");
+    object(&c3, "secret", "adopted-r31", "{}");
+    c3.lock()
+        .unwrap()
+        .secret_data
+        .insert("adopted-r31".into(), json!({"secret-key": orig_b64}));
+    let (code, doc) = f3.json(&k8s_fake_on(&c3), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    // Clear recorded external_nexus_key_fingerprint to simulate a legacy pre-Round-30 record.
+    let st3 = ferrum_bastion::state::StateDir::new(f3.state());
+    let mut legacy_r3 =
+        ferrum_bastion::state::DeploymentRecord::load(&st3, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap();
+    legacy_r3
+        .kubernetes
+        .as_mut()
+        .unwrap()
+        .external_nexus_key_fingerprint = None;
+    legacy_r3.save(&st3).unwrap();
+    object(&c3, "deployment", "ferrum-nexus", OWNED);
+
+    let fake3 = k8s_fake_on(&c3);
+    fake3.ok(
+        &[
+            "kubectl",
+            "get",
+            "deployment",
+            "ferrum-nexus",
+            "jsonpath={.spec.template.spec.containers[*].env[?(@.name==\"NEXUS_SECRET_KEY\")].valueFrom.secretKeyRef.name}",
+        ],
+        "adopted-r31\n",
+    );
+    let (code, doc) = f3.json(&fake3, DESTROY);
+    assert_eq!(code, 0, "legacy adopted destroy must succeed: {doc:#}");
+    let rec3 = ferrum_bastion::state::DeploymentRecord::load(&st3, "shop", "staging", "eu-west")
+        .unwrap()
+        .expect("legacy adopted referenced-PG record must survive destroy --delete-data");
+    assert_eq!(
+        rec3.kubernetes
+            .as_ref()
+            .and_then(|k| k.external_nexus_key_fingerprint.as_deref()),
+        Some(expected_fp.as_str())
+    );
+}
+
+/// Round-31 Opus F1 + Sol F7:
+/// 1) Whole-environment `destroy --delete-data` with a never-deployed Compose sibling (`b` before
+///    deployed SQLite Nexus `a`) must NOT create a phantom `DeploymentRecord` for `b` or retain
+///    `nexus.env`; rebuilding `a` with a new externally sourced `nexusSecretKey` succeeds.
+/// 2) Targeted `destroy --target edge-b --delete-data` must preserve shared `nexus.env` when
+///    sibling `local` is a render-only legacy Nexus deployment lacking a `DeploymentRecord`.
+#[test]
+fn round31_compose_never_deployed_sibling_and_render_only_sibling_env() {
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let compose_ok = || {
+        let cf = FakeRunner::new();
+        cf.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+        cf.ok(&["docker", "ps"], "");
+        cf.ok(&["docker", "network", "ls"], "");
+        cf.ok(&["docker", "volume", "ls"], "");
+        cf.ok(&["docker", "compose", "up"], "");
+        cf.ok(&["docker", "compose", "down"], "");
+        cf.ok(
+            &["ps", "--all", "--format", "json"],
+            r#"{"Service":"edge","State":"running","Health":"healthy"}
+{"Service":"postgres","State":"running","Health":"healthy"}
+{"Service":"foundry","State":"running","Health":"healthy"}
+{"Service":"nexus","State":"running","Health":"healthy"}
+"#,
+        );
+        cf
+    };
+
+    // Part 1 (Opus F1): `never-deployed-b` listed BEFORE `local` (Nexus SQLite). Deploy only
+    // `local`, then run whole-environment `destroy --delete-data`.
+    let f1 = Fixture::new("local-compose");
+    let key1 = f1.dir.join("r31-k1.txt");
+    std::fs::write(&key1, "compose-r31-original-sqlite-key32!\n").unwrap();
+    edit_stack(
+        &f1,
+        "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+        &format!(
+            "    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      database: nexus\n      publicUrl: http://127.0.0.1:8787\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n"
+        ),
+    );
+    edit_stack(
+        &f1,
+        "  databases:\n",
+        "  databases:\n    nexus: {engine: sqlite, ownership: managed}\n",
+    );
+    edit_stack(
+        &f1,
+        "  environments:\n",
+        &format!(
+            "  secrets:\n    nexusSecretKey:\n      file: {}\n  environments:\n",
+            key1.display()
+        ),
+    );
+    edit_stack(
+        &f1,
+        "        - name: local\n          type: compose\n          compose:\n            bindAddress: 127.0.0.1\n",
+        "        - name: never-b\n          type: compose\n          compose:\n            projectName: r31-b\n            bindAddress: 127.0.0.1\n        - name: local\n          type: compose\n          compose:\n            projectName: r31-a\n            bindAddress: 127.0.0.1\n",
+    );
+    f1.lock();
+
+    let (code, doc) = f1.json(
+        &compose_ok(),
+        &["deploy", "--env", "dev", "--target", "local"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f1.json(
+        &compose_ok(),
+        &[
+            "destroy",
+            "--env",
+            "dev",
+            "--confirm",
+            "dev",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    let st1 = ferrum_bastion::state::StateDir::new(f1.state());
+    assert!(
+        ferrum_bastion::state::DeploymentRecord::load(&st1, "demo", "dev", "never-b")
+            .unwrap()
+            .is_none(),
+        "never-deployed Compose sibling must NOT get a phantom DeploymentRecord"
+    );
+    assert!(
+        ferrum_bastion::state::DeploymentRecord::load(&st1, "demo", "dev", "local")
+            .unwrap()
+            .is_none(),
+        "wiped SQLite Compose target must NOT retain DeploymentRecord"
+    );
+    assert!(
+        !f1.state().join("secrets/demo/dev/nexus.env").exists(),
+        "shared nexus.env must be removed after all SQLite targets are wiped"
+    );
+    // Rebuilding `local` with a brand-new external key must succeed cleanly!
+    std::fs::write(&key1, "compose-r31-fresh-rebuilt-key-32ch!\n").unwrap();
+    let (code, doc) = f1.json(
+        &compose_ok(),
+        &["deploy", "--env", "dev", "--target", "local"],
+    );
+    assert_eq!(
+        code, 0,
+        "rebuilding wiped SQLite Compose target with fresh key must succeed: {doc:#}"
+    );
+
+    // Part 2 (Sol F7): Render-only legacy Nexus sibling `local` (DeploymentRecord removed) must
+    // keep `nexus.env` alive when Edge-only sibling `edge-b` is destroyed with `--delete-data`.
+    let f2 = Fixture::new("local-compose");
+    let key2 = f2.dir.join("r31-k2.txt");
+    std::fs::write(&key2, "compose-r31-render-only-sib-key32!\n").unwrap();
+    edit_stack(
+        &f2,
+        "          compose:\n            bindAddress: 127.0.0.1\n",
+        "          compose:\n            projectName: ro-a\n            bindAddress: 127.0.0.1\n",
+    );
+    edit_stack(
+        &f2,
+        "            ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000, foundry: 3000}\n",
+        "            ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000, foundry: 3000}\n        - name: edge-b\n          type: compose\n          compose: {projectName: ro-b}\n",
+    );
+    f2.lock();
+    let (code, doc) = f2.json(
+        &compose_ok(),
+        &["deploy", "--env", "dev", "--target", "edge-b"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    edit_stack(
+        &f2,
+        "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+        &format!(
+            "    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      database: nexus\n      publicUrl: http://127.0.0.1:8787\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n"
+        ),
+    );
+    edit_stack(
+        &f2,
+        "  databases:\n",
+        "  databases:\n    nexus: {engine: sqlite, ownership: managed}\n",
+    );
+    edit_stack(
+        &f2,
+        "  environments:\n",
+        &format!(
+            "  secrets:\n    nexusSecretKey:\n      file: {}\n  environments:\n",
+            key2.display()
+        ),
+    );
+    f2.lock();
+    let (code, doc) = f2.json(
+        &compose_ok(),
+        &["deploy", "--env", "dev", "--target", "local"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let st2 = ferrum_bastion::state::StateDir::new(f2.state());
+    std::fs::remove_file(st2.deployment_record_file("demo", "dev", "local")).unwrap();
+
+    let (code, doc) = f2.json(
+        &compose_ok(),
+        &[
+            "destroy",
+            "--env",
+            "dev",
+            "--target",
+            "edge-b",
+            "--confirm",
+            "dev",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        f2.state().join("secrets/demo/dev/nexus.env").is_file(),
+        "shared nexus.env MUST be preserved for render-only legacy Nexus sibling"
+    );
+}
+
+/// Round-31 Opus F2 + Sol F2 + Sol F4 + Sol F5 + Sol F6:
+/// 1) Legacy SQLite VM target `destroy --delete-data` classifies storage as `sqlite` (from
+///    `identify.yml` `driver=sqlite` / `group_vars/all/bastion.yml`), deletes `DeploymentRecord`,
+///    and permits rebuilding with a fresh `nexusSecretKey`.
+/// 2) Legacy external-inventory VM target whose current stack disabled Nexus still runs read-only
+///    `identify.yml` with `bastion_verify_remove_ownership=true` on data-keeping `destroy`:
+///    ownership rejection fails before `remove.yml` and saves NO fingerprint; verified host saves
+///    its fingerprint BEFORE `remove.yml` runs.
+/// 3) `state=conflict` (e.g. empty/short `NEXUS_SECRET_KEY=` in `ferrum-nexus.secrets.env`)
+///    refuses VM teardown with `BST-6113` before `remove.yml` without poisoning `DeploymentRecord`.
+#[test]
+fn round31_vm_sqlite_preflight_external_inventory_and_ownership_guard() {
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    // Part 1 (Opus F2 + Sol F5): Legacy SQLite VM -> destroy --delete-data -> record deleted ->
+    // rebuild with new key succeeds.
+    let vm1 = Fixture::new("vm-gateway");
+    let key1 = vm1.dir.join("vm-r31-sqlite-key.txt");
+    let edge1 = vm1.dir.join("vm-r31-edge.txt");
+    let orig_sq = "vm-r31-sqlite-orig-key-32-chars001";
+    let orig_sq_hex = ferrum_bastion::util::sha256_hex(orig_sq.as_bytes());
+    std::fs::write(&key1, format!("{orig_sq}\n")).unwrap();
+    std::fs::write(&edge1, "vm-r31-edge-secret-value-32-chars0\n").unwrap();
+    edit_stack(
+        &vm1,
+        "    edge:\n",
+        &format!(
+            "    nexus:\n      enabled: false\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n    edge:\n"
+        ),
+    );
+    edit_stack(
+        &vm1,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: sqlite\n            ownership: referenced\n        products:\n          nexus:\n            enabled: true\n            database: nexus\n            publicUrl: https://portal.example.com\n        secrets:\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n          nexusSecretKey: {{file: {}}}\n",
+            edge1.display(),
+            edge1.display(),
+            edge1.display(),
+            key1.display()
+        ),
+    );
+    vm1.lock();
+    let (code, doc) = vm1.json(&vm_fake(), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Simulate legacy record lacking `nexusKeyFingerprint` / `nexusStorages`.
+    let st1 = ferrum_bastion::state::StateDir::new(vm1.state());
+    let mut rec1 = ferrum_bastion::state::DeploymentRecord::load(&st1, "edge-gw", "staging", "dc1")
+        .unwrap()
+        .unwrap();
+    rec1.nexus_key_fingerprint = None;
+    rec1.nexus_storages.clear();
+    rec1.save(&st1).unwrap();
+
+    let sq_destroy = vm_fake();
+    sq_destroy.ok(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        &format!(
+            "ok: [gw-1] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=gw-1 host_id=mid-gw-1\"}}\nok: [gw-2] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=gw-2 host_id=mid-gw-2\"}}\nok: [gw-1] => {{\"msg\": \"BASTION_NEXUS_KEY_STATE host=gw-1 state=present sha256={orig_sq_hex} driver=sqlite\"}}\nPLAY RECAP\ngw-1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\ngw-2 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+        ),
+    );
+    sq_destroy.ok(
+        &["ansible-playbook", "playbooks/remove.yml"],
+        &format!(
+            "ok: [gw-1] => {{\"msg\": \"BASTION_NEXUS_KEY_FINGERPRINT host=gw-1 sha256={orig_sq_hex} driver=sqlite\"}}\nok: [gw-1] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=remove host=gw-1 host_id=mid-gw-1\"}}\nok: [gw-2] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=remove host=gw-2 host_id=mid-gw-2\"}}\nPLAY RECAP\ngw-1 : ok=2 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\ngw-2 : ok=2 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+        ),
+    );
+    let (code, doc) = vm1.json(&sq_destroy, DESTROY);
+    assert_eq!(code, 0, "legacy SQLite VM destroy must succeed: {doc:#}");
+    assert!(
+        ferrum_bastion::state::DeploymentRecord::load(&st1, "edge-gw", "staging", "dc1")
+            .unwrap()
+            .is_none(),
+        "wiped SQLite VM must NOT retain DeploymentRecord (must not be classified as referenced)"
+    );
+    // Rebuild with a brand-new key must succeed!
+    std::fs::write(&key1, "vm-r31-sqlite-fresh-key-32-chars02\n").unwrap();
+    let (code, doc) = vm1.json(&vm_fake(), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "rebuilding wiped SQLite VM with fresh key must succeed: {doc:#}"
+    );
+
+    // Part 2 & 3 (Sol F2 + Sol F4 + Sol F6): External inventory VM with Nexus disabled in stack
+    // on data-keeping destroy (no --delete-data!).
+    let vm2 = Fixture::new("vm-gateway");
+    let inv2 = vm2.dir.join("ext-inv.yml");
+    std::fs::write(
+        &inv2,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        ext-gw:\n    ferrum_nexus:\n      hosts:\n        ext-nx:\n",
+    )
+    .unwrap();
+    let key2 = vm2.dir.join("vm-r31-ext-key.txt");
+    let db2 = vm2.dir.join("vm-r31-ext-db.txt");
+    let edge2 = vm2.dir.join("vm-r31-ext-edge.txt");
+    let orig_ext = "vm-r31-ext-inv-orig-key-32-chars01";
+    let orig_ext_hex = ferrum_bastion::util::sha256_hex(orig_ext.as_bytes());
+    let orig_ext_fp = format!("sha256:{orig_ext_hex}");
+    std::fs::write(&key2, format!("{orig_ext}\n")).unwrap();
+    std::fs::write(&db2, "postgres://nexus:pw@rds.example.com:5432/nexus\n").unwrap();
+    std::fs::write(&edge2, "vm-r31-edge-secret-value-32-chars0\n").unwrap();
+    edit_stack(
+        &vm2,
+        "    edge:\n",
+        &format!(
+            "    nexus:\n      enabled: false\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n    edge:\n"
+        ),
+    );
+    edit_stack(
+        &vm2,
+        "            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
+        &format!("            inventoryFile: {}\n", inv2.display()),
+    );
+    let staging_with_nx = format!(
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {{file: {}}}\n        products:\n          nexus:\n            enabled: true\n            database: nexus\n            publicUrl: https://portal.example.com\n        secrets:\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n          nexusSecretKey: {{file: {}}}\n",
+        db2.display(),
+        edge2.display(),
+        edge2.display(),
+        edge2.display(),
+        key2.display()
+    );
+    edit_stack(&vm2, "    - name: staging\n", &staging_with_nx);
+    vm2.lock();
+
+    let ext_inv_json = json!({
+        "ferrum_edge": {"hosts": ["ext-gw"]},
+        "ferrum_nexus": {"hosts": ["ext-nx"]}
+    })
+    .to_string();
+    let ext_vm_fake = || {
+        let f = FakeRunner::new();
+        f.ok(&["ansible-inventory", "--list"], &ext_inv_json);
+        f.on_fn(&["ansible-playbook"], |spec| {
+            let argv = spec.argv();
+            let pb = argv
+                .iter()
+                .find_map(|a| {
+                    a.strip_prefix("playbooks/")
+                        .and_then(|s| s.strip_suffix(".yml"))
+                })
+                .unwrap_or("site");
+            CommandOutput::ok(&ansible_output(pb, &["ext-gw", "ext-nx"]))
+        });
+        f
+    };
+    let (code, doc) = vm2.json(&ext_vm_fake(), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Simulate legacy record without fingerprint or host_ids, AND disable Nexus in stack without
+    // deploying the edit.
+    let st2 = ferrum_bastion::state::StateDir::new(vm2.state());
+    let mut rec2 = ferrum_bastion::state::DeploymentRecord::load(&st2, "edge-gw", "staging", "dc1")
+        .unwrap()
+        .unwrap();
+    rec2.nexus_key_fingerprint = None;
+    rec2.nexus_storages.clear();
+    rec2.vm_host_ids.clear();
+    rec2.save(&st2).unwrap();
+    edit_stack(
+        &vm2,
+        "          nexus:\n            enabled: true\n            database: nexus\n            publicUrl: https://portal.example.com\n",
+        "          nexus:\n            enabled: false\n",
+    );
+    vm2.lock();
+
+    // Subcase A (Sol F4): Foreign-environment host rejected by verify_remove.yml in identify.yml
+    // -> remove.yml MUST NOT run, NO fingerprint saved.
+    let foreign_id = ext_vm_fake();
+    foreign_id.fail(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        2,
+        "/etc/ferrum/bastion.json records other/prod, expected edge-gw/staging",
+    );
+    let keep_destroy = ["destroy", "--env", "staging", "--confirm", "staging"];
+    let (code, _doc) = vm2.json(&foreign_id, &keep_destroy);
+    assert_ne!(code, 0, "foreign host in identify.yml must fail teardown");
+    let foreign_calls = foreign_id.calls();
+    let id_calls = find(
+        &foreign_calls,
+        &["ansible-playbook", "playbooks/identify.yml"],
+    );
+    assert_eq!(
+        id_calls.len(),
+        1,
+        "identify.yml must run on data-keeping destroy with disabled stack Nexus"
+    );
+    assert!(
+        id_calls[0]
+            .argv()
+            .iter()
+            .any(|a| a.contains("bastion_verify_remove_ownership") && a.contains("true")),
+        "identify.yml must pass bastion_verify_remove_ownership=true: {:?}",
+        id_calls[0].argv()
+    );
+    assert!(
+        find(
+            &foreign_id.calls(),
+            &["ansible-playbook", "playbooks/remove.yml"]
+        )
+        .is_empty(),
+        "remove.yml must not run after ownership rejection"
+    );
+    assert!(
+        ferrum_bastion::state::DeploymentRecord::load(&st2, "edge-gw", "staging", "dc1")
+            .unwrap()
+            .unwrap()
+            .nexus_key_fingerprint
+            .is_none(),
+        "ownership rejection must not save any fingerprint"
+    );
+
+    // Subcase B (Sol F6): state=conflict (empty/malformed NEXUS_SECRET_KEY) fails BST-6113 before
+    // remove.yml without poisoning DeploymentRecord.
+    let conflict_id = ext_vm_fake();
+    conflict_id.ok(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        "ok: [ext-gw] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=ext-gw host_id=mid-ext-gw\"}\nok: [ext-nx] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=ext-nx host_id=mid-ext-nx\"}\nok: [ext-nx] => {\"msg\": \"BASTION_NEXUS_KEY_STATE host=ext-nx state=conflict\"}\nPLAY RECAP\next-gw : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\next-nx : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    let (code, doc) = vm2.json(&conflict_id, &keep_destroy);
+    assert_ne!(code, 0, "conflict state must fail teardown: {doc:#}");
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        find(
+            &conflict_id.calls(),
+            &["ansible-playbook", "playbooks/remove.yml"]
+        )
+        .is_empty(),
+        "remove.yml must not run on conflict state"
+    );
+
+    // Subcase C (Sol F2): Verified host on data-keeping destroy persists fingerprint BEFORE
+    // partial remove.yml failure.
+    let partial_keep = ext_vm_fake();
+    partial_keep.ok(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        &format!(
+            "ok: [ext-gw] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=ext-gw host_id=mid-ext-gw\"}}\nok: [ext-nx] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=ext-nx host_id=mid-ext-nx\"}}\nok: [ext-nx] => {{\"msg\": \"BASTION_NEXUS_KEY_STATE host=ext-nx state=present sha256={orig_ext_hex} driver=postgres\"}}\nPLAY RECAP\next-gw : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\next-nx : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+        ),
+    );
+    partial_keep.fail(
+        &["ansible-playbook", "playbooks/remove.yml"],
+        2,
+        "ext-gw unreachable after Nexus env removal",
+    );
+    let (code, _doc) = vm2.json(&partial_keep, &keep_destroy);
+    assert_ne!(code, 0);
+    let saved2 = ferrum_bastion::state::DeploymentRecord::load(&st2, "edge-gw", "staging", "dc1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved2.nexus_key_fingerprint.as_deref(),
+        Some(orig_ext_fp.as_str()),
+        "data-keeping destroy preflight must persist fingerprint BEFORE remove.yml fails"
+    );
+    assert!(saved2.nexus_storages.iter().any(|s| s == "referenced"));
+}
