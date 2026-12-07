@@ -202,6 +202,13 @@ All notable changes to this project are documented here. The format follows
 - Destroy removes a destroyed target's deployed render together with its record, so a targeted or
   partial destroy no longer leaves a render that blocks a later whole-environment destroy
   (BST-5206) or shows as deployed in `status`, `drift` and `diff`.
+- `destroy --delete-data` on VM targets after a destroy that kept data deletes that data through
+  this stack's kept-data markers; a host whose data is unmarked or another stack's, or that holds
+  a Ferrum installation Bastion did not record, is refused, and each data directory is deleted
+  only when the ownership record or its marker proves it is this stack's.
+- A VM host in both `ferrum_cp` and `ferrum_dp` is refused (BST-3065), and VM roles and the
+  generated CP gRPC URLs follow what `site.yml` runs: a host in `ferrum_cp` runs a control plane
+  only.
 - Every deploy, provision, apply and destroy journals its start in the history (status `running`)
   under the deployment lock before it changes anything, and deploy records its end before
   releasing the lock. A run cut off before its end takes promotion evidence away (BST-5103) and
@@ -378,3 +385,6 @@ All notable changes to this project are documented here. The format follows
 - helm no longer gets the caller's `HELM_KUBE*` connection overrides, `HELM_NAMESPACE` or
   `HELM_DRIVER` (`HELM_DRIVER_SQL_CONNECTION_STRING`): it reaches the same cluster, namespace and
   release records as kubectl, through the same kubeconfig and context.
+- `gcp-mig-fleet` refuses `dns_managed_zone` unless `dns_record_replaces_existing = true`:
+  `google_dns_record_set` replaces an existing record set of that name and type on apply (which
+  no saved-plan owner check can see) and deletes it on destroy.
