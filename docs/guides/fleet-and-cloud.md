@@ -220,7 +220,10 @@ rendered/<stack>/<env>/<target>/
 Every `tofu` call runs with `-input=false`, `TF_IN_AUTOMATION=1` and the `default` workspace, in
 that working directory. Cloud credentials come from your normal provider configuration (AWS
 profile or SSO, Azure CLI login or `ARM_*`, Application Default Credentials); Bastion never stores
-them. `provision` saves the blueprint outputs (`tofu output -json`, sensitive values left out) and
+them. For Azure with GitHub Actions OIDC (`ARM_USE_OIDC=true` or the azurerm backend's
+`use_oidc: true`), the `tofu` commands of that target also receive `ACTIONS_ID_TOKEN_REQUEST_URL`
+and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, which the azurerm provider and backend use to fetch the ID
+token; no other command does. `provision` saves the blueprint outputs (`tofu output -json`, sensitive values left out) and
 `status` shows them as they are, but the only output the CLI uses is `gateway_endpoints` (for
 `verify`, Anvil acceptance and the proxy URL). Outputs such as `database_url_secret_ref` and
 `ansible_inventory` are for you; Bastion does not read them.

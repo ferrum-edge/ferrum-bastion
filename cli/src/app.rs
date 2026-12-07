@@ -236,6 +236,11 @@ pub fn run(
     // Every resolved secret value is registered here; everything printed (progress, reports,
     // errors, hints, diagnostics, human and JSON alike) passes through it last.
     let redactor = Redactor::new();
+    // The GitHub Actions OIDC request token may reach Azure OpenTofu commands (plan.rs,
+    // azure_oidc_request_env): never print it, wherever a tool echoes it.
+    if let Ok(t) = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN") {
+        redactor.add(&t);
+    }
     // Progress lines go to `err`; deployment waves log from several threads.
     let err = std::sync::Mutex::new(err);
     let log = |m: &str| {

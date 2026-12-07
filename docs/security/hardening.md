@@ -27,7 +27,10 @@ sends no telemetry, so that machine is the only place it acts from.
   deploying job a protected CI environment with required reviewers.
 - Bastion passes only an allow-listed environment to the tools it runs (`PATH`, `HOME`, proxy and
   certificate variables, `KUBECONFIG` and a few others) plus what a step needs. Secrets reach tools
-  through that environment or standard input, never through arguments.
+  through that environment or standard input, never through arguments. The GitHub Actions OIDC
+  request variables (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) reach only
+  the OpenTofu commands of Azure managed infrastructure that uses OIDC (`ARM_USE_OIDC` or the
+  backend's `use_oidc`), and the token is redacted from all output.
 - Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops a run cleanly: the running tool receives one
   SIGINT, no further step starts, and the Kubernetes Lease is released (BST-6005). Prefer that to
   killing Bastion with SIGKILL, which leaves the tool running and the Lease held until it expires.
