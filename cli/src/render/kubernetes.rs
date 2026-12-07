@@ -272,7 +272,7 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
         )
     })?;
     let ns = k.namespace.clone();
-    let (secrets, diags) = secretplan::kubernetes_secrets(eff);
+    let (secrets, diags) = secretplan::kubernetes_secrets_for_target(eff, t);
     if diags.iter().any(Diagnostic::is_error) {
         return Err(BastionError::from_diagnostics(
             "Kubernetes secrets cannot be mapped",
@@ -381,7 +381,7 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     if create_namespace {
         manifests.push("manifests/namespace.yaml".to_string());
     }
-    if needs_certificates(eff) {
+    if needs_certificates(eff, t) {
         manifests.push("manifests/certificates.yaml".to_string());
     }
     if secrets.iter().any(|s| s.mode == K8sSecretMode::External) {
@@ -409,10 +409,10 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     ))
 }
 
-fn needs_certificates(eff: &Effective) -> bool {
+fn needs_certificates(eff: &Effective, t: &Target) -> bool {
     let e = &eff.products.edge;
-    e.admin_tls_mode() == TlsMode::CertManager
-        || (e.mode() == EdgeMode::CpDp && e.grpc_tls_mode() == TlsMode::CertManager)
+    (e.admin_tls_mode() == TlsMode::CertManager && !edge_releases(eff, t).is_empty())
+        || (e.mode() == EdgeMode::CpDp && e.grpc_tls_mode() == TlsMode::CertManager && t.runs_cp())
 }
 
 fn pull_secrets(t: &Target) -> Vec<String> {
@@ -1003,7 +1003,7 @@ fn certificates(ctx: &Context, t: &Target, lay: &Layout) -> Value {
             "spec": {"secretName": name, "dnsNames": dns, "ipAddresses": ips, "issuerRef": issuer, "usages": ["server auth", "digital signature", "key encipherment"]},
         }));
     };
-    if edge.admin_tls_mode() == TlsMode::CertManager {
+    if edge.admin_tls_mode() == TlsMode::CertManager && !edge_releases(eff, t).is_empty() {
         let mut sans = Vec::new();
         for (r, _) in edge_releases(eff, t) {
             for s in crate::tls::service_sans(&admin_service(r), &lay.namespace) {
@@ -1019,7 +1019,8 @@ fn certificates(ctx: &Context, t: &Target, lay: &Layout) -> Value {
             .and_then(|t| t.issuer_ref.as_ref());
         cert(ADMIN_TLS_SECRET, sans, issuer);
     }
-    if edge.mode() == EdgeMode::CpDp && edge.grpc_tls_mode() == TlsMode::CertManager {
+    if edge.mode() == EdgeMode::CpDp && edge.grpc_tls_mode() == TlsMode::CertManager && t.runs_cp()
+    {
         let issuer = edge.grpc_tls.as_ref().and_then(|t| t.issuer_ref.as_ref());
         cert(
             GRPC_TLS_SECRET,
@@ -1642,6 +1643,7 @@ pub fn deployed_inventory(
         namespace_created,
         manifest_objects,
         cluster_uid: None,
+        nexus_storages: nexus_storage.iter().cloned().collect(),
         nexus_storage,
     }))
 }

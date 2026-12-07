@@ -2249,7 +2249,7 @@ impl<'a> Executor<'a> {
                             if let Some(cached) = nexus_prior_use {
                                 cached
                             } else {
-                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns)?;
+                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns, lay)?;
                                 nexus_prior_use = Some(has_prior);
                                 has_prior
                             }
@@ -2360,7 +2360,7 @@ impl<'a> Executor<'a> {
                             prev_deployed = if let Some(cached) = nexus_prior_use {
                                 cached
                             } else {
-                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns)?;
+                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns, lay)?;
                                 nexus_prior_use = Some(has_prior);
                                 has_prior
                             };
@@ -2508,10 +2508,18 @@ impl<'a> Executor<'a> {
     /// Cluster-side prior-use check for Ferrum Nexus when `ferrum-nexus-credentials` is absent
     /// and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI runner).
     /// Returns `Ok(true)` if the durable `ferrum-nexus-key-marker` ConfigMap (covers SQLite,
-    /// managed PostgreSQL, and referenced PostgreSQL), the `ferrum-nexus` Helm release, or any
-    /// Nexus data PVC exists in `ns`, failing closed with `BST-6113` if any probe fails so
-    /// Nexus's encryption `secret-key` is never silently regenerated against surviving Nexus data.
-    fn nexus_prior_use_in_cluster(&self, tc: &TargetCtx, ns: &str) -> Result<bool> {
+    /// managed PostgreSQL, and referenced PostgreSQL), the `ferrum-nexus` Helm release, an owned
+    /// `ferrum-nexus-db` Secret, any Nexus data PVC, OR (when Nexus uses managed PostgreSQL) an
+    /// existing `ferrum-postgres` release or PostgreSQL PVC (e.g. a snapshot-restored
+    /// `data-ferrum-postgres-0`) exists in `ns`, failing closed with `BST-6113` if any probe fails
+    /// so Nexus's encryption `secret-key` is never silently regenerated against surviving Nexus
+    /// data.
+    fn nexus_prior_use_in_cluster(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        lay: &kubernetes::Layout,
+    ) -> Result<bool> {
         match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM) {
             Ok(LiveOwner::Ours) => return Ok(true),
             Ok(LiveOwner::Foreign(d)) => {
@@ -2564,9 +2572,41 @@ impl<'a> Executor<'a> {
                 ),
             )
         })?;
-        Ok(pvcs
+        if pvcs
             .iter()
-            .any(|(n, inst)| inst == "ferrum-nexus" || n.contains("ferrum-nexus")))
+            .any(|(n, inst)| inst == "ferrum-nexus" || n.contains("ferrum-nexus"))
+        {
+            return Ok(true);
+        }
+        let uses_managed_pg = lay.secrets.iter().any(|s| {
+            s.name == "ferrum-nexus-db"
+                && s.keys
+                    .iter()
+                    .any(|k| matches!(k.source, KeySource::ManagedDatabaseUrl { .. }))
+        });
+        if uses_managed_pg {
+            if pvcs
+                .iter()
+                .any(|(n, inst)| inst == "ferrum-postgres" || n.contains("ferrum-postgres"))
+            {
+                return Ok(true);
+            }
+            let pg_releases = self
+                .helm_releases(tc, "^ferrum-postgres$", false)
+                .map_err(|e| {
+                    BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "could not check for an existing ferrum-postgres release in {ns} while ferrum-nexus-credentials is absent: {}",
+                            e.message
+                        ),
+                    )
+                })?;
+            if !pg_releases.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Cluster-side prior-use check for managed PostgreSQL when `ferrum-postgres-credentials` is

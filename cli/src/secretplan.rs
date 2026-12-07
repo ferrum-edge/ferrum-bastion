@@ -2,7 +2,9 @@
 //! (render contract section 3.4). Pure functions over the effective spec: no I/O.
 
 use crate::error::{Category, Diagnostic};
-use crate::model::{DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, TargetType};
+use crate::model::{
+    DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TargetType,
+};
 use std::collections::BTreeSet;
 
 /// Names of `spec.secrets` entries, as used by the rest of the CLI.
@@ -350,13 +352,61 @@ fn classify(
 
 /// The Kubernetes Secrets (section 3.4) for an effective configuration, or diagnostics
 /// explaining why the secret sources cannot be mapped without copying values.
+#[allow(dead_code)]
 pub fn kubernetes_secrets(eff: &Effective) -> (Vec<K8sSecret>, Vec<Diagnostic>) {
+    kubernetes_secrets_scoped(
+        eff,
+        eff.edge_enabled(),
+        eff.edge_enabled() && eff.products.edge.mode() != EdgeMode::File,
+        eff.foundry_enabled(),
+        eff.nexus_enabled(),
+        needs_managed_postgres(eff),
+    )
+}
+
+/// The Kubernetes Secrets actually consumed by target `t` (section 3.4): excludes control-plane
+/// database credentials (`ferrum-edge-db`) and control-plane-only products (`ferrum-foundry`,
+/// `ferrum-nexus`, `ferrum-postgres`) on data-plane-only targets so credentials are never copied
+/// into a namespace that does not consume them.
+pub fn kubernetes_secrets_for_target(
+    eff: &Effective,
+    t: &Target,
+) -> (Vec<K8sSecret>, Vec<Diagnostic>) {
+    let runs_cp = t.runs_cp();
+    let has_edge = eff.edge_enabled()
+        && (eff.products.edge.mode() != EdgeMode::CpDp || runs_cp || t.runs_dp());
+    let has_edge_db = eff.edge_enabled()
+        && match eff.products.edge.mode() {
+            EdgeMode::File => false,
+            EdgeMode::Database => true,
+            EdgeMode::CpDp => runs_cp,
+        };
+    let has_foundry = runs_cp && eff.foundry_enabled();
+    let has_nexus = runs_cp && eff.nexus_enabled();
+    let has_postgres = runs_cp && needs_managed_postgres(eff);
+    kubernetes_secrets_scoped(
+        eff,
+        has_edge,
+        has_edge_db,
+        has_foundry,
+        has_nexus,
+        has_postgres,
+    )
+}
+
+fn kubernetes_secrets_scoped(
+    eff: &Effective,
+    include_edge: bool,
+    include_edge_db: bool,
+    include_foundry: bool,
+    include_nexus: bool,
+    include_postgres: bool,
+) -> (Vec<K8sSecret>, Vec<Diagnostic>) {
     let mut diags = Vec::new();
     let mut out = Vec::new();
     let used = used_secrets(eff);
-    let edge = &eff.products.edge;
 
-    if eff.edge_enabled() {
+    if include_edge {
         // Edge reads each credential through its own existingSecret/secretKeyRef, so
         // `kubernetes:` refs are passed through directly and excluded here.
         let mut keys = Vec::new();
@@ -380,9 +430,7 @@ pub fn kubernetes_secrets(eff: &Effective) -> (Vec<K8sSecret>, Vec<Diagnostic>) 
         if let Some(s) = classify(eff, "ferrum-edge-credentials", keys, &mut diags, false) {
             out.push(s);
         }
-        if edge.mode() != EdgeMode::File
-            && let Some((db_key, db)) = eff.edge_database()
-        {
+        if include_edge_db && let Some((db_key, db)) = eff.edge_database() {
             let source = match db.ownership {
                 Ownership::Managed => KeySource::ManagedDatabaseUrl {
                     database: db_key.to_string(),
@@ -406,7 +454,7 @@ pub fn kubernetes_secrets(eff: &Effective) -> (Vec<K8sSecret>, Vec<Diagnostic>) 
         }
     }
 
-    if eff.foundry_enabled() {
+    if include_foundry {
         let mut keys = vec![K8sKey {
             key: "jwt-secret",
             source: KeySource::Secret(EDGE_ADMIN_JWT),
@@ -455,7 +503,7 @@ pub fn kubernetes_secrets(eff: &Effective) -> (Vec<K8sSecret>, Vec<Diagnostic>) 
         }
     }
 
-    if eff.nexus_enabled() {
+    if include_nexus {
         let mut keys = vec![
             K8sKey {
                 key: "secret-key",
@@ -502,7 +550,7 @@ pub fn kubernetes_secrets(eff: &Effective) -> (Vec<K8sSecret>, Vec<Diagnostic>) 
         }
     }
 
-    if needs_managed_postgres(eff) {
+    if include_postgres {
         let keys = vec![K8sKey {
             key: "postgres-password",
             source: KeySource::Secret(POSTGRES_PASSWORD),

@@ -1358,9 +1358,19 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         }
     }
     if has_type(eff, TargetType::Kubernetes) {
-        let (_, diags) = secretplan::kubernetes_secrets(eff);
-        for d in diags {
-            push(d);
+        let mut seen_diags: BTreeSet<(String, String)> = BTreeSet::new();
+        for t in eff
+            .env
+            .targets
+            .iter()
+            .filter(|t| t.kind == TargetType::Kubernetes)
+        {
+            let (_, diags) = secretplan::kubernetes_secrets_for_target(eff, t);
+            for d in diags {
+                if seen_diags.insert((d.code.clone(), d.message.clone())) {
+                    push(d);
+                }
+            }
         }
     }
 

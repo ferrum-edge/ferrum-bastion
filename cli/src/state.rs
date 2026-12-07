@@ -23,7 +23,7 @@ use crate::model::API_VERSION;
 use crate::util::{Utc, create_dir_mode, pretty_json, random_hex, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -505,12 +505,18 @@ pub struct KubernetesRecord {
     /// (RBAC) and in records of older builds; then only the context name binds the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_uid: Option<String>,
-    /// Deployed Nexus database storage mode (`"referenced"`, `"managed-postgres"`, `"sqlite"`, or
-    /// `"unknown-legacy"` for pre-tracking legacy renders), preserved across inventory merges so
-    /// `destroy --delete-data` remembers a referenced external Nexus database even if the stack
-    /// later changes Nexus's database or drops Nexus.
+    /// Highest-precedence Nexus database storage mode recorded for this target (`"referenced"`,
+    /// `"unknown-legacy"`, `"managed-postgres"`, or `"sqlite"`), kept for backward compatibility
+    /// alongside [`Self::nexus_storages`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nexus_storage: Option<String>,
+    /// All historical Nexus database storage modes deployed or attempted for this target (e.g.
+    /// `"referenced"`, `"managed-postgres"`, `"sqlite"`, `"unknown-legacy"`). Preserved
+    /// monotonically across inventory merges so switching Nexus storage (for example from managed
+    /// PostgreSQL to SQLite) without confirming prior data removal never drops credential
+    /// protection for an earlier backend.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub nexus_storages: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -533,6 +539,37 @@ pub struct RecordedObject {
 }
 
 impl KubernetesRecord {
+    /// All known Nexus storage modes recorded for this target (combining legacy scalar
+    /// `nexus_storage` and multi-backend `nexus_storages`).
+    pub fn all_nexus_storages(&self) -> BTreeSet<String> {
+        let mut out = self.nexus_storages.clone();
+        if let Some(s) = &self.nexus_storage {
+            out.insert(s.clone());
+        }
+        out
+    }
+
+    /// Record a Nexus storage mode in `nexus_storages` and keep scalar `nexus_storage` at the
+    /// highest-protection precedence (`referenced` > `unknown-legacy` > `managed-postgres` >
+    /// `sqlite`).
+    pub fn add_nexus_storage(&mut self, mode: &str) {
+        self.nexus_storages.insert(mode.to_string());
+        let rank = |m: &str| match m {
+            "referenced" => 4,
+            "unknown-legacy" => 3,
+            "managed-postgres" => 2,
+            "sqlite" => 1,
+            _ => 0,
+        };
+        if self
+            .nexus_storage
+            .as_deref()
+            .is_none_or(|cur| rank(mode) > rank(cur))
+        {
+            self.nexus_storage = Some(mode.to_string());
+        }
+    }
+
     /// Add what `earlier` recorded and `self` does not name, after `self`'s own entries.
     pub fn keep(&mut self, earlier: &KubernetesRecord) {
         for r in &earlier.helm_releases {
@@ -564,16 +601,26 @@ impl KubernetesRecord {
         if self.cluster_uid.is_none() {
             self.cluster_uid = earlier.cluster_uid.clone();
         }
-        if earlier.nexus_storage.as_deref() == Some("referenced")
-            || self.nexus_storage.as_deref() == Some("referenced")
-        {
-            self.nexus_storage = Some("referenced".to_string());
-        } else if earlier.nexus_storage.as_deref() == Some("unknown-legacy")
-            || self.nexus_storage.as_deref() == Some("unknown-legacy")
-        {
-            self.nexus_storage = Some("unknown-legacy".to_string());
-        } else if self.nexus_storage.is_none() {
-            self.nexus_storage = earlier.nexus_storage.clone();
+        let mut storages = self.all_nexus_storages();
+        let earlier_storages = earlier.all_nexus_storages();
+        let earlier_had_nexus = earlier
+            .helm_releases
+            .iter()
+            .any(|r| r.name == "ferrum-nexus")
+            || earlier
+                .secrets
+                .iter()
+                .any(|s| s == "ferrum-nexus-credentials");
+        if earlier_had_nexus && earlier_storages.is_empty() {
+            // Pre-tracking legacy record (e.g. kept-data record whose render dir is already gone):
+            // never let a subsequent deploy attempt overwrite unknown historical storage.
+            storages.insert("unknown-legacy".to_string());
+        }
+        storages.extend(earlier_storages);
+        self.nexus_storage = None;
+        self.nexus_storages.clear();
+        for mode in storages {
+            self.add_nexus_storage(&mode);
         }
         for o in &earlier.manifest_objects {
             if !self
