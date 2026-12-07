@@ -184,10 +184,23 @@ All notable changes to this project are documented here. The format follows
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
 - Compose deploy and destroy refuse a project holding containers, networks or volumes without this
   stack environment's ownership labels (BST-5307).
-- `bastion.render.json` records each target's deployed identity (Compose project, kube context and
-  namespace, VM inventory file, infrastructure blueprint). Destroy refuses when the stack no longer
-  names what was deployed (BST-5206) and fails when nothing was deployed from the state directory
-  (BST-7002) instead of reporting success.
+- Each target's last successful deployment is recorded in
+  `.bastion/deployments/<stack>/<env>/<target>.json`: its identity (Compose project, kube context
+  and namespace, VM inventory file, infrastructure blueprint) and, on Kubernetes, the releases,
+  Secrets, ConfigMap and `manifests/` objects it installed. A deployment that fails, at its
+  preflight or at any step, does not replace it. Destroy refuses when the stack no longer names
+  what was deployed (BST-5206), stops on an unreadable record (BST-5013), and fails when nothing
+  was deployed from the state directory (BST-7002) instead of reporting success.
+- Kubernetes destroy also removes the Helm releases, Secrets, ConfigMap and `manifests/` objects
+  that earlier deployments installed and the stack has since dropped, each after its ownership
+  labels were read.
+- Destroy of managed infrastructure in a remote state backend (s3, azurerm, gcs) works from a fresh
+  state directory, guarded by the destroy-plan owner check: the cloud-qualification
+  `mode: teardown` dispatch can remove an interrupted run. BST-7002 still applies to local state.
+- An infrastructure destroy plan that deletes nothing while a provision of the target is on record
+  fails (BST-6302) instead of reporting success; destroy records `<target>/infra-destroy`.
+- A target whose application teardown failed keeps its managed infrastructure until a later
+  destroy removes the application.
 - `infrastructure.backend.config` accepts only the documented non-secret parameters of each backend
   type: credential keys (BST-3023) and unknown keys (BST-3024) are refused before `backend.tf` is
   written. Authenticate state backends natively.
