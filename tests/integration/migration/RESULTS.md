@@ -47,7 +47,10 @@ checks, scoped renders, resume render digest): **exit 0, 41 PASS, `failures: 0`*
 provision, infra render preservation on deploy, `serde_json` 1.0.157): **exit 0, 41 PASS,
 `failures: 0`**, 33 s. Re-run 2026-12-07T10:07Z with the release build of commit `6aaf581` (round-7
 destroy, legacy upgrade, Ansible zero-host guard, OpenTofu/Helm env and CI promotion history
-fixes): **exit 0, 41 PASS, `failures: 0`**, 33 s.
+fixes): **exit 0, 41 PASS, `failures: 0`**, 33 s. Re-run 2026-12-07T10:48Z with the release build
+of commit `b3bb06b` (round-8 BST-5210 refinement, VM host coverage, K8s generated secret reuse,
+durable legacy record upgrade, post-destroy retry and CI release serialization): **exit 0, 41 PASS,
+`failures: 0`**, 32 s.
 
 ## Cases
 

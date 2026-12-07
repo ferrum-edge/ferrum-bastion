@@ -15,7 +15,8 @@ target, provider and profile is in [STATUS.md](../STATUS.md).
 | [2026-12-07-local-5.md](2026-12-07-local-5.md) | Commit `0b9c50f` (after the fourth review's fixes), same scope, environment and suites, with the Ansible two-step data removal added; all runs pass. |
 | [2026-12-07-local-6.md](2026-12-07-local-6.md) | Commit `38cbfe1` (after the fifth review's fixes), same scope, environment and suites, with the Ansible interrupted kept-data marker step added; all runs pass. |
 | [2026-12-07-local-7.md](2026-12-07-local-7.md) | Commit `5a525a3` (after the sixth review's fixes), CLI kind, CLI Compose and migration suites plus clean-export static/security checks (unchanged Compose/kind bundles and Ansible from record 6); all runs pass. |
-| [2026-12-07-local-8.md](2026-12-07-local-8.md) | Commit `6aaf581` (after the seventh review's fixes), CLI kind, CLI Compose, migration and Ansible suites (30/30 including zero-host guard) plus clean-export static/security checks (unchanged Compose/kind bundles from record 6); all runs pass. The current evidence for the statuses above. |
+| [2026-12-07-local-8.md](2026-12-07-local-8.md) | Commit `6aaf581` (after the seventh review's fixes), CLI kind, CLI Compose, migration and Ansible suites (30/30 including zero-host guard) plus clean-export static/security checks (unchanged Compose/kind bundles from record 6); all runs pass. |
+| [2026-12-07-local-9.md](2026-12-07-local-9.md) | Commit `b3bb06b` (after the eighth review's fixes), CLI kind, CLI Compose, migration and Ansible suites (30/30 with `BASTION_PLAYBOOK_COMPLETE` markers) plus clean-export static/security checks (unchanged Compose/kind bundles from record 6); all runs pass. The current evidence for the statuses above. |
 
 No real-cloud run has been recorded. AWS, Azure and Google Cloud stay **experimental** until one is.
 
