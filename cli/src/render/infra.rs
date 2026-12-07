@@ -14,7 +14,15 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub const TFVARS: &str = "bastion.auto.tfvars.json";
+/// The plan file of the native workflow the rendered README describes.
 pub const PLAN_FILE: &str = "bastion.tfplan";
+
+/// The saved plan of one Bastion run. Run-specific, so a run applies only the plan it created
+/// and gated (another run's plan in the same working directory is never picked up); removed
+/// after the apply because a saved plan can hold sensitive values.
+pub fn run_plan_file(run_id: &str) -> String {
+    format!("bastion-{run_id}.tfplan")
+}
 
 /// Variables every blueprint accepts (contract section 5); stack `variables` may not set them.
 pub const COMMON_VARIABLES: &[&str] = &[
@@ -82,6 +90,170 @@ pub fn workdir(infra: &Infrastructure) -> Option<String> {
 
 /// Whether the infrastructure state lives in a remote backend (s3, azurerm, gcs), as opposed
 /// to a local state file in the render directory (threat model T11).
+/// Backend parameters that hold credentials or key material (OpenTofu backend documentation,
+/// website/docs/language/settings/backends/<type>.mdx). `backend.tf` is a generated, shareable
+/// file, so they are refused: authenticate the backend natively (profile, role, OIDC, managed
+/// identity, application default credentials, or the provider's environment variables).
+pub fn backend_credential_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "s3" => &[
+            "access_key",
+            "secret_key",
+            "token",
+            "sse_customer_key",
+            "web_identity_token",
+        ],
+        "azurerm" => &[
+            "access_key",
+            "sas_token",
+            "client_secret",
+            "client_certificate",
+            "client_certificate_password",
+            "oidc_request_token",
+            "oidc_token",
+            "customer_provided_key",
+        ],
+        "gcs" => &["credentials", "access_token", "encryption_key"],
+        _ => &[],
+    }
+}
+
+/// The non-secret, scalar backend parameters `backend.config` accepts, per backend type (same
+/// source). Anything else is refused: an unknown key may be a credential under another name.
+pub fn backend_allowed_keys(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "local" => &["path", "workspace_dir"],
+        "s3" => &[
+            "bucket",
+            "key",
+            "region",
+            "encrypt",
+            "use_lockfile",
+            "kms_key_id",
+            "acl",
+            "workspace_key_prefix",
+            "dynamodb_table",
+            "profile",
+            "shared_credentials_file",
+            "role_arn",
+            "session_name",
+            "assume_role_duration_seconds",
+            "max_retries",
+            "retry_mode",
+            "sts_region",
+            "skip_s3_checksum",
+            "skip_credentials_validation",
+            "skip_region_validation",
+            "skip_metadata_api_check",
+            "skip_requesting_account_id",
+            "custom_ca_bundle",
+            "ec2_metadata_service_endpoint",
+            "ec2_metadata_service_endpoint_mode",
+            "use_dualstack_endpoint",
+            "use_fips_endpoint",
+            "use_path_style",
+            "force_path_style",
+            "insecure",
+        ],
+        "azurerm" => &[
+            "storage_account_name",
+            "container_name",
+            "key",
+            "resource_group_name",
+            "environment",
+            "metadata_host",
+            "timeout_seconds",
+            "snapshot",
+            "encryption_scope",
+            "subscription_id",
+            "tenant_id",
+            "client_id",
+            "client_id_file_path",
+            "client_certificate_path",
+            "client_secret_file_path",
+            "oidc_token_file_path",
+            "use_azuread_auth",
+            "use_oidc",
+            "use_msi",
+            "use_cli",
+            "use_aks_workload_identity",
+            "ado_service_connection_id",
+        ],
+        "gcs" => &[
+            "bucket",
+            "prefix",
+            "impersonate_service_account",
+            "kms_encryption_key",
+            "storage_custom_endpoint",
+            "universe_domain",
+        ],
+        _ => &[],
+    }
+}
+
+/// A `backend.config` key that may not be rendered into `backend.tf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendKeyProblem {
+    /// A documented credential or key-material parameter.
+    Credential(String),
+    /// Not a supported non-secret parameter of this backend type.
+    Unsupported(String),
+}
+
+/// The keys of `backend.config` that `backend.tf` must not carry.
+pub fn backend_key_problems(
+    kind: &str,
+    config: &BTreeMap<String, Value>,
+) -> Vec<BackendKeyProblem> {
+    let credentials = backend_credential_keys(kind);
+    let allowed = backend_allowed_keys(kind);
+    config
+        .keys()
+        .filter_map(|k| {
+            if credentials.contains(&k.as_str()) {
+                Some(BackendKeyProblem::Credential(k.clone()))
+            } else if !allowed.contains(&k.as_str()) {
+                Some(BackendKeyProblem::Unsupported(k.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The location of a remote state (`s3://bucket/[workspace_key_prefix/]key`,
+/// `azurerm://account/container/key`, `gcs://bucket/prefix`), to tell two targets that share
+/// one. None for local state, which lives in each target's own render directory.
+pub fn remote_state_location(b: &crate::model::Backend) -> Option<String> {
+    let get = |k: &str| {
+        b.config.get(k).map(|v| match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    };
+    let or_empty = |k: &str| get(k).unwrap_or_default();
+    match b.kind.as_str() {
+        "s3" => Some(format!(
+            "s3://{}/{}/{}",
+            or_empty("bucket"),
+            or_empty("workspace_key_prefix"),
+            or_empty("key")
+        )),
+        "azurerm" => Some(format!(
+            "azurerm://{}/{}/{}",
+            or_empty("storage_account_name"),
+            or_empty("container_name"),
+            or_empty("key")
+        )),
+        "gcs" => Some(format!(
+            "gcs://{}/{}",
+            or_empty("bucket"),
+            or_empty("prefix")
+        )),
+        _ => None,
+    }
+}
+
 pub fn remote_backend(infra: &Infrastructure) -> bool {
     infra.backend.as_ref().is_some_and(|b| b.kind != "local")
 }
@@ -241,6 +413,19 @@ pub fn render(
         pretty_json(&Value::Object(vars)),
     ));
     if let Some(b) = &infra.backend {
+        // Validation reports these (BST-3023/BST-3024); never write them, whatever the caller.
+        if let Some(p) = backend_key_problems(&b.kind, &b.config).first() {
+            let key = match p {
+                BackendKeyProblem::Credential(k) | BackendKeyProblem::Unsupported(k) => k,
+            };
+            return Err(BastionError::usage(
+                "BST-3023",
+                format!(
+                    "target {}: infrastructure.backend.config.{key} is not rendered into backend.tf",
+                    t.name
+                ),
+            ));
+        }
         let mut text = ctx.header(&t.name);
         text.push_str(&backend_tf(&b.kind, &b.config));
         files.push(RenderedFile::generated(format!("{wd}/backend.tf"), text));

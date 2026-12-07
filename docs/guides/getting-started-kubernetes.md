@@ -79,9 +79,10 @@ store, never from the command line.
 Put the printed `repository@sha256:...` reference into `products.nexus.image.reference`,
 replacing the example's all-zero placeholder digest, then re-lock. The reference becomes part of
 `ferrum-stack.lock`, so it works from any checkout. (Without it, the CLI falls back to the push
-record in the local `.bastion/builds/`.) A stack with no Nexus image gets warning BST-3091 from
-`validate`, and render stops with BST-4011 (exit 6). Kubernetes targets need a digest-pinned
-registry image; a local build is not enough.
+record in the local `.bastion/builds/`.) The image is locked once for the whole stack: an
+environment's `overrides` may not set `products.nexus.image` (BST-3026). A stack with no Nexus
+image gets warning BST-3091 from `validate`, and render stops with BST-4011 (exit 6). Kubernetes
+targets need a digest-pinned registry image; a local build is not enough.
 
 ## 4. Secrets on Kubernetes
 
@@ -284,7 +285,7 @@ ferrum-bastion deploy --env production --confirm production
 |---|---|
 | Deploying needs `--confirm <env>`, or the environment name typed at an interactive prompt | BST-5101, exit 5 |
 | `maintenanceWindow` (UTC only; `days`, `start`, `durationMinutes` 15-1440). Outside it the deploy is refused unless `--ignore-maintenance-window` is given | BST-5102, exit 5 |
-| `promotesFrom: staging`: the last successful deployment of `staging`, recorded in the same state directory, must have used the same lock digest | BST-5103, exit 5 |
+| `promotesFrom: staging`: on every target of `staging`, the latest successful deployment (verification passed), recorded in the same state directory, must have used the same lock digest; a `--target` run covers only its targets | BST-5103, exit 5 |
 | `--update-lock` is refused; change the lock with `ferrum-bastion lock` and review it like code | BST-4003, exit 5 |
 | Foundry static auth | BST-3011 |
 | The in-cluster evaluation PostgreSQL | BST-3032 |

@@ -16,7 +16,7 @@ use crate::redact::Redactor;
 use crate::render::{self, Context};
 use crate::runner::{CommandOutput, CommandSpec, RunError, Runner};
 use crate::secrets::Resolver;
-use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir};
+use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
 use crate::util::{Utc, absolute, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
 use serde_json::{Value, json};
@@ -236,6 +236,11 @@ pub fn run(
     // Every resolved secret value is registered here; everything printed (progress, reports,
     // errors, hints, diagnostics, human and JSON alike) passes through it last.
     let redactor = Redactor::new();
+    // The GitHub Actions OIDC request token may reach Azure OpenTofu commands (plan.rs,
+    // azure_oidc_request_env): never print it, wherever a tool echoes it.
+    if let Ok(t) = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN") {
+        redactor.add(&t);
+    }
     // Progress lines go to `err`; deployment waves log from several threads.
     let err = std::sync::Mutex::new(err);
     let log = |m: &str| {
@@ -600,17 +605,35 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
         .with_hint("wait for the window or pass --ignore-maintenance-window"));
     }
     if let Some(src) = &p.eff.env.promotes_from {
+        // Evidence covers every target of the source environment (a `--target` subset is not
+        // enough), each with a succeeded deployment, verification included, under this lock.
         let digest = p.lock.digest();
-        match state::last_successful_lock(&p.state, p.eff.stack(), src)? {
-            Some(d) if d == digest => {}
-            Some(d) => {
-                return Err(BastionError::policy("BST-5103", format!("{env} promotes from {src}, whose last successful deployment used lock {d}, not {digest}"))
-                    .with_hint(format!("deploy this lock to {src} first")));
-            }
-            None => {
-                return Err(BastionError::policy("BST-5103", format!("{env} promotes from {src}, which has no successful deployment recorded in {}", p.state.root.display()))
-                    .with_hint(format!("deploy {src} first (with the same state directory)")));
-            }
+        let source = load::effective(&p.loaded, &p.catalog, src)?;
+        let targets: Vec<String> = source.env.targets.iter().map(|t| t.name.clone()).collect();
+        let gaps = state::promotion_gaps(&p.state, p.eff.stack(), src, &targets, &digest)?;
+        if !gaps.is_empty() {
+            let detail: Vec<String> = gaps
+                .iter()
+                .map(|g| match g {
+                    state::PromotionGap::NeverDeployed(t) => {
+                        format!("target {t} has no successful deployment recorded")
+                    }
+                    state::PromotionGap::OtherLock(t, d) => {
+                        format!("target {t} was last deployed successfully with lock {d}")
+                    }
+                })
+                .collect();
+            return Err(BastionError::policy(
+                "BST-5103",
+                format!(
+                    "{env} promotes from {src}, but {src} has not been deployed and verified with lock {digest} on every target: {}",
+                    detail.join("; ")
+                ),
+            )
+            .with_hint(format!(
+                "deploy this lock to every target of {src} first (with the same state directory, {})",
+                p.state.root.display()
+            )));
         }
     }
     Ok(())
@@ -819,13 +842,33 @@ fn cmd_deploy(
             },
         );
         run = r;
-        if exit != Exit::Success {
+        // Judge this phase by its own steps: a resumed run still records the step that failed
+        // before (an apply, say), which this run is about to retry.
+        let prepared = infra_prep.iter().all(|st| {
+            run.steps
+                .iter()
+                .any(|r| r.id == st.id && r.status == StepStatus::Succeeded)
+        });
+        if !prepared {
+            let exit = if exit == Exit::Success {
+                Exit::Failure
+            } else {
+                exit
+            };
             return finish(s, &p, run, exit, &tcs);
         }
+        // The plans this run just saved (a resumed run plans again; a target whose apply already
+        // succeeded has nothing left to gate).
+        let applied: Vec<String> = run
+            .steps
+            .iter()
+            .filter(|st| st.id.ends_with("/infra-apply") && st.status == StepStatus::Succeeded)
+            .map(|st| st.target.clone())
+            .collect();
         let summaries: Vec<String> = run
             .steps
             .iter()
-            .filter(|st| st.id.ends_with("/infra-plan"))
+            .filter(|st| st.id.ends_with("/infra-plan") && !applied.contains(&st.target))
             .map(|st| format!("{}: {}", st.target, st.message.clone().unwrap_or_default()))
             .collect();
         let destroys = summaries.iter().any(|l| exec::plan_destroys(l));
@@ -1767,14 +1810,17 @@ pub fn destroy_targets(
 fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model::Infrastructure) {
     let ex = a.ex;
     let t = &tc.target;
+    // The run's own destroy plan: the plan inspected below is the plan applied.
+    let plan_file = format!("bastion-destroy-{}.tfplan", ex.run_id);
     let plan = tc.tofu(&[
         "plan",
         "-destroy",
         "-input=false",
-        "-out=bastion-destroy.tfplan",
+        &format!("-out={plan_file}"),
     ]);
-    let apply = tc.tofu(&["apply", "-input=false", "bastion-destroy.tfplan"]);
-    let (Some(pl), Some(ap), Some(dir)) = (plan, apply, tc.infra_dir()) else {
+    let show = tc.tofu(&["show", "-json", &plan_file]);
+    let apply = tc.tofu(&["apply", "-input=false", &plan_file]);
+    let (Some(pl), Some(sh), Some(ap), Some(dir)) = (plan, show, apply, tc.infra_dir()) else {
         return;
     };
     let action = format!("{}; {}", pl.display(), ap.display());
@@ -1810,7 +1856,12 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         .map(|i| ex.run(&i).map(|_| ()))
         .unwrap_or(Ok(()))
         .and_then(|_| ex.run(&pl).map(|_| ()))
+        // The plan JSON holds state values, sensitive ones included: never shown or recorded.
+        .and_then(|_| ex.run_read(&sh.sensitive()))
+        .and_then(|out| exec::check_destroy_plan_owner(&out.stdout, ex.ctx.stack(), ex.ctx.env()))
         .and_then(|_| ex.run(&ap).map(|_| ()));
+    // Spent or refused, the saved plan can hold sensitive values: remove it.
+    let _ = std::fs::remove_file(dir.join(&plan_file));
     a.act(&t.name, action, r);
 }
 

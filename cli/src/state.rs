@@ -383,23 +383,47 @@ pub fn read_history(state: &StateDir, stack: &str, env: &str) -> Result<Vec<Valu
         .collect())
 }
 
-/// Lock digest of the last successful deployment of an environment (for `promotesFrom`).
-pub fn last_successful_lock(state: &StateDir, stack: &str, env: &str) -> Result<Option<String>> {
-    Ok(read_history(state, stack, env)?
-        .into_iter()
-        .rev()
-        .find(|e| {
+/// Why one target of a source environment is not promotion evidence for a lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromotionGap {
+    /// No succeeded `deploy`/`apply` of the target is recorded.
+    NeverDeployed(String),
+    /// The target's latest succeeded deployment used another lock (digest given).
+    OtherLock(String, String),
+}
+
+/// Promotion evidence (`promotesFrom`): for every target of the source environment, the
+/// latest succeeded `deploy` or `apply` that covered it must have used `digest`. A succeeded run
+/// includes its passing verify step (a skipped or failed verification makes a run partial or
+/// failed), and a run limited with `--target` covers only the targets it ran. Returns the
+/// targets that lack evidence; empty means the promotion may proceed.
+pub fn promotion_gaps(
+    state: &StateDir,
+    stack: &str,
+    env: &str,
+    targets: &[String],
+    digest: &str,
+) -> Result<Vec<PromotionGap>> {
+    let history = read_history(state, stack, env)?;
+    let mut gaps = Vec::new();
+    for target in targets {
+        let latest = history.iter().rev().find(|e| {
             e.get("status").and_then(Value::as_str) == Some("succeeded")
                 && matches!(
                     e.get("command").and_then(Value::as_str),
                     Some("deploy") | Some("apply")
                 )
-        })
-        .and_then(|e| {
-            e.get("lockDigest")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        }))
+                && e.get("targets")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target.as_str())))
+        });
+        match latest.and_then(|e| e.get("lockDigest").and_then(Value::as_str)) {
+            Some(d) if d == digest => {}
+            Some(d) => gaps.push(PromotionGap::OtherLock(target.clone(), d.to_string())),
+            None => gaps.push(PromotionGap::NeverDeployed(target.clone())),
+        }
+    }
+    Ok(gaps)
 }
 
 /// Whether the history of an environment records a succeeded infrastructure apply of `target`
@@ -522,9 +546,19 @@ mod tests {
         assert_eq!(back, run);
         assert!(RunRecord::load(&state, "../etc").is_err());
         append_history(&state, "s", "dev", &history_entry(&run, &["t".into()])).unwrap();
+        let both = ["t".to_string(), "u".to_string()];
         assert_eq!(
-            last_successful_lock(&state, "s", "dev").unwrap().as_deref(),
-            Some("sha256:x")
+            promotion_gaps(&state, "s", "dev", &both, "sha256:x").unwrap(),
+            vec![PromotionGap::NeverDeployed("u".into())]
+        );
+        assert_eq!(
+            promotion_gaps(&state, "s", "dev", &both[..1], "sha256:y").unwrap(),
+            vec![PromotionGap::OtherLock("t".into(), "sha256:x".into())]
+        );
+        assert!(
+            promotion_gaps(&state, "s", "dev", &both[..1], "sha256:x")
+                .unwrap()
+                .is_empty()
         );
         #[cfg(unix)]
         {

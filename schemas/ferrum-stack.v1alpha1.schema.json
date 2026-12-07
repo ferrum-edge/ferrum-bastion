@@ -206,6 +206,7 @@
             "image": {
               "type": "object",
               "additionalProperties": false,
+              "description": "digest-pinned Nexus image, locked once for the whole stack: environment overrides may not set it (BST-3026)",
               "required": ["reference"],
               "properties": {"reference": {"type": "string", "pattern": "^[^\\s@]+@sha256:[0-9a-f]{64}$"}}
             },
@@ -399,7 +400,7 @@
           "required": ["type"],
           "properties": {
             "type": {"enum": ["local", "s3", "azurerm", "gcs"]},
-            "config": {"type": "object", "additionalProperties": {"type": ["string", "boolean", "number"]}}
+            "config": {"type": "object", "description": "documented non-secret parameters of the backend type only (backend.tf is generated and shareable): credential parameters are refused (BST-3023) and so is any other unknown key (BST-3024); authenticate the backend natively", "additionalProperties": {"type": ["string", "boolean", "number"]}}
           }
         }
       }
@@ -466,7 +467,7 @@
         "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}, "minItems": 1},
         "rollout": {"$ref": "#/$defs/rollout"},
         "maintenanceWindow": {"$ref": "#/$defs/maintenanceWindow"},
-        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose last successful lock digest must equal this one before deploy"}
+        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose every target must have been deployed and verified successfully with this lock digest before deploy"}
       }
     },
     "stackSpec": {

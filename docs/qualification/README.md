@@ -109,7 +109,8 @@ Use a dedicated sandbox account, subscription or project with nothing else in it
    | Google Cloud | `BASTION_QUAL_GCP_WORKLOAD_IDENTITY_PROVIDER`, `BASTION_QUAL_GCP_SERVICE_ACCOUNT`, `BASTION_QUAL_GCP_PROJECT_ID`, `BASTION_QUAL_GCP_STATE_BUCKET` |
 
    No long-lived cloud secret is stored. Azure uses the azurerm provider's and backend's own
-   GitHub OIDC support (`ARM_USE_OIDC`). AWS uses `aws-actions/configure-aws-credentials`, and Google
+   GitHub OIDC support (`ARM_USE_OIDC`); Bastion passes the job's OIDC request variables to
+   those `tofu` commands only. AWS uses `aws-actions/configure-aws-credentials`, and Google
    Cloud uses `google-github-actions/auth`, both pinned by commit.
 
 ### Running it

@@ -41,7 +41,7 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
 - `validate`, `lock`, `render`, `plan`, `inventory` and `catalog` work only on local files. They
   call no cloud or cluster API.
 - `deploy` never runs `tofu`/`terraform`. Infrastructure steps run only in `provision` and `apply`.
-- `provision` (and the first half of `apply`) runs `tofu init` and `tofu plan -out=bastion.tfplan`,
+- `provision` (and the first half of `apply`) runs `tofu init` and `tofu plan -out=bastion-<run-id>.tfplan`,
   prints a summary of the plan (with a warning when the plan destroys resources), and applies it
   only after confirmation:
   - outside protected environments the confirmation comes after the plan: you type the
@@ -54,18 +54,33 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
 - A protected environment refuses experimental components (an experimental profile, target type,
   or infrastructure provider being applied) unless `--allow-experimental` is given (BST-5106,
   exit 5). Every cloud provider is `experimental` today.
-- After confirmation the CLI applies exactly the saved plan file (`tofu apply bastion.tfplan`),
-  not a fresh plan.
+- After confirmation the CLI applies exactly the plan file this run saved
+  (`tofu apply bastion-<run-id>.tfplan`), not a fresh plan and never another run's plan, then
+  removes the file (a saved plan can hold sensitive values). A resumed run (`--resume`) plans
+  again and passes the same gates before it applies, unless its apply already succeeded.
 - `destroy` runs `tofu plan -destroy` and applies it only after `--confirm <env>` (and
   `--allow-protected` for protected environments). That removes the target's whole blueprint,
   including any database, disks and load balancer; there is no variant that keeps data. So a
   target with managed infrastructure also needs `--delete-data`: without it, `destroy` refuses
   before any prompt or removal (BST-5203, exit 5). Use `--target` to destroy only other targets.
+  Before applying the destroy plan it checks the plan's state: the blueprint's ownership output
+  must name this stack and environment, and no resource to delete may be tagged for another one
+  (BST-5204); a state whose owner cannot be established is not destroyed (BST-5205). Two targets
+  of a stack may not share a remote state (BST-3025).
   Targets with `ownership: existing` render no infrastructure and are never touched.
 - Blueprints are brownfield first: pass the IDs of networks, databases and DNS zones you already
   have and they are looked up, not created or modified. Everything a blueprint creates is tagged
   `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.
 - Bastion never creates the state backend; `backend.tf` only points at the one you declare.
+  `backend.config` takes only the documented non-secret parameters of the backend type (for
+  example `bucket`, `key`, `region`, `encrypt`, `use_lockfile`, `profile`, `role_arn` for s3;
+  `storage_account_name`, `container_name`, `key`, `use_oidc`, `use_azuread_auth` for azurerm;
+  `bucket`, `prefix`, `impersonate_service_account` for gcs). `backend.tf` is a generated file
+  you may share or commit, so credential parameters (`access_key`, `secret_key`, `token`,
+  `sas_token`, `client_secret`, `credentials`, `access_token`, customer-provided encryption keys
+  and the like) are refused (BST-3023), and so is any key Bastion does not know (BST-3024).
+  Authenticate the backend natively instead: a profile or role, OIDC, a managed identity,
+  application default credentials, or the provider's environment variables.
 
 Cost drivers per provider are listed on the provider pages and per profile in
 [`docs/profiles.md`](../profiles.md). Bastion does not estimate costs.
@@ -87,7 +102,12 @@ targets:
 ```
 
 `vm.inventoryFile` can name an existing Ansible inventory instead of `hosts` (exactly one of the
-two, BST-3062). `installMethod` is `binary` or `container`.
+two, BST-3062). Bastion then writes its group variables next to the playbooks
+(`playbooks/group_vars/`), where Ansible finds them whatever the inventory's location. Normal
+Ansible precedence applies: they override your inventory's `group_vars/all`, but a group or host
+variable of your inventory (`group_vars/ferrum_edge/`, `host_vars/`) still overrides them, so do
+not set the variables Bastion writes there.
+`installMethod` is `binary` or `container`.
 
 ```bash
 export FERRUM_EDGE_ADMIN_JWT=... FERRUM_EDGE_BASIC_AUTH_HMAC=... FERRUM_EDGE_METRICS_BEARER=...
@@ -204,7 +224,10 @@ rendered/<stack>/<env>/<target>/
 Every `tofu` call runs with `-input=false`, `TF_IN_AUTOMATION=1` and the `default` workspace, in
 that working directory. Cloud credentials come from your normal provider configuration (AWS
 profile or SSO, Azure CLI login or `ARM_*`, Application Default Credentials); Bastion never stores
-them. `provision` saves the blueprint outputs (`tofu output -json`, sensitive values left out) and
+them. For Azure with GitHub Actions OIDC (`ARM_USE_OIDC=true` or the azurerm backend's
+`use_oidc: true`), the `tofu` commands of that target also receive `ACTIONS_ID_TOKEN_REQUEST_URL`
+and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, which the azurerm provider and backend use to fetch the ID
+token; no other command does. `provision` saves the blueprint outputs (`tofu output -json`, sensitive values left out) and
 `status` shows them as they are, but the only output the CLI uses is `gateway_endpoints` (for
 `verify`, Anvil acceptance and the proxy URL). Outputs such as `database_url_secret_ref` and
 `ansible_inventory` are for you; Bastion does not read them.

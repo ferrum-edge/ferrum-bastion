@@ -1389,17 +1389,24 @@ impl<'a> Executor<'a> {
                     &tc.tofu(&[
                         "plan",
                         "-input=false",
-                        &format!("-out={}", render::infra::PLAN_FILE),
+                        &format!("-out={}", render::infra::run_plan_file(&self.run_id)),
                     ])
                     .ok_or_else(none)?,
                 )?;
                 Ok(plan_summary(&out.stdout))
             }
             _ => {
-                self.run(
-                    &tc.tofu(&["apply", "-input=false", render::infra::PLAN_FILE])
+                // Only the plan this run created and gated, never another run's saved plan.
+                let plan_file = render::infra::run_plan_file(&self.run_id);
+                let wd = tc.infra_dir().ok_or_else(none)?;
+                let applied = self.run(
+                    &tc.tofu(&["apply", "-input=false", &plan_file])
                         .ok_or_else(none)?,
-                )?;
+                );
+                // Applied or not, the saved plan is spent (OpenTofu refuses a stale plan) and
+                // can hold sensitive values: remove it.
+                let _ = std::fs::remove_file(wd.join(&plan_file));
+                applied?;
                 // stdout carries sensitive output values: never echoed on failure.
                 let out =
                     self.run_read(&tc.tofu(&["output", "-json"]).ok_or_else(none)?.sensitive())?;
@@ -1756,7 +1763,8 @@ impl<'a> Executor<'a> {
             .ctx
             .state
             .runtime_dir()
-            .join(format!("anvil-{}", self.run_id));
+            // Per target: targets of one wave run concurrently and each removes its own copy.
+            .join(format!("anvil-{}-{}", self.run_id, tc.target.name));
         let res = (|| -> Result<CommandOutput> {
             for f in &files {
                 let rel = f.path.trim_start_matches("integrations/anvil/");
@@ -2163,6 +2171,118 @@ pub fn parse_lease(text: &str) -> Option<LeaseState> {
     })
 }
 
+/// Ownership keys every blueprint puts on its resources and returns in its `labels` (AWS, GCP)
+/// or `tags` (Azure) output (render contract section 7).
+const OWNER_KEYS: [&str; 3] = ["managed-by", "bastion-stack", "bastion-environment"];
+
+/// Establish, from a saved destroy plan (`tofu show -json <plan>`), that the selected state
+/// belongs to this stack and environment before anything is destroyed. The identity comes from
+/// the blueprint's ownership output in the state (`prior_state`), or, when the state has no such
+/// output (an apply that failed early), from the ownership tags of the resources the plan
+/// deletes. Any resource or output naming another stack or environment, or a state whose owner
+/// cannot be established, refuses the destroy. A plan that deletes nothing passes.
+pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Result<()> {
+    let refuse = |code: &str, why: String| {
+        Err(
+            BastionError::policy(code, format!("{why}; nothing was destroyed")).with_hint(
+                "check infrastructure.backend: it must select this stack environment's own state",
+            ),
+        )
+    };
+    let plan: Value = match serde_json::from_str(plan_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return refuse(
+                "BST-5205",
+                format!(
+                    "the saved destroy plan could not be read as JSON ({e}): the owner of the state is not established"
+                ),
+            );
+        }
+    };
+    let want = [
+        ("managed-by", "ferrum-bastion"),
+        ("bastion-stack", stack),
+        ("bastion-environment", env),
+    ];
+    // A map of tags/labels: Some(true) when it names this stack environment, Some(false) when it
+    // names another one, None when it carries no ownership key at all.
+    let judge = |m: &serde_json::Map<String, Value>| -> Option<bool> {
+        if !OWNER_KEYS.iter().any(|k| m.contains_key(*k)) {
+            return None;
+        }
+        Some(
+            want.iter()
+                .all(|(k, v)| m.get(*k).and_then(Value::as_str) == Some(*v)),
+        )
+    };
+    let deleted: Vec<&Value> = plan
+        .get("resource_changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rc| rc.get("mode").and_then(Value::as_str) != Some("data"))
+        .filter(|rc| {
+            rc.pointer("/change/actions")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("delete")))
+        })
+        .collect();
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let mut matching = 0usize;
+    for rc in &deleted {
+        let address = rc.get("address").and_then(Value::as_str).unwrap_or("?");
+        for key in [
+            "tags_all",
+            "tags",
+            "labels",
+            "effective_labels",
+            "terraform_labels",
+        ] {
+            if let Some(m) = rc
+                .pointer(&format!("/change/before/{key}"))
+                .and_then(Value::as_object)
+            {
+                match judge(m) {
+                    Some(true) => matching += 1,
+                    Some(false) => {
+                        return refuse(
+                            "BST-5204",
+                            format!(
+                                "the destroy plan deletes {address}, whose ownership tags do not name {stack}/{env}"
+                            ),
+                        );
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let owner_output = ["labels", "tags"].iter().find_map(|k| {
+        plan.pointer(&format!("/prior_state/values/outputs/{k}/value"))
+            .and_then(Value::as_object)
+    });
+    match owner_output.and_then(judge) {
+        Some(true) => Ok(()),
+        Some(false) => refuse(
+            "BST-5204",
+            format!(
+                "the selected state belongs to another stack or environment: its ownership output does not name {stack}/{env}"
+            ),
+        ),
+        None if matching > 0 => Ok(()),
+        None => refuse(
+            "BST-5205",
+            format!(
+                "the owner of the selected state cannot be established: it has no ownership output and none of the {} resource(s) the plan deletes carries ownership tags for {stack}/{env}",
+                deleted.len()
+            ),
+        ),
+    }
+}
+
 /// `Plan: X to add, Y to change, Z to destroy.` line of a tofu/terraform plan.
 pub fn plan_summary(stdout: &str) -> String {
     stdout
@@ -2350,6 +2470,73 @@ mod tests {
             None
         );
         assert_eq!(parse_helm_list(r#"[{"chart":"x"}]"#), None);
+    }
+
+    fn destroy_plan(outputs: Value, resources: Value) -> String {
+        json!({
+            "format_version": "1.2",
+            "prior_state": {"values": {"outputs": outputs}},
+            "resource_changes": resources,
+        })
+        .to_string()
+    }
+
+    fn deleted(address: &str, before: Value) -> Value {
+        json!({"address": address, "mode": "managed", "change": {"actions": ["delete"], "before": before}})
+    }
+
+    #[test]
+    fn destroy_plans_must_name_this_stack_environment() {
+        let ours = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "team": "x"});
+        let theirs = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "production"});
+        let untagged = deleted("aws_iam_role_policy_attachment.ssm", json!({"role": "r"}));
+        let check = |p: String| check_destroy_plan_owner(&p, "shop", "staging");
+        // The blueprint's ownership output names this stack environment (AWS/GCP `labels`,
+        // Azure `tags`).
+        for key in ["labels", "tags"] {
+            let p = destroy_plan(
+                json!({key: {"sensitive": false, "value": ours}}),
+                json!([untagged, deleted("aws_lb.this", json!({"tags_all": ours}))]),
+            );
+            assert!(check(p).is_ok(), "{key}");
+        }
+        // The production state selected by a staging stack (shared account, wrong key).
+        let p = destroy_plan(
+            json!({"labels": {"sensitive": false, "value": theirs}}),
+            json!([deleted("aws_lb.this", json!({"tags_all": theirs}))]),
+        );
+        let e = check(p).unwrap_err();
+        assert_eq!(e.code, "BST-5204", "{e:?}");
+        assert_eq!(e.exit, crate::error::Exit::Policy);
+        // A matching output, but a deleted resource tagged for another environment.
+        let p = destroy_plan(
+            json!({"labels": {"sensitive": false, "value": ours}}),
+            json!([deleted(
+                "google_compute_instance.x",
+                json!({"labels": theirs})
+            )]),
+        );
+        assert_eq!(check(p).unwrap_err().code, "BST-5204");
+        // No ownership output (an apply that failed early): resource tags decide.
+        let p = destroy_plan(
+            json!({}),
+            json!([
+                untagged,
+                deleted("azurerm_resource_group.this", json!({"tags": ours}))
+            ]),
+        );
+        assert!(check(p).is_ok());
+        // Nothing establishes the owner: refused.
+        let p = destroy_plan(json!({}), json!([untagged]));
+        assert_eq!(check(p).unwrap_err().code, "BST-5205");
+        assert_eq!(check("not json".into()).unwrap_err().code, "BST-5205");
+        // Nothing to delete (an empty state): nothing to establish.
+        let p = destroy_plan(
+            json!({}),
+            json!([{"address": "data.aws_ami.x", "mode": "data", "change": {"actions": ["delete"]}}]),
+        );
+        assert!(check(p).is_ok());
+        assert!(check(json!({"format_version": "1.2"}).to_string()).is_ok());
     }
 
     #[test]

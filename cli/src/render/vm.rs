@@ -226,6 +226,18 @@ fn release_binary_url(ctx: &Context) -> Option<(String, BTreeMap<String, String>
     ))
 }
 
+/// Where the generated group variables go. Ansible reads `group_vars/` next to the inventory
+/// source and next to the playbook. With the generated `inventory.yml` that is the target
+/// directory; with `vm.inventoryFile` the inventory lives elsewhere, so they go next to the
+/// playbooks (`playbooks/group_vars/`), where every Bastion playbook finds them.
+pub fn group_vars_dir(vm: &crate::model::VmTarget) -> &'static str {
+    if vm.inventory_file.is_some() {
+        "playbooks/group_vars"
+    } else {
+        "group_vars"
+    }
+}
+
 fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<Value> {
     let eff = ctx.eff;
     let edge = &eff.products.edge;
@@ -425,23 +437,24 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
             &inventory(eff, t),
         )?);
     }
+    let gv = group_vars_dir(&vm);
     files.push(yaml_file(
         ctx,
         &t.name,
-        "group_vars/all/bastion.yml",
+        &format!("{gv}/all/bastion.yml"),
         &group_vars(ctx, t, &mut diags)?,
     )?);
     if eff.products.edge.mode() == EdgeMode::CpDp {
         files.push(yaml_file(
             ctx,
             &t.name,
-            "group_vars/ferrum_cp/bastion.yml",
+            &format!("{gv}/ferrum_cp/bastion.yml"),
             &json!({"ferrum_edge_mode": "cp"}),
         )?);
         files.push(yaml_file(
             ctx,
             &t.name,
-            "group_vars/ferrum_dp/bastion.yml",
+            &format!("{gv}/ferrum_dp/bastion.yml"),
             &json!({"ferrum_edge_mode": "dp", "ferrum_edge_cp_grpc_urls": cp_grpc_urls(eff).join(",")}),
         )?);
     }
@@ -460,7 +473,11 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         eff.profile,
         ctx.lock.digest()
     );
-    r.push_str("## Files\n\n| File | Origin |\n|---|---|\n| `inventory.yml` | generated from `vm.hosts` (absent when `vm.inventoryFile` is used) |\n| `group_vars/all/bastion.yml` | generated: render contract section 4 variables |\n| `playbooks/`, `roles/`, `ansible.cfg` | bundle `ansible/`, copied verbatim |\n\n");
+    if vm.inventory_file.is_some() {
+        r.push_str(&format!("## Files\n\n| File | Origin |\n|---|---|\n| `{gv}/all/bastion.yml` | generated: render contract section 4 variables, next to the playbooks because the inventory (`vm.inventoryFile`) lives elsewhere: Ansible reads group variables next to the inventory or next to the playbook |\n| `playbooks/`, `roles/`, `ansible.cfg` | bundle `ansible/`, copied verbatim |\n\n"));
+    } else {
+        r.push_str("## Files\n\n| File | Origin |\n|---|---|\n| `inventory.yml` | generated from `vm.hosts` (absent when `vm.inventoryFile` is used) |\n| `group_vars/all/bastion.yml` | generated: render contract section 4 variables |\n| `playbooks/`, `roles/`, `ansible.cfg` | bundle `ansible/`, copied verbatim |\n\n");
+    }
     r.push_str("## Secrets\n\nSecret values are never written here. The playbook reads them from the controller\nenvironment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0640, root:ferrum):\n\n");
     for name in secret_env_names(eff) {
         r.push_str(&format!("- `{name}`\n"));

@@ -5,13 +5,14 @@
 use crate::error::{BastionError, Result};
 use crate::lock::BASTION_VERSION;
 use crate::model::{API_VERSION, Effective, Target, TargetType};
-use crate::render::infra::{PLAN_FILE, workdir};
+use crate::render::infra::{run_plan_file, workdir};
 use crate::render::kubernetes::{self, Layout};
 use crate::render::{self, Context};
 use crate::runner::CommandSpec;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -74,7 +75,48 @@ pub struct TargetCtx {
     /// Ownership labels as a selector (`bastion.ferrumedge.com/stack=...,...`): Helm release
     /// labels and the selector that proves a release was installed by Bastion.
     pub owner_selector: String,
+    /// Extra environment of this target's OpenTofu commands only (see
+    /// [`azure_oidc_request_env`]). Never shown: command displays carry argv only.
+    pub provisioner_env: BTreeMap<String, String>,
 }
+
+/// GitHub Actions' OIDC request variables, which the azurerm provider and backend read to
+/// fetch the ID token when OIDC authentication is on (`ARM_USE_OIDC`, or the backend's
+/// `use_oidc`). The runner does not pass them to children in general (the request token can
+/// mint ID tokens for the workflow): only the OpenTofu commands of a target whose managed
+/// infrastructure is Azure and uses OIDC receive them.
+pub fn azure_oidc_request_env(
+    t: &Target,
+    get: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let Some(infra) = t.managed_infra() else {
+        return env;
+    };
+    let truthy = |v: &str| matches!(v, "1" | "t" | "T" | "true" | "True" | "TRUE");
+    let backend_oidc = infra.backend.as_ref().is_some_and(|b| {
+        b.kind == "azurerm"
+            && b.config
+                .get("use_oidc")
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_str().is_some_and(truthy))
+    });
+    let env_oidc = get("ARM_USE_OIDC").is_some_and(|v| truthy(v.trim()));
+    if infra.provider != "azure" || !(env_oidc || backend_oidc) {
+        return env;
+    }
+    for k in OIDC_REQUEST_VARS {
+        if let Some(v) = get(k).filter(|v| !v.is_empty()) {
+            env.insert((*k).to_string(), v);
+        }
+    }
+    env
+}
+
+/// The GitHub Actions OIDC request variables (URL and bearer token).
+pub const OIDC_REQUEST_VARS: &[&str] = &[
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+];
 
 impl TargetCtx {
     pub fn kubectl(&self, args: &[&str]) -> CommandSpec {
@@ -251,13 +293,15 @@ impl TargetCtx {
         let wd = self.infra_dir()?;
         let mut argv = vec![format!("-chdir={}", wd.display())];
         argv.extend(args.iter().map(|s| s.to_string()));
-        Some(
-            CommandSpec::new(infra.tool(), argv)
-                .env("TF_IN_AUTOMATION", "1")
-                .env("TF_INPUT", "0")
-                .env("TF_WORKSPACE", "default")
-                .timeout(self.timeout.max(Duration::from_secs(1800))),
-        )
+        let mut spec = CommandSpec::new(infra.tool(), argv)
+            .env("TF_IN_AUTOMATION", "1")
+            .env("TF_INPUT", "0")
+            .env("TF_WORKSPACE", "default")
+            .timeout(self.timeout.max(Duration::from_secs(1800)));
+        for (k, v) in &self.provisioner_env {
+            spec = spec.env(k, v.clone());
+        }
+        Some(spec)
     }
 }
 
@@ -303,7 +347,9 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                 StepKind::InfraInit,
             ));
         }
-        if let Some(c) = tc.tofu(&["plan", "-input=false", &format!("-out={PLAN_FILE}")]) {
+        // Each run saves its own plan; the run id is known only when the run starts.
+        let plan_file = run_plan_file("<run-id>");
+        if let Some(c) = tc.tofu(&["plan", "-input=false", &format!("-out={plan_file}")]) {
             v.push(step(
                 t,
                 "infra-plan",
@@ -313,7 +359,7 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                 StepKind::InfraPlan,
             ));
         }
-        if let Some(c) = tc.tofu(&["apply", "-input=false", PLAN_FILE]) {
+        if let Some(c) = tc.tofu(&["apply", "-input=false", &plan_file]) {
             v.push(step(
                 t,
                 "infra-apply",
@@ -694,5 +740,108 @@ pub fn target_ctx(
         timeout,
         project,
         owner_selector: render::owner_selector(ctx.eff),
+        provisioner_env: azure_oidc_request_env(t, |k| std::env::var(k).ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(provider: &str, backend: Value) -> Target {
+        let mut t = json!({
+            "name": "fleet",
+            "type": "vm",
+            "infrastructure": {"provider": provider, "ownership": "managed", "blueprint": "x"}
+        });
+        if !backend.is_null() {
+            t["infrastructure"]["backend"] = backend;
+        }
+        match serde_json::from_value(t) {
+            Ok(t) => t,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    const REQUEST: &[(&str, &str)] = &[
+        (
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "https://token.example/request",
+        ),
+        ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "request-token-value"),
+    ];
+
+    fn with(extra: (&'static str, &'static str)) -> Vec<(&'static str, &'static str)> {
+        REQUEST.iter().copied().chain([extra]).collect()
+    }
+
+    #[test]
+    fn oidc_request_variables_reach_only_azure_oidc_provisioning() {
+        let on = with(("ARM_USE_OIDC", "true"));
+        let got = azure_oidc_request_env(&target("azure", Value::Null), env(&on));
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .map(String::as_str),
+            Some("request-token-value")
+        );
+        // OIDC through the backend's own setting.
+        let backend = json!({"type": "azurerm", "config": {"use_oidc": true}});
+        assert_eq!(
+            azure_oidc_request_env(&target("azure", backend), env(REQUEST)).len(),
+            2
+        );
+        // No OIDC, another provider, or no managed infrastructure: nothing is forwarded.
+        assert!(azure_oidc_request_env(&target("azure", Value::Null), env(REQUEST)).is_empty());
+        let off = with(("ARM_USE_OIDC", "false"));
+        assert!(azure_oidc_request_env(&target("azure", Value::Null), env(&off)).is_empty());
+        assert!(azure_oidc_request_env(&target("aws", Value::Null), env(&on)).is_empty());
+        let mut existing = target("azure", Value::Null);
+        if let Some(i) = existing.infrastructure.as_mut() {
+            i.ownership = crate::model::InfraOwnership::Existing;
+        }
+        assert!(azure_oidc_request_env(&existing, env(&on)).is_empty());
+    }
+
+    #[test]
+    fn provisioner_env_is_on_tofu_commands_only_and_never_displayed() {
+        let tc = TargetCtx {
+            target: target("azure", Value::Null),
+            dir: PathBuf::from("/state/deployed/s/e/fleet"),
+            compose: Vec::new(),
+            layout: None,
+            timeout: Duration::from_secs(60),
+            project: None,
+            owner_selector: String::new(),
+            provisioner_env: BTreeMap::from([(
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN".to_string(),
+                "request-token-value".to_string(),
+            )]),
+        };
+        let Some(spec) = tc.tofu(&["plan"]) else {
+            panic!("no tofu command for a managed target");
+        };
+        assert_eq!(
+            spec.env
+                .get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .map(String::as_str),
+            Some("request-token-value")
+        );
+        assert!(!spec.display().contains("request-token-value"));
+        assert!(!format!("{spec:?}").contains("request-token-value"));
+        assert!(
+            !tc.kubectl(&["get", "pods"])
+                .env
+                .contains_key("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        );
+    }
 }

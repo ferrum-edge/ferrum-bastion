@@ -1460,6 +1460,173 @@ fn secret_values_never_reach_output_untrimmed_or_encoded() {
 }
 
 #[test]
+fn external_inventories_get_group_vars_next_to_the_playbooks() {
+    let f = Fixture::new("vm-gateway");
+    let mut stack = std::fs::read_to_string(f.stack()).unwrap();
+    for (env, file) in [
+        ("FERRUM_EDGE_ADMIN_JWT", "admin.jwt"),
+        ("FERRUM_EDGE_BASIC_AUTH_HMAC", "hmac"),
+        ("FERRUM_EDGE_METRICS_BEARER", "bearer"),
+    ] {
+        std::fs::write(
+            f.dir.join(file),
+            format!("{file}-value-0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        stack = stack.replace(&format!("{{env: {env}}}"), &format!("{{file: {file}}}"));
+    }
+    std::fs::write(f.stack(), stack).unwrap();
+    edit_stack(
+        &f,
+        "            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
+        "            inventoryFile: inventory/hosts.yml\n",
+    );
+    std::fs::create_dir_all(f.dir.join("inventory")).unwrap();
+    std::fs::write(
+        f.dir.join("inventory/hosts.yml"),
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1: {ansible_host: 10.20.0.11}\n",
+    )
+    .unwrap();
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let dir = f.state().join("deployed/edge-gw/staging/dc1");
+    let files = common::files_under(&dir);
+    // Ansible finds group variables next to the inventory or the playbook: the external
+    // inventory lives elsewhere, so they are written next to the playbooks.
+    assert!(
+        files.contains(&"playbooks/group_vars/all/bastion.yml".to_string()),
+        "{files:#?}"
+    );
+    assert!(
+        !files.iter().any(|p| p.starts_with("group_vars/")),
+        "{files:#?}"
+    );
+    assert!(!files.contains(&"inventory.yml".to_string()), "{files:#?}");
+    let calls = fake.calls();
+    let site = find(&calls, &["ansible-playbook", "playbooks/site.yml"]);
+    assert_eq!(site.len(), 1);
+    let argv = site[0].argv();
+    let inventory = f.dir.join("inventory/hosts.yml").display().to_string();
+    assert!(
+        argv.windows(2).any(|w| w[0] == "-i" && w[1] == inventory),
+        "{argv:?}"
+    );
+    assert_eq!(site[0].cwd.as_deref(), Some(dir.as_path()));
+    // The generated variables are there for every Bastion playbook.
+    let vars = std::fs::read_to_string(dir.join("playbooks/group_vars/all/bastion.yml")).unwrap();
+    assert!(vars.contains("bastion_stack"), "{vars}");
+}
+
+/// The vm-gateway fixture with file secret refs and two staging targets, dc1 and dc2.
+fn vm_gateway_with_two_staging_targets() -> Fixture {
+    let f = Fixture::new("vm-gateway");
+    let mut stack = std::fs::read_to_string(f.stack()).unwrap();
+    for (env, file) in [
+        ("FERRUM_EDGE_ADMIN_JWT", "admin.jwt"),
+        ("FERRUM_EDGE_BASIC_AUTH_HMAC", "hmac"),
+        ("FERRUM_EDGE_METRICS_BEARER", "bearer"),
+    ] {
+        std::fs::write(
+            f.dir.join(file),
+            format!("{file}-value-0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        stack = stack.replace(&format!("{{env: {env}}}"), &format!("{{file: {file}}}"));
+    }
+    std::fs::write(f.stack(), stack).unwrap();
+    edit_stack(
+        &f,
+        "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
+        "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n        - name: dc2\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n",
+    );
+    f
+}
+
+#[test]
+fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil:\n      acceptance: true\n",
+    );
+    f.lock();
+    let fake = FakeRunner::new();
+    // Each acceptance run sees its own complete copy of the suite while it runs.
+    type Seen = (String, std::path::PathBuf, bool, bool);
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let record = seen.clone();
+    fake.on_fn(&["--base-url"], move |spec| {
+        let cwd = spec.cwd.clone().unwrap_or_default();
+        let script = cwd.join("run-acceptance.sh");
+        let at_start = script.is_file();
+        // Give the other target time to finish and clean up, as a fast run would.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let at_end = script.is_file();
+        let url = spec.args.get(1).cloned().unwrap_or_default();
+        record.lock().unwrap().push((url, cwd, at_start, at_end));
+        CommandOutput::ok("passed")
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, "http://10.20.0.11:8000");
+    assert_eq!(seen[1].0, "http://10.21.0.11:8000");
+    assert_ne!(seen[0].1, seen[1].1);
+    for ((_, cwd, at_start, at_end), target) in seen.iter().zip(["dc1", "dc2"]) {
+        assert!(*at_start && *at_end, "suite missing while it ran: {cwd:?}");
+        let name = cwd.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with(&format!("-{target}")), "{name}");
+        assert!(!cwd.exists(), "runtime copy left behind: {cwd:?}");
+    }
+}
+
+#[test]
+fn promotion_needs_every_source_target_deployed_with_the_lock() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let production = ["deploy", "--env", "production", "--confirm", "production"];
+    // Staging deployed on one of its two targets only: not promotion evidence.
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &production);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5103"), "{doc:#}");
+    assert!(
+        text.contains("target dc2 has no successful deployment recorded"),
+        "{doc:#}"
+    );
+    assert!(!text.contains("target dc1"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    // A failed verification on dc2 is not evidence either: the run is not succeeded.
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        2,
+        "fatal: gw-3 unhealthy",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc2"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("target dc2"), "{doc:#}");
+    // Every staging target deployed and verified with this lock: production may proceed.
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc2"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &production);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+}
+
+#[test]
 fn vm_deploy_passes_secrets_through_the_environment_only() {
     let f = Fixture::new("vm-gateway");
     // Point the secret refs at files instead of the operator's environment.
@@ -1617,8 +1784,13 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
         ["init", "plan", "apply", "output"],
         "{verbs:?}"
     );
-    assert!(tofu[1].iter().any(|x| x == "-out=bastion.tfplan"));
-    assert_eq!(tofu[2].last().map(String::as_str), Some("bastion.tfplan"));
+    // The saved plan is the run's own file, and apply uses exactly that file.
+    let run_plan = format!("bastion-{}.tfplan", doc["runId"].as_str().unwrap());
+    assert!(
+        tofu[1].iter().any(|x| *x == format!("-out={run_plan}")),
+        "{tofu:?}"
+    );
+    assert_eq!(tofu[2].last(), Some(&run_plan), "{tofu:?}");
     for c in calls.iter().filter(|c| c.program == "tofu") {
         assert_eq!(c.env.get("TF_IN_AUTOMATION").map(String::as_str), Some("1"));
         assert!(c.env.contains_key("TF_WORKSPACE"));
@@ -1751,6 +1923,42 @@ fn fleet_fake(plan: &str) -> FakeRunner {
 }
 
 #[test]
+fn backend_credentials_never_reach_backend_tf() {
+    let f = Fixture::new("aws-vm-fleet");
+    let secret = "wJalrXUtnFEMI-K7MDENG-bPxRfiCYEXAMPLEKEY";
+    edit_stack(
+        &f,
+        "                use_lockfile: true\n",
+        &format!("                use_lockfile: true\n                secret_key: {secret}\n"),
+    );
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["validate", "--env", "staging"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-3023"), "{doc:#}");
+    assert!(!text.contains(secret), "{doc:#}");
+    let out = f.root().join("rendered");
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "render",
+            "--env",
+            "staging",
+            "--out",
+            &out.display().to_string(),
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    if out.is_dir() {
+        let leaked = common::files_under(&out)
+            .into_iter()
+            .any(|p| std::fs::read_to_string(out.join(&p)).is_ok_and(|t| t.contains(secret)));
+        assert!(!leaked, "the credential was rendered");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[test]
 fn destroy_without_state_does_not_report_success() {
     // Local state (no backend) that is gone although a provision succeeded (threat model T11).
     let f = Fixture::new("aws-vm-fleet");
@@ -1797,9 +2005,87 @@ fn destroy_without_state_does_not_report_success() {
     assert!(wd.is_dir(), "{}", wd.display());
     std::fs::write(wd.join("terraform.tfstate"), "{}").unwrap();
     let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
     let (code, doc) = f.json(&fake, &destroy);
     assert_eq!(code, 0, "{doc:#}");
-    assert!(!find(&fake.calls(), &["tofu", "plan", "-destroy"]).is_empty());
+    let calls = fake.calls();
+    let plan = find(&calls, &["tofu", "plan", "-destroy"]);
+    assert_eq!(plan.len(), 1);
+    let run_plan = format!("bastion-destroy-{}.tfplan", doc["runId"].as_str().unwrap());
+    assert!(plan[0].argv().contains(&format!("-out={run_plan}")));
+    let apply = find(&calls, &["tofu", "apply"]);
+    assert_eq!(apply.len(), 1);
+    assert_eq!(apply[0].argv().last(), Some(&run_plan));
+}
+
+/// `tofu show -json` of a destroy plan whose state belongs to `stack`/`env` (the blueprint's
+/// ownership output and one deleted, tagged resource).
+fn destroy_plan_json(stack: &str, env: &str) -> String {
+    let owner = serde_json::json!({"managed-by": "ferrum-bastion", "bastion-stack": stack, "bastion-environment": env});
+    serde_json::json!({
+        "format_version": "1.2",
+        "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": owner}}}},
+        "resource_changes": [{"address": "aws_lb.this", "mode": "managed", "change": {"actions": ["delete"], "before": {"tags_all": owner}}}],
+    })
+    .to_string()
+}
+
+#[test]
+fn destroy_refuses_a_state_that_belongs_to_another_environment() {
+    // The staging stack points at production's state key (a shared account, a copy-paste).
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let (code, doc) = f.json(
+        &fleet_fake("Plan: 3 to add, 0 to change, 0 to destroy.\n"),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "production"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    // A refused action is a failed destroy action (exit 1 when every action failed).
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(doc["status"], "failed", "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5204"), "{doc:#}");
+    assert!(text.contains("nothing was destroyed"), "{doc:#}");
+    let calls = fake.calls();
+    assert_eq!(find(&calls, &["tofu", "plan", "-destroy"]).len(), 1);
+    assert!(
+        find(&calls, &["tofu", "apply"]).is_empty(),
+        "{:#?}",
+        fake.lines()
+    );
+    // A state whose owner cannot be established is refused the same way.
+    let fake = FakeRunner::new();
+    fake.ok(&["tofu", "show", "-json"], "{\"format_version\":\"1.2\",\"resource_changes\":[{\"address\":\"aws_iam_role.x\",\"mode\":\"managed\",\"change\":{\"actions\":[\"delete\"],\"before\":{}}}]}");
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5205"), "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // The plan JSON (state values) never reaches the report.
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!doc.to_string().contains("tags_all"), "{doc:#}");
 }
 
 #[test]
@@ -1851,6 +2137,80 @@ fn protected_infrastructure_gates_experimental_components_and_destroying_plans()
     let (code, doc) = f.json(&fake, &with(&["--allow-experimental"]));
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
+#[test]
+fn a_resumed_provision_plans_and_gates_again_before_applying() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      protected: true\n",
+    );
+    edit_stack(
+        &f,
+        "  environments:\n",
+        "  secrets:\n    edgeAdminJwt: {env: SHOP_ADMIN_JWT}\n    edgeBasicAuthHmac: {env: SHOP_BASIC_AUTH_HMAC}\n    edgeMetricsBearer: {env: SHOP_METRICS_BEARER}\n  environments:\n",
+    );
+    f.lock();
+    let base = [
+        "provision",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--allow-experimental",
+    ];
+    // A nondestructive plan passes the gate, then the apply fails: the run stops before apply.
+    let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    fake.fail(&["tofu", "apply"], 1, "Error: provider unavailable");
+    let (code, doc) = f.json(&fake, &base);
+    assert_ne!(code, 0, "{doc:#}");
+    let run_id = doc["runId"].as_str().unwrap().to_string();
+    let run_plan = format!("bastion-{run_id}.tfplan");
+    // Resuming plans again: the live plan now destroys, so it is gated (never the old summary).
+    let resume: Vec<&str> = base
+        .iter()
+        .copied()
+        .chain(["--resume", run_id.as_str()])
+        .collect();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &resume);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5105"), "{doc:#}");
+    let calls = fake.calls();
+    let plans = find(&calls, &["tofu", "plan"]);
+    assert_eq!(plans.len(), 1, "{:#?}", fake.lines());
+    assert!(
+        plans[0]
+            .argv()
+            .iter()
+            .any(|a| *a == format!("-out={run_plan}")),
+        "{:?}",
+        plans[0].argv()
+    );
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // With --allow-destroy the resumed run applies the plan it just saved, then removes it.
+    let wd = f
+        .state()
+        .join("deployed/shop/staging/eu-west-1/infrastructure/blueprints/aws-vm-fleet");
+    std::fs::write(wd.join(&run_plan), "saved plan").unwrap();
+    let with_allow: Vec<&str> = resume.iter().copied().chain(["--allow-destroy"]).collect();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &with_allow);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "plan"]).len(), 1);
+    let calls = fake.calls();
+    let apply = find(&calls, &["tofu", "apply"]);
+    assert_eq!(apply.len(), 1);
+    assert_eq!(apply[0].argv().last(), Some(&run_plan));
+    assert!(!wd.join(&run_plan).exists(), "the spent plan is removed");
+    // Once applied, a further resume neither plans nor applies again.
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &resume);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "plan"]).is_empty());
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
 }
 
 #[test]

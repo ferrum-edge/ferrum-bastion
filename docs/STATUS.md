@@ -119,7 +119,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 
 | Capability | State |
 |---|---|
-| Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides | implemented |
+| Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides (except `products.nexus.image`, which is stack-wide: BST-3026) | implemented |
 | Lockfile with digests, contract versions and a stack digest | implemented; the catalog digest covers only the selected suite's facts, so adding suites leaves other locks valid (ADR-0012). |
 | Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds one real suite. |
 | Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. No new upstream release has been adopted with it yet. |

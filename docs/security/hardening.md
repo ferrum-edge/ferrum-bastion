@@ -27,7 +27,10 @@ sends no telemetry, so that machine is the only place it acts from.
   deploying job a protected CI environment with required reviewers.
 - Bastion passes only an allow-listed environment to the tools it runs (`PATH`, `HOME`, proxy and
   certificate variables, `KUBECONFIG` and a few others) plus what a step needs. Secrets reach tools
-  through that environment or standard input, never through arguments.
+  through that environment or standard input, never through arguments. The GitHub Actions OIDC
+  request variables (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) reach only
+  the OpenTofu commands of Azure managed infrastructure that uses OIDC (`ARM_USE_OIDC` or the
+  backend's `use_oidc`), and the token is redacted from all output.
 - Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops a run cleanly: the running tool receives one
   SIGINT, no further step starts, and the Kubernetes Lease is released (BST-6005). Prefer that to
   killing Bastion with SIGKILL, which leaves the tool running and the Lease held until it expires.
@@ -59,8 +62,9 @@ Also set:
 
 - `maintenanceWindow` (`days`, `start`, `durationMinutes`; times are UTC): deployments outside it are
   refused unless `--ignore-maintenance-window` is given (BST-5102);
-- `promotesFrom`: the source environment's last successful deployment must have used the same lock
-  (BST-5103). That record lives in the state directory, so run promotions from one state directory
+- `promotesFrom`: for every target of the source environment, the latest successful deployment (a
+  run whose verification passed) must have used the same lock (BST-5103). A run limited with
+  `--target` counts only for the targets it ran. That record lives in the state directory, so run promotions from one state directory
   (for example a single CI workspace or a shared, access-controlled volume).
 
 ## Kubernetes targets

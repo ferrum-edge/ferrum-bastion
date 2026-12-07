@@ -241,7 +241,11 @@ the same gaps (BST-4112) instead of falling back to plaintext or to the server S
 ## 4. VM target (`ansible/`)
 
 Bundle files: `ansible/playbooks/`, `ansible/roles/`, `ansible/ansible.cfg`.
-Generated parameter files: `inventory.yml` and `group_vars/all/bastion.yml`.
+Generated parameter files: `inventory.yml` and `group_vars/all/bastion.yml` (plus
+`group_vars/ferrum_cp/` and `group_vars/ferrum_dp/` in cp-dp mode). With `vm.inventoryFile` there is
+no `inventory.yml` and the group variables go to `playbooks/group_vars/` instead: Ansible reads
+`group_vars/` next to the inventory source or next to the playbook, and the external inventory
+lives elsewhere.
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:
@@ -283,7 +287,7 @@ under `terraform/blueprints/<blueprint>`. Generated parameter files for a target
 infrastructure/
   <blueprint files, copied>
   bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
-  backend.tf                 # only if the spec declares a backend
+  backend.tf                 # only if the spec declares a backend; documented non-secret parameters only (BST-3023/3024)
 ```
 
 Common variables every blueprint accepts (and may ignore if irrelevant):

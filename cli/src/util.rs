@@ -250,23 +250,44 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+    // A temp name of its own per call (process id plus a per-process sequence number), created
+    // exclusively: targets of one wave write concurrently from threads of one process, possibly
+    // into the same directory.
+    let (tmp, mut f) = {
+        let mut attempt = 0u32;
+        loop {
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = parent.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+            match open_new_with_mode(&tmp, mode) {
+                Ok(f) => break (tmp, f),
+                // A leftover of a crashed process that had the same id: take the next name.
+                Err(_) if tmp.exists() && attempt < 16 => attempt += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    let written = f
+        .write_all(data)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| BastionError::io(tmp.display(), e));
+    drop(f);
+    if let Err(e) = written
+        .and_then(|()| fs::rename(&tmp, path).map_err(|e| BastionError::io(path.display(), e)))
     {
-        let mut f = open_new_with_mode(&tmp, mode)?;
-        f.write_all(data)
-            .map_err(|e| BastionError::io(tmp.display(), e))?;
-        f.sync_all()
-            .map_err(|e| BastionError::io(tmp.display(), e))?;
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path).map_err(|e| BastionError::io(path.display(), e))?;
     Ok(())
 }
+
+/// Sequence number of [`write_atomic`]'s temp files within this process.
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(unix)]
 fn open_new_with_mode(path: &Path, mode: Option<u32>) -> Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut o = fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     if let Some(m) = mode {
         o.mode(m);
     }
@@ -283,8 +304,7 @@ fn open_new_with_mode(path: &Path, mode: Option<u32>) -> Result<fs::File> {
 fn open_new_with_mode(path: &Path, _mode: Option<u32>) -> Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
         .map_err(|e| BastionError::io(path.display(), e))
 }
@@ -377,6 +397,40 @@ pub fn version_at_least(actual: &str, minimum: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn concurrent_atomic_writes_of_one_process_never_collide() {
+        // Targets of one wave write from threads of one process, often into one directory and
+        // sometimes the same file (each environment's Compose secret files).
+        let dir = tempfile::tempdir().unwrap();
+        let same = dir.path().join("edge.env");
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let same = &same;
+                let own = dir.path().join(format!("t{i}.env"));
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        write_atomic(same, b"KEY=value\n", Some(0o600)).unwrap();
+                        write_atomic(&own, format!("T={i}\n").as_bytes(), Some(0o600)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_to_string(&same).unwrap(), "KEY=value\n");
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 17, "temp files left behind: {names:?}");
+        assert!(names.iter().all(|n| !n.contains(".tmp-")), "{names:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m = fs::metadata(&same).unwrap().permissions().mode();
+            assert_eq!(m & 0o777, 0o600);
+        }
+    }
 
     #[test]
     fn merge_maps_merge_arrays_replace() {

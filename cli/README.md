@@ -53,7 +53,8 @@ Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (n
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
 `--force-unlock` (take over a Kubernetes Lease of a dead run; `destroy` has no such flag and never
 takes over a live Lease), `--resume <run-id>` (skip the
-succeeded steps of a failed run with the same lock), `--allow-load-test`,
+succeeded steps of a failed run with the same lock; infrastructure is planned and gated again
+unless its apply succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
 apply a saved plan that destroys or replaces resources, or whose summary cannot be read; BST-5105).
@@ -241,6 +242,15 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   managed infrastructure and `--delete-data` is not given, destroy refuses before any prompt or
   removal (BST-5203, exit 5). Pass `--delete-data` to destroy the blueprint, or `--target` to
   destroy only other targets.
+- Before applying a destroy plan, Bastion reads the saved plan (`tofu show -json`, never printed)
+  and establishes that the selected state belongs to this stack and environment: the blueprint's
+  ownership output (`labels` or `tags`: `managed-by`, `bastion-stack`, `bastion-environment`)
+  must name them, and no resource the plan deletes may carry ownership tags of another stack or
+  environment (BST-5204). A state without that output (an apply that failed early) passes only
+  when a deleted resource carries matching tags; otherwise its owner is unknown and nothing is
+  destroyed (BST-5205). The refused target's destroy is `failed`. Validation also refuses two
+  targets that select the same remote state (BST-3025). The destroy plan file is the run's own
+  (`bastion-destroy-<run-id>.tfplan`) and is removed afterwards.
 - Kubernetes ownership: Helm releases carry the labels `bastion.ferrumedge.com/stack`,
   `/environment` and `/ownership=managed` (`helm upgrade --labels`). Destroy first takes the
   coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
@@ -297,6 +307,9 @@ Rules worth knowing:
 | BST-3064 | cp-dp mode is not offered on compose |
 | BST-3072 / 3074 | a data-plane target needs a reachable control plane; Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
 | BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
+| BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
+| BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix) |
+| BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
 | BST-3077 / 3078 | cp-dp gRPC TLS on Kubernetes: data-plane pods mount a CA-only Secret (`grpcTls.caKubernetesSecret` for `cert-manager`, and for `existing` with a Kubernetes control plane, which also needs `kubernetesSecret`) / `caKubernetesSecret` is grpcTls-only, not for `generated`, and never the server Secret |
 | BST-3086 / 3087 | Foundry OIDC on Kubernetes: `redirectUrl` is `https://<host>/oauth2/callback` and `emailDomains` is not empty / a generated `foundryOidcCookieSecret` length oauth2-proxy accepts (omit `length`: 32 characters) |
 | BST-3094 | managed infrastructure in a protected environment needs a remote state backend (s3, azurerm, gcs) |
@@ -310,6 +323,7 @@ Rules worth knowing:
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
+| BST-5204 / 5205 | infrastructure destroy: the selected state (its ownership output, or a deleted resource's tags) names another stack or environment / its owner cannot be established; nothing is destroyed for that target (`failed`) |
 | BST-5301 / 5302 / 5303 / 5304 | a namespace, Helm release, Secret or the Edge resources ConfigMap (`ferrum-edge-resources`) of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
 | BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |

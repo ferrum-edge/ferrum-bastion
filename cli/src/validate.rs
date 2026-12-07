@@ -255,6 +255,27 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
                     .path(format!("/spec/environments/{i}/promotesFrom")),
                 );
         }
+        // The lockfile pins one Nexus image for the stack (products.nexus.image of the stack
+        // spec): a per-environment image would be locked and deployed nowhere, so refuse it.
+        if e.overrides
+            .as_ref()
+            .and_then(|o| o.pointer("/products/nexus/image"))
+            .is_some()
+        {
+            out.push(
+                Diagnostic::error(
+                    "BST-3026",
+                    Category::Validation,
+                    format!(
+                        "environment '{}' overrides products.nexus.image: the Nexus image is locked once per stack and cannot differ between environments",
+                        e.name
+                    ),
+                )
+                .env(&e.name)
+                .path(format!("/spec/environments/{i}/overrides/products/nexus/image"))
+                .hint("set products.nexus.image in the stack spec only, then re-lock"),
+            );
+        }
         if let Some(parent) = &e.inherits
             && !spec.environments.iter().any(|x| &x.name == parent)
         {
@@ -270,6 +291,40 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
                 .env(&e.name)
                 .path(format!("/spec/environments/{i}/inherits")),
             );
+        }
+    }
+    // One state per target: destroy establishes a state's owner from the stack and environment
+    // it records, so two targets must never select the same remote state.
+    let mut states: Vec<(String, String, String)> = Vec::new();
+    for (i, e) in spec.environments.iter().enumerate() {
+        for (j, t) in e.targets.iter().enumerate() {
+            let Some(loc) = t
+                .managed_infra()
+                .and_then(|i| i.backend.as_ref())
+                .and_then(crate::render::infra::remote_state_location)
+            else {
+                continue;
+            };
+            if let Some((env, target, _)) = states.iter().find(|(_, _, l)| *l == loc) {
+                out.push(
+                    Diagnostic::error(
+                        "BST-3025",
+                        Category::Validation,
+                        format!(
+                            "target {} and target {target} of environment {env} select the same remote state ({loc}): each target needs its own state",
+                            t.name
+                        ),
+                    )
+                    .env(&e.name)
+                    .target(&t.name)
+                    .path(format!(
+                        "/spec/environments/{i}/targets/{j}/infrastructure/backend/config"
+                    ))
+                    .hint("give each target its own key (s3, azurerm) or prefix (gcs)"),
+                );
+            } else {
+                states.push((e.name.clone(), t.name.clone(), loc));
+            }
         }
     }
     out
@@ -473,6 +528,39 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     .target(&t.name)
                     .path(format!("{ip}/blueprint")),
                 );
+            }
+            if let Some(b) = &infra.backend {
+                use crate::render::infra::{BackendKeyProblem, backend_key_problems};
+                for problem in backend_key_problems(&b.kind, &b.config) {
+                    let d = match &problem {
+                        BackendKeyProblem::Credential(k) => Diagnostic::error(
+                            "BST-3023",
+                            Category::Validation,
+                            format!(
+                                "infrastructure.backend.config.{k} is a credential: backend.tf is a generated file that is shared and committed, so Bastion never writes credentials into it"
+                            ),
+                        )
+                        .path(format!("{ip}/backend/config/{k}"))
+                        .hint(format!(
+                            "remove it and authenticate the {} backend natively (profile or role, OIDC, managed identity, application default credentials, or the provider's environment variables)",
+                            b.kind
+                        )),
+                        BackendKeyProblem::Unsupported(k) => Diagnostic::error(
+                            "BST-3024",
+                            Category::Validation,
+                            format!(
+                                "infrastructure.backend.config.{k} is not a supported non-secret parameter of the {} backend",
+                                b.kind
+                            ),
+                        )
+                        .path(format!("{ip}/backend/config/{k}"))
+                        .hint(format!(
+                            "supported: {}",
+                            crate::render::infra::backend_allowed_keys(&b.kind).join(", ")
+                        )),
+                    };
+                    push(d.target(&t.name));
+                }
             }
             if infra.ownership == InfraOwnership::Managed
                 && protected

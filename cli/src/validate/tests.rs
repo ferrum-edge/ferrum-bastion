@@ -118,6 +118,25 @@ fn backup_cannot_be_enabled() {
 }
 
 #[test]
+fn nexus_image_cannot_differ_between_environments() {
+    // The lockfile and render read the stack-level image only: an environment's own image would
+    // never be locked or deployed.
+    let mut p = k8s_api_mgmt(false);
+    let e = errors(p.clone());
+    assert!(!has(&e, "BST-3026"), "{e:?}");
+    p["spec"]["environments"][0]["overrides"] = json!({"products": {"nexus": {"image": {
+        "reference": "registry.example.com/ferrum/nexus@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }}}});
+    let e = errors(p.clone());
+    assert!(has(&e, "BST-3026"), "{e:?}");
+    // Other Nexus settings may still differ per environment.
+    p["spec"]["environments"][0]["overrides"] =
+        json!({"products": {"nexus": {"allowPrivateUpstreams": false}}});
+    let e = errors(p);
+    assert!(!has(&e, "BST-3026"), "{e:?}");
+}
+
+#[test]
 fn suite_must_exist() {
     assert!(has(
         &errors(json!({"spec": {"suite": "2099.01.0"}})),
@@ -880,6 +899,83 @@ fn protected_managed_infrastructure_needs_a_remote_backend() {
     assert!(!has(&e, "BST-3094"), "{e:?}");
     let e = errors(fleet(false, json!({})));
     assert!(!has(&e, "BST-3094"), "{e:?}");
+}
+
+#[test]
+fn backend_config_refuses_credentials_and_unknown_parameters() {
+    let backend = |kind: &str, config: Value| {
+        fleet(false, json!({"backend": {"type": kind, "config": config}}))
+    };
+    for (kind, key) in [
+        ("s3", "access_key"),
+        ("s3", "secret_key"),
+        ("s3", "token"),
+        ("s3", "sse_customer_key"),
+        ("azurerm", "access_key"),
+        ("azurerm", "sas_token"),
+        ("azurerm", "client_secret"),
+        ("azurerm", "client_certificate_password"),
+        ("azurerm", "oidc_request_token"),
+        ("gcs", "credentials"),
+        ("gcs", "access_token"),
+        ("gcs", "encryption_key"),
+    ] {
+        let e = errors(backend(kind, json!({key: "x"})));
+        assert!(has(&e, "BST-3023"), "{kind}.{key}: {e:?}");
+    }
+    // Unknown keys fail closed (a credential under another name, a typo).
+    let e = errors(backend("s3", json!({"bucket": "b", "secret": "x"})));
+    assert!(has(&e, "BST-3024"), "{e:?}");
+    assert!(!has(&e, "BST-3023"), "{e:?}");
+    // The documented non-secret parameters the examples and qualification stacks use.
+    for (kind, config) in [
+        (
+            "s3",
+            json!({"bucket": "b", "key": "k", "region": "eu-west-1", "encrypt": true, "use_lockfile": true}),
+        ),
+        (
+            "azurerm",
+            json!({"resource_group_name": "rg", "storage_account_name": "sa", "container_name": "c", "key": "k", "use_oidc": true, "use_azuread_auth": true}),
+        ),
+        ("gcs", json!({"bucket": "b", "prefix": "p"})),
+        ("local", json!({"path": "x.tfstate"})),
+    ] {
+        let e = errors(backend(kind, config));
+        assert!(
+            !has(&e, "BST-3023") && !has(&e, "BST-3024"),
+            "{kind}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn two_targets_never_share_a_remote_state() {
+    let fleet_target = |name: &str, key: &str| {
+        json!({"name": name, "type": "vm", "region": "eu-west-1", "infrastructure": {
+            "provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet",
+            "backend": {"type": "s3", "config": {"bucket": "b", "key": key, "region": "eu-west-1"}}
+        }})
+    };
+    let stack = |staging_key: &str, prod_key: &str| {
+        json!({"spec": {"environments": [
+            {"name": "staging", "targets": [fleet_target("a", staging_key)]},
+            {"name": "prod", "targets": [fleet_target("a", prod_key)]}
+        ]}})
+    };
+    let e = errors(stack("shop/a.tfstate", "shop/a.tfstate"));
+    assert!(has(&e, "BST-3025"), "{e:?}");
+    let e = errors(stack("shop/staging/a.tfstate", "shop/prod/a.tfstate"));
+    assert!(!has(&e, "BST-3025"), "{e:?}");
+}
+
+#[test]
+fn backend_parameter_lists_never_overlap() {
+    use crate::render::infra::{backend_allowed_keys, backend_credential_keys};
+    for kind in ["local", "s3", "azurerm", "gcs"] {
+        for k in backend_credential_keys(kind) {
+            assert!(!backend_allowed_keys(kind).contains(k), "{kind}.{k}");
+        }
+    }
 }
 
 #[test]
