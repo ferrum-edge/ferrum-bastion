@@ -26,9 +26,10 @@ help: ## List targets
 check: catalog test-unit cli-test lint security ## Run every static check that is installed locally
 
 .PHONY: catalog
-catalog: ## Verify catalog, profiles, examples, vendored charts and generated docs
+catalog: ## Verify catalog, profiles, examples, vendored charts, generated docs and suite pins
 	$(PYTHON) scripts/verify-catalog.py
 	$(PYTHON) scripts/gen-docs.py --check
+	$(PYTHON) scripts/suite-release.py sync --check
 	@if [ -x scripts/verify-vendored-charts.sh ]; then scripts/verify-vendored-charts.sh; fi
 
 .PHONY: docs
@@ -38,6 +39,14 @@ docs: ## Regenerate docs/profiles.md and docs/matrices/ from catalog/ and profil
 .PHONY: catalog-online
 catalog-online: ## Re-resolve every catalog digest and checksum from registries and GitHub (network)
 	$(PYTHON) scripts/verify-catalog.py --online
+
+.PHONY: suite-status
+suite-status: ## Compare the current suite with the newest published upstream releases (network)
+	$(PYTHON) scripts/suite-release.py status
+
+.PHONY: suite-sync
+suite-sync: ## Move every pin outside catalog/ to the current suite (scripts/pin-sites.yaml)
+	$(PYTHON) scripts/suite-release.py sync
 
 .PHONY: cli-build
 cli-build: ## Build the ferrum-bastion CLI (release profile)
@@ -70,7 +79,7 @@ lint-actions: ## actionlint over .github/workflows and the reusable pipeline tem
 lint-helm:
 	@if $(call have,helm); then \
 	  for chart in $(BASTION_CHARTS); do helm lint --strict "$$chart"; done; \
-	  if [ -d kubernetes/helm/vendor/ferrum-gateway ]; then helm lint kubernetes/helm/vendor/ferrum-gateway; fi; \
+	  for chart in kubernetes/helm/vendor/*/; do helm lint "$$chart"; done; \
 	fi
 
 .PHONY: lint-kubernetes
@@ -106,8 +115,9 @@ test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn
 	tests/terraform/gcp/run.sh
 
 .PHONY: test-unit
-test-unit: ## Fast repository invariants (systemd unit copies are byte-identical)
+test-unit: ## Fast repository invariants and the suite-release tool's tests (no network)
 	tests/unit/systemd_unit_parity.sh
+	$(PYTHON) -m unittest discover -s tests/unit -p 'test_*.py'
 
 .PHONY: test-ansible
 test-ansible: ## Converge, drift, upgrade and remove against a systemd container (Docker required)

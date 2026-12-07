@@ -18,6 +18,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 K8S="$ROOT/kubernetes"
+# The current suite's vendored gateway chart (scripts/suite-release.py sync moves this path).
+GATEWAY="$ROOT/kubernetes/helm/vendor/ferrum-gateway"
 OUT="$ROOT/tests/e2e/kubernetes/.work/static"
 KUBE_VERSION=1.30.0
 CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
@@ -67,7 +69,7 @@ for chart in "$K8S"/helm/charts/*/; do
     fi
   done
 done
-if helm lint --strict "$K8S/helm/vendor/ferrum-gateway" >"$OUT/lint-ferrum-gateway.log" 2>&1; then
+if helm lint --strict "$GATEWAY" >"$OUT/lint-ferrum-gateway.log" 2>&1; then
   ok "helm lint --strict vendor/ferrum-gateway (default values)"
 else
   bad "helm lint --strict vendor/ferrum-gateway"
@@ -76,7 +78,7 @@ fi
 # 3. Profiles -> helm template -> kubeconform -------------------------------------------------------
 chart_for() {
   case "$1" in
-    ferrum-edge|ferrum-cp|ferrum-dp) echo "$K8S/helm/vendor/ferrum-gateway" ;;
+    ferrum-edge|ferrum-cp|ferrum-dp) echo "$GATEWAY" ;;
     ferrum-foundry) echo "$K8S/helm/charts/ferrum-foundry" ;;
     ferrum-nexus) echo "$K8S/helm/charts/ferrum-nexus" ;;
     ferrum-postgres) echo "$K8S/helm/charts/bastion-postgres" ;;
@@ -158,7 +160,6 @@ done
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"
 NEXUS="$K8S/helm/charts/ferrum-nexus"
 POSTGRES="$K8S/helm/charts/bastion-postgres"
-GATEWAY="$K8S/helm/vendor/ferrum-gateway"
 FOUNDRY_CI="$FOUNDRY/ci/trusted-proxy-values.yaml"
 NEXUS_CI="$NEXUS/ci/postgres-values.yaml"
 expect_refused() {   # expect_refused DESCRIPTION EXPECTED-SUBSTRING helm-template-args...

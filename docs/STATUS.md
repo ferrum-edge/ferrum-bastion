@@ -37,7 +37,7 @@ commands are not advertised; running them is a usage error (exit 2).
 | `init` | implemented | Writes a commented starter stack and resources file per target type. Unit and CLI tests (`cli/tests/cli.rs`). |
 | `doctor` | implemented | Checks local tool versions against catalog minimums. The tool list is fixed in code (`cmd_doctor`): a catalog minimum of a tool not in that list (for example `ferrum-migrate`) is not checked. Executor test `doctor_compares_tool_versions_with_the_catalog_minimums` (fake runner). |
 | `validate` | implemented | JSON Schema, precedence merge, semantic rules (BST-xxxx codes, `cli/README.md`). Unit tests per rule. |
-| `lock` (`--check`) | implemented | Writes or checks `ferrum-stack.lock`; a stale lock exits 3. CLI tests, both e2e suites. |
+| `lock` (`--check`) | implemented | Writes or checks `ferrum-stack.lock`; a stale lock exits 3. Refuses a suite change outside the new suite's `upgradeFrom` (BST-2004) and a downgrade (BST-2005) without touching the lock, and reports a newer current suite (ADR-0012). CLI tests, both e2e suites; the suite rules by unit tests and a two-suite catalog built from fake upstream releases (no real second suite exists). |
 | `render` | implemented | Deterministic parameter files per target; golden tests under `cli/tests/`. |
 | `plan` (`-o json`) | implemented | Ordered steps, waves, ownership, `lockDigest` and `renderDigest`; portable across checkouts. CLI tests. |
 | `provision` | implemented, **not exercised against a real cloud** | Runs `tofu`/`terraform` `init`, `plan -out`, `apply <plan>` after confirmation. Tested only with a fake runner. See [Real-cloud qualification](#real-cloud-qualification). |
@@ -48,7 +48,7 @@ commands are not advertised; running them is a usage error (exit 2).
 | `diff` | implemented | Fresh render against the last deployed render. Executor test `diff_compares_a_fresh_render_with_the_last_deployment` (fake runner). |
 | `drift` | implemented | Compose: live container drift, real (compose.sh scenario 3). Kubernetes: Helm release state and the live Deployments/StatefulSets (missing, replicas, images) against the rendered manifest, real on kind (kind.sh scenario 4: a Foundry scaled to 0 by hand is reported). `--fail-on-drift` also fails when something could not be checked. Report only; never repairs. |
 | `destroy` | implemented | Managed resources only; confirmation required; `--allow-protected` for protected environments; `--delete-data` for volumes/PVCs/a Bastion-created namespace (kept when it still holds objects Bastion does not own). Compose: `docker compose down` of the whole `<stack>_<env>` project (or `compose.projectName`). Kubernetes: takes the deployment Lease first. Managed infrastructure goes as a whole blueprint (`tofu plan -destroy` + `apply`, any database and disks included), so it needs `--delete-data` (BST-5203 without it); fake runner only. Real on Compose and kind. |
-| `inventory`, `catalog`, `history` | implemented | Read-only. CLI tests. |
+| `inventory`, `catalog`, `history` | implemented | Read-only. `catalog suites` marks the current suite (the newest stable, supported one, which `init` uses) and, in JSON, each suite's `upgradeFrom`. CLI tests. |
 | `build nexus` | implemented | Builds the Nexus image from an upstream commit (Nexus publishes no image). CLI tests only; the image used by the e2e suites was built with `scripts/build-nexus-image.sh`. |
 | `scale` | **absent** (ADR-0011) | Change replica or instance counts in the stack, then `deploy`/`apply`. |
 | `upgrade` | **absent** (ADR-0011) | Change `spec.suite`, run `lock`, review `diff`/`plan`, `deploy`. Never automatic. |
@@ -120,7 +120,9 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Capability | State |
 |---|---|
 | Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides | implemented |
-| Lockfile with digests, contract versions and a stack digest | implemented |
+| Lockfile with digests, contract versions and a stack digest | implemented; the catalog digest covers only the selected suite's facts, so adding suites leaves other locks valid (ADR-0012). |
+| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds one real suite. |
+| Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. No new upstream release has been adopted with it yet. |
 | Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
 | Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
 | Deployment lock (Compose: state directory; Kubernetes: a Lease) | implemented |

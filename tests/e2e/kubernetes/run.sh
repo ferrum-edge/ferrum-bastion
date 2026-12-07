@@ -46,7 +46,8 @@ BACKEND_NS=bastion-e2e-backend
 PROFILE="$ROOT/kubernetes/helm/values-profiles/api-management"
 OVERRIDES="$HERE/values"
 CHARTS="$ROOT/kubernetes/helm/charts"
-VENDOR="$ROOT/kubernetes/helm/vendor"
+# The current suite's vendored gateway chart (scripts/suite-release.py sync moves this path).
+GATEWAY_CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway"
 ADMIN_PORT="${BASTION_E2E_ADMIN_PORT:-19443}"
 # HTTP/3 release: gateway-http3 profile + values/http3 overrides (file mode, 1 replica).
 H3_RELEASE=ferrum-edge-h3
@@ -498,7 +499,7 @@ h install ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
   -f "$PROFILE/ferrum-postgres.yaml" -f "$OVERRIDES/ferrum-postgres.yaml" --wait --timeout 5m >/dev/null
 
 phase install-edge
-h install ferrum-edge "$VENDOR/ferrum-gateway" -n "$NS" \
+h install ferrum-edge "$GATEWAY_CHART" -n "$NS" \
   -f "$PROFILE/ferrum-edge.yaml" -f "$OVERRIDES/ferrum-edge.yaml" --wait --timeout 5m >/dev/null
 
 phase install-foundry-nexus
@@ -597,7 +598,7 @@ k wait --for=condition=Ready pod/bastion-e2e-client -n "$NS" --timeout=180s >/de
 
 phase install-edge-http3
 # After the fixtures: the file-mode test proxy points at the e2e backend Service.
-h install "$H3_RELEASE" "$VENDOR/ferrum-gateway" -n "$NS" \
+h install "$H3_RELEASE" "$GATEWAY_CHART" -n "$NS" \
   -f "$H3_PROFILE" -f "$H3_OVERRIDES" --wait --timeout 5m >/dev/null
 
 # ================================================================================================
@@ -772,9 +773,9 @@ pod_state() {
 BEFORE=$(pod_state)
 h upgrade ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
   -f "$PROFILE/ferrum-postgres.yaml" -f "$OVERRIDES/ferrum-postgres.yaml" --wait --timeout 5m >/dev/null
-h upgrade ferrum-edge "$VENDOR/ferrum-gateway" -n "$NS" \
+h upgrade ferrum-edge "$GATEWAY_CHART" -n "$NS" \
   -f "$PROFILE/ferrum-edge.yaml" -f "$OVERRIDES/ferrum-edge.yaml" --wait --timeout 5m >/dev/null
-h upgrade "$H3_RELEASE" "$VENDOR/ferrum-gateway" -n "$NS" \
+h upgrade "$H3_RELEASE" "$GATEWAY_CHART" -n "$NS" \
   -f "$H3_PROFILE" -f "$H3_OVERRIDES" --wait --timeout 5m >/dev/null
 h upgrade ferrum-foundry "$CHARTS/ferrum-foundry" -n "$NS" \
   -f "$PROFILE/ferrum-foundry.yaml" -f "$OVERRIDES/ferrum-foundry.yaml" --wait --timeout 5m >/dev/null

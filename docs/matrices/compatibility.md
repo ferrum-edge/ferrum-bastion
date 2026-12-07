@@ -2,13 +2,15 @@
 
 # Product compatibility matrix
 
-A suite release is a set of product versions that declare compatibility with each other at their release tags (ADR-0004). Bastion deploys only suite-release members.
+A suite release is a set of product versions that declare compatibility with each other at their release tags (ADR-0004). Bastion deploys only suite-release members. The current suite is the newest one whose channel is `stable` and whose status is `supported`: new stacks start on it, and a stack moves to a newer suite only when that suite lists the stack's suite under *Upgrades from* (ADR-0012, [upgrading](../guides/upgrading.md)).
+
+Current suite: `2026.12.0`.
 
 ## Suite releases
 
-| Suite release | Status | Ferrum Edge | Ferrum Contracts | Ferrum Foundry | Ferrum Nexus | Ferrum GitForgeOps | Ferrum Anvil | Ferrum Alloy | Ferrum Migration |
-|---|---|---|---|---|---|---|---|---|---|
-| `2026.12.0` | supported | 1.0.1 | contracts-edge-1.0.1 | 1.0.0 | 1.0.0 | 1.0.1 | 1.0.0 | 1.0.0 | 1.0.1 |
+| Suite release | Channel | Status | Upgrades from | Ferrum Edge | Ferrum Contracts | Ferrum Foundry | Ferrum Nexus | Ferrum GitForgeOps | Ferrum Anvil | Ferrum Alloy | Ferrum Migration |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `2026.12.0` | stable | supported | — | 1.0.1 | contracts-edge-1.0.1 | 1.0.0 | 1.0.0 | 1.0.1 | 1.0.0 | 1.0.0 | 1.0.1 |
 
 ### Evidence for `2026.12.0`
 

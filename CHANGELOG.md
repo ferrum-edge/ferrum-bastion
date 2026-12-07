@@ -10,7 +10,7 @@ All notable changes to this project are documented here. The format follows
 
 - Verified product catalog for the Ferrum Edge v1.0 family and suite release `2026.12.0`.
 - `FerrumStack` v1alpha1 schema, eleven deployment profiles and the render contract.
-- Architecture decision records ADR-0001 to ADR-0011 (ADR-0011: lifecycle changes such as upgrade,
+- Architecture decision records ADR-0001 to ADR-0012 (ADR-0011: lifecycle changes such as upgrade,
   rollback and scale go through the stack file and `deploy`; there are no dedicated commands).
 - Documentation: README, step-by-step guides (`docs/guides/`), measured end-to-end timings
   (`docs/benchmarks.md`), the implementation-status page (`docs/STATUS.md`), secret handling
@@ -30,9 +30,35 @@ All notable changes to this project are documented here. The format follows
   `lock --check` and `status`.
 - CLI tests for `diff` (a fresh render against the last deployed render) and `doctor` (tool versions
   against the catalog minimums, an unreachable Docker Engine).
+- Several suite releases in one catalog (ADR-0012). The current suite is the newest stable,
+  supported one; `init`, `catalog`, the generated docs and every pin outside `catalog/` follow it.
+  A suite's `upgradeFrom` lists the suites a stack may move from: `lock` refuses other suite changes
+  (BST-2004) and downgrades (BST-2005) without touching the lock, and reports a newer current suite
+  (`newerSuite`). `catalog suites` orders suites numerically and marks the current one.
+- `scripts/suite-release.py` adopts new upstream releases: `status` (also `make suite-status` and a
+  weekly catalog-drift job), `derive`/`add-version` (catalog entries resolved from the published
+  releases: commits, image digests across both mirrors and every platform, checksums from the
+  releases' checksum files, chart versions, and each product's compatibility declarations; fails
+  closed), `new` (a `candidate` suite with evidence), `promote`, `sync` (moves every pin listed in
+  `scripts/pin-sites.yaml`, plus old digests, checksums, asset names and vendored chart paths) and
+  `review` (Bastion lines citing upstream files changed between two tags). Unit tests against a fake
+  upstream run in `make test-unit`.
+- Guides: [upgrading a stack](docs/guides/upgrading.md) and
+  [making a suite release](docs/guides/new-suite-release.md); the README's current-suite table is
+  generated from the catalog.
+- `scripts/vendor-upstream-charts.sh --chart --dest --commit`: vendor a changed chart beside the one
+  an older suite still uses.
 
 ### Changed
 
+- The lock's `catalogSha256` is replaced by `suiteCatalogSha256`, a digest of the selected suite
+  file, the pinned entry of each member product, `dependencies.yaml` and `providers.yaml`. Adding
+  suites or product versions no longer makes other locks stale. Locks written before this change
+  report as stale once; run `ferrum-bastion lock`.
+- The Kubernetes renderer takes the gateway chart from the lock (the Edge version's
+  `charts[].vendoredPath`, BST-4111) instead of a fixed path, so each suite renders its own chart.
+- `make catalog` fails when a pin outside `catalog/` is not on the current suite
+  (`scripts/suite-release.py sync --check`); `make lint` lints every vendored chart.
 - Profile statuses follow ADR-0009 (`qualified`, `partial`, `experimental`, `planned`, `unsupported`)
   instead of `supported`, and every profile lists its `spec.evidence`. `local`, `gateway`,
   `api-management` and `migration-evaluation` are `partial` (recorded runs under `tests/`); the others

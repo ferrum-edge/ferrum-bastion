@@ -9,13 +9,18 @@
 #
 # Safety checks (fail closed):
 #   * the checkout HEAD equals the commit recorded for the tag in
-#     catalog/products/edge.yaml, and the tag resolves to that same commit;
+#     catalog/products/edge.yaml (or, for a release not in the catalog yet, the --commit that
+#     scripts/suite-release.py resolved from GitHub), and the tag resolves to that same commit;
 #   * the chart directories have no uncommitted changes or untracked files;
 #   * every copied file's git blob hash equals the blob recorded in the commit
 #     tree, and the file set equals the tree's file set (byte-for-byte proof).
 #
 # Usage:
 #   scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout> [--tag v1.0.1]
+#       [--chart <name>]... [--dest kubernetes/helm/vendor/<dir>] [--commit <sha>]
+#
+# A chart that changed in a new Edge release is vendored beside the old one, which the older
+# suite still uses: scripts/suite-release.py prints the --chart/--dest to use (ADR-0012).
 #
 # Verify later (CI) with scripts/verify-vendored-charts.sh.
 # Markdown backticks in printf format strings are intentional.
@@ -31,9 +36,16 @@ die() { log "error: $*"; exit 1; }
 usage() {
   cat >&2 <<'USAGE'
 usage: scripts/vendor-upstream-charts.sh --source <path to ferrum-edge checkout> [--tag <tag>]
+         [--chart <name>]... [--dest kubernetes/helm/vendor/<dir>] [--commit <sha>]
 
   --source <dir>   local git checkout of https://github.com/ferrum-edge/ferrum-edge
   --tag <tag>      release tag to vendor (default: the newest version in catalog/products/edge.yaml)
+  --chart <name>   vendor only this chart (repeatable; default: ferrum-gateway and ferrum-mesh)
+  --dest <dir>     directory for the chart, relative to the repository root and under
+                   kubernetes/helm/vendor/ (needs exactly one --chart; default:
+                   kubernetes/helm/vendor/<chart>)
+  --commit <sha>   the tag's commit, for a release not in catalog/products/edge.yaml yet; must
+                   equal the catalog's commit when the catalog has the tag
 USAGE
 }
 
@@ -43,10 +55,16 @@ vendor_root="$repo_root/kubernetes/helm/vendor"
 
 source_dir=""
 tag=""
+selected=()
+dest_override=""
+commit_override=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --source) [ "$#" -ge 2 ] || die "--source needs a value"; source_dir="$2"; shift 2 ;;
     --tag) [ "$#" -ge 2 ] || die "--tag needs a value"; tag="$2"; shift 2 ;;
+    --chart) [ "$#" -ge 2 ] || die "--chart needs a value"; selected+=("$2"); shift 2 ;;
+    --dest) [ "$#" -ge 2 ] || die "--dest needs a value"; dest_override="$2"; shift 2 ;;
+    --commit) [ "$#" -ge 2 ] || die "--commit needs a value"; commit_override="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage; die "unknown argument: $1" ;;
   esac
@@ -56,6 +74,21 @@ done
 [ -d "$source_dir/.git" ] || [ -f "$source_dir/.git" ] || die "$source_dir is not a git checkout"
 [ -f "$catalog" ] || die "catalog not found: $catalog"
 command -v git >/dev/null 2>&1 || die "git is required"
+
+if [ "${#selected[@]}" -eq 0 ]; then
+  selected=("${CHARTS[@]}")
+fi
+for chart in "${selected[@]}"; do
+  case " ${CHARTS[*]} " in
+    *" $chart "*) ;;
+    *) die "unknown chart $chart (known: ${CHARTS[*]})" ;;
+  esac
+done
+if [ -n "$dest_override" ]; then
+  [ "${#selected[@]}" -eq 1 ] || die "--dest needs exactly one --chart"
+  [[ "$dest_override" =~ ^kubernetes/helm/vendor/[a-z0-9][a-z0-9.-]*$ ]] \
+    || die "--dest must be kubernetes/helm/vendor/<dir> (got $dest_override)"
+fi
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -80,7 +113,15 @@ fi
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag must look like vX.Y.Z (got $tag)"
 
 expected_commit="$(catalog_commit_for_tag "$tag")"
-[[ "$expected_commit" =~ ^[0-9a-f]{40}$ ]] || die "no commit recorded for $tag in $catalog"
+if [ -n "$commit_override" ]; then
+  [[ "$commit_override" =~ ^[0-9a-f]{40}$ ]] || die "--commit must be a full 40-hex commit"
+  if [ -n "$expected_commit" ] && [ "$expected_commit" != "$commit_override" ]; then
+    die "--commit $commit_override differs from the commit $expected_commit the catalog records for $tag"
+  fi
+  expected_commit="$commit_override"
+fi
+[[ "$expected_commit" =~ ^[0-9a-f]{40}$ ]] \
+  || die "no commit recorded for $tag in $catalog; pass the commit scripts/suite-release.py printed with --commit"
 
 head_commit="$(git -C "$source_dir" rev-parse HEAD)"
 [ "$head_commit" = "$expected_commit" ] \
@@ -92,7 +133,7 @@ tag_commit="$(git -C "$source_dir" rev-parse --verify --quiet "refs/tags/$tag^{c
 commit_date="$(git -C "$source_dir" show -s --format=%cI "$expected_commit")"
 vendored_on="$(date -u +%Y-%m-%d)"
 
-for chart in "${CHARTS[@]}"; do
+for chart in "${selected[@]}"; do
   rel="charts/$chart"
   [ -d "$source_dir/$rel" ] || die "$rel not found in checkout"
   dirty="$(git -C "$source_dir" status --porcelain --untracked-files=all -- "$rel")"
@@ -102,6 +143,9 @@ for chart in "${CHARTS[@]}"; do
   [ -z "$ignored" ] || die "$rel contains git-ignored files; use a clean checkout"
 
   dest="$vendor_root/$chart"
+  if [ -n "$dest_override" ]; then
+    dest="$repo_root/$dest_override"
+  fi
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/bastion-vendor.XXXXXX")"
   trap 'rm -rf "$tmp"' EXIT
 
