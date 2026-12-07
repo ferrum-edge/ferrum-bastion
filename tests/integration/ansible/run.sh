@@ -486,6 +486,13 @@ r = json.load(open("/etc/ferrum/bastion.json"))
 assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
 ' || die "site.yml did not record the host after taking back its kept data"
 record "site.yml takes back data kept by this stack's removal (marker removed, host recorded)" "pass (changed=$play_changed)" "$play_seconds"
+# If writing a kept-data marker fails, bastion.json stays on the host so a retry still has
+# ownership proof and can finish marking the kept data before deleting bastion.json.
+in_target mkdir /var/lib/ferrum/.bastion-kept.json
+play remove-2-interrupted fail remove.yml -e bastion_remove_confirm=ansible
+in_target test -f /etc/ferrum/bastion.json || die "remove.yml deleted bastion.json before marking kept data"
+in_target rmdir /var/lib/ferrum/.bastion-kept.json
+record "remove.yml keeps bastion.json when marking kept data fails" pass "$play_seconds"
 play remove-2 0 remove.yml -e bastion_remove_confirm=ansible
 in_target test ! -e /etc/ferrum || die "second remove.yml left /etc/ferrum"
 

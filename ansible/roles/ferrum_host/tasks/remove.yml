@@ -7,14 +7,10 @@
     - /etc/sysctl.d/90-ferrum-bastion.conf
     - /etc/security/limits.d/90-ferrum-bastion.conf
 
-- name: Remove the ownership record
-  ansible.builtin.file:
-    path: "{{ ferrum_host_config_dir }}/bastion.json"
-    state: absent
-
-# Data kept by this removal (bastion_remove_data=false) is marked as this stack's, so a later
-# site.yml for the same stack and environment takes it back without bastion_adopt_host. Any other
-# data on a host without an ownership record is refused (tasks/main.yml).
+# Data kept by this removal (bastion_remove_data=false) is marked as this stack's BEFORE
+# bastion.json is removed: if the run is interrupted or a marker write fails, the host still
+# carries its ownership record so a retry (or remove.yml -e bastion_remove_data=true) succeeds.
+# Any other data on a host without an ownership record is refused (tasks/main.yml, verify_kept.yml).
 - name: Find the data directories this removal keeps
   ansible.builtin.stat:
     path: "{{ item }}"
@@ -43,6 +39,11 @@
     - not (bastion_remove_data | default(false) | bool)
     - item.stat is defined
     - item.stat.isdir | default(false)
+
+- name: Remove the ownership record
+  ansible.builtin.file:
+    path: "{{ ferrum_host_config_dir }}/bastion.json"
+    state: absent
 
 - name: Find what is left in the configuration directory
   ansible.builtin.find:
