@@ -341,7 +341,7 @@ Rules worth knowing:
 
 | Code | Rule |
 |---|---|
-| BST-2004 / 2005 | `lock`: the new suite does not list the locked suite in `upgradeFrom` / the stack names an older suite than the lock (downgrade); exit 3, lock unchanged (ADR-0012) |
+| BST-2004 / 2005 | `lock`: the new suite is not newer than the locked suite or does not list it in `upgradeFrom` / the stack names an older suite than the lock (downgrade, refused even if that suite lists the locked one in `upgradeFrom`); exit 3, lock unchanged (ADR-0012) |
 | BST-2010 / 2011 | profile status (ADR-0009): `planned`/`unsupported` is an error (exit 3), `experimental` a warning |
 | BST-3009 / 3012 | Edge `backendAllowIps` and Nexus `allowPrivateUpstreams` must agree (Nexus publishes only with public-only Edge egress or the private opt-in) |
 | BST-3013 | `products.edge.http3` needs frontend TLS (Edge starts no HTTPS/QUIC listener without it) |

@@ -51,8 +51,8 @@ ferrum-bastion lock
 
 | Code | Why | What to do |
 |---|---|---|
-| BST-2004 | `<to>` does not list `<from>` in `upgradeFrom` | Go through an intermediate suite that does, one suite at a time. |
-| BST-2005 | `<to>` is older than `<from>` | A rollback is a restore of the pre-upgrade backup (ADR-0011), not a re-lock. |
+| BST-2004 | `<to>` does not list `<from>` in `upgradeFrom`, or is not newer than `<from>` | Go through an intermediate suite that does, one suite at a time. |
+| BST-2005 | `<to>` is older than `<from>` (checked first: an `upgradeFrom` entry never allows it) | A rollback is a restore of the pre-upgrade backup (ADR-0011), not a re-lock. |
 
 If no environment of the stack has ever run `<from>`, nothing needs an upgrade path: delete
 `ferrum-stack.lock` and run `lock` again.

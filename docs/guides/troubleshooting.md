@@ -78,8 +78,9 @@ suites` lists the suites your build has.
 
 A stack moves from the suite its lock names to a newer suite only when the newer suite lists it in
 `upgradeFrom` (`ferrum-bastion -o json catalog suites`). BST-2004 means there is no in-place path:
-go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock:
-a rollback after a forward-only migration is a restore of the pre-upgrade backup, not a re-lock.
+go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock,
+whatever that suite's `upgradeFrom` lists: a rollback after a forward-only migration is a
+restore of the pre-upgrade backup, not a re-lock.
 The lock is left as it was. If no environment of the stack has ever run the suite in the lock,
 delete `ferrum-stack.lock` and lock again. See [upgrading](upgrading.md).
 

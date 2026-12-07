@@ -198,13 +198,15 @@ fn suite_facts_sha256(suite: &Value, products: Vec<Value>, shared: Map<String, V
 }
 
 /// Refuse to move a stack between suites the catalog has no in-place path for (ADR-0012).
-/// `on_disk` is the committed lock; `to` is the suite the stack file now names.
+/// `on_disk` is the committed lock; `to` is the suite the stack file now names. A move to an
+/// older suite (numeric order) is refused before `upgradeFrom` is consulted, and `upgradeFrom`
+/// allows only a move to a newer suite: a catalog entry never authorizes a downgrade.
 pub fn check_transition(on_disk: Option<&Lock>, to: &SuiteRelease) -> Result<()> {
     let Some(from) = on_disk.and_then(|l| l.str_at("/suite")) else {
         return Ok(());
     };
     let to_id = to.metadata.id.as_str();
-    if from == to_id || to.spec.upgrade_from.iter().any(|s| s == from) {
+    if from == to_id {
         return Ok(());
     }
     let restart = "if no environment of this stack has ever run the old suite, delete ferrum-stack.lock and run `ferrum-bastion lock` again";
@@ -214,6 +216,9 @@ pub fn check_transition(on_disk: Option<&Lock>, to: &SuiteRelease) -> Result<()>
             format!("the lock pins suite {from}; moving the stack back to {to_id} is a downgrade, which is not supported"),
         )
         .with_hint(format!("product migrations are forward-only: a rollback is a restore of the backup taken before the upgrade (ADR-0011); {restart}")));
+    }
+    if suite_order(from) < suite_order(to_id) && to.spec.upgrade_from.iter().any(|s| s == from) {
+        return Ok(());
     }
     let paths = if to.spec.upgrade_from.is_empty() {
         "none".to_string()
@@ -535,6 +540,14 @@ spec:
             (err.code.as_str(), err.exit),
             ("BST-2005", Exit::Compatibility)
         );
+        // ... even when the older suite (by mistake) lists the newer one in upgradeFrom
+        let listed = suite_doc("2026.12.0", "1.0.1", &["2027.01.0"]);
+        let err = check_transition(Some(&lock_on("2027.01.0")), &listed).unwrap_err();
+        assert_eq!(err.code, "BST-2005");
+        // a listed suite of the same numeric order is not an upgrade either
+        let same = suite_doc("2026.12.00", "1.0.1", &["2026.12.0"]);
+        let err = check_transition(Some(&lock_on("2026.12.0")), &same).unwrap_err();
+        assert_eq!(err.code, "BST-2004");
     }
 
     #[test]
