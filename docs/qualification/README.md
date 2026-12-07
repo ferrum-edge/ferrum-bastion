@@ -131,7 +131,10 @@ TTL, and type the authorization phrase. A reviewer approves the `qualify` job.
 If the runner died before the teardown step (the only case `if: always()` does not cover), dispatch
 the workflow again with `mode: teardown` and `run_label: bq-<run id>`, plus the same provider,
 region and a matching authorization phrase. It regenerates the stack under the same label, which
-points at the same remote state, then runs the same destroy and empty-state check. As a last
+points at the same remote state, then runs the same destroy and empty-state check. Destroy runs
+from the new runner's empty state directory because the blueprint's state is remote: the owner
+check of the destroy plan (BST-5204, BST-5205) confirms that state belongs to the run's stack
+and environment before anything is destroyed. As a last
 resort, the labels above identify every resource of the run in the provider's console.
 
 ### Running it outside GitHub Actions

@@ -7,6 +7,7 @@
 //!   runs/<run-id>.json            resumable deployment runs (no secret values)
 //!   history/<stack>/<env>.jsonl   one JSON object per finished run
 //!   deployed/<stack>/<env>/       copy of the rendered output last deployed (for diff/drift)
+//!   deployments/<stack>/<env>/<target>.json  record of the target's last successful deployment
 //!   outputs/<stack>/<env>/<target>.json  blueprint outputs (no sensitive values)
 //!   summaries/<stack>/<env>.md    `status --summary` output
 //!   builds/nexus-<version>.json   local Nexus image build records
@@ -85,6 +86,14 @@ impl StateDir {
             .join("outputs")
             .join(stack)
             .join(env)
+            .join(format!("{target}.json"))
+    }
+    /// Records of the last successful deployment of each target ([`DeploymentRecord`]).
+    pub fn deployments_dir(&self, stack: &str, env: &str) -> PathBuf {
+        self.root.join("deployments").join(stack).join(env)
+    }
+    pub fn deployment_record_file(&self, stack: &str, env: &str, target: &str) -> PathBuf {
+        self.deployments_dir(stack, env)
             .join(format!("{target}.json"))
     }
     pub fn builds_dir(&self) -> PathBuf {
@@ -352,6 +361,178 @@ impl RunRecord {
     }
 }
 
+/// What the last successful deployment of a target left running
+/// (`deployments/<stack>/<env>/<target>.json`): what `destroy` compares the stack with. It is
+/// written only after every step of the target in a run succeeded, so a deployment that fails at
+/// any point (its preflight included) leaves the record of what ran before in place. Holds no
+/// secret values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentRecord {
+    pub api_version: String,
+    pub kind: String,
+    pub stack: String,
+    pub environment: String,
+    pub target: String,
+    /// The run that deployed it, and its command (`deploy`, `apply` or `provision`).
+    pub run_id: String,
+    pub command: String,
+    pub lock_digest: String,
+    pub recorded_at: String,
+    /// [`crate::render::identity`] of what is running: the application part from the last
+    /// successful `deploy` or `apply`, the infrastructure part from the last successful
+    /// `provision` or `apply`.
+    pub identity: Value,
+    /// Kubernetes targets: what destroy must remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesRecord>,
+}
+
+/// What the deployments of a Kubernetes target installed since the record began. A deployment
+/// never uninstalls a release, or deletes a Secret, that the stack no longer names, so each
+/// successful deployment adds to the record what it installed and keeps what earlier ones did
+/// (while the kube context and namespace stay the same). Destroy removes all of it, each object
+/// only after its ownership labels were read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KubernetesRecord {
+    #[serde(default)]
+    pub helm_releases: Vec<RecordedRelease>,
+    /// Secrets Bastion creates (managed and generated TLS Secrets).
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    /// The Edge resources ConfigMap.
+    #[serde(default)]
+    pub config_map: bool,
+    /// Bastion created the namespace (`kubernetes.createNamespace`).
+    #[serde(default)]
+    pub namespace_created: bool,
+    /// The objects of the rendered `manifests/` (ExternalSecrets, Certificates).
+    #[serde(default)]
+    pub manifest_objects: Vec<RecordedObject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedRelease {
+    pub name: String,
+    /// Catalog product of the release (`postgres` and `nexus` hold data).
+    pub product: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedObject {
+    pub kind: String,
+    pub resource: String,
+    pub name: String,
+    /// The Secret its controller writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces: Option<String>,
+}
+
+impl KubernetesRecord {
+    /// Add what `earlier` recorded and `self` does not name, after `self`'s own entries.
+    pub fn keep(&mut self, earlier: &KubernetesRecord) {
+        for r in &earlier.helm_releases {
+            if !self.helm_releases.iter().any(|x| x.name == r.name) {
+                self.helm_releases.push(r.clone());
+            }
+        }
+        for n in &earlier.secrets {
+            if !self.secrets.contains(n) {
+                self.secrets.push(n.clone());
+            }
+        }
+        self.config_map |= earlier.config_map;
+        self.namespace_created |= earlier.namespace_created;
+        for o in &earlier.manifest_objects {
+            if !self
+                .manifest_objects
+                .iter()
+                .any(|x| x.resource == o.resource && x.name == o.name)
+            {
+                self.manifest_objects.push(o.clone());
+            }
+        }
+    }
+}
+
+impl DeploymentRecord {
+    pub fn new(run: &RunRecord, target: &str, identity: Value) -> Self {
+        DeploymentRecord {
+            api_version: API_VERSION.to_string(),
+            kind: "DeploymentRecord".to_string(),
+            stack: run.stack.clone(),
+            environment: run.environment.clone(),
+            target: target.to_string(),
+            run_id: run.run_id.clone(),
+            command: run.command.clone(),
+            lock_digest: run.lock_digest.clone(),
+            recorded_at: Utc::now().rfc3339(),
+            identity,
+            kubernetes: None,
+        }
+    }
+
+    /// The record of `target`; `None` when there is none. A record that cannot be read is an
+    /// error (BST-5013): what is running is never guessed.
+    pub fn load(
+        state: &StateDir,
+        stack: &str,
+        env: &str,
+        target: &str,
+    ) -> Result<Option<DeploymentRecord>> {
+        let p = state.deployment_record_file(stack, env, target);
+        let text = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(BastionError::io(p.display(), e)),
+        };
+        serde_json::from_str(&text).map(Some).map_err(|e| {
+            BastionError::failure(
+                "BST-5013",
+                format!("deployment record {} cannot be read: {e}", p.display()),
+            )
+            .with_hint("restore it from a backup of the state directory, or deploy the target again, which writes it anew")
+        })
+    }
+
+    pub fn save(&self, state: &StateDir) -> Result<()> {
+        create_dir_mode(
+            &state.deployments_dir(&self.stack, &self.environment),
+            0o700,
+        )?;
+        let v = serde_json::to_value(self)
+            .map_err(|e| BastionError::failure("BST-1100", e.to_string()))?;
+        write_atomic(
+            &state.deployment_record_file(&self.stack, &self.environment, &self.target),
+            pretty_json(&v).as_bytes(),
+            Some(0o600),
+        )
+    }
+}
+
+/// The targets of an environment that have a deployment record.
+pub fn recorded_targets(state: &StateDir, stack: &str, env: &str) -> Result<Vec<String>> {
+    let dir = state.deployments_dir(stack, env);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(BastionError::io(dir.display(), e)),
+    };
+    let mut names = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| BastionError::io(dir.display(), e))?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(t) = name.strip_suffix(".json") {
+            names.push(t.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Append one line to `history/<stack>/<env>.jsonl`.
 pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -> Result<()> {
     let p = state.history_file(stack, env);
@@ -428,33 +609,35 @@ pub fn promotion_gaps(
 
 /// Whether the history of an environment records a succeeded infrastructure apply of `target`
 /// (a `provision` or `apply` run whose `<target>/infra-apply` step succeeded) that no later
-/// succeeded `destroy` of that target undid. A destroy that was partial or failed undoes
-/// nothing: whether it removed this target's infrastructure is not recorded.
+/// `destroy` undid: one that succeeded as a whole for that target, or whose
+/// `<target>/infra-destroy` step succeeded (a partial destroy that removed this target's
+/// infrastructure and failed elsewhere). Any other partial or failed destroy undoes nothing.
 pub fn infra_applied(state: &StateDir, stack: &str, env: &str, target: &str) -> Result<bool> {
-    let step = format!("{target}/infra-apply");
+    let applied = format!("{target}/infra-apply");
+    let destroyed = format!("{target}/infra-destroy");
+    let succeeded = |e: &Value, id: &str| {
+        e.get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps.iter().any(|s| {
+                    s.get("id").and_then(Value::as_str) == Some(id)
+                        && s.get("status").and_then(Value::as_str) == Some("succeeded")
+                })
+            })
+    };
     for e in read_history(state, stack, env)?.iter().rev() {
         let str_of = |k: &str| e.get(k).and_then(Value::as_str);
         match str_of("command") {
             Some("destroy")
-                if str_of("status") == Some("succeeded")
-                    && e.get("targets")
-                        .and_then(Value::as_array)
-                        .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target))) =>
+                if succeeded(e, &destroyed)
+                    || (str_of("status") == Some("succeeded")
+                        && e.get("targets")
+                            .and_then(Value::as_array)
+                            .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target)))) =>
             {
                 return Ok(false);
             }
-            Some("provision") | Some("apply")
-                if e.get("steps")
-                    .and_then(Value::as_array)
-                    .is_some_and(|steps| {
-                        steps.iter().any(|s| {
-                            s.get("id").and_then(Value::as_str) == Some(step.as_str())
-                                && s.get("status").and_then(Value::as_str) == Some("succeeded")
-                        })
-                    }) =>
-            {
-                return Ok(true);
-            }
+            Some("provision") | Some("apply") if succeeded(e, &applied) => return Ok(true),
             _ => {}
         }
     }
@@ -483,6 +666,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_deployment_record_round_trips_and_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        assert_eq!(
+            DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap(),
+            None
+        );
+        let run = RunRecord::new("r1", "deploy", "shop", "staging", "sha256:x");
+        let rec = DeploymentRecord::new(&run, "eu", json!({"namespace": "ferrum"}));
+        rec.save(&state).unwrap();
+        assert_eq!(
+            DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap(),
+            Some(rec)
+        );
+        assert_eq!(
+            recorded_targets(&state, "shop", "staging").unwrap(),
+            vec!["eu".to_string()]
+        );
+        std::fs::write(state.deployment_record_file("shop", "staging", "eu"), "{").unwrap();
+        let e = DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap_err();
+        assert_eq!(e.code, "BST-5013");
+    }
+
+    #[test]
     fn infra_applied_follows_the_last_provision_or_destroy_of_the_target() {
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::new(dir.path());
@@ -509,6 +716,12 @@ mod tests {
         assert!(applied());
         // A partial destroy, or one of another target, undoes nothing of `eu`.
         add(entry("destroy", "partial", &["eu"], &[]));
+        add(entry(
+            "destroy",
+            "partial",
+            &["eu"],
+            &[("eu/infra-destroy", "failed")],
+        ));
         add(entry("destroy", "succeeded", &["us"], &[]));
         assert!(applied());
         add(entry("destroy", "succeeded", &["eu", "us"], &[]));
@@ -520,6 +733,17 @@ mod tests {
             &[("eu/infra-apply", "succeeded")],
         ));
         assert!(applied());
+        // A partial destroy that removed `eu`'s infrastructure and failed elsewhere undoes it.
+        add(entry(
+            "destroy",
+            "partial",
+            &["eu", "us"],
+            &[
+                ("eu/infra-destroy", "succeeded"),
+                ("us/infra-destroy", "failed"),
+            ],
+        ));
+        assert!(!applied());
     }
 
     #[test]

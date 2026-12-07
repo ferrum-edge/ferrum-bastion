@@ -319,6 +319,14 @@ as the deploy. `destroy` fails with it (and removes nothing) when there is neith
 render of a selected target nor a deployment in the history, instead of reporting a success
 that left the real deployment running; a renamed stack or environment has its own state.
 
+Managed infrastructure in a remote state backend (`s3`, `azurerm`, `gcs`) is the exception:
+destroy reaches it from any state directory, for example a fresh CI runner tearing down what
+another runner provisioned. The destroy plan's owner check (BST-5204, BST-5205) then stands
+between the operator and another environment's state. When such targets are selected together
+with others and nothing was deployed from this state directory, destroy still fails with
+BST-7002 and names the others: pass `--target` for the remote-state targets, and destroy the
+others from the state directory that deployed them.
+
 ## Kubernetes ownership
 
 Bastion acts only on objects it created for the same stack and environment, identified by its
@@ -383,19 +391,67 @@ BST-5205 means the state has no ownership output and no deleted resource carries
 tags; inspect it with `tofu state list` in the target's working directory before removing
 anything by hand.
 
+### `no state found ...` (BST-6301) or `the destroy plan deletes nothing ...` (BST-6302)
+
+Both mean the history records a succeeded `provision` or `apply` of the target's infrastructure
+that no destroy undid, yet the state destroy found holds nothing:
+- BST-6301: local state whose file is gone (a discarded CI workspace, another `--state-dir`);
+- BST-6302: any backend, whose destroy plan deletes nothing.
+
+Destroy reports the target `failed` and applies nothing, because the resources may still exist.
+Check that `infrastructure.backend` (bucket, key or prefix) selects the state the target was
+provisioned with, and that you run from the state directory that provisioned it. If the resources
+were removed outside Bastion, provision the target again and destroy it.
+
+A destroy undoes the provision once the target's infrastructure destroy succeeded, even if the
+destroy failed for another target. An empty plan without such a provision in the history (a
+fresh state directory) is not an error: there is nothing to destroy.
+
+### `infrastructure (<provider>): not destroyed`: the application teardown failed
+
+Destroy removes a target's application before its managed infrastructure. When a step of that
+teardown failed (`helm uninstall`, the Ansible removal, `docker compose down`, or an ownership
+read), the workloads may still run on that infrastructure, so destroy keeps it and reports it
+`skipped`; the run exits 4 or 1. Fix the failure the target's other actions report, then run
+`destroy` again: it removes the rest of the application, then the infrastructure.
+
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and
-namespace, the VM inventory file, the infrastructure blueprint. Every deployment records those
-values as `identity` in the deployed render (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
+namespace, the VM inventory file, the infrastructure blueprint. Each target's last successful
+deployment records those values as `identity` in
+`.bastion/deployments/<stack>/<env>/<target>.json`. That record is written only after every step
+of the target succeeded, so a deployment that failed (at its preflight or at any step) leaves
+the record of what runs in place. A target with no successful deployment is compared with the
+render of its last attempt (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
 When the stack names something else, a destroy would look in the wrong place, find nothing,
 and report success while the deployment keeps running, so it refuses before it asks for
 confirmation. Restore the values the message shows as deployed (or check out the stack as it
-was deployed), run `destroy`, then change them. The same code refuses a deployed render that
-records no identity (written by an older build: deploy again with this version first), and a
-destroy of the whole environment while the deployed render holds a target the stack no longer
-has (destroy that target with the stack as it was, pass `--target` for the others, or remove its
-directory if that deployment is gone).
+was deployed), run `destroy`, then change them. Destroy then renders the target again from the
+restored stack when a failed deployment left a render for other names.
+
+Each record also lists the Helm releases, Secrets, ConfigMap and `manifests/` objects the
+target's deployments installed, including those the stack has since dropped (a deployment
+never removes them). Destroy removes those as well, after checking their ownership labels, so
+dropping a component from the stack does not hide it from destroy. The record keeps them only
+while the kube context and namespace stay the same.
+
+A failed deployment under the new names may have created something there too (a Compose project,
+objects in another namespace): after the destroy, deploy with the new names and destroy again,
+or remove it by hand.
+
+The same code refuses:
+- a deployed render that records no identity, without a deployment record (written by an older
+  build): deploy again with this version first;
+- a destroy of the whole environment while the state directory holds a deployment of a target
+  the stack no longer has: destroy that target with the stack as it was, or pass `--target` for
+  the others. If that deployment is gone, remove its record and its deployed directory.
+
+### `deployment record ... cannot be read` (BST-5013, exit 1)
+
+A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (truncated, or
+edited by hand). Deploy and destroy stop rather than guess what runs. Restore it from a backup
+of the state directory, or deploy the target again, which writes it anew.
 
 ### `namespace <ns>: left in place, its remaining objects could not be listed`
 
