@@ -28,7 +28,10 @@ sends no telemetry, so that machine is the only place it acts from.
 - Bastion passes only an allow-listed environment to the tools it runs (`PATH`, `HOME`, proxy and
   certificate variables, `KUBECONFIG` and a few others) plus what a step needs. No `COMPOSE_*`
   variable is passed: Compose is configured by the rendered `bastion.env` alone, the model the
-  Compose ownership check reads. Secrets reach tools
+  Compose ownership check reads. No `HELM_KUBE*` connection override, `HELM_NAMESPACE` or
+  `HELM_DRIVER` (`HELM_DRIVER_SQL_CONNECTION_STRING`) is passed either: helm reads the cluster,
+  namespace and release records that kubectl, the cluster identity check and the ownership
+  checks read, through the same kubeconfig and context. Secrets reach tools
   through that environment or standard input, never through arguments. The GitHub Actions OIDC
   request variables (`ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN`) reach only
   the OpenTofu commands of Azure managed infrastructure that uses OIDC (`ARM_USE_OIDC` or the

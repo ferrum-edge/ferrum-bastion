@@ -368,7 +368,11 @@ The `preflight` step runs these checks before anything is changed. The rendered 
 checks the namespace, the Helm releases, the resources ConfigMap, ExternalSecrets, Certificates
 and the Secrets those write in the same way and stops with the same codes (BST-5302, BST-5304,
 BST-5305, BST-5306) before changing anything; it lists each release again right before its
-`helm upgrade --install`, and a `helm list` that fails stops it. `destroy` leaves objects
+`helm upgrade --install`, and a `helm list` that fails stops it. In `destroy`, a Helm release of
+the target's names without the labels (in any state `helm list` shows) fails the target with
+BST-5302 before anything of it is removed: that release's pods may use the PersistentVolumeClaims,
+Secrets and ConfigMap destroy would delete. Uninstall, rename or move that release yourself once
+nothing needs it, then run destroy again. `destroy` leaves other objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
 namespace Bastion created when that namespace still holds any object without the labels, because
 deleting the namespace would delete them.
@@ -402,6 +406,10 @@ with exit 5; destroy removes nothing for that target and reports it `failed`.
 `COMPOSE_FILE`, `COMPOSE_PROFILES` and other `COMPOSE_*` variables exported in your shell or CI
 job do not reach `docker compose` when Bastion runs it: the rendered `bastion.env` alone selects
 the Compose files and profiles, so that the check above and Compose read the same model.
+Likewise `HELM_KUBEAPISERVER`, `HELM_KUBETOKEN`, `HELM_KUBECONTEXT`, the other `HELM_KUBE*`
+variables, `HELM_NAMESPACE` and `HELM_DRIVER` do not reach helm: a Kubernetes target's cluster
+comes from its `kubernetes.context` and kubeconfig (`kubernetes.kubeconfig`, else `KUBECONFIG`),
+the same for helm and kubectl.
 
 ## Destroy
 
@@ -421,12 +429,12 @@ infrastructure. Infrastructure with `ownership: existing` is never touched.
 
 ### `infrastructure (<provider>): not destroyed` (BST-5309, exit 4)
 
-The target's application teardown left something in place although it is still there: a Helm
-release, Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without this stack
+The target's application teardown left something in place although it is still there: a
+Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without this stack
 environment's ownership labels (reported `skipped`), or one whose ownership or Secret origin could
-not be read (reported `failed`). The message names them. Such a workload may still run on, or
-use, the target's managed infrastructure (a release of Bastion's name connected to the
-blueprint's database, for example), so `destroy` neither plans nor applies the infrastructure
+not be read (reported `failed`). The message names them. (A Helm release without the labels stops
+the whole target earlier, BST-5302.) What uses such an object may still run on the target's
+managed infrastructure (on the blueprint's database, for example), so `destroy` neither plans nor applies the infrastructure
 destroy, and the run is `partial`. Check what was left: remove it yourself, or move it off this
 infrastructure, once nothing needs it; for an unreadable one, fix the permission or API error.
 Then run destroy again.
