@@ -929,6 +929,19 @@ impl<'a> Executor<'a> {
                 })?;
                 self.check_release_owner(tc, l, name)?;
                 self.run(&tc.helm_upgrade(rel))?;
+                if rel.product == "postgres"
+                    && let Ok(Some(pvc_uid)) = self.owned_pvc_uid(tc, "data-ferrum-postgres-0")
+                    && let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                    && let Some(k) = rec.kubernetes.as_mut()
+                {
+                    k.postgres_pvc_uid = Some(pvc_uid);
+                    rec.save(self.ctx.state)?;
+                }
                 Ok(format!("release {name} deployed"))
             }
             StepKind::VmSecrets => {
@@ -2223,19 +2236,26 @@ impl<'a> Executor<'a> {
             &tc.target.name,
         )?
         .and_then(|r| r.kubernetes);
-        // If this state directory already completed `k8s_secrets` for managed PostgreSQL on this
-        // target (`postgresPassword` fingerprint or `ferrum-postgres-credentials` keys recorded)
-        // and has NEVER recorded deployed Nexus Secrets (`ferrum-nexus-credentials` keys or
-        // `nexusSecretKey` fingerprint), then an existing `ferrum-postgres` release/PVC predates
-        // Nexus rather than holding encrypted Nexus data.
-        let known_pg_without_nexus = prev_k8s.as_ref().is_some_and(|k| {
-            (k.secret_fingerprints
+        // If this state directory already completed `k8s_secrets` + `ferrum-postgres` for managed
+        // PostgreSQL on this target (`postgres_pvc_uid` recorded alongside `postgresPassword`
+        // fingerprint or `ferrum-postgres-credentials` keys) and has NEVER recorded deployed Nexus
+        // Secrets (`ferrum-nexus-credentials` keys or `nexusSecretKey` fingerprint), carry the
+        // recorded PVC UID forward so `nexus_prior_use_in_cluster` can verify live cluster
+        // ownership, UID equality, and `BASTION_DATABASES` before allowing first-time Nexus key
+        // initialization.
+        let known_pg_without_nexus_pvc_uid = prev_k8s.as_ref().and_then(|k| {
+            let has_pg = k
+                .secret_fingerprints
                 .contains_key(secretplan::POSTGRES_PASSWORD)
-                || k.secret_keys.contains_key("ferrum-postgres-credentials"))
-                && !k.secret_keys.contains_key("ferrum-nexus-credentials")
-                && !k
-                    .secret_fingerprints
-                    .contains_key(secretplan::NEXUS_SECRET_KEY)
+                || k.secret_keys.contains_key("ferrum-postgres-credentials");
+            let has_nexus = k.secret_keys.contains_key("ferrum-nexus-credentials")
+                || k.secret_fingerprints
+                    .contains_key(secretplan::NEXUS_SECRET_KEY);
+            if has_pg && !has_nexus {
+                k.postgres_pvc_uid.clone()
+            } else {
+                None
+            }
         });
         let (recorded_keys, recorded_fps): (
             BTreeMap<String, Vec<String>>,
@@ -2283,7 +2303,7 @@ impl<'a> Executor<'a> {
                                     tc,
                                     ns,
                                     lay,
-                                    known_pg_without_nexus,
+                                    known_pg_without_nexus_pvc_uid.as_deref(),
                                 )?;
                                 nexus_prior_use = Some(has_prior);
                                 has_prior
@@ -2352,6 +2372,12 @@ impl<'a> Executor<'a> {
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .collect();
+            let url_managed_ann = if s.name == "ferrum-edge-db" || s.name == "ferrum-nexus-db" {
+                self.secret_annotation(tc, s.name, MANAGED_DB_URL_ANNOTATION)?
+            } else {
+                None
+            };
+            let managed_host_marker = format!("@{}.{ns}.svc:5432/", kubernetes::POSTGRES_RELEASE);
             let rec_for_secret = recorded_keys.get(s.name);
             let mut nexus_prior_use: Option<bool> = None;
             let mut postgres_prior_use: Option<bool> = None;
@@ -2399,7 +2425,7 @@ impl<'a> Executor<'a> {
                                     tc,
                                     ns,
                                     lay,
-                                    known_pg_without_nexus,
+                                    known_pg_without_nexus_pvc_uid.as_deref(),
                                 )?;
                                 nexus_prior_use = Some(has_prior);
                                 has_prior
@@ -2426,9 +2452,33 @@ impl<'a> Executor<'a> {
                 self.redactor.add_secret(&raw_sv);
                 let val = match src {
                     KeySource::ManagedDatabaseUrl { .. } => {
+                        // A live owned URL Secret whose provenance is explicitly referenced
+                        // (`managed-db-url=false`) or whose host is not the in-cluster managed
+                        // PostgreSQL Service holds an external database URL, NOT Bastion's managed
+                        // PostgreSQL password. Exclude it from password recovery and mark the
+                        // Secret for update so transitioning to managed PostgreSQL never leaves
+                        // workloads pointed at the external server or steals its password.
+                        let is_external_url = url_managed_ann.as_deref() == Some("false")
+                            || !raw_val.contains(&managed_host_marker);
+                        if is_external_url {
+                            let prev_deployed = if let Some(cached) = postgres_prior_use {
+                                cached
+                            } else {
+                                let has_prior = self.postgres_prior_use_in_cluster(tc, ns)?;
+                                postgres_prior_use = Some(has_prior);
+                                has_prior
+                            };
+                            missing_entries.push((
+                                s.name.to_string(),
+                                k_name.to_string(),
+                                gen_name,
+                                prev_deployed,
+                            ));
+                            continue;
+                        }
                         let pw = raw_val
                             .strip_prefix("postgres://postgres:")
-                            .and_then(|rest| rest.split_once('@').map(|(pw, _)| pw))
+                            .and_then(|rest| rest.split_once(&managed_host_marker).map(|(pw, _)| pw))
                             .filter(|pw| !pw.is_empty())
                             .ok_or_else(|| {
                                 BastionError::failure(
@@ -2552,18 +2602,17 @@ impl<'a> Executor<'a> {
     /// and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI runner).
     /// Returns `Ok(true)` if the durable `ferrum-nexus-key-marker` ConfigMap (covers SQLite,
     /// managed PostgreSQL, and referenced PostgreSQL), the `ferrum-nexus` Helm release, an owned
-    /// `ferrum-nexus-db` Secret, any Nexus data PVC, OR (when Nexus uses managed PostgreSQL and
-    /// local state does not prove the PostgreSQL deployment predates Nexus) an existing
-    /// `ferrum-postgres` release or PostgreSQL PVC (e.g. a snapshot-restored
-    /// `data-ferrum-postgres-0`) exists in `ns`, failing closed with `BST-6113` if any probe fails
-    /// so Nexus's encryption `secret-key` is never silently regenerated against surviving Nexus
-    /// data.
+    /// `ferrum-nexus-db` Secret, any Nexus data PVC, OR (when Nexus uses managed PostgreSQL) an
+    /// existing `ferrum-postgres` release or PostgreSQL PVC exists in `ns`, UNLESS affirmative
+    /// live cluster evidence proves the PostgreSQL claim is the exact unmodified Edge-only claim
+    /// created by this state directory (matching recorded PVC UID, owned PVC and release, owned
+    /// `StatefulSet/ferrum-postgres` whose `BASTION_DATABASES` does not contain `nexus`).
     fn nexus_prior_use_in_cluster(
         &self,
         tc: &TargetCtx,
         ns: &str,
         lay: &kubernetes::Layout,
-        known_pg_without_nexus: bool,
+        known_pg_without_nexus_pvc_uid: Option<&str>,
     ) -> Result<bool> {
         match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM) {
             Ok(LiveOwner::Ours) => return Ok(true),
@@ -2629,13 +2678,12 @@ impl<'a> Executor<'a> {
                     .iter()
                     .any(|k| matches!(k.source, KeySource::ManagedDatabaseUrl { .. }))
         });
-        if uses_managed_pg && !known_pg_without_nexus {
-            if pvcs
+        if uses_managed_pg {
+            let pg_pvcs: Vec<&str> = pvcs
                 .iter()
-                .any(|(n, inst)| inst == "ferrum-postgres" || n.contains("ferrum-postgres"))
-            {
-                return Ok(true);
-            }
+                .filter(|(n, inst)| inst == "ferrum-postgres" || n.contains("ferrum-postgres"))
+                .map(|(n, _)| n.as_str())
+                .collect();
             let pg_releases = self
                 .helm_releases(tc, "^ferrum-postgres$", false)
                 .map_err(|e| {
@@ -2647,11 +2695,97 @@ impl<'a> Executor<'a> {
                         ),
                     )
                 })?;
-            if !pg_releases.is_empty() {
+            if !pg_pvcs.is_empty() || !pg_releases.is_empty() {
+                if let Some(expected_uid) = known_pg_without_nexus_pvc_uid {
+                    let single_expected_pvc = pg_pvcs == ["data-ferrum-postgres-0"];
+                    let owned_pg_rel = !self
+                        .helm_releases(tc, "^ferrum-postgres$", true)
+                        .map_err(|e| {
+                            BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "could not verify ferrum-postgres release ownership in {ns}: {}",
+                                    e.message
+                                ),
+                            )
+                        })?
+                        .is_empty();
+                    let live_uid = self.owned_pvc_uid(tc, "data-ferrum-postgres-0")?;
+                    let live_dbs = self.owned_postgres_statefulset_databases(tc)?;
+                    let verified_pre_nexus_pg = single_expected_pvc
+                        && owned_pg_rel
+                        && live_uid.as_deref() == Some(expected_uid)
+                        && live_dbs.as_ref().is_some_and(|dbs| {
+                            !dbs.is_empty() && !dbs.iter().any(|d| d == "nexus")
+                        });
+                    if verified_pre_nexus_pg {
+                        return Ok(false);
+                    }
+                }
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Return the Kubernetes `.metadata.uid` of `pvc_name` iff it exists and carries this stack
+    /// environment's ownership labels; `Ok(None)` when absent or foreign.
+    pub fn owned_pvc_uid(&self, tc: &TargetCtx, pvc_name: &str) -> Result<Option<String>> {
+        if !matches!(self.live_owner(tc, "pvc", pvc_name)?, LiveOwner::Ours) {
+            return Ok(None);
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "pvc",
+            pvc_name,
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.metadata.uid}",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read uid of PVC {pvc_name}: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let uid = out.stdout.trim();
+        Ok((!uid.is_empty()).then(|| uid.to_string()))
+    }
+
+    /// Read the non-secret `BASTION_DATABASES` env var from owned `StatefulSet/ferrum-postgres`.
+    /// Returns `Ok(None)` when absent, foreign, or unset.
+    fn owned_postgres_statefulset_databases(&self, tc: &TargetCtx) -> Result<Option<Vec<String>>> {
+        if !matches!(
+            self.live_owner(tc, "statefulset", kubernetes::POSTGRES_RELEASE)?,
+            LiveOwner::Ours
+        ) {
+            return Ok(None);
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "statefulset",
+            kubernetes::POSTGRES_RELEASE,
+            "--ignore-not-found",
+            "-o",
+            r#"jsonpath={.spec.template.spec.containers[0].env[?(@.name=="BASTION_DATABASES")].value}"#,
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read BASTION_DATABASES from StatefulSet/{}: {}",
+                    kubernetes::POSTGRES_RELEASE,
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let dbs: Vec<String> = out.stdout.split_whitespace().map(str::to_string).collect();
+        Ok((!dbs.is_empty()).then_some(dbs))
     }
 
     /// Cluster-side prior-use check for managed PostgreSQL when `ferrum-postgres-credentials` is

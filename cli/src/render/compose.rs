@@ -241,8 +241,22 @@ fn env_line(k: &str, v: &str) -> String {
         .all(|c| c.is_ascii_alphanumeric() || "-_./:@,=+%".contains(c))
     {
         format!("{k}={v}\n")
+    } else if !v.contains('\'') && !v.contains('\n') && !v.contains('\r') {
+        format!("{k}='{v}'\n")
     } else {
-        format!("{k}='{}'\n", v.replace('\'', ""))
+        // Double-quoted Compose dotenv preserves apostrophes and prevents `$` interpolation.
+        let mut out = String::with_capacity(v.len() + 4);
+        for c in v.chars() {
+            match c {
+                '\\' => out.push_str(r"\\"),
+                '"' => out.push_str(r#"\""#),
+                '$' => out.push_str(r"\$"),
+                '\n' => out.push_str(r"\n"),
+                '\r' => out.push_str(r"\r"),
+                _ => out.push(c),
+            }
+        }
+        format!("{k}=\"{out}\"\n")
     }
 }
 

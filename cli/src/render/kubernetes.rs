@@ -1645,6 +1645,7 @@ pub fn deployed_inventory(
         cluster_uid: None,
         nexus_storages: nexus_storage.iter().cloned().collect(),
         nexus_storage,
+        postgres_pvc_uid: None,
     }))
 }
 

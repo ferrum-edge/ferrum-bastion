@@ -517,6 +517,11 @@ pub struct KubernetesRecord {
     /// protection for an earlier backend.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nexus_storages: BTreeSet<String>,
+    /// Kubernetes `.metadata.uid` of `PVC/data-ferrum-postgres-0` observed after managed
+    /// PostgreSQL deployed, so first-time Nexus enablement only trusts an unmodified live claim
+    /// created by this deployment rather than a restored snapshot PVC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postgres_pvc_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -600,6 +605,9 @@ impl KubernetesRecord {
         self.namespace_created |= earlier.namespace_created;
         if self.cluster_uid.is_none() {
             self.cluster_uid = earlier.cluster_uid.clone();
+        }
+        if self.postgres_pvc_uid.is_none() {
+            self.postgres_pvc_uid = earlier.postgres_pvc_uid.clone();
         }
         let mut storages = self.all_nexus_storages();
         let earlier_storages = earlier.all_nexus_storages();

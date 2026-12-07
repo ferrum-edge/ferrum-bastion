@@ -65,6 +65,26 @@ spec:
             # Read by the Bastion init script only.
             - name: BASTION_DATABASES
               value: {{ join " " .Values.databases | quote }}
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - /bin/sh
+                  - -ec
+                  - |
+                    i=0
+                    ready=0
+                    while [ "$i" -lt 60 ]; do
+                      if pg_isready -U "${POSTGRES_USER}" -h 127.0.0.1 -p 5432 >/dev/null 2>&1 \
+                        && pg_isready -U "${POSTGRES_USER}" -h /var/run/postgresql >/dev/null 2>&1; then
+                        ready=1
+                        break
+                      fi
+                      i=$((i + 1))
+                      sleep 1
+                    done
+                    [ "$ready" -eq 1 ]
+                    /docker-entrypoint-initdb.d/10-bastion-databases.sh
           startupProbe:
             exec:
               command: ["pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-p", "5432"]
