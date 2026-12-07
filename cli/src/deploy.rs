@@ -198,6 +198,12 @@ pub fn execute(
     (run, exit)
 }
 
+/// Whether `target`'s infrastructure apply step succeeded in `run`.
+fn infra_apply_succeeded(run: &mut RunRecord, target: &str) -> bool {
+    run.step_mut(&format!("{target}/infra-apply"))
+        .is_some_and(|r| r.status == StepStatus::Succeeded)
+}
+
 fn targets_succeeded(run: &RunRecord) -> usize {
     let mut names: Vec<&str> = run.steps.iter().map(|s| s.target.as_str()).collect();
     names.sort();
@@ -237,9 +243,13 @@ fn run_target(
                 .step_mut(&s.id)
                 .is_some_and(|r| r.status == StepStatus::Succeeded)
             {
-                if matches!(s.kind, StepKind::K8sLease | StepKind::K8sPreflight) {
+                if matches!(s.kind, StepKind::K8sLease | StepKind::K8sPreflight)
+                    || (matches!(s.kind, StepKind::InfraInit | StepKind::InfraPlan)
+                        && !infra_apply_succeeded(&mut run, name))
+                {
                     drop(run);
-                    // a resumed run re-checks ownership and re-acquires the cluster lock
+                    // A resumed run re-checks ownership and re-acquires the cluster lock, and
+                    // plans its infrastructure again so the caller gates the plan it applies.
                 } else {
                     continue;
                 }

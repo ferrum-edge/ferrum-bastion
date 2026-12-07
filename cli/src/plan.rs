@@ -5,7 +5,7 @@
 use crate::error::{BastionError, Result};
 use crate::lock::BASTION_VERSION;
 use crate::model::{API_VERSION, Effective, Target, TargetType};
-use crate::render::infra::{PLAN_FILE, workdir};
+use crate::render::infra::{run_plan_file, workdir};
 use crate::render::kubernetes::{self, Layout};
 use crate::render::{self, Context};
 use crate::runner::CommandSpec;
@@ -303,7 +303,9 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                 StepKind::InfraInit,
             ));
         }
-        if let Some(c) = tc.tofu(&["plan", "-input=false", &format!("-out={PLAN_FILE}")]) {
+        // Each run saves its own plan; the run id is known only when the run starts.
+        let plan_file = run_plan_file("<run-id>");
+        if let Some(c) = tc.tofu(&["plan", "-input=false", &format!("-out={plan_file}")]) {
             v.push(step(
                 t,
                 "infra-plan",
@@ -313,7 +315,7 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                 StepKind::InfraPlan,
             ));
         }
-        if let Some(c) = tc.tofu(&["apply", "-input=false", PLAN_FILE]) {
+        if let Some(c) = tc.tofu(&["apply", "-input=false", &plan_file]) {
             v.push(step(
                 t,
                 "infra-apply",

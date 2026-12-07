@@ -41,7 +41,7 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
 - `validate`, `lock`, `render`, `plan`, `inventory` and `catalog` work only on local files. They
   call no cloud or cluster API.
 - `deploy` never runs `tofu`/`terraform`. Infrastructure steps run only in `provision` and `apply`.
-- `provision` (and the first half of `apply`) runs `tofu init` and `tofu plan -out=bastion.tfplan`,
+- `provision` (and the first half of `apply`) runs `tofu init` and `tofu plan -out=bastion-<run-id>.tfplan`,
   prints a summary of the plan (with a warning when the plan destroys resources), and applies it
   only after confirmation:
   - outside protected environments the confirmation comes after the plan: you type the
@@ -54,8 +54,10 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
 - A protected environment refuses experimental components (an experimental profile, target type,
   or infrastructure provider being applied) unless `--allow-experimental` is given (BST-5106,
   exit 5). Every cloud provider is `experimental` today.
-- After confirmation the CLI applies exactly the saved plan file (`tofu apply bastion.tfplan`),
-  not a fresh plan.
+- After confirmation the CLI applies exactly the plan file this run saved
+  (`tofu apply bastion-<run-id>.tfplan`), not a fresh plan and never another run's plan, then
+  removes the file (a saved plan can hold sensitive values). A resumed run (`--resume`) plans
+  again and passes the same gates before it applies, unless its apply already succeeded.
 - `destroy` runs `tofu plan -destroy` and applies it only after `--confirm <env>` (and
   `--allow-protected` for protected environments). That removes the target's whole blueprint,
   including any database, disks and load balancer; there is no variant that keeps data. So a

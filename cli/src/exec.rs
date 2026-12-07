@@ -1389,17 +1389,24 @@ impl<'a> Executor<'a> {
                     &tc.tofu(&[
                         "plan",
                         "-input=false",
-                        &format!("-out={}", render::infra::PLAN_FILE),
+                        &format!("-out={}", render::infra::run_plan_file(&self.run_id)),
                     ])
                     .ok_or_else(none)?,
                 )?;
                 Ok(plan_summary(&out.stdout))
             }
             _ => {
-                self.run(
-                    &tc.tofu(&["apply", "-input=false", render::infra::PLAN_FILE])
+                // Only the plan this run created and gated, never another run's saved plan.
+                let plan_file = render::infra::run_plan_file(&self.run_id);
+                let wd = tc.infra_dir().ok_or_else(none)?;
+                let applied = self.run(
+                    &tc.tofu(&["apply", "-input=false", &plan_file])
                         .ok_or_else(none)?,
-                )?;
+                );
+                // Applied or not, the saved plan is spent (OpenTofu refuses a stale plan) and
+                // can hold sensitive values: remove it.
+                let _ = std::fs::remove_file(wd.join(&plan_file));
+                applied?;
                 // stdout carries sensitive output values: never echoed on failure.
                 let out =
                     self.run_read(&tc.tofu(&["output", "-json"]).ok_or_else(none)?.sensitive())?;

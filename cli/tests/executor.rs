@@ -1617,8 +1617,13 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
         ["init", "plan", "apply", "output"],
         "{verbs:?}"
     );
-    assert!(tofu[1].iter().any(|x| x == "-out=bastion.tfplan"));
-    assert_eq!(tofu[2].last().map(String::as_str), Some("bastion.tfplan"));
+    // The saved plan is the run's own file, and apply uses exactly that file.
+    let run_plan = format!("bastion-{}.tfplan", doc["runId"].as_str().unwrap());
+    assert!(
+        tofu[1].iter().any(|x| *x == format!("-out={run_plan}")),
+        "{tofu:?}"
+    );
+    assert_eq!(tofu[2].last(), Some(&run_plan), "{tofu:?}");
     for c in calls.iter().filter(|c| c.program == "tofu") {
         assert_eq!(c.env.get("TF_IN_AUTOMATION").map(String::as_str), Some("1"));
         assert!(c.env.contains_key("TF_WORKSPACE"));
@@ -1851,6 +1856,80 @@ fn protected_infrastructure_gates_experimental_components_and_destroying_plans()
     let (code, doc) = f.json(&fake, &with(&["--allow-experimental"]));
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
+#[test]
+fn a_resumed_provision_plans_and_gates_again_before_applying() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      protected: true\n",
+    );
+    edit_stack(
+        &f,
+        "  environments:\n",
+        "  secrets:\n    edgeAdminJwt: {env: SHOP_ADMIN_JWT}\n    edgeBasicAuthHmac: {env: SHOP_BASIC_AUTH_HMAC}\n    edgeMetricsBearer: {env: SHOP_METRICS_BEARER}\n  environments:\n",
+    );
+    f.lock();
+    let base = [
+        "provision",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--allow-experimental",
+    ];
+    // A nondestructive plan passes the gate, then the apply fails: the run stops before apply.
+    let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    fake.fail(&["tofu", "apply"], 1, "Error: provider unavailable");
+    let (code, doc) = f.json(&fake, &base);
+    assert_ne!(code, 0, "{doc:#}");
+    let run_id = doc["runId"].as_str().unwrap().to_string();
+    let run_plan = format!("bastion-{run_id}.tfplan");
+    // Resuming plans again: the live plan now destroys, so it is gated (never the old summary).
+    let resume: Vec<&str> = base
+        .iter()
+        .copied()
+        .chain(["--resume", run_id.as_str()])
+        .collect();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &resume);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5105"), "{doc:#}");
+    let calls = fake.calls();
+    let plans = find(&calls, &["tofu", "plan"]);
+    assert_eq!(plans.len(), 1, "{:#?}", fake.lines());
+    assert!(
+        plans[0]
+            .argv()
+            .iter()
+            .any(|a| *a == format!("-out={run_plan}")),
+        "{:?}",
+        plans[0].argv()
+    );
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // With --allow-destroy the resumed run applies the plan it just saved, then removes it.
+    let wd = f
+        .state()
+        .join("deployed/shop/staging/eu-west-1/infrastructure/blueprints/aws-vm-fleet");
+    std::fs::write(wd.join(&run_plan), "saved plan").unwrap();
+    let with_allow: Vec<&str> = resume.iter().copied().chain(["--allow-destroy"]).collect();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &with_allow);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "plan"]).len(), 1);
+    let calls = fake.calls();
+    let apply = find(&calls, &["tofu", "apply"]);
+    assert_eq!(apply.len(), 1);
+    assert_eq!(apply[0].argv().last(), Some(&run_plan));
+    assert!(!wd.join(&run_plan).exists(), "the spent plan is removed");
+    // Once applied, a further resume neither plans nor applies again.
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &resume);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "plan"]).is_empty());
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
 }
 
 #[test]

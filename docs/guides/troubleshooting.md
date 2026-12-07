@@ -256,6 +256,10 @@ resume with: ferrum-bastion deploy --env staging --resume <run-id>
 ```
 
 `--resume` re-runs the failed and pending steps of that run and skips the steps that succeeded.
+Three kinds of step run again even if they succeeded: the Kubernetes ownership preflight, the
+Lease, and the infrastructure `init`/`plan` of a target whose apply has not succeeded yet. A
+resumed `provision` or `apply` therefore gates the plan it is about to apply, never the plan
+the first attempt saved.
 `ferrum-bastion history --env <env>` lists finished runs if you lost the output. Resuming has two
 conditions:
 

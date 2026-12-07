@@ -14,7 +14,15 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub const TFVARS: &str = "bastion.auto.tfvars.json";
+/// The plan file of the native workflow the rendered README describes.
 pub const PLAN_FILE: &str = "bastion.tfplan";
+
+/// The saved plan of one Bastion run. Run-specific, so a run applies only the plan it created
+/// and gated (another run's plan in the same working directory is never picked up); removed
+/// after the apply because a saved plan can hold sensitive values.
+pub fn run_plan_file(run_id: &str) -> String {
+    format!("bastion-{run_id}.tfplan")
+}
 
 /// Variables every blueprint accepts (contract section 5); stack `variables` may not set them.
 pub const COMMON_VARIABLES: &[&str] = &[

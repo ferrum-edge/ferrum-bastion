@@ -16,7 +16,7 @@ use crate::redact::Redactor;
 use crate::render::{self, Context};
 use crate::runner::{CommandOutput, CommandSpec, RunError, Runner};
 use crate::secrets::Resolver;
-use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir};
+use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
 use crate::util::{Utc, absolute, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
 use serde_json::{Value, json};
@@ -806,13 +806,33 @@ fn cmd_deploy(
             },
         );
         run = r;
-        if exit != Exit::Success {
+        // Judge this phase by its own steps: a resumed run still records the step that failed
+        // before (an apply, say), which this run is about to retry.
+        let prepared = infra_prep.iter().all(|st| {
+            run.steps
+                .iter()
+                .any(|r| r.id == st.id && r.status == StepStatus::Succeeded)
+        });
+        if !prepared {
+            let exit = if exit == Exit::Success {
+                Exit::Failure
+            } else {
+                exit
+            };
             return finish(s, &p, run, exit, &tcs);
         }
+        // The plans this run just saved (a resumed run plans again; a target whose apply already
+        // succeeded has nothing left to gate).
+        let applied: Vec<String> = run
+            .steps
+            .iter()
+            .filter(|st| st.id.ends_with("/infra-apply") && st.status == StepStatus::Succeeded)
+            .map(|st| st.target.clone())
+            .collect();
         let summaries: Vec<String> = run
             .steps
             .iter()
-            .filter(|st| st.id.ends_with("/infra-plan"))
+            .filter(|st| st.id.ends_with("/infra-plan") && !applied.contains(&st.target))
             .map(|st| format!("{}: {}", st.target, st.message.clone().unwrap_or_default()))
             .collect();
         let destroys = summaries.iter().any(|l| exec::plan_destroys(l));
