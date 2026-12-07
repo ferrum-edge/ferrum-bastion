@@ -101,7 +101,12 @@ build of commit `d3c64fc` (round-19 pre-storage marker upgrade and synthesized-r
 PVC-UID and `BASTION_DATABASES` verification for first-time Nexus enablement, `bastion-postgres`
 `lifecycle.postStart` database reconciliation, release-checked pre-marker external-key opt-out,
 fail-closed fallback ownership probe, safe referenced-to-managed PostgreSQL URL transition, and
-apostrophe-preserving Compose dotenv quoting): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+apostrophe-preserving Compose dotenv quoting): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run
+2026-12-07T17:45Z with the release build of commit `7f3c2b8` (round-20 destroy-only staging
+isolation, creation-only `postgres_pvc_uid` and live `pg_database` catalog check, foreign
+replacement Nexus credentials Secret protection, `db-ownership` pod rollout annotation, and
+single-budget `bastion-postgres` `startupProbe` reconciliation): **exit 0, 41 PASS,
+`failures: 0`**, 32 s.
 
 ## Cases
 
