@@ -199,6 +199,9 @@ All notable changes to this project are documented here. The format follows
 - The documented race window for deleting a Bastion-created namespace covers the whole final
   listing (one API request per resource type), not one round trip: writers must be stopped for
   the whole destroy.
+- Destroy removes a destroyed target's deployed render together with its record, so a targeted or
+  partial destroy no longer leaves a render that blocks a later whole-environment destroy
+  (BST-5206) or shows as deployed in `status`, `drift` and `diff`.
 
 ### Security
 
@@ -353,3 +356,12 @@ All notable changes to this project are documented here. The format follows
   a state that another stack, environment or target owns (BST-5204), or a non-empty state of
   unknown ownership that the plan would change (BST-5205), such as a second stack file pointed at
   the same state key.
+- A destroy without `--delete-data` keeps the target's deployment record, marked `dataKeptBy`
+  (and writes one from the render for a deployment that never succeeded), so a later
+  `destroy --delete-data` still finds the kept claims, even of a release the stack has dropped,
+  and a deployment under other names is refused (BST-5207). `status` reports `dataKeptBy`.
+- `deploy`, `apply` and `provision` refuse other names than the render of a failed first
+  deployment (BST-5207), so what that attempt installed is not left untracked.
+- Kubernetes deployment records name the cluster (`clusterUid`, the uid of its `kube-system`
+  namespace). Deploy refuses (BST-5207), and destroy fails the target with BST-5206 and removes
+  nothing, when the kube context now reaches another cluster or the cluster cannot be identified.
