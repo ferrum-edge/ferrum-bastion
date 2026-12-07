@@ -23,7 +23,7 @@ help: ## List targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
 .PHONY: check
-check: catalog cli-test lint security ## Run every static check that is installed locally
+check: catalog test-unit cli-test lint security ## Run every static check that is installed locally
 
 .PHONY: catalog
 catalog: ## Verify catalog, profiles, examples, vendored charts and generated docs
@@ -91,6 +91,20 @@ lint-terraform:
 security: ## Secret scanning and IaC policy scanning
 	@if $(call have,gitleaks); then gitleaks dir --no-banner --redact .; fi
 	@if $(call have,checkov); then checkov --config-file .checkov.yaml -d .; fi
+
+.PHONY: test-terraform
+test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn-lint for AWS, Azure, GCP
+	tests/terraform/aws/run.sh
+	tests/terraform/azure/run.sh
+	tests/terraform/gcp/run.sh
+
+.PHONY: test-unit
+test-unit: ## Fast repository invariants (systemd unit copies are byte-identical)
+	tests/unit/systemd_unit_parity.sh
+
+.PHONY: test-ansible
+test-ansible: ## Converge, drift, upgrade and remove against a systemd container (Docker required)
+	tests/integration/ansible/run.sh
 
 .PHONY: e2e-compose
 e2e-compose: ## Deploy, verify and destroy a real stack with Docker Compose
