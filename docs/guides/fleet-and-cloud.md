@@ -56,7 +56,12 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
   exit 5). Every cloud provider is `experimental` today.
 - After confirmation the CLI applies exactly the plan file this run saved
   (`tofu apply bastion-<run-id>.tfplan`), not a fresh plan and never another run's plan, then
-  removes the file (a saved plan can hold sensitive values). A resumed run (`--resume`) plans
+  removes the file (a saved plan can hold sensitive values). Before applying it, it reads the plan
+  (`tofu show -json`, never printed) and refuses a state that belongs to another stack,
+  environment or target: one whose ownership output or any resource names another owner, or a
+  plan that changes a resource tagged for another one (BST-5204). An empty state passes; a
+  non-empty state with no ownership at all passes only for a plan that merely creates (BST-5205
+  otherwise). This catches a second stack file pointed at another deployment's state key. A resumed run (`--resume`) plans
   again and passes the same gates before it applies, unless its apply already succeeded.
 - `destroy` runs `tofu plan -destroy` and applies it only after `--confirm <env>` (and
   `--allow-protected` for protected environments). That removes the target's whole blueprint,

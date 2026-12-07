@@ -2387,12 +2387,14 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     assert!(doc.to_string().contains("BST-5104"), "{doc:#}");
     assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
 
-    // With --yes: init, plan -out, apply <plan file>; never -auto-approve.
+    // With --yes: init, plan -out, show -json <plan file> (the owner check), apply <plan
+    // file>; never -auto-approve.
     let fake = FakeRunner::new();
     fake.ok(
         &["tofu", "plan"],
         "Plan: 12 to add, 0 to change, 0 to destroy.\n",
     );
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
     fake.ok(&["tofu", "output", "-json"], outputs);
     let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
@@ -2413,17 +2415,24 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     );
     let verbs: Vec<&str> = tofu.iter().map(|a| a[2].as_str()).collect();
     assert_eq!(
-        &verbs[..4],
-        ["init", "plan", "apply", "output"],
+        &verbs[..5],
+        ["init", "plan", "show", "apply", "output"],
         "{verbs:?}"
     );
-    // The saved plan is the run's own file, and apply uses exactly that file.
+    // The saved plan is the run's own file; the owner check reads exactly that file (its JSON
+    // holds state values: never shown or recorded), and apply uses it.
     let run_plan = format!("bastion-{}.tfplan", doc["runId"].as_str().unwrap());
     assert!(
         tofu[1].iter().any(|x| *x == format!("-out={run_plan}")),
         "{tofu:?}"
     );
     assert_eq!(tofu[2].last(), Some(&run_plan), "{tofu:?}");
+    assert_eq!(tofu[3].last(), Some(&run_plan), "{tofu:?}");
+    assert!(
+        find(&calls, &["tofu", "show", "-json"])
+            .iter()
+            .all(|c| c.sensitive_stdout)
+    );
     for c in calls.iter().filter(|c| c.program == "tofu") {
         assert_eq!(c.env.get("TF_IN_AUTOMATION").map(String::as_str), Some("1"));
         assert!(c.env.contains_key("TF_WORKSPACE"));
@@ -2548,11 +2557,84 @@ const S3_BACKEND: &str = "            backend:
 
 const FLEET_OUTPUTS: &str = r#"{"gateway_endpoints":{"sensitive":false,"value":[{"name":"http","address":"nlb.example.internal","port":80,"protocol":"tcp"}]}}"#;
 
+/// `tofu show -json` of a saved apply plan against an empty state: everything is created.
+const FRESH_APPLY_PLAN: &str = r#"{"format_version":"1.2","resource_changes":[{"address":"module.fleet.aws_lb.this","mode":"managed","change":{"actions":["create"],"before":null}}]}"#;
+
+/// Answers `tofu show -json` of the run's saved apply plan (`bastion-<run>.tfplan`) with `plan`;
+/// a destroy plan (`bastion-destroy-<run>.tfplan`) gets no answer (empty output).
+fn show_apply_plan(fake: &FakeRunner, plan: &str) {
+    let plan = plan.to_string();
+    fake.on_fn(&["tofu", "show", "-json"], move |spec| {
+        if spec
+            .argv()
+            .iter()
+            .any(|a| a.starts_with("bastion-destroy-"))
+        {
+            CommandOutput::ok("")
+        } else {
+            CommandOutput::ok(&plan)
+        }
+    });
+}
+
 fn fleet_fake(plan: &str) -> FakeRunner {
     let fake = FakeRunner::new();
     fake.ok(&["tofu", "plan"], plan);
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
     fake.ok(&["tofu", "output", "-json"], FLEET_OUTPUTS);
     fake
+}
+
+/// `provision` applies its saved plan only when the selected state may be changed for this
+/// stack, environment and target: a backend pointing at another target's (or stack's) state key
+/// is refused before `apply` (BST-5204), and the saved plan is removed; a fresh state and this
+/// target's own state are applied.
+#[test]
+fn provision_refuses_a_state_that_belongs_to_another_target() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let ours = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "bastion-target": "eu-west-1"});
+    let own_state = json!({
+        "format_version": "1.2",
+        "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": ours}}}},
+        "resource_changes": [{"address": "module.fleet.aws_autoscaling_group.this", "mode": "managed", "change": {"actions": ["update"], "before": {"tags_all": ours}}}],
+    })
+    .to_string();
+    for (theirs, why) in [("us-east-1", "target"), ("eu-west-1", "stack")] {
+        let owner = json!({"managed-by": "ferrum-bastion", "bastion-stack": if why == "stack" { "bank" } else { "shop" }, "bastion-environment": "staging", "bastion-target": theirs});
+        // The other deployment's database would be deleted: count = 0 in this stack file.
+        let plan = json!({
+            "format_version": "1.2",
+            "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": owner}}}},
+            "resource_changes": [{"address": "module.database[0].aws_db_instance.this", "mode": "managed", "change": {"actions": ["delete"], "before": {"tags_all": owner}}}],
+        })
+        .to_string();
+        let fake = fleet_fake("Plan: 0 to add, 0 to change, 1 to destroy.\n");
+        show_apply_plan(&fake, &plan);
+        let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+        assert_eq!(code, 5, "{why}: {doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-5204"), "{why}: {doc:#}");
+        assert!(text.contains("nothing was applied"), "{why}: {doc:#}");
+        assert!(
+            find(&fake.calls(), &["tofu", "apply"]).is_empty(),
+            "{why}: {:#?}",
+            fake.lines()
+        );
+        let run_plan = format!("bastion-{}.tfplan", doc["runId"].as_str().unwrap());
+        assert!(
+            common::files_under(&f.dir)
+                .iter()
+                .all(|p| !p.ends_with(&run_plan)),
+            "{why}: the saved plan was kept"
+        );
+    }
+    // This target's own state: applied.
+    let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    show_apply_plan(&fake, &own_state);
+    let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
 }
 
 #[test]
@@ -3228,6 +3310,7 @@ fn blueprint_verify_probes_each_gateway_endpoint() {
         &["tofu", "plan"],
         "Plan: 3 to add, 0 to change, 0 to destroy.\n",
     );
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
     fake.ok(&["tofu", "output", "-json"], &outputs.to_string());
     let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
     assert_eq!(code, 0, "{doc:#}");

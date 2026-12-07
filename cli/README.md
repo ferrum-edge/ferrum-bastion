@@ -35,7 +35,7 @@ ferrum-bastion deploy --env dev
 | `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, `suiteCatalogSha256` of that suite's catalog facts, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale. A suite change must follow the new suite's `upgradeFrom` (BST-2004) and never go back (BST-2005); the lock is then left untouched. Reports a newer current suite (`newerSuite` in JSON) without changing the stack ([upgrading](../docs/guides/upgrading.md)) |
 | `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
 | `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves |
-| `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
+| `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, the saved plan's owner check (`tofu show -json`; another stack's, environment's or target's state is refused, BST-5204/5205), `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
 | `deploy --env E` | per target, in waves: secrets, database, Edge, Foundry, Nexus, verify (see below) |
 | `apply --env E [--yes] [--allow-destroy]` | `provision` then `deploy` |
 | `status --env E [--summary]` | live state of what was deployed (`compose ps`, `helm list`; VM hosts are listed, not queried) |
@@ -279,6 +279,17 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   destroyed (BST-5205). The refused target's destroy is `failed`. Validation also refuses two
   targets that select the same remote state (BST-3025). The destroy plan file is the run's own
   (`bastion-destroy-<run-id>.tfplan`) and is removed afterwards.
+- `provision` and `apply` make the same check of their saved plan before `tofu apply`, since a
+  stack file whose backend points at another deployment's state key would otherwise update,
+  replace or delete that deployment's resources (two stack files never see each other, so
+  BST-3025 cannot catch it): the plan is refused (BST-5204, the target's `infra-apply` step
+  `failed`, nothing applied, the saved plan removed) when the state's ownership output, any
+  resource it holds, or any resource the plan updates, replaces, deletes or forgets carries
+  ownership tags of another stack, environment or target. An empty state (a first provision)
+  passes. A non-empty state that carries no ownership at all (no ownership output, no tagged
+  resource) passes only when the plan merely creates: every blueprint tags what it creates and
+  records the ownership output, so such a state is not established as this target's, and a plan
+  that would change its resources is refused (BST-5205).
 - Destroy acts on what the stack names now, so it first compares that with what each selected
   target runs: the `identity` (Compose project; kube context and namespace; a VM
   `inventoryFile`; the provider and blueprint of managed infrastructure) in the record of its
@@ -428,7 +439,7 @@ Rules worth knowing:
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
-| BST-5204 / 5205 | infrastructure destroy: the selected state (its ownership output, or a deleted resource's tags) names another stack, environment or target / its owner cannot be established; nothing is destroyed for that target (`failed`) |
+| BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target runs (`identity` in the record of its last successful deployment, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
 | BST-5207 | deploy, apply, provision: a target's last successful deployment runs under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives; refused before anything changes (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |

@@ -2103,12 +2103,28 @@ impl<'a> Executor<'a> {
                 // Only the plan this run created and gated, never another run's saved plan.
                 let plan_file = render::infra::run_plan_file(&self.run_id);
                 let wd = tc.infra_dir().ok_or_else(none)?;
-                let applied = self.run(
-                    &tc.tofu(&["apply", "-input=false", &plan_file])
-                        .ok_or_else(none)?,
-                );
-                // Applied or not, the saved plan is spent (OpenTofu refuses a stale plan) and
-                // can hold sensitive values: remove it.
+                let show = tc
+                    .tofu(&["show", "-json", &plan_file])
+                    .ok_or_else(none)?
+                    // The plan JSON holds state values, sensitive ones included: never shown
+                    // or recorded.
+                    .sensitive();
+                let apply = tc
+                    .tofu(&["apply", "-input=false", &plan_file])
+                    .ok_or_else(none)?;
+                let applied = self
+                    .run_read(&show)
+                    .and_then(|out| {
+                        check_apply_plan_owner(
+                            &out.stdout,
+                            self.ctx.stack(),
+                            self.ctx.env(),
+                            &render::infra::target_label(&tc.target.name),
+                        )
+                    })
+                    .and_then(|()| self.run(&apply));
+                // Applied, refused or failed, the saved plan is spent (OpenTofu refuses a stale
+                // plan) and can hold sensitive values: remove it.
                 let _ = std::fs::remove_file(wd.join(&plan_file));
                 applied?;
                 // stdout carries sensitive output values: never echoed on failure.
@@ -2979,6 +2995,190 @@ pub fn parse_lease(text: &str) -> Option<LeaseState> {
 /// or `tags` (Azure) output (render contract section 7).
 const OWNER_KEYS: [&str; 3] = ["managed-by", "bastion-stack", "bastion-environment"];
 
+/// Attributes of a resource that hold its tags or labels (AWS, Azure, Google Cloud).
+const TAG_ATTRIBUTES: [&str; 5] = [
+    "tags_all",
+    "tags",
+    "labels",
+    "effective_labels",
+    "terraform_labels",
+];
+
+/// The ownership a blueprint's tags or labels must carry for `stack`/`env`/`target`.
+fn owner_tags<'a>(stack: &'a str, env: &'a str, target: &'a str) -> [(&'static str, &'a str); 4] {
+    [
+        ("managed-by", "ferrum-bastion"),
+        ("bastion-stack", stack),
+        ("bastion-environment", env),
+        ("bastion-target", target),
+    ]
+}
+
+/// A map of tags/labels: Some(true) when it carries every one of `want`, Some(false) when it
+/// carries an ownership key but names another stack, environment or target, None when it
+/// carries no ownership key at all.
+fn owner_verdict(m: &serde_json::Map<String, Value>, want: &[(&str, &str)]) -> Option<bool> {
+    if !OWNER_KEYS.iter().any(|k| m.contains_key(*k)) {
+        return None;
+    }
+    Some(
+        want.iter()
+            .all(|(k, v)| m.get(*k).and_then(Value::as_str) == Some(*v)),
+    )
+}
+
+/// The tag/label maps of a resource's attribute values (`change.before`, or a state resource's
+/// `values`).
+fn tag_maps(values: Option<&Value>) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+    TAG_ATTRIBUTES
+        .iter()
+        .filter_map(move |k| values.and_then(|v| v.get(*k)).and_then(Value::as_object))
+}
+
+/// The blueprint's ownership output (`labels` on AWS and Google Cloud, `tags` on Azure) in the
+/// plan's prior state.
+fn owner_output(plan: &Value) -> Option<&serde_json::Map<String, Value>> {
+    ["labels", "tags"].iter().find_map(|k| {
+        plan.pointer(&format!("/prior_state/values/outputs/{k}/value"))
+            .and_then(Value::as_object)
+    })
+}
+
+/// Every managed resource of a `tofu show -json` module (`prior_state.values.root_module`),
+/// child modules included.
+fn state_resources<'a>(module: &'a Value, out: &mut Vec<&'a Value>) {
+    out.extend(
+        module
+            .get("resources")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| r.get("mode").and_then(Value::as_str) != Some("data")),
+    );
+    for child in module
+        .get("child_modules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        state_resources(child, out);
+    }
+}
+
+/// Establish, from a saved apply plan (`tofu show -json <plan>`), that the selected state may be
+/// changed for this stack, environment and target (`target` is
+/// [`crate::render::infra::target_label`] of the target's name) before anything is applied: a
+/// stack file whose backend points at another stack's, environment's or target's state key
+/// would otherwise update, replace or delete that deployment's resources. Refused (BST-5204):
+/// a state whose ownership output, or any resource of which, carries ownership tags naming
+/// another stack, environment or target, and a plan that updates, replaces, deletes or forgets
+/// a resource whose tags name another one. An empty state (a first provision) passes. A
+/// non-empty state that carries no ownership at all (no ownership output, no tagged resource)
+/// passes only when the plan changes none of its resources (it only creates): every blueprint
+/// tags what it creates and records the ownership output, so such a state is not established as
+/// this target's, and changing it is refused (BST-5205).
+pub fn check_apply_plan_owner(plan_json: &str, stack: &str, env: &str, target: &str) -> Result<()> {
+    let refuse = |code: &str, why: String| {
+        Err(
+            BastionError::policy(code, format!("{why}; nothing was applied")).with_hint(
+                "check infrastructure.backend: it must select this stack environment's own state for this target (two stack files must never share a state)",
+            ),
+        )
+    };
+    let plan: Value = match serde_json::from_str(plan_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return refuse(
+                "BST-5205",
+                format!(
+                    "the saved plan could not be read as JSON ({e}): the owner of the state is not established"
+                ),
+            );
+        }
+    };
+    let want = owner_tags(stack, env, target);
+    let whom = format!("{stack}/{env} target {target}");
+    let mut owned = false;
+    match owner_output(&plan).and_then(|m| owner_verdict(m, &want)) {
+        Some(false) => {
+            return refuse(
+                "BST-5204",
+                format!(
+                    "the selected state belongs to another stack, environment or target: its ownership output does not name {whom}"
+                ),
+            );
+        }
+        Some(true) => owned = true,
+        None => {}
+    }
+    let mut resources = Vec::new();
+    if let Some(root) = plan.pointer("/prior_state/values/root_module") {
+        state_resources(root, &mut resources);
+    }
+    for r in &resources {
+        let address = r.get("address").and_then(Value::as_str).unwrap_or("?");
+        for m in tag_maps(r.get("values")) {
+            match owner_verdict(m, &want) {
+                Some(false) => {
+                    return refuse(
+                        "BST-5204",
+                        format!(
+                            "the selected state holds {address}, whose ownership tags do not name {whom}"
+                        ),
+                    );
+                }
+                Some(true) => owned = true,
+                None => {}
+            }
+        }
+    }
+    let mut changed = 0usize;
+    for rc in plan
+        .get("resource_changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|rc| rc.get("mode").and_then(Value::as_str) != Some("data"))
+    {
+        let touches_existing = rc
+            .pointer("/change/actions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|x| matches!(x.as_str(), Some("update" | "delete" | "forget")))
+            });
+        if !touches_existing {
+            continue;
+        }
+        changed += 1;
+        let address = rc.get("address").and_then(Value::as_str).unwrap_or("?");
+        for m in tag_maps(rc.pointer("/change/before")) {
+            match owner_verdict(m, &want) {
+                Some(false) => {
+                    return refuse(
+                        "BST-5204",
+                        format!(
+                            "the plan changes {address}, whose ownership tags do not name {whom}"
+                        ),
+                    );
+                }
+                Some(true) => owned = true,
+                None => {}
+            }
+        }
+    }
+    if owned || changed == 0 {
+        return Ok(());
+    }
+    refuse(
+        "BST-5205",
+        format!(
+            "the owner of the selected state cannot be established: it holds {} resource(s) and no ownership output, none of them carries ownership tags for {whom}, and the plan updates, replaces or deletes {changed} of them",
+            resources.len()
+        ),
+    )
+}
+
 /// Establish, from a saved destroy plan (`tofu show -json <plan>`), that the selected state
 /// belongs to this stack, environment and target before anything is destroyed (`target` is
 /// [`crate::render::infra::target_label`] of the target's name: another target's state, selected
@@ -3012,23 +3212,8 @@ pub fn check_destroy_plan_owner(
             );
         }
     };
-    let want = [
-        ("managed-by", "ferrum-bastion"),
-        ("bastion-stack", stack),
-        ("bastion-environment", env),
-        ("bastion-target", target),
-    ];
-    // A map of tags/labels: Some(true) when it names this stack environment, Some(false) when it
-    // names another one, None when it carries no ownership key at all.
-    let judge = |m: &serde_json::Map<String, Value>| -> Option<bool> {
-        if !OWNER_KEYS.iter().any(|k| m.contains_key(*k)) {
-            return None;
-        }
-        Some(
-            want.iter()
-                .all(|(k, v)| m.get(*k).and_then(Value::as_str) == Some(*v)),
-        )
-    };
+    let want = owner_tags(stack, env, target);
+    let judge = |m: &serde_json::Map<String, Value>| owner_verdict(m, &want);
     let deleted: Vec<&Value> = plan
         .get("resource_changes")
         .and_then(Value::as_array)
@@ -3047,37 +3232,22 @@ pub fn check_destroy_plan_owner(
     let mut matching = 0usize;
     for rc in &deleted {
         let address = rc.get("address").and_then(Value::as_str).unwrap_or("?");
-        for key in [
-            "tags_all",
-            "tags",
-            "labels",
-            "effective_labels",
-            "terraform_labels",
-        ] {
-            if let Some(m) = rc
-                .pointer(&format!("/change/before/{key}"))
-                .and_then(Value::as_object)
-            {
-                match judge(m) {
-                    Some(true) => matching += 1,
-                    Some(false) => {
-                        return refuse(
-                            "BST-5204",
-                            format!(
-                                "the destroy plan deletes {address}, whose ownership tags do not name {stack}/{env} target {target}"
-                            ),
-                        );
-                    }
-                    None => {}
+        for m in tag_maps(rc.pointer("/change/before")) {
+            match judge(m) {
+                Some(true) => matching += 1,
+                Some(false) => {
+                    return refuse(
+                        "BST-5204",
+                        format!(
+                            "the destroy plan deletes {address}, whose ownership tags do not name {stack}/{env} target {target}"
+                        ),
+                    );
                 }
+                None => {}
             }
         }
     }
-    let owner_output = ["labels", "tags"].iter().find_map(|k| {
-        plan.pointer(&format!("/prior_state/values/outputs/{k}/value"))
-            .and_then(Value::as_object)
-    });
-    match owner_output.and_then(judge) {
+    match owner_output(&plan).and_then(judge) {
         Some(true) => Ok(deleted.len()),
         Some(false) => refuse(
             "BST-5204",
@@ -3502,6 +3672,123 @@ mod tests {
             check(json!({"format_version": "1.2"}).to_string()).unwrap(),
             0
         );
+    }
+
+    /// A saved apply plan: the prior state's outputs and resources (in a child module, as the
+    /// blueprints keep them), and the planned changes.
+    fn apply_plan(outputs: Value, resources: Value, changes: Value) -> String {
+        json!({
+            "format_version": "1.2",
+            "prior_state": {"values": {"outputs": outputs, "root_module": {"child_modules": [{"address": "module.fleet", "resources": resources}]}}},
+            "resource_changes": changes,
+        })
+        .to_string()
+    }
+
+    fn state_resource(address: &str, values: Value) -> Value {
+        json!({"address": address, "mode": "managed", "values": values})
+    }
+
+    fn change(address: &str, actions: &[&str], before: Value) -> Value {
+        json!({"address": address, "mode": "managed", "change": {"actions": actions, "before": before}})
+    }
+
+    #[test]
+    fn apply_plans_must_not_change_another_owners_state() {
+        let ours = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "bastion-target": "eu-west"});
+        let sibling = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "bastion-target": "us-east"});
+        let other_stack = json!({"managed-by": "ferrum-bastion", "bastion-stack": "bank", "bastion-environment": "staging", "bastion-target": "eu-west"});
+        let check = |p: String| check_apply_plan_owner(&p, "shop", "staging", "eu-west");
+        let created = change("module.fleet.aws_lb.this", &["create"], Value::Null);
+        // A fresh state: everything is created.
+        assert!(check(apply_plan(json!({}), json!([]), json!([created]))).is_ok());
+        assert!(
+            check(json!({"format_version": "1.2", "resource_changes": [created]}).to_string())
+                .is_ok()
+        );
+        // This target's own state, by its ownership output or its resources' tags.
+        for (outputs, resources) in [
+            (
+                json!({"labels": {"sensitive": false, "value": ours}}),
+                json!([]),
+            ),
+            (
+                json!({}),
+                json!([state_resource(
+                    "module.fleet.aws_lb.this",
+                    json!({"tags_all": ours})
+                )]),
+            ),
+        ] {
+            let p = apply_plan(
+                outputs,
+                resources,
+                json!([change(
+                    "module.fleet.aws_db_instance.this",
+                    &["delete", "create"],
+                    json!({"tags": ours})
+                )]),
+            );
+            assert!(check(p).is_ok());
+        }
+        // Another target's, another stack's or another environment's state: refused, whether
+        // its output, a resource it holds or a resource the plan changes names the other owner,
+        // and even when the plan only creates.
+        for theirs in [&sibling, &other_stack] {
+            for p in [
+                apply_plan(
+                    json!({"tags": {"sensitive": false, "value": theirs}}),
+                    json!([]),
+                    json!([created]),
+                ),
+                apply_plan(
+                    json!({}),
+                    json!([state_resource(
+                        "module.fleet.google_compute_instance.x",
+                        json!({"labels": theirs})
+                    )]),
+                    json!([created]),
+                ),
+                apply_plan(
+                    json!({"labels": {"sensitive": false, "value": ours}}),
+                    json!([]),
+                    json!([change(
+                        "module.fleet.aws_db_instance.this",
+                        &["delete"],
+                        json!({"tags_all": theirs})
+                    )]),
+                ),
+            ] {
+                let e = check(p).unwrap_err();
+                assert_eq!(e.code, "BST-5204", "{e:?}");
+                assert_eq!(e.exit, crate::error::Exit::Policy);
+                assert!(e.message.contains("nothing was applied"), "{e:?}");
+            }
+        }
+        // A non-empty state that carries no ownership at all: only creating is allowed.
+        let untagged = json!([state_resource(
+            "module.fleet.random_password.db",
+            json!({"length": 32})
+        )]);
+        assert!(check(apply_plan(json!({}), untagged.clone(), json!([created]))).is_ok());
+        for actions in [
+            &["update"][..],
+            &["delete"],
+            &["create", "delete"],
+            &["forget"],
+        ] {
+            let p = apply_plan(
+                json!({}),
+                untagged.clone(),
+                json!([change(
+                    "module.fleet.random_password.db",
+                    actions,
+                    json!({"length": 32})
+                )]),
+            );
+            assert_eq!(check(p).unwrap_err().code, "BST-5205", "{actions:?}");
+        }
+        assert_eq!(check("not json".into()).unwrap_err().code, "BST-5205");
     }
 
     #[test]

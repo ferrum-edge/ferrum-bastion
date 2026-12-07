@@ -422,6 +422,15 @@ BST-5205 means the state has no ownership output and no deleted resource carries
 tags; inspect it with `tofu state list` in the target's working directory before removing
 anything by hand.
 
+`provision` and `apply` check their saved plan the same way before `tofu apply`: the target's
+`infra-apply` step is `failed` with BST-5204 when the state's ownership output, a resource it
+holds, or a resource the plan would update, replace or delete is tagged for another stack,
+environment or target (a second stack file whose backend points at this state key, for
+example). Nothing is applied and the saved plan is removed. Point the backend at this target's
+own state and run `provision` again. With BST-5205 the state holds resources but nothing
+identifies its owner, and the plan would change them: inspect it with `tofu state list` and
+`tofu state show` before deciding whose it is.
+
 ### `no state found ...` (BST-6301) or `the destroy plan deletes nothing ...` (BST-6302)
 
 Both mean the history records a succeeded `provision` or `apply` of the target's infrastructure
