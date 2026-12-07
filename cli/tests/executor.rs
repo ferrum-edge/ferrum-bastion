@@ -1519,8 +1519,8 @@ fn external_inventories_get_group_vars_next_to_the_playbooks() {
     assert!(vars.contains("bastion_stack"), "{vars}");
 }
 
-#[test]
-fn promotion_needs_every_source_target_deployed_with_the_lock() {
+/// The vm-gateway fixture with file secret refs and two staging targets, dc1 and dc2.
+fn vm_gateway_with_two_staging_targets() -> Fixture {
     let f = Fixture::new("vm-gateway");
     let mut stack = std::fs::read_to_string(f.stack()).unwrap();
     for (env, file) in [
@@ -1536,12 +1536,58 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
         stack = stack.replace(&format!("{{env: {env}}}"), &format!("{{file: {file}}}"));
     }
     std::fs::write(f.stack(), stack).unwrap();
-    // Two staging targets.
     edit_stack(
         &f,
         "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
         "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n        - name: dc2\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n",
     );
+    f
+}
+
+#[test]
+fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil:\n      acceptance: true\n",
+    );
+    f.lock();
+    let fake = FakeRunner::new();
+    // Each acceptance run sees its own complete copy of the suite while it runs.
+    type Seen = (String, std::path::PathBuf, bool, bool);
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let record = seen.clone();
+    fake.on_fn(&["--base-url"], move |spec| {
+        let cwd = spec.cwd.clone().unwrap_or_default();
+        let script = cwd.join("run-acceptance.sh");
+        let at_start = script.is_file();
+        // Give the other target time to finish and clean up, as a fast run would.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let at_end = script.is_file();
+        let url = spec.args.get(1).cloned().unwrap_or_default();
+        record.lock().unwrap().push((url, cwd, at_start, at_end));
+        CommandOutput::ok("passed")
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].0, "http://10.20.0.11:8000");
+    assert_eq!(seen[1].0, "http://10.21.0.11:8000");
+    assert_ne!(seen[0].1, seen[1].1);
+    for ((_, cwd, at_start, at_end), target) in seen.iter().zip(["dc1", "dc2"]) {
+        assert!(*at_start && *at_end, "suite missing while it ran: {cwd:?}");
+        let name = cwd.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with(&format!("-{target}")), "{name}");
+        assert!(!cwd.exists(), "runtime copy left behind: {cwd:?}");
+    }
+}
+
+#[test]
+fn promotion_needs_every_source_target_deployed_with_the_lock() {
+    let f = vm_gateway_with_two_staging_targets();
     f.lock();
     let production = ["deploy", "--env", "production", "--confirm", "production"];
     // Staging deployed on one of its two targets only: not promotion evidence.

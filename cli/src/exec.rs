@@ -1763,7 +1763,8 @@ impl<'a> Executor<'a> {
             .ctx
             .state
             .runtime_dir()
-            .join(format!("anvil-{}", self.run_id));
+            // Per target: targets of one wave run concurrently and each removes its own copy.
+            .join(format!("anvil-{}-{}", self.run_id, tc.target.name));
         let res = (|| -> Result<CommandOutput> {
             for f in &files {
                 let rel = f.path.trim_start_matches("integrations/anvil/");
