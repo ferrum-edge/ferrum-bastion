@@ -192,6 +192,13 @@ All notable changes to this project are documented here. The format follows
 - In cp-dp mode a VM target with inline hosts is validated by what its hosts' groups run, so a
   `role: all` target whose hosts are all data planes needs a reachable control plane (BST-3070,
   BST-3072) and rollout waves order it as a data plane.
+- `kubernetes.createNamespace: false` stops `destroy --delete-data` from deleting a namespace an
+  earlier deployment created (reported `skipped`), as documented.
+- Destroy keeps an ExternalSecret or Certificate whose output Secret cannot be read, so a later
+  destroy can still label and remove both.
+- The documented race window for deleting a Bastion-created namespace covers the whole final
+  listing (one API request per resource type), not one round trip: writers must be stopped for
+  the whole destroy.
 
 ### Security
 
@@ -329,3 +336,9 @@ All notable changes to this project are documented here. The format follows
   once. The Kubernetes Lease is still released after an interrupt. Tools run without a terminal and
   cannot prompt: Ansible's ssh gets `-o BatchMode=yes` (appended to `ANSIBLE_SSH_EXTRA_ARGS`) and every
   tool `GIT_TERMINAL_PROMPT=0`, so a missing credential or unknown host key fails instead of hanging.
+- Destroy no longer deletes managed infrastructure while the application teardown left an object
+  in place that is still there (a release or object with Bastion's names but without the ownership
+  labels, or whose ownership cannot be read): the target fails with BST-5309.
+- `docker compose` gets no `COMPOSE_*` variable from the caller's environment, so an exported
+  `COMPOSE_FILE` or `COMPOSE_PROFILES` can no longer make Compose load files the BST-5307 ownership
+  check never read.
