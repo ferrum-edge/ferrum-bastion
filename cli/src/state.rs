@@ -515,6 +515,12 @@ pub struct KubernetesRecord {
     /// `secret_fingerprints`, which tracks Bastion-generated credentials for destroy retention).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_nexus_key_fingerprint: Option<String>,
+    /// Canonical ExternalSecret mapping (`"<storeKind>/<storeName>/<remoteKey>/<property>"`) of
+    /// `ferrum-nexus-credentials/secret-key` once Nexus has deployed in `externalSecret:` mode.
+    /// Allows unchanged ESO redeploys after `destroy` while refusing (`BST-6113`) handoffs from
+    /// non-ESO sources or changes to the remote key mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_nexus_eso_ref: Option<String>,
     /// The Edge resources ConfigMap.
     #[serde(default)]
     pub config_map: bool,
@@ -633,6 +639,9 @@ impl KubernetesRecord {
         }
         if self.external_nexus_key_fingerprint.is_none() {
             self.external_nexus_key_fingerprint = earlier.external_nexus_key_fingerprint.clone();
+        }
+        if self.external_nexus_eso_ref.is_none() {
+            self.external_nexus_eso_ref = earlier.external_nexus_eso_ref.clone();
         }
         self.config_map |= earlier.config_map;
         self.namespace_created |= earlier.namespace_created;

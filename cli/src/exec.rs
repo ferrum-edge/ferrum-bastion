@@ -789,7 +789,7 @@ pub fn non_k8s_nexus_storage_mode(
 
 /// Enforce Nexus's minimum 32-character requirement for `NEXUS_SECRET_KEY` without printing the
 /// secret value (`BST-6112`).
-fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
+pub fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
     let len = key.chars().count();
     if len < 32 {
         return Err(BastionError::usage(
@@ -803,6 +803,56 @@ fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Canonical ExternalSecret mapping (`"<storeKind>/<storeName>/<remoteKey>/<property>"`) for
+/// `nexusSecretKey` when configured via `externalSecret:`.
+pub fn nexus_eso_ref(eff: &crate::model::Effective) -> Option<String> {
+    match eff.secrets.get(secretplan::NEXUS_SECRET_KEY) {
+        Some(SecretRef::ExternalSecret(e)) => Some(format!(
+            "{}/{}/{}/{}",
+            e.store_kind(),
+            e.store_name,
+            e.remote_key,
+            e.property.as_deref().unwrap_or("")
+        )),
+        _ => None,
+    }
+}
+
+/// Parse the canonical `secret-key` ExternalSecret mapping from a Kubernetes `ExternalSecret` JSON
+/// document.
+fn parse_external_secret_nexus_ref(json_text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json_text.trim()).ok()?;
+    let spec = v.get("spec")?.as_object()?;
+    let top_store = spec.get("secretStoreRef").and_then(Value::as_object);
+    let data = spec.get("data")?.as_array()?;
+    let item = data
+        .iter()
+        .find(|e| e.get("secretKey").and_then(Value::as_str) == Some("secret-key"))?
+        .as_object()?;
+    let item_store = item
+        .get("sourceRef")
+        .and_then(|s| s.get("storeRef"))
+        .and_then(Value::as_object);
+    let store = item_store.or(top_store)?;
+    let store_name = store.get("name").and_then(Value::as_str)?.trim();
+    if store_name.is_empty() {
+        return None;
+    }
+    let store_kind = store
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::model::DEFAULT_STORE_KIND);
+    let remote = item.get("remoteRef")?.as_object()?;
+    let remote_key = remote.get("key").and_then(Value::as_str)?.trim();
+    if remote_key.is_empty() {
+        return None;
+    }
+    let prop = remote.get("property").and_then(Value::as_str).unwrap_or("");
+    Some(format!("{store_kind}/{store_name}/{remote_key}/{prop}"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1192,6 +1242,19 @@ impl<'a> Executor<'a> {
                     false
                 };
                 self.run(&tc.helm_upgrade(rel))?;
+                if rel.product == "nexus"
+                    && let Some(eso_ref) = nexus_eso_ref(self.ctx.eff)
+                    && let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                    && let Some(k) = rec.kubernetes.as_mut()
+                {
+                    k.external_nexus_eso_ref = Some(eso_ref);
+                    rec.save(self.ctx.state)?;
+                }
                 if rel.product == "postgres"
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
@@ -4304,25 +4367,107 @@ impl<'a> Executor<'a> {
         )))
     }
 
+    /// Return the canonical `secret-key` remote mapping of an owned
+    /// `ExternalSecret/ferrum-nexus-credentials` in the target namespace, or `Ok(None)` when no
+    /// owned ExternalSecret exists. Fails closed with `BST-6113` if an owned ExternalSecret cannot
+    /// be read or lacks a `secret-key` entry.
+    pub fn owned_nexus_external_secret_ref(&self, tc: &TargetCtx) -> Result<Option<String>> {
+        match self.live_owner(
+            tc,
+            "externalsecret.external-secrets.io",
+            "ferrum-nexus-credentials",
+        )? {
+            LiveOwner::Absent => return Ok(None),
+            LiveOwner::Foreign(d) => {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "ExternalSecret ferrum-nexus-credentials exists without this stack environment's ownership labels ({d}); refusing to proceed"
+                    ),
+                ));
+            }
+            LiveOwner::Ours => {}
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "externalsecret.external-secrets.io",
+            "ferrum-nexus-credentials",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read ExternalSecret ferrum-nexus-credentials to verify Nexus key mapping: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let parsed = parse_external_secret_nexus_ref(&out.stdout).ok_or_else(|| {
+            BastionError::failure(
+                "BST-6113",
+                "owned ExternalSecret ferrum-nexus-credentials has an unreadable or missing secret-key mapping; refusing unverified Nexus key change",
+            )
+        })?;
+        Ok(Some(parsed))
+    }
+
+    /// Recover `.existingSecret` from an installed Helm `ferrum-nexus` release (`helm get values
+    /// ferrum-nexus --all -o json`), failing closed (`BST-6113`) if values cannot be read or
+    /// parsed.
+    pub fn helm_nexus_existing_secret(&self, tc: &TargetCtx) -> Result<Option<String>> {
+        let spec = tc.helm(&["get", "values", "ferrum-nexus", "--all", "-o", "json"]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read installed Helm values for ferrum-nexus to identify its deployed Secret: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let v: Value = serde_json::from_str(out.stdout.trim()).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "installed Helm values for ferrum-nexus are not valid JSON ({e}); refusing to guess the deployed Secret from the current stack"
+                ),
+            )
+        })?;
+        Ok(v.get("existingSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string))
+    }
+
     /// Refuse handing off an already Bastion-bound Nexus installation to `externalSecret:` mode
-    /// (`K8sSecretMode::External`) because External Secrets Operator would overwrite
-    /// `ferrum-nexus-credentials/secret-key` from a remote store whose value Bastion cannot verify
-    /// against the established Nexus master key fingerprint.
+    /// (`K8sSecretMode::External`), or changing an established `ExternalSecret` remote mapping for
+    /// `ferrum-nexus-credentials/secret-key`, because External Secrets Operator would overwrite
+    /// `secret-key` from a remote store whose value Bastion cannot verify against the established
+    /// Nexus master key fingerprint. Unchanged ESO redeploys (matching the live or recorded
+    /// `externalNexusEsoRef`) are permitted.
     fn verify_external_secret_nexus_handoff(&self, tc: &TargetCtx, ns: &str) -> Result<()> {
+        let desired_eso_ref = nexus_eso_ref(self.ctx.eff);
         let mut bound = self.nexus_key_marker_fingerprint(tc, ns)?.is_some();
+        let prev_k8s = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )?
+        .and_then(|r| r.kubernetes);
         if !bound
-            && let Some(prev_k8s) = crate::state::DeploymentRecord::load(
-                self.ctx.state,
-                self.ctx.stack(),
-                self.ctx.env(),
-                &tc.target.name,
-            )?
-            .and_then(|r| r.kubernetes)
-        {
-            bound = prev_k8s
+            && let Some(prev) = prev_k8s.as_ref()
+            && prev
                 .secret_fingerprints
                 .contains_key(secretplan::NEXUS_SECRET_KEY)
-                || prev_k8s.external_nexus_key_fingerprint.is_some();
+        {
+            bound = true;
         }
         if !bound
             && matches!(
@@ -4348,16 +4493,45 @@ impl<'a> Executor<'a> {
         {
             bound = true;
         }
-        if bound {
+        if !bound
+            && let Some(prev) = prev_k8s.as_ref()
+            && (prev.external_nexus_key_fingerprint.is_some()
+                || prev.external_nexus_eso_ref.is_some())
+        {
+            // Permit unchanged ESO redeploy when `external_nexus_eso_ref` matches the desired
+            // remote mapping; refuse handoff from Adopted/Managed (`external_nexus_eso_ref` is
+            // None) or any change to the remote key mapping.
+            let same_eso_ref = prev.external_nexus_eso_ref.is_some()
+                && prev.external_nexus_eso_ref == desired_eso_ref;
+            if !same_eso_ref {
+                bound = true;
+            }
+        }
+        if !bound
+            && let Some(live_eso_ref) = self.owned_nexus_external_secret_ref(tc)?
+            && desired_eso_ref.as_deref() != Some(live_eso_ref.as_str())
+        {
             return Err(BastionError::failure(
                 "BST-6113",
                 format!(
-                    "refusing to hand off Secret {ns}/ferrum-nexus-credentials to ExternalSecret while target {} holds an established Nexus master encryption key binding: Bastion cannot verify the remote store's secret-key before External Secrets Operator overwrites it",
+                    "refusing to change ExternalSecret {ns}/ferrum-nexus-credentials secret-key remote mapping for target {}: External Secrets Operator would overwrite NEXUS_SECRET_KEY from a different remote reference whose value Bastion cannot verify",
                     tc.target.name
                 ),
             )
             .with_hint(
-                "migrate nexusSecretKey through a CLI-verifiable source (file:/env:/vault:/aws:/azure:/gcp:/sops:) or a customer-managed kubernetes: Secret whose secret-key matches the original key",
+                "keep the original externalSecret mapping, or migrate nexusSecretKey through a CLI-verifiable source (file:/env:/vault:/aws:/azure:/gcp:/sops:) or a customer-managed kubernetes: Secret whose secret-key matches the original key",
+            ));
+        }
+        if bound {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to hand off or rebind Secret {ns}/ferrum-nexus-credentials to ExternalSecret while target {} holds an established Nexus master encryption key binding: Bastion cannot verify the remote store's secret-key before External Secrets Operator overwrites it",
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "keep the original externalSecret mapping, or migrate nexusSecretKey through a CLI-verifiable source (file:/env:/vault:/aws:/azure:/gcp:/sops:) or a customer-managed kubernetes: Secret whose secret-key matches the original key",
             ));
         }
         Ok(())
@@ -5193,10 +5367,14 @@ impl<'a> Executor<'a> {
                 entry.sort();
             }
             for (gn, fp) in deployed_fingerprints {
+                if gn == secretplan::NEXUS_SECRET_KEY {
+                    k.external_nexus_eso_ref = None;
+                }
                 k.secret_fingerprints.insert(gn, fp);
             }
             if let Some(fp) = external_nexus_key_fp {
                 k.external_nexus_key_fingerprint = Some(fp);
+                k.external_nexus_eso_ref = None;
             }
             if let Some(st) = recorded_marker_storage {
                 k.add_nexus_storage(&st);

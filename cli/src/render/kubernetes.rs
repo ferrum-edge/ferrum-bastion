@@ -1663,6 +1663,7 @@ pub fn deployed_inventory(
         secret_keys: Default::default(),
         secret_fingerprints: Default::default(),
         external_nexus_key_fingerprint: None,
+        external_nexus_eso_ref: None,
         config_map,
         namespace_created,
         manifest_objects,

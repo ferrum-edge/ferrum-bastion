@@ -199,6 +199,15 @@
         identify_nexus_marker_raw_fp: "{{ (identify_nexus_marker_raw.content | b64decode | trim) if identify_nexus_marker_stat.stat.exists else '' }}"
         identify_nexus_marker_fp: "{{ identify_nexus_marker_raw_fp if (identify_nexus_marker_raw_fp is match('^[0-9a-fA-F]{64}$')) else '' }}"
         identify_nexus_driver_out: "{{ (identify_nexus_installed_driver | default('unknown', true) | trim) or 'unknown' }}"
+        identify_nexus_recorded_groups: >-
+          {{ ((ferrum_host_record_raw.content | b64decode | from_json).groups | default([]))
+             if (ferrum_host_remove_record_stat.stat.exists | default(false)) else [] }}
+        identify_nexus_non_sqlite_installed: >-
+          {{ (identify_nexus_env_stat.stat.exists and identify_nexus_driver_out != 'sqlite')
+             or ((bastion_verify_remove_ownership | default(false) | bool)
+                 and (ferrum_host_remove_runs | default(false) | bool)
+                 and ('ferrum_nexus' in identify_nexus_recorded_groups)
+                 and identify_nexus_driver_out != 'sqlite') }}
         identify_nexus_state_str: >-
           {{ 'state=conflict'
              if ((identify_nexus_secrets_stat.stat.exists and identify_nexus_env_fp | length == 0)
@@ -206,5 +215,5 @@
                  or (identify_nexus_env_fp | length > 0 and identify_nexus_marker_fp | length > 0 and identify_nexus_env_fp != identify_nexus_marker_fp))
              else ('state=present sha256=' ~ identify_nexus_env_fp ~ ' driver=' ~ identify_nexus_driver_out) if (identify_nexus_env_fp | length > 0)
              else ('state=present sha256=' ~ identify_nexus_marker_fp ~ ' driver=' ~ identify_nexus_driver_out) if (identify_nexus_marker_fp | length > 0)
-             else 'state=unverified_data' if ((identify_nexus_data_files.matched | default(0)) > 0)
+             else 'state=unverified_data' if (((identify_nexus_data_files.matched | default(0)) > 0) or (identify_nexus_non_sqlite_installed | bool))
              else 'state=fresh' }}

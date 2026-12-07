@@ -1761,6 +1761,7 @@ fn kubernetes_record(
         secret_keys: BTreeMap::new(),
         secret_fingerprints: BTreeMap::new(),
         external_nexus_key_fingerprint: None,
+        external_nexus_eso_ref: None,
         config_map: l.config_file.is_some(),
         namespace_created: l.create_namespace,
         manifest_objects: objects
@@ -3052,15 +3053,89 @@ fn cmd_destroy(
             // Compose render enabling the `nexus` profile, or unreadable state/render files).
             // Referenced external DBs stay protected via the retained
             // `DeploymentRecord.nexusKeyFingerprint`.
-            let other_compose_needs_nexus_env = p
+            // Enumerate all sibling Compose targets in this environment — BOTH targets named in the
+            // current stack AND any deployed siblings (records under `deployments/<stack>/<env>/`
+            // or preserved renders under `deployed/<stack>/<env>/`) that were removed from
+            // `ferrum-stack.yaml` before a targeted destroy.
+            let mut compose_siblings: std::collections::BTreeSet<String> = p
                 .eff
                 .env
                 .targets
                 .iter()
                 .filter(|other| other.kind == TargetType::Compose && other.name != name)
-                .any(|other| {
+                .map(|other| other.name.clone())
+                .collect();
+            let mut sibling_scan_error = false;
+            let dep_records_dir = p.state.deployments_dir(&stack, &env);
+            match std::fs::read_dir(&dep_records_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(e) => {
+                                let path = e.path();
+                                if path.extension().and_then(|s| s.to_str()) == Some("json")
+                                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                                    && stem != name
+                                {
+                                    match state::DeploymentRecord::load(
+                                        &p.state, &stack, &env, stem,
+                                    ) {
+                                        Ok(Some(r)) => {
+                                            if r.identity.get("type").and_then(Value::as_str)
+                                                == Some("compose")
+                                            {
+                                                compose_siblings.insert(stem.to_string());
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => sibling_scan_error = true,
+                                    }
+                                }
+                            }
+                            Err(_) => sibling_scan_error = true,
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => sibling_scan_error = true,
+            }
+            match std::fs::read_dir(&root) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(e) => {
+                                let path = e.path();
+                                if path.is_dir()
+                                    && let Some(dir_name) =
+                                        path.file_name().and_then(|s| s.to_str())
+                                    && dir_name != name
+                                {
+                                    let is_compose_dir = render::recorded_identity(&path)
+                                        .and_then(|id| {
+                                            id.get("type")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                        })
+                                        .as_deref()
+                                        == Some("compose")
+                                        || path.join(render::compose::ENV_FILE).is_file()
+                                        || path.join("compose.yaml").is_file();
+                                    if is_compose_dir {
+                                        compose_siblings.insert(dir_name.to_string());
+                                    }
+                                }
+                            }
+                            Err(_) => sibling_scan_error = true,
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => sibling_scan_error = true,
+            }
+            let other_compose_needs_nexus_env = sibling_scan_error
+                || compose_siblings.iter().any(|other_name| {
                     let check_deployed_render = || {
-                        let dep_dir = root.join(&other.name);
+                        let dep_dir = root.join(other_name);
                         if !dep_dir.exists() {
                             return false;
                         }
@@ -3076,7 +3151,7 @@ fn cmd_destroy(
                             Err(_) => true,
                         }
                     };
-                    match state::DeploymentRecord::load(&p.state, &stack, &env, &other.name) {
+                    match state::DeploymentRecord::load(&p.state, &stack, &env, other_name) {
                         Err(_) => true,
                         Ok(None) => check_deployed_render(),
                         Ok(Some(r)) => {
@@ -3835,13 +3910,23 @@ fn backfill_non_k8s_nexus_binding(
     if replace_preflight_unknown && storage != "unknown-legacy" {
         rec.nexus_storages.retain(|s| s != "unknown-legacy");
     }
+    // On a marker-only removal (e.g. second destroy after an earlier data-keeping destroy already
+    // deleted `ferrum-nexus.env`), `storage` is `"unknown-legacy"`. Never pollute an already-known
+    // deployed storage history (such as `["sqlite"]`) with `"unknown-legacy"`.
+    let storage_to_add = if storage == "unknown-legacy" && !rec.nexus_storages.is_empty() {
+        None
+    } else {
+        Some(storage)
+    };
     if let Some(existing_fp) = rec.nexus_key_fingerprint.as_deref()
         && existing_fp != fp
     {
-        rec.add_nexus_storage(storage);
+        if let Some(st) = storage_to_add {
+            rec.add_nexus_storage(st);
+        }
         return rec.save(ex.ctx.state);
     }
-    rec.set_nexus_binding(fp, Some(storage));
+    rec.set_nexus_binding(fp, storage_to_add);
     rec.save(ex.ctx.state)
 }
 
@@ -3875,13 +3960,15 @@ fn read_vm_rendered_nexus_vars(dir: &Path) -> (bool, Option<String>) {
     (false, None)
 }
 
-/// Durably persist a Kubernetes target's captured external/adopted `NEXUS_SECRET_KEY` fingerprint
-/// and storage mode into `DeploymentRecord` before teardown deletes the live workload/Secret.
+/// Durably persist a Kubernetes target's captured external/adopted `NEXUS_SECRET_KEY` fingerprint,
+/// optional ESO remote mapping, and storage mode into `DeploymentRecord` before teardown deletes
+/// the live workload/Secret.
 fn backfill_k8s_external_nexus_binding(
     ex: &Executor,
     run: &RunRecord,
     tc: &TargetCtx,
     fp: String,
+    eso_ref: Option<String>,
     storage: Option<&str>,
 ) -> Result<()> {
     let mut rec = match state::DeploymentRecord::load(
@@ -3903,6 +3990,11 @@ fn backfill_k8s_external_nexus_binding(
     }
     if k.external_nexus_key_fingerprint.is_none() {
         k.external_nexus_key_fingerprint = Some(fp);
+    }
+    if k.external_nexus_eso_ref.is_none()
+        && let Some(r) = eso_ref
+    {
+        k.external_nexus_eso_ref = Some(r);
     }
     if let Some(st) = storage {
         k.add_nexus_storage(st);
@@ -3991,59 +4083,65 @@ pub fn destroy_targets(
                         };
                         if may_have_nexus {
                             let nexus_env = render::compose::secrets_dir(ex.ctx).join("nexus.env");
+                            // Infer storage strictly from the deployed render (`FERRUM_NEXUS_DB_DRIVER`
+                            // and `COMPOSE_PROFILES` in `bastion.env` + `NEXUS_DB_URL` in
+                            // `nexus.env`); never fall back to the current (possibly edited)
+                            // stack — use `unknown-legacy` when the deployed backend cannot
+                            // be proved.
+                            let inferred_st = if let Some(text) = deployed_env.as_deref() {
+                                let driver = text
+                                    .lines()
+                                    .find_map(|l| {
+                                        l.strip_prefix("FERRUM_NEXUS_DB_DRIVER=")
+                                            .or_else(|| l.strip_prefix("NEXUS_DB_DRIVER="))
+                                    })
+                                    .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\''));
+                                let has_pg_profile = text.lines().any(|l| {
+                                    l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
+                                        v.trim_matches(|c| c == '"' || c == '\'')
+                                            .split(',')
+                                            .any(|p| p.trim() == "postgres")
+                                    })
+                                });
+                                match driver {
+                                    Some("sqlite") => "sqlite",
+                                    Some("postgres") => {
+                                        let managed_url = ex
+                                            .read_compose_env_key(&nexus_env, "NEXUS_DB_URL")
+                                            .ok()
+                                            .flatten()
+                                            .is_some_and(|u| {
+                                                u.expose().contains("@postgres:5432/")
+                                            });
+                                        if has_pg_profile && managed_url {
+                                            "managed-postgres"
+                                        } else {
+                                            "referenced"
+                                        }
+                                    }
+                                    Some(_) => "referenced",
+                                    None => "unknown-legacy",
+                                }
+                            } else {
+                                "unknown-legacy"
+                            };
                             match ex.read_compose_env_key(&nexus_env, "NEXUS_SECRET_KEY") {
                                 Ok(Some(sv)) => {
+                                    if let Err(e) = exec::validate_nexus_key_length(
+                                        &format!("{}/NEXUS_SECRET_KEY", nexus_env.display()),
+                                        sv.expose(),
+                                    ) {
+                                        a.act(
+                                            &t.name,
+                                            "validate Compose nexus.env key before teardown".into(),
+                                            Err(e),
+                                        );
+                                        continue;
+                                    }
                                     let fp = format!(
                                         "sha256:{}",
                                         crate::util::sha256_hex(sv.expose().as_bytes())
                                     );
-                                    // Infer storage strictly from the deployed render (`FERRUM_NEXUS_DB_DRIVER`
-                                    // and `COMPOSE_PROFILES` in `bastion.env` + `NEXUS_DB_URL` in
-                                    // `nexus.env`); never fall back to the current (possibly edited)
-                                    // stack — use `unknown-legacy` when the deployed backend cannot
-                                    // be proved.
-                                    let inferred_st = if let Some(text) = deployed_env.as_deref() {
-                                        let driver = text
-                                            .lines()
-                                            .find_map(|l| {
-                                                l.strip_prefix("FERRUM_NEXUS_DB_DRIVER=")
-                                                    .or_else(|| l.strip_prefix("NEXUS_DB_DRIVER="))
-                                            })
-                                            .map(|v| {
-                                                v.trim().trim_matches(|c| c == '"' || c == '\'')
-                                            });
-                                        let has_pg_profile = text.lines().any(|l| {
-                                            l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
-                                                v.trim_matches(|c| c == '"' || c == '\'')
-                                                    .split(',')
-                                                    .any(|p| p.trim() == "postgres")
-                                            })
-                                        });
-                                        match driver {
-                                            Some("sqlite") => "sqlite",
-                                            Some("postgres") => {
-                                                let managed_url = ex
-                                                    .read_compose_env_key(
-                                                        &nexus_env,
-                                                        "NEXUS_DB_URL",
-                                                    )
-                                                    .ok()
-                                                    .flatten()
-                                                    .is_some_and(|u| {
-                                                        u.expose().contains("@postgres:5432/")
-                                                    });
-                                                if has_pg_profile && managed_url {
-                                                    "managed-postgres"
-                                                } else {
-                                                    "referenced"
-                                                }
-                                            }
-                                            Some(_) => "referenced",
-                                            None => "unknown-legacy",
-                                        }
-                                    } else {
-                                        "unknown-legacy"
-                                    };
                                     if let Err(e) = backfill_non_k8s_nexus_binding(
                                         ex,
                                         run,
@@ -4060,7 +4158,38 @@ pub fn destroy_targets(
                                         continue;
                                     }
                                 }
-                                Ok(None) => {}
+                                Ok(None) => {
+                                    // If deployed state establishes Nexus on a referenced or
+                                    // unverified backend (or `nexus.env` exists on disk with an
+                                    // empty/missing `NEXUS_SECRET_KEY`), fail closed before
+                                    // teardown so the binding is never silently discarded.
+                                    let established_nexus_evidence = deployed_has_nexus
+                                        || nexus_env.exists()
+                                        || rec
+                                            .as_ref()
+                                            .is_some_and(|r| !r.nexus_storages.is_empty());
+                                    if established_nexus_evidence
+                                        && (inferred_st == "referenced"
+                                            || inferred_st == "unknown-legacy")
+                                    {
+                                        a.act(
+                                            &t.name,
+                                            "backfill Compose nexus.env key binding".into(),
+                                            Err(BastionError::failure(
+                                                "BST-6113",
+                                                format!(
+                                                    "refusing to destroy Compose target {}: deployed Nexus uses a referenced or unverified backend but {} is missing a valid NEXUS_SECRET_KEY",
+                                                    t.name,
+                                                    nexus_env.display()
+                                                ),
+                                            )
+                                            .with_hint(
+                                                "restore the original NEXUS_SECRET_KEY (>= 32 characters) in nexus.env before running destroy so Bastion can retain its fingerprint",
+                                            )),
+                                        );
+                                        continue;
+                                    }
+                                }
                                 Err(e) => {
                                     a.act(
                                         &t.name,
@@ -5505,6 +5634,7 @@ fn destroy_kubernetes_locked(
             || nexus_es_obj.is_some());
     let mut pre_uninstall_live_dep_secret: Option<String> = None;
     let mut pre_uninstall_owned_nexus_es = false;
+    let mut pre_uninstall_live_eso_ref: Option<String> = None;
     if may_have_ext_nexus {
         pre_uninstall_live_dep_secret = match ex.owned_nexus_deployment_secret_key_secret(tc) {
             Ok(s) => s,
@@ -5534,29 +5664,44 @@ fn destroy_kubernetes_locked(
                 }
             };
         }
+        // Only treat Nexus as established when the Helm release, live Deployment, or synced
+        // Secret actually exists (an unsynced ExternalSecret alone from a failed first deploy
+        // before `ferrum-nexus` installed must not block cleanup).
         let established_ext_nexus = owned_nexus_release
             || pre_uninstall_live_dep_secret.is_some()
-            || owned_nexus_creds_confirmed_external
-            || pre_uninstall_owned_nexus_es;
+            || owned_nexus_creds_confirmed_external;
+        if pre_uninstall_owned_nexus_es && established_ext_nexus {
+            pre_uninstall_live_eso_ref = match ex.owned_nexus_external_secret_ref(tc) {
+                Ok(r) => r,
+                Err(e) => {
+                    a.act(
+                        name,
+                        "inspect ExternalSecret ferrum-nexus-credentials mapping: nothing was removed"
+                            .into(),
+                        Err(e),
+                    );
+                    return false;
+                }
+            };
+        }
         if established_ext_nexus && (nexus_uses_referenced_db || !delete_data) {
-            let adopted_layout_secret = l.secrets.iter().find_map(|s| {
-                (s.name == "ferrum-nexus-credentials")
-                    .then_some(&s.mode)
-                    .and_then(|m| match m {
-                        crate::secretplan::K8sSecretMode::Adopted(n) => Some(n.as_str()),
-                        _ => None,
-                    })
-            });
-            let secret_to_read = pre_uninstall_live_dep_secret
-                .as_deref()
-                .or_else(|| {
-                    (owned_nexus_creds_confirmed_external || pre_uninstall_owned_nexus_es)
-                        .then_some("ferrum-nexus-credentials")
-                })
-                .or(adopted_layout_secret);
-            let captured = match secret_to_read {
-                Some(sec) => ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, sec).and_then(
-                    |opt| {
+            // Identify the deployed Secret STRICTLY from live cluster evidence (live Deployment,
+            // ESO-managed `ferrum-nexus-credentials`, or installed Helm release values) — never
+            // from the current (possibly edited) stack layout.
+            let secret_to_read_res: Result<Option<String>> =
+                if let Some(sec) = pre_uninstall_live_dep_secret.clone() {
+                    Ok(Some(sec))
+                } else if owned_nexus_creds_confirmed_external || pre_uninstall_owned_nexus_es {
+                    Ok(Some("ferrum-nexus-credentials".to_string()))
+                } else if owned_nexus_release {
+                    ex.helm_nexus_existing_secret(tc)
+                } else {
+                    Ok(None)
+                };
+            let captured = secret_to_read_res.and_then(|secret_to_read| match secret_to_read {
+                Some(sec) => ex
+                    .read_k8s_nexus_secret_key_fp(tc, &l.namespace, &sec)
+                    .and_then(|opt| {
                         opt.ok_or_else(|| {
                             BastionError::failure(
                                 "BST-6113",
@@ -5569,22 +5714,27 @@ fn destroy_kubernetes_locked(
                                 "restore the live Nexus secret-key in the cluster (or ensure External Secrets Operator has synced ferrum-nexus-credentials) so Bastion can persist its fingerprint before teardown",
                             )
                         })
-                    },
-                ),
+                    }),
                 None => Err(BastionError::failure(
                     "BST-6113",
                     format!(
-                        "refusing to destroy target {name}: established Nexus installation has no identifiable Secret from which to capture NEXUS_SECRET_KEY before teardown"
+                        "refusing to destroy target {name}: established Nexus installation has no identifiable deployed Secret from which to capture NEXUS_SECRET_KEY before teardown"
                     ),
                 )),
-            };
+            });
             match captured {
                 Ok(fp) => {
+                    let eso_ref_to_save = if pre_uninstall_owned_nexus_es || nexus_creds_eso_owned {
+                        pre_uninstall_live_eso_ref.clone()
+                    } else {
+                        None
+                    };
                     if let Err(e) = backfill_k8s_external_nexus_binding(
                         ex,
                         run,
                         tc,
                         fp,
+                        eso_ref_to_save,
                         marker_backfill_storage,
                     ) {
                         a.act(
@@ -5744,11 +5894,18 @@ fn destroy_kubernetes_locked(
                     .unwrap_or("ferrum-nexus-credentials");
                 match ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, sec) {
                     Ok(Some(fp)) => {
+                        let eso_ref_to_save =
+                            if pre_uninstall_owned_nexus_es || nexus_creds_eso_owned {
+                                pre_uninstall_live_eso_ref.clone()
+                            } else {
+                                None
+                            };
                         if let Err(e) = backfill_k8s_external_nexus_binding(
                             ex,
                             run,
                             tc,
                             fp,
+                            eso_ref_to_save,
                             marker_backfill_storage,
                         ) {
                             a.act(

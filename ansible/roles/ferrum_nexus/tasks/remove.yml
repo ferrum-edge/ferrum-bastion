@@ -88,7 +88,7 @@
     msg: >-
       BASTION_NEXUS_KEY_FINGERPRINT host={{ inventory_hostname }}
       sha256={{ ferrum_nexus_remove_fp }}
-      driver={{ (ferrum_nexus_remove_installed_driver | default('') | trim) or ferrum_nexus_db_driver }}
+      driver={{ (ferrum_nexus_remove_installed_driver | default('') | trim) or 'unknown' }}
   vars:
     ferrum_nexus_remove_env_fp: "{{ ferrum_nexus_remove_env_sha256 | default('') | trim }}"
     ferrum_nexus_remove_marker_raw_fp: >-
