@@ -1,0 +1,49 @@
+# Profile: distributed - release ferrum-dp (data plane). Pulls config from ferrum-cp over
+# gRPC TLS; no on-disk cache: a DP restarted while its CP is unreachable stays not-ready.
+mode: dp
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 3
+ferrumNamespace: ferrum
+dp:
+  cpGrpcUrls: "https://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051"   # replace "ferrum" with the CP namespace
+  configStaleAction: fail_closed
+admin:
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+grpc:
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: cp-dp-grpc-jwt-secret
+tls:
+  dpGrpc:
+    enabled: true
+    secretName: ferrum-cp-grpc-tls
+    caKey: ca.crt
+env:
+  FERRUM_LOG_LEVEL: warn
+resources:
+  requests: {cpu: "1", memory: 256Mi}
+  limits: {cpu: "4", memory: 1Gi}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: ferrum-gateway
+        app.kubernetes.io/instance: ferrum-dp
+service:
+  type: LoadBalancer
+networkPolicy:
+  enabled: true
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: production
+  bastion.ferrumedge.com/ownership: managed

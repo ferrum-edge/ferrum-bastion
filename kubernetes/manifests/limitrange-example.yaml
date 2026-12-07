@@ -1,0 +1,19 @@
+# EXAMPLE ONLY: defaults for containers that declare no resources (every Bastion chart and the
+# upstream gateway chart declare their own, so these apply only to your extra workloads).
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ferrum-defaults
+  namespace: ferrum
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 50m
+        memory: 64Mi
+      max:
+        cpu: "8"
+        memory: 4Gi

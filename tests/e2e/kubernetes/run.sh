@@ -1,0 +1,797 @@
+#!/usr/bin/env bash
+# Real end-to-end test of the Bastion Kubernetes bundle on a throwaway kind cluster.
+#
+# It drives helm and kubectl directly (not the Bastion CLI) with the api-management values
+# profiles plus the small overrides in tests/e2e/kubernetes/values/, and proves:
+#   - every pod becomes Ready (Edge database mode with admin TLS, 2 replicas; Foundry trusted-proxy;
+#     Nexus on PostgreSQL; evaluation PostgreSQL);
+#   - `ferrum-edge health` inside an Edge pod, the admin API over verified TLS, and a request proxied
+#     by both Edge replicas to a test backend;
+#   - Foundry readiness and trusted-proxy authentication; Nexus /api/health and /api/health/edge;
+#   - the admin NetworkPolicy blocks an unlisted pod;
+#   - a no-change `helm upgrade` bumps the revision without restarting pods;
+#   - `helm uninstall` removes everything except PersistentVolumeClaims.
+#
+# The proxy created through the admin API is TEST SCAFFOLDING ONLY: Bastion itself never writes
+# gateway resources (ADR-0005).
+#
+# Secrets are generated here, never printed, never passed on a command line, and redacted from
+# the evidence. Scratch output: tests/e2e/kubernetes/.work/ (git-ignored). CI evidence:
+# tests/e2e/kubernetes/.work/evidence/. The kind cluster is always deleted on exit.
+#
+# Requirements: docker, kind, kubectl, helm (v3.14+ or v4), openssl, curl.
+# Environment:
+#   BASTION_E2E_NEXUS_IMAGE   local Nexus image (default ferrum-bastion/nexus:1.0.0-40e21d0); when
+#                             absent it is built with scripts/build-nexus-image.sh from the commit
+#                             pinned in catalog/products/nexus.yaml (BASTION_E2E_BUILD_NEXUS=0
+#                             disables the build)
+#   BASTION_E2E_ADMIN_PORT    local port for the admin API port-forward (default 19443)
+#   BASTION_E2E_KEEP_WORK=1   keep .work/pki, .work/rendered and .work/kubeconfig after the run
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+HERE="$ROOT/tests/e2e/kubernetes"
+WORK="$HERE/.work"
+EVIDENCE="$WORK/evidence"
+PKI="$WORK/pki"
+KCFG="$WORK/kubeconfig"
+CLUSTER=bastion-e2e
+CTX="kind-$CLUSTER"
+NODE="$CLUSTER-control-plane"
+NS=ferrum
+BACKEND_NS=bastion-e2e-backend
+PROFILE="$ROOT/kubernetes/helm/values-profiles/api-management"
+OVERRIDES="$HERE/values"
+CHARTS="$ROOT/kubernetes/helm/charts"
+VENDOR="$ROOT/kubernetes/helm/vendor"
+ADMIN_PORT="${BASTION_E2E_ADMIN_PORT:-19443}"
+
+# kindest/node v1.36.1 (kind v0.32.0 default), pinned by digest. Kubernetes >= 1.29 is required by
+# the gateway chart's preStop sleep action and by the bridge charts' kubeVersion.
+KIND_NODE_IMAGE="kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5"
+# Pins from catalog/products/edge.yaml, catalog/products/foundry.yaml, catalog/dependencies.yaml.
+EDGE_REPO=docker.io/ferrumedge/ferrum-edge
+EDGE_DIGEST=sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+FOUNDRY_REPO=docker.io/ferrumedge/ferrum-foundry
+FOUNDRY_DIGEST=sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+POSTGRES_REPO=docker.io/library/postgres
+POSTGRES_DIGEST=sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.0.0-40e21d0}"
+NEXUS_REPO=""
+NEXUS_DIGEST=""
+
+RELEASES="ferrum-postgres ferrum-edge ferrum-foundry ferrum-nexus"
+CLUSTER_CREATED=0
+EVIDENCE_DONE=0
+PF_PID=""
+FAILURES=0
+SECRET_VALUES=""   # newline-separated values to redact from evidence; never printed
+
+log() { printf '[e2e %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+die() { log "FATAL: $*"; exit 1; }
+
+k() { kubectl --kubeconfig "$KCFG" --context "$CTX" --request-timeout=60s "$@"; }
+h() { helm --kubeconfig "$KCFG" --kube-context "$CTX" "$@"; }
+
+# ------------------------------------------------------------------------------------------------
+# Timing and assertion bookkeeping (evidence/timings.tsv, evidence/assertions.tsv)
+# ------------------------------------------------------------------------------------------------
+PHASE=""
+PHASE_START=0
+RUN_START=$(date +%s)
+phase() {
+  phase_end
+  PHASE=$1
+  PHASE_START=$(date +%s)
+  log "== phase: $PHASE"
+}
+phase_end() {
+  if [ -n "$PHASE" ]; then
+    printf '%s\t%s\n' "$PHASE" "$(( $(date +%s) - PHASE_START ))" >>"$EVIDENCE/timings.tsv"
+    PHASE=""
+  fi
+}
+pass() { printf 'PASS\t%s\t%s\n' "$1" "${2:-}" >>"$EVIDENCE/assertions.tsv"; log "PASS $1 ${2:-}"; }
+fail() {
+  FAILURES=$((FAILURES + 1))
+  printf 'FAIL\t%s\t%s\n' "$1" "${2:-}" >>"$EVIDENCE/assertions.tsv"
+  log "FAIL $1 ${2:-}"
+}
+note() { printf '%s\t%s\n' "$1" "$2" >>"$EVIDENCE/findings.tsv"; log "NOTE $1: $2"; }
+
+# ------------------------------------------------------------------------------------------------
+# Secrets: generated in-process, kept in shell variables, written only to the cluster via stdin.
+# ------------------------------------------------------------------------------------------------
+gen_secret() { openssl rand -hex 32; }   # 64 printable characters (>= 32 required everywhere)
+remember_secret() { SECRET_VALUES="$SECRET_VALUES$1
+"; }
+
+# apply_secret NAME KEY VALUE [KEY VALUE ...]: the manifest is streamed to kubectl's stdin by bash
+# builtins, so no value appears in any process argument list. `create`, not client-side `apply`:
+# apply would copy every value into the kubectl.kubernetes.io/last-applied-configuration annotation.
+apply_secret() {
+  local name=$1 key val
+  shift
+  {
+    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n  namespace: %s\n' "$name" "$NS"
+    printf '  labels:\n    bastion.ferrumedge.com/e2e: "true"\ntype: Opaque\nstringData:\n'
+    while [ $# -gt 0 ]; do
+      key=$1 val=$2
+      shift 2
+      printf '  %s: "%s"\n' "$key" "$val"
+    done
+  } | k create -f - >/dev/null
+}
+
+redact_file() {
+  local f=$1 content v
+  [ -f "$f" ] || return 0
+  content=$(cat "$f")
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    content=${content//"$v"/[REDACTED]}
+  done <<EOF
+$SECRET_VALUES
+EOF
+  printf '%s\n' "$content" >"$f"
+}
+
+# HMAC-SHA256 (RFC 2104) from `openssl dgst -sha256`, so the key never reaches a command line.
+# Keys up to 64 bytes (ours are 64 hex characters). Output: base64url without padding.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+hmac_sha256_b64url() {
+  local key=$1 msg=$2 i c x ipad="" opad=""
+  [ ${#key} -le 64 ] || die "HMAC key longer than one SHA-256 block is not supported"
+  i=0
+  while [ $i -lt 64 ]; do
+    if [ $i -lt ${#key} ]; then printf -v c '%d' "'${key:$i:1}"; else c=0; fi
+    printf -v x '\\x%02x' $((c ^ 0x36)); ipad="$ipad$x"
+    printf -v x '\\x%02x' $((c ^ 0x5c)); opad="$opad$x"
+    i=$((i + 1))
+  done
+  # shellcheck disable=SC2059 # the pads are \xHH escape sequences built above
+  { printf "$opad"; { printf "$ipad"; printf '%s' "$msg"; } | openssl dgst -sha256 -binary; } \
+    | openssl dgst -sha256 -binary | b64url
+}
+
+# Edge admin JWT (docs/admin_api.md:85-91): HS256 with iss, sub, exp, iat, nbf, jti and role.
+mint_admin_jwt() {
+  local now header payload signing
+  now=$(date +%s)
+  header=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+  payload=$(printf '{"iss":"ferrum-edge","sub":"bastion-e2e","iat":%d,"nbf":%d,"exp":%d,"jti":"%s","role":"admin"}' \
+    "$now" "$((now - 5))" "$((now + 300))" "$(openssl rand -hex 16)" | b64url)
+  signing="$header.$payload"
+  printf '%s.%s' "$signing" "$(hmac_sha256_b64url "$ADMIN_JWT_SECRET" "$signing")"
+}
+
+# ------------------------------------------------------------------------------------------------
+# Images: load local copies into the kind node under their digest references.
+# ------------------------------------------------------------------------------------------------
+NODE_ARCH=""
+normalize_ref() {   # docker-style short name -> fully qualified (docker.io/library/...)
+  local ref=$1 first=${1%%/*}
+  case "$ref" in
+    */*) case "$first" in *.*|*:*|localhost) printf '%s' "$ref" ;; *) printf 'docker.io/%s' "$ref" ;; esac ;;
+    *) printf 'docker.io/library/%s' "$ref" ;;
+  esac
+}
+node_ctr() { docker exec "$NODE" ctr --namespace=k8s.io "$@"; }
+# Import an image archive (stdin) under the names its index annotates. No --digests: that flag adds
+# `import-<date>@sha256:...` names which the CRI plugin keeps resolving after they are removed
+# ("image docker.io/library/import-...: not found" at container creation).
+node_import() {
+  docker exec -i "$NODE" ctr --namespace=k8s.io images import --platform "linux/$NODE_ARCH" \
+    --snapshotter=overlayfs - >/dev/null
+}
+# save_named SRC NAME: `docker save` SRC to stdout, naming the image NAME in the archive index. A
+# digest-only source (repo@sha256:...) carries no io.containerd.image.name annotation.
+save_named() {
+  local src=$1 name=$2 dir
+  dir=$(mktemp -d "$WORK/oci.XXXXXX")
+  docker save "$src" | tar -x -C "$dir"
+  if ! grep -F '"io.containerd.image.name"' "$dir/index.json" >/dev/null; then
+    sed "s#\"annotations\":{#\"annotations\":{\"io.containerd.image.name\":\"$name\",#" "$dir/index.json" >"$dir/index.json.new"
+    mv "$dir/index.json.new" "$dir/index.json"
+  fi
+  (cd "$dir" && tar -cf - ./*)
+  rm -rf "$dir"
+}
+node_names() { node_ctr images ls -q | sort; }
+# `ctr import --digests` also records `import-<date>@sha256:...` names (the docker-save wrapper index
+# and digest-only sources). The CRI plugin resolves image IDs through those names and fails with
+# "image docker.io/library/import-...: not found", so drop every such name this import created.
+in_lines() {   # in_lines ITEM LIST: is ITEM one of the newline-separated LIST lines (no pipes)
+  case "
+$2
+" in *"
+$1
+"*) return 0 ;; esac
+  return 1
+}
+drop_import_names() {
+  local before=$1 n
+  for n in $(node_names); do
+    case "$n" in
+      import-*) in_lines "$n" "$before" || node_ctr images rm "$n" >/dev/null ;;
+    esac
+  done
+}
+# No early `exit` in awk: with pipefail, closing the pipe early fails the pipeline with SIGPIPE.
+node_ref_for_digest() { node_ctr images ls | awk -v d="$1" '$3 == d && !f {f = $1} END {print f}'; }
+node_digest_for_ref() { node_ctr images ls | awk -v r="$1" '$1 == r && !f {f = $3} END {print f}'; }
+
+# load_pinned SRC REPO DIGEST: import SRC when the host has exactly that digest; otherwise the node
+# pulls REPO@DIGEST from the registry itself (pullPolicy IfNotPresent).
+load_pinned() {
+  local src=$1 repo=$2 digest=$3 ref before
+  if ! docker image inspect "$src" >/dev/null 2>&1; then
+    log "image $src not present locally; the node will pull $repo@$digest"
+    return 0
+  fi
+  before=$(node_names)
+  save_named "$src" "$repo@$digest" | node_import
+  ref=$(node_ref_for_digest "$digest")
+  if [ -z "$ref" ]; then
+    drop_import_names "$before"
+    log "local $src does not carry index digest $digest (classic Docker store?); the node will pull $repo@$digest"
+    return 0
+  fi
+  node_ctr images tag --force "$ref" "$repo@$digest" >/dev/null
+  drop_import_names "$before"
+  log "loaded $repo@$digest"
+}
+
+# load_built SRC: import a locally built image (Nexus) and pin it by the digest the node stores.
+load_built() {
+  local src=$1 name digest before commit
+  if ! docker image inspect "$src" >/dev/null 2>&1; then
+    [ "${BASTION_E2E_BUILD_NEXUS:-1}" = 1 ] \
+      || die "Nexus image $src not found locally (BASTION_E2E_BUILD_NEXUS=0): build it with scripts/build-nexus-image.sh"
+    # The commit pinned by the catalog (catalog/products/nexus.yaml, versions[0].commit).
+    commit=$(awk '$1 == "commit:" {print $2; exit}' "$ROOT/catalog/products/nexus.yaml")
+    case "$commit" in [0-9a-f]*) ;; *) die "could not read the Nexus commit from catalog/products/nexus.yaml" ;; esac
+    log "Nexus image $src not found locally; building it from ferrum-nexus@$commit"
+    "$ROOT/scripts/build-nexus-image.sh" --commit "$commit" --tag "$src" --platform "linux/$NODE_ARCH" >/dev/null
+  fi
+  name=$(normalize_ref "$src")
+  before=$(node_names)
+  docker save "$src" | node_import
+  digest=$(node_digest_for_ref "$name")
+  case "$digest" in sha256:*) ;; *) die "could not resolve the digest of $name inside the kind node" ;; esac
+  NEXUS_REPO=${name%:*}
+  NEXUS_DIGEST=$digest
+  node_ctr images tag --force "$name" "$NEXUS_REPO@$NEXUS_DIGEST" >/dev/null
+  drop_import_names "$before"
+  log "loaded $NEXUS_REPO@$NEXUS_DIGEST"
+}
+
+# ------------------------------------------------------------------------------------------------
+# Evidence and cleanup
+# ------------------------------------------------------------------------------------------------
+collect_evidence() {
+  local label=$1 pod c f rel
+  [ "$CLUSTER_CREATED" = 1 ] || return 0
+  k get nodes >/dev/null 2>&1 || return 0
+  log "collecting evidence ($label)"
+  mkdir -p "$EVIDENCE/logs"
+  {
+    echo "# kubectl get (namespace $NS, $label)"
+    k get all,pvc,networkpolicy,poddisruptionbudget,serviceaccount,configmap -n "$NS" -o wide 2>&1
+    echo
+    echo "# Secrets (names and key counts only)"
+    k get secrets -n "$NS" 2>&1
+    echo
+    echo "# Backend namespace"
+    k get all -n "$BACKEND_NS" -o wide 2>&1 || true
+  } >"$EVIDENCE/resources-$label.txt"
+  k get events -A --sort-by=.lastTimestamp >"$EVIDENCE/events-$label.txt" 2>&1 || true
+  k get pods -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{range .status.containerStatuses[*]}{.name}={.image} ({.imageID}) restarts={.restartCount}; {end}{"\n"}{end}' \
+    >"$EVIDENCE/pod-images-$label.txt" 2>&1 || true
+  for rel in $RELEASES; do
+    { h status "$rel" -n "$NS" 2>&1; echo; h history "$rel" -n "$NS" 2>&1; } >"$EVIDENCE/helm-$rel-$label.txt" || true
+  done
+  for pod in $(k get pods -n "$NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+    for c in $(k get pod "$pod" -n "$NS" -o jsonpath='{.spec.containers[*].name}' 2>/dev/null); do
+      f="$EVIDENCE/logs/$label-$pod-$c.log"
+      k logs "$pod" -c "$c" -n "$NS" --tail=400 >"$f" 2>&1 || true
+      k logs "$pod" -c "$c" -n "$NS" --previous --tail=200 >"$f.previous" 2>/dev/null || rm -f "$f.previous"
+    done
+    k describe pod "$pod" -n "$NS" >"$EVIDENCE/logs/$label-$pod.describe.txt" 2>&1 || true
+  done
+  for f in "$EVIDENCE"/*.txt "$EVIDENCE"/logs/*; do redact_file "$f"; done
+}
+
+write_summary() {
+  local rc=$1 total
+  total=$(( $(date +%s) - RUN_START ))
+  {
+    echo "# Bastion kind e2e summary"
+    echo
+    echo "- result: $( [ "$rc" = 0 ] && echo PASS || echo FAIL ) (exit $rc, $FAILURES failed assertions)"
+    echo "- date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "- total wall time: ${total}s"
+    echo "- kind node image: $KIND_NODE_IMAGE"
+    echo "- images: $EDGE_REPO@$EDGE_DIGEST, $FOUNDRY_REPO@$FOUNDRY_DIGEST, $POSTGRES_REPO@$POSTGRES_DIGEST, ${NEXUS_REPO:-?}@${NEXUS_DIGEST:-?}"
+    echo
+    echo "## Phase timings (seconds)"
+    echo
+    echo '| phase | seconds |'
+    echo '|---|---|'
+    [ -f "$EVIDENCE/timings.tsv" ] && awk -F'\t' '{printf "| %s | %s |\n", $1, $2}' "$EVIDENCE/timings.tsv"
+    echo
+    echo "## Assertions"
+    echo
+    [ -f "$EVIDENCE/assertions.tsv" ] && awk -F'\t' '{printf "- %s %s %s\n", $1, $2, $3}' "$EVIDENCE/assertions.tsv"
+    echo
+    echo "## Findings"
+    echo
+    [ -f "$EVIDENCE/findings.tsv" ] && awk -F'\t' '{printf "- %s: %s\n", $1, $2}' "$EVIDENCE/findings.tsv"
+  } >"$EVIDENCE/summary.md"
+  redact_file "$EVIDENCE/summary.md"
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+  [ "$FAILURES" -gt 0 ] && [ "$rc" = 0 ] && rc=1
+  [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null
+  phase_end
+  if [ "$CLUSTER_CREATED" = 1 ]; then
+    [ "$EVIDENCE_DONE" = 1 ] || collect_evidence failure
+    PHASE="delete-cluster"; PHASE_START=$(date +%s)
+    log "deleting kind cluster $CLUSTER"
+    kind delete cluster --name "$CLUSTER" --kubeconfig "$KCFG" >/dev/null 2>&1 || log "WARNING: kind delete cluster failed"
+    phase_end
+  fi
+  if [ "${BASTION_E2E_KEEP_WORK:-0}" != 1 ]; then rm -rf "$PKI" "$WORK/rendered" "$KCFG"; fi
+  write_summary "$rc"
+  log "evidence: $EVIDENCE (summary.md)"
+  log "result: $( [ "$rc" = 0 ] && echo PASS || echo FAIL )"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ------------------------------------------------------------------------------------------------
+# In-cluster probes (run inside the e2e client pod with the Foundry image's node)
+# ------------------------------------------------------------------------------------------------
+client_node() { k exec -n "$NS" bastion-e2e-client -- /nodejs/bin/node -e "$1" "${@:2}"; }
+
+# GET URL with retries until the status matches; prints "<status> <body>". Optional 3rd argument
+# "proxy-identity" adds the trusted-proxy headers (proof read from the pod's own environment).
+JS_GET='
+const [url, want, mode, tries] = process.argv.slice(1);
+const headers = {};
+if (mode === "proxy-identity") {
+  headers["X-Ferrum-Auth-Secret"] = process.env.FOUNDRY_TRUSTED_PROXY_SECRET;
+  headers["X-Forwarded-User"] = "e2e-user@example.test";
+  headers["X-Ferrum-Role"] = "viewer";
+  headers["X-Ferrum-Namespaces"] = "ferrum";
+}
+(async () => {
+  let last = "no attempt";
+  for (let i = 0; i < Number(tries || 1); i++) {
+    try {
+      const r = await fetch(url, { headers, signal: AbortSignal.timeout(5000) });
+      const body = (await r.text()).slice(0, 2000);
+      last = r.status + " " + body.replace(/\s+/g, " ");
+      if (String(r.status) === want) { console.log(last); process.exit(0); }
+    } catch (e) { last = "ERR " + (e.cause ? e.cause.code || e.cause.message : e.message); }
+    await new Promise((s) => setTimeout(s, 2000));
+  }
+  console.log(last); process.exit(1);
+})();'
+
+# GET URL until HTTP 200 and the TOP-LEVEL JSON `status` equals WANT; prints a one-line digest.
+JS_STATUS='
+const [url, want, tries] = process.argv.slice(1);
+(async () => {
+  let last = "no attempt";
+  for (let i = 0; i < Number(tries || 1); i++) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      let j = {};
+      try { j = JSON.parse(await r.text()); } catch (e) { j = {}; }
+      last = "http=" + r.status + " status=" + j.status + (j.reason ? " reason=" + j.reason : "") +
+        (j.ready !== undefined ? " ready=" + j.ready : "") +
+        (j.database ? " database=" + j.database.status : "") + (j.edge ? " edge=" + j.edge.status : "");
+      if (r.status === 200 && j.status === want) { console.log(last); process.exit(0); }
+    } catch (e) { last = "ERR " + (e.cause ? e.cause.code || e.cause.message : e.message); }
+    await new Promise((s) => setTimeout(s, 2000));
+  }
+  console.log(last); process.exit(1);
+})();'
+
+# TCP connect test: prints "open" or "blocked:<reason>".
+JS_TCP='
+const net = require("net");
+const [host, port] = process.argv.slice(1);
+const s = net.connect({ host, port: Number(port) });
+s.setTimeout(4000, () => { console.log("blocked:timeout"); s.destroy(); process.exit(0); });
+s.on("connect", () => { console.log("open"); s.destroy(); process.exit(0); });
+s.on("error", (e) => { console.log("blocked:" + e.code); process.exit(0); });'
+
+# ================================================================================================
+mkdir -p "$WORK"
+rm -rf "$EVIDENCE" "$PKI" "$WORK/rendered"
+mkdir -p "$EVIDENCE" "$PKI" "$WORK/rendered"
+chmod 700 "$PKI"
+
+phase preflight
+for tool in docker kind kubectl helm openssl curl awk; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
+done
+grep -q "$EDGE_DIGEST" "$PROFILE/ferrum-edge.yaml" || die "Edge digest drifted from $PROFILE/ferrum-edge.yaml"
+grep -q "$FOUNDRY_DIGEST" "$PROFILE/ferrum-foundry.yaml" || die "Foundry digest drifted from the profile"
+grep -q "$POSTGRES_DIGEST" "$PROFILE/ferrum-postgres.yaml" || die "PostgreSQL digest drifted from the profile"
+"$ROOT/scripts/verify-vendored-charts.sh" >/dev/null || die "vendored charts do not match UPSTREAM.md"
+if in_lines "$CLUSTER" "$(kind get clusters 2>/dev/null)"; then
+  die "a kind cluster named $CLUSTER already exists; delete it first (kind delete cluster --name $CLUSTER)"
+fi
+{
+  echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "host: $(uname -sm)"
+  echo "kind: $(kind version 2>&1)"
+  echo "kubectl: $(kubectl version --client 2>&1 | head -1)"
+  echo "helm: $(helm version --short 2>&1)"
+  echo "docker: $(docker version --format '{{.Server.Version}}' 2>&1)"
+  echo "openssl: $(openssl version 2>&1)"
+  echo "kind_node_image: $KIND_NODE_IMAGE"
+} >"$EVIDENCE/versions.txt"
+
+phase create-cluster
+CLUSTER_CREATED=1
+kind create cluster --name "$CLUSTER" --image "$KIND_NODE_IMAGE" --kubeconfig "$KCFG" --wait 180s
+echo "server: $(k version 2>/dev/null | grep -i server)" >>"$EVIDENCE/versions.txt"
+k get nodes -o wide >>"$EVIDENCE/versions.txt"
+
+phase load-images
+case "$(docker exec "$NODE" uname -m)" in
+  aarch64|arm64) NODE_ARCH=arm64 ;;
+  x86_64|amd64) NODE_ARCH=amd64 ;;
+  *) die "unsupported node architecture" ;;
+esac
+load_pinned ferrumedge/ferrum-edge:v1.0.1 "$EDGE_REPO" "$EDGE_DIGEST"
+load_pinned ferrumedge/ferrum-foundry:v1.0.0 "$FOUNDRY_REPO" "$FOUNDRY_DIGEST"
+load_pinned "$POSTGRES_REPO@$POSTGRES_DIGEST" "$POSTGRES_REPO" "$POSTGRES_DIGEST"
+load_built "$NEXUS_IMAGE"
+
+phase namespace-and-secrets
+k apply -f "$ROOT/kubernetes/manifests/namespace.yaml" >/dev/null
+k apply -f "$ROOT/kubernetes/manifests/networkpolicy-baseline.yaml" >/dev/null
+PG_PASSWORD=$(gen_secret); remember_secret "$PG_PASSWORD"
+ADMIN_JWT_SECRET=$(gen_secret); remember_secret "$ADMIN_JWT_SECRET"
+CPDP_SECRET=$(gen_secret); remember_secret "$CPDP_SECRET"
+HMAC_SECRET=$(gen_secret); remember_secret "$HMAC_SECRET"
+METRICS_TOKEN=$(gen_secret); remember_secret "$METRICS_TOKEN"
+TRUSTED_PROXY_SECRET=$(gen_secret); remember_secret "$TRUSTED_PROXY_SECRET"
+NEXUS_SECRET_KEY=$(gen_secret); remember_secret "$NEXUS_SECRET_KEY"
+NEXUS_BOOTSTRAP=$(gen_secret); remember_secret "$NEXUS_BOOTSTRAP"
+PG_HOST="ferrum-postgres.$NS.svc"
+apply_secret ferrum-postgres-credentials postgres-password "$PG_PASSWORD"
+apply_secret ferrum-edge-credentials admin-jwt-secret "$ADMIN_JWT_SECRET" cp-dp-grpc-jwt-secret "$CPDP_SECRET" \
+  basic-auth-hmac-secret "$HMAC_SECRET" metrics-bearer-token "$METRICS_TOKEN"
+apply_secret ferrum-edge-db url "postgres://postgres:$PG_PASSWORD@$PG_HOST:5432/ferrum"
+apply_secret ferrum-foundry-credentials jwt-secret "$ADMIN_JWT_SECRET" trusted-proxy-secret "$TRUSTED_PROXY_SECRET"
+apply_secret ferrum-nexus-credentials secret-key "$NEXUS_SECRET_KEY" admin-jwt-secret "$ADMIN_JWT_SECRET" \
+  bootstrap-token "$NEXUS_BOOTSTRAP"
+apply_secret ferrum-nexus-db url "postgres://postgres:$PG_PASSWORD@$PG_HOST:5432/nexus"
+
+# Admin TLS: private CA + server certificate whose SANs cover the admin Service DNS names,
+# localhost and 127.0.0.1 (render contract 3.4).
+ADMIN_SVC=ferrum-edge-ferrum-gateway-admin
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+  -subj "/CN=bastion-e2e admin CA" -keyout "$PKI/ca.key" -out "$PKI/ca.crt" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$ADMIN_SVC" \
+  -keyout "$PKI/tls.key" -out "$PKI/tls.csr" 2>/dev/null
+cat >"$PKI/server.ext" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:$ADMIN_SVC,DNS:$ADMIN_SVC.$NS,DNS:$ADMIN_SVC.$NS.svc,DNS:$ADMIN_SVC.$NS.svc.cluster.local,DNS:localhost,IP:127.0.0.1
+EOF
+openssl x509 -req -in "$PKI/tls.csr" -CA "$PKI/ca.crt" -CAkey "$PKI/ca.key" -CAcreateserial \
+  -days 2 -extfile "$PKI/server.ext" -out "$PKI/tls.crt" 2>/dev/null
+chmod 600 "$PKI"/*.key
+k create secret generic ferrum-edge-admin-tls -n "$NS" --type=kubernetes.io/tls \
+  --from-file=tls.crt="$PKI/tls.crt" --from-file=tls.key="$PKI/tls.key" --from-file=ca.crt="$PKI/ca.crt" >/dev/null
+k label secret ferrum-edge-admin-tls -n "$NS" bastion.ferrumedge.com/e2e=true >/dev/null
+
+phase install-postgres
+h install ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
+  -f "$PROFILE/ferrum-postgres.yaml" -f "$OVERRIDES/ferrum-postgres.yaml" --wait --timeout 5m >/dev/null
+
+phase install-edge
+h install ferrum-edge "$VENDOR/ferrum-gateway" -n "$NS" \
+  -f "$PROFILE/ferrum-edge.yaml" -f "$OVERRIDES/ferrum-edge.yaml" --wait --timeout 5m >/dev/null
+
+phase install-foundry-nexus
+NEXUS_SET="--set-string image.repository=$NEXUS_REPO --set-string image.digest=$NEXUS_DIGEST"
+# shellcheck disable=SC2086 # NEXUS_SET is two flag/value pairs without spaces inside values
+h install ferrum-nexus "$CHARTS/ferrum-nexus" -n "$NS" \
+  -f "$PROFILE/ferrum-nexus.yaml" -f "$OVERRIDES/ferrum-nexus.yaml" $NEXUS_SET --wait --timeout 5m >/dev/null &
+NEXUS_INSTALL_PID=$!
+h install ferrum-foundry "$CHARTS/ferrum-foundry" -n "$NS" \
+  -f "$PROFILE/ferrum-foundry.yaml" -f "$OVERRIDES/ferrum-foundry.yaml" --wait --timeout 5m >/dev/null \
+  || die "ferrum-foundry install failed"
+wait "$NEXUS_INSTALL_PID" || die "ferrum-nexus install failed"
+
+phase test-fixtures
+# Test backend (separate namespace) and an in-namespace client pod. Both use the pinned Foundry
+# image only for its node binary; they are scaffolding, not part of any Bastion bundle.
+k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $BACKEND_NS
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: $BACKEND_NS
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: bastion-e2e-backend}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: bastion-e2e-backend}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 2
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: backend
+          image: $FOUNDRY_REPO@$FOUNDRY_DIGEST
+          imagePullPolicy: IfNotPresent
+          command: ["/nodejs/bin/node", "-e", "require('http').createServer((q, s) => s.end('bastion-e2e-ok ' + q.url)).listen(8080)"]
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe: {tcpSocket: {port: http}, periodSeconds: 2}
+          resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 128Mi}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: $BACKEND_NS
+spec:
+  selector: {app.kubernetes.io/name: bastion-e2e-backend}
+  ports: [{name: http, port: 8080, targetPort: http}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bastion-e2e-client
+  namespace: $NS
+  labels: {app.kubernetes.io/name: bastion-e2e-client}
+spec:
+  automountServiceAccountToken: false
+  terminationGracePeriodSeconds: 2
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: client
+      image: $FOUNDRY_REPO@$FOUNDRY_DIGEST
+      imagePullPolicy: IfNotPresent
+      command: ["/nodejs/bin/node", "-e", "setInterval(() => {}, 1 << 30)"]
+      env:
+        # Plays the identity proxy in front of Foundry (trusted-proxy proof).
+        - name: FOUNDRY_TRUSTED_PROXY_SECRET
+          valueFrom: {secretKeyRef: {name: ferrum-foundry-credentials, key: trusted-proxy-secret}}
+      resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 128Mi}}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+EOF
+k rollout status deployment/backend -n "$BACKEND_NS" --timeout=180s >/dev/null
+k wait --for=condition=Ready pod/bastion-e2e-client -n "$NS" --timeout=180s >/dev/null
+
+# ================================================================================================
+phase assert-ready
+if k wait --for=condition=Ready pod --all -n "$NS" --timeout=300s >/dev/null 2>&1; then
+  pass all-pods-ready "$(k get pods -n "$NS" --no-headers 2>/dev/null | awk '{printf "%s(%s) ", $1, $2}')"
+else
+  fail all-pods-ready "$(k get pods -n "$NS" --no-headers 2>/dev/null | awk '{printf "%s(%s,%s) ", $1, $2, $3}')"
+fi
+EDGE_PODS=$(k get pods -n "$NS" -l app.kubernetes.io/instance=ferrum-edge -o jsonpath='{.items[*].metadata.name}')
+EDGE_READY=$(k get deployment ferrum-edge-ferrum-gateway -n "$NS" -o jsonpath='{.status.readyReplicas}')
+if [ "$EDGE_READY" = 2 ]; then pass edge-two-replicas-ready "readyReplicas=$EDGE_READY"
+else fail edge-two-replicas-ready "readyReplicas=${EDGE_READY:-0}"; fi
+for img in "$EDGE_DIGEST" "$FOUNDRY_DIGEST" "$POSTGRES_DIGEST" "$NEXUS_DIGEST"; do
+  if k get pods -n "$NS" -o jsonpath='{range .items[*]}{.spec.containers[*].image}{"\n"}{end}' | grep "@$img" >/dev/null; then
+    pass "image-pinned-by-digest" "$img"
+  else
+    fail "image-pinned-by-digest" "$img not referenced by any pod"
+  fi
+done
+
+phase assert-edge
+EDGE_POD=${EDGE_PODS%% *}
+# The chart's own probes (computed for adminHttp=0 + admin TLS) are recorded as evidence.
+k get deployment ferrum-edge-ferrum-gateway -n "$NS" \
+  -o jsonpath='{range .spec.template.spec.containers[0]}startup: {.startupProbe.exec.command}{"\n"}liveness: {.livenessProbe.exec.command}{"\n"}readiness: {.readinessProbe.exec.command}{"\n"}{end}' \
+  >"$EVIDENCE/edge-probes.txt"
+if out=$(k exec -n "$NS" "$EDGE_POD" -- /app/ferrum-edge health --tls --tls-no-verify --host 127.0.0.1 2>&1); then
+  pass edge-cli-health "ferrum-edge health --tls --tls-no-verify --host 127.0.0.1: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)"
+else
+  fail edge-cli-health "$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+fi
+# Informational: the plain command and the verifying TLS variant (private CA, no --tls-ca option).
+set +e
+out=$(k exec -n "$NS" "$EDGE_POD" -- /app/ferrum-edge health 2>&1); rc=$?
+note "ferrum-edge health (no flags)" "exit $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-600)"
+out=$(k exec -n "$NS" "$EDGE_POD" -- /app/ferrum-edge health --tls --host 127.0.0.1 2>&1); rc=$?
+note "ferrum-edge health --tls (verifying, private CA)" "exit $rc: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-600)"
+set -e
+
+# Admin API through a port-forward, verifying the server certificate against the private CA
+# (proves the localhost SAN). The port-forward enters the pod network namespace directly, so the
+# admin NetworkPolicy does not apply to it.
+k port-forward -n "$NS" "svc/$ADMIN_SVC" "$ADMIN_PORT:9443" >"$WORK/port-forward.log" 2>&1 &
+PF_PID=$!
+ADMIN="https://localhost:$ADMIN_PORT"
+ok=0
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 5 --cacert "$PKI/ca.crt" "$ADMIN/health" >"$WORK/admin-health.json" 2>/dev/null; then ok=1; break; fi
+  sleep 1
+done
+if [ "$ok" = 1 ]; then pass admin-tls-verified-health "$(cut -c1-200 "$WORK/admin-health.json")"
+else fail admin-tls-verified-health "GET $ADMIN/health with --cacert failed"; fi
+
+JWT=$(mint_admin_jwt); remember_secret "$JWT"
+cat >"$WORK/proxy.json" <<EOF
+{"listen_path": "/bastion-e2e", "backend_scheme": "http", "backend_host": "backend.$BACKEND_NS.svc.cluster.local", "backend_port": 8080, "auth_mode": "single"}
+EOF
+# Header values travel through curl's config on stdin, not argv.
+code=$(printf 'header = "Authorization: Bearer %s"\nheader = "X-Ferrum-Namespace: %s"\n' "$JWT" "$NS" \
+  | curl -sS -K - --max-time 10 --cacert "$PKI/ca.crt" -o "$WORK/proxy-response.json" -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data-binary @"$WORK/proxy.json" "$ADMIN/proxies" || true)
+case "$code" in
+  200|201) pass admin-create-test-proxy "HTTP $code (test scaffolding, not a Bastion feature)" ;;
+  *) fail admin-create-test-proxy "HTTP $code: $(cut -c1-300 "$WORK/proxy-response.json" 2>/dev/null)" ;;
+esac
+code=$(printf 'header = "X-Ferrum-Namespace: %s"\n' "$NS" \
+  | curl -sS -K - --max-time 10 --cacert "$PKI/ca.crt" -o /dev/null -w '%{http_code}' "$ADMIN/proxies" || true)
+if [ "$code" = 401 ]; then pass admin-rejects-missing-jwt "HTTP 401"; else fail admin-rejects-missing-jwt "HTTP $code"; fi
+
+PROXY_SVC_URL="http://ferrum-edge-ferrum-gateway.$NS.svc/bastion-e2e/hello"
+if out=$(client_node "$JS_GET" "$PROXY_SVC_URL" 200 plain 30); then
+  case "$out" in *bastion-e2e-ok*) pass proxied-request-service "$out" ;; *) fail proxied-request-service "$out" ;; esac
+else
+  fail proxied-request-service "$out"
+fi
+for pod in $EDGE_PODS; do
+  ip=$(k get pod "$pod" -n "$NS" -o jsonpath='{.status.podIP}')
+  if out=$(client_node "$JS_GET" "http://$ip:8000/bastion-e2e/replica" 200 plain 30); then
+    case "$out" in *bastion-e2e-ok*) pass "proxied-request-replica" "$pod: $out" ;; *) fail proxied-request-replica "$pod: $out" ;; esac
+  else
+    fail proxied-request-replica "$pod: $out"
+  fi
+done
+out=$(client_node "$JS_TCP" "$ADMIN_SVC.$NS.svc" 9443 2>&1 || true)
+case "$out" in blocked:*) pass admin-networkpolicy-blocks-unlisted-pod "$out" ;; *) fail admin-networkpolicy-blocks-unlisted-pod "$out" ;; esac
+out=$(client_node "$JS_TCP" "ferrum-edge-ferrum-gateway.$NS.svc" 80 2>&1 || true)
+if [ "$out" = open ]; then pass proxy-port-open-to-client "$out"; else fail proxy-port-open-to-client "$out"; fi
+
+phase assert-foundry
+FOUNDRY_URL="http://ferrum-foundry.$NS.svc"
+if out=$(client_node "$JS_GET" "$FOUNDRY_URL/api/health/ready" 200 plain 30); then
+  pass foundry-ready "$out"
+else
+  fail foundry-ready "$out"
+fi
+if out=$(client_node "$JS_GET" "$FOUNDRY_URL/api/auth/session" 401 plain 1); then
+  pass foundry-session-without-proof-401 "$out"
+else
+  fail foundry-session-without-proof-401 "$out"
+fi
+if out=$(client_node "$JS_GET" "$FOUNDRY_URL/api/auth/session" 200 proxy-identity 5); then
+  case "$out" in *e2e-user@example.test*) pass foundry-trusted-proxy-session "$(printf '%s' "$out" | cut -c1-160)" ;;
+    *) fail foundry-trusted-proxy-session "$(printf '%s' "$out" | cut -c1-300)" ;; esac
+else
+  fail foundry-trusted-proxy-session "$(printf '%s' "$out" | cut -c1-300)"
+fi
+
+phase assert-nexus
+NEXUS_URL="http://ferrum-nexus.$NS.svc"
+# /api/health is 200 for `ok` and `degraded`; require the top-level status `ok` (database ok AND
+# gateway reachable, ready and with verified backend egress).
+if out=$(client_node "$JS_STATUS" "$NEXUS_URL/api/health" ok 20); then
+  pass nexus-health-ok "$out"
+else
+  fail nexus-health-ok "$out"
+fi
+if out=$(client_node "$JS_STATUS" "$NEXUS_URL/api/health/edge" ok 20); then
+  pass nexus-edge-reachable "$out"
+else
+  fail nexus-edge-reachable "$out"
+fi
+
+collect_evidence installed
+
+# ================================================================================================
+phase noop-upgrade
+pod_state() {
+  k get pods -n "$NS" -l "app.kubernetes.io/instance in (ferrum-postgres,ferrum-edge,ferrum-foundry,ferrum-nexus)" \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {range .status.containerStatuses[*]}{.restartCount}{","}{end}{"\n"}{end}' | sort
+}
+BEFORE=$(pod_state)
+h upgrade ferrum-postgres "$CHARTS/bastion-postgres" -n "$NS" \
+  -f "$PROFILE/ferrum-postgres.yaml" -f "$OVERRIDES/ferrum-postgres.yaml" --wait --timeout 5m >/dev/null
+h upgrade ferrum-edge "$VENDOR/ferrum-gateway" -n "$NS" \
+  -f "$PROFILE/ferrum-edge.yaml" -f "$OVERRIDES/ferrum-edge.yaml" --wait --timeout 5m >/dev/null
+h upgrade ferrum-foundry "$CHARTS/ferrum-foundry" -n "$NS" \
+  -f "$PROFILE/ferrum-foundry.yaml" -f "$OVERRIDES/ferrum-foundry.yaml" --wait --timeout 5m >/dev/null
+# shellcheck disable=SC2086
+h upgrade ferrum-nexus "$CHARTS/ferrum-nexus" -n "$NS" \
+  -f "$PROFILE/ferrum-nexus.yaml" -f "$OVERRIDES/ferrum-nexus.yaml" $NEXUS_SET --wait --timeout 5m >/dev/null
+sleep 15   # give any (unexpected) rollout time to start replacing pods
+AFTER=$(pod_state)
+for rel in $RELEASES; do
+  rev=$(h history "$rel" -n "$NS" --max 1 -o json | grep -o '"revision":[0-9][0-9]*' | head -1 | cut -d: -f2 || true)
+  if [ "$rev" = 2 ]; then pass upgrade-revision-bumped "$rel revision=$rev"
+  else fail upgrade-revision-bumped "$rel revision=${rev:-?}"; fi
+done
+if [ "$BEFORE" = "$AFTER" ] && [ -n "$BEFORE" ]; then
+  pass upgrade-no-pod-restarts "$(printf '%s\n' "$BEFORE" | wc -l | tr -d ' ') pods, same UIDs and restart counts"
+else
+  fail upgrade-no-pod-restarts "before=[$(printf '%s' "$BEFORE" | tr '\n' ';')] after=[$(printf '%s' "$AFTER" | tr '\n' ';')]"
+fi
+printf 'before:\n%s\nafter:\n%s\n' "$BEFORE" "$AFTER" >"$EVIDENCE/upgrade-pod-uids.txt"
+
+# ================================================================================================
+phase uninstall
+k delete pod bastion-e2e-client -n "$NS" --wait=true --timeout=120s >/dev/null
+k delete namespace "$BACKEND_NS" --wait=true --timeout=180s >/dev/null
+for rel in ferrum-nexus ferrum-foundry ferrum-edge ferrum-postgres; do
+  h uninstall "$rel" -n "$NS" --wait --timeout 5m >/dev/null || fail helm-uninstall "$rel"
+done
+SEL="app.kubernetes.io/instance in (ferrum-postgres,ferrum-edge,ferrum-foundry,ferrum-nexus)"
+k wait --for=delete pod -l "$SEL" -n "$NS" --timeout=180s >/dev/null 2>&1 || true
+LEFT=$(k get deployments,statefulsets,replicasets,pods,services,configmaps,secrets,serviceaccounts,networkpolicies,poddisruptionbudgets,roles,rolebindings,ingresses,horizontalpodautoscalers,persistentvolumeclaims \
+  -n "$NS" -l "$SEL" -o name 2>/dev/null | sort || true)
+printf '%s\n' "$LEFT" >"$EVIDENCE/uninstall-leftovers.txt"
+NON_PVC=$(printf '%s\n' "$LEFT" | grep -v '^persistentvolumeclaim/' | grep -v '^$' || true)
+PVCS=$(printf '%s\n' "$LEFT" | grep '^persistentvolumeclaim/' || true)
+REMAINING_RELEASES=$(h list -n "$NS" -q 2>&1 || true)
+if [ -z "$REMAINING_RELEASES" ]; then pass helm-releases-gone "helm list empty"
+else fail helm-releases-gone "$(printf '%s' "$REMAINING_RELEASES" | tr '\n' ' ')"; fi
+if [ -z "$NON_PVC" ]; then pass uninstall-removes-all-but-pvcs "remaining: $(printf '%s' "$PVCS" | tr '\n' ' ')"
+else fail uninstall-removes-all-but-pvcs "$(printf '%s' "$NON_PVC" | tr '\n' ' ')"; fi
+if [ -n "$PVCS" ]; then pass pvcs-retained "$(printf '%s' "$PVCS" | tr '\n' ' ')"; else fail pvcs-retained "no PVC left"; fi
+collect_evidence uninstalled
+EVIDENCE_DONE=1
+phase_end
+
+# The evidence directory is uploaded by CI: prove no generated secret value survived redaction.
+leaks=0
+for f in "$EVIDENCE"/* "$EVIDENCE"/logs/*; do
+  [ -f "$f" ] || continue
+  content=$(cat "$f")
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    case "$content" in *"$v"*) leaks=$((leaks + 1)); log "secret value found in $(basename "$f")" ;; esac
+  done <<EOF
+$SECRET_VALUES
+EOF
+done
+if [ "$leaks" = 0 ]; then pass evidence-free-of-secret-values "$(find "$EVIDENCE" -type f | wc -l | tr -d ' ') files checked"
+else fail evidence-free-of-secret-values "$leaks occurrence(s)"; fi
+
+[ "$FAILURES" = 0 ] || die "$FAILURES assertion(s) failed"
+log "all assertions passed"

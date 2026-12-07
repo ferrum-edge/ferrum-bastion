@@ -1,0 +1,13 @@
+# Kustomize base: the vendored ferrum-gateway chart rendered with `helm template`
+# (regenerate-base.sh). Secrets are NOT included: create ferrum-edge-credentials, ferrum-edge-db and
+# ferrum-edge-admin-tls first (render contract 3.4; kubernetes/manifests/externalsecrets/).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ferrum-gateway.yaml
+labels:
+  # The objects are applied by kustomize/kubectl here, not by Helm. Selectors are untouched.
+  - includeSelectors: false
+    pairs:
+      app.kubernetes.io/managed-by: kustomize
+      bastion.ferrumedge.com/ownership: managed

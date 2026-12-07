@@ -1,0 +1,27 @@
+Ferrum Foundry {{ .Chart.AppVersion }} (Bastion bridge chart {{ .Chart.Version }}) - release {{ .Release.Name }} in {{ .Release.Namespace }}
+
+Image:      {{ include "ferrum-foundry.imageRef" (dict "image" .Values.image "path" "image") }}
+Auth mode:  {{ .Values.auth.mode }}{{ if eq .Values.auth.mode "static" }}  (DEVELOPMENT ONLY: static auth was explicitly allowed){{ end }}
+Edge admin: {{ .Values.edge.adminUrl }}{{ if .Values.edge.caSecret.name }} (CA from Secret {{ .Values.edge.caSecret.name }}/{{ .Values.edge.caSecret.key }}){{ end }}
+Service:    {{ include "ferrum-foundry.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}{{ if include "ferrum-foundry.sidecar" . }} (-> oauth2-proxy sidecar){{ end }}
+{{- if include "ferrum-foundry.proxyDeployment" . }}
+Entry:      {{ include "ferrum-foundry.proxyName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }} (oauth2-proxy Deployment)
+{{- end }}
+
+Check readiness (Foundry calls Edge /health and /namespaces through the admin API):
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "ferrum-foundry.fullname" . }}
+
+{{- if eq .Values.auth.mode "trusted-proxy" }}{{ if not .Values.oauth2Proxy.enabled }}
+
+Foundry is in trusted-proxy mode without the bundled oauth2-proxy. Anyone who can reach the
+BFF port and knows the trusted-proxy secret is a gateway administrator: keep the Service
+ClusterIP and let only your identity-aware proxy reach it (networkPolicy.allowed*Selectors).
+{{- end }}{{ end }}
+{{- if and .Values.networkPolicy.enabled (not (or .Values.networkPolicy.allowedNamespaceSelectors .Values.networkPolicy.allowedPodSelectors)) }}
+
+NOTE: networkPolicy.enabled=true with no allowed selectors is fail-closed: nothing in the
+cluster can reach the entry port until you set networkPolicy.allowedNamespaceSelectors /
+allowedPodSelectors (for example your ingress controller's namespace).
+{{- end }}
+
+This is a Ferrum Bastion bridge chart (ADR-0007), maintained until Ferrum Foundry ships its own.

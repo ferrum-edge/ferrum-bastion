@@ -1,0 +1,17 @@
+# Argo CD AppProject restricting the Ferrum Applications to the deploy repo and the `ferrum`
+# namespace. Cluster-scoped kinds are limited to the Namespace created from manifests/.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: ferrum
+  namespace: argocd
+spec:
+  description: Bastion-rendered Ferrum application releases
+  sourceRepos:
+    - https://git.example.com/platform/ferrum-deploy.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: ferrum
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace

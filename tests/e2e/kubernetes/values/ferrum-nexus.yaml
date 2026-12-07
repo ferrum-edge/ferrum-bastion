@@ -1,0 +1,15 @@
+# kind e2e overrides, layered on kubernetes/helm/values-profiles/api-management/ferrum-nexus.yaml.
+# image.repository / image.digest are passed by run.sh from the image loaded into the kind node.
+ingress:
+  enabled: false
+# Pairs with FERRUM_BACKEND_ALLOW_IPS=both in ferrum-edge.yaml: the e2e backend is private. With
+# Edge allowing private backends and this left false, Nexus reports the gateway `degraded`
+# (backend egress not verified) and refuses to publish APIs (ferrum-nexus
+# server/src/ferrum-admin/egress-policy.ts:674-728, routes/health.ts:193-199).
+allowPrivateUpstreams: true
+networkPolicy:
+  allowedNamespaceSelectors: []
+  allowedPodSelectors:
+    - matchLabels: {app.kubernetes.io/name: bastion-e2e-client}
+commonLabels:
+  bastion.ferrumedge.com/environment: e2e

@@ -1,0 +1,237 @@
+{{- include "ferrum-foundry.validate" . -}}
+{{- $sidecar := include "ferrum-foundry.sidecar" . -}}
+{{- $httpPort := include "ferrum-foundry.httpPort" . | int -}}
+{{- $proxyPort := include "ferrum-foundry.proxyPort" . | int -}}
+{{- $caMount := "/etc/ferrum/ca" -}}
+{{- /* Health endpoints (ferrum-foundry server/routes/health.ts:178-190): /api/health/live never
+     calls Edge; /api/health/ready signs a viewer JWT and calls Edge /health and /namespaces. In
+     sidecar topology Foundry binds 127.0.0.1, so kubelet httpGet (pod IP) cannot reach it and the
+     probes exec the image's own node binary, exactly like the upstream image HEALTHCHECK. */ -}}
+{{- $liveExec := list "/nodejs/bin/node" "-e" (printf "fetch('http://127.0.0.1:%d/api/health/live').then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))" $httpPort) -}}
+{{- $readyExec := list "/nodejs/bin/node" "-e" (printf "fetch('http://127.0.0.1:%d/api/health/ready').then((r)=>process.exit(r.ok?0:1),()=>process.exit(1))" $httpPort) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ferrum-foundry.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "ferrum-foundry.selectorLabels" (dict "root" .) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ferrum-foundry.podLabels" (dict "root" .) | nindent 8 }}
+      annotations:
+        {{- if $sidecar }}
+        checksum/oauth2-proxy-config: {{ include (print $.Template.BasePath "/oauth2-proxy-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "ferrum-foundry.serviceAccountName" . }}
+      # Foundry never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: foundry
+          image: {{ include "ferrum-foundry.imageRef" (dict "image" .Values.image "path" "image") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $httpPort }}
+              protocol: TCP
+          # Every variable below is read by ferrum-foundry v1.0.0 server/config.ts.
+          env:
+            # config.ts:455 - production checks (static refusal, https admin URL, Secure cookies).
+            - name: NODE_ENV
+              value: production
+            # config.ts:589 - listen port (the image also sets 8080).
+            - name: PORT
+              value: {{ $httpPort | quote }}
+            {{- if $sidecar }}
+            # config.ts:341-347,590 - only the oauth2-proxy sidecar (same pod) can reach the BFF.
+            - name: FERRUM_BIND_ADDRESS
+              value: 127.0.0.1
+            {{- end }}
+            # config.ts:278-296,460-464 - Edge admin API origin.
+            - name: FERRUM_ADMIN_URL
+              value: {{ .Values.edge.adminUrl | quote }}
+            {{- if .Values.edge.allowInsecureHttp }}
+            # config.ts:459 - plaintext admin URL opt-in (disposable stacks only).
+            - name: FERRUM_ALLOW_INSECURE_ADMIN_HTTP
+              value: "true"
+            {{- end }}
+            {{- if .Values.edge.caSecret.name }}
+            # config.ts:502-504 - private CA for the Edge admin certificate; the root allows
+            # Kubernetes ..data symlink rotation (docs/deployment.md:593-595).
+            - name: FERRUM_TLS_CA_PATH
+              value: {{ printf "%s/%s" $caMount .Values.edge.caSecret.key | quote }}
+            - name: FERRUM_TLS_CA_ROOT
+              value: {{ $caMount | quote }}
+            {{- end }}
+            {{- if .Values.edge.jwtAudience }}
+            # config.ts:580 - must equal Edge FERRUM_ADMIN_JWT_AUDIENCE.
+            - name: FERRUM_JWT_AUDIENCE
+              value: {{ .Values.edge.jwtAudience | quote }}
+            {{- end }}
+            {{- if .Values.edge.jwtNamespaces }}
+            # config.ts:241-276,581 - namespace grants (required in static mode).
+            - name: FERRUM_JWT_NAMESPACES
+              value: {{ .Values.edge.jwtNamespaces | quote }}
+            {{- end }}
+            # config.ts:174-180,350-355,465-469 - HS256 key; must equal Edge FERRUM_ADMIN_JWT_SECRET.
+            - name: FERRUM_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: jwt-secret
+            # config.ts:476-485 - static is refused in production unless explicitly allowed.
+            - name: FERRUM_AUTH_MODE
+              value: {{ .Values.auth.mode | quote }}
+            {{- if eq .Values.auth.mode "trusted-proxy" }}
+            # config.ts:494-500 - proof the identity proxy sends in X-Ferrum-Auth-Secret.
+            - name: FERRUM_TRUSTED_PROXY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: trusted-proxy-secret
+            {{- else }}
+            # config.ts:481 - escape hatch for static auth under NODE_ENV=production.
+            - name: FERRUM_ALLOW_INSECURE_STATIC_AUTH
+              value: "true"
+            # config.ts:487-493 - development login token.
+            - name: FERRUM_BFF_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: bff-auth-token
+            {{- end }}
+            {{- $login := .Values.auth.loginUrl | default (ternary "/oauth2/start" "" .Values.oauth2Proxy.enabled) }}
+            {{- $logout := .Values.auth.logoutUrl | default (ternary "/oauth2/sign_out" "" .Values.oauth2Proxy.enabled) }}
+            {{- if $login }}
+            # config.ts:432-445,608 - where the UI sends unauthenticated browsers.
+            - name: FERRUM_AUTH_LOGIN_URL
+              value: {{ $login | quote }}
+            {{- end }}
+            {{- if $logout }}
+            # config.ts:432-445,609
+            - name: FERRUM_AUTH_LOGOUT_URL
+              value: {{ $logout | quote }}
+            {{- end }}
+            # config.ts:591 - drain budget on SIGTERM (< terminationGracePeriodSeconds).
+            - name: FERRUM_SHUTDOWN_TIMEOUT
+              value: {{ .Values.shutdownTimeoutMs | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if $sidecar }}
+          startupProbe:
+            exec:
+              command: {{ toJson $liveExec }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: {{ toJson $liveExec }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: 5
+          readinessProbe:
+            exec:
+              command: {{ toJson $readyExec }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: 8
+          {{- else }}
+          startupProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /api/health/ready
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: 8
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- if .Values.edge.caSecret.name }}
+          volumeMounts:
+            - name: edge-admin-ca
+              mountPath: {{ $caMount }}
+              readOnly: true
+          {{- end }}
+        {{- if $sidecar }}
+        {{- include "ferrum-foundry.oauth2ProxyContainer" (dict "root" . "upstream" (printf "http://127.0.0.1:%d" $httpPort)) | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.edge.caSecret.name $sidecar }}
+      volumes:
+        {{- if .Values.edge.caSecret.name }}
+        # Only the CA key is projected; the Secret's private key (if any) never enters the pod.
+        - name: edge-admin-ca
+          secret:
+            secretName: {{ .Values.edge.caSecret.name }}
+            defaultMode: 292
+            items:
+              - key: {{ .Values.edge.caSecret.key }}
+                path: {{ .Values.edge.caSecret.key }}
+        {{- end }}
+        {{- if $sidecar }}
+        - name: oauth2-proxy-config
+          configMap:
+            name: {{ include "ferrum-foundry.proxyName" . }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

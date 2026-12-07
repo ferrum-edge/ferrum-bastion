@@ -1,0 +1,1038 @@
+image:
+  repository: ferrumedge/ferrum-edge
+  # Defaults to the chart appVersion when empty. That tag must exist in the
+  # container registry. Override with a published tag (for example
+  # --set image.tag=<tag>). The latest tag is a moving development build of
+  # main, not a release; pin a published version or digest.
+  tag: ""
+  pullPolicy: IfNotPresent
+  # Names of imagePullSecrets to attach to the pod.
+  pullSecrets: []
+
+# Optional PodDisruptionBudget for mesh Deployments with replicas >= 2. Skipped
+# when a workload runs fewer than two replicas so minAvailable: 1 cannot block
+# node drains. Set minAvailable: null and maxUnavailable: 1 to allow full
+# voluntary eviction on two-replica workloads during maintenance.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  # minAvailable: null
+  # maxUnavailable: 1
+
+# Ferrum-owned CRDs. These live in templates/ (not Helm's install-once crds/
+# directory) so `helm upgrade` applies schema changes. Uninstall keeps the CRD
+# (`helm.sh/resource-policy: keep`) so UDPResponseAmplificationPolicy objects
+# are not cascade-deleted. Compare the live annotation
+# gateway.ferrum.io/crd-schema-version to schemaVersion below.
+crds:
+  install: true
+  skipInstallAcknowledged: false
+  udpResponseAmplificationPolicy:
+    schemaVersion: v1alpha1-1
+
+controlPlane:
+  # Disabled by default because CP mode requires an explicit database URL plus
+  # operator-provided JWT secrets. Use examples/development-values.yaml for a
+  # single-node SQLite lab, or examples/production-existing-secrets-values.yaml
+  # for a Secret-backed install shape.
+  enabled: false
+  # Defaults to 1 for single-node lab installs (development-values.yaml). Raise
+  # to >= 2 for HA before enabling production control planes; the PDB renders
+  # only when replicas >= 2.
+  replicas: 1
+  # CP/DP gRPC port: the chart renders FERRUM_CP_GRPC_LISTEN_ADDR=0.0.0.0:<grpcPort>
+  # (unless controlPlane.env sets FERRUM_CP_GRPC_LISTEN_ADDR) and uses the same
+  # port for the container port and the control-plane Service.
+  grpcPort: 50051
+  rbac:
+    create: true
+    # Grants get/list/watch (+ status patch) for GatewayClass/Gateway/HTTPRoute/
+    # GRPCRoute/TCPRoute/TLSRoute/UDPRoute/ListenerSet/ReferenceGrant.
+    # GRPCRoute is release-gated by upstream GATEWAY-GRPC; TCPRoute/TLSRoute/
+    # ListenerSet live data-plane conformance is gated by
+    # scripts/gateway_api_tcproute_conformance.sh,
+    # scripts/gateway_api_tlsroute_conformance.sh, and
+    # scripts/gateway_api_listenerset_conformance.sh. UDPRoute translation/status
+    # evidence is gated by CI Unit Tests and its live UDP data path by CI
+    # Integration Tests.
+    gatewayApi: true
+    istio: true
+    meshConfig: true
+    # T2-B: flipped to true by default so the chart matches the binary's
+    # in-cluster default-on behavior. The K8s controller defaults to ON
+    # inside a pod (detected via KUBERNETES_SERVICE_HOST), so pod
+    # discovery RBAC must be present for the controller to actually run
+    # its native Pod/Service/EndpointSlice watches without falling back
+    # to a no-op startup warn. Override to `false` only when explicitly
+    # disabling the controller via `FERRUM_K8S_CONTROLLER_ENABLED=false`.
+    podDiscovery: true
+    nodeLocality: false
+  env:
+    FERRUM_MODE: cp
+    FERRUM_XDS_ENABLED: "true"
+    # T2-B: FERRUM_K8S_CONTROLLER_ENABLED and
+    # FERRUM_K8S_POD_DISCOVERY_ENABLED auto-default to true in pods.
+    # The chart deliberately does NOT set them here so operators can
+    # turn them off with a one-line env override without editing the
+    # chart values. Same applies to FERRUM_K8S_WATCH_NAMESPACES: when
+    # unset, the controller follows the T2-A CP namespace scope
+    # (FERRUM_CP_NAMESPACES). Multi-namespace scope (`*` or a CSV set)
+    # additionally requires FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH — the
+    # fleet-wide cpDpGrpcJwtSecret alone is rejected (advisory
+    # GHSA-3f2j-wwqw-grmg). The chart renders
+    # FERRUM_K8S_CONTROLLER_NAMESPACE to the Helm release namespace unless
+    # explicitly overridden here, so managed workload namespace settings do
+    # not affect trusted NodeWaypoint discovery.
+  database:
+    # One of: sqlite, postgres, mysql, mongodb. Required when controlPlane.enabled
+    # is true.
+    type: ""
+    # Direct URL value. Suitable for local/dev only; prefer urlFrom or
+    # existingSecret for shared environments.
+    url: ""
+    # Full Kubernetes EnvVarSource for FERRUM_DB_URL, for example:
+    # urlFrom:
+    #   secretKeyRef:
+    #     name: ferrum-db
+    #     key: url
+    urlFrom: {}
+    # Shorthand Secret reference for FERRUM_DB_URL.
+    existingSecret:
+      name: ""
+      urlKey: url
+    # SQLite convenience form. Renders FERRUM_DB_URL as
+    # sqlite:<path>?mode=<mode>.
+    sqlite:
+      path: ""
+      mode: rwc
+    # Structured network database form. Direct username/password values are
+    # percent-encoded into FERRUM_DB_URL. For Secret-backed database credentials,
+    # use urlFrom or existingSecret with a fully encoded database URL Secret.
+    host: ""
+    port: null
+    name: ""
+    username: ""
+    password: ""
+    params: {}
+  credentials:
+    adminJwtSecret:
+      value: ""
+      existingSecret:
+        name: ""
+        key: admin-jwt-secret
+      valueFrom: {}
+    cpDpGrpcJwtSecret:
+      value: ""
+      existingSecret:
+        name: ""
+        key: cp-dp-grpc-jwt-secret
+      valueFrom: {}
+  # Independently configurable probes. Liveness/startup run
+  # `ferrum-edge health --live` (GET /live: process + admin up). Readiness runs
+  # `ferrum-edge health` (GET /health: 503 while starting/unavailable; ready-but-
+  # degraded stays HTTP 200 with JSON status "degraded"). Do NOT point liveness
+  # at /health — that restart-loops an alive-but-unready CP.
+  # failureThreshold*periodSeconds covers cert/config/DB startup (~3 min).
+  probes:
+    startup:
+      enabled: true
+      failureThreshold: 36
+      periodSeconds: 5
+      # Replaces the computed startup handler. When empty, startup falls back
+      # to the liveness handler (including any liveness.override).
+      override: {}
+    liveness:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      # Replaces the computed liveness handler. Also used by startup when
+      # startup.override is unset.
+      override: {}
+    readiness:
+      enabled: true
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      # Probe-driven endpoint-removal budget; pairs with shutdownPreStopSeconds.
+      failureThreshold: 3
+      override: {}
+  # Admin listener used by drain-aware exec probes and optional metrics scrape.
+  # Default loopback keeps admin off the cluster network. ServiceMonitor
+  # requires a non-loopback bindAddress plus allowedCidrs or allowInsecureHttp.
+  #
+  # bindAddress must be an IP literal (the binary rejects hostnames) and
+  # allowedCidrs is parsed exactly as the runtime parses
+  # FERRUM_ADMIN_ALLOWED_CIDRS: bare IPv4/IPv6 addresses or CIDRs, no brackets.
+  # A full-family allowlist (0.0.0.0/0, ::/0, an IPv4-mapped /96, or a union
+  # that covers a whole family) does NOT count as plaintext protection for
+  # control-plane/CA mode. While the computed exec probes are enabled the
+  # allowlist must also cover the exact source address the admin accept loop
+  # observes (127.0.0.1 for an IPv4 or wildcard bind, ::1 for an IPv6 wildcard).
+  admin:
+    bindAddress: "127.0.0.1"
+    httpPort: 9000
+    allowInsecureHttp: false
+    allowedCidrs: ""
+    # Admin HTTPS port. Default 0 keeps existing HTTP-only installs unchanged
+    # (the binary default is 9443, so the chart must pin 0 until TLS is opted
+    # in). Set a nonzero port together with admin.tls below for HTTPS-only
+    # (httpPort=0) or dual-listener operation. A metrics bearer scrape is only
+    # ever attached to this HTTPS listener, never to httpPort.
+    httpsPort: 0
+    # Optional admin TLS Secret mount. Uses the shared FERRUM_ADMIN_TLS_*
+    # contract, the same shape nodeAgent.admin.tls uses. When enabled with a
+    # secretName the chart mounts cert/key (and optional client CA / CRL)
+    # read-only and sets the matching PATH env vars. Incomplete or invalid
+    # combinations fail at helm render; do not store PEM material in values.
+    tls:
+      enabled: false
+      secretName: ""
+      mountPath: /etc/ferrum/tls/admin
+      certKey: tls.crt
+      keyKey: tls.key
+      clientCaKey: ""
+      crlKey: ""
+  # Graceful shutdown (issue #4266). terminationGracePeriodSeconds must cover
+  # preStop + preDrain + drain + 6s pool + 5s background + clamp(drain,5,60)s
+  # audit + 2s observability + 5s finalizer slack (docs/graceful_shutdown.md).
+  # SleepAction preStop requires Kubernetes 1.29+; on older clusters set
+  # shutdownPreStopSeconds: 0 and raise shutdownPreDrainSeconds instead.
+  shutdownDrainSeconds: 30
+  shutdownPreStopSeconds: 30
+  shutdownPreDrainSeconds: 0
+  terminationGracePeriodSeconds: 110
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: 250m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 512Mi
+  # Optional. Empty omits the field. Do not default the control plane to
+  # system-node-critical — that class is for node-critical DaemonSets.
+  priorityClassName: ""
+  # Operator-supplied mounts (TLS material, CP/DP trust bundle, etc.).
+  # Multi-namespace CP (FERRUM_CP_NAMESPACES=* or a CSV set) requires a real
+  # file at FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH — declaring the path alone is
+  # not enough (advisory GHSA-3f2j-wwqw-grmg).
+  extraVolumes: []
+  extraVolumeMounts: []
+
+# Cluster-scoped GatewayClass Ferrum actually owns. Programming and status
+# require this object with spec.controllerName == ferrum.io/gateway-controller;
+# the class name spelling alone is never treated as ownership. Disable
+# create only when you manage the object out of band. `name` may be a
+# non-default class; `controllerName` must stay Ferrum's controller identity.
+# Independent ferrum-mesh releases in one cluster must use unique `name`
+# values; Helm will not import another release's GatewayClass.
+gatewayClass:
+  create: true
+  name: ferrum
+  controllerName: ferrum.io/gateway-controller
+
+injector:
+  # Disabled by default: the webhook requires a serving-cert Secret and should
+  # be enabled only after that Secret and namespace policy are ready.
+  enabled: false
+  # Defaults to 2 so a node drain cannot take the mutating webhook to zero
+  # replicas. Set to 1 only as an explicit non-HA lab choice (PDB skipped).
+  replicas: 2
+  listenPort: 9443
+  # Per-pod opt-in gate. `false` injects every pod the namespaceSelector admits.
+  # Either way, pods with `spec.hostNetwork: true` are NEVER injected: they share
+  # the node's network namespace, so the capture rules would rewrite the node's
+  # own iptables and the sidecar listeners would bind node-wide. Those pods are
+  # admitted unmodified and the webhook logs a WARN naming each one. See
+  # docs/mesh.md "Host-Network Pods Are Never Injected".
+  requireAnnotation: true
+  failurePolicy: Fail
+  # Exactly one trust source is required when enabled. A base64 PEM CA bundle
+  # (single line, no wrapping) or cert-manager CA injection. Empty caBundle with
+  # failurePolicy Fail is rejected at render — Kubernetes cannot authenticate
+  # the webhook, and this chart will not silently change failurePolicy to Ignore.
+  caBundle: ""
+  certManager:
+    # namespace/certificate-name rendered as cert-manager.io/inject-ca-from.
+    # Mutually exclusive with caBundle.
+    injectCaFrom: ""
+  # Additional namespaceSelector matchExpressions for the mutating webhook. The
+  # chart always appends a NotIn rule for .Release.Namespace at render time so
+  # injector/CP/CA pods in the release namespace are never gated on the webhook
+  # itself (issue #4155). objectSelector also excludes ferrum-mesh-injector pods.
+  namespaceSelector:
+    matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: NotIn
+        values:
+          - kube-system
+          - kube-public
+          - kube-node-lease
+          - istio-system
+      - key: ferrum.io/injection
+        operator: NotIn
+        values:
+          - disabled
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  tls:
+    secretName: ferrum-mesh-injector-tls
+    certPath: /etc/ferrum/injector/tls/tls.crt
+    keyPath: /etc/ferrum/injector/tls/tls.key
+  # Set FERRUM_MESH_CAPTURE_MODE=iptables here to inject pod capture rules.
+  # The chart then promotes the injected sidecar/init image to -ebpf-tools.
+  # An explicit FERRUM_INJECTOR_SIDECAR_IMAGE must already have a tools tag
+  # (optionally tag@digest); it is preserved once, never silently rewritten.
+  env:
+    FERRUM_MODE: injector
+  # Injector mode has no admin /live|/health surface. Defaults use a TCP probe
+  # against the webhook listen port (TLS listener accept = process up). Overrides
+  # may supply httpGet/tcpSocket/exec; keep liveness process-only.
+  probes:
+    startup:
+      enabled: true
+      failureThreshold: 36
+      periodSeconds: 5
+      override: {}
+    liveness:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      override: {}
+    readiness:
+      enabled: true
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      override: {}
+  # Graceful shutdown (issue #4512). The injector is the one mesh workload whose
+  # loss is fail-closed cluster-wide: with failurePolicy: Fail a /mutate call
+  # that lands on a terminating replica is connection-refused and the apiserver
+  # rejects the pod CREATE in every namespace the namespaceSelector admits.
+  #
+  # The budget is NOT the additive serving budget. FERRUM_MODE=injector runs no
+  # transport-pool/background/audit/observability stages: it waits up to
+  # FERRUM_SHUTDOWN_DRAIN_SECONDS for in-flight admission connections and then
+  # returns. So terminationGracePeriodSeconds must cover
+  # preStop + drain + a small process-exit slack, and render fails below that.
+  #
+  # shutdownPreStopSeconds is readiness periodSeconds (10) x the Kubernetes
+  # default failureThreshold (3) = the endpoint-removal budget, matching
+  # charts/ferrum-gateway/values.yaml. SleepAction preStop requires Kubernetes
+  # 1.29+ -- which the injector already requires for native-sidecar injection,
+  # so there is no older-cluster remediation here beyond injector.enabled=false.
+  shutdownDrainSeconds: 30
+  shutdownPreStopSeconds: 30
+  terminationGracePeriodSeconds: 65
+
+ambient:
+  # Requires nodeAgent.enabled=true. Ambient always shares the node-local
+  # pod-registry hostPath with the node-agent so UDP placement ownership and
+  # cleanup proof remain durable even when UDP capture itself is disabled.
+  # That hostPath is node-local and boot-scoped on the default `/run/...` path,
+  # so from the first settled release onward the chart also renders
+  # FERRUM_MESH_CAPTURE_UDP_PLACEMENT_ESTABLISHED from the INSTALLED
+  # ferrum-mesh-udp-placement-<release> ConfigMap. That lets a rebooted or newly
+  # joined node adopt the already-established placement instead of refusing it
+  # forever. It is never rendered by the release that changes the placement.
+  enabled: false
+  # The outbound/inbound/HBONE listen addresses are set only through
+  # ambient.env (FERRUM_MESH_OUTBOUND_LISTEN_ADDR, default 127.0.0.1:15001;
+  # FERRUM_MESH_INBOUND_LISTEN_ADDR, default 0.0.0.0:15006;
+  # FERRUM_MESH_HBONE_LISTEN_ADDR, default 0.0.0.0:15008). The container ports
+  # `outbound`, `inbound` and `hbone` are derived from those addresses (a port
+  # of 0 disables the listener and omits its container port).
+  captureMode: iptables
+  # Privileged one-shot preflight for the SETTLED host-netns UDP placement
+  # (issue #3809). The installed placement ConfigMap is release desired state
+  # and records no node identity, node incarnation, or per-node cleanup result,
+  # so it cannot prove that a recordless node is fresh/rebooted rather than a
+  # pre-contract node whose running workloads still redirect UDP to a retired
+  # listener. The preflight retires BOTH predecessor placements (IPv4 and IPv6,
+  # host netns and every enrolled pod netns) by exact Ferrum-owned name, then
+  # publishes an attestation bound to this node's Kubernetes UID, current boot
+  # id, target, and node-proof generation.
+  # `ferrum-edge ambient-udp-preflight` runs as an INIT CONTAINER in the ambient
+  # pod itself, and that placement is the security boundary rather than a
+  # packaging choice. Kubernetes orders an init container before the app
+  # container only WITHIN one pod and orders nothing between two DaemonSets.
+  # Both `.node-identity-v1.json` and `.udp-node-cleanup-proof-v1.json` live on
+  # the shared registry hostPath and survive a Node object deleted and recreated
+  # under the SAME name on the SAME boot, so a preflight in its own DaemonSet
+  # could be scheduled AFTER a replacement proxy had already read that stale
+  # old-UID pair. Deleting a Node object deletes the pods bound to it, so
+  # same-pod placement means every replacement proxy carries its own init stage.
+  # A non-zero init exit keeps the pod non-running and is retried fail-closed;
+  # a successful exit runs once for that pod.
+  #
+  # The init container takes no pod-scoped hostPID for this: it mounts the host's
+  # own /proc read-only at /host/proc and is passed
+  # `--host-proc-root /host/proc` so its TARGET-pid reads see host pids, while
+  # /proc/self/ns/net still comes from its own procfs. That mount and
+  # SYS_ADMIN/SYS_PTRACE are declared on the init container alone, so the
+  # steady-state producer keeps its narrow NET_ADMIN/NET_RAW pair, no host PID
+  # visibility, and no host-proc mount. Clusters that refuse a host /proc
+  # hostPath or those init capabilities cannot use this default unchanged.
+  #
+  # The preflight is also the pod's own node-identity boundary: it resolves this
+  # node's Node.metadata.uid with one bounded read-only `get` (bound to the node
+  # name the downward API supplies) and republishes it immediately before the
+  # steady-state container starts, so the identity that container reads was
+  # proven by its OWN pod rather than inherited from whatever the node-agent last
+  # left on the shared registry path. When the preflight is enabled the chart owns
+  # FERRUM_K8S_NODE_NAME from spec.nodeName; ambient.env.FERRUM_K8S_NODE_NAME
+  # fails rendering. Supply FERRUM_K8S_NODE_UID instead to skip the API lookup;
+  # that path also withholds the projected ServiceAccount token from the
+  # privileged init container. The ambient pod sets
+  # automountServiceAccountToken: false and always projects a short-lived
+  # kube-api-access volume for the steady-state proxy so in-cluster Kubernetes
+  # controller, discovery, and TLS/source identity keep working.
+  #
+  # Disabling it does NOT relax the runtime boundary: a node with no durable
+  # record and no attestation stays fail-closed as `migration_required`. Use it
+  # only on clusters that will not grant the read-only host /proc mount or the
+  # init stage's SYS_ADMIN/SYS_PTRACE capabilities, together with the documented
+  # per-node operator exemption marker in docs/mesh.md.
+  # Understand the trade-off first: with the preflight off, nothing in the
+  # ambient pod republishes the node identity, so a node whose Kubernetes Node
+  # object was deleted and recreated on the SAME boot depends on the replacement
+  # node-agent retracting the previous object's publication. Clear
+  # `.udp-node-cleanup-proof-v1.json` from the registry directory when you turn
+  # this off, and drive adoption through the explicit cleanup/finalize pair or a
+  # freshly written per-node exemption.
+  udpNodePreflight:
+    enabled: true
+  # Kubernetes Secrets the Ambient proxy may read for `k8s://<namespace>/<name>`
+  # TLS sources, as `{namespace, name}` entries. Empty by default: the Ambient
+  # ServiceAccount then has no Secret access at all. Each listed Secret gets a
+  # namespaced Role restricted by `resourceNames` with get/list/watch (the
+  # reload watcher lists and watches the one named Secret). Never list the
+  # control-plane credential Secrets here; the Ambient token is present on every
+  # node.
+  tlsSecretRefs: []
+  spire:
+    # Mount a SPIRE Agent Workload API socket and configure mesh mode to fetch
+    # its runtime X.509-SVID from SPIRE. Requires workloadSpiffeId; NodeWaypoint
+    # profiles must include $(FERRUM_K8S_NODE_NAME) so each node has a distinct
+    # waypoint identity.
+    enabled: false
+    socketHostPath: /run/spire/sockets
+    socketMountPath: /run/spire/sockets
+    socketFileName: agent.sock
+    workloadSpiffeId: ""
+    productionMode: true
+  env:
+    FERRUM_MODE: mesh
+    FERRUM_MESH_TOPOLOGY: ambient
+    FERRUM_MESH_HBONE_LISTEN_ADDR: 0.0.0.0:15008
+  # Free-form extra pod volumes / container mounts, same shape as
+  # controlPlane.extraVolumes. Needed when a NodeWaypoint terminates frontend
+  # DTLS on a materialized UDP/DTLS service listener
+  # (FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true): the DTLS cert/key
+  # referenced by FERRUM_DTLS_CERT_PATH / FERRUM_DTLS_KEY_PATH must be mounted
+  # into the ambient container, or every `dtls` listener stays deferred with
+  # FrontendDtlsDeferred.
+  extraVolumes: []
+  extraVolumeMounts: []
+  # Admin-backed probes (health --live / health). Every enabled computed probe
+  # must have a handler: `admin.httpPort: 0` fails render unless that probe is
+  # overridden or disabled. NodeWaypoint still requires a non-zero admin port
+  # for the DaemonSet readiness contract. Timing keeps ambient/node-waypoint
+  # boot (slice + SPIRE) inside the startup window.
+  probes:
+    startup:
+      enabled: true
+      failureThreshold: 36
+      periodSeconds: 5
+      override: {}
+    liveness:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      override: {}
+    readiness:
+      enabled: true
+      initialDelaySeconds: 2
+      periodSeconds: 5
+      failureThreshold: 3
+      override: {}
+  admin:
+    bindAddress: "127.0.0.1"
+    httpPort: 9000
+    allowInsecureHttp: false
+    allowedCidrs: ""
+    # Admin HTTPS port. Default 0 keeps existing HTTP-only installs unchanged
+    # (the binary default is 9443, so the chart must pin 0 until TLS is opted
+    # in). Set a nonzero port together with admin.tls below for HTTPS-only
+    # (httpPort=0) or dual-listener operation. A metrics bearer scrape is only
+    # ever attached to this HTTPS listener, never to httpPort.
+    httpsPort: 0
+    # Optional admin TLS Secret mount. Uses the shared FERRUM_ADMIN_TLS_*
+    # contract, the same shape nodeAgent.admin.tls uses. When enabled with a
+    # secretName the chart mounts cert/key (and optional client CA / CRL)
+    # read-only and sets the matching PATH env vars. Incomplete or invalid
+    # combinations fail at helm render; do not store PEM material in values.
+    tls:
+      enabled: false
+      secretName: ""
+      mountPath: /etc/ferrum/tls/admin
+      certKey: tls.crt
+      keyKey: tls.key
+      clientCaKey: ""
+      crlKey: ""
+  shutdownDrainSeconds: 30
+  shutdownPreStopSeconds: 30
+  shutdownPreDrainSeconds: 0
+  terminationGracePeriodSeconds: 110
+  # Restricted-compatible where the datapath allows it. hostNetwork and the
+  # NET_ADMIN/NET_RAW (plus in-netns SYS_ADMIN/SYS_PTRACE) caps stay; drop ALL
+  # first so the rendered add list is the complete privilege surface.
+  podSecurityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  # Unlike the Deployment workloads this is NOT rendered verbatim: ambient
+  # assembles its container SecurityContext field by field, so the schema admits
+  # only the four keys below and rejects anything else rather than accepting a
+  # supported-looking key the template never reads. runAsUser/runAsGroup are
+  # decided by the capture mode. `allowPrivilegeEscalation` defaults to false so
+  # the steady-state proxy satisfies Restricted (Kubernetes otherwise defaults
+  # the omitted field permissively); an explicit true is an operator override,
+  # not a preflight-only surface. `capabilities.drop` must stay ["ALL"] (omit the
+  # key for that default; an explicit empty list is rejected rather than
+  # rewritten). `capabilities.add` MERGES on top of the datapath minimum
+  # (NET_ADMIN, NET_RAW, plus BPF/PERFMON for NodeWaypoint and SYS_ADMIN/
+  # SYS_PTRACE for in-netns capture) and can never remove one. `ALL` and
+  # `CAP_ALL` are rejected in add: they would re-grant the complete Linux
+  # capability set after drop ALL. Capability names must match
+  # `^(CAP_)?[A-Z][A-Z0-9_]*$` and are rendered unquoted.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+      # add: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 512Mi
+  # Node-critical: losing this DaemonSet takes the datapath down for every
+  # pod on the node. Set to "" to omit.
+  priorityClassName: system-node-critical
+
+eastWest:
+  enabled: false
+  # Defaults to 2 so a node drain cannot take cross-cluster east-west traffic
+  # to zero replicas. Set to 1 only as an explicit non-HA lab choice (PDB skipped).
+  replicas: 2
+  listenPort: 15443
+  env:
+    FERRUM_MODE: mesh
+    FERRUM_MESH_TOPOLOGY: east_west_gateway
+  # Drain-aware admin health exec (issue #4266). tcpSocket on tls-passthru is
+  # not drain-aware: /health returns 503 as soon as termination begins while
+  # /live stays 200. Admin stays loopback by default so the SNI Service does
+  # not publish unauthenticated admin.
+  admin:
+    bindAddress: "127.0.0.1"
+    httpPort: 9000
+    allowInsecureHttp: false
+    allowedCidrs: ""
+    # Admin HTTPS port. Default 0 keeps existing HTTP-only installs unchanged
+    # (the binary default is 9443, so the chart must pin 0 until TLS is opted
+    # in). Set a nonzero port together with admin.tls below for HTTPS-only
+    # (httpPort=0) or dual-listener operation. A metrics bearer scrape is only
+    # ever attached to this HTTPS listener, never to httpPort.
+    httpsPort: 0
+    # Optional admin TLS Secret mount. Uses the shared FERRUM_ADMIN_TLS_*
+    # contract, the same shape nodeAgent.admin.tls uses. When enabled with a
+    # secretName the chart mounts cert/key (and optional client CA / CRL)
+    # read-only and sets the matching PATH env vars. Incomplete or invalid
+    # combinations fail at helm render; do not store PEM material in values.
+    tls:
+      enabled: false
+      secretName: ""
+      mountPath: /etc/ferrum/tls/admin
+      certKey: tls.crt
+      keyKey: tls.key
+      clientCaKey: ""
+      crlKey: ""
+  probes:
+    startup:
+      enabled: true
+      failureThreshold: 36
+      periodSeconds: 5
+      override: {}
+    liveness:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      override: {}
+    readiness:
+      enabled: true
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      failureThreshold: 3
+      override: {}
+  shutdownDrainSeconds: 30
+  shutdownPreStopSeconds: 30
+  shutdownPreDrainSeconds: 0
+  terminationGracePeriodSeconds: 110
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  resources:
+    requests:
+      cpu: 250m
+      memory: 64Mi
+    limits:
+      cpu: "2"
+      memory: 256Mi
+  priorityClassName: ""
+
+observability:
+  # Master switch for the observability subtree. Default `false` so a fresh
+  # install does not assume the cluster runs Prometheus / a Grafana sidecar.
+  # Flip to `true` to render dashboards, alerts, metrics env, and optional
+  # Prometheus Operator ServiceMonitor/PodMonitor CRDs. Alerts and monitors
+  # fail render without a scrape credential (bearer token or allowedCidrs).
+  # Enabling observability does NOT change admin.bindAddress.
+  enabled: false
+  metrics:
+    # Comma-separated CIDRs/IPs allowed to scrape `/metrics` without a
+    # credential (FERRUM_METRICS_ALLOWED_CIDRS). Bare IPv6, no brackets.
+    allowedCidrs: ""
+    bearerToken:
+      # value: "change-me-to-a-long-random-metrics-token"
+      existingSecret:
+        name: ""
+        key: metrics-bearer-token
+      valueFrom: {}
+    serviceMonitor:
+      # Deployments (control plane, CA, east-west). Requires a non-loopback
+      # admin bind on each enabled Deployment plus a metrics Service.
+      enabled: true
+      interval: 30s
+      scrapeTimeout: 10s
+      labels: {}
+      annotations: {}
+      tlsConfig: {}
+    podMonitor:
+      # Host-network DaemonSets (ambient, node-agent). Requires a non-loopback
+      # admin bind; Prometheus scrapes the node IP.
+      enabled: true
+      interval: 30s
+      scrapeTimeout: 10s
+      labels: {}
+      annotations: {}
+      tlsConfig: {}
+  dashboards:
+    # When `observability.enabled` is `true`, render a `ConfigMap` that
+    # contains the five bundled Grafana dashboards
+    # (gateway-overview, mesh-overview, certificate-posture, egress-scope,
+    # policy-deny). The ConfigMap carries the `grafana_dashboard: "1"` label
+    # that the Grafana sidecar (`kiwigrid/k8s-sidecar`) and the Grafana
+    # Operator both pick up automatically.
+    enabled: true
+    # Sidecar label key/value override — only needed if your Grafana install
+    # uses a custom label (e.g. `grafana_dashboard_my-org`). The default is
+    # the upstream Grafana sidecar convention.
+    # sidecarLabel: grafana_dashboard
+    # sidecarLabelValue: "1"
+    # Extra labels and annotations stamped on the dashboard ConfigMap.
+    # Useful for `grafana.com/folder`-style annotations or routing labels.
+    # labels: {}
+    # annotations: {}
+    # Override the generated ConfigMap name. Default is
+    # `ferrum-mesh-dashboards`; uncomment to scope it under a release- or
+    # operator-specific name.
+    # configMapName: ferrum-mesh-dashboards
+  alerts:
+    enabled: true
+    certExpiringSeconds: 604800
+    # Critical alert when an SVID has less than this long until expiry.
+    # Default 600s (10m) is comfortably below the half-life rotation point for
+    # SPIRE's default 1h workload SVID TTL.
+    svidExpiringCriticalSeconds: 600
+    cpStaleConfigSeconds: 300
+    policyDenyRatePerSecond: 1
+    mtlsHandshakeFailureRatePerSecond: 0
+    injectorFailureRatePerSecond: 0
+    # Warn when a federated trust bundle has not been refreshed in this many
+    # seconds. Default 600s = 2 * FERRUM_MESH_FEDERATION_POLL_INTERVAL_SECONDS
+    # (which defaults to 300s).
+    federationBundleStaleSeconds: 600
+
+nodeAgent:
+  enabled: false
+  # SIGTERM-to-SIGKILL floor only, and 30 is the Kubernetes default, so this is
+  # behaviour-preserving. There is deliberately no nodeAgent.shutdownDrainSeconds
+  # and no node-agent preStop: node_agent mode never reads
+  # FERRUM_SHUTDOWN_DRAIN_SECONDS, and the DaemonSet sits behind no Service, so a
+  # preStop sleep would delay node drains for no endpoint-propagation benefit.
+  terminationGracePeriodSeconds: 30
+  env: {}
+  # Empty repository/tag inherit the top-level image repository/tag. When
+  # captureMode=ebpf, the template automatically appends "-ebpf" to the
+  # resolved tag unless it is already present, selecting the real capture image
+  # instead of the default mock/no-op image. The node-agent always uses the
+  # DISTROLESS "-ebpf" variant; only the ambient proxy's UDP lifecycle and
+  # NodeWaypoint UDP/DTLS Service-path steering select the tools-capable
+  # "-ebpf-tools" superset (see ambient-daemonset.yaml).
+  image:
+    repository: ""
+    tag: ""
+  captureMode: ebpf
+  proxyMode: local_pod
+  proxyUid: 1337
+  # Comma-separated host source IPs trusted by the NodeWaypoint direct-inbound
+  # guard. These addresses serve two roles: (1) the inbound HBONE relay dials
+  # backend pods from a node-local source, so the source-bound guard admits the
+  # relay's marked traffic only from a trusted node source IP; and (2) they may
+  # reach Kubernetes HTTP/TCP/gRPC probe ports (discovered from the enrolled pod
+  # spec) without the relay mark. REQUIRED when proxyMode=node_waypoint: the
+  # relay source IP is CNI-specific and cannot be auto-detected (for example the
+  # node's pod-CIDR / CNI bridge gateway IP, which may differ from status.hostIP),
+  # so the node-agent fails closed (capture unavailable) when this is empty rather
+  # than silently dropping all inbound to enrolled pods. Leave empty only for
+  # non-NodeWaypoint proxy modes.
+  trustedKubeletProbeSourceIps: ""
+  # Node capture interfaces that carry the NodeWaypoint inbound tc INGRESS
+  # redirect (ferrum_tc_ingress_redirect, issue #3287). Comma-separated, e.g.
+  # "eth0" — typically the node uplink, since off-node traffic to a pod is only
+  # visible on a tc ingress hook before routing forwards it.
+  #
+  # Empty (the default) disables the redirect entirely: the capture config
+  # publishes a zero redirect mark, the kernel program returns every packet
+  # untouched, and inbound behavior is exactly as before. Set it to give
+  # enrolled workloads a fully eBPF-owned inbound capture path instead of
+  # node-global iptables REDIRECT semantics.
+  #
+  # The node-agent does not infer this value. It proves at startup from a
+  # bounded projected Node cache, then uses a fixed host-revalidation interval
+  # to require that this exact set equals the complete set selected by remote
+  # PodCIDR/InternalIP routes for every observed capture-capable family.
+  # Complete evidence contributes regardless of remote Ready health; incomplete
+  # non-Ready joining/rebooting/draining Nodes are ignored, while incomplete
+  # Ready=True evidence stays fail-closed. Single-node/no-remote-evidence and
+  # alternate policy-routing topologies are unsupported; leave this empty when
+  # there is no off-node path. Wrong, extra, incomplete, ambiguous, loopback,
+  # down, unsupported, or drifted sets disarm redirect and keep readiness false;
+  # capture is never widened.
+  #
+  # NodeWaypoint proxy mode only (a startup error in local_pod mode), and it
+  # requires ambient.enabled=true with ambient.env.FERRUM_MESH_TOPOLOGY=node_waypoint:
+  # the redirect fails closed, so without a capture listener on the node it would
+  # drop in-scope inbound traffic. The chart renders this value into BOTH the
+  # node-agent and the ambient DaemonSet, because the mesh proxy reads the same
+  # variable to decide whether to emit its TRANSPARENT INBOUND CAPTURE listener.
+  #
+  # That capture listener binds FERRUM_MESH_INBOUND_LISTEN_ADDR (default
+  # 0.0.0.0:15006) with IP_TRANSPARENT, and is deliberately NOT the HBONE
+  # listener: HBONE terminates authenticated HTTP/2 CONNECT over mesh mTLS,
+  # while captured traffic is ordinary application bytes. Captured plaintext is
+  # admitted only where the live PeerAuthentication posture for the recovered
+  # app port allows it — STRICT still requires verified mesh transport. If you
+  # override ambient.env.FERRUM_MESH_INBOUND_LISTEN_ADDR the chart renders the
+  # same value into the node-agent so the two agree; the address must be a
+  # wildcard with a non-zero port or the node-agent refuses to start.
+  #
+  # Requires the published eBPF runtime (ordinary images omit `ip`) and
+  # NET_ADMIN, which the existing tc attachments already need.
+  # Redirection is scoped per packet to an enrolled, opted-in pod address on one
+  # of its declared containerPorts, so unenrolled traffic is never captured.
+  ingressRedirectIfaces: ""
+  # Shared host-path directory for the per-pod (uid -> cgroup) registry the
+  # node-agent publishes. Consumed by (a) the ambient NodeWaypoint proxy to open
+  # per-pod in-netns TCP capture listeners (proxyMode=node_waypoint), and (b) the
+  # Ambient per-pod-netns UDP lifecycle (#2013): the enabled producer and the
+  # disabled stale-rule cleanup manager both consume it. For Ambient with an
+  # eBPF node-agent, the chart mounts this dir into both DaemonSets and grants
+  # the ambient proxy the setns/NET_ADMIN capabilities plus the tools-capable
+  # "<tag>-ebpf-tools" image (shell + iproute2 + iptables) needed to install or
+  # remove in-netns UDP TPROXY rules. The distroless "<tag>-ebpf" image cannot
+  # run those generated `sh -c` scripts at all, so the proxy refuses to start on
+  # it when UDP capture is enabled.
+  podRegistryDir: /run/ferrum/node-waypoint-pods
+  cgroupRoot: /sys/fs/cgroup
+  # Host bpffs mount (hostPath) shared by the node-agent and the ambient
+  # NodeWaypoint proxy. Inside both containers it is always mounted at
+  # /sys/fs/bpf, because Ferrum's pinned maps live at fixed
+  # /sys/fs/bpf/ferrum/* paths that the node-agent writes and the proxy reads.
+  # Override this only when the node mounts bpffs somewhere other than
+  # /sys/fs/bpf.
+  bpfFsPath: /sys/fs/bpf
+  admin:
+    # Enables the read-only node-agent admin listener for /health and /metrics.
+    # The default bind is loopback-only; the DaemonSet readiness probe execs the
+    # built-in health command inside the container, so it can still reach this
+    # listener without exposing unauthenticated metrics on the cluster network.
+    enabled: true
+    bindAddress: 127.0.0.1
+    # Non-conflicting with the ambient mesh admin listener's binary default
+    # (9000) when both DaemonSets run on the host network.
+    port: 19090
+    # Admin HTTPS port. Default 0 keeps existing HTTP-only installs unchanged
+    # (the binary default is 9443, so the chart must pin 0 until TLS is opted
+    # in). Set a nonzero port together with admin.tls below for HTTPS-only
+    # (port=0) or dual-listener operation.
+    httpsPort: 0
+    # Optional admin TLS Secret mount. Uses the shared FERRUM_ADMIN_TLS_*
+    # contract — no node-agent-only TLS variables. When enabled with a
+    # secretName, the chart mounts cert/key (and optional client CA / CRL)
+    # read-only and sets the matching PATH env vars. Incomplete or invalid
+    # combinations fail at helm render; do not store PEM material in values.
+    tls:
+      enabled: false
+      secretName: ""
+      mountPath: /etc/ferrum/tls/admin
+      certKey: tls.crt
+      keyKey: tls.key
+      # Optional mTLS client CA key within the same Secret. When set with
+      # port=0 (HTTPS-only), computed exec probes cannot present a client
+      # cert — override or disable every enabled probe independently, or keep
+      # a plaintext loopback port. Simple Prometheus annotations also cannot
+      # present a client cert (see metricsScrape).
+      clientCaKey: ""
+      # Optional PEM CRL key within the same Secret (FERRUM_TLS_CRL_FILE_PATH).
+      crlKey: ""
+    # Optional Prometheus scrape annotations. Simple prometheus.io annotations
+    # cannot present a client certificate: when TLS requires mTLS
+    # (tls.clientCaKey) and a plaintext admin.port is still enabled, annotations
+    # advertise that HTTP listener. HTTPS-only + mTLS rejects metricsScrape
+    # (use an external scrape config/sidecar). HTTPS without client auth still
+    # prefers the HTTPS port/scheme.
+    metricsScrape:
+      enabled: false
+      path: /metrics
+  # Admin-backed probes. When admin is disabled or both HTTP and HTTPS ports
+  # are 0 (or HTTPS is selected without TLS), computed probes are omitted
+  # (preserve the historical no-readiness behavior) unless an override
+  # handler is supplied. Liveness uses --live so capture degradation does not
+  # restart-loop the agent. HTTPS-only probes dial with --tls --tls-no-verify.
+  # HTTPS-only mTLS requires every enabled probe to be disabled or given an
+  # explicit per-probe override (startup/liveness/readiness are classified
+  # independently — overriding only liveness does not cover startup).
+  probes:
+    startup:
+      enabled: true
+      failureThreshold: 36
+      periodSeconds: 5
+      override: {}
+    liveness:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      override: {}
+    readiness:
+      enabled: true
+      initialDelaySeconds: 2
+      periodSeconds: 5
+      override: {}
+  # Default to fail because the published Ferrum image is distroless and does
+  # not include /bin/sh, iptables, or ip6tables. Set to `iptables` only when
+  # running a custom node-agent image that provides those binaries.
+  fallbackMode: fail
+  capture:
+    includeCidrs: "0.0.0.0/0"
+    excludeCidrs: ""
+    excludePorts: "15001,15006,15008,15020"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  # Node-critical: capture unavailable on a node takes opted-in pods with it.
+  # Set to "" to omit.
+  priorityClassName: system-node-critical
+  # Security posture. See docs/node_agent_security.md for the full reference,
+  # including the kernel APIs each capability grants and why every mount /
+  # host-access flag is required. Default values harden the DaemonSet without
+  # breaking older kernels; every knob is reversible so operators can roll
+  # back individually if their environment needs it.
+  security:
+    # Enforce read-only root filesystem and provision a scratch tmpfs at
+    # /tmp. Set to false only if a downstream image needs to write to its
+    # own image FS.
+    readOnlyRootFilesystem: true
+    # Block setuid-binary privilege escalation inside the container. The
+    # agent does not exec setuid binaries.
+    allowPrivilegeEscalation: false
+    # Add CAP_PERFMON to the container's capability set. Required on
+    # kernel >= 5.8 to read BPF program info / BTF. On kernel < 5.8 the
+    # kernel does not recognise PERFMON and silently ignores it in the
+    # capability set (the cap-set entry is still rendered by the chart
+    # so admission controllers see the requested posture). Set to false
+    # only if an admission webhook rejects PERFMON in your environment.
+    addCapPerfmon: true
+    # Drop CAP_SYS_ADMIN from the node agent in every proxy mode. Set false
+    # only on kernels < 5.8, where BPF still needs SYS_ADMIN. NodeWaypoint no
+    # longer adds it: veth resolution reads host route tables and host sysfs
+    # and never setns()s into a pod network namespace.
+    dropCapSysAdmin: true
+    # Pod-wide seccomp profile. RuntimeDefault is the containerd default
+    # and permits every syscall the agent needs (bpf, setsockopt, sh -c
+    # iptables fallback, etc.). Override with type: Localhost and
+    # localhostProfile: <path> to load a custom tightened profile (see
+    # docs/node_agent_security.md for a template). The whole map is
+    # passed through verbatim, so any other fields the Kubernetes API
+    # supports for SeccompProfile (e.g. future fields) also work.
+    seccompProfile:
+      type: RuntimeDefault
+      # localhostProfile: profiles/ferrum-node-agent.json
+
+  # CNI plugin install (optional). Disabled by default so an upgrade does
+  # not change behaviour. When enabled, the DaemonSet runs an init container
+  # that executes `ferrum-cni install`: copy the binary into /opt/cni/bin/,
+  # read the existing primary CNI config, and write a generated chained
+  # conflist into /etc/cni/net.d/. ADD fetches pod metadata immediately;
+  # the kube-rs watcher remains the reconciliation source of truth.
+  # See docs/node_agent.md "CNI plugin install".
+  cni:
+    enabled: false
+    # Primary CNI to chain behind. The installer finds an existing config
+    # whose plugin list contains this `type` (calico, cilium-cni, bridge,
+    # flannel, etc.), preserves that config, and appends Ferrum as a
+    # meta-plugin that does NOT allocate IPs or interfaces.
+    chainedWith: calico
+    # Path on the host where the CNI plugin binary is dropped. Standard
+    # kubelet location; rarely needs overriding.
+    hostBinDir: /opt/cni/bin
+    # Path on the host where the CNI conflist is written. Standard
+    # kubelet location; rarely needs overriding.
+    hostConfDir: /etc/cni/net.d
+    # Filename for the generated conflist. The numeric prefix should sort
+    # before the cluster runtime's selected primary config file so kubelet
+    # selects this generated chain; inside the file, the primary plugin still
+    # runs before ferrum-cni.
+    confFileName: "00-ferrum.conflist"
+    # Directory on the host that holds the UDS the node-agent listens on
+    # and the CNI binary connects to. Must be writable by the node-agent
+    # container (which runs as root in this DaemonSet).
+    hostSocketDir: /var/run/ferrum
+    # Filename of the UDS inside `hostSocketDir`. The chart wires both
+    # `FERRUM_NODE_AGENT_CNI_SOCKET_PATH` and the per-conflist
+    # `ferrum.socketPath` field from this value so the two halves cannot
+    # drift.
+    socketFileName: node-agent-cni.sock
+    # Automatic rollback for an install that never reaches a usable node-agent.
+    #
+    # Once the chained conflist is written, EVERY pod ADD on the node
+    # traverses ferrum-cni and an unanswered ADD fails closed. The rollback
+    # watcher runs as a native sidecar (an init container with
+    # `restartPolicy: Always`, Kubernetes 1.29+) alongside the node-agent,
+    # polls the CNI STATUS verb, and removes THIS pod's own generation of the
+    # artifacts if readiness is never reached — then exits non-zero so the
+    # failure stays visible. Readiness reached even once means the artifacts
+    # are retained for the lifetime of the pod. Ownership + generation
+    # markers, not elapsed time alone, decide what may be removed, so a slow
+    # start that is overtaken by a newer install never deletes the newer
+    # artifacts.
+    #
+    # Set `enabled: false` on clusters older than 1.29 (no native sidecars)
+    # or where you would rather leave a broken install in place and recover
+    # by hand — see docs/node_agent.md "Recovering a node".
+    rollback:
+      enabled: true
+      # Budget for the node-agent to answer CNI STATUS. Keep this comfortably
+      # above worst-case node-agent start (image pull, bpffs mount, initial
+      # pod relist) so a healthy slow start is never rolled back.
+      readyTimeoutSeconds: 300
+      # Budget for this pod's own installer to publish its chained conflist.
+      # The readiness budget above starts only once that file is observed on
+      # disk carrying this generation's ownership marker, so the watcher can
+      # never delete state an installer is still publishing. Exceeding this
+      # budget means no chain was ever installed by this pod — nothing to roll
+      # back — and the watcher exits non-zero saying exactly that.
+      publishTimeoutSeconds: 300
+      pollIntervalSeconds: 5
+    # Cleanup on `helm uninstall`.
+    #
+    # Renders a `pre-delete` hook DaemonSet (one pod per node, so a
+    # multi-node cluster is fully cleaned, unlike a single-pod Job) that runs
+    # `ferrum-cni uninstall` before any release resource — including the
+    # node-agent and its socket — is deleted. Each pod becomes Ready only
+    # after cleanup on ITS node succeeded.
+    #
+    # A later-weighted wait Job blocks until every one of those pods is Ready,
+    # because Helm's hook wait only watches Job and Pod kinds — a hook
+    # DaemonSet alone would be fire-and-forget. So a node that cannot be
+    # cleaned fails the uninstall visibly instead of silently stranding a
+    # chained conflist that points at a dead socket. Once every node has
+    # reported success the Job deletes the cleanup DaemonSet itself and waits
+    # until the API server no longer serves it. Its Role grants exactly `get`
+    # and `delete` on that one DaemonSet by name (plus `get` on its status);
+    # the cleanup pods themselves get no token at all.
+    #
+    # The cleanup ServiceAccounts, Role and RoleBinding are ordinary release
+    # resources, not hook resources, and the cleanup DaemonSet carries no
+    # `hook-succeeded` deletion policy: on Helm 3.19+ / v4 a hook failure also
+    # deletes the earlier hooks that carry that policy, so a failed wait would
+    # otherwise take the identity, the RBAC and the evidence with it. As
+    # written, a failed uninstall leaves the DaemonSet, its logs and its
+    # identity in place, and re-running `helm uninstall` retries cleanly.
+    #
+    # Cleanup is scoped by the ownership marker written at install time and
+    # is a no-op for artifacts owned by a different release. It runs on
+    # uninstall ONLY: `helm upgrade` and `helm rollback` do not fire
+    # pre-delete hooks, so a routine rolling replacement never removes CNI
+    # state that is still required.
+    uninstall:
+      enabled: true
+      # Shared end-to-end budget for every node's cleanup pod to finish and
+      # for the wait Job to delete the cleanup DaemonSet afterward. Must fit
+      # inside `helm uninstall --timeout` (default 5m) or Helm gives up first
+      # and you lose the specific "N of M nodes" diagnostic.
+      timeoutSeconds: 240
+      # Extra tolerations for the cleanup DaemonSet. The hook already
+      # tolerates every taint by default so cleanup reaches nodes the
+      # node-agent could run on; this is here for clusters that need
+      # additional scheduling hints.
+      tolerations:
+        - operator: Exists
+      # Resource requests/limits for the short-lived cleanup pod.
+      resources: {}

@@ -1,0 +1,22 @@
+image:
+  repository: registry.example.com/ferrum/nexus
+  digest: sha256:d13f41e698ea555b6c48e4f92862d04977e8a14aebddb2f6dd58c7b59407ee36
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+  namespace: ferrum
+publicUrl: https://portal.example.com
+trustedProxies: "1"
+database:
+  driver: postgres
+  existingSecret: ferrum-nexus-db
+existingSecret: ferrum-nexus-credentials
+smtp: {host: smtp.example.com, user: portal, from: "Portal <portal@example.com>", passwordSecret: {name: ferrum-nexus-smtp}}
+networkPolicy:
+  enabled: true
+  allowedNamespaceSelectors:
+    - matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+httpRoute:
+  enabled: true
+  parentRefs: [{name: public, namespace: gateway-system}]
+  hostnames: [portal.example.com]

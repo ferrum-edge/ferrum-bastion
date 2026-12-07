@@ -1,0 +1,14 @@
+# EVALUATION ONLY in-cluster PostgreSQL (render contract 3.3a). Refused in protected
+# environments: reference a managed database instead.
+image:
+  repository: docker.io/library/postgres
+  digest: "sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+existingSecret: ferrum-postgres-credentials
+databases: [ferrum]
+persistence:
+  enabled: true
+  size: 2Gi
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: staging
+  bastion.ferrumedge.com/ownership: managed

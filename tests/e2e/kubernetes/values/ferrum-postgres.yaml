@@ -1,0 +1,5 @@
+# kind e2e overrides, layered on kubernetes/helm/values-profiles/api-management/ferrum-postgres.yaml.
+persistence:
+  size: 1Gi
+commonLabels:
+  bastion.ferrumedge.com/environment: e2e

@@ -1,0 +1,21 @@
+# Baseline: deny all INGRESS to every pod in the namespace. Each chart then declares exactly the
+# ingress it needs (networkPolicy.enabled=true in every Bastion values profile):
+#   ferrum-gateway (upstream)  proxy ports from anywhere; admin 9443 / CP gRPC only from the
+#                              selectors in networkPolicy.allowed*Selectors
+#   ferrum-foundry             entry port only from your ingress/identity proxy selectors
+#   ferrum-nexus               8787 only from your ingress selectors
+#   bastion-postgres           5432 only from ferrum-edge / ferrum-cp / ferrum-nexus pods
+# Egress is not restricted (the products need DNS, the Edge admin port, databases, SMTP, OIDC
+# issuers and model providers); see networkpolicy-egress-example.yaml for a starting point.
+# NetworkPolicy needs a CNI that enforces it (kind's kindnet does since kind v0.24).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: ferrum
+  labels:
+    bastion.ferrumedge.com/ownership: managed
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress

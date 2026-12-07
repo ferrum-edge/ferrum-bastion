@@ -1,0 +1,20 @@
+*************************************************************************************
+*  bastion-postgres is for EVALUATION ONLY.                                          *
+*  Single instance, no replication, no backups, no TLS, superuser credentials shared *
+*  by every client. Never use it for production data: reference a managed database. *
+*************************************************************************************
+
+Release {{ .Release.Name }} in {{ .Release.Namespace }}
+Image:     {{ include "bastion-postgres.imageRef" (dict "image" .Values.image "path" "image") }}
+Service:   {{ include "bastion-postgres.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+Databases: {{ join ", " .Values.databases }} (created on first start only)
+Password:  Secret {{ .Values.existingSecret }}, key postgres-password (user postgres)
+
+Connection URL shape for the ferrum-edge-db / ferrum-nexus-db Secrets (key `url`):
+  postgres://postgres:<url-encoded password>@{{ include "bastion-postgres.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/<database>?sslmode=disable
+
+{{- if .Values.persistence.enabled }}
+Data PVC data-{{ include "bastion-postgres.fullname" . }}-0 survives `helm uninstall`; delete it to drop the data.
+{{- else }}
+persistence.enabled=false: all data is lost when the pod restarts.
+{{- end }}

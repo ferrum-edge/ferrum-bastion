@@ -1,0 +1,242 @@
+{{- include "ferrum-nexus.validate" . -}}
+{{- $httpPort := include "ferrum-nexus.httpPort" . | int -}}
+{{- $caMount := "/etc/ferrum/ca" -}}
+{{- $sqlite := eq .Values.database.driver "sqlite" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ferrum-nexus.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-nexus.labels" (dict "root" .) | nindent 4 }}
+spec:
+  # Fixed: exactly one active Nexus writer (ferrum-nexus docs/operations.md:2834-2845). Recreate
+  # stops the old pod before the new one starts, so two writers never overlap.
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ferrum-nexus.selectorLabels" (dict "root" .) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ferrum-nexus.podLabels" (dict "root" .) | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "ferrum-nexus.serviceAccountName" . }}
+      # Nexus never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: nexus
+          image: {{ include "ferrum-nexus.imageRef" (dict "image" .Values.image "path" "image") | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $httpPort }}
+              protocol: TCP
+          # Every variable below is read by ferrum-nexus v1.0.0 server/src/config/index.ts.
+          env:
+            - name: NODE_ENV
+              value: production
+            # index.ts:645-646 (the image sets the same values).
+            - name: NEXUS_HOST
+              value: 0.0.0.0
+            - name: NEXUS_PORT
+              value: {{ $httpPort | quote }}
+            # index.ts:647,823-839 - public origin (email links, SSO redirect base).
+            - name: NEXUS_PUBLIC_URL
+              value: {{ .Values.publicUrl | quote }}
+            {{- if .Values.trustedProxies }}
+            # index.ts:649,1098-1136 - reverse proxies whose X-Forwarded-* headers are trusted.
+            - name: NEXUS_TRUSTED_PROXIES
+              value: {{ .Values.trustedProxies | quote }}
+            {{- end }}
+            # index.ts:639-641 - master key (>= 32 chars). Losing it makes encrypted settings unreadable.
+            - name: NEXUS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: secret-key
+            # index.ts:725-727 - must equal Edge FERRUM_ADMIN_JWT_SECRET.
+            - name: FERRUM_ADMIN_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: admin-jwt-secret
+            # index.ts:643,949-955 - founding super_admin token (stable across restarts).
+            - name: NEXUS_BOOTSTRAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: bootstrap-token
+            # index.ts:708-719
+            - name: NEXUS_DB_DRIVER
+              value: {{ .Values.database.driver | quote }}
+            {{- if $sqlite }}
+            # index.ts:721 - on the /app/data volume.
+            - name: NEXUS_SQLITE_PATH
+              value: /app/data/nexus.sqlite
+            {{- else }}
+            # index.ts:720,984-986 - connection URL (contains the password; Secret only).
+            - name: NEXUS_DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: url
+            {{- end }}
+            # index.ts:724,795-816 - Edge admin API.
+            - name: FERRUM_ADMIN_URL
+              value: {{ .Values.edge.adminUrl | quote }}
+            {{- if .Values.edge.allowInsecureHttp }}
+            # index.ts:736
+            - name: FERRUM_ADMIN_ALLOW_INSECURE_HTTP
+              value: "true"
+            {{- end }}
+            {{- if .Values.edge.caSecret.name }}
+            # index.ts:735 - PEM CA for the Edge admin certificate (unreadable file fails startup).
+            - name: FERRUM_ADMIN_CA_FILE
+              value: {{ printf "%s/%s" $caMount .Values.edge.caSecret.key | quote }}
+            {{- end }}
+            # index.ts:733 - must equal the serving Edge FERRUM_NAMESPACE.
+            - name: FERRUM_NAMESPACE
+              value: {{ .Values.edge.namespace | quote }}
+            {{- if .Values.edge.jwtAudience }}
+            # index.ts:730
+            - name: FERRUM_ADMIN_JWT_AUDIENCE
+              value: {{ .Values.edge.jwtAudience | quote }}
+            {{- end }}
+            {{- if .Values.edge.gatewayPublicUrl }}
+            # index.ts:734 - public origin of the Edge proxy listener (invoke_url).
+            - name: FERRUM_GATEWAY_PUBLIC_URL
+              value: {{ .Values.edge.gatewayPublicUrl | quote }}
+            {{- end }}
+            {{- if .Values.smtp.host }}
+            # index.ts:752-761 - SMTP (stored admin settings override these at runtime).
+            - name: NEXUS_SMTP_HOST
+              value: {{ .Values.smtp.host | quote }}
+            - name: NEXUS_SMTP_PORT
+              value: {{ .Values.smtp.port | quote }}
+            - name: NEXUS_SMTP_SECURE
+              value: {{ .Values.smtp.secure | quote }}
+            {{- if .Values.smtp.user }}
+            - name: NEXUS_SMTP_USER
+              value: {{ .Values.smtp.user | quote }}
+            {{- end }}
+            {{- if .Values.smtp.from }}
+            - name: NEXUS_EMAIL_FROM
+              value: {{ .Values.smtp.from | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.smtp.passwordSecret.name }}
+            - name: NEXUS_SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.smtp.passwordSecret.name }}
+                  key: {{ .Values.smtp.passwordSecret.key }}
+            {{- end }}
+            {{- if .Values.allowPrivateUpstreams }}
+            # index.ts:703 - permit private upstreams (Edge alone decides reachability).
+            - name: NEXUS_ALLOW_PRIVATE_UPSTREAMS
+              value: "true"
+            {{- end }}
+            {{- if .Values.logLevel }}
+            # index.ts:653-665
+            - name: NEXUS_LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # /api/health: 200 for ok/degraded (gateway down only degrades), 503 only when the
+          # database probe fails (server/src/routes/health.ts:341). Liveness is a TCP check so a
+          # database outage removes the pod from endpoints without restart-looping it.
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+            timeoutSeconds: 8
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: 8
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.edge.caSecret.name }}
+            - name: edge-admin-ca
+              mountPath: {{ $caMount }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if and $sqlite .Values.persistence.enabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "ferrum-nexus.dataClaimName" . }}
+        {{- else }}
+        # Not persisted: non-SQLite drivers keep no state here; SQLite without persistence
+        # loses the portal database with the pod (evaluation only).
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.edge.caSecret.name }}
+        # Only the CA key is projected; the Secret's private key (if any) never enters the pod.
+        - name: edge-admin-ca
+          secret:
+            secretName: {{ .Values.edge.caSecret.name }}
+            defaultMode: 292
+            items:
+              - key: {{ .Values.edge.caSecret.key }}
+                path: {{ .Values.edge.caSecret.key }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

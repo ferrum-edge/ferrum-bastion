@@ -1,0 +1,97 @@
+# Profile: enterprise - release ferrum-edge. Database mode against a REFERENCED managed
+# PostgreSQL (Secret ferrum-edge-db, key url, e.g. ...?sslmode=verify-full), 3 replicas spread
+# across zones, admin TLS + JWT audience, Prometheus Operator monitoring.
+mode: database
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 3
+ferrumNamespace: ferrum
+# Admin API over TLS only, reachable in-cluster through the admin Service
+# <release>-ferrum-gateway-admin:9443. The computed probes switch to
+# `ferrum-edge health --tls --tls-no-verify` (verified in the kind e2e; see kubernetes/README.md).
+ports:
+  adminHttp: 0
+admin:
+  bindAddress: 0.0.0.0
+  service:
+    enabled: true
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+tls:
+  admin:
+    enabled: true
+    secretName: ferrum-edge-admin-tls
+database:
+  type: postgres
+  existingSecret:
+    name: ferrum-edge-db
+    urlKey: url
+env:
+  FERRUM_LOG_LEVEL: warn
+  FERRUM_ADMIN_JWT_AUDIENCE: ferrum-admin
+  FERRUM_BACKEND_ALLOW_IPS: public
+extraEnv:
+  - name: FERRUM_BASIC_AUTH_HMAC_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: ferrum-edge-credentials
+        key: basic-auth-hmac-secret
+resources:
+  requests: {cpu: "1", memory: 256Mi}
+  limits: {cpu: "4", memory: 1Gi}
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: ferrum-gateway
+        app.kubernetes.io/instance: ferrum-edge
+service:
+  type: LoadBalancer
+metrics:
+  enabled: true
+  bearerToken:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: metrics-bearer-token
+  serviceMonitor:
+    enabled: true
+    labels: {release: prometheus}
+    # Bearer scrapes use admin HTTPS and must verify the certificate.
+    tlsConfig:
+      ca:
+        secret:
+          name: ferrum-edge-admin-tls
+          key: ca.crt
+      serverName: ferrum-edge-ferrum-gateway-admin.ferrum.svc
+  alerts:
+    enabled: true
+networkPolicy:
+  enabled: true
+  # Admin (9443): Foundry and Nexus in this namespace, Prometheus in `monitoring`.
+  # Selectors are paired (namespace x pod), as in the upstream chart.
+  allowedNamespaceSelectors:
+    - matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [ferrum, monitoring]
+  allowedPodSelectors:
+    - matchExpressions:
+        - key: app.kubernetes.io/instance
+          operator: In
+          values: [ferrum-foundry, ferrum-nexus]
+    - matchLabels:
+        app.kubernetes.io/name: prometheus
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: production
+  bastion.ferrumedge.com/ownership: managed

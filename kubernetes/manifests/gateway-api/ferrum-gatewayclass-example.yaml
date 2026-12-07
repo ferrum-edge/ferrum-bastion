@@ -1,0 +1,59 @@
+# EXPERIMENTAL - NOT QUALIFIED BY BASTION (no e2e evidence; see kubernetes/README.md).
+#
+# Gateway API objects served by Ferrum itself. Facts (ferrum-edge v1.0.1, a2974b9):
+#   - The ferrum-gateway chart (kubernetes/helm/vendor/ferrum-gateway) has NO Gateway API, Ingress or
+#     RBAC templates, and its database/file/cp modes do not watch Gateway API.
+#   - Gateway API control lives in the ferrum-mesh control plane (kubernetes/helm/vendor/ferrum-mesh,
+#     controlPlane.enabled=true, controlPlane.rbac.gatewayApi=true). It renders GatewayClass `ferrum`
+#     with the fixed controllerName `ferrum.io/gateway-controller` (gatewayClass.create) and
+#     translates Gateways/Routes into configuration for Ferrum data planes
+#     (ferrum-mesh README "Gateway API CRDs (required)").
+#   - The cluster needs the EXPERIMENTAL Gateway API channel at v1.5.1, applied server-side before
+#     installing ferrum-mesh; never mix it with standard-install.yaml:
+#       kubectl apply --server-side=true -f \
+#         https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/experimental-install.yaml
+#
+# Bastion's bundles do not install ferrum-mesh. If you only need Foundry or Nexus behind an existing
+# Gateway (any implementation), use the bridge charts' `httpRoute` values instead of this file.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: ferrum-public
+  namespace: ferrum
+  labels:
+    bastion.ferrumedge.com/ownership: managed
+spec:
+  gatewayClassName: ferrum
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.example.com"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: example-com-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ferrum-foundry
+  namespace: ferrum
+  labels:
+    bastion.ferrumedge.com/ownership: managed
+spec:
+  parentRefs:
+    - name: ferrum-public
+      sectionName: https
+  hostnames: ["foundry.example.com"]
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /}
+      backendRefs:
+        # The Service in front of oauth2-proxy (or Foundry itself with an external identity proxy).
+        - name: ferrum-foundry
+          port: 80

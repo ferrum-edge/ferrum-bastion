@@ -1,0 +1,33 @@
+# EXAMPLE ONLY (not applied by Bastion): restrict Foundry egress to DNS and the Edge admin port.
+# Adapt per product before use; a wrong egress policy breaks readiness (Foundry's readiness probe
+# calls the Edge admin API).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ferrum-foundry-egress
+  namespace: ferrum
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ferrum-foundry
+      app.kubernetes.io/instance: ferrum-foundry
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ferrum-gateway
+              app.kubernetes.io/instance: ferrum-edge
+      ports:
+        - {protocol: TCP, port: 9443}

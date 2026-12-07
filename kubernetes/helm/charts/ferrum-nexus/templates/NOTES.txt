@@ -1,0 +1,30 @@
+Ferrum Nexus {{ .Chart.AppVersion }} (Bastion bridge chart {{ .Chart.Version }}) - release {{ .Release.Name }} in {{ .Release.Namespace }}
+
+Image:       {{ include "ferrum-nexus.imageRef" (dict "image" .Values.image "path" "image") }}
+Database:    {{ .Values.database.driver }}{{ if eq .Values.database.driver "sqlite" }} ({{ if .Values.persistence.enabled }}PVC {{ include "ferrum-nexus.dataClaimName" . }}, kept on uninstall{{ else }}NOT PERSISTED - evaluation only{{ end }}){{ end }}
+Edge admin:  {{ .Values.edge.adminUrl }} (namespace {{ .Values.edge.namespace }})
+Public URL:  {{ .Values.publicUrl }}
+Service:     {{ include "ferrum-nexus.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+Exactly one Nexus instance runs (replicas 1, strategy Recreate): upstream supports a single
+active writer only.
+
+Health:
+  /api/health       200 = ok/degraded, 503 only when the database is unreachable
+  /api/health/edge  gateway reachability (status ok|degraded|not_ready|down)
+
+Bootstrap: until the founding super_admin registers (POST /api/auth/register with the
+bootstrap-token from Secret {{ .Values.existingSecret }}), keep the portal off public networks.
+Default registration is open - review the registration policy after bootstrap.
+
+UPGRADES: Nexus migrations require EVERY instance stopped. Do not rely on `helm upgrade` alone
+for a release that adds migrations: back up Nexus + Edge together, scale this Deployment to 0,
+run `node server/dist/db/migrate-cli.js` from the NEW image, then upgrade. See the chart README.
+{{- if and .Values.networkPolicy.enabled (not (or .Values.networkPolicy.allowedNamespaceSelectors .Values.networkPolicy.allowedPodSelectors)) }}
+
+NOTE: networkPolicy.enabled=true with no allowed selectors is fail-closed: nothing in the
+cluster can reach port 8787 until you set networkPolicy.allowedNamespaceSelectors /
+allowedPodSelectors (for example your ingress controller's namespace).
+{{- end }}
+
+This is a Ferrum Bastion bridge chart (ADR-0007), maintained until Ferrum Nexus ships its own.

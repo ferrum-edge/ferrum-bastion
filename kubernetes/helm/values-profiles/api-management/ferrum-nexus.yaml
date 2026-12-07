@@ -1,0 +1,31 @@
+# Profile: api-management - release ferrum-nexus. PostgreSQL (database nexus).
+# Nexus publishes no image. Build it from the tagged commit (scripts/build-nexus-image.sh
+# --commit 40e21d0fc16af459f0edb4b773d891421b61129a --push <your registry>/ferrum-nexus) and put
+# YOUR registry repository and the printed digest here.
+image:
+  repository: registry.example.com/ferrum/ferrum-nexus
+  digest: ""   # REQUIRED: sha256:<digest printed by build-nexus-image.sh --push>
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+  namespace: ferrum
+  gatewayPublicUrl: https://api.example.com
+publicUrl: https://portal.example.com
+trustedProxies: "1"
+database:
+  driver: postgres
+  existingSecret: ferrum-nexus-db   # key: url
+existingSecret: ferrum-nexus-credentials
+networkPolicy:
+  enabled: true
+  allowedNamespaceSelectors:
+    - matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [portal.example.com]
+  tls: [{secretName: portal-tls, hosts: [portal.example.com]}]
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: staging
+  bastion.ferrumedge.com/ownership: managed

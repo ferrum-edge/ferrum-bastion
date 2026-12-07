@@ -1,0 +1,23 @@
+# Profile: local - release ferrum-foundry (optional), chart kubernetes/helm/charts/ferrum-foundry.
+# Static token auth is DEVELOPMENT ONLY (single replica, explicitly allowed).
+image:
+  repository: docker.io/ferrumedge/ferrum-foundry
+  digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+replicaCount: 1
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443   # replace "ferrum" with your namespace
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+  jwtNamespaces: "*"
+auth:
+  mode: static
+  allowInsecureStatic: true
+  existingSecret: ferrum-foundry-credentials   # keys: jwt-secret, bff-auth-token
+networkPolicy:
+  enabled: true
+  # Reach it with `kubectl port-forward` (not subject to NetworkPolicy) or allow your client here.
+  allowedNamespaceSelectors: []
+  allowedPodSelectors: []
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: dev
+  bastion.ferrumedge.com/ownership: managed

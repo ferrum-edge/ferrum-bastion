@@ -1,0 +1,41 @@
+Ferrum mesh chart "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+UDPResponseAmplificationPolicy CRD schema marker: v1alpha1-1
+  kubectl get crd udpresponseamplificationpolicies.gateway.ferrum.io \
+    -o jsonpath='{.metadata.annotations.gateway\.ferrum\.io/crd-schema-version}'
+{{- $crdOwner := "" -}}
+{{- $liveCrd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "udpresponseamplificationpolicies.gateway.ferrum.io" -}}
+{{- if and $liveCrd $liveCrd.metadata -}}
+{{- $crdOwner = index ($liveCrd.metadata.annotations | default dict) "meta.helm.sh/release-name" | default "" -}}
+{{- end -}}
+{{- if and $crdOwner (ne $crdOwner .Release.Name) }}
+
+NOTE: UDPResponseAmplificationPolicy is owned by Helm release "{{ $crdOwner }}",
+so THIS release manages no CRD and will not update its schema on upgrade.
+That is fine when one release intentionally owns the cluster-scoped CRD — keep
+that release upgraded, and check the schema marker above. To make the split
+explicit here instead, set crds.install=false and crds.skipInstallAcknowledged=true.
+{{- end }}
+{{- if not .Values.crds.install }}
+
+WARNING: crds.install=false — helm upgrade will NOT update
+UDPResponseAmplificationPolicy. If the live annotation is not v1alpha1-1, render
+the CRD and apply it (the template file itself is not plain YAML):
+  helm template {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} \
+    --show-only templates/crds-udpresponseamplificationpolicy.yaml \
+    --set crds.install=true | kubectl apply --server-side -f -
+{{- end }}
+
+{{- if .Values.injector.enabled }}
+{{- $cm := .Values.injector.certManager | default dict }}
+{{- $injectFrom := index $cm "injectCaFrom" | default "" | toString | trim }}
+
+Injector webhook is enabled (failurePolicy={{ .Values.injector.failurePolicy }}).
+{{- if $injectFrom }}
+  cert-manager.io/inject-ca-from={{ $injectFrom }}
+{{- else }}
+  clientConfig.caBundle is set from injector.caBundle
+{{- end }}
+{{- end }}
+
+Docs: docs/kubernetes_deployment.md and docs/upgrade_guide.md

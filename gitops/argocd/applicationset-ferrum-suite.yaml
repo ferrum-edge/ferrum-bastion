@@ -1,0 +1,95 @@
+# Argo CD ApplicationSet: one Application per Bastion-rendered release and environment, plus one
+# for the plain manifests (Namespace, NetworkPolicies, ExternalSecrets).
+#
+# Ownership boundary: identical to application-ferrum-edge.yaml. Argo CD syncs the rendered
+# application releases; GitForgeOps owns gateway resources; never let Argo CD and another deployer
+# (deploy.sh, ferrum-bastion deploy, Flux, plain helm) manage the same release.
+#
+# Ordering: Argo CD does not order separate Applications by default. Foundry and Nexus stay
+# NotReady (readiness checks the Edge admin API) until Edge is up and then converge on their own.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: ferrum-suite
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - matrix:
+        generators:
+          - list:
+              elements:
+                - {environment: staging, revision: main}
+                - {environment: prod, revision: main}
+          - list:
+              elements:
+                - {release: ferrum-edge, chart: helm/vendor/ferrum-gateway}
+                - {release: ferrum-foundry, chart: helm/charts/ferrum-foundry}
+                - {release: ferrum-nexus, chart: helm/charts/ferrum-nexus}
+  template:
+    metadata:
+      name: '{{.release}}-{{.environment}}'
+      labels:
+        bastion.ferrumedge.com/stack: acme
+        bastion.ferrumedge.com/environment: '{{.environment}}'
+    spec:
+      project: ferrum
+      source:
+        repoURL: https://git.example.com/platform/ferrum-deploy.git
+        targetRevision: '{{.revision}}'
+        path: 'rendered/acme/{{.environment}}/kubernetes/{{.chart}}'
+        helm:
+          releaseName: '{{.release}}'
+          valueFiles:
+            - '../../../values/{{.release}}.yaml'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: ferrum
+      syncPolicy:
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+  # Automated sync only outside production. Production Applications are synced manually so that a
+  # merge never rolls out to a protected environment without an operator choosing when.
+  templatePatch: |
+    {{- if ne .environment "prod" }}
+    spec:
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+    {{- end }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: ferrum-manifests
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - list:
+        elements:
+          - {environment: staging}
+          - {environment: prod}
+  template:
+    metadata:
+      name: 'ferrum-manifests-{{.environment}}'
+    spec:
+      project: ferrum
+      source:
+        repoURL: https://git.example.com/platform/ferrum-deploy.git
+        targetRevision: main
+        path: 'rendered/acme/{{.environment}}/kubernetes/manifests'
+        directory:
+          recurse: true
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: ferrum
+      syncPolicy:
+        automated:
+          # Never prune the Namespace or retained Secrets automatically.
+          prune: false
+          selfHeal: true

@@ -1,0 +1,13 @@
+# kind e2e overrides, layered on kubernetes/helm/values-profiles/api-management/ferrum-foundry.yaml.
+# There is no OIDC provider in the kind cluster, so oauth2-proxy is disabled. The e2e client pod
+# plays the identity proxy: it sends the trusted-proxy proof read from the same Secret.
+oauth2Proxy:
+  enabled: false
+ingress:
+  enabled: false
+networkPolicy:
+  allowedNamespaceSelectors: []
+  allowedPodSelectors:
+    - matchLabels: {app.kubernetes.io/name: bastion-e2e-client}
+commonLabels:
+  bastion.ferrumedge.com/environment: e2e

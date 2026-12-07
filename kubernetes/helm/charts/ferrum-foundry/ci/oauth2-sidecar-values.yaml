@@ -1,0 +1,25 @@
+image:
+  repository: docker.io/ferrumedge/ferrum-foundry
+  digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+  jwtAudience: ferrum-admin
+auth:
+  existingSecret: ferrum-foundry-credentials
+oauth2Proxy:
+  enabled: true
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    digest: sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+  existingSecret: ferrum-foundry-oauth2-proxy
+  issuerUrl: https://idp.example.com/
+  redirectUrl: https://foundry.example.com/oauth2/callback
+  emailDomains: [example.com]
+  allowedGroups: [ferrum-operators]
+  role: operator
+  namespaces: ferrum
+httpRoute:
+  enabled: true
+  parentRefs: [{name: public, namespace: gateway-system, sectionName: https}]
+  hostnames: [foundry.example.com]

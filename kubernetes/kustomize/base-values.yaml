@@ -1,0 +1,43 @@
+# Values used to render kustomize/base/ferrum-gateway.yaml from the vendored, unmodified
+# ferrum-gateway chart (kubernetes/helm/vendor/ferrum-gateway). Edit this file, then run
+# kubernetes/kustomize/regenerate-base.sh. Same shape as the api-management profile:
+# database mode, admin API over TLS only on 9443, 2 replicas, NetworkPolicy on.
+mode: database
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 2
+ferrumNamespace: ferrum
+ports:
+  adminHttp: 0
+admin:
+  bindAddress: 0.0.0.0
+  service:
+    enabled: true
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+tls:
+  admin:
+    enabled: true
+    secretName: ferrum-edge-admin-tls
+database:
+  type: postgres
+  existingSecret:
+    name: ferrum-edge-db
+    urlKey: url
+env:
+  FERRUM_LOG_LEVEL: warn
+resources:
+  requests: {cpu: 250m, memory: 64Mi}
+  limits: {cpu: "2", memory: 256Mi}
+networkPolicy:
+  enabled: true
+  allowedPodSelectors:
+    - matchExpressions:
+        - key: app.kubernetes.io/instance
+          operator: In
+          values: [ferrum-foundry, ferrum-nexus]

@@ -1,0 +1,26 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy -}}
+{{- $nsSel := $np.allowedNamespaceSelectors | default list -}}
+{{- $podSel := $np.allowedPodSelectors | default list -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "bastion-postgres.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bastion-postgres.labels" (dict "root" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "bastion-postgres.selectorLabels" (dict "root" .) | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if or (gt (len $nsSel) 0) (gt (len $podSel) 0) }}
+    - from:
+        {{- include "bastion-postgres.npPeers" (dict "ns" $nsSel "pods" $podSel) | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- end }}
+{{- end }}

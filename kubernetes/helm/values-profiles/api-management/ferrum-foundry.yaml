@@ -1,0 +1,35 @@
+# Profile: api-management - release ferrum-foundry. Trusted-proxy auth behind oauth2-proxy.
+image:
+  repository: docker.io/ferrumedge/ferrum-foundry
+  digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+replicaCount: 2
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443   # replace "ferrum" with your namespace
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+auth:
+  mode: trusted-proxy
+  existingSecret: ferrum-foundry-credentials   # keys: jwt-secret, trusted-proxy-secret
+oauth2Proxy:
+  enabled: true
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    digest: sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+  existingSecret: ferrum-foundry-oauth2-proxy   # keys: client-id, client-secret, cookie-secret
+  issuerUrl: https://idp.example.com/
+  redirectUrl: https://foundry.example.com/oauth2/callback
+  emailDomains: [example.com]
+  allowedGroups: [ferrum-admins]
+  role: admin
+networkPolicy:
+  enabled: true
+  allowedNamespaceSelectors:
+    - matchLabels: {kubernetes.io/metadata.name: ingress-nginx}   # your ingress controller
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [foundry.example.com]
+  tls: [{secretName: foundry-tls, hosts: [foundry.example.com]}]
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: staging
+  bastion.ferrumedge.com/ownership: managed

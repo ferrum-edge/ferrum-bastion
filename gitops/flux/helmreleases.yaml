@@ -1,0 +1,102 @@
+# Flux HelmReleases for the Bastion-rendered application releases, built from the charts and
+# values committed in YOUR deployment repo.
+#
+# Ownership boundary (ADR-0005):
+#   - Flux owns the SYNC of these releases once you hand them to it. Do not also run deploy.sh,
+#     `ferrum-bastion deploy`, Argo CD or plain helm against the same release name.
+#   - GitForgeOps (or you) owns gateway RESOURCES (proxies, consumers, upstreams, plugin configs);
+#     Flux must never manage them.
+#   - Secrets are not in Git: Bastion CLI or ExternalSecrets create the fixed Secret names first.
+#
+# valuesFiles are paths inside the GitRepository. Flux does NOT include the chart's own values.yaml
+# unless it is listed, so it is listed first; the Bastion values file overrides it.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: ferrum-edge
+  namespace: ferrum
+spec:
+  releaseName: ferrum-edge          # fixed by the render contract
+  interval: 10m
+  timeout: 10m
+  chart:
+    spec:
+      chart: ./rendered/acme/prod/kubernetes/helm/vendor/ferrum-gateway
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: ferrum-deploy
+        namespace: flux-system
+      valuesFiles:
+        - ./rendered/acme/prod/kubernetes/helm/vendor/ferrum-gateway/values.yaml
+        - ./rendered/acme/prod/kubernetes/values/ferrum-edge.yaml
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  driftDetection:
+    mode: enabled
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: ferrum-foundry
+  namespace: ferrum
+spec:
+  releaseName: ferrum-foundry
+  dependsOn:
+    - name: ferrum-edge
+  interval: 10m
+  timeout: 10m
+  chart:
+    spec:
+      chart: ./rendered/acme/prod/kubernetes/helm/charts/ferrum-foundry
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: ferrum-deploy
+        namespace: flux-system
+      valuesFiles:
+        - ./rendered/acme/prod/kubernetes/helm/charts/ferrum-foundry/values.yaml
+        - ./rendered/acme/prod/kubernetes/values/ferrum-foundry.yaml
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  driftDetection:
+    mode: enabled
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: ferrum-nexus
+  namespace: ferrum
+spec:
+  releaseName: ferrum-nexus
+  dependsOn:
+    - name: ferrum-edge
+  interval: 10m
+  timeout: 10m
+  chart:
+    spec:
+      chart: ./rendered/acme/prod/kubernetes/helm/charts/ferrum-nexus
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: ferrum-deploy
+        namespace: flux-system
+      valuesFiles:
+        - ./rendered/acme/prod/kubernetes/helm/charts/ferrum-nexus/values.yaml
+        - ./rendered/acme/prod/kubernetes/values/ferrum-nexus.yaml
+  install:
+    remediation:
+      retries: 3
+  # Nexus runs one replica with the Recreate strategy; schema migrations need every instance
+  # stopped and `node server/dist/db/migrate-cli.js` run once (see the ferrum-nexus chart README).
+  # Do not let automatic retries mask a failed upgrade: no upgrade remediation here.
+  driftDetection:
+    mode: enabled
