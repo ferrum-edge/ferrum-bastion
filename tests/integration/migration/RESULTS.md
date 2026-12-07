@@ -45,7 +45,9 @@ the first step; run start journaled): **exit 0, 41 PASS, `failures: 0`**, 32 s. 
 checks, scoped renders, resume render digest): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run
 2026-12-07T09:26Z with the release build of commit `5a525a3` (legacy app render preservation on
 provision, infra render preservation on deploy, `serde_json` 1.0.157): **exit 0, 41 PASS,
-`failures: 0`**, 33 s.
+`failures: 0`**, 33 s. Re-run 2026-12-07T10:07Z with the release build of commit `6aaf581` (round-7
+destroy, legacy upgrade, Ansible zero-host guard, OpenTofu/Helm env and CI promotion history
+fixes): **exit 0, 41 PASS, `failures: 0`**, 33 s.
 
 ## Cases
 
