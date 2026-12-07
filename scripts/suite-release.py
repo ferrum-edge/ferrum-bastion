@@ -54,6 +54,9 @@ except ImportError:  # pragma: no cover - exercised only on hosts without PyYAML
     print("suite-release: PyYAML is required (pip install pyyaml)", file=sys.stderr)
     sys.exit(2)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vendored_tree  # noqa: E402 - scripts/vendored_tree.py, beside this file
+
 ROOT = Path(__file__).resolve().parent.parent
 PIN_SITES = "scripts/pin-sites.yaml"
 API_VERSION = "bastion.ferrumedge.com/v1alpha1"
@@ -66,7 +69,8 @@ USER_AGENT = "ferrum-bastion-suite-release"
 PRODUCT_ORDER = ["contracts", "edge", "alloy", "foundry", "nexus", "gitforgeops", "anvil", "migration"]
 # Keys whose values are declarations or facts about other things: never rewritten by the
 # version substitution that turns the previous entry into the new one.
-NO_SUBSTITUTE = {"version", "contracts", "requires", "edge", "platforms", "user", "base", "declaredIn"}
+# vendoredPath is chosen by tree identity below, never by renaming the previous path.
+NO_SUBSTITUTE = {"version", "contracts", "requires", "edge", "platforms", "user", "base", "declaredIn", "vendoredPath"}
 
 
 class Failure(Exception):
@@ -223,6 +227,9 @@ class Catalog:
 
     def entry(self, pid: str, version: str) -> dict | None:
         return next((v for v in self.versions(pid) if str(v.get("version")) == str(version)), None)
+
+    def entry_by_tag(self, pid: str, tag: str) -> dict | None:
+        return next((v for v in self.versions(pid) if str(v.get("tag")) == tag), None)
 
     def newest(self, pid: str) -> dict:
         versions = self.versions(pid)
@@ -475,25 +482,12 @@ def derive(cat: Catalog, up: Upstream, pid: str, version: str) -> Derivation:
 
     for chart in entry.get("charts") or []:
         src = chart.get("source") or {}
-        old_ref = next(((c.get("source") or {}).get("ref") for c in template.get("charts") or [] if c.get("name") == chart["name"]), None)
         src["ref"] = tag
         meta = yaml.safe_load(up.file(repo, tag, f"{src['path']}/Chart.yaml") or "null")
         if not isinstance(meta, dict):
             raise Failure(f"{repo}@{tag} has no {src['path']}/Chart.yaml")
         chart["version"], chart["appVersion"] = str(meta.get("version")), str(meta.get("appVersion"))
-        same = bool(old_ref) and up.tree_sha(repo, str(old_ref), src["path"]) == up.tree_sha(repo, tag, src["path"])
-        if existing or same:
-            d.resolved.append(f"chart {chart['name']} {chart['version']}: unchanged since {old_ref or tag}, keeps {chart.get('vendoredPath')}")
-        else:
-            dest = f"kubernetes/helm/vendor/{chart['name']}-{tag}"
-            chart["vendoredPath"] = dest
-            if not (cat.root / dest / "UPSTREAM.md").is_file():
-                d.actions.append(
-                    f"chart {chart['name']} changed upstream: vendor it first with "
-                    f"scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout at {tag}> --tag {tag} "
-                    f"--commit {entry.get('commit')} --chart {chart['name']} --dest {dest}"
-                )
-            d.resolved.append(f"chart {chart['name']} {chart['version']} vendored at {dest}")
+        chart["vendoredPath"] = vendored_chart(cat, up, pid, tag, str(entry.get("commit")), chart, template, d)
 
     build = entry.get("build")
     if build:
@@ -502,6 +496,43 @@ def derive(cat: Catalog, up: Upstream, pid: str, version: str) -> Derivation:
         d.verify.append("migrations: read the upgrade notes between the two releases")
     declarations(cat, up, pid, tag, d)
     return d
+
+
+def vendored_chart(cat: Catalog, up: Upstream, pid: str, tag: str, commit: str, chart: dict, template: dict, d: Derivation) -> str:
+    """The vendored copy of `chart` at `tag`: a directory whose bytes are the upstream tree at
+    the tag (same git tree id) and whose UPSTREAM.md names the release it was copied from.
+    The previous version's copy is kept when the chart did not change; a changed chart goes
+    beside it, and until it is vendored the derivation lists the command that does it."""
+    repo, path = cat.repo(pid), str((chart.get("source") or {}).get("path"))
+    want = up.tree_sha(repo, tag, path)
+    if not want:
+        raise Failure(f"cannot resolve the tree of {path} at {repo}@{tag}")
+    previous = next((c.get("vendoredPath") for c in template.get("charts") or [] if c.get("name") == chart["name"]), None)
+    dest = f"kubernetes/helm/vendor/{chart['name']}-{tag}"
+    for candidate in dict.fromkeys(filter(None, (previous, dest))):
+        local = cat.root / candidate
+        if not local.is_dir() or vendored_tree.tree_sha(local) != want:
+            continue
+        record = vendored_tree.upstream_record(local)
+        if record.get("path") != path:
+            raise Failure(f"{candidate}/UPSTREAM.md records path {record.get('path')!r}, expected {path}")
+        source = cat.entry_by_tag(pid, record.get("tag", "")) if candidate == previous else None
+        if candidate == dest and (record.get("tag"), record.get("commit")) != (tag, commit):
+            raise Failure(f"{dest}/UPSTREAM.md records {record.get('tag')} {record.get('commit')}, expected {tag} {commit}: vendor it again")
+        if candidate == previous and (source is None or str(source.get("commit")) != record.get("commit")):
+            raise Failure(f"{candidate}/UPSTREAM.md records {record.get('tag')} {record.get('commit')}, which no catalog version matches")
+        how = "unchanged upstream, keeps" if candidate == previous else "vendored at"
+        d.resolved.append(f"chart {chart['name']} {chart['version']}: tree {want} {how} {candidate}")
+        return candidate
+    if (cat.root / dest).exists():
+        raise Failure(f"{dest} is not the upstream tree of {path} at {tag} ({want}): vendor it again")
+    d.actions.append(
+        f"chart {chart['name']} changed upstream: vendor it first with "
+        f"scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout at {tag}> --tag {tag} "
+        f"--commit {commit} --chart {chart['name']} --dest {dest}"
+    )
+    d.resolved.append(f"chart {chart['name']} {chart['version']}: tree {want}, to be vendored at {dest}")
+    return dest
 
 
 # --------------------------------------------------------------------------------------------
@@ -598,6 +629,9 @@ def suite_facts(cat: Catalog, suite: dict) -> dict[str, str]:
         facts[f"{pid}.tag"] = str(e["tag"])
         facts[f"{pid}.commit"] = str(e["commit"])
         facts[f"{pid}.commit7"] = str(e["commit"])[:7]
+        for chart in e.get("charts") or []:
+            if chart.get("vendoredPath"):
+                facts[f"{pid}.chart.{chart['name']}"] = str(chart["vendoredPath"])
     if "nexus.version" in facts:
         facts["nexus.localImageTag"] = f"{facts['nexus.version']}-{facts['nexus.commit7']}"
     return facts
@@ -605,8 +639,10 @@ def suite_facts(cat: Catalog, suite: dict) -> dict[str, str]:
 
 def hash_moves(cat: Catalog, suite: dict) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str]]:
     """Old -> current replacements for values unique enough to rewrite anywhere: image digests
-    (and the image tag written before them), release checksums and asset names, and vendored
-    chart paths."""
+    (and the image tag written before them), release checksums and asset names. Vendored chart
+    paths are not: the same path also names the chart inside a rendered tree, which never moves
+    (`rendered/<stack>/<env>/kubernetes/helm/vendor/ferrum-gateway`). pin-sites.yaml lists the
+    places that name the repository's copy."""
     digests: dict[str, str] = {}
     tags: dict[str, tuple[str, str]] = {}
     other: dict[str, str] = {}
@@ -637,10 +673,6 @@ def hash_moves(cat: Catalog, suite: dict) -> tuple[dict[str, str], dict[str, tup
                 if isinstance(a, dict) and isinstance(b, dict):
                     move(a.get("sha256"), b.get("sha256"))
                     move(a.get("asset"), b.get("asset"))
-            for c in e.get("charts") or []:
-                new = next((x for x in cur.get("charts") or [] if x.get("name") == c.get("name")), None)
-                if new:
-                    move(c.get("vendoredPath"), new.get("vendoredPath"))
     return digests, tags, other
 
 
@@ -711,7 +743,7 @@ def sync(root: Path, check: bool) -> list[Finding]:
             new_text = regex.sub(fix_short, new_text)
         for regex, new in other_res:
             def fix_other(m: re.Match, new=new) -> str:
-                note(m, m.group(0), new, "checksum, asset or chart path of a version the current suite does not pin")
+                note(m, m.group(0), new, "checksum or asset of a version the current suite does not pin")
                 return new
 
             new_text = regex.sub(fix_other, new_text)

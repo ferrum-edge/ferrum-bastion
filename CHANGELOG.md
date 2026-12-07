@@ -40,14 +40,18 @@ All notable changes to this project are documented here. The format follows
   releases: commits, image digests across both mirrors and every platform, checksums from the
   releases' checksum files, chart versions, and each product's compatibility declarations; fails
   closed), `new` (a `candidate` suite with evidence), `promote`, `sync` (moves every pin listed in
-  `scripts/pin-sites.yaml`, plus old digests, checksums, asset names and vendored chart paths) and
+  `scripts/pin-sites.yaml`, including vendored chart paths, plus old digests, checksums and asset
+  names) and
   `review` (Bastion lines citing upstream files changed between two tags). Unit tests against a fake
   upstream run in `make test-unit`.
 - Guides: [upgrading a stack](docs/guides/upgrading.md) and
   [making a suite release](docs/guides/new-suite-release.md); the README's current-suite table is
   generated from the catalog.
 - `scripts/vendor-upstream-charts.sh --chart --dest --commit`: vendor a changed chart beside the one
-  an older suite still uses.
+  an older suite still uses. `suite-release.py` records a vendored chart only when its git tree
+  equals the upstream tree at the tag and its `UPSTREAM.md` names that release.
+  `verify-catalog.py` ties every `UPSTREAM.md` to the catalog (and, with `--online`, every tree
+  to upstream), and refuses an `upgradeFrom` that is not an older suite.
 
 ### Changed
 

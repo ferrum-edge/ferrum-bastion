@@ -27,8 +27,8 @@ The CLI also assumed a single suite:
   - Older suites stay, so stacks that locked them keep rendering exactly what they locked.
   - A `candidate` suite is never current. A stack can still name it explicitly to test it in a
     non-production environment.
-- **`upgradeFrom` defines the upgrade paths.** A suite's `upgradeFrom` lists the suites a stack
-  may move from in place.
+- **`upgradeFrom` defines the upgrade paths.** A suite's `upgradeFrom` lists the older suites a
+  stack may move from in place; `verify-catalog.py` refuses a suite that is not older.
   - `ferrum-bastion lock` refuses any other change of `spec.suite` and leaves the lock untouched,
     with exit 3:
     - BST-2004: no supported path;
@@ -44,13 +44,18 @@ The CLI also assumed a single suite:
   - A chart that changed upstream is vendored beside the old one as
     `kubernetes/helm/vendor/<chart>-<tag>`, with
     `scripts/vendor-upstream-charts.sh --chart --dest --commit`.
+  - `suite-release.py` records a path only when the directory's git tree equals the upstream tree
+    at the tag and its `UPSTREAM.md` names the release the copy came from. A copy of another
+    release is refused.
+  - `verify-catalog.py` ties each `UPSTREAM.md` to the catalog version that first recorded the
+    path. Online, it compares the directory's tree with the upstream tree at every version's tag.
   - Each suite renders its own chart byte-for-byte (ADR-0007).
 - **`scripts/suite-release.py` turns published releases into catalog entries.**
   - What it resolves:
     - tag commits;
     - image digests: both registry mirrors must agree, and every platform is checked;
     - release asset checksums, from the release's own checksum files;
-    - chart versions and chart tree changes;
+    - chart versions and chart git trees;
     - each product's machine-readable compatibility declarations.
   - It fails closed: a value it cannot resolve stops it, with nothing guessed. Facts upstream
     publishes only in prose are carried from the previous version and listed under "verify by
@@ -61,8 +66,9 @@ The CLI also assumed a single suite:
     each pairing. It refuses a suite whose members do not declare each other.
   - `promote` makes a candidate stable, which makes it the current suite.
 - **Pins and records.** A pin is a value that must equal the current suite. `scripts/pin-sites.yaml`
-  lists the pin sites with a rule each. Image digests, checksums, asset names and vendored chart
-  paths are unique enough to move without a rule.
+  lists the pin sites with a rule each. Image digests, checksums and asset names are unique enough to
+  move without a rule. Vendored chart paths have rules: the same path also names the chart inside a
+  rendered tree, where render always writes it, and that path never moves.
   - `sync` rewrites the pins.
   - `sync --check` runs in `make catalog` (CI), so a pin left on an older suite fails the build.
   - A rule that matches nothing also fails, so a moved pin site cannot silently stop

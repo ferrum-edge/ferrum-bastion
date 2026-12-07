@@ -10,7 +10,10 @@ examples/ that need no network access:
   * every "requires" pin (edge version, edge image digest, alloy, contracts) of a product
     version agrees with the other products' catalog entries;
   * every suite release names existing product versions that satisfy each other's
-    requirements;
+    requirements, and upgrades only from earlier suites;
+  * every vendored chart a product version names is the copy UPSTREAM.md says was taken from
+    a catalog version of that product: same repository, path, tag and commit, and a Chart.yaml
+    with the catalog's chart version and appVersion;
   * third-party images are pinned by digest;
   * profiles reference known products and targets;
   * provider statuses use the qualification vocabulary;
@@ -18,8 +21,9 @@ examples/ that need no network access:
     installed).
 
 Online (--online): re-resolve every catalog image digest from its registries with
-`docker buildx imagetools inspect` and every pinned release asset checksum from the
-product's GitHub release (`<asset>.sha256` siblings or SHA256SUMS). Online mode reads
+`docker buildx imagetools inspect`, every pinned release asset checksum from the
+product's GitHub release (`<asset>.sha256` siblings or SHA256SUMS), and the git tree of every
+vendored chart at its version's tag, which the vendored bytes must equal. Online mode reads
 public registries and GitHub; it never authenticates and never writes anything.
 
 Exit status: 0 when every check passes, 1 when any check fails, 2 on usage errors.
@@ -43,12 +47,17 @@ except ImportError:  # pragma: no cover - exercised only on hosts without PyYAML
     print("verify-catalog: PyYAML is required (pip install pyyaml)", file=sys.stderr)
     sys.exit(2)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vendored_tree  # noqa: E402 - scripts/vendored_tree.py, beside this file
+
 API_VERSION = "bastion.ferrumedge.com/v1alpha1"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 PINNED_REF = re.compile(r"^[a-z0-9.\-/:]+@sha256:[0-9a-f]{64}$")
 SUITE_ID = re.compile(r"^\d{4}\.\d{2}\.\d+$")
+SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+VENDORED_PATH = re.compile(r"^kubernetes/helm/vendor/[a-z0-9][a-z0-9.-]*$")
 STATUSES = {"qualified", "partial", "experimental", "planned", "unsupported", "qualified-for-tests"}
 PROFILE_STATUSES = {"qualified", "partial", "experimental", "planned", "unsupported"}
 
@@ -208,9 +217,76 @@ def check_releases(products: dict, report: Report) -> list[dict]:
                 report.check(declares["edgeImageDigest"] == default_digest(version_entry(products, "edge", str(members["edge"]))), f"{rel(path)}: evidence for {pid} declares a different edge digest")
         for previous in spec.get("upgradeFrom") or []:
             report.check((ROOT / "catalog" / "releases" / f"{previous}.yaml").exists(), f"{rel(path)}: upgradeFrom {previous} has no release file")
+            report.check(
+                bool(SUITE_ID.match(str(previous)) and SUITE_ID.match(str(rid))) and suite_key(str(previous)) < suite_key(str(rid)),
+                f"{rel(path)}: upgradeFrom {previous} is not a suite older than {rid} (a move to an older suite is a restore, ADR-0011)",
+            )
         releases.append(doc)
     report.check(bool(releases), "catalog/releases: no suite release found")
     return releases
+
+
+def suite_key(suite_id: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in suite_id.split("."))
+
+
+def version_key(version: str) -> tuple[int, int, int]:
+    match = SEMVER.search(version)
+    return (int(match[1]), int(match[2]), int(match[3])) if match else (0, 0, 0)
+
+
+def check_charts(products: dict, report: Report) -> None:
+    """A chart's vendoredPath holds the copy taken from the version UPSTREAM.md names. That
+    version is the one that recorded the path first; later versions whose chart did not change
+    upstream keep the path (scripts/suite-release.py compares git trees). The online check
+    compares the bytes themselves with the upstream tree at each version's tag."""
+    for pid, doc in sorted(products.items()):
+        versions = (doc.get("spec") or {}).get("versions") or []
+        by_tag = {str(v.get("tag")): v for v in versions}
+        for version in versions:
+            where = f"catalog/products/{pid}.yaml: version {version.get('version')}"
+            for chart in version.get("charts") or []:
+                name, path = chart.get("name"), chart.get("vendoredPath")
+                if not path:
+                    continue
+                source = chart.get("source") or {}
+                what = f"{where}: chart {name}"
+                report.check(source.get("ref") == version.get("tag"), f"{what}: source.ref {source.get('ref')} must be the version's tag {version.get('tag')}")
+                if not report.check(bool(VENDORED_PATH.match(str(path))), f"{what}: vendoredPath {path} must be kubernetes/helm/vendor/<directory>"):
+                    continue
+                record = vendored_tree.upstream_record(ROOT / path)
+                if not report.check(bool(record), f"{what}: {path}/UPSTREAM.md is missing"):
+                    continue
+                report.check(record.get("repository") == source.get("git"), f"{what}: {path} was copied from {record.get('repository')}, the catalog names {source.get('git')}")
+                report.check(record.get("path") == source.get("path"), f"{what}: {path} was copied from {record.get('path')}, the catalog names {source.get('path')}")
+                origin = by_tag.get(record.get("tag", ""))
+                if report.check(origin is not None, f"{what}: {path} was copied from {record.get('tag')}, which catalog/products/{pid}.yaml does not list"):
+                    report.check(record.get("commit") == origin.get("commit"), f"{what}: {path} was copied from commit {record.get('commit')}, the catalog has {origin.get('commit')} for {record.get('tag')}")
+                    first = next((c.get("vendoredPath") for c in origin.get("charts") or [] if c.get("name") == name), None)
+                    report.check(first == path, f"{what}: {path} holds the {record.get('tag')} copy, which {pid} {origin.get('version')} records at {first}")
+                    report.check(
+                        version_key(str(origin.get("version"))) <= version_key(str(version.get("version"))),
+                        f"{what}: {path} holds a copy from {record.get('tag')}, a newer release",
+                    )
+                meta = load_yaml(ROOT / path / "Chart.yaml", report)
+                if report.check(isinstance(meta, dict), f"{what}: {path}/Chart.yaml is not a mapping"):
+                    found = (meta.get("name"), str(meta.get("version")), str(meta.get("appVersion")))
+                    want = (name, str(chart.get("version")), str(chart.get("appVersion", meta.get("appVersion"))))
+                    report.check(found == want, f"{what}: {path}/Chart.yaml is {found[0]} {found[1]} (app {found[2]}), the catalog has {want[0]} {want[1]} (app {want[2]})")
+
+
+def github_tree_sha(repository: str, ref: str, path: str) -> str | None:
+    """The git tree id of `path` at `ref` in a github.com repository (anonymous contents API)."""
+    owner_repo = repository.removeprefix("https://github.com/").strip("/")
+    parent, _, name = path.strip("/").rpartition("/")
+    text = fetch_text(f"https://api.github.com/repos/{owner_repo}/contents/{parent}?ref={ref}")
+    try:
+        listing = json.loads(text or "null")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(listing, list):
+        return None
+    return next((e.get("sha") for e in listing if e.get("name") == name and e.get("type") == "dir"), None)
 
 
 def check_dependencies(report: Report) -> list[str]:
@@ -355,6 +431,17 @@ def online(products: dict, dependency_refs: list[str], report: Report) -> None:
             assets = list(version.get("cliArchives") or [])
             dist = version.get("distribution") or {}
             assets += [dist[k] for k in ("wheel", "sdist") if isinstance(dist.get(k), dict)]
+            for chart in version.get("charts") or []:
+                if not chart.get("vendoredPath") or not VENDORED_PATH.match(str(chart["vendoredPath"])):
+                    continue
+                local = ROOT / chart["vendoredPath"]
+                have = vendored_tree.tree_sha(local) if local.is_dir() else None
+                source = chart.get("source") or {}
+                want = github_tree_sha(str(source.get("git", repo)), str(tag), str(source.get("path")))
+                report.check(
+                    want is not None and have == want,
+                    f"online: {pid} {version.get('version')} chart {chart.get('name')}: {chart['vendoredPath']} is tree {have}, {source.get('path')} at {tag} is {want}",
+                )
             sums_name = version.get("checksumsAsset") or dist.get("checksumsAsset")
             if assets and sums_name:
                 sums = parse_sums(fetch_text(base_url + sums_name) or "")
@@ -368,13 +455,14 @@ def online(products: dict, dependency_refs: list[str], report: Report) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--online", action="store_true", help="also re-resolve registry digests and release checksums")
+    parser.add_argument("--online", action="store_true", help="also re-resolve registry digests, release checksums and vendored chart trees")
     args = parser.parse_args()
 
     report = Report()
     products = load_products(report)
     check_requires(products, report)
     check_releases(products, report)
+    check_charts(products, report)
     refs = check_dependencies(report)
     targets = check_providers(report)
     check_profiles(products, targets, report)

@@ -41,9 +41,11 @@ scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout at <tag>> --tag
   using.
 - **What the script checks.** That the checkout is at the tag's commit (`--commit`, resolved from
   GitHub, must match) and that every file equals the commit's blob.
+- **What the next step checks.** The directory's git tree must equal the upstream tree at the tag,
+  and its `UPSTREAM.md` must name the tag and commit. A copy of any other release is refused.
 - **Checkout.** Use a fresh clone, for example
   `git clone https://github.com/ferrum-edge/ferrum-edge && git -C ferrum-edge checkout <tag>`.
-- **Charts that did not change** keep their vendored path.
+- **Charts whose upstream tree did not change** keep their vendored path.
 
 ## 3. Write the candidate suite
 
@@ -99,6 +101,8 @@ not offer it. A test stack can name it explicitly.
   make catalog-online
   ```
 
+  It also compares every vendored chart's git tree with the upstream tree at its version's tag.
+
 - **Re-verify citations.** Bastion's docs, bundles and bridge charts cite upstream files at a tag
   (`ferrum-nexus@v1.0.0 src/index.ts`). For each product that moved:
 
@@ -122,10 +126,16 @@ not offer it. A test stack can name it explicitly.
 scripts/suite-release.py promote <new>
 ```
 
-`promote` makes the suite `stable`, so it is current, and runs `sync`. `sync` rewrites every pin
-listed in `scripts/pin-sites.yaml`, plus every old image digest, checksum, asset name and vendored
-chart path in tracked files outside the historical paths, and regenerates `docs/`. Then regenerate
-the two derived files:
+`promote` makes the suite `stable`, so it is current, and runs `sync`. `sync` does three things:
+- rewrites every pin listed in `scripts/pin-sites.yaml`, vendored chart paths included;
+- moves every old image digest, checksum and asset name in tracked files outside the historical
+  paths;
+- regenerates `docs/`.
+
+A chart path inside a rendered tree (the GitOps examples' `rendered/<stack>/<env>/...`) is where
+render writes the chart, so it does not move.
+
+Then regenerate the two derived files:
 
 ```bash
 kubernetes/kustomize/regenerate-base.sh

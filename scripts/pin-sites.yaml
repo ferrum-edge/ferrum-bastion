@@ -3,16 +3,17 @@
 # `scripts/suite-release.py sync` rewrites them from the catalog when the current suite changes,
 # and `make catalog` runs `sync --check`, so a pin left on an older suite fails CI.
 #
-# Image digests (with the image tag written before them), release checksums, release asset names
-# and vendored chart paths are unique enough to be found in every tracked file without a rule.
-# The rules below cover the rest: versions, tags, commits and suite ids. Each rule replaces the
+# Image digests (with the image tag written before them), release checksums and release asset
+# names are unique enough to be found in every tracked file without a rule. The rules below cover
+# the rest: versions, tags, commits, suite ids and vendored chart paths. Each rule replaces the
 # `value` group of every match of `pattern` (a Python regular expression) in the files its globs
 # select, with the named fact of the current suite. A rule that matches nothing fails the sync,
 # so moving or deleting a pin site means updating its rule.
 #
 # Facts: suite, and for every product of the suite <product>.version, .tag, .commit and .commit7
-# (the first seven hex digits); nexus.localImageTag is "<version>-<commit7>", the tag
-# `ferrum-bastion build nexus` gives local Nexus images.
+# (the first seven hex digits); <product>.chart.<chart> is the chart's vendoredPath;
+# nexus.localImageTag is "<version>-<commit7>", the tag `ferrum-bastion build nexus` gives local
+# Nexus images.
 #
 # Not pins: text citing where a fact was verified ("ferrum-edge@v1.0.1 docs/configuration.md")
 # changes only when someone re-verifies the fact (`scripts/suite-release.py review`), and records
@@ -157,3 +158,20 @@ rules:
   - fact: migration.version
     files: [docs/migration/README.md]
     pattern: '`ferrum-migrate` \*\*(?P<value>[0-9][^*]*)\*\*'
+
+  # The repository's copy of the current Edge version's charts (a changed chart is vendored beside
+  # the old one, ADR-0012). Only paths from the repository root: the same path inside a rendered
+  # tree (gitops/: rendered/<stack>/<env>/kubernetes/helm/vendor/ferrum-gateway) is where render
+  # writes the chart, whatever its vendoredPath, and never moves.
+  - fact: edge.chart.ferrum-gateway
+    files:
+      - docs/providers/*.md
+      - kubernetes/README.md
+      - kubernetes/helm/values-profiles/**
+      - kubernetes/kustomize/**
+      - kubernetes/manifests/**
+      - tests/e2e/kubernetes/*.sh
+    pattern: '(?:(?<=\$ROOT/)|(?<![\w./$-]))(?P<value>kubernetes/helm/vendor/ferrum-gateway(?:-v\d[\w.-]*)?)(?![\w.-])'
+  - fact: edge.chart.ferrum-mesh
+    files: [kubernetes/manifests/**]
+    pattern: '(?:(?<=\$ROOT/)|(?<![\w./$-]))(?P<value>kubernetes/helm/vendor/ferrum-mesh(?:-v\d[\w.-]*)?)(?![\w.-])'

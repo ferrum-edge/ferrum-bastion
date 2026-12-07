@@ -31,6 +31,11 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, co
 - `scripts/verify-vendored-charts.sh [--source <checkout>]` re-hashes every file against
   `UPSTREAM.md` (changed, missing or extra files fail) and optionally re-checks the blobs upstream.
   It runs in `make catalog`, `static.sh` and `run.sh`.
+- `scripts/verify-catalog.py` (also in `make catalog`) ties each Edge version's
+  `charts[].vendoredPath` to the catalog. The directory's `UPSTREAM.md` must name a catalog
+  version of Edge, with its commit, that recorded the same path, and its `Chart.yaml` must carry the
+  catalog's chart version and appVersion. With `--online` it also compares the directory's git tree
+  with the upstream tree at each version's tag.
 - Vendored files are never edited. Customization happens only through values. Foundry and Nexus
   have no upstream chart; their bridge charts are Bastion-owned and map only documented settings.
 

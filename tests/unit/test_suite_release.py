@@ -38,6 +38,16 @@ def commit(repo: str, tag: str) -> str:
     return h("commit", repo, tag)[:40]
 
 
+def git(cwd: Path, *args: str) -> str:
+    """git in a throwaway repository, independent of the user's identity, signing and hooks."""
+    config = ["-c", "user.name=fake", "-c", "user.email=fake@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    return subprocess.run(["git", "-C", str(cwd), *config, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+EDGE = "ferrum-edge/ferrum-edge"
+CHARTS = ("ferrum-gateway", "ferrum-mesh")
+
+
 EDGE_TARGETS = [
     "ferrum-edge-linux-x86_64",
     "ferrum-edge-linux-aarch64",
@@ -61,9 +71,11 @@ NEW_TAGS = {
 class FakeUpstream(sr.Upstream):
     """Publishes the 1.x releases in the catalog plus NEW_TAGS. Values are derived from names."""
 
-    def __init__(self, catalog: sr.Catalog) -> None:  # noqa: D107 - no network clients
+    def __init__(self, catalog: sr.Catalog, workdir: Path | None = None) -> None:  # noqa: D107 - no network clients
         self.gh = self.docker = None
         self.catalog = catalog
+        self.workdir = workdir
+        self._edge: Path | None = None
         self.chart_changed = False
         self.mirror_mismatch = False
         self.drop_checksum = False
@@ -84,7 +96,40 @@ class FakeUpstream(sr.Upstream):
             if r == repo
         ] + [{"tag_name": "latest", "published_at": "2027-01-11T00:00:00Z", "draft": False, "prerelease": True}]
 
+    def edge_checkout(self) -> Path:
+        """A git repository standing in for ferrum-edge, built on first use: charts/ holds the
+        vendored charts at v1.0.1, and v1.1.0 has the same tree or, with chart_changed, charts
+        declaring appVersion 1.1.0. Chart files and trees come from it, so tree ids are real."""
+        if self._edge is None:
+            if self.workdir is None:
+                raise AssertionError("this fake upstream has no directory for a ferrum-edge checkout")
+            path = self.workdir / "ferrum-edge"
+            for name in CHARTS:
+                shutil.copytree(self.catalog.root / f"kubernetes/helm/vendor/{name}", path / "charts" / name, ignore=shutil.ignore_patterns("UPSTREAM.md"))
+            git(path, "init", "-q")
+            git(path, "add", "-A")
+            git(path, "commit", "-q", "-m", "v1.0.1")
+            git(path, "tag", "v1.0.1")
+            if self.chart_changed:
+                for name in CHARTS:
+                    chart = path / "charts" / name / "Chart.yaml"
+                    text = chart.read_text(encoding="utf-8")
+                    assert text.count('appVersion: "1.0.1"') == 1, chart
+                    chart.write_text(text.replace('appVersion: "1.0.1"', 'appVersion: "1.1.0"'), encoding="utf-8")
+                git(path, "commit", "-q", "-am", "v1.1.0")
+            else:
+                git(path, "commit", "-q", "--allow-empty", "-m", "v1.1.0")
+            git(path, "tag", "v1.1.0")
+            self.known[(EDGE, "v1.1.0")]["commit"] = git(path, "rev-parse", "HEAD")
+            self._edge = path
+        return self._edge
+
+    def edge_commit(self) -> str:
+        return git(self.edge_checkout(), "rev-parse", "v1.1.0")
+
     def tag(self, repo, tag):
+        if (repo, tag) == (EDGE, "v1.1.0"):
+            self.edge_checkout()
         return self.known.get((repo, tag))
 
     def image_digest(self, reference):
@@ -111,9 +156,12 @@ class FakeUpstream(sr.Upstream):
 
     def file(self, repo, ref, path):
         edge_new = f"ferrumedge/ferrum-edge@{self.edge_digest}"
+        if repo == EDGE and path.startswith("charts/") and (repo, ref) in self.known:
+            try:
+                return git(self.edge_checkout(), "show", f"{ref}:{path}")
+            except subprocess.CalledProcessError:
+                return None
         files = {
-            ("ferrum-edge/ferrum-edge", "charts/ferrum-gateway/Chart.yaml"): "name: ferrum-gateway\nversion: 0.1.0\nappVersion: 1.1.0\n",
-            ("ferrum-edge/ferrum-edge", "charts/ferrum-mesh/Chart.yaml"): "name: ferrum-mesh\nversion: 0.1.0\nappVersion: 1.1.0\n",
             ("ferrum-edge/ferrum-foundry", "docs/compatibility.json"): json.dumps({"edge": {"image": edge_new, "release": {"version": "v1.1.0"}}}),
             ("ferrum-edge/ferrum-alloy", "docs/compatibility.json"): json.dumps({"edge": {"release": "v1.1.0", "image": edge_new}}),
             ("ferrum-edge/ferrum-alloy", "contracts/ferrum-contracts/PIN"): "tag contracts-edge-1.1.0\ncommit abc\nedge_version v1.1.0\n",
@@ -128,7 +176,12 @@ class FakeUpstream(sr.Upstream):
         return files.get((repo, path))
 
     def tree_sha(self, repo, ref, path):
-        return h("tree", path, ref if self.chart_changed else "same")
+        if repo != EDGE or (repo, ref) not in self.known:
+            return None
+        try:
+            return git(self.edge_checkout(), "rev-parse", f"{ref}:{path}")
+        except subprocess.CalledProcessError:
+            return None
 
     def changed_files(self, repo, base, head):
         return list(self.changed), False
@@ -156,7 +209,7 @@ class CheckoutCase(unittest.TestCase):
                 shutil.copy2(src, dst)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
-        self.up = FakeUpstream(sr.Catalog.load(self.root))
+        self.up = FakeUpstream(sr.Catalog.load(self.root), Path(self.tmp.name))
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -197,7 +250,7 @@ class ReleaseFlowTest(CheckoutCase):
         d = sr.derive(cat, self.up, "edge", "1.1.0")
         e = d.entry
         self.assertEqual(e["tag"], "v1.1.0")
-        self.assertEqual(e["commit"], commit("ferrum-edge/ferrum-edge", "v1.1.0"))
+        self.assertEqual(e["commit"], self.up.edge_commit())
         self.assertEqual(e["released"], "2027-01-10")
         self.assertEqual(e["images"][0]["digest"], self.up.edge_digest)
         self.assertEqual(e["images"][1]["tag"], "v1.1.0-ebpf")
@@ -205,9 +258,10 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertIn("refs/tags/v1.1.0", e["signature"]["certificateIdentity"])
         self.assertEqual(e["buildIdentity"], "1.1.0+configsync.r10")
         self.assertTrue(any("buildIdentity" in v for v in d.verify))
-        # the gateway chart did not change upstream: same vendored copy
+        # the gateway chart's tree did not change upstream: the vendored copy is that tree
         self.assertEqual(e["charts"][0]["vendoredPath"], "kubernetes/helm/vendor/ferrum-gateway")
-        self.assertEqual(e["charts"][0]["appVersion"], "1.1.0")
+        self.assertEqual(e["charts"][0]["appVersion"], "1.0.1")
+        self.assertTrue(any("unchanged upstream, keeps kubernetes/helm/vendor/ferrum-gateway" in r for r in d.resolved), d.resolved)
         # contracts-edge-1.1.0 is not in the catalog yet: add it first
         self.assertTrue(any("add-version contracts contracts-edge-1.1.0" in a for a in d.actions))
 
@@ -231,17 +285,26 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertIn("--dest kubernetes/helm/vendor/ferrum-gateway-v1.1.0", out)
         self.assertNotIn("1.1.0", yaml.safe_load(self.read("catalog/products/edge.yaml"))["spec"]["versions"][0]["version"])
 
+    def vendor_new_charts(self) -> None:
+        """Runs the scripts/vendor-upstream-charts.sh commands add-version prints, against the
+        fake ferrum-edge checkout."""
+        for chart in CHARTS:
+            result = subprocess.run(
+                [str(self.root / "scripts/vendor-upstream-charts.sh"), "--source", str(self.up.edge_checkout()), "--tag", "v1.1.0",
+                 "--commit", self.up.edge_commit(), "--chart", chart, "--dest", f"kubernetes/helm/vendor/{chart}-v1.1.0"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+
     def test_a_changed_chart_is_vendored_beside_the_old_one_and_sync_moves_its_path(self):
         self.up.chart_changed = True
+        gitops = {rel: self.read(rel) for rel in ("gitops/argocd/application-ferrum-edge.yaml", "gitops/flux/helmreleases.yaml")}
         self.tool("add-version", "contracts", "contracts-edge-1.1.0")
         code, out = self.tool("add-version", "edge", "1.1.0")
         self.assertEqual(code, 2, out)
-        self.assertIn("--commit " + commit("ferrum-edge/ferrum-edge", "v1.1.0"), out)
-        # Stands in for the printed scripts/vendor-upstream-charts.sh --dest command (the fake
-        # upstream has no checkout to copy from; the script itself is exercised by hand).
-        for chart in ("ferrum-gateway", "ferrum-mesh"):
-            shutil.copytree(self.root / f"kubernetes/helm/vendor/{chart}", self.root / f"kubernetes/helm/vendor/{chart}-v1.1.0")
-        subprocess.run(["git", "-C", str(self.root), "add", "-A"], check=True)
+        self.assertIn("--commit " + self.up.edge_commit(), out)
+        self.vendor_new_charts()
         self.adopt_everything()
         versions = yaml.safe_load(self.read("catalog/products/edge.yaml"))["spec"]["versions"]
         self.assertEqual(versions[0]["charts"][0]["vendoredPath"], "kubernetes/helm/vendor/ferrum-gateway-v1.1.0")
@@ -251,6 +314,11 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertIn('GATEWAY_CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.1.0"', self.read("tests/e2e/kubernetes/run.sh"))
         self.assertIn('GATEWAY="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.1.0"', self.read("tests/e2e/kubernetes/static.sh"))
         self.assertIn('CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.1.0"', self.read("kubernetes/kustomize/regenerate-base.sh"))
+        self.assertIn("(kubernetes/helm/vendor/ferrum-mesh-v1.1.0,", self.read("kubernetes/manifests/gateway-api/ferrum-gatewayclass-example.yaml"))
+        self.assertIn("`kubernetes/helm/vendor/ferrum-gateway-v1.1.0`", self.read("docs/providers/gcp.md"))
+        # paths inside a rendered tree are where render writes the chart: they never move
+        for rel, text in gitops.items():
+            self.assertEqual(self.read(rel), text, rel)
         self.assertEqual(self.tool("sync", "--check")[0], 0)
         # the older suite keeps its chart
         self.assertTrue((self.root / "kubernetes/helm/vendor/ferrum-gateway/Chart.yaml").is_file())
@@ -260,6 +328,40 @@ class ReleaseFlowTest(CheckoutCase):
         vendored = subprocess.run([str(self.root / "scripts/verify-vendored-charts.sh")], capture_output=True, text=True, check=False)
         self.assertEqual(vendored.returncode, 0, vendored.stderr)
         self.assertIn("all 4 vendored chart(s) verified", vendored.stderr)
+
+    def test_a_copy_of_another_release_is_not_the_changed_chart(self):
+        """The new directory must hold the upstream tree at the new tag, not any valid copy."""
+        self.up.chart_changed = True
+        self.tool("add-version", "contracts", "contracts-edge-1.1.0")
+        shutil.copytree(self.root / "kubernetes/helm/vendor/ferrum-gateway", self.root / "kubernetes/helm/vendor/ferrum-gateway-v1.1.0")
+        code, out = self.tool("add-version", "edge", "1.1.0")
+        self.assertEqual(code, 2, out)
+        self.assertIn("kubernetes/helm/vendor/ferrum-gateway-v1.1.0 is not the upstream tree of charts/ferrum-gateway at v1.1.0", out)
+        # the right bytes with another release's record are refused too
+        shutil.rmtree(self.root / "kubernetes/helm/vendor/ferrum-gateway-v1.1.0")
+        self.vendor_new_charts()
+        record = self.root / "kubernetes/helm/vendor/ferrum-gateway-v1.1.0/UPSTREAM.md"
+        record.write_text(record.read_text(encoding="utf-8").replace(self.up.edge_commit(), commit(EDGE, "v1.1.0")), encoding="utf-8")
+        code, out = self.tool("add-version", "edge", "1.1.0")
+        self.assertEqual(code, 2, out)
+        self.assertIn(f"expected v1.1.0 {self.up.edge_commit()}: vendor it again", out)
+
+    def test_verify_catalog_ties_charts_and_upgrade_paths_to_the_catalog(self):
+        record = self.root / "kubernetes/helm/vendor/ferrum-gateway/UPSTREAM.md"
+        good = "a2974b9f1594de32fec3722612f899946486a8ab"
+        record.write_text(record.read_text(encoding="utf-8").replace(good, "0" * 40), encoding="utf-8")
+        edge = self.root / "catalog/products/edge.yaml"
+        text = edge.read_text(encoding="utf-8")
+        edge.write_text(text.replace("vendoredPath: kubernetes/helm/vendor/ferrum-mesh", "vendoredPath: kubernetes/helm/vendor/ferrum-mesh-copy"), encoding="utf-8")
+        shutil.copytree(self.root / "kubernetes/helm/vendor/ferrum-gateway", self.root / "kubernetes/helm/vendor/ferrum-mesh-copy")
+        suite = self.root / "catalog/releases/2026.12.0.yaml"
+        suite.write_text(suite.read_text(encoding="utf-8").replace("upgradeFrom: []", 'upgradeFrom: ["2026.12.0"]'), encoding="utf-8")
+        result = self.script("verify-catalog.py")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"was copied from commit {'0' * 40}, the catalog has {good} for v1.0.1", result.stdout)
+        self.assertIn("ferrum-mesh: kubernetes/helm/vendor/ferrum-mesh-copy was copied from charts/ferrum-gateway", result.stdout)
+        self.assertIn("ferrum-mesh-copy/Chart.yaml is ferrum-gateway 0.1.0 (app 1.0.1), the catalog has ferrum-mesh", result.stdout)
+        self.assertIn("upgradeFrom 2026.12.0 is not a suite older than 2026.12.0", result.stdout)
 
     def test_new_promote_sync_moves_every_pin_and_nothing_historical(self):
         before = {rel: self.read(rel) for rel in ("tests/e2e/kubernetes/RESULTS.md", "docs/STATUS.md", "CHANGELOG.md", "cli/tests/fixtures/local-compose/ferrum-stack.yaml")}
@@ -340,7 +442,7 @@ class ReleaseFlowTest(CheckoutCase):
 
 class CurrentRepositoryTest(unittest.TestCase):
     def test_every_pin_follows_the_current_suite(self):
-        code, out = run(["sync", "--check"], REPO, FakeUpstream(sr.Catalog.load(REPO)))
+        code, out = run(["sync", "--check"], REPO, FakeUpstream(sr.Catalog.load(REPO)))  # needs no upstream
         self.assertEqual(code, 0, out)
 
     def test_suite_ids_order_numerically(self):
