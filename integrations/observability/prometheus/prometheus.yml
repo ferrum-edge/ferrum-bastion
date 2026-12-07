@@ -1,0 +1,99 @@
+# Example Prometheus scrape configuration for Ferrum Edge and Ferrum Alloy services.
+#
+# Facts this file relies on (Ferrum Edge v1.0.1, commit a2974b9f1594de32fec3722612f899946486a8ab):
+# - /metrics is served on the ADMIN listener; there is no separate metrics port
+#   (docs/admin_metrics.md:9-16). Admin defaults: HTTP 127.0.0.1:9000, HTTPS 127.0.0.1:9443
+#   (src/config/env_config.rs:4953-4957).
+# - /metrics returns 401 unless the scrape presents an admin JWT, the FERRUM_METRICS_BEARER_TOKEN
+#   (>= 32 characters), or comes from FERRUM_METRICS_ALLOWED_CIDRS; a namespace-bounded JWT gets 403
+#   (docs/admin_api.md:22-30, docs/configuration.md:180-181).
+# - Per-proxy request/latency families need one global `prometheus_metrics` plugin
+#   (docs/admin_metrics.md, docs/plugins.md:1739). That plugin is gateway configuration owned by
+#   the customer or GitForgeOps, never by Bastion (ADR-0005).
+# Ferrum Alloy v1.0.0: /metrics is on the management listener (default 127.0.0.1:9090) and always
+# requires `Authorization: Bearer <management.token>` (docs/configuration.md:247-263, docs/security.md:82-94).
+#
+# Secrets: every token is read from a file (credentials_file). Never put a token inline in this file.
+# The files below are mounted from a Kubernetes Secret or written by your configuration management,
+# readable only by the Prometheus user. Bastion's secret names: `metrics-bearer-token` key of the
+# `ferrum-edge-credentials` Secret (docs/architecture/render-contract.md section 3.4), or
+# FERRUM_METRICS_BEARER_TOKEN in `edge.env` for Compose (section 2).
+global:
+  scrape_interval: 30s
+  scrape_timeout: 10s
+
+scrape_configs:
+  # 1. Edge on a VM or Compose host, scraped remotely over admin HTTPS (recommended whenever the
+  #    scrape crosses a network). Requires FERRUM_ADMIN_BIND_ADDRESS set to a reachable address,
+  #    admin TLS (FERRUM_ADMIN_TLS_CERT_PATH / _KEY_PATH) and FERRUM_METRICS_BEARER_TOKEN on Edge.
+  - job_name: ferrum-edge
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/ferrum-metrics-bearer-token
+    tls_config:
+      ca_file: /etc/prometheus/secrets/ferrum-admin-ca.crt
+      # Must match a SAN of the admin certificate.
+      server_name: edge-1.gateway.example.internal
+      insecure_skip_verify: false
+    static_configs:
+      - targets:
+          - edge-1.gateway.example.internal:9443
+          - edge-2.gateway.example.internal:9443
+        labels:
+          bastion_stack: example
+          bastion_environment: production
+
+  # 2. Edge scraped from the same host over loopback plaintext admin HTTP (the default bind).
+  #    Acceptable only because the token never leaves the host.
+  - job_name: ferrum-edge-loopback
+    scheme: http
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/ferrum-metrics-bearer-token
+    static_configs:
+      - targets: ["127.0.0.1:9000"]
+
+  # 3. Edge on Kubernetes without the Prometheus Operator. Prefer the upstream chart's ServiceMonitor
+  #    when the Operator is installed (see README.md). This job discovers the chart's admin Service
+  #    (`app.kubernetes.io/component: gateway-admin`, port name `admin-https`; upstream
+  #    charts/ferrum-gateway/templates/service-admin.yaml).
+  - job_name: ferrum-edge-kubernetes
+    scheme: https
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/ferrum-metrics-bearer-token
+    tls_config:
+      ca_file: /etc/prometheus/secrets/ferrum-admin-ca.crt
+      # The admin certificate SANs include the admin Service DNS names (render contract 3.4).
+      server_name: ferrum-edge-ferrum-gateway-admin.ferrum.svc
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names: [ferrum]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_label_app_kubernetes_io_component]
+        regex: gateway-admin
+        action: keep
+      - source_labels: [__meta_kubernetes_endpoint_port_name]
+        regex: admin-https
+        action: keep
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  # 4. Ferrum Alloy service management listener (upstream example: ferrum-alloy docs/configuration.md:247-263).
+  #    Point credentials_file at the same file the service reads through FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE.
+  #    Without management.tls the management listener is plaintext: scrape over loopback or a trusted network.
+  - job_name: ferrum-alloy
+    scheme: http
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/alloy-management-token
+    static_configs:
+      - targets: ["127.0.0.1:9090"]

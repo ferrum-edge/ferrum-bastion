@@ -1,0 +1,33 @@
+# EXAMPLE ONLY. CUSTOMER- OR GITFORGEOPS-OWNED GATEWAY CONFIGURATION.
+#
+# This is a Ferrum Edge `otel_tracing` plugin config. Plugin configs are gateway resources: they belong
+# in the customer's file-mode resources document or in the GitForgeOps repository
+# (resources/<namespace>/plugins/*.yaml). Bastion never writes, applies or prunes gateway resources
+# (ADR-0005), so nothing in Bastion reads this file.
+#
+# Shape: file-mode `plugin_configs` entry (ferrum-edge v1.0.1 docs/configuration.md:1399-1449).
+# Fields: docs/plugins.md:2409-2501 (`otel_tracing`). Unknown keys, explicit nulls and empty strings
+# are rejected by Edge. At most one effective otel_tracing instance per proxy.
+# Written as a complete minimal document so `ferrum-edge validate` and `run` accept it standalone;
+# merge the plugin_configs entry into your own document. Global plugins attach to every proxy.
+version: "1"
+proxies: []
+consumers: []
+upstreams: []
+plugin_configs:
+  - id: otel-tracing-global
+    plugin_name: otel_tracing
+    scope: global
+    enabled: true
+    config:
+      endpoint: https://otel-collector.observability.svc:4318/v1/traces   # OTLP/HTTP JSON; https required off-loopback
+      service_name: ferrum-edge
+      deployment_environment: production
+      trace_context_trust: untrusted   # default; set trusted only for internal/mesh listeners
+      root_sampling: ratio
+      root_sampling_ratio: 0.1
+      include_url_path: false          # keep raw paths out of span attributes
+      compression: gzip
+      # Collector authentication, if your collector requires it, is a secret: `authorization` or
+      # `headers` values travel in this document, so keep them out of Git (GitForgeOps
+      # `${gh-env-secret:...}` placeholders) and never inline a real value here.

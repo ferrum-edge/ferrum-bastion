@@ -1,0 +1,50 @@
+# Values fragment for the UPSTREAM ferrum-gateway chart (ferrum-edge v1.0.1, charts/ferrum-gateway).
+# This is the preferred way to get a ServiceMonitor, a PrometheusRule and the upstream Grafana
+# dashboard on Kubernetes: the chart owns them, Bastion does not re-implement them.
+#
+# Keys and their meaning: charts/ferrum-gateway/values.yaml:610-698 (metrics.*), :177-218 (admin.*),
+# :373-392 (tls.admin.*). Render guards: templates/metrics-servicemonitor.yaml (bearer authorization
+# is only rendered for admin HTTPS with a non-empty tlsConfig; insecureSkipVerify is refused with a
+# bearer token). Bastion's CLI sets `metrics.*` itself (render contract section 3.1); use this file
+# when you apply the chart without Bastion or want to see what the keys do.
+#
+# The two Secrets referenced below are the Bastion-managed Secrets from render contract section 3.4.
+# Replace names if you create them yourself. No secret value appears in this file.
+admin:
+  bindAddress: "0.0.0.0"            # the admin Service needs a non-loopback bind (values.yaml:178-186)
+  service:
+    enabled: true                    # renders <fullname>-admin with component gateway-admin
+ports:
+  adminHttp: 0                       # TLS-only admin: database/cp modes refuse a non-loopback plaintext admin listener
+  adminHttps: 9443
+tls:
+  admin:
+    enabled: true
+    secretName: ferrum-edge-admin-tls   # keys tls.crt, tls.key (and ca.crt for the scraper)
+networkPolicy:
+  enabled: true                      # admin ports reachable only from the monitoring namespace
+  allowedNamespaceSelectors:
+    - matchLabels:
+        kubernetes.io/metadata.name: monitoring
+metrics:
+  enabled: true
+  bearerToken:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: metrics-bearer-token      # also delivered to the pod as FERRUM_METRICS_BEARER_TOKEN
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+    labels:
+      release: kube-prometheus-stack   # match your Prometheus serviceMonitorSelector
+    tlsConfig:
+      ca:
+        secret:
+          name: ferrum-edge-admin-tls
+          key: ca.crt
+      serverName: ferrum-edge-ferrum-gateway-admin.ferrum.svc
+  alerts:
+    enabled: true                    # PrometheusRule with the upstream alert set (values.yaml:646-679)
+  dashboards:
+    enabled: true                    # ConfigMap from charts/ferrum-gateway/dashboards/*.json (values.yaml:680-698)
