@@ -189,10 +189,12 @@ changes GitHub settings. Treat the first use as a supervised run, ideally agains
   - set `products.edge.admin.tls`;
   - keep `products.edge.admin.readOnly` false;
   - `products.edge.admin.allowedCidrs` must admit the runners that execute the GitForgeOps workflows.
-- **Gap:** GitForgeOps' drift check needs the gateway's distinct viewer key (Edge
-  `FERRUM_ADMIN_JWT_VIEWER_SECRET`). The Bastion stack has no secret field for it, and `products.edge.env`
-  refuses secret-named variables. Until a stack field exists, a Bastion-rendered Edge has no viewer key, and
-  the scheduled drift check fails authentication.
+- GitForgeOps' drift check needs the gateway's distinct viewer key (Edge
+  `FERRUM_ADMIN_JWT_VIEWER_SECRET`). Declare it in the stack as `spec.secrets.edgeAdminJwtViewer`, a secret
+  reference like the others. It must differ from `edgeAdminJwt` and `edgeCpDpJwt` (BST-3045), and Bastion
+  delivers it to Edge on Compose, Kubernetes and VM targets. Put the same value into the repository's
+  `FERRUM_ADMIN_JWT_VIEWER_SECRET` environment secret. It is optional and never generated unless declared:
+  without it, Edge has no viewer key and the scheduled drift check fails authentication.
 - File-mode Edge (`products.edge.mode: file`): GitForgeOps `apply` in a file-mode environment writes
   `assembled/<env>.yaml` but does not deploy it, and needs `live_review: false`. This script generates api-mode
   environments only. Delivering an assembled file to `products.edge.configFile` is the customer's step.
