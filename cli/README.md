@@ -139,11 +139,13 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   `--retire-vm-host <host>` (repeatable) to `deploy`, `apply`, or `destroy` (BST-5014 refuses
   retiring any host still present in inline `vm.hosts` or external inventory; on `destroy`,
   retiring dead inline hosts pins `remove.yml` to the remaining hosts via `--limit` and
-  `bastion_allowed_hosts`, and if every recorded host is explicitly retired, `destroy` refuses any
-  unrecorded host appearing in an external inventory with BST-6015 and skips `remove.yml` cleanly
-  only when no active hosts remain so managed infrastructure can still be torn down; removing
-  inline `vm.hosts` on a previously deployed VM target with managed infrastructure is refused with
-  BST-6015 until every recorded host is retired). To adopt a VM rebuilt in place under the same
+  `bastion_allowed_hosts`, and if every recorded host is explicitly retired, `destroy` persists
+  `vmHostsRetired: true` in `DeploymentRecord` on a data-keeping destroy so follow-up destroys keep
+  that empty host set authoritative, refusing any unrecorded host appearing in an external
+  inventory with BST-6015 and skipping `remove.yml` cleanly only when no active hosts remain so
+  managed infrastructure can still be torn down; removing inline `vm.hosts` on a previously
+  deployed VM target with managed infrastructure is refused with BST-6015 until every recorded host
+  is retired). To adopt a VM rebuilt in place under the same
   inventory alias, pass `--accept-vm-host-id <host>` (repeatable) to `deploy`, `apply`, or
   `destroy` (previous `vmHostIds` stay intact until `identify.yml` succeeds, and a data-keeping
   `destroy` retains the observed replacement `host_id`). On each host, `bastion.json` accumulates

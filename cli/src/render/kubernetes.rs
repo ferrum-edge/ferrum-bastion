@@ -390,10 +390,13 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     Ok((
         Layout {
             context: k.context.clone(),
-            kubeconfig: k
-                .kubeconfig
-                .as_deref()
-                .map(|p| ctx.loaded.resolve(p).display().to_string()),
+            kubeconfig: k.kubeconfig.as_deref().map(|p| {
+                if ctx.portable_state_display {
+                    p.to_string()
+                } else {
+                    ctx.loaded.resolve(p).display().to_string()
+                }
+            }),
             namespace: ns,
             create_namespace,
             releases,
@@ -1410,11 +1413,17 @@ fn readme(ctx: &Context, t: &Target, lay: &Layout) -> String {
         r.push_str("FERRUM_EDGE_CONFIG_FILE=/path/to/resources.yaml ");
     }
     r.push_str("./deploy.sh      # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults\n```\n\nRemove (PersistentVolumeClaims are kept):\n\n```sh\n");
+    let kc = lay
+        .kubeconfig
+        .as_deref()
+        .map(|k| format!(" --kubeconfig {}", sq(k)))
+        .unwrap_or_default();
     for rel in lay.releases.iter().rev() {
         r.push_str(&format!(
-            "helm uninstall {} --kube-context {} --namespace {}\n",
+            "helm uninstall {} --kube-context {}{} --namespace {}\n",
             rel.name,
             sq(&lay.context),
+            kc,
             sq(&lay.namespace)
         ));
     }

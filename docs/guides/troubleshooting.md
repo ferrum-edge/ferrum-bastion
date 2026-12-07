@@ -517,12 +517,18 @@ fires before any Secret is updated if an owned Secret cannot be read, if a previ
 Secret or generated key (tracked via `DeploymentRecord.kubernetes.secretKeys`, the
 `bastion.ferrumedge.com/managed-keys` annotation, or cluster-side prior-use evidence such as the
 durable `ferrum-nexus-key-marker` ConfigMap, `ferrum-nexus-db`, or a surviving `ferrum-nexus` /
-`ferrum-postgres` Helm release or PVC on a fresh runner) is missing and unrecoverable from other
-owned Secrets or local `.bastion/secrets/generated.env`, or if existing copies diverge. A
-data-keeping Kubernetes `destroy` (without `--delete-data`) preserves `ferrum-nexus-credentials`
-(plus `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials` alongside their kept data so
-neither Nexus's encryption key nor PostgreSQL's password is lost until `--delete-data` is passed.
-Restore the missing Secret or key from backup, run from the state directory that holds
+`ferrum-postgres` Helm release or PVC on a fresh runner — checked both when a Secret is absent and
+when an owned Secret exists missing a key without the `managed-keys` annotation) is missing and
+unrecoverable from other owned Secrets or local `.bastion/secrets/generated.env`, or if existing
+copies diverge. A data-keeping Kubernetes `destroy` (without `--delete-data`) backfills
+`ferrum-nexus-key-marker` on legacy pre-marker clusters before uninstalling `ferrum-nexus` and
+preserves `ferrum-nexus-credentials` (plus `ferrum-nexus-key-marker`) and
+`ferrum-postgres-credentials` (or owned managed-DB URL Secrets `ferrum-edge-db` / `ferrum-nexus-db`
+as fallback copies of `postgresPassword` when `ferrum-postgres-credentials` is absent) alongside
+their kept data; `destroy --delete-data` likewise preserves those Secrets, the marker, and the
+namespace whenever `kubectl delete pvc` fails or Nexus uses a referenced external database (delete
+`ferrum-nexus-credentials` and `ferrum-nexus-key-marker` manually once the external Nexus schema is
+dropped). Restore the missing Secret or key from backup, run from the state directory that holds
 `.bastion/secrets/generated.env`, or align the divergent Secret in the namespace and re-run
 `deploy`.
 

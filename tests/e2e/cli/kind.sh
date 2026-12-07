@@ -363,6 +363,8 @@ record 5 "secret hygiene" PASS "$(elapsed "$t0" "$t1")" \
 
 log "scenario 6: destroy"
 t0="$(now)"
+k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
+  || die "ferrum-nexus-key-marker ConfigMap missing or unowned after deploy"
 run destroy-refused 5 destroy --env dev --non-interactive
 [ -n "$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q)" ] || die "refused destroy removed releases"
 pvcs_before="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
@@ -370,6 +372,8 @@ run destroy-keep 0 destroy --env dev --confirm dev --non-interactive
 left_rel="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q --deployed --failed --pending --uninstalling)"
 [ -z "$left_rel" ] || die "Helm releases left after destroy: $left_rel"
 left_sec="$(k get secrets -n "$NS" --no-headers 2>/dev/null | awk '{print $1}' | grep -v '^sh\.helm\.' | tr '\n' ' ' || true)"
+k get configmap ferrum-nexus-key-marker -n "$NS" >/dev/null 2>&1 \
+  || die "data-keeping destroy removed ferrum-nexus-key-marker ConfigMap"
 left_lease="$(k get lease -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 pvcs_after="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 [ "$pvcs_after" = "$pvcs_before" ] || die "destroy without --delete-data removed PVCs ($pvcs_before -> $pvcs_after)"
@@ -385,7 +389,7 @@ t1="$(now)"
 [ "$pvcs_final" = 0 ] || die "PVCs left after --delete-data: $pvcs_final"
 case "$ns_phase" in gone|Terminating) ;; *) die "Bastion-created namespace $NS still $ns_phase after --delete-data" ;; esac
 record 6 "destroy" PASS "$(elapsed "$t0" "$t1")" \
-  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data: PVCs 0, record removed, namespace $ns_phase"
+  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker verified after deploy and kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data: PVCs 0, record removed, namespace $ns_phase"
 
 overall=PASS
 log "all scenarios passed (results: $results_file)"

@@ -2308,10 +2308,31 @@ impl<'a> Executor<'a> {
                 .filter(|k| !k.is_empty())
                 .collect();
             let rec_for_secret = recorded_keys.get(s.name);
+            let mut nexus_prior_use: Option<bool> = None;
+            let mut postgres_prior_use: Option<bool> = None;
             for (k_name, src, gen_name) in gen_keys {
                 let Some(raw_b64) = map.get(k_name).and_then(Value::as_str) else {
-                    let prev_deployed = live_managed_keys.contains(k_name)
+                    let mut prev_deployed = live_managed_keys.contains(k_name)
                         || rec_for_secret.is_some_and(|ks| ks.iter().any(|x| x == k_name));
+                    if !prev_deployed {
+                        if gen_name == secretplan::NEXUS_SECRET_KEY {
+                            prev_deployed = if let Some(cached) = nexus_prior_use {
+                                cached
+                            } else {
+                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns)?;
+                                nexus_prior_use = Some(has_prior);
+                                has_prior
+                            };
+                        } else if gen_name == secretplan::POSTGRES_PASSWORD {
+                            prev_deployed = if let Some(cached) = postgres_prior_use {
+                                cached
+                            } else {
+                                let has_prior = self.postgres_prior_use_in_cluster(tc, ns)?;
+                                postgres_prior_use = Some(has_prior);
+                                has_prior
+                            };
+                        }
+                    }
                     missing_entries.push((
                         s.name.to_string(),
                         k_name.to_string(),
@@ -2651,6 +2672,46 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// Create (if absent) the durable owned non-secret `ferrum-nexus-key-marker` ConfigMap in
+    /// `ns` so even a fresh CI runner deploying against SQLite, managed PostgreSQL, or referenced
+    /// PostgreSQL detects prior Nexus encryption-key initialization if `ferrum-nexus-credentials`
+    /// is ever lost or stripped of `secret-key`.
+    pub fn ensure_nexus_key_marker(&self, tc: &TargetCtx, ns: &str) -> Result<bool> {
+        let marker = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": kubernetes::NEXUS_KEY_MARKER_CM,
+                "namespace": ns,
+                "labels": render::k8s_labels(self.ctx.eff),
+            },
+            "data": {
+                "secret": "ferrum-nexus-credentials",
+                "key": "secret-key",
+            },
+        })
+        .to_string()
+        .into_bytes();
+        self.put_owned(
+            tc,
+            (
+                "configmap",
+                kubernetes::NEXUS_KEY_MARKER_CM,
+                &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
+            ),
+            marker,
+            false,
+            &|d| {
+                self.not_ours(
+                    "BST-5304",
+                    &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
+                    d,
+                    "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
+                )
+            },
+        )
+    }
+
     /// Create the Bastion-managed Secrets (contract 3.4) and generated TLS material. Secrets
     /// whose values are all Bastion-generated are created only if absent; Secrets fed from
     /// external references are applied (updated) on every deployment. Only Secrets carrying
@@ -2682,39 +2743,7 @@ impl<'a> Executor<'a> {
                     let update = !all_generated || missing_keys_in.contains(s.name);
                     record(self.put_secret(tc, ns, s.name, manifest, update)?, s.name);
                     if s.name == "ferrum-nexus-credentials" && self.uses_generated_nexus_key(lay) {
-                        let marker = json!({
-                            "apiVersion": "v1",
-                            "kind": "ConfigMap",
-                            "metadata": {
-                                "name": kubernetes::NEXUS_KEY_MARKER_CM,
-                                "namespace": ns,
-                                "labels": render::k8s_labels(self.ctx.eff),
-                            },
-                            "data": {
-                                "secret": "ferrum-nexus-credentials",
-                                "key": "secret-key",
-                            },
-                        })
-                        .to_string()
-                        .into_bytes();
-                        self.put_owned(
-                            tc,
-                            (
-                                "configmap",
-                                kubernetes::NEXUS_KEY_MARKER_CM,
-                                &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
-                            ),
-                            marker,
-                            false,
-                            &|d| {
-                                self.not_ours(
-                                    "BST-5304",
-                                    &format!("ConfigMap {ns}/{}", kubernetes::NEXUS_KEY_MARKER_CM),
-                                    d,
-                                    "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
-                                )
-                            },
-                        )?;
+                        self.ensure_nexus_key_marker(tc, ns)?;
                     }
                 }
                 K8sSecretMode::Adopted(n) => {

@@ -442,6 +442,12 @@ pub struct DeploymentRecord {
     /// while the original VM is still running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vm_host_ids: BTreeMap<String, String>,
+    /// True when a target's recorded VM hosts were all explicitly retired via `--retire-vm-host`
+    /// during a data-keeping destroy, making the resulting empty `vm_hosts` set authoritative so
+    /// a follow-up destroy never falls back to an external inventory that may hold another
+    /// target's hosts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vm_hosts_retired: bool,
     /// The destroy run without `--delete-data` that removed the application and kept its
     /// data: the record then describes what remains of the deployment. A destroy that finds no
     /// record (a state directory written before attempts were recorded) writes it itself (its
@@ -569,6 +575,7 @@ impl DeploymentRecord {
             kubernetes: None,
             vm_hosts: Vec::new(),
             vm_host_ids: BTreeMap::new(),
+            vm_hosts_retired: false,
             data_kept_by: None,
             pending_run: None,
             infra_only: false,
