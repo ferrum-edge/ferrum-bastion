@@ -71,7 +71,7 @@ From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with 
 |---|---|---|---|
 | Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy). | Nexus through the CLI; the production overlay. |
 | Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
-| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
+| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories; the in-container steps were added after the last recorded run). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
 | AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
 | Azure | experimental | Same as AWS. | Any real apply. |
 | Google Cloud | experimental | Same as AWS. | Any real apply. |

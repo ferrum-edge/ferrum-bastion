@@ -19,7 +19,26 @@ argument_specs:
         type: bool
         description: >-
           Take over a host whose /etc/ferrum/bastion.json records another stack, environment or a
-          non-managed ownership (from -e bastion_adopt_host=true; default false: such hosts are refused).
+          non-managed ownership, or a host without a record that already holds a Ferrum installation
+          (from -e bastion_adopt_host=true; default false: such hosts are refused).
+      ferrum_host_data_dirs:
+        type: list
+        elements: path
+        description: >-
+          Product data directories. On a host without a record, entries here are an existing
+          installation unless this stack's removal kept them (ferrum_host_kept_marker); remove.yml
+          writes that marker into the ones it keeps.
+      ferrum_host_install_dirs:
+        type: list
+        elements: path
+        description: Directories whose entries count as an existing installation on a host without a record.
+      ferrum_host_container_names:
+        type: list
+        elements: str
+        description: Container names that count as an existing installation on a host without a record.
+      ferrum_host_kept_marker:
+        type: str
+        description: File name of the kept-data marker inside a data directory.
       ferrum_host_packages_debian:
         type: list
         elements: str

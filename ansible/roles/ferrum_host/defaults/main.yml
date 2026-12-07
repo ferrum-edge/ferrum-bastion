@@ -10,6 +10,25 @@ ferrum_host_config_dir: /etc/ferrum
 # and from then on only this stack's remove.yml acts on it). Meant for one deliberate run, not group_vars.
 ferrum_host_adopt: "{{ bastion_adopt_host | default(false) | bool }}"
 
+# A host WITHOUT an ownership record must not already hold a Ferrum install that Bastion did not
+# make: recording it as managed would let a later remove.yml (bastion_remove_data=true) delete its
+# data. Before the first record is written, site.yml refuses the host (unless bastion_adopt_host)
+# when it finds any of:
+#   * an entry in one of ferrum_host_install_dirs. A data directory that this stack's own
+#     remove.yml kept (bastion_remove_data=false) carries ferrum_host_kept_marker naming this
+#     stack and environment, and is taken back without adoption;
+#   * a running ferrum-edge.service (an installed but unconfigured unit, as in the Packer image, passes);
+#   * a container named in ferrum_host_container_names (when docker is installed).
+# The defaults follow the product roles' own defaults and group_vars overrides.
+ferrum_host_data_dirs:
+  - "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
+  - "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
+ferrum_host_install_dirs: "{{ [ferrum_host_config_dir] + ferrum_host_data_dirs }}"
+ferrum_host_container_names:
+  - "{{ ferrum_foundry_container_name | default('ferrum-foundry') }}"
+  - "{{ ferrum_nexus_container_name | default('ferrum-nexus') }}"
+ferrum_host_kept_marker: .bastion-kept.json
+
 # Packages installed on every host (Debian/Ubuntu and RHEL-family names).
 ferrum_host_packages_debian: [ca-certificates, gnupg]
 ferrum_host_packages_redhat: [ca-certificates, gnupg2]
