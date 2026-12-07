@@ -7,7 +7,7 @@
 //!   runs/<run-id>.json            resumable deployment runs (no secret values)
 //!   history/<stack>/<env>.jsonl   one JSON object per finished run
 //!   deployed/<stack>/<env>/       copy of the rendered output last deployed (for diff/drift)
-//!   deployments/<stack>/<env>/<target>.json  record of the target's last successful deployment
+//!   deployments/<stack>/<env>/<target>.json  what the stack environment may run on the target
 //!   outputs/<stack>/<env>/<target>.json  blueprint outputs (no sensitive values)
 //!   summaries/<stack>/<env>.md    `status --summary` output
 //!   builds/nexus-<version>.json   local Nexus image build records
@@ -88,7 +88,7 @@ impl StateDir {
             .join(env)
             .join(format!("{target}.json"))
     }
-    /// Records of the last successful deployment of each target ([`DeploymentRecord`]).
+    /// What the stack environment may run on each target ([`DeploymentRecord`]).
     pub fn deployments_dir(&self, stack: &str, env: &str) -> PathBuf {
         self.root.join("deployments").join(stack).join(env)
     }
@@ -366,10 +366,13 @@ impl RunRecord {
     }
 }
 
-/// What the last successful deployment of a target left running
-/// (`deployments/<stack>/<env>/<target>.json`): what `destroy` compares the stack with. It is
-/// written only after every step of the target in a run succeeded, so a deployment that fails at
-/// any point (its preflight included) leaves the record of what ran before in place. A destroy
+/// What this stack environment may have running on a target
+/// (`deployments/<stack>/<env>/<target>.json`): what `destroy` compares the stack with and
+/// looks for. A deployment writes it before its first step (marked
+/// [`DeploymentRecord::pending_run`]), with what that run may create (a Kubernetes target's
+/// releases, Secrets and objects, added to what earlier runs recorded, and the cluster it reads
+/// the identity of), so a run that fails at any point, its preflight included, leaves a record
+/// of what it may have created; and again once every step of the target succeeded. A destroy
 /// without `--delete-data` keeps it (marked [`DeploymentRecord::data_kept_by`]): the data it
 /// kept (volumes, PersistentVolumeClaims, a namespace Bastion created, VM data directories) is
 /// found through it by a later `destroy --delete-data`, which removes it. Holds no secret
@@ -382,31 +385,40 @@ pub struct DeploymentRecord {
     pub stack: String,
     pub environment: String,
     pub target: String,
-    /// The run that deployed it, and its command (`deploy`, `apply` or `provision`).
+    /// The last run that deployed it successfully, and its command (`deploy`, `apply` or
+    /// `provision`); for a target no run deployed successfully yet, the last run that set out
+    /// to (then also its [`DeploymentRecord::pending_run`]).
     pub run_id: String,
     pub command: String,
     pub lock_digest: String,
     pub recorded_at: String,
-    /// [`crate::render::identity`] of what is running: the application part from the last
-    /// successful `deploy` or `apply`, the infrastructure part from the last successful
-    /// `provision` or `apply`.
+    /// [`crate::render::identity`] of what may be running: the application part from the last
+    /// `deploy` or `apply`, the infrastructure part from the last `provision` or `apply` (one
+    /// that failed included: a deployment under other names is refused, BST-5207, so the parts
+    /// only change when nothing was recorded for them yet).
     pub identity: Value,
     /// Kubernetes targets: what destroy must remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesRecord>,
     /// The destroy run without `--delete-data` that removed the application and kept its
-    /// data: the record then describes what remains of the deployment. A destroy of a
-    /// deployment that never succeeded writes the record itself (its `runId` and `command`
-    /// are then that destroy's). Cleared by the next successful deployment.
+    /// data: the record then describes what remains of the deployment. A destroy that finds no
+    /// record (a state directory written before attempts were recorded) writes it itself (its
+    /// `runId` and `command` are then that destroy's). Cleared by the next successful
+    /// deployment (`deploy` or `apply`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_kept_by: Option<String>,
+    /// The run that wrote the record before its first step and has not (or not yet) deployed
+    /// the target successfully: what the record holds includes what that run may have
+    /// created. Cleared when a run's steps of the target all succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_run: Option<String>,
 }
 
 /// What the deployments of a Kubernetes target installed since the record began. A deployment
 /// never uninstalls a release, or deletes a Secret, that the stack no longer names, so each
-/// successful deployment adds to the record what it installed and keeps what earlier ones did
-/// (while the kube context and namespace stay the same). Destroy removes all of it, each object
-/// only after its ownership labels were read.
+/// deployment adds to the record what it may install (before its first step) and keeps what
+/// earlier ones did (while the kube context and namespace stay the same). Destroy removes all
+/// of it, each object only after its ownership labels were read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KubernetesRecord {
@@ -495,6 +507,7 @@ impl DeploymentRecord {
             identity,
             kubernetes: None,
             data_kept_by: None,
+            pending_run: None,
         }
     }
 

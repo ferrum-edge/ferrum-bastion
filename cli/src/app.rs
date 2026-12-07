@@ -904,6 +904,8 @@ fn cmd_deploy(
     for d in &rdiags {
         (s.log)(&d.to_string());
     }
+    // Before the first step: what this run may create is recorded, whatever happens next.
+    record_attempts(&exec, &p, &run, &tcs, mode, &clusters)?;
     let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
     let rollout = p.eff.env.rollout.clone().unwrap_or_default();
     let opts = RunOptions {
@@ -1060,10 +1062,90 @@ fn cmd_deploy(
     Ok(report)
 }
 
+/// Before `run`'s first step, record for each target it acts on what it may create
+/// ([`state::DeploymentRecord`], marked [`state::DeploymentRecord::pending_run`]): the identity
+/// it deploys under, a Kubernetes target's releases, Secrets and objects (added to what earlier
+/// runs recorded there) and its cluster. A run that fails or is cut off at any step, its
+/// preflight included, has then left a record of what it may have created: a later deployment
+/// under other names is refused (BST-5207) and destroy finds it. What the record said of an
+/// earlier successful deployment (its run, lock and time) and of data a destroy kept stays
+/// until this run succeeds for the target ([`record_deployments`]); a record of attempts only
+/// names this run.
+fn record_attempts(
+    ex: &Executor,
+    p: &Prepared,
+    run: &RunRecord,
+    tcs: &[TargetCtx],
+    mode: Mode,
+    clusters: &BTreeMap<String, String>,
+) -> Result<()> {
+    let (stack, env) = (run.stack.as_str(), run.environment.as_str());
+    for tc in tcs {
+        let t = &tc.target;
+        if !acts_on(mode, t) {
+            continue;
+        }
+        let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
+        let identity = deployed_identity(
+            mode,
+            render::identity(&p.eff, t),
+            previous.as_ref().map(|r| &r.identity),
+        );
+        let kubernetes = next_kubernetes_record(
+            ex,
+            tc,
+            mode,
+            clusters.get(&t.name).cloned(),
+            previous.as_ref(),
+            &identity,
+        )?;
+        let mut record = match previous {
+            Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
+                identity,
+                kubernetes,
+                ..prev
+            },
+            _ => {
+                let mut r = state::DeploymentRecord::new(run, &t.name, identity);
+                r.kubernetes = kubernetes;
+                r
+            }
+        };
+        record.pending_run = Some(run.run_id.clone());
+        record.save(&p.state)?;
+    }
+    Ok(())
+}
+
+/// The Kubernetes part of a target's record for a `mode` run: `provision` keeps the previous
+/// one; `deploy` and `apply` record what the layout installs and the cluster (`cluster`, read
+/// before the run), and keep what earlier runs recorded in the same place (a deployment never
+/// removes what the stack dropped).
+fn next_kubernetes_record(
+    ex: &Executor,
+    tc: &TargetCtx,
+    mode: Mode,
+    cluster: Option<String>,
+    previous: Option<&state::DeploymentRecord>,
+    identity: &Value,
+) -> Result<Option<state::KubernetesRecord>> {
+    if mode == Mode::Provision {
+        return Ok(previous.and_then(|r| r.kubernetes.clone()));
+    }
+    let mut k = kubernetes_record(ex, tc, cluster)?;
+    if let (Some(k), Some(prev)) = (k.as_mut(), previous)
+        && let Some(earlier) = &prev.kubernetes
+        && application_identity(&prev.identity) == application_identity(identity)
+    {
+        k.keep(earlier);
+    }
+    Ok(k)
+}
+
 /// Record what each target of `run` whose steps all succeeded now runs
-/// ([`state::DeploymentRecord`]): a target with a failed, pending or interrupted step keeps the
-/// record of what ran before. A verification in which no check passed (`skipped`) does not
-/// undo what the target's other steps deployed.
+/// ([`state::DeploymentRecord`]), replacing what [`record_attempts`] wrote before the first
+/// step: a target with a failed, pending or interrupted step keeps that record. A verification
+/// in which no check passed (`skipped`) does not undo what the target's other steps deployed.
 fn record_deployments(
     ex: &Executor,
     p: &Prepared,
@@ -1090,21 +1172,20 @@ fn record_deployments(
             render::identity(&p.eff, t),
             previous.as_ref().map(|r| &r.identity),
         );
+        let kubernetes = next_kubernetes_record(
+            ex,
+            tc,
+            mode,
+            clusters.get(&t.name).cloned(),
+            previous.as_ref(),
+            &identity,
+        )?;
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
-        record.kubernetes = if mode == Mode::Provision {
-            previous.as_ref().and_then(|r| r.kubernetes.clone())
-        } else {
-            let mut k = kubernetes_record(ex, tc, clusters.get(&t.name).cloned())?;
-            // What earlier deployments installed in the same place stays: a deployment never
-            // removes what the stack dropped.
-            if let (Some(k), Some(prev)) = (k.as_mut(), &previous)
-                && let Some(earlier) = &prev.kubernetes
-                && application_identity(&prev.identity) == application_identity(&record.identity)
-            {
-                k.keep(earlier);
-            }
-            k
-        };
+        record.kubernetes = kubernetes;
+        // A provision deploys no application: data a destroy kept is still only kept data.
+        if mode == Mode::Provision {
+            record.data_kept_by = previous.and_then(|r| r.data_kept_by);
+        }
         record.save(&p.state)?;
     }
     Ok(())
@@ -1266,19 +1347,19 @@ fn check_deploy_cluster(
     Ok(uids)
 }
 
-/// Before a deployment changes anything: a target whose last successful deployment runs under
-/// other names than the stack now gives (Compose project, kube context or namespace, inventory
-/// file; or, when infrastructure is provisioned, its provider or blueprint) is refused
-/// (BST-5207). Deploying it would start a second deployment beside the first, and the record
-/// would then name only the new one: the first would keep running with nothing that tracks it,
-/// and no destroy would reach it. Only the parts the mode changes are compared, and only a part
-/// the record holds.
+/// Before a deployment changes anything: a target whose record (its last deployment, or an
+/// attempt that did not succeed: [`record_attempts`]) names other names than the stack now
+/// gives (Compose project, kube context or namespace, inventory file; or, when infrastructure is
+/// provisioned, its provider or blueprint) is refused (BST-5207). Deploying it would start a
+/// second deployment beside the first, and the record would then name only the new one: the
+/// first would keep running with nothing that tracks it, and no destroy would reach it. Only the
+/// parts the mode changes are compared, and only a part the record holds.
 ///
-/// A target without a record (no deployment of it succeeded) is compared with the render of its
-/// last attempt, written before that attempt's first step: the attempt may have created
-/// something under those names before it failed, the render is then the only trace of it, and
-/// this run is about to overwrite it as a whole, so any difference refuses (BST-5207). A
-/// render that records no identity (an older build) cannot be compared and is not.
+/// A target without a record in a state directory written before records were kept for
+/// attempts is compared with the render of its last attempt, written before that attempt's
+/// first step: the render is then the only trace of it, and this run is about to overwrite it as
+/// a whole, so any difference refuses (BST-5207). A render that records no identity (an older
+/// build) cannot be compared and is not.
 fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack(), ctx.env());
@@ -1322,6 +1403,13 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
             continue;
         }
         let file = p.state.deployment_record_file(stack, env, &t.name);
+        // Without the record, the render of the attempt is compared instead: both go.
+        let dir = root.join(&t.name);
+        let leftovers = if dir.is_dir() {
+            format!("{} and {}", file.display(), dir.display())
+        } else {
+            file.display().to_string()
+        };
         let e = match &record.data_kept_by {
             Some(d) => BastionError::policy(
                 "BST-5207",
@@ -1337,6 +1425,21 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
                 "remove the kept data first (destroy --delete-data with the stack as it was deployed), then {} the new names; to leave that data in place untracked, remove {}",
                 mode.name(),
                 file.display()
+            )),
+            None if never_deployed(&record) => BastionError::policy(
+                "BST-5207",
+                format!(
+                    "no deployment of target {} has succeeded, but run {} set out to deploy it at {} and may have created something there before it failed; the stack now names {}: {} would leave what that run created with nothing that tracks it; nothing was changed",
+                    t.name,
+                    record.run_id,
+                    show_identity(&record.identity),
+                    show_identity(&current),
+                    mode.name()
+                ),
+            )
+            .with_hint(format!(
+                "destroy the target first with the stack as that run had it, then {} the new names; if that run created nothing (it failed at its preflight, say), remove {leftovers}",
+                mode.name(),
             )),
             None => BastionError::policy(
                 "BST-5207",
@@ -1358,6 +1461,12 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Whether a record describes only an attempt: the run that started it set out to deploy the
+/// target and no run has deployed it successfully since ([`record_attempts`]).
+fn never_deployed(r: &state::DeploymentRecord) -> bool {
+    r.pending_run.as_deref() == Some(r.run_id.as_str()) && r.data_kept_by.is_none()
 }
 
 /// An identity without its infrastructure part.
@@ -1539,12 +1648,15 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
         let t = &tc.target;
         let mut entry =
             json!({"name": t.name, "type": t.kind.as_str(), "deployed": tc.dir.is_dir()});
-        // Data a destroy without --delete-data kept (the application itself is gone).
-        if !tc.dir.is_dir()
-            && let Ok(Some(r)) = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name)
-            && let Some(d) = r.data_kept_by
-        {
-            entry["dataKeptBy"] = json!(d);
+        if let Ok(Some(r)) = state::DeploymentRecord::load(&p.state, &stack, &env, &t.name) {
+            // Data a destroy without --delete-data kept, not yet taken up by a deployment.
+            if let Some(d) = r.data_kept_by {
+                entry["dataKeptBy"] = json!(d);
+            }
+            // A run that set out to deploy the target and has not succeeded.
+            if let Some(run) = r.pending_run {
+                entry["pendingRun"] = json!(run);
+            }
         }
         if tc.dir.is_dir() {
             match t.kind {
@@ -2195,10 +2307,11 @@ fn cmd_destroy(
 /// After a destroy without `--delete-data` removed the application of `tc`: its record stays,
 /// marked as the data this destroy kept, so the later `destroy --delete-data` that removes the
 /// data still finds what held it (the releases of the PersistentVolumeClaims, a namespace
-/// Bastion created), whatever the stack names by then. A target without a record (no
-/// deployment of it succeeded) gets one from its deployed render, which is what the failed
-/// attempt deployed and is about to go; unless this destroy rendered the target itself
-/// (nothing was deployed from this state directory).
+/// Bastion created), whatever the stack names by then. What the deployed render (about to go)
+/// installs is added to it, and so is the cluster when the record names none and it can be
+/// read. A target without a record (a state directory written before attempts were recorded)
+/// gets one from its deployed render, which is what the failed attempt deployed; unless this
+/// destroy rendered the target itself (nothing was deployed from this state directory).
 fn record_kept_data(
     ex: &Executor,
     p: &Prepared,
@@ -2208,18 +2321,41 @@ fn record_kept_data(
 ) -> Result<()> {
     let t = &tc.target;
     let (stack, env) = (run.stack.as_str(), run.environment.as_str());
-    let mut record = match state::DeploymentRecord::load(&p.state, stack, env, &t.name)? {
-        Some(r) => r,
-        None if rendered_here => return Ok(()),
+    let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
+    if previous.is_none() && rendered_here {
+        return Ok(());
+    }
+    // The cluster, unless the record names it (checked before anything was removed).
+    let named = previous
+        .as_ref()
+        .and_then(|r| r.kubernetes.as_ref())
+        .is_some_and(|k| k.cluster_uid.is_some());
+    let cluster = (tc.layout.is_some() && !named)
+        .then(|| read_cluster_uid(ex, tc, false).ok())
+        .flatten();
+    let mut record = match previous {
+        Some(mut r) => {
+            // What the deployed render installs: the record of a deployment never removes what
+            // a later, failed attempt in the same place added.
+            if !rendered_here && let Some(mut k) = kubernetes_record(ex, tc, cluster)? {
+                if let Some(earlier) = &r.kubernetes {
+                    k.keep(earlier);
+                }
+                r.kubernetes = Some(k);
+            }
+            r
+        }
         None => {
             let identity =
                 render::recorded_identity(&tc.dir).unwrap_or_else(|| render::identity(&p.eff, t));
             let mut r = state::DeploymentRecord::new(run, &t.name, identity);
-            r.kubernetes = kubernetes_record(ex, tc, None)?;
+            r.kubernetes = kubernetes_record(ex, tc, cluster)?;
             r
         }
     };
     record.data_kept_by = Some(run.run_id.clone());
+    // What a failed attempt created went with this destroy, apart from the data it keeps.
+    record.pending_run = None;
     record.save(&p.state)
 }
 
@@ -2262,13 +2398,17 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
         let dir = root.join(&t.name);
         let record_file = p.state.deployment_record_file(stack, env, &t.name);
         let current = render::identity(&p.eff, t);
-        // The record of the last successful deployment; without one (no deployment of the
-        // target succeeded), the render of the last attempt.
+        // The record of what may run there; without one (a state directory written before
+        // attempts were recorded), the render of the last attempt.
         let (recorded, source) = match state::DeploymentRecord::load(&p.state, stack, env, &t.name)?
         {
             Some(r) => {
                 let source = match &r.data_kept_by {
                     Some(d) => format!("the record of the data destroy run {d} kept"),
+                    None if never_deployed(&r) => format!(
+                        "the record of run {}, which set out to deploy it and did not succeed",
+                        r.run_id
+                    ),
                     None => format!(
                         "the record of its last successful deployment, run {}",
                         r.run_id

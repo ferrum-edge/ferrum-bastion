@@ -477,9 +477,10 @@ read), the workloads may still run on that infrastructure, so destroy keeps it a
 
 ### `target <name> runs at ... but the stack now names ...` (BST-5207, exit 5)
 
-`deploy`, `apply` and `provision` compare the stack with the record of the target's last
-successful deployment (`.bastion/deployments/<stack>/<env>/<target>.json`) before they change
-anything. A different Compose project, kube context, namespace or VM inventory file (`deploy`,
+`deploy`, `apply` and `provision` compare the stack with the target's deployment record
+(`.bastion/deployments/<stack>/<env>/<target>.json`) before they change anything. The record says
+what this stack environment may have running on the target: each of those commands writes it
+before its first step, failed attempts included. A different Compose project, kube context, namespace or VM inventory file (`deploy`,
 `apply`), or another infrastructure provider or blueprint (`provision`, `apply`), would start a
 second deployment beside the first. The record would then name only the second, and no destroy
 would reach the first. To move a target:
@@ -490,14 +491,17 @@ would reach the first. To move a target:
 If the old deployment no longer exists (removed by hand, or a kube context only renamed), remove
 the record file the hint names, then deploy.
 
-Before any deployment of the target has succeeded there is no record, and the message says
-`no deployment of target <name> has succeeded, but its last attempt was rendered for ...`. That
-attempt wrote its render (`.bastion/deployed/<stack>/<env>/<target>/`) before its first step and
-may have installed something (a Helm release, Secrets, a Compose project) before it failed. A
-deployment under other names would overwrite the render, the only trace of that attempt. Destroy
-the target with the stack as the attempt rendered it, then deploy the new names. If the attempt
-created nothing (it failed at its preflight), remove the render directory the hint names
-instead.
+When no deployment of the target has succeeded, the record is that of the run that set out to
+deploy it (its `pendingRun`), and the message says `no deployment of target <name> has
+succeeded, but run <id> set out to deploy it at ...`. That run may have installed something (a
+Helm release, Secrets, a Compose project) before it failed. Destroy the target with the stack as
+that run had it, then deploy the new names. The check is fail-closed: a run that created nothing
+(it failed at its read-only preflight, or its infrastructure plan was not confirmed) leaves such
+a record too, and other names stay refused until a destroy removes the record. If you know the
+run created nothing, remove the record file and the deployed render directory the hint names
+instead (without a record the render is compared). A state directory written before attempts were
+recorded has no record for such a target, only the render; the message then says `its last
+attempt was rendered for ...`, and the hint names the render directory.
 
 A destroy without `--delete-data` keeps the target's data (Compose volumes, PersistentVolumeClaims
 and a namespace Bastion created, VM data directories) and keeps its record, which then says
@@ -509,12 +513,14 @@ it, remove the record file.
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and
-namespace, the VM inventory file, the infrastructure blueprint. Each target's last successful
-deployment records those values as `identity` in
-`.bastion/deployments/<stack>/<env>/<target>.json`. That record is written only after every step
-of the target succeeded, so a deployment that failed (at its preflight or at any step) leaves
-the record of what runs in place. A target with no successful deployment is compared with the
-render of its last attempt (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
+namespace, the VM inventory file, the infrastructure blueprint. Each target's deployment record
+holds those values as `identity` in `.bastion/deployments/<stack>/<env>/<target>.json`. Every
+deployment writes it before its first step (marked `pendingRun`) and again once every step of
+the target succeeded, so a deployment that failed (at its preflight or at any step) leaves a
+record of what may run there: that of the last successful deployment, with what the attempt may
+have added. A target without a record (a state directory written before attempts were recorded)
+is compared with the render of its last attempt
+(`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
 When the stack names something else, a destroy would look in the wrong place, find nothing,
 and report success while the deployment keeps running, so it refuses before it asks for
 confirmation. Restore the values the message shows as deployed (or check out the stack as it
@@ -522,15 +528,15 @@ was deployed), run `destroy`, then change them. Destroy then renders the target 
 restored stack when a failed deployment left a render for other names.
 
 Each record also lists the Helm releases, Secrets, ConfigMap and `manifests/` objects the
-target's deployments installed, including those the stack has since dropped (a deployment
-never removes them). Destroy removes those as well, after checking their ownership labels, so
+target's deployments may have installed (each run adds what it may install before its first
+step), including those the stack has since dropped (a deployment never removes them). Destroy removes those as well, after checking their ownership labels, so
 dropping a component from the stack does not hide it from destroy. The record keeps them only
 while the kube context and namespace stay the same.
 
 `deploy` refuses other names than the record's, or without a record than the last attempt's
-render (BST-5207, above), so a deployment attempt under the new names exists only if its render
-was removed by hand: anything it created there (a Compose project, objects in another namespace)
-must then be removed by hand too.
+render (BST-5207, above), so a deployment attempt under the new names exists only if its record
+(and render) was removed by hand: anything it created there (a Compose project, objects in
+another namespace) must then be removed by hand too.
 
 The same code refuses:
 - a deployed render that records no identity, without a deployment record (written by an older
@@ -554,7 +560,9 @@ anything (BST-5207, exit 5), and `destroy` removes nothing for the target and re
 (`kubectl get namespace kube-system` failed: unreachable, or RBAC without `get` on that
 namespace). Point `kubernetes.kubeconfig` or `KUBECONFIG` at the kubeconfig the target was
 deployed with and run the command again. If that cluster no longer exists, remove the record file
-the hint names.
+the hint names. The record is written before a deployment's first step, so this holds for a
+first deployment that failed as well. A destroy without `--delete-data` keeps the cluster in the
+record of the data it kept, and records it when the record had none and it can be read.
 
 ### `deployment record ... cannot be read` (BST-5013, exit 1)
 
