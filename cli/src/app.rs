@@ -1785,7 +1785,7 @@ fn cmd_destroy(
     let mut ex = executor(s, &ctx, &resolver, false);
     // The destroy run holds the Kubernetes Lease under its own id (destroy never forces it).
     ex.run_id = run_id.clone();
-    let actions = destroy_targets(&ex, &tcs, delete_data, allow_protected);
+    let (actions, infra) = destroy_targets(&ex, &tcs, delete_data, allow_protected);
     let failed = actions.iter().filter(|a| a["status"] == "failed").count();
     let ok = actions.len() - failed;
     let exit = if failed == 0 {
@@ -1805,6 +1805,22 @@ fn cmd_destroy(
     }
     .into();
     run.finished_at = Some(Utc::now().rfc3339());
+    // Which infrastructure this destroy removed, also when it is partial or failed as a whole.
+    run.steps = infra
+        .into_iter()
+        .map(|(target, status)| state::StepRecord {
+            id: format!("{target}/infra-destroy"),
+            target,
+            action: "infra-destroy".into(),
+            status,
+            attempts: 1,
+            started_at: None,
+            finished_at: None,
+            message: None,
+            code: None,
+            exit: None,
+        })
+        .collect();
     let names: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
     state::append_history(&p.state, &stack, &env, &state::history_entry(&run, &names))?;
     if failed == 0 && s.g().targets.is_empty() {
@@ -2025,6 +2041,9 @@ fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
 struct Actions<'a> {
     ex: &'a Executor<'a>,
     list: Vec<Value>,
+    /// Outcome of each target's infrastructure destroy (`<target>/infra-destroy` in the
+    /// history, which [`state::infra_applied`] reads).
+    infra: Vec<(String, StepStatus)>,
 }
 
 impl Actions<'_> {
@@ -2042,6 +2061,12 @@ impl Actions<'_> {
         self.list.push(
             json!({"target": target, "action": action, "status": "skipped", "detail": detail}),
         );
+    }
+
+    /// A failed infrastructure destroy of `target`.
+    fn infra_failed(&mut self, target: &str, action: String, e: BastionError) {
+        self.infra.push((target.to_string(), StepStatus::Failed));
+        self.act(target, action, Err(e));
     }
 
     /// Run `spec` as an action; whether it succeeded.
@@ -2062,10 +2087,11 @@ pub fn destroy_targets(
     tcs: &[TargetCtx],
     delete_data: bool,
     allow_protected: bool,
-) -> Vec<Value> {
+) -> (Vec<Value>, Vec<(String, StepStatus)>) {
     let mut a = Actions {
         ex,
         list: Vec::new(),
+        infra: Vec::new(),
     };
     for tc in tcs.iter().rev() {
         let t = &tc.target;
@@ -2132,12 +2158,15 @@ pub fn destroy_targets(
             );
         }
     }
-    a.list
+    (a.list, a.infra)
 }
 
-/// `tofu plan -destroy` + `apply` of a target's managed infrastructure. Without a remote
-/// backend and without a local state file, a target whose provision succeeded according to
-/// the history fails instead of "destroying" nothing (threat model T11).
+/// `tofu plan -destroy` + `apply` of a target's managed infrastructure. A target whose
+/// provision succeeded according to the history, and that no destroy undid since, fails
+/// instead of "destroying" nothing: without a remote backend, when the local state file is gone
+/// (BST-6301, threat model T11); with any backend, when the destroy plan deletes nothing
+/// (BST-6302: another state selected, or one emptied outside Bastion). Without such a
+/// provision (a fresh state directory), an empty plan is nothing to destroy.
 fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model::Infrastructure) {
     let ex = a.ex;
     let t = &tc.target;
@@ -2155,31 +2184,29 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         return;
     };
     let action = format!("{}; {}", pl.display(), ap.display());
+    let applied = match state::infra_applied(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), &t.name) {
+        Ok(x) => x,
+        Err(e) => {
+            a.infra_failed(&t.name, action, e);
+            return;
+        }
+    };
     if !render::infra::remote_backend(infra) {
         let state_file = dir.join(render::infra::local_state_path(infra));
-        if !state_file.is_file() {
-            match state::infra_applied(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), &t.name) {
-                Ok(false) => {}
-                Ok(true) => {
-                    a.act(
-                        &t.name,
-                        action,
-                        Err(BastionError::failure(
-                            "BST-6301",
-                            format!(
-                                "no state found ({} does not exist and infrastructure.backend is not remote), but the history records a succeeded provision of {}: resources may still exist",
-                                state_file.display(),
-                                t.name
-                            ),
-                        )),
-                    );
-                    return;
-                }
-                Err(e) => {
-                    a.act(&t.name, action, Err(e));
-                    return;
-                }
-            }
+        if !state_file.is_file() && applied {
+            a.infra_failed(
+                &t.name,
+                action,
+                BastionError::failure(
+                    "BST-6301",
+                    format!(
+                        "no state found ({} does not exist and infrastructure.backend is not remote), but the history records a succeeded provision of {}: resources may still exist",
+                        state_file.display(),
+                        t.name
+                    ),
+                ),
+            );
+            return;
         }
     }
     let init = tc.tofu(&["init", "-input=false"]);
@@ -2190,9 +2217,31 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, infra: &crate::model:
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
         .and_then(|out| exec::check_destroy_plan_owner(&out.stdout, ex.ctx.stack(), ex.ctx.env()))
+        .and_then(|deleted| {
+            if deleted == 0 && applied {
+                Err(BastionError::failure(
+                    "BST-6302",
+                    format!(
+                        "the destroy plan deletes nothing, but the history records a succeeded provision of {} that no destroy undid: the selected state may not be the one it was provisioned with, or was emptied outside Bastion; resources may still exist; nothing was applied",
+                        t.name
+                    ),
+                )
+                .with_hint(
+                    "check that infrastructure.backend selects the state the target was provisioned with; if its resources were removed outside Bastion, provision the target again and destroy it",
+                ))
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|_| ex.run(&ap).map(|_| ()));
     // Spent or refused, the saved plan can hold sensitive values: remove it.
     let _ = std::fs::remove_file(dir.join(&plan_file));
+    let status = if r.is_ok() {
+        StepStatus::Succeeded
+    } else {
+        StepStatus::Failed
+    };
+    a.infra.push((t.name.clone(), status));
     a.act(&t.name, action, r);
 }
 

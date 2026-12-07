@@ -330,11 +330,17 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
   fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
   empty).
-- Infrastructure destroy with local state (no remote `infrastructure.backend`) whose state file
-  is missing although the history records a succeeded provision of the target that no later
-  succeeded destroy of it undid reports `failed` (BST-6301: resources may still exist) instead
-  of planning against empty state. (A partial or failed destroy undoes nothing here: the history
-  does not record which of its targets it removed.)
+- Infrastructure destroy of a target whose provision succeeded according to the history, and
+  that no later destroy undid, reports `failed` instead of "destroying" nothing:
+  - with local state (no remote `infrastructure.backend`) whose state file is missing (BST-6301:
+    resources may still exist), before any plan;
+  - with any backend, when the destroy plan deletes nothing (BST-6302: the selected state may
+    not be the one it was provisioned with, or was emptied outside Bastion), before applying it.
+
+  Without such a provision (a fresh state directory), an empty destroy plan is nothing to
+  destroy. A destroy undoes a provision when it succeeded for the target, or when the target's
+  infrastructure destroy succeeded within a partial or failed destroy: each destroy records
+  `<target>/infra-destroy` in the history.
 - Destroy works from the deployed render (`deployed/<stack>/<env>/<target>`). A selected target
   without one (never deployed from this state directory, or its directory was removed) is
   rendered from the current stack first. So is a target whose render a later, failed deployment
@@ -404,6 +410,7 @@ Rules worth knowing:
 | BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |
 | BST-6014 | a rendered manifest of `manifests/` cannot be read as Kubernetes objects of the target's namespace (edited by hand?): render again |
 | BST-6301 | infrastructure destroy found no state although a provision succeeded |
+| BST-6302 | infrastructure destroy: the destroy plan deletes nothing although a provision of the target succeeded that no destroy undid (another state selected, or one emptied outside Bastion); nothing is applied (`failed`) |
 
 ## Kubernetes conventions
 

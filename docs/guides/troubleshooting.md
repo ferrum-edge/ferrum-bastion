@@ -391,6 +391,22 @@ BST-5205 means the state has no ownership output and no deleted resource carries
 tags; inspect it with `tofu state list` in the target's working directory before removing
 anything by hand.
 
+### `no state found ...` (BST-6301) or `the destroy plan deletes nothing ...` (BST-6302)
+
+Both mean the history records a succeeded `provision` or `apply` of the target's infrastructure
+that no destroy undid, yet the state destroy found holds nothing:
+- BST-6301: local state whose file is gone (a discarded CI workspace, another `--state-dir`);
+- BST-6302: any backend, whose destroy plan deletes nothing.
+
+Destroy reports the target `failed` and applies nothing, because the resources may still exist.
+Check that `infrastructure.backend` (bucket, key or prefix) selects the state the target was
+provisioned with, and that you run from the state directory that provisioned it. If the resources
+were removed outside Bastion, provision the target again and destroy it.
+
+A destroy undoes the provision once the target's infrastructure destroy succeeded, even if the
+destroy failed for another target. An empty plan without such a provision in the history (a
+fresh state directory) is not an error: there is nothing to destroy.
+
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and

@@ -2549,6 +2549,57 @@ fn destroy_refuses_a_state_that_belongs_to_another_environment() {
     assert!(!doc.to_string().contains("tags_all"), "{doc:#}");
 }
 
+/// A destroy plan that deletes nothing while the history records a succeeded provision of the
+/// target that no destroy undid fails (BST-6302) instead of reporting success: the selected state
+/// may not be the provisioned one. A destroy that removed the target's infrastructure undoes the
+/// provision, also when it failed elsewhere.
+#[test]
+fn an_empty_destroy_plan_after_a_provision_is_not_a_success() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let (code, doc) = f.json(
+        &fleet_fake("Plan: 3 to add, 0 to change, 0 to destroy.\n"),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let empty = r#"{"format_version":"1.2","resource_changes":[]}"#;
+    let fake = FakeRunner::new();
+    fake.ok(&["tofu", "show", "-json"], empty);
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 1, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-6302") && text.contains("deletes nothing"),
+        "{doc:#}"
+    );
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // The history records the failed infrastructure destroy.
+    let history = std::fs::read_to_string(f.state().join("history/shop/staging.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(last["steps"][0]["id"], "eu-west-1/infra-destroy");
+    assert_eq!(last["steps"][0]["status"], "failed");
+    // The provisioned state: destroyed, and the provision is undone.
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = FakeRunner::new();
+    fake.ok(&["tofu", "show", "-json"], empty);
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+}
+
 /// A fresh state directory (the cloud-qualification teardown dispatch on a new runner, tearing
 /// down what another runner provisioned) destroys managed infrastructure in a remote state: the
 /// destroy plan's owner check is the safeguard. Local state, which nothing can check, still

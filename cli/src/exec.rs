@@ -2821,8 +2821,9 @@ const OWNER_KEYS: [&str; 3] = ["managed-by", "bastion-stack", "bastion-environme
 /// the blueprint's ownership output in the state (`prior_state`), or, when the state has no such
 /// output (an apply that failed early), from the ownership tags of the resources the plan
 /// deletes. Any resource or output naming another stack or environment, or a state whose owner
-/// cannot be established, refuses the destroy. A plan that deletes nothing passes.
-pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Result<()> {
+/// cannot be established, refuses the destroy. A plan that deletes nothing passes (the caller
+/// judges that against the history). Returns how many resources the plan deletes.
+pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Result<usize> {
     let refuse = |code: &str, why: String| {
         Err(
             BastionError::policy(code, format!("{why}; nothing was destroyed")).with_hint(
@@ -2870,7 +2871,7 @@ pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Resu
         })
         .collect();
     if deleted.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let mut matching = 0usize;
     for rc in &deleted {
@@ -2906,14 +2907,14 @@ pub fn check_destroy_plan_owner(plan_json: &str, stack: &str, env: &str) -> Resu
             .and_then(Value::as_object)
     });
     match owner_output.and_then(judge) {
-        Some(true) => Ok(()),
+        Some(true) => Ok(deleted.len()),
         Some(false) => refuse(
             "BST-5204",
             format!(
                 "the selected state belongs to another stack or environment: its ownership output does not name {stack}/{env}"
             ),
         ),
-        None if matching > 0 => Ok(()),
+        None if matching > 0 => Ok(deleted.len()),
         None => refuse(
             "BST-5205",
             format!(
@@ -3254,8 +3255,11 @@ mod tests {
             json!({}),
             json!([{"address": "data.aws_ami.x", "mode": "data", "change": {"actions": ["delete"]}}]),
         );
-        assert!(check(p).is_ok());
-        assert!(check(json!({"format_version": "1.2"}).to_string()).is_ok());
+        assert_eq!(check(p).unwrap(), 0);
+        assert_eq!(
+            check(json!({"format_version": "1.2"}).to_string()).unwrap(),
+            0
+        );
     }
 
     #[test]
