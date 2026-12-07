@@ -130,7 +130,9 @@ spec:
       - {env: FERRUM_METRICS_BEARER_TOKEN, minLength: 32, optional: true}
     secretIndirection: [_FILE, _VAULT, _AWS, _AZURE, _GCP]
     adminBootstrap: none # no login endpoint; clients mint HS256 JWTs (iss, sub, exp, iat, nbf, jti, role)
-    adminExposureGuard: "database/cp refuse non-loopback plaintext admin without FERRUM_ADMIN_ALLOWED_CIDRS (must include 127.0.0.1/32), admin TLS with FERRUM_ADMIN_HTTP_PORT=0, or FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true"
+    adminExposureGuard: >-
+      database/cp refuse non-loopback plaintext admin without FERRUM_ADMIN_ALLOWED_CIDRS (must include
+      127.0.0.1/32), admin TLS with FERRUM_ADMIN_HTTP_PORT=0, or FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true
     databases:
       - {engine: postgres, dbType: postgres, minimumVersion: unspecified (CI uses 16)}
       - {engine: mysql, dbType: mysql, minimumVersion: "8.0.17"}

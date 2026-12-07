@@ -13,7 +13,10 @@ spec:
   costDrivers: "Minimal; one gateway instance."
   evidence:
     - "tests/integration/migration: integrations/migration/onboard.sh evaluated with the hardened Edge container path (cases A-I)"
-    - "tests/integration/migration case J: step 5 through ferrum-bastion on Docker Compose (lock, deploy, curl acceptance, destroy); two routes answered 502 because their stub backends were not on the project network"
+    - >-
+      tests/integration/migration case J: step 5 through ferrum-bastion on Docker Compose (lock, deploy, curl
+      acceptance, destroy); two routes answered 502 because their stub backends were not on the project
+      network
     - "kubernetes target with this profile: not exercised"
   limitations:
     - "Never redirects production traffic; cutover is a separate, explicitly approved step."

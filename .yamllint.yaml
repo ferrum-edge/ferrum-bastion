@@ -12,6 +12,8 @@ ignore: |
   .terraform/
   .work/
   tests/e2e/compose/.work/
+  # Byte-exact CLI render output, compared by the golden tests; its layout is the renderer's.
+  cli/tests/golden/
 
 rules:
   line-length:

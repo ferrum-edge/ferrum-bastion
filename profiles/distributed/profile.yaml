@@ -19,7 +19,14 @@ spec:
     - "Multi-namespace CPs require a trust bundle (FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH)."
   defaults:
     products:
-      edge: {enabled: true, mode: cp-dp, replicas: 2, size: medium, database: edge, dataPlane: {replicas: 3, configStaleAction: fail_closed}, grpcTls: {mode: generated}}
+      edge:
+        enabled: true
+        mode: cp-dp
+        replicas: 2
+        size: medium
+        database: edge
+        dataPlane: {replicas: 3, configStaleAction: fail_closed}
+        grpcTls: {mode: generated}
     databases:
       edge: {engine: postgres, ownership: referenced}
     secrets:

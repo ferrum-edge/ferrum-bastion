@@ -19,7 +19,10 @@ spec:
       license: BSD-2-Clause
   tools:
     # Orchestrated, never bundled. Minimum versions are the oldest Bastion CI exercises.
-    - {id: docker, minimum: "25.0", license: Apache-2.0, note: "Compose v2 plugin 2.24+ required; Engine 25 for healthcheck start_interval (containers/compose/README.md)"}
+    - id: docker
+      minimum: "25.0"
+      license: Apache-2.0
+      note: "Compose v2 plugin 2.24+ required; Engine 25 for healthcheck start_interval (containers/compose/README.md)"
     - {id: helm, minimum: "3.14", license: Apache-2.0}
     - {id: kubectl, minimum: "1.29", license: Apache-2.0}
     - {id: ansible-core, minimum: "2.17", license: GPL-3.0-or-later, note: "invoked as an external program; not linked or redistributed"}

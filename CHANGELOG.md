@@ -35,6 +35,11 @@ All notable changes to this project are documented here. The format follows
   in dp mode), instead of publishing an HTTPS endpoint Edge never binds: add frontend TLS settings or set
   `enable_https_listener = false`.
 
+### Fixed
+
+- `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
+  is unchanged) and the byte-exact golden render outputs under `cli/tests/golden/` are no longer linted.
+
 ### Security
 
 - Ansible `ferrum_host` reads `/etc/ferrum/bastion.json` before changing a host and refuses one recorded

@@ -14,7 +14,10 @@ spec:
   evidence:
     - "static render only; no bundle-export tooling ships"
   limitations:
-    - "No bundle-export tooling ships with Bastion: mirror the lockfile's image digests, binaries and vendored charts with standard tools you install (crane, skopeo, oras) and point kubernetes.imageRegistryMirror at the mirror; for VMs override the Ansible role variable ferrum_edge_binary_url."
+    - >-
+      No bundle-export tooling ships with Bastion: mirror the lockfile's image digests, binaries and vendored
+      charts with standard tools you install (crane, skopeo, oras) and point kubernetes.imageRegistryMirror at
+      the mirror; for VMs override the Ansible role variable ferrum_edge_binary_url.
     - "Nexus image must be built on a connected host and mirrored."
   defaults:
     products:
