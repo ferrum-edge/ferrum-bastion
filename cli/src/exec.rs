@@ -798,7 +798,7 @@ fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AnsibleNexusKeyState {
+pub enum AnsibleNexusKeyState {
     Present(String),
     Conflict,
     UnverifiedData,
@@ -811,7 +811,7 @@ fn is_sha256_hex(s: &str) -> bool {
 
 /// Parse `BASTION_NEXUS_KEY_STATE host=<h> state=<present|conflict|unverified_data|fresh> [sha256=<64hex>]`
 /// emitted by read-only `playbooks/identify.yml`.
-fn parse_ansible_nexus_key_state(stdout: &str) -> Option<AnsibleNexusKeyState> {
+pub fn parse_ansible_nexus_key_state(stdout: &str) -> Option<AnsibleNexusKeyState> {
     let mut result: Option<AnsibleNexusKeyState> = None;
     for line in stdout.lines() {
         let Some(pos) = line.find("BASTION_NEXUS_KEY_STATE ") else {
@@ -1803,6 +1803,33 @@ impl<'a> Executor<'a> {
                 "start the Compose postgres service (for example deploy Edge without Nexus first) so Bastion can inspect the nexus database, or restore .bastion/secrets/<stack>/<env>/nexus.env",
             ));
         };
+        // Verify that the running `postgres` container actually mounts the expected named volume
+        // `<project>_postgres-data` at `/var/lib/postgresql/data` before trusting its catalog query.
+        let mount_fmt = format!(
+            "{{{{range .Mounts}}}}{{{{if and (eq .Type \"volume\") (eq .Name \"{pg_vol}\") (eq .Destination \"/var/lib/postgresql/data\")}}}}ok{{{{end}}}}{{{{end}}}}"
+        );
+        let mount_spec = CommandSpec::new("docker", ["inspect", "--format", &mount_fmt, pg_cid])
+            .timeout(COMPOSE_LISTING_TIMEOUT);
+        let mount_out = self.run_read(&mount_spec).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not verify volume mount of Compose postgres container {pg_cid} for project {project}: {}",
+                    e.message
+                ),
+            )
+        })?;
+        if mount_out.stdout.trim() != "ok" {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to trust catalog check from Compose postgres container {pg_cid} for project {project}: container does not mount volume {pg_vol} at /var/lib/postgresql/data"
+                ),
+            )
+            .with_hint(
+                "start the Compose postgres service mounting the project's postgres-data volume so Bastion can inspect the nexus database, or restore .bastion/secrets/<stack>/<env>/nexus.env",
+            ));
+        }
         let db_sql = format!(
             "SELECT 1 FROM pg_database WHERE datname = '{}'",
             compose::NEXUS_DB_NAME

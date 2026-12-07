@@ -514,18 +514,42 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
                     .map(|s| s.name.to_string())
                     .chain(l.generated_tls.iter().map(|g| g.name.clone()))
                     .collect();
-                if !names.is_empty() {
+                let verify_only: Vec<String> = l
+                    .secrets
+                    .iter()
+                    .filter(|s| {
+                        matches!(s.mode, crate::secretplan::K8sSecretMode::Adopted(_))
+                            || (s.name == "ferrum-nexus-credentials"
+                                && s.mode == crate::secretplan::K8sSecretMode::External)
+                    })
+                    .map(|s| s.effective_name())
+                    .collect();
+                if !names.is_empty() || !verify_only.is_empty() {
+                    let (action, desc) = if !names.is_empty() {
+                        (
+                            "create-secrets",
+                            format!(
+                                "{} (absent Secrets) or {} (Secrets Bastion owns, fed from references); Secrets {}; values via stdin; a same-named Secret without the ownership labels is refused",
+                                tc.kubectl(&["create", "-f", "-"]).display(),
+                                tc.kubectl_apply(&["-"]).display(),
+                                names.join(", ")
+                            ),
+                        )
+                    } else {
+                        (
+                            "verify-secrets",
+                            format!(
+                                "read-only verification of referenced/external Secrets {} under the Lease before applying manifests or upgrading releases",
+                                verify_only.join(", ")
+                            ),
+                        )
+                    };
                     v.push(step(
                         t,
                         "secrets",
-                        "create-secrets",
+                        action,
                         "kubectl",
-                        format!(
-                            "{} (absent Secrets) or {} (Secrets Bastion owns, fed from references); Secrets {}; values via stdin; a same-named Secret without the ownership labels is refused",
-                            tc.kubectl(&["create", "-f", "-"]).display(),
-                            tc.kubectl_apply(&["-"]).display(),
-                            names.join(", ")
-                        ),
+                        desc,
                         StepKind::K8sSecrets,
                     ));
                 }

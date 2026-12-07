@@ -134,7 +134,9 @@
         identify_nexus_marker_fp: "{{ (identify_nexus_marker_raw.content | b64decode | trim) if identify_nexus_marker_stat.stat.exists else '' }}"
         identify_nexus_state_str: >-
           {{ 'state=conflict'
-             if (identify_nexus_env_fp | length > 0 and identify_nexus_marker_fp | length > 0 and identify_nexus_env_fp != identify_nexus_marker_fp)
+             if ((identify_nexus_secrets_stat.stat.exists and identify_nexus_env_fp | length == 0)
+                 or (identify_nexus_marker_stat.stat.exists and identify_nexus_marker_fp | length == 0)
+                 or (identify_nexus_env_fp | length > 0 and identify_nexus_marker_fp | length > 0 and identify_nexus_env_fp != identify_nexus_marker_fp))
              else ('state=present sha256=' ~ identify_nexus_env_fp) if (identify_nexus_env_fp | length > 0)
              else ('state=present sha256=' ~ identify_nexus_marker_fp) if (identify_nexus_marker_fp | length > 0)
              else 'state=unverified_data' if ((identify_nexus_data_files.matched | default(0)) > 0)

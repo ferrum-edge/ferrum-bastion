@@ -2947,6 +2947,7 @@ fn cmd_destroy(
         kept_k8s_data,
     } = destroy_targets(
         &ex,
+        &run,
         &tcs,
         delete_data,
         allow_protected,
@@ -3005,12 +3006,25 @@ fn cmd_destroy(
         {
             continue;
         }
+        let k8s_external_nexus_db_survived = delete_data
+            && tc.target.kind == TargetType::Kubernetes
+            && !kept_k8s_data.contains(name)
+            && state::DeploymentRecord::load(&p.state, &stack, &env, name)?
+                .and_then(|r| r.kubernetes)
+                .is_some_and(|k| {
+                    k.external_nexus_key_fingerprint.is_some()
+                        && k.all_nexus_storages()
+                            .iter()
+                            .any(|s| s == "referenced" || s == "unknown-legacy")
+                });
         let non_k8s_nexus_data_survived = delete_data
             && tc.target.kind != TargetType::Kubernetes
             && state::DeploymentRecord::load(&p.state, &stack, &env, name)?
                 .is_some_and(|r| r.retains_nexus_key_after_delete_data());
-        let data_survived_delete =
-            delete_data && (kept_k8s_data.contains(name) || non_k8s_nexus_data_survived);
+        let data_survived_delete = delete_data
+            && (kept_k8s_data.contains(name)
+                || k8s_external_nexus_db_survived
+                || non_k8s_nexus_data_survived);
         if delete_data && !data_survived_delete {
             let f = p.state.deployment_record_file(&stack, &env, name);
             match std::fs::remove_file(&f) {
@@ -3029,6 +3043,7 @@ fn cmd_destroy(
                 observed_vm_host_ids.get(name),
                 kept_k8s_secrets.get(name),
                 non_k8s_nexus_data_survived,
+                k8s_external_nexus_db_survived,
             )?;
         }
         if delete_data && tc.target.kind == TargetType::Compose {
@@ -3121,6 +3136,7 @@ fn record_kept_data(
     observed_vm_host_ids: Option<&BTreeMap<String, String>>,
     kept_k8s_secrets: Option<&std::collections::BTreeSet<String>>,
     delete_data_non_k8s: bool,
+    delete_data_k8s_external_nexus: bool,
 ) -> Result<()> {
     let t = &tc.target;
     let (stack, env) = (run.stack.as_str(), run.environment.as_str());
@@ -3205,18 +3221,30 @@ fn record_kept_data(
         }
     };
     if let Some(k) = record.kubernetes.as_mut() {
-        // Data-keeping Kubernetes destroy intentionally deletes non-data owned Secrets while
-        // preserving data-coupled Secrets (such as `ferrum-nexus-credentials`,
-        // `ferrum-postgres-credentials`, or fallback managed-DB URL Secrets when the primary
-        // Postgres Secret is absent). Trim `secret_keys` to exactly the Secrets preserved so
-        // redeploy without local `.bastion/secrets/` recovers them cleanly without falsely
-        // refusing intentionally deleted non-data Secrets.
-        if let Some(kept) = kept_k8s_secrets {
-            k.secret_keys.retain(|name, _| kept.contains(name));
+        if delete_data_k8s_external_nexus {
+            // All cluster workloads/Secrets/PVCs were removed by `--delete-data` and only the
+            // referenced external Nexus database survives: clear destroyed cluster inventory while
+            // retaining `external_nexus_key_fingerprint`, `nexus_storages`, and `cluster_uid`.
+            k.helm_releases.clear();
+            k.secrets.clear();
+            k.secret_keys.clear();
+            k.manifest_objects.clear();
+            k.config_map = false;
+            k.postgres_pvc_uid = None;
         } else {
-            k.secret_keys.retain(|name, _| {
-                name == "ferrum-nexus-credentials" || name == "ferrum-postgres-credentials"
-            });
+            // Data-keeping Kubernetes destroy intentionally deletes non-data owned Secrets while
+            // preserving data-coupled Secrets (such as `ferrum-nexus-credentials`,
+            // `ferrum-postgres-credentials`, or fallback managed-DB URL Secrets when the primary
+            // Postgres Secret is absent). Trim `secret_keys` to exactly the Secrets preserved so
+            // redeploy without local `.bastion/secrets/` recovers them cleanly without falsely
+            // refusing intentionally deleted non-data Secrets.
+            if let Some(kept) = kept_k8s_secrets {
+                k.secret_keys.retain(|name, _| kept.contains(name));
+            } else {
+                k.secret_keys.retain(|name, _| {
+                    name == "ferrum-nexus-credentials" || name == "ferrum-postgres-credentials"
+                });
+            }
         }
     }
     if delete_data_non_k8s {
@@ -3770,8 +3798,43 @@ fn check_destroy_shared_namespaces(p: &Prepared, ex: &Executor, tcs: &[TargetCtx
 /// Remove managed resources of `tcs`. The caller has already obtained the environment
 /// confirmation (and `--allow-protected` for protected environments); those decisions are
 /// forwarded to the VM remove playbook as its explicit confirmation variables.
+/// Persist a backfilled non-Kubernetes Nexus key fingerprint and storage mode into
+/// `DeploymentRecord` (creating a record from preserved render identity when a legacy render-only
+/// deployment has none). Never overwrites an existing fingerprint on disagreement.
+fn backfill_non_k8s_nexus_binding(
+    ex: &Executor,
+    run: &RunRecord,
+    tc: &TargetCtx,
+    fp: String,
+    storage: &str,
+) -> Result<()> {
+    let mut rec = match state::DeploymentRecord::load(
+        ex.ctx.state,
+        ex.ctx.stack(),
+        ex.ctx.env(),
+        &tc.target.name,
+    )? {
+        Some(r) => r,
+        None => {
+            let identity = render::recorded_identity(&tc.dir)
+                .unwrap_or_else(|| render::identity(ex.ctx.eff, &tc.target));
+            state::DeploymentRecord::new(run, &tc.target.name, identity)
+        }
+    };
+    if let Some(existing_fp) = rec.nexus_key_fingerprint.as_deref()
+        && existing_fp != fp
+    {
+        rec.add_nexus_storage(storage);
+        return rec.save(ex.ctx.state);
+    }
+    rec.set_nexus_binding(fp, Some(storage));
+    rec.save(ex.ctx.state)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn destroy_targets(
     ex: &Executor,
+    run: &RunRecord,
     tcs: &[TargetCtx],
     delete_data: bool,
     allow_protected: bool,
@@ -3819,14 +3882,14 @@ pub fn destroy_targets(
             match t.kind {
                 TargetType::Compose => {
                     // Backfill legacy Compose Nexus key binding from `nexus.env` BEFORE `down` /
-                    // cleanup removes credentials, so a legacy Compose deployment against a
-                    // referenced external DB retains its key fingerprint across `--delete-data`.
-                    // Skip backfill if this target's deployed `bastion.env` proves Nexus was not
-                    // enabled on this target (so a sibling target's shared `nexus.env` is never
-                    // attached to an Edge-only target).
+                    // cleanup removes credentials, including render-only legacy deployments that
+                    // lack a `DeploymentRecord`. When a preserved `bastion.env` exists and proves
+                    // this target did not run the `nexus` profile, skip backfill regardless of any
+                    // undeployed edit in the current stack (so a sibling target's shared
+                    // `nexus.env` is never attached to an Edge-only target).
                     if rec
                         .as_ref()
-                        .is_some_and(|r| r.nexus_key_fingerprint.is_none())
+                        .is_none_or(|r| r.nexus_key_fingerprint.is_none())
                     {
                         let deployed_env = (!rendered_here.iter().any(|n| n == &t.name))
                             .then(|| {
@@ -3842,9 +3905,10 @@ pub fn destroy_targets(
                                 })
                             })
                         });
-                        let may_have_nexus = deployed_env.is_none()
-                            || deployed_has_nexus
-                            || exec::non_k8s_nexus_storage_mode(ex.ctx.eff, t).is_some();
+                        let may_have_nexus = match deployed_env.as_deref() {
+                            Some(_) => deployed_has_nexus,
+                            None => true,
+                        };
                         if may_have_nexus {
                             let nexus_env = render::compose::secrets_dir(ex.ctx).join("nexus.env");
                             match ex.read_compose_env_key(&nexus_env, "NEXUS_SECRET_KEY") {
@@ -3853,10 +3917,18 @@ pub fn destroy_targets(
                                         "sha256:{}",
                                         crate::util::sha256_hex(sv.expose().as_bytes())
                                     );
+                                    // Infer storage strictly from the deployed render (`FERRUM_NEXUS_DB_DRIVER`
+                                    // and `COMPOSE_PROFILES` in `bastion.env` + `NEXUS_DB_URL` in
+                                    // `nexus.env`); never fall back to the current (possibly edited)
+                                    // stack — use `unknown-legacy` when the deployed backend cannot
+                                    // be proved.
                                     let inferred_st = if let Some(text) = deployed_env.as_deref() {
                                         let driver = text
                                             .lines()
-                                            .find_map(|l| l.strip_prefix("NEXUS_DB_DRIVER="))
+                                            .find_map(|l| {
+                                                l.strip_prefix("FERRUM_NEXUS_DB_DRIVER=")
+                                                    .or_else(|| l.strip_prefix("NEXUS_DB_DRIVER="))
+                                            })
                                             .map(|v| {
                                                 v.trim().trim_matches(|c| c == '"' || c == '\'')
                                             });
@@ -3887,39 +3959,20 @@ pub fn destroy_targets(
                                                 }
                                             }
                                             Some(_) => "referenced",
-                                            None => exec::non_k8s_nexus_storage_mode(ex.ctx.eff, t)
-                                                .unwrap_or("unknown-legacy"),
+                                            None => "unknown-legacy",
                                         }
                                     } else {
-                                        exec::non_k8s_nexus_storage_mode(ex.ctx.eff, t)
-                                            .unwrap_or("unknown-legacy")
+                                        "unknown-legacy"
                                     };
-                                    match state::DeploymentRecord::load(
-                                        ex.ctx.state,
-                                        ex.ctx.stack(),
-                                        ex.ctx.env(),
-                                        &t.name,
-                                    ) {
-                                        Ok(Some(mut r)) => {
-                                            r.set_nexus_binding(fp, Some(inferred_st));
-                                            if let Err(e) = r.save(ex.ctx.state) {
-                                                a.act(
-                                                    &t.name,
-                                                    "backfill Compose nexus.env key binding".into(),
-                                                    Err(e),
-                                                );
-                                                continue;
-                                            }
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            a.act(
-                                                &t.name,
-                                                "backfill Compose nexus.env key binding".into(),
-                                                Err(e),
-                                            );
-                                            continue;
-                                        }
+                                    if let Err(e) =
+                                        backfill_non_k8s_nexus_binding(ex, run, tc, fp, inferred_st)
+                                    {
+                                        a.act(
+                                            &t.name,
+                                            "backfill Compose nexus.env key binding".into(),
+                                            Err(e),
+                                        );
+                                        continue;
                                     }
                                 }
                                 Ok(None) => {}
@@ -4150,101 +4203,169 @@ pub fn destroy_targets(
                                         );
                                     }
                                     let guard_val = Value::Object(guard_map);
-                                    let spec = tc.ansible_with_opts(
-                                        ex.ctx,
-                                        render::vm::REMOVE_PLAYBOOK,
-                                        &extra,
-                                        Some(&guard_val),
-                                        limit.as_deref(),
-                                    );
-                                    let mut observed_ids: BTreeMap<String, String> =
-                                        BTreeMap::new();
-                                    let r = ex.run(&spec).and_then(|o| {
-                                        let completed =
-                                            exec::ansible_completed_host_ids(&o.stdout, "remove");
-                                        let completed_names: std::collections::BTreeSet<String> =
-                                            completed.keys().cloned().collect();
-                                        if completed.is_empty() {
-                                            return Err(BastionError::failure(
-                                                "BST-6015",
-                                                format!(
-                                                    "ansible-playbook {} exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry): refusing to treat removal as succeeded",
-                                                    render::vm::REMOVE_PLAYBOOK
-                                                ),
-                                            )
-                                            .with_hint(
-                                                "check that the inventory defines hosts in the Ferrum groups and that no Ansible tag/limit filter skipped removal, then rerun destroy",
-                                            ));
-                                        }
-                                        let missing: Vec<String> = expected
-                                            .difference(&completed_names)
-                                            .cloned()
-                                            .collect();
-                                        if !missing.is_empty() {
-                                            return Err(BastionError::failure(
-                                                "BST-6015",
-                                                format!(
-                                                    "ansible-playbook {} did not remove recorded VM host(s) {}: refusing to treat partial VM removal as succeeded",
-                                                    render::vm::REMOVE_PLAYBOOK,
-                                                    missing.join(", ")
-                                                ),
-                                            )
-                                            .with_hint(
-                                                "restore the missing host(s) in the inventory so remove.yml tears them down (or pass --retire-vm-host <host> for already-decommissioned hosts), then rerun destroy",
-                                            ));
-                                        }
-                                        let extra_hosts: Vec<String> = completed_names
-                                            .difference(&expected)
-                                            .cloned()
-                                            .collect();
-                                        if !extra_hosts.is_empty() && !expected.is_empty() {
-                                            return Err(BastionError::failure(
-                                                "BST-6015",
-                                                format!(
-                                                    "ansible-playbook {} matched unexpected VM host(s) {} not in the authorized host set: refusing to treat removal as succeeded",
-                                                    render::vm::REMOVE_PLAYBOOK,
-                                                    extra_hosts.join(", ")
-                                                ),
-                                            ));
-                                        }
-                                        if let Some(mismatch) = exec::vm_host_id_mismatch(
-                                            &recorded_ids,
-                                            &completed,
-                                            &excluded_ids,
-                                        ) {
-                                            return Err(BastionError::failure("BST-6015", mismatch)
-                                                .with_hint(
-                                                    "confirm the original VM is stopped and pass --accept-vm-host-id <host> (or remove the host from inventory and pass --retire-vm-host <host>), then rerun destroy",
-                                                ));
-                                        }
-                                        for (h, id) in completed {
-                                            if let Some(host_id) = id {
-                                                observed_ids.insert(h, host_id);
+                                    // For legacy VM targets (no `nexusKeyFingerprint` recorded yet)
+                                    // that may run Nexus, run read-only `identify.yml` BEFORE
+                                    // destructive `remove.yml` deletes `ferrum-nexus.secrets.env`
+                                    // and `.bastion-nexus-key.sha256`, persisting the verified key
+                                    // binding durably so an interrupted or partially failed removal
+                                    // never loses the binding for a surviving referenced database.
+                                    let vm_may_have_nexus = ex.ctx.eff.nexus_enabled()
+                                        || std::fs::read_to_string(tc.dir.join("inventory.yml"))
+                                            .is_ok_and(|s| s.contains("ferrum_nexus"))
+                                        || tc.dir.join("group_vars/ferrum_nexus.yml").is_file();
+                                    let needs_vm_nexus_preflight = delete_data
+                                        && vm_may_have_nexus
+                                        && rec
+                                            .as_ref()
+                                            .is_none_or(|r| r.nexus_key_fingerprint.is_none())
+                                        && tc.dir.join(render::vm::IDENTIFY_PLAYBOOK).is_file()
+                                        && !expected.is_empty();
+                                    let mut preflight_failed = false;
+                                    if needs_vm_nexus_preflight {
+                                        let id_spec = tc.ansible_with_opts(
+                                            ex.ctx,
+                                            render::vm::IDENTIFY_PLAYBOOK,
+                                            &[],
+                                            Some(&guard_val),
+                                            limit.as_deref(),
+                                        );
+                                        let pre_res = ex.run(&id_spec).and_then(|id_out| {
+                                            match exec::parse_ansible_nexus_key_state(&id_out.stdout) {
+                                                Some(exec::AnsibleNexusKeyState::Present(fp)) => {
+                                                    let st = if std::fs::read_to_string(
+                                                        tc.dir.join("group_vars/ferrum_nexus.yml"),
+                                                    )
+                                                    .is_ok_and(|s| {
+                                                        s.lines().any(|l| {
+                                                            let t = l.trim();
+                                                            t == "ferrum_nexus_db_driver: sqlite"
+                                                                || t == "ferrum_nexus_db_driver: \"sqlite\""
+                                                                || t == "ferrum_nexus_db_driver: 'sqlite'"
+                                                        })
+                                                    }) {
+                                                        "sqlite"
+                                                    } else {
+                                                        "referenced"
+                                                    };
+                                                    backfill_non_k8s_nexus_binding(ex, run, tc, fp, st)?;
+                                                }
+                                                Some(exec::AnsibleNexusKeyState::Conflict) => {
+                                                    return Err(BastionError::failure(
+                                                        "BST-6113",
+                                                        format!(
+                                                            "refusing to remove VM target {}: Nexus host has conflicting or malformed NEXUS_SECRET_KEY state before teardown",
+                                                            t.name
+                                                        ),
+                                                    ));
+                                                }
+                                                Some(exec::AnsibleNexusKeyState::UnverifiedData) => {
+                                                    return Err(BastionError::failure(
+                                                        "BST-6113",
+                                                        format!(
+                                                            "refusing to remove VM target {}: Nexus data directory holds files without an installed secret file or retained key fingerprint marker",
+                                                            t.name
+                                                        ),
+                                                    ));
+                                                }
+                                                Some(exec::AnsibleNexusKeyState::Fresh) | None => {}
                                             }
+                                            Ok(())
+                                        });
+                                        if let Err(e) = pre_res {
+                                            a.act(&t.name, id_spec.display(), Err(e));
+                                            preflight_failed = true;
                                         }
-                                        if let Some((fp, driver)) =
-                                            exec::parse_ansible_nexus_key_fingerprint(&o.stdout)
-                                            && let Some(mut r) = state::DeploymentRecord::load(
-                                                ex.ctx.state,
-                                                ex.ctx.stack(),
-                                                ex.ctx.env(),
-                                                &t.name,
-                                            )?
-                                        {
-                                            let st = if driver == "sqlite" {
-                                                "sqlite"
-                                            } else {
-                                                "referenced"
-                                            };
-                                            r.set_nexus_binding(fp, Some(st));
-                                            r.save(ex.ctx.state)?;
-                                        }
-                                        Ok(())
-                                    });
-                                    if r.is_ok() && !observed_ids.is_empty() {
-                                        a.vm_host_ids.insert(t.name.clone(), observed_ids);
                                     }
-                                    a.act(&t.name, spec.display(), r);
+                                    if !preflight_failed {
+                                        let spec = tc.ansible_with_opts(
+                                            ex.ctx,
+                                            render::vm::REMOVE_PLAYBOOK,
+                                            &extra,
+                                            Some(&guard_val),
+                                            limit.as_deref(),
+                                        );
+                                        let mut observed_ids: BTreeMap<String, String> =
+                                            BTreeMap::new();
+                                        let r = ex.run(&spec).and_then(|o| {
+                                            let completed =
+                                                exec::ansible_completed_host_ids(&o.stdout, "remove");
+                                            let completed_names: std::collections::BTreeSet<String> =
+                                                completed.keys().cloned().collect();
+                                            if completed.is_empty() {
+                                                return Err(BastionError::failure(
+                                                    "BST-6015",
+                                                    format!(
+                                                        "ansible-playbook {} exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry): refusing to treat removal as succeeded",
+                                                        render::vm::REMOVE_PLAYBOOK
+                                                    ),
+                                                )
+                                                .with_hint(
+                                                    "check that the inventory defines hosts in the Ferrum groups and that no Ansible tag/limit filter skipped removal, then rerun destroy",
+                                                ));
+                                            }
+                                            let missing: Vec<String> = expected
+                                                .difference(&completed_names)
+                                                .cloned()
+                                                .collect();
+                                            if !missing.is_empty() {
+                                                return Err(BastionError::failure(
+                                                    "BST-6015",
+                                                    format!(
+                                                        "ansible-playbook {} did not remove recorded VM host(s) {}: refusing to treat partial VM removal as succeeded",
+                                                        render::vm::REMOVE_PLAYBOOK,
+                                                        missing.join(", ")
+                                                    ),
+                                                )
+                                                .with_hint(
+                                                    "restore the missing host(s) in the inventory so remove.yml tears them down (or pass --retire-vm-host <host> for already-decommissioned hosts), then rerun destroy",
+                                                ));
+                                            }
+                                            let extra_hosts: Vec<String> = completed_names
+                                                .difference(&expected)
+                                                .cloned()
+                                                .collect();
+                                            if !extra_hosts.is_empty() && !expected.is_empty() {
+                                                return Err(BastionError::failure(
+                                                    "BST-6015",
+                                                    format!(
+                                                        "ansible-playbook {} matched unexpected VM host(s) {} not in the authorized host set: refusing to treat removal as succeeded",
+                                                        render::vm::REMOVE_PLAYBOOK,
+                                                        extra_hosts.join(", ")
+                                                    ),
+                                                ));
+                                            }
+                                            if let Some(mismatch) = exec::vm_host_id_mismatch(
+                                                &recorded_ids,
+                                                &completed,
+                                                &excluded_ids,
+                                            ) {
+                                                return Err(BastionError::failure("BST-6015", mismatch)
+                                                    .with_hint(
+                                                        "confirm the original VM is stopped and pass --accept-vm-host-id <host> (or remove the host from inventory and pass --retire-vm-host <host>), then rerun destroy",
+                                                    ));
+                                            }
+                                            for (h, id) in completed {
+                                                if let Some(host_id) = id {
+                                                    observed_ids.insert(h, host_id);
+                                                }
+                                            }
+                                            if let Some((fp, driver)) =
+                                                exec::parse_ansible_nexus_key_fingerprint(&o.stdout)
+                                            {
+                                                let st = if driver == "sqlite" {
+                                                    "sqlite"
+                                                } else {
+                                                    "referenced"
+                                                };
+                                                backfill_non_k8s_nexus_binding(ex, run, tc, fp, st)?;
+                                            }
+                                            Ok(())
+                                        });
+                                        if r.is_ok() && !observed_ids.is_empty() {
+                                            a.vm_host_ids.insert(t.name.clone(), observed_ids);
+                                        }
+                                        a.act(&t.name, spec.display(), r);
+                                    }
                                 }
                             }
                         }
