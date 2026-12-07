@@ -4,7 +4,7 @@ galaxy_info:
   author: Ferrum Bastion
   description: Run a single Ferrum Nexus instance from a digest-pinned image under systemd.
   license: Apache-2.0
-  min_ansible_version: "2.16"
+  min_ansible_version: "2.17"
   platforms:
     - name: Ubuntu
       versions: [jammy, noble]

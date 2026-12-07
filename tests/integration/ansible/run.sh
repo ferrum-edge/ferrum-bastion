@@ -5,7 +5,7 @@
 #   tests/integration/ansible/run.sh                # static checks + converge
 #   tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check
 #
-# Needs: docker, python3, ansible-core >= 2.16, ansible-lint, yamllint and the community.docker
+# Needs: docker, python3, ansible-core >= 2.17, ansible-lint, yamllint and the community.docker
 # collection (docker connection plugin). BASTION_IT_COLLECTIONS_PATH is passed to Ansible as
 # ANSIBLE_COLLECTIONS_PATH when set. The converge downloads the Edge release binary from GitHub.
 # Scratch output: tests/integration/ansible/.work/ (git-ignored); evidence (redacted logs and
@@ -245,6 +245,34 @@ record "site.yml first converge (unit active, /health ready, sha256 = catalog, u
 play site-2 0 site.yml
 [[ "$play_changed" == "0" ]] || die "second converge changed=$play_changed"
 record "site.yml second converge" "pass (changed=0)" "$play_seconds"
+
+# 2b. A host recorded for another stack is refused before any change; bastion_adopt_host takes it over.
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["stack"] = "other-stack"
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+play site-foreign fail site.yml
+grep -q 'bastion_adopt_host=true' "$work/site-foreign.log" || die "foreign ownership record was not refused by ferrum_host"
+[[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed on a host owned by another stack"
+in_target python3 -c '
+import json
+assert json.load(open("/etc/ferrum/bastion.json"))["stack"] == "other-stack"
+' || die "site.yml overwrote another stack's ownership record"
+record "site.yml refuses a host recorded for another stack (record kept, changed=0)" pass "$play_seconds"
+play remove-foreign fail remove.yml -e bastion_remove_confirm=ansible
+grep -q 'PLAY \[Remove Ferrum' "$work/remove-foreign.log" && die "remove.yml went on to remove another stack's host"
+in_target test -f /usr/local/bin/ferrum-edge || die "remove.yml removed files from another stack's host"
+record "remove.yml refuses a host recorded for another stack" pass "$play_seconds"
+play site-adopt 0 site.yml -e bastion_adopt_host=true
+in_target python3 -c '
+import json
+r = json.load(open("/etc/ferrum/bastion.json"))
+assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
+' || die "bastion_adopt_host=true did not rewrite the ownership record"
+record "site.yml -e bastion_adopt_host=true adopts the host (record rewritten)" "pass (changed=$play_changed)" "$play_seconds"
 
 # 3. Verify and drift (no changes).
 play verify-1 0 verify.yml

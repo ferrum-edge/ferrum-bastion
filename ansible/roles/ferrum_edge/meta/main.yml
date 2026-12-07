@@ -4,7 +4,7 @@ galaxy_info:
   author: Ferrum Bastion
   description: Install and run Ferrum Edge under systemd from the sha256-verified release binary or the digest-pinned image.
   license: Apache-2.0
-  min_ansible_version: "2.16"
+  min_ansible_version: "2.17"
   platforms:
     - name: Ubuntu
       versions: [jammy, noble]

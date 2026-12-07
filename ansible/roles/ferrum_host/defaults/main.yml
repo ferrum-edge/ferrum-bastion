@@ -5,6 +5,10 @@
 # Ownership record (/etc/ferrum/bastion.json, render contract section 7).
 ferrum_host_lock_digest: "{{ bastion_lock_digest | default('') }}"
 ferrum_host_config_dir: /etc/ferrum
+# A host whose record names another stack or environment (or is not `managed`) is refused before
+# anything changes. -e bastion_adopt_host=true takes it over for this run (the record is rewritten,
+# and from then on only this stack's remove.yml acts on it). Meant for one deliberate run, not group_vars.
+ferrum_host_adopt: "{{ bastion_adopt_host | default(false) | bool }}"
 
 # Packages installed on every host (Debian/Ubuntu and RHEL-family names).
 ferrum_host_packages_debian: [ca-certificates, gnupg]

@@ -4,7 +4,7 @@ galaxy_info:
   author: Ferrum Bastion
   description: Run Ferrum Foundry from its digest-pinned image under systemd (trusted-proxy auth by default).
   license: Apache-2.0
-  min_ansible_version: "2.16"
+  min_ansible_version: "2.17"
   platforms:
     - name: Ubuntu
       versions: [jammy, noble]

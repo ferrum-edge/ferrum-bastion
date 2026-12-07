@@ -15,6 +15,11 @@ argument_specs:
         description: sha256 of ferrum-stack.lock (from bastion_lock_digest); empty when deployed by hand.
       ferrum_host_config_dir:
         type: path
+      ferrum_host_adopt:
+        type: bool
+        description: >-
+          Take over a host whose /etc/ferrum/bastion.json records another stack, environment or a
+          non-managed ownership (from -e bastion_adopt_host=true; default false: such hosts are refused).
       ferrum_host_packages_debian:
         type: list
         elements: str

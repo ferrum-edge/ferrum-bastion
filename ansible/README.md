@@ -5,7 +5,7 @@ bundle works without the Bastion CLI: write `inventory.yml` and `group_vars/all/
 hand (examples in `inventories/examples/`), export the secrets, run the playbooks. The CLI writes
 the same two files (render contract section 4) and runs the same playbooks.
 
-Requirements: ansible-core 2.16 or later on the controller; targets with systemd, Python 3 and
+Requirements: ansible-core 2.17 or later on the controller; targets with systemd, Python 3 and
 sudo (Ubuntu 22.04/24.04, Debian 12, RHEL 9 family). The Edge release binary needs glibc 2.34 or later.
 
 ## Layout
@@ -15,7 +15,7 @@ sudo (Ubuntu 22.04/24.04, Debian 12, RHEL 9 family). The Edge release binary nee
 | `ansible.cfg` | Inventory `inventory.yml`, roles from `roles/`, `become: true`, SSH pipelining |
 | `playbooks/site.yml` | Converge: host prep, container runtime (where needed), Edge control planes, then gateways/data planes, Foundry, Nexus |
 | `playbooks/verify.yml` | Read-only checks: units enabled and active, health endpoints, binary sha256, env file permissions, ownership record |
-| `playbooks/upgrade.yml` | Rolling upgrade: CP one at a time, then gateways/DPs (`serial`, default 1), health gate per host, `max_fail_percentage: 0` |
+| `playbooks/upgrade.yml` | Ownership check, then rolling upgrade: CP one at a time, then gateways/DPs (`serial`, default 1), health gate per host, `max_fail_percentage: 0` |
 | `playbooks/remove.yml` | Removes what Bastion installed; needs `-e bastion_remove_confirm=<environment>` |
 | `playbooks/drift.yml` | `site.yml` in check mode; refuses to run without `--check` |
 | `roles/ferrum_host` | Packages, time sync, kernel and file-descriptor tuning, `/etc/ferrum/bastion.json` |
@@ -68,6 +68,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | `ferrum_foundry_image` | catalog digest | Foundry image |
 | `ferrum_nexus_image` | — (required) | Nexus image; Nexus publishes none |
 | `bastion_lock_digest` | — | Optional: recorded as `lockDigest` in `bastion.json` |
+| `bastion_adopt_host` | `false` | Pass once as `-e bastion_adopt_host=true` to take over a host recorded for another stack or environment (see Operations); the CLI never sets it |
 
 Role defaults (`roles/*/defaults/main.yml`) document everything else, for example
 `ferrum_foundry_admin_url`, `ferrum_foundry_auth_mode`, `ferrum_nexus_public_url` (required),
@@ -115,6 +116,13 @@ A secret that is unset on a later run is removed from the secrets file (the file
   database/cp mode and Nexus run forward-only migrations: take the paired backup first and add
   `-e bastion_upgrade_backup_confirmed=true`. `-e bastion_upgrade_serial=25%` widens batches.
   Remove a host from its load balancer yourself if you need zero-error drains.
+- **Ownership.** `site.yml` reads `/etc/ferrum/bastion.json` before it changes anything and
+  refuses a host whose record names another stack or environment, or an ownership other than
+  `managed`, instead of overwriting the record (which would also let this stack's `remove.yml`
+  delete the other install). `upgrade.yml` and `remove.yml` require the record to match. To move a
+  host to this stack deliberately, run `ansible-playbook playbooks/site.yml -e bastion_adopt_host=true`
+  once from the bundle (the CLI does not pass this flag); the units of the other stack's install
+  are then converged to this stack's settings.
 - **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
   Hosts whose `/etc/ferrum/bastion.json` does not record this stack and environment as `managed`
   are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless

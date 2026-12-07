@@ -5,7 +5,7 @@ tests/integration/ansible/run.sh                # static checks + real converge 
 tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check only
 ```
 
-Needs Docker, Python 3, ansible-core 2.16+, ansible-lint, yamllint and the `community.docker`
+Needs Docker, Python 3, ansible-core 2.17+, ansible-lint, yamllint and the `community.docker`
 collection (set `BASTION_IT_COLLECTIONS_PATH` if it is not on Ansible's default path). The
 converge downloads the Edge release binary from GitHub. Output: `.work/evidence/RESULTS.md` and
 redacted playbook logs (CI uploads `.work/evidence/`). The test container and the test image tag
@@ -24,7 +24,10 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,
    installed unit byte-identical to `vm/systemd/ferrum-edge.service`, env files 0640 root:ferrum,
    `/etc/ferrum/bastion.json` correct.
-3. Second `site.yml`: `changed=0`.
+3. Second `site.yml`: `changed=0`. Then `/etc/ferrum/bastion.json` is edited to name another stack:
+   `site.yml` refuses the host before any change (`changed=0`, record kept), `remove.yml` with
+   confirmation refuses it too, and `site.yml -e bastion_adopt_host=true` takes it over (record
+   rewritten to this stack).
 4. `verify.yml`: `changed=0`. `drift.yml --check --diff`: `changed=0`; without `--check` it refuses
    before any host play.
 5. Drift: an env file edited on the host is reported by `drift.yml` (host untouched) and repaired
@@ -45,11 +48,14 @@ Every playbook log is checked for the exported secret values (the run fails if o
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
-2026-12-06, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1, ansible-lint 26.11.1):
+2026-12-07T01:52:04Z, PASS, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1, ansible-lint 26.11.1):
 
 - `ferrum_host` and `ferrum_edge` (binary method, file mode) on Ubuntu 24.04 arm64: converge,
   idempotency, verify, drift detection, validated resources swap with SIGHUP reload, upgrade
   no-op with health gate, confirmed removal.
+- Host ownership: a host whose `/etc/ferrum/bastion.json` names another stack is refused by
+  `site.yml` (record kept, nothing changed) and by `remove.yml`; `-e bastion_adopt_host=true` takes
+  it over and rewrites the record.
 - Secret handling: values only from `BASTION_SECRET_*`, written 0640 root:ferrum, absent from output.
 - The standalone cloud-init user data installs and starts Edge (applied by a harness, see below).
 

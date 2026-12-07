@@ -6,6 +6,46 @@
     fail_msg: "ferrum_host supports Debian/Ubuntu and RHEL-family Linux, not {{ ansible_facts['distribution'] }}"
     quiet: true
 
+# A host already recorded for another stack or environment is not taken over silently: that would
+# also let remove.yml for this stack delete the other stack's install. Checked before any change.
+- name: Look for an existing ownership record
+  ansible.builtin.stat:
+    path: "{{ ferrum_host_config_dir }}/bastion.json"
+  register: ferrum_host_record_stat
+
+- name: Read the existing ownership record
+  ansible.builtin.slurp:
+    src: "{{ ferrum_host_config_dir }}/bastion.json"
+  register: ferrum_host_record_existing
+  when: ferrum_host_record_stat.stat.exists
+
+- name: Refuse a host owned by another stack or environment
+  ansible.builtin.assert:
+    that:
+      - ferrum_host_record.ownership | default('') == 'managed'
+      - ferrum_host_record.stack | default('') == bastion_stack
+      - ferrum_host_record.environment | default('') == bastion_environment
+    fail_msg: >-
+      {{ ferrum_host_config_dir }}/bastion.json on {{ inventory_hostname }} records
+      {{ ferrum_host_record.stack | default('?') }}/{{ ferrum_host_record.environment | default('?') }}
+      ({{ ferrum_host_record.ownership | default('?') }}), not {{ bastion_stack }}/{{ bastion_environment }} (managed).
+      Refusing to take the host over; if this stack should own it, re-run once with -e bastion_adopt_host=true.
+    quiet: true
+  vars:
+    ferrum_host_record: "{{ ferrum_host_record_existing.content | b64decode | from_json }}"
+  when:
+    - ferrum_host_record_stat.stat.exists
+    - not (ferrum_host_adopt | bool)
+
+- name: Report the adopted host
+  ansible.builtin.debug:
+    msg: >-
+      bastion_adopt_host=true: {{ inventory_hostname }} is recorded for {{ bastion_stack }}/{{ bastion_environment }},
+      replacing {{ ferrum_host_record_existing.content | b64decode | truncate(512) }}
+  when:
+    - ferrum_host_record_stat.stat.exists
+    - ferrum_host_adopt | bool
+
 - name: Install base packages (Debian family)
   ansible.builtin.apt:
     name: "{{ ferrum_host_packages_debian + (['systemd-timesyncd'] if ferrum_host_time_sync else []) }}"
