@@ -166,7 +166,7 @@ database:
   driver: sqlite               # sqlite|postgres|mysql|mongodb
   existingSecret: ""           # key: url  (not used for sqlite)
 persistence: {enabled: true, size: 1Gi, storageClass: ""}   # sqlite only
-existingSecret: ""             # keys: secret-key, admin-jwt-secret, bootstrap-token
+existingSecret: ""             # keys: secret-key, admin-jwt-secret, optional bootstrap-token
 smtp: {host: "", port: 587, secure: false, user: "", from: "", passwordSecret: {name: "", key: smtp-password}}
 service: {type: ClusterIP, port: 80}
 resources: {}
@@ -204,7 +204,7 @@ charts; names are fixed per release:
 | `ferrum-cp-grpc-tls` | `tls.crt`, `tls.key`, `ca.crt` (cp-dp only; mounted by `ferrum-cp` as the gRPC server certificate and by `ferrum-dp` as the CA; SAN is the CP gRPC Service DNS name) |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
-| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, `bootstrap-token` |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` (only with `spec.secrets.nexusBootstrapToken`; the chart's reference is `optional: true`) |
 | `ferrum-nexus-db` | `url` |
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 

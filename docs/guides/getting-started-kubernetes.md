@@ -97,7 +97,7 @@ Secrets in the target namespace (names are fixed by the render contract, section
 | `ferrum-cp-grpc-tls`, `ferrum-cp-grpc-ca` | cp-dp mode only; data planes get the CA-only Secret |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
-| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, `bootstrap-token` |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` |
 | `ferrum-nexus-db` | `url` |
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 

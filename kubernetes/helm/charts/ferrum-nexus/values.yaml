@@ -62,7 +62,8 @@ persistence:
   annotations: {}
 
 # Secret with keys secret-key (NEXUS_SECRET_KEY), admin-jwt-secret (FERRUM_ADMIN_JWT_SECRET,
-# = Edge admin JWT secret) and bootstrap-token (NEXUS_BOOTSTRAP_TOKEN).
+# = Edge admin JWT secret) and, optionally, bootstrap-token (NEXUS_BOOTSTRAP_TOKEN; without the
+# key the variable stays unset, which ferrum-nexus@v1.0.0 server/src/config/index.ts:643 allows).
 # Bastion name: ferrum-nexus-credentials
 existingSecret: ""
 

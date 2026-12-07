@@ -154,6 +154,17 @@ for label in gateway-http3-ferrum-edge e2e-http3-ferrum-edge; do
   fi
 done
 
+# 3c. Optional keys stay optional: NEXUS_BOOTSTRAP_TOKEN is optional upstream (ferrum-nexus@v1.0.0
+# server/src/config/index.ts:643) and Bastion writes the key only with spec.secrets.nexusBootstrapToken,
+# so the bridge chart's secretKeyRef must not block pod start when the key is absent.
+if helm template ferrum-nexus "$K8S/helm/charts/ferrum-nexus" -f "$K8S/helm/charts/ferrum-nexus/ci/postgres-values.yaml" \
+    --namespace ferrum --kube-version "$KUBE_VERSION" 2>/dev/null \
+    | grep -A5 -- '- name: NEXUS_BOOTSTRAP_TOKEN$' | grep -q 'optional: true'; then
+  ok "ferrum-nexus: the bootstrap-token secretKeyRef is optional"
+else
+  bad "ferrum-nexus: the bootstrap-token secretKeyRef is not optional (pods fail without the key)"
+fi
+
 # 4. Negative renders: each must FAIL with the expected message --------------------------------------
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"
 NEXUS="$K8S/helm/charts/ferrum-nexus"
