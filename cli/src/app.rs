@@ -1920,7 +1920,19 @@ fn destroy_kubernetes_locked(
                     "--timeout",
                     &format!("{}s", tc.timeout.as_secs()),
                 ]);
-                a.run(name, &spec);
+                // A release that is still installed (or partly) keeps using its claims,
+                // Secrets and ConfigMap: removing them now would break its running pods.
+                if !a.run(name, &spec) {
+                    a.skip(
+                        name,
+                        "remaining removals of this target".into(),
+                        format!(
+                            "not attempted: helm uninstall {} failed, so its PersistentVolumeClaims, Secrets, ConfigMap and namespace are left in place; fix the cause and run destroy again",
+                            r.name
+                        ),
+                    );
+                    return false;
+                }
             } else if present.contains(&r.name) {
                 a.skip(
                     name,

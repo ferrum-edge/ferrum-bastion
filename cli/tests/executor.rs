@@ -1331,6 +1331,51 @@ fn kubernetes_destroy_removes_nothing_when_helm_list_fails() {
     );
 }
 
+/// A Helm uninstall that fails (RBAC refuses a workload, a timeout) stops the target: the
+/// claims, Secrets, ConfigMap and namespace its still-running pods use stay in place.
+#[test]
+fn kubernetes_destroy_stops_when_an_uninstall_fails() {
+    let f = k8s_fixture();
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    fake.fail(
+        &["helm", "uninstall", "ferrum-edge"],
+        1,
+        "Error: deployments.apps \"ferrum-edge\" is forbidden",
+    );
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_ne!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    // Releases are removed in reverse rollout order: ferrum-edge first, so nothing else went.
+    assert_eq!(find(&calls, &["helm", "uninstall"]).len(), 1);
+    for kind in ["pvc", "secret", "configmap", "namespace"] {
+        assert!(
+            find(&calls, &["delete", kind]).is_empty(),
+            "{kind}: {:#?}",
+            fake.lines()
+        );
+    }
+    let stop = action(&doc, "remaining removals of this target");
+    assert_eq!(stop["status"], "skipped", "{doc:#}");
+    assert!(
+        stop["detail"]
+            .as_str()
+            .unwrap()
+            .contains("helm uninstall ferrum-edge failed"),
+        "{doc:#}"
+    );
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("secret".into(), "ferrum-edge-credentials".into()))
+    );
+    assert!(
+        c.objects
+            .contains_key(&("namespace".into(), "ferrum".into()))
+    );
+    // The destroy's own Lease is still released.
+    assert!(c.lease.is_none());
+}
+
 #[test]
 fn kubernetes_drift_names_hand_edited_workloads() {
     let f = k8s_fixture();

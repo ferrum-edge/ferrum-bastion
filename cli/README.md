@@ -246,8 +246,9 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
   destroy never takes over a live Lease), renews it before each removal and releases it at the
   end. It uninstalls only the layout's releases that `helm list --selector <those labels>`
-  returns (if `helm list` fails, nothing at all is removed: the target's destroy is `failed`),
-  deletes PVCs only of owned `ferrum-postgres`/`ferrum-nexus` releases, and deletes Secrets and
+  returns (if `helm list` fails, nothing at all is removed: the target's destroy is `failed`;
+  if an uninstall fails, the target's PVCs, Secrets, ConfigMap and namespace stay, because the
+  release's pods may still use them), deletes PVCs only of owned `ferrum-postgres`/`ferrum-nexus` releases, and deletes Secrets and
   the ConfigMap by name only after reading their labels; a release or object without them is
   reported `skipped` and left in place.
 - `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
