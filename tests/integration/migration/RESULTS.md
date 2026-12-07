@@ -109,7 +109,11 @@ single-budget `bastion-postgres` `startupProbe` reconciliation): **exit 0, 41 PA
 `failures: 0`**, 32 s. Re-run 2026-12-07T18:07Z with the release build of commit `f647199`
 (round-21 destroy-marker provenance across deploy/retry, fresh-runner `unknown-legacy` marker
 preservation, relative local-backend destroy working directory, and transient PVC UID read-error
-tolerance): **exit 0, 41 PASS, `failures: 0`**, 32 s.
+tolerance): **exit 0, 41 PASS, `failures: 0`**, 32 s. Re-run 2026-12-07T18:27Z with the release
+build of commit `9c6fdd2` (round-22 established vs pending Nexus history, pre-marker live key
+`unknown-legacy` initialization, confirmed-ownership marker retention before namespace deletion,
+target-bound fingerprint verification on live Nexus Secrets, and honest cloud-qualification
+time-budget/billing guidance): **exit 0, 41 PASS, `failures: 0`**, 32 s.
 
 ## Cases
 
