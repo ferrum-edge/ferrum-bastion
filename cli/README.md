@@ -54,7 +54,8 @@ environments), `--confirm <env>` (protected environments), `--ignore-maintenance
 `--force-unlock` (take over a Kubernetes Lease of a dead run, never one without this stack
 environment's ownership labels, BST-5308; `destroy` has no such flag and never takes over a live
 Lease), `--resume <run-id>` (skip the succeeded steps of a failed run with the same lock, command
-and target selection, BST-5012; infrastructure is planned and gated again unless its apply
+and target selection, BST-5012; a run that succeeded, or that another run of the environment
+followed, is not resumed; infrastructure is planned and gated again unless its apply
 succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:

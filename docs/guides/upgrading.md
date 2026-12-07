@@ -90,7 +90,7 @@ ferrum-bastion deploy --env production --confirm production
 ```
 
 - **Promotion.** With `promotesFrom: staging` on production, production refuses a lock that every
-  staging target has not deployed successfully (BST-5103).
+  staging target has not deployed and verified in its latest run that changed it (BST-5103).
 - **Protected environments** also refuse `--update-lock`.
 - **Upgrade order.** Within a deployment, `deploy` upgrades in catalog order: Edge control planes
   before data planes, and Edge before Foundry and Nexus.

@@ -103,7 +103,7 @@ inside a wave run in parallel up to `maxParallel`. A failure stops new work in t
 (`haltOnFailure`) and never triggers changes in other targets or environments. Protected environments
 require explicit confirmation, honour maintenance windows, and can require promotion
 (`promotesFrom`: every target of the previous environment must have been deployed and verified
-successfully with the same lock digest).
+with the same lock digest by the latest run that changed it).
 
 ## State and ownership
 

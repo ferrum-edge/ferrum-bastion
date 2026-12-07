@@ -2257,6 +2257,50 @@ fn a_run_resumes_only_under_its_own_command_and_targets() {
     let (code, doc) = resume(&["deploy", "--env", "staging", "--target", "dc1"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(doc["runId"], run_id.as_str());
+    // A run that succeeded has nothing left to resume: resuming it again would record its old
+    // results as a new success.
+    let (code, doc) = resume(&["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5012"), "{doc:#}");
+    assert!(text.contains("already succeeded"), "{doc:#}");
+}
+
+#[test]
+fn a_run_followed_by_another_run_is_not_resumed() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        2,
+        "fatal: gw-1 unhealthy",
+    );
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_ne!(code, 0, "{out}{err}");
+    let hint = out
+        .lines()
+        .find(|l| l.starts_with("resume with: "))
+        .unwrap_or_else(|| panic!("{out}{err}"));
+    let run_id = hint.rsplit(' ').next().unwrap().to_string();
+    // Another run of the environment (it may have changed or removed what the first run did).
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &["deploy", "--env", "staging", "--target", "dc2"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "deploy", "--env", "staging", "--target", "dc1", "--resume", &run_id,
+        ],
+    );
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5012"), "{doc:#}");
+    assert!(text.contains("was followed by deploy run"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
 }
 
 #[test]
@@ -2528,6 +2572,60 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
         "{err}"
     );
     assert!(!err.contains("[eu-west-1/verify] ok"), "{err}");
+}
+
+#[test]
+fn a_fleet_installed_by_its_blueprint_supplies_promotion_evidence() {
+    let f = Fixture::new("aws-vm-fleet");
+    // A production environment promoted from staging, with its own fleet and state key.
+    let text = std::fs::read_to_string(f.stack()).unwrap();
+    let staging = &text[text.find("    - name: staging\n").unwrap()..];
+    let production = staging
+        .replacen(
+            "    - name: staging\n",
+            "    - name: production\n      promotesFrom: staging\n",
+            1,
+        )
+        .replace("shop/staging/eu-west-1", "shop/production/eu-west-1");
+    std::fs::write(f.stack(), format!("{text}{production}")).unwrap();
+    f.lock();
+    let production = ["deploy", "--env", "production"];
+    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5103"), "{doc:#}");
+    // Staging applied and verified: the fleet's infrastructure apply installed Edge.
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 0 to destroy.\n");
+    fake.ok(&["curl"], "404");
+    let (code, doc) = f.json(
+        &fake,
+        &["apply", "--env", "staging", "--yes", "--allow-experimental"],
+    );
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let (_, doc) = f.json(
+        &fleet_fake("Plan: 0 to add, 0 to change, 0 to destroy.\n"),
+        &production,
+    );
+    assert!(!doc.to_string().contains("BST-5103"), "{doc:#}");
+    // A provision of staging afterwards replaces what was verified: no evidence until the next
+    // apply.
+    let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--yes",
+            "--allow-experimental",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(
+        doc.to_string().contains("was changed by provision run"),
+        "{doc:#}"
+    );
 }
 
 fn edit_stack(f: &Fixture, from: &str, to: &str) {
@@ -3089,10 +3187,11 @@ fn a_resumed_provision_plans_and_gates_again_before_applying() {
     assert_eq!(apply.len(), 1);
     assert_eq!(apply[0].argv().last(), Some(&run_plan));
     assert!(!wd.join(&run_plan).exists(), "the spent plan is removed");
-    // Once applied, a further resume neither plans nor applies again.
+    // Once the run succeeded, a further resume is refused: it neither plans nor applies again.
     let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
     let (code, doc) = f.json(&fake, &resume);
-    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(code, 2, "{doc:#}");
+    assert!(doc.to_string().contains("already succeeded"), "{doc:#}");
     assert!(find(&fake.calls(), &["tofu", "plan"]).is_empty());
     assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
 }

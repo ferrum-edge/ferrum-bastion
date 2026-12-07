@@ -296,7 +296,11 @@ conditions:
 - it must be resumed with the command that started it (`run ... is a deploy run`) and select the
   same targets: repeat its `--target` flags, or give none for a run started without them
   (`run ... selected the targets [...]`; BST-5012, exit 2). A resumed run records its steps
-  under its own command and targets, which promotion evidence relies on.
+  under its own command and targets, which promotion evidence relies on;
+- it must not have succeeded already (`run ... already succeeded`) and no other run of the
+  environment may have followed it (`run ... was followed by <command> run ...`; BST-5012,
+  exit 2): its succeeded steps may have been undone or changed since, and resuming would record
+  them as a new success. Start a new run.
 
 ### Exit 4: some targets succeeded, some failed
 
@@ -524,7 +528,7 @@ one is still there after that, it is named and the namespace is kept. Run destro
 |---|---|---|
 | BST-5101 | deploying needs confirmation | pass `--confirm <env>`, or type the environment name at the prompt |
 | BST-5102 | outside the maintenance window | wait for the window, or pass `--ignore-maintenance-window` |
-| BST-5103 | promotion: a target of the source environment has no successful, verified deployment with this lock: none recorded, another lock, or a run that does not record the target's own deployment and verify steps as succeeded (the message names each target) | deploy the same lock to every target of the `promotesFrom` environment first, from the same state directory |
+| BST-5103 | promotion: the latest run that changed a target of the source environment is not a deployment of this lock that deployed and verified it: none recorded, another lock, a run that does not record the target's own deployment and verify steps as succeeded, or a later `provision` or `destroy` (the message names each target) | deploy (or, for a VM fleet whose blueprint installs Edge, `apply`) the same lock to every target of the `promotesFrom` environment first, from the same state directory |
 | BST-4003 | `--update-lock` | run `ferrum-bastion lock` and commit the change |
 | BST-5104 | infrastructure apply needs confirmation (outside protected environments, after the plan; a protected environment asks before the plan, BST-5101) | review the plan, then pass `--yes` (or `--confirm <env>`) |
 | BST-5105 | the saved infrastructure plan destroys or replaces resources | review the plan, then confirm interactively or pass `--allow-destroy` (current source) |

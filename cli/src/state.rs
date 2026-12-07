@@ -572,50 +572,68 @@ pub fn read_history(state: &StateDir, stack: &str, env: &str) -> Result<Vec<Valu
 /// Why one target of a source environment is not promotion evidence for a lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromotionGap {
-    /// No succeeded `deploy`/`apply` of the target is recorded.
+    /// No run that changed the target is recorded.
     NeverDeployed(String),
-    /// The target's latest succeeded deployment used another lock (digest given).
+    /// The latest run that changed the target used another lock (digest given).
     OtherLock(String, String),
-    /// The target's latest succeeded `deploy`/`apply` (run id given) does not record that the
-    /// target's application steps and its verify step succeeded.
+    /// The latest `deploy`/`apply` that changed the target (run id given) does not record that
+    /// the target's application steps and its verify step succeeded.
     Unverified(String, String),
+    /// The latest run that changed the target (run id and command given) was a `provision` or
+    /// `destroy`: what the target runs now was not deployed and verified as a whole.
+    Superseded(String, String, String),
 }
 
-/// Promotion evidence (`promotesFrom`): for every target of the source environment, the
-/// latest succeeded `deploy` or `apply` that covered it must have used `digest` and must record
-/// that the target's own application steps and its `<target>/verify` step succeeded (the
-/// command and target list of a run are not evidence by themselves). A run limited with
-/// `--target` covers only the targets it ran. Returns the targets that lack evidence; empty
-/// means the promotion may proceed.
+/// One target of a promotion source environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotionSource {
+    pub name: String,
+    /// The target's blueprint installs the application during the infrastructure apply (a VM
+    /// fleet without its own hosts): its `<target>/infra-apply` step is its deployment.
+    pub installed_by_infra: bool,
+}
+
+/// Promotion evidence (`promotesFrom`): for every target of the source environment, the latest
+/// run that changed it (a `deploy`, `apply`, `provision` or `destroy` that covered it with a
+/// step other than `verify`, whatever its outcome) must be a `deploy` or `apply` that used
+/// `digest` and records that the target's own deployment steps and its `<target>/verify` step
+/// succeeded in that run. A later destroy or provision, or a later attempt that failed, takes the
+/// evidence away until the target is deployed and verified again. A run limited with `--target`
+/// covers only the targets it ran. Returns the targets that lack evidence; empty means the
+/// promotion may proceed.
 pub fn promotion_gaps(
     state: &StateDir,
     stack: &str,
     env: &str,
-    targets: &[String],
+    targets: &[PromotionSource],
     digest: &str,
 ) -> Result<Vec<PromotionGap>> {
     let history = read_history(state, stack, env)?;
     let mut gaps = Vec::new();
-    for target in targets {
-        let latest = history.iter().rev().find(|e| {
-            e.get("status").and_then(Value::as_str) == Some("succeeded")
-                && matches!(
-                    e.get("command").and_then(Value::as_str),
-                    Some("deploy") | Some("apply")
-                )
-                && e.get("targets")
-                    .and_then(Value::as_array)
-                    .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target.as_str())))
-        });
-        let Some(latest) = latest else {
+    for t in targets {
+        let target = &t.name;
+        let Some(latest) = history.iter().rev().find(|e| changed_target(e, target)) else {
             gaps.push(PromotionGap::NeverDeployed(target.clone()));
             continue;
         };
+        let run = latest
+            .get("runId")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        let command = latest.get("command").and_then(Value::as_str).unwrap_or("?");
+        if !matches!(command, "deploy" | "apply") {
+            gaps.push(PromotionGap::Superseded(
+                target.clone(),
+                run,
+                command.to_string(),
+            ));
+            continue;
+        }
         match latest.get("lockDigest").and_then(Value::as_str) {
             Some(d) if d == digest => {
-                if !deployed_and_verified(latest, target) {
-                    let run = latest.get("runId").and_then(Value::as_str).unwrap_or("?");
-                    gaps.push(PromotionGap::Unverified(target.clone(), run.to_string()));
+                if !deployed_and_verified(latest, target, t.installed_by_infra) {
+                    gaps.push(PromotionGap::Unverified(target.clone(), run));
                 }
             }
             Some(d) => gaps.push(PromotionGap::OtherLock(target.clone(), d.to_string())),
@@ -625,27 +643,82 @@ pub fn promotion_gaps(
     Ok(gaps)
 }
 
-/// Whether a history entry records, for `target`, a succeeded application step (neither an
-/// `infra-*` step nor `verify`), a succeeded `<target>/verify` step, and no step of the target
-/// that did not succeed.
-fn deployed_and_verified(entry: &Value, target: &str) -> bool {
+/// The first run recorded in the environment's history after `run` (its id and command): the
+/// first entry of another run after the last entry of `run` or, when `run` left no entry (it
+/// was cut off before it finished), the first entry of another run that started after it.
+pub fn later_run(state: &StateDir, run: &RunRecord) -> Result<Option<(String, String)>> {
+    let history = read_history(state, &run.stack, &run.environment)?;
+    let str_of = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+    let own = |e: &Value| str_of(e, "runId").as_deref() == Some(run.run_id.as_str());
+    let later = match history.iter().rposition(own) {
+        Some(last) => history[last + 1..].iter().find(|e| !own(e)),
+        None => history.iter().find(|e| {
+            !own(e) && str_of(e, "startedAt").is_some_and(|t| t.as_str() > run.started_at.as_str())
+        }),
+    };
+    Ok(later.map(|e| {
+        (
+            str_of(e, "runId").unwrap_or_else(|| "?".into()),
+            str_of(e, "command").unwrap_or_else(|| "?".into()),
+        )
+    }))
+}
+
+/// The steps a history entry records for `target`, as (step id without the target prefix,
+/// succeeded); `None` when the entry has no step list.
+fn target_steps<'a>(entry: &'a Value, target: &str) -> Option<Vec<(&'a str, bool)>> {
     let prefix = format!("{target}/");
-    let Some(steps) = entry.get("steps").and_then(Value::as_array) else {
+    let steps = entry.get("steps").and_then(Value::as_array)?;
+    Some(
+        steps
+            .iter()
+            .filter_map(|s| {
+                let own = s.get("id").and_then(Value::as_str)?.strip_prefix(&prefix)?;
+                let ok = s.get("status").and_then(Value::as_str) == Some("succeeded");
+                Some((own, ok))
+            })
+            .collect(),
+    )
+}
+
+/// Whether a history entry is a run that changed (or may have changed) `target`: a `destroy`
+/// that covered it, or a `deploy`, `apply` or `provision` that covered it with any step other
+/// than `verify` (a `deploy` of a fleet whose blueprint installs the application only verifies
+/// it). An entry without a step list counts as a change.
+fn changed_target(entry: &Value, target: &str) -> bool {
+    let covered = entry
+        .get("targets")
+        .and_then(Value::as_array)
+        .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some(target)));
+    if !covered {
+        return false;
+    }
+    match entry.get("command").and_then(Value::as_str) {
+        Some("destroy") => true,
+        Some("deploy") | Some("apply") | Some("provision") => target_steps(entry, target)
+            .is_none_or(|steps| steps.iter().any(|(id, _)| *id != "verify")),
+        _ => false,
+    }
+}
+
+/// Whether a history entry records, for `target`, a succeeded deployment step, a succeeded
+/// `<target>/verify` step, and no step of the target that did not succeed. The deployment step
+/// is an application step (neither an `infra-*` step nor `verify`), or `infra-apply` for a
+/// target whose blueprint installs the application.
+fn deployed_and_verified(entry: &Value, target: &str, installed_by_infra: bool) -> bool {
+    let Some(mine) = target_steps(entry, target) else {
         return false;
     };
-    let mine: Vec<(&str, bool)> = steps
-        .iter()
-        .filter_map(|s| {
-            let own = s.get("id").and_then(Value::as_str)?.strip_prefix(&prefix)?;
-            let ok = s.get("status").and_then(Value::as_str) == Some("succeeded");
-            Some((own, ok))
-        })
-        .collect();
+    let deployment = |id: &str| {
+        if installed_by_infra {
+            id == "infra-apply"
+        } else {
+            id != "verify" && !id.starts_with("infra-")
+        }
+    };
     mine.iter().all(|(_, ok)| *ok)
         && mine.iter().any(|(id, _)| *id == "verify")
-        && mine
-            .iter()
-            .any(|(id, _)| *id != "verify" && !id.starts_with("infra-"))
+        && mine.iter().any(|(id, _)| deployment(id))
 }
 
 /// Whether the history of an environment records a succeeded infrastructure apply of `target`
@@ -859,7 +932,7 @@ mod tests {
         assert_eq!(back.targets, ["t"]);
         assert!(RunRecord::load(&state, "../etc").is_err());
         append_history(&state, "s", "dev", &history_entry(&run, &["t".into()])).unwrap();
-        let both = ["t".to_string(), "u".to_string()];
+        let both = sources(&["t", "u"], false);
         assert_eq!(
             promotion_gaps(&state, "s", "dev", &both, "sha256:x").unwrap(),
             vec![PromotionGap::NeverDeployed("u".into())]
@@ -882,6 +955,16 @@ mod tests {
                 .mode();
             assert_eq!(m & 0o777, 0o600);
         }
+    }
+
+    fn sources(names: &[&str], installed_by_infra: bool) -> Vec<PromotionSource> {
+        names
+            .iter()
+            .map(|n| PromotionSource {
+                name: n.to_string(),
+                installed_by_infra,
+            })
+            .collect()
     }
 
     fn step(id: &str, status: StepStatus) -> StepRecord {
@@ -913,8 +996,7 @@ mod tests {
             append_history(&state, "s", "staging", &history_entry(&run, &targets)).unwrap();
         };
         let gaps = |targets: &[&str]| {
-            let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
-            promotion_gaps(&state, "s", "staging", &targets, "sha256:x").unwrap()
+            promotion_gaps(&state, "s", "staging", &sources(targets, false), "sha256:x").unwrap()
         };
         // An `apply` that, for b, records only infrastructure steps (what a resume under
         // `provision` used to leave) credits a but not b.
@@ -940,10 +1022,12 @@ mod tests {
             gaps(&["b"]),
             vec![PromotionGap::Unverified("b".into(), "r2".into())]
         );
+        // A run that only verified b did not change it: r2 is still the run that deployed it,
+        // and evidence needs deployment and verification in the same run.
         record("r3", "deploy", &["a/deploy", "a/verify", "b/verify"]);
         assert_eq!(
             gaps(&["b"]),
-            vec![PromotionGap::Unverified("b".into(), "r3".into())]
+            vec![PromotionGap::Unverified("b".into(), "r2".into())]
         );
         record(
             "r4",
@@ -960,6 +1044,140 @@ mod tests {
         assert_eq!(
             gaps(&["b"]),
             vec![PromotionGap::Unverified("b".into(), "r5".into())]
+        );
+    }
+
+    #[test]
+    fn a_later_change_takes_promotion_evidence_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let record = |id: &str, command: &str, status: &str, steps: &[(&str, StepStatus)]| {
+            let mut run = RunRecord::new(id, command, "s", "staging", "sha256:x");
+            for (st, ok) in steps {
+                run.steps.push(step(st, *ok));
+            }
+            run.status = status.into();
+            append_history(&state, "s", "staging", &history_entry(&run, &["a".into()])).unwrap();
+        };
+        let gaps = |infra: bool| {
+            promotion_gaps(&state, "s", "staging", &sources(&["a"], infra), "sha256:x").unwrap()
+        };
+        let ok = StepStatus::Succeeded;
+        let deployed = [("a/deploy", ok), ("a/verify", ok)];
+        record("r1", "deploy", "succeeded", &deployed);
+        assert!(gaps(false).is_empty());
+        // A destroy, whatever its outcome, takes the evidence away until a new deployment.
+        record("r2", "destroy", "failed", &[]);
+        assert_eq!(
+            gaps(false),
+            vec![PromotionGap::Superseded(
+                "a".into(),
+                "r2".into(),
+                "destroy".into()
+            )]
+        );
+        record("r3", "deploy", "succeeded", &deployed);
+        assert!(gaps(false).is_empty());
+        // So does a provision, which changes the infrastructure the deployment runs on.
+        record(
+            "r4",
+            "provision",
+            "succeeded",
+            &[("a/infra-plan", ok), ("a/infra-apply", ok)],
+        );
+        assert_eq!(
+            gaps(false),
+            vec![PromotionGap::Superseded(
+                "a".into(),
+                "r4".into(),
+                "provision".into()
+            )]
+        );
+        // And a later deployment that failed: the target no longer runs what r3 verified.
+        record("r5", "deploy", "succeeded", &deployed);
+        record(
+            "r6",
+            "deploy",
+            "failed",
+            &[
+                ("a/deploy", StepStatus::Failed),
+                ("a/verify", StepStatus::Pending),
+            ],
+        );
+        assert_eq!(
+            gaps(false),
+            vec![PromotionGap::Unverified("a".into(), "r6".into())]
+        );
+    }
+
+    #[test]
+    fn a_fleet_installed_by_its_blueprint_is_deployed_by_its_infrastructure_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let ok = StepStatus::Succeeded;
+        let record = |id: &str, command: &str, steps: &[&str]| {
+            let mut run = RunRecord::new(id, command, "s", "staging", "sha256:x");
+            for st in steps {
+                run.steps.push(step(st, ok));
+            }
+            run.status = "succeeded".into();
+            append_history(&state, "s", "staging", &history_entry(&run, &["f".into()])).unwrap();
+        };
+        let gaps = |infra: bool| {
+            promotion_gaps(&state, "s", "staging", &sources(&["f"], infra), "sha256:x").unwrap()
+        };
+        // provision never verifies: no evidence.
+        record(
+            "r1",
+            "provision",
+            &["f/infra-init", "f/infra-plan", "f/infra-apply"],
+        );
+        assert_eq!(
+            gaps(true),
+            vec![PromotionGap::Superseded(
+                "f".into(),
+                "r1".into(),
+                "provision".into()
+            )]
+        );
+        let apply = ["f/infra-init", "f/infra-plan", "f/infra-apply", "f/verify"];
+        record("r2", "apply", &apply);
+        assert!(gaps(true).is_empty());
+        // A target with its own application step needs that step.
+        assert_eq!(
+            gaps(false),
+            vec![PromotionGap::Unverified("f".into(), "r2".into())]
+        );
+        // A deploy only verifies such a fleet: it changes nothing, so r2 remains the evidence.
+        record("r3", "deploy", &["f/verify"]);
+        assert!(gaps(true).is_empty());
+    }
+
+    #[test]
+    fn later_runs_are_found_after_the_runs_last_entry_or_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let entry = |id: &str, command: &str, started: &str| {
+            let mut run = RunRecord::new(id, command, "s", "dev", "sha256:x");
+            run.started_at = started.into();
+            run.status = "failed".into();
+            append_history(&state, "s", "dev", &history_entry(&run, &["t".into()])).unwrap();
+            run
+        };
+        let first = entry("r1", "deploy", "2026-12-07T01:00:00Z");
+        assert_eq!(later_run(&state, &first).unwrap(), None);
+        let mut cut = RunRecord::new("r0", "deploy", "s", "dev", "sha256:x");
+        cut.started_at = "2026-12-07T00:30:00Z".into();
+        assert_eq!(
+            later_run(&state, &cut).unwrap(),
+            Some(("r1".into(), "deploy".into()))
+        );
+        entry("r1", "deploy", "2026-12-07T01:00:00Z");
+        assert_eq!(later_run(&state, &first).unwrap(), None);
+        entry("r2", "destroy", "2026-12-07T02:00:00Z");
+        assert_eq!(
+            later_run(&state, &first).unwrap(),
+            Some(("r2".into(), "destroy".into()))
         );
     }
 }

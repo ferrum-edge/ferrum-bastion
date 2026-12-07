@@ -606,10 +606,18 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
     }
     if let Some(src) = &p.eff.env.promotes_from {
         // Evidence covers every target of the source environment (a `--target` subset is not
-        // enough), each with succeeded application and verify steps of its own under this lock.
+        // enough), each deployed and verified under this lock by the latest run that changed it.
         let digest = p.lock.digest();
         let source = load::effective(&p.loaded, &p.catalog, src)?;
-        let targets: Vec<String> = source.env.targets.iter().map(|t| t.name.clone()).collect();
+        let targets: Vec<state::PromotionSource> = source
+            .env
+            .targets
+            .iter()
+            .map(|t| state::PromotionSource {
+                name: t.name.clone(),
+                installed_by_infra: crate::render::vm::blueprint_installed(t),
+            })
+            .collect();
         let gaps = state::promotion_gaps(&p.state, p.eff.stack(), src, &targets, &digest)?;
         if !gaps.is_empty() {
             let detail: Vec<String> = gaps
@@ -619,10 +627,13 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
                         format!("target {t} has no successful deployment recorded")
                     }
                     state::PromotionGap::OtherLock(t, d) => {
-                        format!("target {t} was last deployed successfully with lock {d}")
+                        format!("target {t} was last deployed with lock {d}")
                     }
                     state::PromotionGap::Unverified(t, run) => format!(
-                        "the last successful run covering target {t} ({run}) records no succeeded deployment and verification of it"
+                        "the last run that changed target {t} ({run}) records no succeeded deployment and verification of it"
+                    ),
+                    state::PromotionGap::Superseded(t, run, command) => format!(
+                        "target {t} was changed by {command} run {run} after its last deployment, and not deployed and verified since"
                     ),
                 })
                 .collect();
@@ -825,6 +836,25 @@ fn cmd_deploy(
                     ),
                 )
                 .with_hint("resume with the run's own --target selection, or start a new run"));
+            }
+            // A succeeded run has nothing left to do, and a run followed by another may have had
+            // its succeeded steps undone or changed: resuming either would record old results
+            // as a new success (and as promotion evidence) without running anything.
+            if r.status == "succeeded" {
+                return Err(BastionError::usage(
+                    "BST-5012",
+                    format!("run {id} already succeeded; there is nothing to resume"),
+                )
+                .with_hint("start a new run"));
+            }
+            if let Some((later, command)) = state::later_run(&p.state, &r)? {
+                return Err(BastionError::usage(
+                    "BST-5012",
+                    format!(
+                        "run {id} was followed by {command} run {later} in {stack}/{env}; its succeeded steps may no longer hold"
+                    ),
+                )
+                .with_hint("start a new run"));
             }
             r
         }

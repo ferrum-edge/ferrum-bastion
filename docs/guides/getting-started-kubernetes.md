@@ -287,7 +287,7 @@ ferrum-bastion deploy --env production --confirm production
 |---|---|
 | Deploying needs `--confirm <env>`, or the environment name typed at an interactive prompt | BST-5101, exit 5 |
 | `maintenanceWindow` (UTC only; `days`, `start`, `durationMinutes` 15-1440). Outside it the deploy is refused unless `--ignore-maintenance-window` is given | BST-5102, exit 5 |
-| `promotesFrom: staging`: on every target of `staging`, the latest successful `deploy` or `apply` covering it, recorded in the same state directory, must have used the same lock digest and record that the target's own deployment and verify steps succeeded; a `--target` run covers only its targets | BST-5103, exit 5 |
+| `promotesFrom: staging`: on every target of `staging`, the latest run that changed it, recorded in the same state directory, must be a `deploy` or `apply` that used the same lock digest and records that the target's own deployment and verify steps succeeded (a later `provision`, `destroy` or failed deployment takes the evidence away); a `--target` run covers only its targets | BST-5103, exit 5 |
 | `--update-lock` is refused; change the lock with `ferrum-bastion lock` and review it like code | BST-4003, exit 5 |
 | Foundry static auth | BST-3011 |
 | The in-cluster evaluation PostgreSQL | BST-3032 |
