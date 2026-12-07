@@ -3,6 +3,7 @@
 #
 #   tofu init -backend=false + tofu validate   every terraform/modules/azure/* and blueprints/azure-*
 #   tofu test                                  tests/terraform/azure (mock_provider "azurerm")
+#   tofu test deletion-guard                   destroying a protected PostgreSQL server is refused
 #   cloud-native/<provider>/render.sh          renders the example inputs (plus a deploy.sh dry run)
 #   checkov, trivy config                      if installed (CHECKOV / TRIVY override the binaries)
 #
@@ -54,6 +55,29 @@ if (cd "${work}/tests/terraform/${provider}" && "${tofu_bin}" init -backend=fals
   :
 else
   fail "tofu test"
+fi
+
+# Deletion protection: applying a protected PostgreSQL server and then destroying it must be refused
+# by the lock's prevent_destroy before anything is deleted. `tofu test` reports that refusal from its
+# cleanup destroy: it prints the error, keeps every resource in errored_test.tfstate and still exits
+# 0, so this step checks the message and the left-over state instead of the exit code.
+guard="${work}/tests/terraform/${provider}/deletion-guard"
+step "tofu test deletion-guard (a protected server cannot be destroyed in one step)"
+if (cd "${guard}" && "${tofu_bin}" init -backend=false -input=false -no-color >/dev/null \
+  && "${tofu_bin}" test -no-color >"${work}/deletion-guard.out" 2>&1); then
+  :
+fi
+if tr -s '[:space:]' ' ' <"${work}/deletion-guard.out" \
+  | grep -q 'azurerm_management_lock.server\[0\] has prevent_destroy set' \
+  && python3 -I -c '
+import json, sys
+types = {r["type"] for r in json.load(open(sys.argv[1])).get("resources", []) if r.get("mode") == "managed"}
+sys.exit(0 if {"azurerm_postgresql_flexible_server", "azurerm_management_lock"} <= types else 1)
+' "${guard}/errored_test.tfstate"; then
+  echo "destroy refused by prevent_destroy; server and lock still in state"
+else
+  cat "${work}/deletion-guard.out" >&2
+  fail "deletion-guard: destroying a protected server was not refused"
 fi
 
 # cloud-native/<provider>: render the example inputs with the shared modules (no cloud calls).

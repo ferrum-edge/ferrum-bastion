@@ -88,7 +88,8 @@ secrets on hosts, so:
 - VNet integration (a delegated subnet) with public access disabled. A private DNS zone is
   created and linked, or an existing one is used.
 - `require_secure_transport = on`, TLS 1.2 minimum, a `CanNotDelete` lock, and 14-day
-  point-in-time restore.
+  point-in-time restore. The lock has `prevent_destroy`, so a destroy fails until the lock is
+  removed in a separate step (blueprint README, "Removing deletion protection").
 - Entra authentication is on for people. Password authentication must stay on for Edge, which
   has no Entra token support upstream.
 - Edge should use its own role. The blueprint outputs the Key Vault reference for

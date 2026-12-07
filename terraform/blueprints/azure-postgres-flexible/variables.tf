@@ -159,7 +159,7 @@ variable "geo_redundant_backup_enabled" {
 }
 
 variable "deletion_protection" {
-  description = "CanNotDelete management lock on the server."
+  description = "CanNotDelete management lock on the server, guarded by prevent_destroy: destroy fails until the lock is removed out of band (README, \"Removing deletion protection\"). false only skips creating it."
   type        = bool
   default     = true
 }
