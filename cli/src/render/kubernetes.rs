@@ -1029,40 +1029,73 @@ fn multi_doc(ctx: &Context, target: &str, docs: &Value) -> Result<String> {
     Ok(out)
 }
 
-/// The shell helpers of `deploy.sh` that keep it from taking over ExternalSecrets and
-/// Certificates (and the Secrets their controllers write) that this stack environment does not
-/// own, as `ferrum-bastion deploy` refuses them (BST-5305, BST-5306).
-fn controlled_helpers(ctx: &Context) -> String {
+/// The shell helpers of `deploy.sh` that keep it from taking over objects this stack environment
+/// does not own, as `ferrum-bastion deploy` refuses them: Helm releases (BST-5302), the Edge
+/// resources ConfigMap (BST-5304), ExternalSecrets and Certificates (BST-5305) and the Secrets
+/// their controllers write (BST-5306). `controlled`: emit `check_owned` (ExternalSecrets and
+/// Certificates); `create`: emit `create_absent`.
+fn ownership_helpers(ctx: &Context, controlled: bool, create: bool) -> String {
     let who = format!("{}/{}", ctx.stack(), ctx.env());
     let mut s = String::new();
-    s.push_str("\n# ExternalSecrets and Certificates are never taken over (as `ferrum-bastion deploy` refuses\n# them, BST-5305 and BST-5306): each must be absent or carry this stack environment's ownership\n# labels, and the Secret its controller writes must be absent, carry those labels, or have been\n# written by that controller for this stack environment's object. Absent objects are created\n# (`kubectl create`, never replacing one), checked again, and only then updated with apply.\n");
+    s.push_str("\n# Objects of the same name are never taken over (as `ferrum-bastion deploy` refuses them,\n# BST-5302 to BST-5306): each must be absent or carry this stack environment's ownership labels.\n# Absent objects are created (`kubectl create`, never replacing one), checked again, and only\n# then updated with apply; every release is checked again right before its upgrade.\n");
     s.push_str(&format!("OWNER={}\n", sq(&format!("{who}/managed"))));
+    s.push_str(&format!(
+        "RELEASE_LABELS={}\n",
+        sq(&super::owner_selector(ctx.eff))
+    ));
     s.push_str("LABELS='{.metadata.labels.bastion\\.ferrumedge\\.com/stack}/{.metadata.labels.bastion\\.ferrumedge\\.com/environment}/{.metadata.labels.bastion\\.ferrumedge\\.com/ownership}'\n");
     s.push_str("refuse() { echo \"$*\" >&2; exit 1; }\n");
-    s.push_str("# check_owned KIND RESOURCE NAME SECRET [present]: refuse an object or Secret Bastion does not own.\n");
-    s.push_str("check_owned() {\n");
-    s.push_str("  local kind=$1 resource=$2 name=$3 secret=$4 present=${5:-} got ours='' origin slabels owners cert\n");
+    // FOUND (whether the object exists) is read only by check_owned.
+    let found = |line: &str| {
+        if controlled {
+            line.to_string()
+        } else {
+            String::new()
+        }
+    };
+    s.push_str(&format!("# check_object KIND RESOURCE NAME CODE [present]: refuse an object without the ownership labels\n# (with present, also one that does not exist){}.\n", if controlled { "; FOUND is set when it exists" } else { "" }));
+    s.push_str("check_object() {\n");
+    s.push_str("  local kind=$1 resource=$2 name=$3 code=$4 present=${5:-} got\n");
+    s.push_str(&found("  FOUND=''\n"));
     s.push_str("  got=$(kubectl -n \"$NAMESPACE\" get \"$resource\" \"$name\" --ignore-not-found -o \"jsonpath={.metadata.name}|$LABELS\")\n");
     s.push_str("  if [ -n \"$got\" ]; then\n");
-    s.push_str(&format!("    if [ \"${{got#*|}}\" != \"$OWNER\" ]; then\n      refuse \"$kind $NAMESPACE/$name exists and was not created by Bastion for {who} (BST-5305): remove or rename it, or deploy to another namespace\"\n    fi\n"));
-    s.push_str("    ours=1\n");
+    s.push_str(&format!("    if [ \"${{got#*|}}\" != \"$OWNER\" ]; then\n      refuse \"$kind $NAMESPACE/$name exists and was not created by Bastion for {who} ($code): remove or rename it, or deploy to another namespace\"\n    fi\n"));
+    s.push_str(&found("    FOUND=1\n"));
     s.push_str("  elif [ -n \"$present\" ]; then\n    refuse \"$kind $NAMESPACE/$name was not created\"\n  fi\n");
-    s.push_str("  origin=$(kubectl -n \"$NAMESPACE\" get secret \"$secret\" --ignore-not-found -o \"jsonpath={.metadata.name}|$LABELS|{.metadata.ownerReferences[?(@.kind==\\\"ExternalSecret\\\")].name}|{.metadata.annotations.cert-manager\\.io/certificate-name}\")\n");
-    s.push_str("  if [ -z \"$origin\" ]; then\n    return 0\n  fi\n");
-    s.push_str("  IFS='|' read -r _ slabels owners cert <<<\"$origin\"\n");
-    s.push_str("  if [ \"$slabels\" = \"$OWNER\" ]; then\n    return 0\n  fi\n");
-    s.push_str("  if [ -n \"$ours\" ]; then\n");
-    s.push_str("    if [ \"$kind\" = ExternalSecret ] && [[ \" $owners \" == *\" $name \"* ]]; then\n      return 0\n    fi\n");
-    s.push_str("    if [ \"$kind\" = Certificate ] && [ \"$cert\" = \"$name\" ]; then\n      return 0\n    fi\n");
-    s.push_str("  fi\n");
-    s.push_str(&format!("  refuse \"Secret $NAMESPACE/$secret, which $kind $NAMESPACE/$name writes, exists and was neither created by Bastion for {who} nor written for that $kind (BST-5306): remove or rename it, or deploy to another namespace\"\n"));
     s.push_str("}\n");
-    s.push_str("# create_absent FILE: create the objects of FILE that do not exist yet; an existing one is\n# left as it is (AlreadyExists), any other error stops the script.\n");
-    s.push_str("create_absent() {\n  local err\n  if ! err=$(kubectl create -f \"$1\" 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
+    s.push_str("# check_release NAME FILTER: refuse a Helm release NAME, in any state `helm list` shows, without\n# the ownership labels (`helm upgrade --install` would take it over). A listing that fails stops\n# the script.\n");
+    s.push_str("check_release() {\n");
+    s.push_str("  local name=$1 filter=$2 all owned\n");
+    s.push_str("  all=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter \"$filter\" -q)\n");
+    s.push_str("  if ! grep -qxF -- \"$name\" <<<\"$all\"; then\n    return 0\n  fi\n");
+    s.push_str("  owned=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter \"$filter\" --selector \"$RELEASE_LABELS\" -q)\n");
+    s.push_str("  if grep -qxF -- \"$name\" <<<\"$owned\"; then\n    return 0\n  fi\n");
+    s.push_str(&format!("  refuse \"Helm release $NAMESPACE/$name exists and was not created by Bastion for {who} (it lacks the release labels $RELEASE_LABELS; BST-5302): uninstall or rename that release, or deploy this target to another namespace\"\n"));
+    s.push_str("}\n");
+    if controlled {
+        s.push_str("# check_owned KIND RESOURCE NAME SECRET [present]: refuse an ExternalSecret or Certificate, or the\n# Secret its controller writes, that Bastion does not own: the Secret must be absent, carry the\n# labels, or have been written by that controller for this stack environment's object.\n");
+        s.push_str("check_owned() {\n");
+        s.push_str("  local kind=$1 resource=$2 name=$3 secret=$4 present=${5:-} origin slabels owners cert\n");
+        s.push_str("  check_object \"$kind\" \"$resource\" \"$name\" BST-5305 \"$present\"\n");
+        s.push_str("  origin=$(kubectl -n \"$NAMESPACE\" get secret \"$secret\" --ignore-not-found -o \"jsonpath={.metadata.name}|$LABELS|{.metadata.ownerReferences[?(@.kind==\\\"ExternalSecret\\\")].name}|{.metadata.annotations.cert-manager\\.io/certificate-name}\")\n");
+        s.push_str("  if [ -z \"$origin\" ]; then\n    return 0\n  fi\n");
+        s.push_str("  IFS='|' read -r _ slabels owners cert <<<\"$origin\"\n");
+        s.push_str("  if [ \"$slabels\" = \"$OWNER\" ]; then\n    return 0\n  fi\n");
+        s.push_str("  if [ -n \"$FOUND\" ]; then\n");
+        s.push_str("    if [ \"$kind\" = ExternalSecret ] && [[ \" $owners \" == *\" $name \"* ]]; then\n      return 0\n    fi\n");
+        s.push_str("    if [ \"$kind\" = Certificate ] && [ \"$cert\" = \"$name\" ]; then\n      return 0\n    fi\n");
+        s.push_str("  fi\n");
+        s.push_str(&format!("  refuse \"Secret $NAMESPACE/$secret, which $kind $NAMESPACE/$name writes, exists and was neither created by Bastion for {who} nor written for that $kind (BST-5306): remove or rename it, or deploy to another namespace\"\n"));
+        s.push_str("}\n");
+    }
+    if create {
+        s.push_str("# create_absent FILE: create the objects of FILE that do not exist yet; an existing one is\n# left as it is (AlreadyExists), any other error stops the script.\n");
+        s.push_str("create_absent() {\n  local err\n  if ! err=$(kubectl create -f \"$1\" 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
+    }
     s
 }
 
-/// The `check_owned` calls of `deploy.sh` for `objects` (see [`controlled_helpers`]).
+/// The `check_owned` calls of `deploy.sh` for `objects` (see [`ownership_helpers`]).
 fn check_calls(objects: &[RenderedObject], present: bool) -> String {
     let mut s = String::new();
     for o in objects {
@@ -1081,6 +1114,24 @@ fn check_calls(objects: &[RenderedObject], present: bool) -> String {
     s
 }
 
+/// The `check_release` call of `deploy.sh` for release `name` (see [`ownership_helpers`]), with
+/// the exact-name filter the CLI lists it with.
+fn check_release_call(name: &str) -> String {
+    format!(
+        "check_release {} {}\n",
+        sq(name),
+        sq(&crate::exec::exact_filter(&[name]))
+    )
+}
+
+/// `deploy.sh` check for the Edge resources ConfigMap (BST-5304, see [`ownership_helpers`]).
+fn check_config_map_call(present: bool) -> String {
+    format!(
+        "check_object ConfigMap configmap {CONFIG_MAP} BST-5304{}\n",
+        if present { " present" } else { "" }
+    )
+}
+
 fn deploy_script(
     ctx: &Context,
     t: &Target,
@@ -1090,7 +1141,16 @@ fn deploy_script(
     let mut s = String::from("#!/usr/bin/env bash\n");
     s.push_str(&ctx.header(&t.name));
     s.push_str("# Applies this directory WITHOUT Bastion. Create the Secrets listed in README.md first.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n");
-    s.push_str(&format!("CONTEXT=\"${{KUBE_CONTEXT:-{}}}\"\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n", lay.context, sq(&lay.namespace)));
+    // Every stack-derived value is a shell-quoted literal: the context is free text, and the
+    // default of `${KUBE_CONTEXT:-word}` would be expanded (command substitution included).
+    s.push_str(&format!(
+        "CONTEXT=\"${{KUBE_CONTEXT:-}}\"\n[ -n \"$CONTEXT\" ] || CONTEXT={}\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n",
+        sq(&lay.context),
+        sq(&lay.namespace)
+    ));
+    if lay.config_file.is_some() {
+        s.push_str("# Edge file-mode resources (gateway configuration owned by you or GitForgeOps).\n: \"${FERRUM_EDGE_CONFIG_FILE:?set FERRUM_EDGE_CONFIG_FILE to the resources document}\"\n");
+    }
     let kc = lay
         .kubeconfig
         .as_ref()
@@ -1107,30 +1167,52 @@ fn deploy_script(
             ctx.env()
         ));
     }
-    if !controlled.is_empty() {
-        s.push_str(&controlled_helpers(ctx));
-        s.push_str("# Before anything is changed.\n");
-        for (_, objects) in controlled {
-            s.push_str(&check_calls(objects, false));
-        }
-        s.push('\n');
-    }
-    for m in &lay.manifests {
-        if let Some((_, objects)) = controlled.iter().find(|(f, _)| f == m) {
-            s.push_str(&format!("create_absent {m}\n"));
-            s.push_str(&check_calls(objects, true));
-        }
-        s.push_str(&format!("apply -f {m}\n"));
+    s.push_str(&ownership_helpers(
+        ctx,
+        !controlled.is_empty(),
+        !controlled.is_empty() || lay.config_file.is_some(),
+    ));
+    s.push_str("# Before anything is changed.\n");
+    for r in &lay.releases {
+        s.push_str(&check_release_call(&r.name));
     }
     if lay.config_file.is_some() {
+        s.push_str(&check_config_map_call(false));
+    }
+    for (_, objects) in controlled {
+        s.push_str(&check_calls(objects, false));
+    }
+    s.push('\n');
+    for m in &lay.manifests {
+        if let Some((_, objects)) = controlled.iter().find(|(f, _)| f == m) {
+            s.push_str(&format!("create_absent {}\n", sq(m)));
+            s.push_str(&check_calls(objects, true));
+        }
+        s.push_str(&format!("apply -f {}\n", sq(m)));
+    }
+    if lay.config_file.is_some() {
+        let labels = super::k8s_labels(ctx.eff)
+            .as_object()
+            .map(|o| {
+                o.iter()
+                    .map(|(k, v)| sq(&format!("{k}={}", v.as_str().unwrap_or_default())))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
         s.push_str(&format!(
-            "# Edge file-mode resources (gateway configuration owned by you or GitForgeOps).\n: \"${{FERRUM_EDGE_CONFIG_FILE:?set FERRUM_EDGE_CONFIG_FILE to the resources document}}\"\nkubectl -n \"$NAMESPACE\" create configmap {CONFIG_MAP} --from-file=config.yaml=\"$FERRUM_EDGE_CONFIG_FILE\" --dry-run=client -o yaml | apply -f -\n"
+            "# The resources ConfigMap, with the ownership labels: created when absent, checked again, then\n# updated.\nCONFIG_DIR=$(mktemp -d)\ntrap 'rm -rf \"$CONFIG_DIR\"' EXIT\nkubectl -n \"$NAMESPACE\" create configmap {CONFIG_MAP} --from-file=config.yaml=\"$FERRUM_EDGE_CONFIG_FILE\" --dry-run=client -o yaml |\n  kubectl label --local -f - {labels} -o yaml >\"$CONFIG_DIR/edge-resources.yaml\"\ncreate_absent \"$CONFIG_DIR/edge-resources.yaml\"\n{}apply -f \"$CONFIG_DIR/edge-resources.yaml\"\n",
+            check_config_map_call(true)
         ));
     }
     for r in &lay.releases {
+        s.push_str(&check_release_call(&r.name));
         s.push_str(&format!(
             "helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --labels {} --wait --timeout \"$HELM_TIMEOUT\"\n",
-            r.name, r.chart, r.values, sq(&owner)
+            sq(&r.name),
+            sq(&r.chart),
+            sq(&r.values),
+            sq(&owner)
         ));
     }
     s

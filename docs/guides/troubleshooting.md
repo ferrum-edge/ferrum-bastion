@@ -363,8 +363,10 @@ ownership labels. In the current source, an existing object without those labels
 | BST-5308 | the coordination Lease `bastion.<stack>.<env>` | another controller or tool uses that name: check it, then remove or rename it yourself, or deploy to another namespace. `--force-unlock` does not take it over |
 
 The `preflight` step runs these checks before anything is changed. The rendered `deploy.sh`
-checks the namespace, ExternalSecrets, Certificates and the Secrets those write in the same way
-and stops with the same messages (BST-5305, BST-5306) before changing anything. `destroy` leaves objects
+checks the namespace, the Helm releases, the resources ConfigMap, ExternalSecrets, Certificates
+and the Secrets those write in the same way and stops with the same codes (BST-5302, BST-5304,
+BST-5305, BST-5306) before changing anything; it lists each release again right before its
+`helm upgrade --install`, and a `helm list` that fails stops it. `destroy` leaves objects
 without the labels in place and reports them `skipped`; with `--delete-data` it also keeps a
 namespace Bastion created when that namespace still holds any object without the labels, because
 deleting the namespace would delete them.
@@ -439,6 +441,15 @@ another's, is the case this guards against.
 BST-5205 means the state has no ownership output and no deleted resource carries ownership
 tags; inspect it with `tofu state list` in the target's working directory before removing
 anything by hand.
+
+`provision` and `apply` check their saved plan the same way before `tofu apply`: the target's
+`infra-apply` step is `failed` with BST-5204 when the state's ownership output, a resource it
+holds, or a resource the plan would update, replace or delete is tagged for another stack,
+environment or target (a second stack file whose backend points at this state key, for
+example). Nothing is applied and the saved plan is removed. Point the backend at this target's
+own state and run `provision` again. With BST-5205 the state holds resources but nothing
+identifies its owner, and the plan would change them: inspect it with `tofu state list` and
+`tofu state show` before deciding whose it is.
 
 ### `no state found ...` (BST-6301) or `the destroy plan deletes nothing ...` (BST-6302)
 

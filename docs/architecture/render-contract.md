@@ -90,7 +90,10 @@ Releases, installed in this order (Helm release names are fixed):
 
 Generated parameter files: `values/<release>.yaml`, plus `manifests/*.yaml` for objects the
 charts do not own (Namespace, ExternalSecret, Lease, NetworkPolicy additions), and
-`deploy.sh` containing the exact `helm upgrade --install` commands in order.
+`deploy.sh` containing the exact `helm upgrade --install` commands in order. Every value it takes
+from the stack (context, kubeconfig, namespace, file and release names) is a single-quoted shell
+literal, never shell source: `kubernetes.context` is free text, so it is assigned on its own line
+after `KUBE_CONTEXT`, not as the default of a parameter expansion.
 
 Ownership (section 7) on Kubernetes:
 
@@ -109,10 +112,15 @@ Ownership (section 7) on Kubernetes:
   Secret one of those would write that its controller did not write for Bastion's object
   (BST-5306). The objects of `manifests/` are then created or updated one by one with the same
   checks, never applied blindly. The Lease is renewed before every later step. The standalone
-  `deploy.sh` makes the same ExternalSecret and Certificate checks (and those of the Secrets they
-  write) before it changes anything, creates absent ones with `kubectl create` (an existing object
-  is never replaced), checks them again, and only then applies its server-side updates; it stops
-  with the BST-5305 or BST-5306 message instead of taking one over.
+  `deploy.sh` makes the same release, ConfigMap, ExternalSecret and Certificate checks (and those
+  of the Secrets they write) before it changes anything: a release is refused when
+  `helm list --filter '^(<name>)$'` shows it (in any state) and the same listing with
+  `--selector <ownership labels>` does not (a failed listing stops the script), and it is listed
+  again right before its `helm upgrade --install`. Absent ExternalSecrets and Certificates, and the
+  resources ConfigMap (built with the ownership labels), are created with `kubectl create` (an
+  existing object is never replaced), checked again, and only then updated with server-side apply;
+  the script stops with the BST-5302, BST-5304, BST-5305 or BST-5306 message instead of taking one
+  over.
 - `destroy` takes the Lease, then removes only releases returned by
   `helm list --selector <ownership labels>` that belong to the layout (nothing at all when that
   listing fails), PVCs only of such `ferrum-postgres`/`ferrum-nexus` releases, and other objects

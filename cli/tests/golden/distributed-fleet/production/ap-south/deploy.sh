@@ -5,7 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-CONTEXT="${KUBE_CONTEXT:-prod-ap-south-1}"
+CONTEXT="${KUBE_CONTEXT:-}"
+[ -n "$CONTEXT" ] || CONTEXT=prod-ap-south-1
 NAMESPACE=ferrum-edge
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
 kubectl() { command kubectl --context "$CONTEXT" "$@"; }
@@ -20,26 +21,50 @@ if [ -n "$owner" ] && [ "$owner" != global-edge/production/managed ]; then
   exit 1
 fi
 
-# ExternalSecrets and Certificates are never taken over (as `ferrum-bastion deploy` refuses
-# them, BST-5305 and BST-5306): each must be absent or carry this stack environment's ownership
-# labels, and the Secret its controller writes must be absent, carry those labels, or have been
-# written by that controller for this stack environment's object. Absent objects are created
-# (`kubectl create`, never replacing one), checked again, and only then updated with apply.
+# Objects of the same name are never taken over (as `ferrum-bastion deploy` refuses them,
+# BST-5302 to BST-5306): each must be absent or carry this stack environment's ownership labels.
+# Absent objects are created (`kubectl create`, never replacing one), checked again, and only
+# then updated with apply; every release is checked again right before its upgrade.
 OWNER=global-edge/production/managed
+RELEASE_LABELS=bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge
 LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
 refuse() { echo "$*" >&2; exit 1; }
-# check_owned KIND RESOURCE NAME SECRET [present]: refuse an object or Secret Bastion does not own.
-check_owned() {
-  local kind=$1 resource=$2 name=$3 secret=$4 present=${5:-} got ours='' origin slabels owners cert
+# check_object KIND RESOURCE NAME CODE [present]: refuse an object without the ownership labels
+# (with present, also one that does not exist); FOUND is set when it exists.
+check_object() {
+  local kind=$1 resource=$2 name=$3 code=$4 present=${5:-} got
+  FOUND=''
   got=$(kubectl -n "$NAMESPACE" get "$resource" "$name" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS")
   if [ -n "$got" ]; then
     if [ "${got#*|}" != "$OWNER" ]; then
-      refuse "$kind $NAMESPACE/$name exists and was not created by Bastion for global-edge/production (BST-5305): remove or rename it, or deploy to another namespace"
+      refuse "$kind $NAMESPACE/$name exists and was not created by Bastion for global-edge/production ($code): remove or rename it, or deploy to another namespace"
     fi
-    ours=1
+    FOUND=1
   elif [ -n "$present" ]; then
     refuse "$kind $NAMESPACE/$name was not created"
   fi
+}
+# check_release NAME FILTER: refuse a Helm release NAME, in any state `helm list` shows, without
+# the ownership labels (`helm upgrade --install` would take it over). A listing that fails stops
+# the script.
+check_release() {
+  local name=$1 filter=$2 all owned
+  all=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --filter "$filter" -q)
+  if ! grep -qxF -- "$name" <<<"$all"; then
+    return 0
+  fi
+  owned=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --filter "$filter" --selector "$RELEASE_LABELS" -q)
+  if grep -qxF -- "$name" <<<"$owned"; then
+    return 0
+  fi
+  refuse "Helm release $NAMESPACE/$name exists and was not created by Bastion for global-edge/production (it lacks the release labels $RELEASE_LABELS; BST-5302): uninstall or rename that release, or deploy this target to another namespace"
+}
+# check_owned KIND RESOURCE NAME SECRET [present]: refuse an ExternalSecret or Certificate, or the
+# Secret its controller writes, that Bastion does not own: the Secret must be absent, carry the
+# labels, or have been written by that controller for this stack environment's object.
+check_owned() {
+  local kind=$1 resource=$2 name=$3 secret=$4 present=${5:-} origin slabels owners cert
+  check_object "$kind" "$resource" "$name" BST-5305 "$present"
   origin=$(kubectl -n "$NAMESPACE" get secret "$secret" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.metadata.ownerReferences[?(@.kind==\"ExternalSecret\")].name}|{.metadata.annotations.cert-manager\.io/certificate-name}")
   if [ -z "$origin" ]; then
     return 0
@@ -48,7 +73,7 @@ check_owned() {
   if [ "$slabels" = "$OWNER" ]; then
     return 0
   fi
-  if [ -n "$ours" ]; then
+  if [ -n "$FOUND" ]; then
     if [ "$kind" = ExternalSecret ] && [[ " $owners " == *" $name "* ]]; then
       return 0
     fi
@@ -69,6 +94,8 @@ create_absent() {
   fi
 }
 # Before anything is changed.
+check_release ferrum-cp '^(ferrum-cp)$'
+check_release ferrum-dp '^(ferrum-dp)$'
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
 
@@ -77,5 +104,7 @@ create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
 apply -f manifests/external-secrets.yaml
+check_release ferrum-cp '^(ferrum-cp)$'
 helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-dp '^(ferrum-dp)$'
 helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"

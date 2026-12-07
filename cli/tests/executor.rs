@@ -2472,12 +2472,14 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     assert!(doc.to_string().contains("BST-5104"), "{doc:#}");
     assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
 
-    // With --yes: init, plan -out, apply <plan file>; never -auto-approve.
+    // With --yes: init, plan -out, show -json <plan file> (the owner check), apply <plan
+    // file>; never -auto-approve.
     let fake = FakeRunner::new();
     fake.ok(
         &["tofu", "plan"],
         "Plan: 12 to add, 0 to change, 0 to destroy.\n",
     );
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
     fake.ok(&["tofu", "output", "-json"], outputs);
     let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
@@ -2498,17 +2500,24 @@ fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     );
     let verbs: Vec<&str> = tofu.iter().map(|a| a[2].as_str()).collect();
     assert_eq!(
-        &verbs[..4],
-        ["init", "plan", "apply", "output"],
+        &verbs[..5],
+        ["init", "plan", "show", "apply", "output"],
         "{verbs:?}"
     );
-    // The saved plan is the run's own file, and apply uses exactly that file.
+    // The saved plan is the run's own file; the owner check reads exactly that file (its JSON
+    // holds state values: never shown or recorded), and apply uses it.
     let run_plan = format!("bastion-{}.tfplan", doc["runId"].as_str().unwrap());
     assert!(
         tofu[1].iter().any(|x| *x == format!("-out={run_plan}")),
         "{tofu:?}"
     );
     assert_eq!(tofu[2].last(), Some(&run_plan), "{tofu:?}");
+    assert_eq!(tofu[3].last(), Some(&run_plan), "{tofu:?}");
+    assert!(
+        find(&calls, &["tofu", "show", "-json"])
+            .iter()
+            .all(|c| c.sensitive_stdout)
+    );
     for c in calls.iter().filter(|c| c.program == "tofu") {
         assert_eq!(c.env.get("TF_IN_AUTOMATION").map(String::as_str), Some("1"));
         assert!(c.env.contains_key("TF_WORKSPACE"));
@@ -2687,11 +2696,84 @@ const S3_BACKEND: &str = "            backend:
 
 const FLEET_OUTPUTS: &str = r#"{"gateway_endpoints":{"sensitive":false,"value":[{"name":"http","address":"nlb.example.internal","port":80,"protocol":"tcp"}]}}"#;
 
+/// `tofu show -json` of a saved apply plan against an empty state: everything is created.
+const FRESH_APPLY_PLAN: &str = r#"{"format_version":"1.2","resource_changes":[{"address":"module.fleet.aws_lb.this","mode":"managed","change":{"actions":["create"],"before":null}}]}"#;
+
+/// Answers `tofu show -json` of the run's saved apply plan (`bastion-<run>.tfplan`) with `plan`;
+/// a destroy plan (`bastion-destroy-<run>.tfplan`) gets no answer (empty output).
+fn show_apply_plan(fake: &FakeRunner, plan: &str) {
+    let plan = plan.to_string();
+    fake.on_fn(&["tofu", "show", "-json"], move |spec| {
+        if spec
+            .argv()
+            .iter()
+            .any(|a| a.starts_with("bastion-destroy-"))
+        {
+            CommandOutput::ok("")
+        } else {
+            CommandOutput::ok(&plan)
+        }
+    });
+}
+
 fn fleet_fake(plan: &str) -> FakeRunner {
     let fake = FakeRunner::new();
     fake.ok(&["tofu", "plan"], plan);
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
     fake.ok(&["tofu", "output", "-json"], FLEET_OUTPUTS);
     fake
+}
+
+/// `provision` applies its saved plan only when the selected state may be changed for this
+/// stack, environment and target: a backend pointing at another target's (or stack's) state key
+/// is refused before `apply` (BST-5204), and the saved plan is removed; a fresh state and this
+/// target's own state are applied.
+#[test]
+fn provision_refuses_a_state_that_belongs_to_another_target() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let ours = json!({"managed-by": "ferrum-bastion", "bastion-stack": "shop", "bastion-environment": "staging", "bastion-target": "eu-west-1"});
+    let own_state = json!({
+        "format_version": "1.2",
+        "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": ours}}}},
+        "resource_changes": [{"address": "module.fleet.aws_autoscaling_group.this", "mode": "managed", "change": {"actions": ["update"], "before": {"tags_all": ours}}}],
+    })
+    .to_string();
+    for (theirs, why) in [("us-east-1", "target"), ("eu-west-1", "stack")] {
+        let owner = json!({"managed-by": "ferrum-bastion", "bastion-stack": if why == "stack" { "bank" } else { "shop" }, "bastion-environment": "staging", "bastion-target": theirs});
+        // The other deployment's database would be deleted: count = 0 in this stack file.
+        let plan = json!({
+            "format_version": "1.2",
+            "prior_state": {"values": {"outputs": {"labels": {"sensitive": false, "value": owner}}}},
+            "resource_changes": [{"address": "module.database[0].aws_db_instance.this", "mode": "managed", "change": {"actions": ["delete"], "before": {"tags_all": owner}}}],
+        })
+        .to_string();
+        let fake = fleet_fake("Plan: 0 to add, 0 to change, 1 to destroy.\n");
+        show_apply_plan(&fake, &plan);
+        let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+        assert_eq!(code, 5, "{why}: {doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-5204"), "{why}: {doc:#}");
+        assert!(text.contains("nothing was applied"), "{why}: {doc:#}");
+        assert!(
+            find(&fake.calls(), &["tofu", "apply"]).is_empty(),
+            "{why}: {:#?}",
+            fake.lines()
+        );
+        let run_plan = format!("bastion-{}.tfplan", doc["runId"].as_str().unwrap());
+        assert!(
+            common::files_under(&f.dir)
+                .iter()
+                .all(|p| !p.ends_with(&run_plan)),
+            "{why}: the saved plan was kept"
+        );
+    }
+    // This target's own state: applied.
+    let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
+    show_apply_plan(&fake, &own_state);
+    let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
 }
 
 #[test]
@@ -3435,6 +3517,7 @@ fn blueprint_verify_probes_each_gateway_endpoint() {
         &["tofu", "plan"],
         "Plan: 3 to add, 0 to change, 0 to destroy.\n",
     );
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
     fake.ok(&["tofu", "output", "-json"], &outputs.to_string());
     let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -4253,6 +4336,150 @@ esac
 exit 0
 "#;
 
+/// A fake `helm` for the rendered `deploy.sh`: every call is logged; `list --filter '^(<name>)$'`
+/// prints `<name>` when `$FAKE_STATE/objects/helm-release/<name>` exists and, with `--selector`,
+/// holds exactly that selector; every listing fails when `$FAKE_STATE/objects/helm/fail` exists.
+const FAKE_HELM: &str = r#"#!/usr/bin/env bash
+set -u
+printf 'helm %s\n' "$*" >>"$FAKE_STATE/log"
+list='' filter='' selector=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    list) list=1; shift ;;
+    --filter) filter=$2; shift 2 ;;
+    --selector) selector=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$list" ] || exit 0
+if [ -f "$FAKE_STATE/objects/helm/fail" ]; then
+  echo 'Error: list: the server is unavailable' >&2
+  exit 1
+fi
+name=${filter#'^('}
+name=${name%')$'}
+f="$FAKE_STATE/objects/helm-release/$name"
+if [ -f "$f" ] && { [ -z "$selector" ] || [ "$(cat "$f")" = "$selector" ]; }; then
+  echo "$name"
+fi
+exit 0
+"#;
+
+/// The rendered `deploy.sh` at `script`, run with [`FAKE_KUBECTL`] and [`FAKE_HELM`]: `objects`
+/// exist (resource, name, what the script's jsonpath prints; `helm-release` for Helm releases),
+/// `on_create` lists what `kubectl create -f <file name>` creates. Returns success, stderr and
+/// the call log.
+fn run_rendered_deploy(
+    script: &Path,
+    objects: &[(&str, &str, String)],
+    on_create: &[(&str, &str, &str, String)],
+    env: &[(&str, &str)],
+) -> (bool, String, String) {
+    let state = tempfile::tempdir().unwrap();
+    let bin = state.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [("kubectl", FAKE_KUBECTL), ("helm", FAKE_HELM)] {
+        let p = bin.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for (resource, name, content) in objects {
+        let d = state.path().join("objects").join(resource);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(name), content).unwrap();
+    }
+    let oc = state.path().join("on-create");
+    std::fs::create_dir_all(&oc).unwrap();
+    for (file, resource, name, content) in on_create {
+        let p = oc.join(file);
+        let mut s = std::fs::read_to_string(&p).unwrap_or_default();
+        s.push_str(&format!("{resource} {name} {content}\n"));
+        std::fs::write(p, s).unwrap();
+    }
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(script)
+        .env_remove("KUBE_CONTEXT")
+        .env_remove("FERRUM_EDGE_CONFIG_FILE")
+        .env("FAKE_STATE", state.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        );
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let log = std::fs::read_to_string(state.path().join("log")).unwrap_or_default();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        log,
+    )
+}
+
+/// The rendered `deploy.sh` of `env`'s target.
+fn rendered_deploy_script(f: &Fixture, env: &str) -> std::path::PathBuf {
+    common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.ends_with("deploy.sh") && p.contains(env))
+        .map(|p| f.dir.join(p))
+        .unwrap()
+}
+
+/// Stack text never becomes shell code in the rendered `deploy.sh`: a context holding quotes,
+/// command substitution, backticks and parameter expansion reaches kubectl and helm as one
+/// literal argument, and `KUBE_CONTEXT` still overrides it.
+#[test]
+fn kubernetes_rendered_deploy_script_quotes_stack_values() {
+    let f = k8s_fixture();
+    let hostile = r#"ctx'q"$(touch pwned-a)`touch pwned-b`${HOME:-x}"#;
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    std::fs::write(
+        f.stack(),
+        stack.replace(
+            "context: staging-eu-west",
+            &format!("context: '{}'", hostile.replace('\'', "''")),
+        ),
+    )
+    .unwrap();
+    f.lock();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let syntax = std::process::Command::new("bash")
+        .arg("-n")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "{}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let (ok, err, log) = run_rendered_deploy(&script, &[], &[], &[]);
+    assert!(ok, "{err}\n{log}");
+    let dir = script.parent().unwrap();
+    assert!(!dir.join("pwned-a").exists() && !dir.join("pwned-b").exists());
+    let calls: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("upgrade --install") || l.contains("get namespace"))
+        .collect();
+    assert!(calls.len() > 1, "{log}");
+    assert!(
+        calls
+            .iter()
+            .all(|l| l.contains(&format!("--context {hostile} "))
+                || l.contains(&format!("--kube-context {hostile} "))),
+        "{log}"
+    );
+
+    let (ok, err, log) = run_rendered_deploy(&script, &[], &[], &[("KUBE_CONTEXT", "other")]);
+    assert!(ok, "{err}\n{log}");
+    assert!(!log.contains("touch"), "{log}");
+    assert!(log.contains("--context other "), "{log}");
+}
+
 /// The standalone `deploy.sh` checks ExternalSecrets, Certificates and the Secrets their
 /// controllers write as `ferrum-bastion deploy` does: it never takes one over, creates absent
 /// ones (create-only), checks again, and only then applies.
@@ -4261,11 +4488,7 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
     let f = k8s_controller_fixture();
     let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
-    let script = common::files_under(&f.dir)
-        .into_iter()
-        .find(|p| p.ends_with("deploy.sh") && p.contains("staging"))
-        .map(|p| f.dir.join(p))
-        .unwrap();
+    let script = rendered_deploy_script(&f, "staging");
     let text = std::fs::read_to_string(&script).unwrap();
     assert!(
         text.contains("check_owned Certificate certificate.cert-manager.io ferrum-edge-admin-tls ferrum-edge-admin-tls\n")
@@ -4275,48 +4498,7 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
 
     let owned = |name: &str| format!("{name}|shop/staging/managed");
     let run = |objects: &[(&str, &str, String)], on_create: &[(&str, &str, &str, String)]| {
-        let state = tempfile::tempdir().unwrap();
-        let bin = state.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        for (name, body) in [
-            ("kubectl", FAKE_KUBECTL),
-            (
-                "helm",
-                "#!/usr/bin/env bash\nprintf 'helm %s\\n' \"$*\" >>\"$FAKE_STATE/log\"\n",
-            ),
-        ] {
-            let p = bin.join(name);
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        for (resource, name, content) in objects {
-            let d = state.path().join("objects").join(resource);
-            std::fs::create_dir_all(&d).unwrap();
-            std::fs::write(d.join(name), content).unwrap();
-        }
-        let oc = state.path().join("on-create");
-        std::fs::create_dir_all(&oc).unwrap();
-        for (file, resource, name, content) in on_create {
-            let p = oc.join(file);
-            let mut s = std::fs::read_to_string(&p).unwrap_or_default();
-            s.push_str(&format!("{resource} {name} {content}\n"));
-            std::fs::write(p, s).unwrap();
-        }
-        let out = std::process::Command::new("bash")
-            .arg(&script)
-            .env("FAKE_STATE", state.path())
-            .env(
-                "PATH",
-                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-            )
-            .output()
-            .unwrap();
-        let log = std::fs::read_to_string(state.path().join("log")).unwrap_or_default();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
-            log,
-        )
+        run_rendered_deploy(&script, objects, on_create, &[])
     };
     let es = "externalsecret.external-secrets.io";
     let cert = "certificate.cert-manager.io";
@@ -4336,7 +4518,9 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
     ];
     let changes = |log: &str| {
         log.lines()
-            .filter(|l| l.starts_with("helm") || l.contains("create -f") || l.contains("apply "))
+            .filter(|l| {
+                l.contains("upgrade --install") || l.contains("create -f") || l.contains("apply ")
+            })
             .count()
     };
 
@@ -4443,7 +4627,130 @@ fn kubernetes_rendered_deploy_script_never_takes_over_controller_objects() {
         !log.contains("apply --server-side --field-manager=ferrum-bastion --force-conflicts -f manifests/external-secrets.yaml"),
         "{log}"
     );
-    assert!(!log.contains("helm"), "{log}");
+    assert!(!log.contains("upgrade --install"), "{log}");
+}
+
+/// The standalone `deploy.sh` checks Helm releases and the Edge resources ConfigMap as
+/// `ferrum-bastion deploy` does (BST-5302, BST-5304) before it changes anything: a release of the
+/// same name must be absent or carry the ownership labels (checked again right before its
+/// upgrade), and the ConfigMap is created create-only with the labels, checked again, and only
+/// then applied.
+#[test]
+fn kubernetes_rendered_deploy_script_never_takes_over_releases_or_the_config_map() {
+    let f = k8s_file_mode_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let text = std::fs::read_to_string(&script).unwrap();
+    assert!(
+        text.contains("check_release ferrum-edge '^(ferrum-edge)$'\n"),
+        "{text}"
+    );
+    let config = f.dir.join("gateway/resources.yaml");
+    let config = config.to_str().unwrap();
+    let selector = "bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop";
+    let cm = "ferrum-edge-resources";
+    let owned_cm = format!("{cm}|shop/staging/managed");
+    let creates = [("edge-resources.yaml", "configmap", cm, owned_cm.clone())];
+    let changes = |log: &str| {
+        log.lines()
+            .filter(|l| {
+                l.contains("upgrade --install") || l.contains("create -f") || l.contains("apply ")
+            })
+            .count()
+    };
+    let run = |objects: &[(&str, &str, String)], on_create: &[(&str, &str, &str, String)]| {
+        run_rendered_deploy(
+            &script,
+            objects,
+            on_create,
+            &[("FERRUM_EDGE_CONFIG_FILE", config)],
+        )
+    };
+
+    // Nothing there yet: the ConfigMap is created with the labels (create-only), checked again,
+    // then applied; the release is listed before anything changes and again before its upgrade.
+    let (ok, err, log) = run(&[], &creates);
+    assert!(ok, "{err}\n{log}");
+    let at = |what: &str| {
+        log.lines()
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("no {what}: {log}"))
+    };
+    let lists = |log: &str| {
+        log.lines()
+            .filter(|l| l.contains(" list ") && l.contains("^(ferrum-edge)$"))
+            .count()
+    };
+    assert!(
+        at(" list ") < at("get configmap ferrum-edge-resources")
+            && at("get configmap ferrum-edge-resources") < at("create -f")
+            && at("create -f") < at("--force-conflicts -f /")
+            && at("--force-conflicts -f /") < at("upgrade --install ferrum-edge"),
+        "{log}"
+    );
+    assert!(
+        log.contains("label --local -f - bastion.ferrumedge.com/environment=staging bastion.ferrumedge.com/ownership=managed bastion.ferrumedge.com/stack=shop -o yaml"),
+        "{log}"
+    );
+    assert_eq!(lists(&log), 2, "{log}");
+
+    // This stack environment's own release and ConfigMap: upgraded and updated.
+    let (ok, err, log) = run(
+        &[
+            ("helm-release", "ferrum-edge", selector.to_string()),
+            ("configmap", cm, owned_cm.clone()),
+        ],
+        &creates,
+    );
+    assert!(ok, "{err}\n{log}");
+    assert!(log.contains("upgrade --install ferrum-edge"), "{log}");
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains(" list ") && l.contains("--selector"))
+            .count(),
+        2,
+        "{log}"
+    );
+
+    // Refused before anything is changed: a release of the same name without the labels, a
+    // ConfigMap without them, a release listing that fails, and no resources document.
+    for (objects, why) in [
+        (
+            vec![("helm-release", "ferrum-edge", "foreign".to_string())],
+            "Helm release ferrum/ferrum-edge exists and was not created by Bastion for shop/staging (it lacks the release labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop; BST-5302)",
+        ),
+        (
+            vec![("configmap", cm, format!("{cm}|//"))],
+            "ConfigMap ferrum/ferrum-edge-resources exists and was not created by Bastion for shop/staging (BST-5304)",
+        ),
+        (
+            vec![("helm", "fail", String::new())],
+            "Error: list: the server is unavailable",
+        ),
+    ] {
+        let (ok, err, log) = run(&objects, &creates);
+        assert!(!ok, "{why}: {log}");
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!(changes(&log), 0, "{why}: {log}");
+    }
+    let (ok, err, log) = run_rendered_deploy(&script, &[], &creates, &[]);
+    assert!(!ok && err.contains("set FERRUM_EDGE_CONFIG_FILE"), "{err}");
+    assert!(log.is_empty(), "{log}");
+
+    // Absent when checked, but someone else's by the time it is created: the second check
+    // refuses it, and neither the ConfigMap nor the release is changed.
+    let racing = [(
+        "edge-resources.yaml",
+        "configmap",
+        cm,
+        format!("{cm}|other/staging/managed"),
+    )];
+    let (ok, err, log) = run(&[], &racing);
+    assert!(!ok, "{log}");
+    assert!(err.contains("(BST-5304)"), "{err}");
+    assert!(!log.contains("--force-conflicts -f /"), "{log}");
+    assert!(!log.contains("upgrade --install"), "{log}");
 }
 
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
