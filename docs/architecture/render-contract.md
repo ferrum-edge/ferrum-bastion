@@ -177,9 +177,11 @@ charts; names are fixed per release:
 
 | Secret | Keys |
 |---|---|
-| `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `basic-auth-hmac-secret`, `metrics-bearer-token` |
+| `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `basic-auth-hmac-secret`, `metrics-bearer-token`, optional `admin-jwt-viewer-secret` (`FERRUM_ADMIN_JWT_VIEWER_SECRET`) |
 | `ferrum-edge-db` | `url` |
 | `ferrum-edge-admin-tls` | `tls.crt`, `tls.key`, `ca.crt` (SANs include the admin Service DNS names, `localhost`, `127.0.0.1`) |
+| `ferrum-edge-frontend-tls` | `kubernetes.io/tls`: `tls.crt`, `tls.key` (proxy listener certificate; required for HTTPS and HTTP/3) |
+| `ferrum-cp-grpc-tls` | `tls.crt`, `tls.key`, `ca.crt` (cp-dp only; mounted by `ferrum-cp` as the gRPC server certificate and by `ferrum-dp` as the CA; SAN is the CP gRPC Service DNS name) |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
 | `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, `bootstrap-token` |
