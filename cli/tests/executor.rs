@@ -1817,6 +1817,42 @@ fn fleet_fake(plan: &str) -> FakeRunner {
 }
 
 #[test]
+fn backend_credentials_never_reach_backend_tf() {
+    let f = Fixture::new("aws-vm-fleet");
+    let secret = "wJalrXUtnFEMI-K7MDENG-bPxRfiCYEXAMPLEKEY";
+    edit_stack(
+        &f,
+        "                use_lockfile: true\n",
+        &format!("                use_lockfile: true\n                secret_key: {secret}\n"),
+    );
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["validate", "--env", "staging"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-3023"), "{doc:#}");
+    assert!(!text.contains(secret), "{doc:#}");
+    let out = f.root().join("rendered");
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "render",
+            "--env",
+            "staging",
+            "--out",
+            &out.display().to_string(),
+        ],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+    if out.is_dir() {
+        let leaked = common::files_under(&out)
+            .into_iter()
+            .any(|p| std::fs::read_to_string(out.join(&p)).is_ok_and(|t| t.contains(secret)));
+        assert!(!leaked, "the credential was rendered");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[test]
 fn destroy_without_state_does_not_report_success() {
     // Local state (no backend) that is gone although a provision succeeded (threat model T11).
     let f = Fixture::new("aws-vm-fleet");

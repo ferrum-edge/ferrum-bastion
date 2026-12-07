@@ -474,6 +474,39 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     .path(format!("{ip}/blueprint")),
                 );
             }
+            if let Some(b) = &infra.backend {
+                use crate::render::infra::{BackendKeyProblem, backend_key_problems};
+                for problem in backend_key_problems(&b.kind, &b.config) {
+                    let d = match &problem {
+                        BackendKeyProblem::Credential(k) => Diagnostic::error(
+                            "BST-3023",
+                            Category::Validation,
+                            format!(
+                                "infrastructure.backend.config.{k} is a credential: backend.tf is a generated file that is shared and committed, so Bastion never writes credentials into it"
+                            ),
+                        )
+                        .path(format!("{ip}/backend/config/{k}"))
+                        .hint(format!(
+                            "remove it and authenticate the {} backend natively (profile or role, OIDC, managed identity, application default credentials, or the provider's environment variables)",
+                            b.kind
+                        )),
+                        BackendKeyProblem::Unsupported(k) => Diagnostic::error(
+                            "BST-3024",
+                            Category::Validation,
+                            format!(
+                                "infrastructure.backend.config.{k} is not a supported non-secret parameter of the {} backend",
+                                b.kind
+                            ),
+                        )
+                        .path(format!("{ip}/backend/config/{k}"))
+                        .hint(format!(
+                            "supported: {}",
+                            crate::render::infra::backend_allowed_keys(&b.kind).join(", ")
+                        )),
+                    };
+                    push(d.target(&t.name));
+                }
+            }
             if infra.ownership == InfraOwnership::Managed
                 && protected
                 && !crate::render::infra::remote_backend(infra)

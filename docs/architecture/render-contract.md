@@ -262,7 +262,7 @@ under `terraform/blueprints/<blueprint>`. Generated parameter files for a target
 infrastructure/
   <blueprint files, copied>
   bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
-  backend.tf                 # only if the spec declares a backend
+  backend.tf                 # only if the spec declares a backend; documented non-secret parameters only (BST-3023/3024)
 ```
 
 Common variables every blueprint accepts (and may ignore if irrelevant):

@@ -752,6 +752,63 @@ fn protected_managed_infrastructure_needs_a_remote_backend() {
 }
 
 #[test]
+fn backend_config_refuses_credentials_and_unknown_parameters() {
+    let backend = |kind: &str, config: Value| {
+        fleet(false, json!({"backend": {"type": kind, "config": config}}))
+    };
+    for (kind, key) in [
+        ("s3", "access_key"),
+        ("s3", "secret_key"),
+        ("s3", "token"),
+        ("s3", "sse_customer_key"),
+        ("azurerm", "access_key"),
+        ("azurerm", "sas_token"),
+        ("azurerm", "client_secret"),
+        ("azurerm", "client_certificate_password"),
+        ("azurerm", "oidc_request_token"),
+        ("gcs", "credentials"),
+        ("gcs", "access_token"),
+        ("gcs", "encryption_key"),
+    ] {
+        let e = errors(backend(kind, json!({key: "x"})));
+        assert!(has(&e, "BST-3023"), "{kind}.{key}: {e:?}");
+    }
+    // Unknown keys fail closed (a credential under another name, a typo).
+    let e = errors(backend("s3", json!({"bucket": "b", "secret": "x"})));
+    assert!(has(&e, "BST-3024"), "{e:?}");
+    assert!(!has(&e, "BST-3023"), "{e:?}");
+    // The documented non-secret parameters the examples and qualification stacks use.
+    for (kind, config) in [
+        (
+            "s3",
+            json!({"bucket": "b", "key": "k", "region": "eu-west-1", "encrypt": true, "use_lockfile": true}),
+        ),
+        (
+            "azurerm",
+            json!({"resource_group_name": "rg", "storage_account_name": "sa", "container_name": "c", "key": "k", "use_oidc": true, "use_azuread_auth": true}),
+        ),
+        ("gcs", json!({"bucket": "b", "prefix": "p"})),
+        ("local", json!({"path": "x.tfstate"})),
+    ] {
+        let e = errors(backend(kind, config));
+        assert!(
+            !has(&e, "BST-3023") && !has(&e, "BST-3024"),
+            "{kind}: {e:?}"
+        );
+    }
+}
+
+#[test]
+fn backend_parameter_lists_never_overlap() {
+    use crate::render::infra::{backend_allowed_keys, backend_credential_keys};
+    for kind in ["local", "s3", "azurerm", "gcs"] {
+        for k in backend_credential_keys(kind) {
+            assert!(!backend_allowed_keys(kind).contains(k), "{kind}.{k}");
+        }
+    }
+}
+
+#[test]
 fn jinja_in_values_that_reach_ansible_is_refused() {
     let vm = |edge: Value, address: &str| {
         json!({"spec": {"products": {"edge": edge}, "environments": [{"name": "dev", "targets": [

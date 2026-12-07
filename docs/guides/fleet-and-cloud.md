@@ -68,6 +68,15 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
   have and they are looked up, not created or modified. Everything a blueprint creates is tagged
   `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`.
 - Bastion never creates the state backend; `backend.tf` only points at the one you declare.
+  `backend.config` takes only the documented non-secret parameters of the backend type (for
+  example `bucket`, `key`, `region`, `encrypt`, `use_lockfile`, `profile`, `role_arn` for s3;
+  `storage_account_name`, `container_name`, `key`, `use_oidc`, `use_azuread_auth` for azurerm;
+  `bucket`, `prefix`, `impersonate_service_account` for gcs). `backend.tf` is a generated file
+  you may share or commit, so credential parameters (`access_key`, `secret_key`, `token`,
+  `sas_token`, `client_secret`, `credentials`, `access_token`, customer-provided encryption keys
+  and the like) are refused (BST-3023), and so is any key Bastion does not know (BST-3024).
+  Authenticate the backend natively instead: a profile or role, OIDC, a managed identity,
+  application default credentials, or the provider's environment variables.
 
 Cost drivers per provider are listed on the provider pages and per profile in
 [`docs/profiles.md`](../profiles.md). Bastion does not estimate costs.
