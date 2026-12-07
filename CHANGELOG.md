@@ -90,25 +90,28 @@ All notable changes to this project are documented here. The format follows
   shared generated credentials (`edgeAdminJwt`, `postgresPassword`, `foundryOidcCookieSecret`),
   reconciling genuinely newly added generated keys into existing owned Secrets while failing closed
   if an entire previously deployed Secret or previously deployed key (tracked via
-  `DeploymentRecord.kubernetes.secretKeys`, the `bastion.ferrumedge.com/managed-keys` annotation,
-  and cluster-side prior-use checks — the durable `ferrum-nexus-key-marker` ConfigMap with a
-  non-secret SHA-256 key fingerprint for SQLite/PostgreSQL/referenced-DB Nexus (also backfilled on
-  legacy pre-marker clusters from `ferrum-nexus`, `ferrum-nexus-credentials`, or `ferrum-nexus-db`
-  before data-keeping `destroy` removes them), `ferrum-nexus-db`, and surviving `ferrum-nexus` /
-  `ferrum-postgres` Helm releases or PVCs on fresh runners, checked both when a Secret is absent
-  and when an owned Secret exists missing a key without the `managed-keys` annotation; local
-  `generated.env` recovery is bound to the affected target via the marker fingerprint or target
-  `DeploymentRecord`) is missing and unrecoverable, or if existing copies diverge or cannot be
-  read. A data-keeping Kubernetes `destroy` (without `--delete-data`) preserves
-  `ferrum-nexus-credentials` (with `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials`
-  (plus owned managed-DB URL fallback Secrets `ferrum-edge-db`/`ferrum-nexus-db` whenever
-  `ferrum-postgres-credentials` is absent or lacks a non-empty `postgres-password` key) alongside
-  their kept data; `destroy --delete-data` checks for any surviving `ferrum-nexus` /
-  `ferrum-postgres` PVCs independent of ownership labels and preserves those Secrets, the marker,
-  and the namespace if PVC deletion fails, an unowned/restored PVC survives, or Nexus used a
-  referenced external database (persisted via `DeploymentRecord.kubernetes.nexusStorage` even if
-  the stack later drops Nexus; keeping credentials solely for a referenced external Nexus DB
-  protects the namespace without blocking managed database blueprint teardown with BST-5309).
+  `DeploymentRecord.kubernetes.secretKeys`, `DeploymentRecord.kubernetes.secretFingerprints`, the
+  `bastion.ferrumedge.com/managed-keys` annotation, and cluster-side prior-use checks — the durable
+  `ferrum-nexus-key-marker` ConfigMap with a non-secret SHA-256 key fingerprint for
+  SQLite/PostgreSQL/referenced-DB Nexus (also backfilled on legacy pre-marker clusters from
+  `ferrum-nexus`, `ferrum-nexus-credentials`, or `ferrum-nexus-db` even if the stack later dropped
+  Nexus or its key declaration before data-keeping `destroy` removes them), `ferrum-nexus-db`, and
+  surviving `ferrum-nexus` / `ferrum-postgres` Helm releases or PVCs (matched by instance label or
+  expected claim name independent of labels on fresh runners), checked when a Secret is absent or
+  when an owned Secret exists with omitted `.data`, an empty value, or a missing key without
+  `managed-keys`; local `generated.env` recovery requires a matching recorded SHA-256 fingerprint)
+  is missing and unrecoverable, or if existing copies diverge or cannot be read. A data-keeping
+  Kubernetes `destroy` (without `--delete-data`) preserves `ferrum-nexus-credentials` (with
+  `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials` (plus owned managed-DB URL fallback
+  Secrets `ferrum-edge-db`/`ferrum-nexus-db` whenever `ferrum-postgres-credentials` is absent or
+  lacks a non-empty `postgres-password` key) alongside their kept data; `destroy --delete-data`
+  checks for any surviving `ferrum-nexus` / `ferrum-postgres` PVCs independent of ownership labels
+  and preserves those Secrets (including `ferrum-nexus-credentials` and its marker when a backing
+  PostgreSQL PVC survives), the marker, and the namespace if PVC deletion fails, an unowned/restored
+  PVC survives, or Nexus used a referenced external database or unknown legacy storage (persisted
+  via `DeploymentRecord.kubernetes.nexusStorage` even if the stack later edits Nexus's database or
+  drops Nexus; keeping credentials solely for a referenced external Nexus DB protects the namespace
+  without blocking managed database blueprint teardown with BST-5309).
 - `DeploymentRecord.vmHostsRetired` preserves an authoritative empty VM host binding across
   subsequent `provision` runs and follow-up destroys after a data-keeping
   `destroy --retire-vm-host` retires a target's last recorded VM host, preventing fallback to

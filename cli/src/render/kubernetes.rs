@@ -1144,6 +1144,25 @@ fn check_config_map_call(present: bool) -> String {
     )
 }
 
+/// Shared preamble for standalone Kubernetes `deploy.sh` and `uninstall.sh`:
+/// every stack-derived value is assigned as a shell-quoted literal outside double quotes
+/// (never inside `${VAR:-word}`, which would expand command substitutions or retain literal
+/// quotes), and Helm cluster/namespace/driver env overrides are stripped to match the CLI runner.
+fn script_context_and_env(lay: &Layout) -> (String, String) {
+    let kc = lay
+        .kubeconfig
+        .as_ref()
+        .map(|k| format!(" --kubeconfig {}", sq(k)))
+        .unwrap_or_default();
+    let mut s = String::new();
+    s.push_str(&format!(
+        "CONTEXT=\"${{KUBE_CONTEXT:-}}\"\n[ -n \"$CONTEXT\" ] || CONTEXT={}\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n",
+        sq(&lay.context),
+        sq(&lay.namespace)
+    ));
+    (s, kc)
+}
+
 fn deploy_script(
     ctx: &Context,
     t: &Target,
@@ -1155,19 +1174,11 @@ fn deploy_script(
     s.push_str("# Applies this directory WITHOUT Bastion. Create the Secrets listed in README.md first.\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n");
     // Every stack-derived value is a shell-quoted literal: the context is free text, and the
     // default of `${KUBE_CONTEXT:-word}` would be expanded (command substitution included).
-    s.push_str(&format!(
-        "CONTEXT=\"${{KUBE_CONTEXT:-}}\"\n[ -n \"$CONTEXT\" ] || CONTEXT={}\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n",
-        sq(&lay.context),
-        sq(&lay.namespace)
-    ));
+    let (preamble, kc) = script_context_and_env(lay);
+    s.push_str(&preamble);
     if lay.config_file.is_some() {
         s.push_str("# Edge file-mode resources (gateway configuration owned by you or GitForgeOps).\n: \"${FERRUM_EDGE_CONFIG_FILE:?set FERRUM_EDGE_CONFIG_FILE to the resources document}\"\n");
     }
-    let kc = lay
-        .kubeconfig
-        .as_ref()
-        .map(|k| format!(" --kubeconfig {}", sq(k)))
-        .unwrap_or_default();
     s.push_str("# Match the CLI runner: drop Helm cluster, namespace and driver overrides so helm targets the\n# same cluster, namespace and release storage as kubectl.\nunset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING\nfor _v in \"${!HELM_KUBE@}\"; do\n  unset \"$_v\"\ndone\nunset _v\n");
     s.push_str(&format!("kubectl() {{ command kubectl --context \"$CONTEXT\"{kc} \"$@\"; }}\nhelm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"));
     s.push_str("# Server-side apply only: client-side apply copies objects into an annotation.\napply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts \"$@\"; }\n");
@@ -1233,23 +1244,17 @@ fn deploy_script(
 
 /// Companion standalone uninstall script sharing `deploy.sh`'s `KUBE_CONTEXT`, `--kubeconfig`,
 /// Helm environment stripping, and per-release ownership verification (keeps PVCs).
-fn uninstall_script(ctx: &Context, _t: &Target, lay: &Layout) -> String {
+fn uninstall_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
     let who = format!("{}/{}", ctx.stack(), ctx.env());
     let owner = super::owner_selector(ctx.eff);
-    let kc = lay
-        .kubeconfig
-        .as_ref()
-        .map(|k| format!(" --kubeconfig {}", sq(k)))
-        .unwrap_or_default();
+    let (preamble, kc) = script_context_and_env(lay);
     let mut s = String::from("#!/usr/bin/env bash\n");
+    s.push_str(&ctx.header(&t.name));
     s.push_str(
         "# Uninstalls the Helm releases of this directory WITHOUT Bastion (PersistentVolumeClaims are kept).\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\n\n",
     );
-    s.push_str(&format!(
-        "CONTEXT=\"${{KUBE_CONTEXT:-{}}}\"\nNAMESPACE={}\nHELM_TIMEOUT=\"${{HELM_TIMEOUT:-10m}}\"\n\n",
-        sq(&lay.context),
-        sq(&lay.namespace)
-    ));
+    s.push_str(&preamble);
+    s.push('\n');
     s.push_str(
         "# Match deploy.sh and the CLI runner: drop Helm cluster, namespace and driver overrides so\n# helm targets the exact context and kubeconfig selected here.\nunset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING\nfor _v in \"${!HELM_KUBE@}\"; do\n  unset \"$_v\"\ndone\nunset _v\n",
     );
@@ -1620,15 +1625,19 @@ pub fn deployed_inventory(
         return Ok(None);
     }
     let has_pg = release_names.iter().any(|n| n == POSTGRES_RELEASE);
+    let has_nexus = release_names.iter().any(|n| n == "ferrum-nexus");
     let nexus_storage = match nexus_driver.as_deref() {
         Some("sqlite") => Some("sqlite".to_string()),
         Some("postgres") if !has_pg => Some("referenced".to_string()),
-        _ => None,
+        Some(_) => Some("unknown-legacy".to_string()),
+        None if has_nexus => Some("unknown-legacy".to_string()),
+        None => None,
     };
     Ok(Some(crate::state::KubernetesRecord {
         helm_releases,
         secrets,
         secret_keys: Default::default(),
+        secret_fingerprints: Default::default(),
         config_map,
         namespace_created,
         manifest_objects,

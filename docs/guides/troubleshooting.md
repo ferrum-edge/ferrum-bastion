@@ -516,28 +516,35 @@ reuses the live cluster values instead of splitting shared credentials across Se
 fires before any Secret is updated if an owned Secret cannot be read, if a previously deployed
 Secret or generated key (tracked via `DeploymentRecord.kubernetes.secretKeys`, the
 `bastion.ferrumedge.com/managed-keys` annotation, or cluster-side prior-use evidence such as the
-durable `ferrum-nexus-key-marker` ConfigMap (including its non-secret SHA-256 key fingerprint so a
-local `.bastion/secrets/generated.env` from a different target is refused instead of rotating the
-key), `ferrum-nexus-db`, or a surviving `ferrum-nexus` /
-`ferrum-postgres` Helm release or PVC on a fresh runner — checked both when a Secret is absent and
-when an owned Secret exists missing a key without the `managed-keys` annotation) is missing and
-unrecoverable from other owned Secrets or target-bound local `.bastion/secrets/generated.env`, or
+durable `ferrum-nexus-key-marker` ConfigMap and `DeploymentRecord.kubernetes.secretFingerprints`
+(non-secret SHA-256 value fingerprints of the actually deployed credentials so a local
+`.bastion/secrets/generated.env` from a different target is refused even if key names were
+recorded), `ferrum-nexus-db`, or a surviving `ferrum-nexus` /
+`ferrum-postgres` Helm release or PVC (matched by `app.kubernetes.io/instance` label or expected
+claim name independent of labels, e.g. snapshot-restored `data-ferrum-postgres-0` or
+`ferrum-nexus-data`) on a fresh runner — checked both when a Secret is absent and
+when an owned Secret exists with omitted `.data`, an empty value, or a missing key without the
+`managed-keys` annotation) is missing and
+unrecoverable from other owned Secrets or fingerprint-verified local `.bastion/secrets/generated.env`, or
 if existing copies diverge. A data-keeping Kubernetes `destroy` (without `--delete-data`) backfills
 `ferrum-nexus-key-marker` on legacy pre-marker clusters (checking `ferrum-nexus`,
-`ferrum-nexus-credentials`, and `ferrum-nexus-db`) before uninstalling `ferrum-nexus` and preserves
+`ferrum-nexus-credentials`, and `ferrum-nexus-db` even if the stack later dropped Nexus or its key
+declaration) before uninstalling `ferrum-nexus` and preserves
 `ferrum-nexus-credentials` (plus `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials` (plus
 owned managed-DB URL Secrets `ferrum-edge-db` / `ferrum-nexus-db` as fallback copies of
 `postgresPassword` whenever `ferrum-postgres-credentials` is absent or lacks a non-empty
 `postgres-password` key) alongside their kept data; `destroy --delete-data` verifies post-delete
 that no `ferrum-nexus` or `ferrum-postgres` PVC survives independent of ownership labels, preserves
-those Secrets, the marker, and the namespace whenever PVC deletion fails, an unowned/restored PVC
-remains, or Nexus used a referenced external database (tracked in `DeploymentRecord.kubernetes.nexusStorage`
-even if the stack later drops Nexus; keeping credentials solely for a referenced external Nexus DB
-protects the namespace without blocking managed database blueprint teardown with BST-5309; delete
-`ferrum-nexus-credentials` and `ferrum-nexus-key-marker` manually once the external Nexus schema is
-dropped). Restore the missing Secret or key from backup, run from the state directory that deployed
-this target and holds its `.bastion/secrets/generated.env`, or align the divergent Secret in the
-namespace and re-run `deploy`.
+those Secrets (including `ferrum-nexus-credentials` and its marker when a backing PostgreSQL PVC
+survives), the marker, and the namespace whenever PVC deletion fails, an unowned/restored PVC
+remains, or Nexus used a referenced external database (or unknown legacy storage tracked in
+`DeploymentRecord.kubernetes.nexusStorage` even if the stack later edits Nexus's database or drops
+Nexus; keeping credentials solely for a referenced external Nexus DB protects the namespace without
+blocking managed database blueprint teardown with BST-5309; delete `ferrum-nexus-credentials` and
+`ferrum-nexus-key-marker` manually once the external Nexus schema is dropped). Restore the missing
+Secret or key from backup, run from the state directory that deployed this target and holds its
+`.bastion/secrets/generated.env`, or align the divergent Secret in the namespace and re-run
+`deploy`.
 
 ### `infrastructure (<provider>): not destroyed`: the application teardown failed
 

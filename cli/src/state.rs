@@ -485,6 +485,12 @@ pub struct KubernetesRecord {
     /// with BST-6113 instead of being silently regenerated while genuinely new keys reconcile.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secret_keys: BTreeMap<String, Vec<String>>,
+    /// Non-secret SHA-256 fingerprints (`"sha256:<hex>"`) of generated credential values actually
+    /// deployed/recovered for this target (keyed by logical secret name, e.g. `postgresPassword`,
+    /// `nexusSecretKey`), so local `.bastion/secrets/generated.env` recovery only accepts a value
+    /// bound to this target.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_fingerprints: BTreeMap<String, String>,
     /// The Edge resources ConfigMap.
     #[serde(default)]
     pub config_map: bool,
@@ -499,9 +505,10 @@ pub struct KubernetesRecord {
     /// (RBAC) and in records of older builds; then only the context name binds the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_uid: Option<String>,
-    /// Deployed Nexus database storage mode (`"referenced"`, `"managed-postgres"`, or `"sqlite"`),
-    /// preserved across inventory merges so `destroy --delete-data` remembers a referenced
-    /// external Nexus database even if the stack later drops Nexus or its database declaration.
+    /// Deployed Nexus database storage mode (`"referenced"`, `"managed-postgres"`, `"sqlite"`, or
+    /// `"unknown-legacy"` for pre-tracking legacy renders), preserved across inventory merges so
+    /// `destroy --delete-data` remembers a referenced external Nexus database even if the stack
+    /// later changes Nexus's database or drops Nexus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nexus_storage: Option<String>,
 }
@@ -547,13 +554,24 @@ impl KubernetesRecord {
             }
             entry.sort();
         }
+        for (gen_name, fp) in &earlier.secret_fingerprints {
+            self.secret_fingerprints
+                .entry(gen_name.clone())
+                .or_insert_with(|| fp.clone());
+        }
         self.config_map |= earlier.config_map;
         self.namespace_created |= earlier.namespace_created;
         if self.cluster_uid.is_none() {
             self.cluster_uid = earlier.cluster_uid.clone();
         }
-        if earlier.nexus_storage.as_deref() == Some("referenced") {
+        if earlier.nexus_storage.as_deref() == Some("referenced")
+            || self.nexus_storage.as_deref() == Some("referenced")
+        {
             self.nexus_storage = Some("referenced".to_string());
+        } else if earlier.nexus_storage.as_deref() == Some("unknown-legacy")
+            || self.nexus_storage.as_deref() == Some("unknown-legacy")
+        {
+            self.nexus_storage = Some("unknown-legacy".to_string());
         } else if self.nexus_storage.is_none() {
             self.nexus_storage = earlier.nexus_storage.clone();
         }

@@ -1029,8 +1029,16 @@ fn cmd_deploy(
                 continue;
             }
             let prev = state::DeploymentRecord::load(&p.state, &stack, &env, &tc.target.name)?;
+            let needs_legacy_nexus_storage = prev.as_ref().is_some_and(|r| {
+                r.kubernetes.as_ref().is_some_and(|k| {
+                    k.nexus_storage.is_none()
+                        && (k.helm_releases.iter().any(|rel| rel.name == "ferrum-nexus")
+                            || k.secrets.iter().any(|s| s == "ferrum-nexus-credentials"))
+                })
+            });
             let inv = if has_app
-                && prev.as_ref().is_none_or(|r| r.kubernetes.is_none())
+                && (prev.as_ref().is_none_or(|r| r.kubernetes.is_none())
+                    || needs_legacy_nexus_storage)
                 && let Some(l) = &tc.layout
             {
                 render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)?
@@ -1056,6 +1064,14 @@ fn cmd_deploy(
                     rec.kubernetes = inv;
                     rec.infra_only = false;
                     rec.save(&p.state)?;
+                }
+                Some(mut rec) if needs_legacy_nexus_storage => {
+                    if let Some(k) = rec.kubernetes.as_mut() {
+                        k.nexus_storage = inv
+                            .and_then(|i| i.nexus_storage)
+                            .or_else(|| Some("unknown-legacy".to_string()));
+                        rec.save(&p.state)?;
+                    }
                 }
                 _ => {}
             }
@@ -1694,6 +1710,7 @@ fn kubernetes_record(
             .collect(),
         secrets: exec::managed_secret_names(l),
         secret_keys: BTreeMap::new(),
+        secret_fingerprints: BTreeMap::new(),
         config_map: l.config_file.is_some(),
         namespace_created: l.create_namespace,
         manifest_objects: objects
@@ -2968,12 +2985,21 @@ fn record_kept_data(
     // What the preserved deployed render installs (values/*.yaml, README.md, manifests/),
     // merged with the current layout: covers legacy state directories written before
     // per-attempt records when the stack changed before destroy.
+    let prev_has_nexus_storage = previous
+        .as_ref()
+        .and_then(|r| r.kubernetes.as_ref())
+        .is_some_and(|k| k.nexus_storage.is_some());
     let from_render = |cluster_uid: Option<String>| -> Result<Option<state::KubernetesRecord>> {
         let Some(l) = &tc.layout else {
             return Ok(None);
         };
         let mut k = kubernetes_record(ex, tc, cluster_uid)?.unwrap_or_default();
-        if let Some(inv) = render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)? {
+        if let Some(mut inv) = render::kubernetes::deployed_inventory(&tc.dir, &l.namespace)? {
+            // Do not let a render-inferred `unknown-legacy` downgrade a modern DeploymentRecord's
+            // explicit `nexus_storage`.
+            if prev_has_nexus_storage {
+                inv.nexus_storage = None;
+            }
             k.keep(&inv);
         }
         Ok(Some(k))
@@ -4230,8 +4256,12 @@ struct K8sRemovals {
     namespace_recorded: bool,
     /// Recorded objects of `manifests/`, added to those of the render.
     objects: Vec<exec::RenderedObject>,
-    /// Recorded Nexus database storage mode (`"referenced"`, `"managed-postgres"`, `"sqlite"`).
+    /// Recorded Nexus database storage mode (`"referenced"`, `"managed-postgres"`, `"sqlite"`,
+    /// or `"unknown-legacy"`).
     nexus_storage: Option<String>,
+    /// Whether a prior deployment record or legacy render recorded Nexus (`ferrum-nexus` release
+    /// or `ferrum-nexus-credentials` Secret).
+    prior_nexus_recorded: bool,
 }
 
 impl K8sRemovals {
@@ -4249,10 +4279,13 @@ impl K8sRemovals {
             namespace_recorded: false,
             objects: Vec::new(),
             nexus_storage: None,
+            prior_nexus_recorded: false,
         };
         let Some(rec) = rec else {
             return rm;
         };
+        rm.prior_nexus_recorded = rec.helm_releases.iter().any(|r| r.name == "ferrum-nexus")
+            || rec.secrets.iter().any(|s| s == "ferrum-nexus-credentials");
         for r in &rec.helm_releases {
             if !rm.releases.iter().any(|(n, _)| *n == r.name) {
                 rm.releases.push((r.name.clone(), data(&r.product)));
@@ -4330,6 +4363,12 @@ fn destroy_kubernetes(
     match render::kubernetes::deployed_inventory(&tc.dir, ns) {
         Ok(Some(mut inv)) => {
             if let Some(earlier) = &merged_rec {
+                // Only use the render's inferred `nexus_storage` when the DeploymentRecord itself
+                // did not record one (a legacy pre-tracking record); a modern record's explicit
+                // `managed-postgres`/`sqlite` must not be downgraded to `unknown-legacy`.
+                if earlier.nexus_storage.is_some() {
+                    inv.nexus_storage = earlier.nexus_storage.clone();
+                }
                 inv.keep(earlier);
             }
             merged_rec = Some(inv);
@@ -4460,7 +4499,11 @@ fn destroy_kubernetes_locked(
     let nexus_in_current_layout = l.releases.iter().any(|r| r.product == "nexus");
     let nexus_was_deployed = rm.releases.iter().any(|(n, _)| n == "ferrum-nexus")
         || rm.secrets.iter().any(|n| n == "ferrum-nexus-credentials")
+        || rm.prior_nexus_recorded
         || nexus_marker_owned;
+    let legacy_unknown_nexus_storage = rm.nexus_storage.as_deref() == Some("unknown-legacy")
+        || (rm.prior_nexus_recorded && rm.nexus_storage.is_none())
+        || (!nexus_in_current_layout && nexus_was_deployed && rm.nexus_storage.is_none());
     let nexus_uses_referenced_db = ex
         .ctx
         .eff
@@ -4477,13 +4520,21 @@ fn destroy_kubernetes_locked(
                     .any(|k| matches!(k.source, crate::secretplan::KeySource::DatabaseUrl(_)))
         })
         || rm.nexus_storage.as_deref() == Some("referenced")
-        // Legacy record where Nexus was dropped from the current stack without a recorded
-        // `nexus_storage`: fail closed so an unknown prior external Nexus DB never loses its key.
-        || (!nexus_in_current_layout && nexus_was_deployed && rm.nexus_storage.is_none());
+        || legacy_unknown_nexus_storage;
     let nexus_generated_key = matches!(
         ex.ctx.eff.secrets.get(crate::secretplan::NEXUS_SECRET_KEY),
         Some(crate::model::SecretRef::Generate(_))
     );
+    let nexus_explicitly_external_key = nexus_in_current_layout
+        && matches!(
+            ex.ctx.eff.secrets.get(crate::secretplan::NEXUS_SECRET_KEY),
+            Some(r) if !matches!(r, crate::model::SecretRef::Generate(_))
+        );
+    // Protect historical Nexus key evidence even if the current stack dropped Nexus or its
+    // `nexusSecretKey` declaration (only opt out when the current layout explicitly declares a
+    // non-generated external key reference for Nexus).
+    let nexus_needs_key_protection = !nexus_explicitly_external_key
+        && (nexus_generated_key || nexus_was_deployed || nexus_marker_owned);
     let mut pvc_delete_ok = true;
     let mut nexus_pvc_survives = false;
     let mut postgres_pvc_survives = false;
@@ -4545,10 +4596,10 @@ fn destroy_kubernetes_locked(
         // pre-marker Nexus deployment whose data is being kept (data-keeping destroy or referenced
         // external Nexus DB) so removing `ferrum-nexus` / `ferrum-nexus-db` never erases the last
         // cluster-side evidence of prior Nexus encryption-key use.
-        let nexus_data_survives_preflight = !delete_data
-            || (nexus_uses_referenced_db && (nexus_generated_key || nexus_marker_owned));
+        let nexus_data_survives_preflight =
+            !delete_data || (nexus_uses_referenced_db && nexus_needs_key_protection);
         let mut legacy_evidence = owned.iter().any(|r| r == "ferrum-nexus");
-        if !legacy_evidence && nexus_generated_key && !nexus_marker_owned {
+        if !legacy_evidence && nexus_needs_key_protection && !nexus_marker_owned {
             for sec in ["ferrum-nexus-credentials", "ferrum-nexus-db"] {
                 match ex.live_owner(tc, "secret", sec) {
                     Ok(exec::LiveOwner::Ours) => {
@@ -4572,7 +4623,7 @@ fn destroy_kubernetes_locked(
         }
         let had_legacy_nexus_evidence = legacy_evidence;
         if nexus_data_survives_preflight
-            && nexus_generated_key
+            && nexus_needs_key_protection
             && !nexus_marker_owned
             && had_legacy_nexus_evidence
         {
@@ -4680,23 +4731,25 @@ fn destroy_kubernetes_locked(
                     }
                 }
             }
-            if nexus_pvc_survives
-                && nexus_generated_key
+            let nexus_data_pvc_survives_now = nexus_pvc_survives
+                || (postgres_pvc_survives
+                    && nexus_was_deployed
+                    && rm.nexus_storage.as_deref() != Some("sqlite"));
+            if nexus_data_pvc_survives_now
+                && nexus_needs_key_protection
                 && !nexus_marker_owned
                 && had_legacy_nexus_evidence
                 && renew_lease(a, tc)
+                && let Err(e) = ex.ensure_nexus_key_marker(tc, &l.namespace, None)
             {
-                match ex.ensure_nexus_key_marker(tc, &l.namespace, None) {
-                    Ok(_) => nexus_marker_owned = true,
-                    Err(e) => a.act(
-                        name,
-                        format!(
-                            "configmap {} (backfill)",
-                            render::kubernetes::NEXUS_KEY_MARKER_CM
-                        ),
-                        Err(e),
+                a.act(
+                    name,
+                    format!(
+                        "configmap {} (backfill)",
+                        render::kubernetes::NEXUS_KEY_MARKER_CM
                     ),
-                }
+                    Err(e),
+                );
             }
         }
     }
@@ -4707,9 +4760,15 @@ fn destroy_kubernetes_locked(
         .releases
         .iter()
         .any(|(r, is_data)| *is_data && r == "ferrum-postgres");
-    let keep_nexus_for_ref_db = nexus_uses_referenced_db
-        && (nexus_generated_key || nexus_marker_owned || !nexus_in_current_layout);
-    let keep_nexus_creds = !delete_data || nexus_pvc_survives || keep_nexus_for_ref_db;
+    // When Nexus uses managed PostgreSQL (or unknown legacy storage), a surviving PostgreSQL PVC
+    // holds Nexus's encrypted database, so `ferrum-nexus-credentials` and `ferrum-nexus-key-marker`
+    // must survive alongside it too.
+    let nexus_data_pvc_survives = nexus_pvc_survives
+        || (postgres_pvc_survives
+            && nexus_was_deployed
+            && rm.nexus_storage.as_deref() != Some("sqlite"));
+    let keep_nexus_for_ref_db = nexus_uses_referenced_db && nexus_needs_key_protection;
+    let keep_nexus_creds = !delete_data || nexus_data_pvc_survives || keep_nexus_for_ref_db;
     let keep_postgres_data = has_postgres_data && (!delete_data || postgres_pvc_survives);
     // If PostgreSQL data survives and `ferrum-postgres-credentials` is absent OR lacks a usable
     // `postgres-password` key (checked without reading secret bytes), also preserve owned
@@ -4746,7 +4805,8 @@ fn destroy_kubernetes_locked(
     }
     if !keep_nexus_creds {
         // Delete the durable Nexus key-use marker ConfigMap ONLY when Nexus data is actually
-        // removed (`delete_data`, no surviving Nexus PVCs, not a referenced external DB).
+        // removed (`delete_data`, no surviving Nexus or backing PostgreSQL PVCs, not a referenced
+        // external DB).
         objects.push((
             "configmap",
             render::kubernetes::NEXUS_KEY_MARKER_CM.to_string(),
@@ -4762,8 +4822,8 @@ fn destroy_kubernetes_locked(
         ) {
             let reason = if !pvc_delete_ok {
                 "kept because PVC deletion failed; managed Nexus data may still exist"
-            } else if nexus_pvc_survives {
-                "kept because a Nexus PersistentVolumeClaim still exists in the namespace"
+            } else if nexus_data_pvc_survives {
+                "kept because a Nexus or backing PostgreSQL PersistentVolumeClaim still exists in the namespace"
             } else {
                 "kept because Nexus uses a referenced external database that --delete-data does not delete; remove configmap ferrum-nexus-key-marker and secret ferrum-nexus-credentials manually once the external Nexus schema is dropped"
             };
@@ -4772,7 +4832,7 @@ fn destroy_kubernetes_locked(
                 format!("configmap {}", render::kubernetes::NEXUS_KEY_MARKER_CM),
                 reason.into(),
             );
-            if nexus_pvc_survives {
+            if nexus_data_pvc_survives {
                 a.keep(
                     name,
                     format!("configmap {}", render::kubernetes::NEXUS_KEY_MARKER_CM),
@@ -4801,8 +4861,8 @@ fn destroy_kubernetes_locked(
                     "kept with Nexus data (pass --delete-data to remove it)"
                 } else if !pvc_delete_ok {
                     "kept because PVC deletion failed; managed Nexus data may still exist"
-                } else if nexus_pvc_survives {
-                    "kept because a Nexus PersistentVolumeClaim still exists in the namespace"
+                } else if nexus_data_pvc_survives {
+                    "kept because a Nexus or backing PostgreSQL PersistentVolumeClaim still exists in the namespace"
                 } else {
                     "kept because Nexus uses a referenced external database that --delete-data does not delete; delete secret ferrum-nexus-credentials manually once the external Nexus schema is dropped"
                 }
@@ -4825,7 +4885,7 @@ fn destroy_kubernetes_locked(
                         .insert(obj.clone());
                     a.skip(name, format!("{kind} {obj}"), reason.into());
                     if delete_data {
-                        if is_kept_nexus && !nexus_pvc_survives {
+                        if is_kept_nexus && !nexus_data_pvc_survives {
                             a.keep_namespace_only(name, format!("{kind} {obj}"));
                         } else {
                             a.keep(name, format!("{kind} {obj}"));
