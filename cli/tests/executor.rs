@@ -353,7 +353,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             .any(|a| a == ferrum_bastion::exec::PRODUCED_SECRET_FIELDS)
         {
             let (es, cert) = c.origins.get(name).cloned().unwrap_or_default();
-            CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}"))
+            CommandOutput::ok(&format!("{name}\t{labels}\t{es}\t{cert}\t{SECRET_RV}"))
         } else if argv
             .iter()
             .any(|a| a.starts_with("jsonpath={.metadata.name}"))
@@ -366,6 +366,51 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         }
     });
     fake.ok(&["kubectl", "api-resources"], DISCOVERY);
+    // `kubectl label secret <name> k=v... --resource-version <rv>`: adds the labels when the
+    // Secret is still at `rv` (every stored Secret is at SECRET_RV), never overwriting a value.
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "label", "secret"], move |spec| {
+        let argv = spec.argv();
+        let name = after(&argv, "secret", 1).to_string();
+        let mut c = c.lock().unwrap();
+        let Some(labels) = c
+            .objects
+            .get(&("secret".to_string(), name.clone()))
+            .cloned()
+        else {
+            return CommandOutput::failed(1, "Error from server (NotFound): secrets not found");
+        };
+        if after(&argv, "--resource-version", 1) != SECRET_RV {
+            return CommandOutput::failed(
+                1,
+                "Error from server (Conflict): the object has been modified",
+            );
+        }
+        let mut map: serde_json::Map<String, Value> =
+            serde_json::from_str(&labels).unwrap_or_default();
+        for kv in argv
+            .iter()
+            .filter(|a| a.contains('=') && !a.starts_with('-'))
+        {
+            let (k, v) = kv.split_once('=').unwrap();
+            match map.get(k) {
+                Some(old) if old != v => {
+                    return CommandOutput::failed(
+                        1,
+                        &format!(
+                            "error: '{k}' already has a value ({old}), and --overwrite is false"
+                        ),
+                    );
+                }
+                _ => {
+                    map.insert(k.to_string(), json!(v));
+                }
+            }
+        }
+        c.objects
+            .insert(("secret".into(), name), Value::Object(map).to_string());
+        CommandOutput::ok("secret labeled")
+    });
     // The namespace manifest (`create -f <file>`): labelled like everything Bastion creates.
     let c = cluster.clone();
     fake.on_fn(&["kubectl", "create", "-f"], move |spec| {
@@ -3149,6 +3194,9 @@ fn k8s_controller_fixture() -> Fixture {
     f
 }
 
+/// The resourceVersion the fake cluster reports for every Secret.
+const SECRET_RV: &str = "41";
+
 /// A Secret written by a controller (no Bastion labels) for an ExternalSecret owner `es` or a
 /// Certificate `cert`.
 fn written_secret(cluster: &Shared, name: &str, es: &str, cert: &str) {
@@ -3388,12 +3436,97 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
             .unwrap_or_else(|| panic!("no {what}: {lines:#?}"))
     };
     let es = at("delete externalsecret.external-secrets.io ferrum-edge-db");
+    let claim = at("label secret ferrum-edge-admin-tls --resource-version 41");
     let cert = at("delete certificate.cert-manager.io ferrum-edge-admin-tls");
     let tls = at("delete secret ferrum-edge-admin-tls");
     let managed = at("delete secret --ignore-not-found ferrum-edge-credentials");
     let ns = at("delete namespace ferrum");
-    assert!(es < managed && cert < tls && tls < ns, "{lines:#?}");
+    assert!(
+        es < managed && claim < cert && cert < tls && tls < ns,
+        "{lines:#?}"
+    );
     assert!(cluster.lock().unwrap().objects.is_empty(), "{doc:#}");
+    // Only the Certificate's Secret is claimed: the ExternalSecret's goes by garbage collection.
+    assert_eq!(find(&fake.calls(), &["kubectl", "label"]).len(), 1);
+
+    // The Certificate goes but deleting its Secret is denied: the Secret now carries the
+    // ownership labels, so a retry (after fixing RBAC) still removes it. Without --delete-data,
+    // so the namespace does not take the Secret with it.
+    let keep_data = &DESTROY[..DESTROY.len() - 1];
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    fake.fail(
+        &["kubectl", "delete", "secret", "ferrum-edge-admin-tls"],
+        1,
+        "Error from server (Forbidden): secrets \"ferrum-edge-admin-tls\" is forbidden",
+    );
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 4, "{doc:#}");
+    assert_eq!(doc["status"], "partial", "{doc:#}");
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            !c.objects
+                .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
+        );
+        let labels = &c.objects[&("secret".to_string(), "ferrum-edge-admin-tls".to_string())];
+        assert!(
+            labels.contains("\"bastion.ferrumedge.com/stack\":\"shop\""),
+            "{labels}"
+        );
+    }
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(
+        find(
+            &fake.calls(),
+            &["delete", "secret", "ferrum-edge-admin-tls"]
+        )
+        .len(),
+        1,
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-edge-admin-tls".into()))
+    );
+
+    // The Secret changed after it was read (Conflict on the claim): the Certificate is not
+    // deleted, so nothing loses its evidence.
+    let (cluster, fake) = deployed_cluster(&f, &[]);
+    written_secret(
+        &cluster,
+        "ferrum-edge-admin-tls",
+        "",
+        "ferrum-edge-admin-tls",
+    );
+    fake.fail(
+        &["kubectl", "label", "secret"],
+        1,
+        "Error from server (Conflict): the object has been modified",
+    );
+    let (code, doc) = f.json(&fake, keep_data);
+    assert_eq!(code, 4, "{doc:#}");
+    let calls = fake.calls();
+    assert!(find(&calls, &["delete", "certificate.cert-manager.io"]).is_empty());
+    assert!(find(&calls, &["delete", "secret", "ferrum-edge-admin-tls"]).is_empty());
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("certificate".into(), "ferrum-edge-admin-tls".into()))
+    );
 
     // Someone else's Certificate of the same name: left in place with its Secret; the namespace
     // is kept. The ExternalSecret is still removed.

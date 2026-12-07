@@ -301,7 +301,13 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   Certificates of the rendered `manifests/` that carry the labels, then the Secret each one's
   controller wrote for it (read before the object goes: owned by that ExternalSecret, or issued
   by cert-manager for that Certificate; a Secret of that name written otherwise, and a foreign
-  ExternalSecret or Certificate, are `skipped` and keep the namespace).
+  ExternalSecret or Certificate, are `skipped` and keep the namespace). cert-manager leaves a
+  Certificate's Secret behind, and once the Certificate is gone nothing shows that it was issued
+  for Bastion's object, so before deleting the Certificate Bastion adds this stack environment's
+  ownership labels to that Secret (`kubectl label secret <name> <labels> --resource-version <rv>`,
+  at the version it just read, never overwriting another value; this needs `patch` on Secrets).
+  A retry after a failed Secret delete then still removes it. If the labels cannot be added, the
+  Certificate is not deleted either.
 - `--delete-data` deletes a namespace Bastion created (by name, labels checked) only when this
   destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
   fresh listing finds no object without this stack environment's ownership labels. The listing

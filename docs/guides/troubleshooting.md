@@ -349,6 +349,12 @@ without the labels in place and reports them `skipped`; with `--delete-data` it 
 namespace Bastion created when that namespace still holds any object without the labels, because
 deleting the namespace would delete them.
 
+`destroy` labels a Certificate's Secret as Bastion's before deleting the Certificate, so a failed
+`kubectl label` (for example no `patch` permission on Secrets) keeps both, and a Secret whose
+delete failed is removed by the next `destroy`. A Secret reported `skipped` as `issued for
+Certificate ..., which no longer exists` was left by a Certificate deleted outside Bastion (or by
+an earlier build): check it and delete it yourself.
+
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
 

@@ -133,7 +133,7 @@ pub fn managed_secret_names(lay: &kubernetes::Layout) -> Vec<String> {
 /// its name, labels, the names of its ExternalSecret owners and cert-manager's
 /// `certificate-name` annotation. Never its data, never another annotation
 /// (`last-applied-configuration` can hold values).
-pub const PRODUCED_SECRET_FIELDS: &str = r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}{"\t"}{.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}{"\t"}{.metadata.annotations.cert-manager\.io/certificate-name}"#;
+pub const PRODUCED_SECRET_FIELDS: &str = r#"jsonpath={.metadata.name}{"\t"}{.metadata.labels}{"\t"}{.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}{"\t"}{.metadata.annotations.cert-manager\.io/certificate-name}{"\t"}{.metadata.resourceVersion}"#;
 
 /// One object of a rendered manifest that Bastion applies with `kubectl` (an ExternalSecret or
 /// a cert-manager Certificate of `manifests/`).
@@ -230,10 +230,11 @@ pub enum SecretOrigin {
     /// Carries this stack environment's ownership labels.
     Ours,
     /// Exists without them: the ExternalSecrets that own it and the Certificate cert-manager
-    /// issued it for (empty when none).
+    /// issued it for (empty when none), and the resourceVersion of the read.
     Other {
         external_secrets: Vec<String>,
         certificate: String,
+        resource_version: String,
     },
 }
 
@@ -245,6 +246,7 @@ impl SecretOrigin {
             SecretOrigin::Other {
                 external_secrets,
                 certificate,
+                ..
             } => match o.kind.as_str() {
                 "ExternalSecret" => external_secrets.contains(&o.name),
                 "Certificate" => *certificate == o.name,
@@ -266,11 +268,11 @@ pub fn parse_secret_origin(
         return Ok(SecretOrigin::Absent);
     }
     let f: Vec<&str> = text.split('\t').collect();
-    if f.len() != 4 {
+    if f.len() != 5 {
         return Err(BastionError::failure(
             "BST-6011",
             format!(
-                "cannot read the origin of Secret {name}: expected 4 fields, got {}",
+                "cannot read the origin of Secret {name}: expected 5 fields, got {}",
                 f.len()
             ),
         ));
@@ -282,6 +284,7 @@ pub fn parse_secret_origin(
     Ok(SecretOrigin::Other {
         external_secrets: f[2].split_whitespace().map(str::to_string).collect(),
         certificate: f[3].trim().to_string(),
+        resource_version: f[4].trim().to_string(),
     })
 }
 
@@ -965,6 +968,18 @@ impl<'a> Executor<'a> {
 
     /// Who wrote the Secret `name` (labels, ExternalSecret owners, cert-manager annotation;
     /// never its data).
+    /// `kubectl label secret <name> <ownership labels> --resource-version <rv>`: give Secret
+    /// `name` this stack environment's ownership labels, only while it is still at the
+    /// resourceVersion `rv` of the read that showed who wrote it (Conflict otherwise), and
+    /// without `--overwrite` (a different value of one of those labels fails). Used before a
+    /// Certificate is deleted, so its Secret, which cert-manager leaves behind, is still known
+    /// to be Bastion's when deleting it has to be retried.
+    pub fn claim_secret(&self, tc: &TargetCtx, name: &str, rv: &str) -> CommandSpec {
+        let mut args = vec!["label", "secret", name, "--resource-version", rv];
+        args.extend(tc.owner_selector.split(',').filter(|l| !l.is_empty()));
+        tc.kubectl(&args)
+    }
+
     pub fn secret_origin(&self, tc: &TargetCtx, name: &str) -> Result<SecretOrigin> {
         let out = self.run_read(&tc.kubectl(&[
             "get",
@@ -1038,6 +1053,7 @@ impl<'a> Executor<'a> {
         if let SecretOrigin::Other {
             external_secrets,
             certificate,
+            ..
         } = &origin
             && !(owner == LiveOwner::Ours && origin.written_for(o))
         {
@@ -3361,6 +3377,7 @@ mod tests {
         let written = |es: &[&str], cert: &str| SecretOrigin::Other {
             external_secrets: es.iter().map(|s| s.to_string()).collect(),
             certificate: cert.into(),
+            resource_version: "1".into(),
         };
         assert!(written(&["db"], "").written_for(&o[0]));
         assert!(!written(&["legacy"], "").written_for(&o[0]));

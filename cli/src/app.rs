@@ -2231,8 +2231,13 @@ fn destroy_kubernetes_locked(
 /// of the target directory applied) before the other Secrets, so their controllers stop
 /// writing: each only when it carries this stack environment's ownership labels, then the
 /// Secret its controller wrote for it (read before the object goes; an ExternalSecret's also
-/// goes by garbage collection, cert-manager leaves a Certificate's behind). Anything else is
-/// reported `skipped` and added to `kept`. Returns false when the Lease was lost.
+/// goes by garbage collection, cert-manager leaves a Certificate's behind). Before Bastion's
+/// Certificate is deleted, the Secret cert-manager issued for it gets this stack environment's
+/// ownership labels ([`exec::Executor::claim_secret`], at the resourceVersion of that read):
+/// once the Certificate is gone nothing else shows who the Secret belongs to, so a retry after
+/// a failed Secret delete still removes it. When the labels cannot be added, the Certificate is
+/// not deleted. Anything else is reported `skipped` and added to `kept`. Returns false when the
+/// Lease was lost.
 fn destroy_rendered_objects(
     a: &mut Actions,
     tc: &TargetCtx,
@@ -2293,6 +2298,20 @@ fn destroy_rendered_objects(
             if !renew_lease(a, tc) {
                 return false;
             }
+            // Keep the evidence that cert-manager wrote the Secret for Bastion's Certificate on
+            // the Secret itself before the Certificate goes; if that fails, keep both.
+            if o.kind == "Certificate"
+                && let Some((
+                    secret,
+                    org @ exec::SecretOrigin::Other {
+                        resource_version, ..
+                    },
+                )) = &origin
+                && org.written_for(o)
+                && !a.run(name, &ex.claim_secret(tc, secret, resource_version))
+            {
+                continue;
+            }
             // A failed delete leaves the object, and the Secret it keeps writing, in place.
             if !a.run(
                 name,
@@ -2316,7 +2335,7 @@ fn destroy_rendered_objects(
                     name,
                     format!("Secret {secret}"),
                     if written {
-                        format!("issued for {what}, which no longer exists, so who wrote it cannot be verified: left in place")
+                        format!("issued for {what}, which no longer exists, and without this stack environment's ownership labels, so who wrote it cannot be verified: left in place")
                     } else {
                         format!("neither created by Bastion for this stack environment nor written for {what}: left in place")
                     },
