@@ -338,7 +338,10 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
     not be the one it was provisioned with, or was emptied outside Bastion), before applying it.
 
   Without such a provision (a fresh state directory), an empty destroy plan is nothing to
-  destroy. A destroy undoes a provision when it succeeded for the target, or when the target's
+  destroy. A target whose application teardown failed (a failed `helm uninstall`, Ansible
+  removal or `docker compose down`, or a removal not attempted because ownership could not be
+  read) keeps its infrastructure: its workloads may still run on it, so the infrastructure
+  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. A destroy undoes a provision when it succeeded for the target, or when the target's
   infrastructure destroy succeeded within a partial or failed destroy: each destroy records
   `<target>/infra-destroy` in the history.
 - Destroy works from the deployed render (`deployed/<stack>/<env>/<target>`). A selected target

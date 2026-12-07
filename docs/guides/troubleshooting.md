@@ -407,6 +407,14 @@ A destroy undoes the provision once the target's infrastructure destroy succeede
 destroy failed for another target. An empty plan without such a provision in the history (a
 fresh state directory) is not an error: there is nothing to destroy.
 
+### `infrastructure (<provider>): not destroyed`: the application teardown failed
+
+Destroy removes a target's application before its managed infrastructure. When a step of that
+teardown failed (`helm uninstall`, the Ansible removal, `docker compose down`, or an ownership
+read), the workloads may still run on that infrastructure, so destroy keeps it and reports it
+`skipped`; the run exits 4 or 1. Fix the failure the target's other actions report, then run
+`destroy` again: it removes the rest of the application, then the infrastructure.
+
 ### `target <name> was deployed to ... but the stack now names ...` (BST-5206, exit 5)
 
 `destroy` removes what the stack names now: the Compose project, the kube context and

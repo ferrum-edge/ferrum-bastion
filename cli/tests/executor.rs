@@ -2600,6 +2600,70 @@ fn an_empty_destroy_plan_after_a_provision_is_not_a_success() {
     assert_eq!(code, 0, "{doc:#}");
 }
 
+/// A target whose application teardown failed keeps its infrastructure: its workloads may still
+/// run on it. The infrastructure destroy is reported `skipped`, and runs once the teardown
+/// succeeds.
+#[test]
+fn a_failed_application_teardown_keeps_the_infrastructure() {
+    // Hosts given in the stack: Bastion installs with Ansible, and removes with it.
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "          region: eu-west-1\n",
+        "          region: eu-west-1\n          vm:\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n",
+    );
+    f.lock();
+    let destroy = [
+        "destroy",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--delete-data",
+    ];
+    let fake = FakeRunner::new();
+    fake.fail(&["ansible-playbook"], 2, "UNREACHABLE! gw-1");
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_ne!(code, 0, "{doc:#}");
+    let infra = doc["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| {
+            a["action"]
+                .as_str()
+                .unwrap()
+                .starts_with("infrastructure (aws)")
+        })
+        .unwrap_or_else(|| panic!("{doc:#}"));
+    assert_eq!(infra["status"], "skipped", "{doc:#}");
+    assert!(
+        infra["detail"]
+            .as_str()
+            .unwrap()
+            .contains("application teardown of eu-west-1 failed"),
+        "{doc:#}"
+    );
+    assert!(
+        fake.calls().iter().all(|c| c.program != "tofu"),
+        "{:#?}",
+        fake.lines()
+    );
+    // Once the removal succeeds, the infrastructure goes.
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "show", "-json"],
+        &destroy_plan_json("shop", "staging"),
+    );
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
 /// A fresh state directory (the cloud-qualification teardown dispatch on a new runner, tearing
 /// down what another runner provisioned) destroys managed infrastructure in a remote state: the
 /// destroy plan's owner check is the safeguard. Local state, which nothing can check, still

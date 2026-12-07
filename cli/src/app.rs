@@ -2063,6 +2063,14 @@ impl Actions<'_> {
         );
     }
 
+    /// How many actions of `target` failed so far.
+    fn failed(&self, target: &str) -> usize {
+        self.list
+            .iter()
+            .filter(|a| a["target"] == target && a["status"] == "failed")
+            .count()
+    }
+
     /// A failed infrastructure destroy of `target`.
     fn infra_failed(&mut self, target: &str, action: String, e: BastionError) {
         self.infra.push((target.to_string(), StepStatus::Failed));
@@ -2095,6 +2103,7 @@ pub fn destroy_targets(
     };
     for tc in tcs.iter().rev() {
         let t = &tc.target;
+        let failed_before = a.failed(&t.name);
         match t.kind {
             TargetType::Compose => {
                 let mut args = vec!["down", "--remove-orphans"];
@@ -2146,7 +2155,22 @@ pub fn destroy_targets(
             }
         }
         if let Some(infra) = t.managed_infra() {
-            destroy_infrastructure(&mut a, tc, infra);
+            // Workloads that may still run (an uninstall or removal that failed) keep the
+            // infrastructure they run on: destroying it under them would strand their data
+            // and leave their teardown impossible.
+            if a.failed(&t.name) > failed_before {
+                a.infra.push((t.name.clone(), StepStatus::Skipped));
+                a.skip(
+                    &t.name,
+                    format!("infrastructure ({}): not destroyed", infra.provider),
+                    format!(
+                        "the application teardown of {} failed, so its workloads may still run on it; fix the cause and run destroy again",
+                        t.name
+                    ),
+                );
+            } else {
+                destroy_infrastructure(&mut a, tc, infra);
+            }
         } else if let Some(i) = &t.infrastructure {
             a.act(
                 &t.name,
