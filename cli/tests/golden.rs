@@ -220,3 +220,100 @@ fn kubernetes_http3_publishes_the_listener_port() {
     // Admin TLS keeps its own ports entry.
     assert_eq!(v["ports"]["adminHttp"], 0, "{text}");
 }
+
+/// Every `bastion.env` key a compose target renders is read by the bundle (`${KEY` in a compose
+/// file), except Compose's own `COMPOSE_*` settings: a setting the bundle ignored would be accepted
+/// by validation and silently not applied.
+fn assert_bastion_env_is_consumed(dir: &Path) -> Vec<(String, String)> {
+    let env = std::fs::read_to_string(dir.join("bastion.env")).unwrap();
+    let mut bundle = String::new();
+    for name in [
+        "compose.yaml",
+        "compose.http3.yaml",
+        "compose.production.yaml",
+    ] {
+        bundle.push_str(&std::fs::read_to_string(dir.join(name)).unwrap());
+    }
+    let mut pairs = Vec::new();
+    for line in env.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (k, v) = line.split_once('=').unwrap();
+        if !k.starts_with("COMPOSE_") {
+            assert!(
+                bundle.contains(&format!("${{{k}")),
+                "bastion.env sets {k}, which no compose file reads"
+            );
+        }
+        pairs.push((k.to_string(), v.to_string()));
+    }
+    pairs
+}
+
+/// Compose honours the Edge egress policy and the Nexus private-upstream setting: both are
+/// rendered into `bastion.env` when the stack sets them and read by the bundle; unset, the bundle
+/// keeps its evaluation defaults (Edge `both`, Nexus private upstreams allowed).
+#[test]
+fn compose_renders_the_egress_policy() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let out = f.root().join("rendered");
+    let (_, targets) = render(&f, "dev", &out);
+    let (dir, _) = &targets[0];
+    let pairs = assert_bastion_env_is_consumed(dir);
+    assert!(
+        !pairs
+            .iter()
+            .any(|(k, _)| k == "FERRUM_EDGE_BACKEND_ALLOW_IPS"),
+        "{pairs:?}"
+    );
+    let compose = std::fs::read_to_string(dir.join("compose.yaml")).unwrap();
+    assert!(compose.contains("FERRUM_BACKEND_ALLOW_IPS: ${FERRUM_EDGE_BACKEND_ALLOW_IPS:-both}"));
+    assert!(
+        compose.contains(
+            "NEXUS_ALLOW_PRIVATE_UPSTREAMS: ${FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS:-true}"
+        )
+    );
+
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let digest = "a".repeat(64);
+    let stack = stack
+        .replacen(
+            "      database: edge\n",
+            "      database: edge\n      backendAllowIps: public\n",
+            1,
+        )
+        .replacen(
+            "    # nexus:\n",
+            &format!(
+                "    nexus:\n      enabled: true\n      database: nexus\n      allowPrivateUpstreams: false\n      image: {{reference: \"registry.example.com/ferrum/nexus@sha256:{digest}\"}}\n    # nexus:\n"
+            ),
+            1,
+        )
+        .replacen(
+            "  databases:\n",
+            "  secrets:\n    nexusSecretKey: {generate: {}}\n    edgeBasicAuthHmac: {generate: {}}\n    nexusBootstrapToken: {generate: {}}\n  databases:\n    nexus: {engine: sqlite, ownership: managed}\n",
+            1,
+        );
+    assert!(stack.contains("allowPrivateUpstreams: false") && stack.contains("nexus: {engine"));
+    std::fs::write(f.stack(), stack).unwrap();
+    f.lock();
+    let out = f.root().join("rendered-egress");
+    let (_, targets) = render(&f, "dev", &out);
+    let (dir, _) = &targets[0];
+    let pairs = assert_bastion_env_is_consumed(dir);
+    let get = |key: &str| {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(
+        get("FERRUM_EDGE_BACKEND_ALLOW_IPS"),
+        Some("public"),
+        "{pairs:?}"
+    );
+    assert_eq!(
+        get("FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS"),
+        Some("false"),
+        "{pairs:?}"
+    );
+}

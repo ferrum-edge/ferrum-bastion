@@ -579,26 +579,19 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                                 .hint("the compose bundle sets FERRUM_DB_TYPE=postgres (render contract section 2)"),
                             );
                         }
-                if eff.nexus_enabled() {
-                    if let Some((key, db)) = eff.nexus_database()
-                        && !matches!(db.engine, DbEngine::Sqlite | DbEngine::Postgres) {
-                            push(
-                                Diagnostic::error(
-                                    "BST-3067",
-                                    Category::Compatibility,
-                                    format!("compose targets run Nexus on sqlite or postgres only; database '{key}' is {}", db.engine.as_str()),
-                                )
-                                .target(&t.name)
-                                .path(format!("/spec/databases/{key}/engine")),
-                            );
-                        }
-                    if eff.products.nexus.allow_private_upstreams == Some(false) {
+                if eff.nexus_enabled()
+                    && let Some((key, db)) = eff.nexus_database()
+                    && !matches!(db.engine, DbEngine::Sqlite | DbEngine::Postgres) {
                         push(
-                            Diagnostic::warning("BST-3096", "nexus.allowPrivateUpstreams=false is not applied on compose (the evaluation bundle allows private upstreams)")
-                                .target(&t.name),
+                            Diagnostic::error(
+                                "BST-3067",
+                                Category::Compatibility,
+                                format!("compose targets run Nexus on sqlite or postgres only; database '{key}' is {}", db.engine.as_str()),
+                            )
+                            .target(&t.name)
+                            .path(format!("/spec/databases/{key}/engine")),
                         );
                     }
-                }
                 if eff.foundry_enabled() && eff.products.foundry.auth_mode() == FoundryAuth::TrustedProxy {
                     push(
                         Diagnostic::error(
@@ -611,9 +604,9 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                         .hint("use authMode: static for an evaluation compose deployment, or a kubernetes target; containers/compose/README.md documents the overlay for manual use"),
                     );
                 }
-                if !edge.env.is_empty() || edge.backend_allow_ips.is_some() {
+                if !edge.env.is_empty() {
                     push(
-                        Diagnostic::warning("BST-3096", "products.edge.env and backendAllowIps are not applied on compose targets (the compose bundle has no channel for them)")
+                        Diagnostic::warning("BST-3096", "products.edge.env is not applied on compose targets (the compose bundle has no channel for it)")
                             .target(&t.name),
                     );
                 }
@@ -1013,39 +1006,56 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 }
             },
         }
-        // Edge FERRUM_BACKEND_ALLOW_IPS (default `both`) and NEXUS_ALLOW_PRIVATE_UPSTREAMS must
-        // agree: without the opt-in Nexus publishes only while Edge proves public-only egress,
-        // otherwise it reports the gateway `degraded` and refuses to publish (ferrum-nexus
-        // server/src/ferrum-admin/egress-policy.ts). The compose bundle fixes both values itself
-        // (BST-3096), so the rule covers the targets where Bastion renders them.
-        let renders_egress = eff
-            .env
-            .targets
-            .iter()
-            .any(|t| t.kind != TargetType::Compose);
+        // Edge FERRUM_BACKEND_ALLOW_IPS (default `both`; ferrum-edge v1.0.1 docs/configuration.md:1084)
+        // and NEXUS_ALLOW_PRIVATE_UPSTREAMS (default false; ferrum-nexus v1.0.0
+        // server/src/config/index.ts:703) must agree: without the opt-in Nexus publishes only while
+        // Edge proves public-only egress, otherwise it reports the gateway `degraded` and refuses to
+        // publish (ferrum-nexus server/src/ferrum-admin/egress-policy.ts). Every target type renders
+        // both from the stack. Unset allowPrivateUpstreams is Nexus's default false on Kubernetes and
+        // VM targets; the compose bundle keeps its evaluation default true
+        // (containers/compose/compose.yaml), so the rule checks each target's effective value.
         let edge_public = edge.backend_allow_ips.as_deref() == Some("public");
-        let private_opt_in = nexus.allow_private_upstreams == Some(true);
-        if renders_egress && !private_opt_in && !edge_public {
+        let private_on = |t: &crate::model::Target| {
+            nexus
+                .allow_private_upstreams
+                .unwrap_or(t.kind == TargetType::Compose)
+        };
+        let names = |want: bool| {
+            eff.env
+                .targets
+                .iter()
+                .filter(|t| private_on(t) == want)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        let refusing = names(false);
+        if !edge_public && !refusing.is_empty() {
             push(
                 Diagnostic::error(
                     "BST-3009",
                     Category::Validation,
                     format!(
-                        "Nexus refuses to publish unless Edge allows public backends only: products.edge.backendAllowIps is {}, products.nexus.allowPrivateUpstreams is not true",
-                        edge.backend_allow_ips.as_deref().unwrap_or("unset (Edge default both)")
+                        "Nexus refuses to publish unless Edge allows public backends only: products.edge.backendAllowIps is {}, and Nexus private upstreams are off on target(s) {}",
+                        edge.backend_allow_ips.as_deref().unwrap_or("unset (Edge default both)"),
+                        refusing.join(", ")
                     ),
                 )
                 .path("/spec/products/edge/backendAllowIps")
                 .hint("set products.edge.backendAllowIps: public, or products.nexus.allowPrivateUpstreams: true if Edge must reach private backends"),
             );
         }
-        if renders_egress && private_opt_in && edge_public {
+        let allowing = names(true);
+        if edge_public && !allowing.is_empty() {
             push(
                 Diagnostic::warning(
                     "BST-3012",
-                    "products.nexus.allowPrivateUpstreams is true but Edge backendAllowIps is public: Edge will refuse the private backends Nexus publishes",
+                    format!(
+                        "Nexus allows private upstreams on target(s) {} (products.nexus.allowPrivateUpstreams true, or unset on compose, whose bundle defaults to true) but Edge backendAllowIps is public: Edge will refuse the private backends Nexus publishes",
+                        allowing.join(", ")
+                    ),
                 )
-                .path("/spec/products/nexus/allowPrivateUpstreams"),
+                .path("/spec/products/nexus/allowPrivateUpstreams")
+                .hint("set products.nexus.allowPrivateUpstreams: false to keep Nexus public-only like Edge"),
             );
         }
         if nexus.image.is_none() && has_type(eff, TargetType::Kubernetes) {

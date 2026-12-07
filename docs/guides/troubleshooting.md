@@ -116,7 +116,7 @@ already satisfies both rules.
 ### Nexus and Edge disagree about private backends (BST-3009, exit 2)
 
 ```text
-error[BST-3009] env=staging: Nexus refuses to publish unless Edge allows public backends only: products.edge.backendAllowIps is both, products.nexus.allowPrivateUpstreams is not true (at /spec/products/edge/backendAllowIps)
+error[BST-3009] env=staging: Nexus refuses to publish unless Edge allows public backends only: products.edge.backendAllowIps is both, and Nexus private upstreams are off on target(s) gateway (at /spec/products/edge/backendAllowIps)
   hint: set products.edge.backendAllowIps: public, or products.nexus.allowPrivateUpstreams: true if Edge must reach private backends
 ```
 
@@ -126,8 +126,13 @@ to public backends (`products.edge.backendAllowIps: public`) or allow private up
 upstreams, Edge allows public only) is a warning, BST-3012: Edge will refuse the private backends
 Nexus publishes.
 
-On Compose targets neither setting is applied (warning BST-3096): the Compose bundle has no
-channel for `backendAllowIps`, and its evaluation setup allows private upstreams.
+Every target type renders both settings, and the rule checks each target's effective value.
+Unset `allowPrivateUpstreams` is Nexus's default `false` on Kubernetes and VM targets, but `true` on
+Compose: the evaluation bundle allows private upstreams unless the stack says otherwise. So on
+Compose the default stack passes, `allowPrivateUpstreams: false` needs `backendAllowIps: public`,
+and `backendAllowIps: public` alone draws BST-3012 (set `allowPrivateUpstreams: false` as well).
+`bastion.env` carries the explicit values as `FERRUM_EDGE_BACKEND_ALLOW_IPS` and
+`FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS`.
 
 ### Nexus has no image (BST-4011, exit 6)
 

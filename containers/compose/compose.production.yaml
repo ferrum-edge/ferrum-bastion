@@ -30,9 +30,10 @@ services:
       # Nexus's public-only guarantee: with NEXUS_ALLOW_PRIVATE_UPSTREAMS=false every backend-writing
       # admin call needs Edge to prove public-only egress (ferrum-nexus docs/operations.md:377-400;
       # Edge docs/configuration.md:1084). This also stops file-mode routes to private backends:
-      # if Edge must reach private backends, delete this line AND set NEXUS_ALLOW_PRIVATE_UPSTREAMS
-      # to "true" below, accepting that portal providers can publish private upstreams.
-      FERRUM_BACKEND_ALLOW_IPS: public
+      # if Edge must reach private backends, set FERRUM_EDGE_BACKEND_ALLOW_IPS=both AND
+      # FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS=true in bastion.env, accepting that portal providers can
+      # publish private upstreams. The defaults here are public and false.
+      FERRUM_BACKEND_ALLOW_IPS: ${FERRUM_EDGE_BACKEND_ALLOW_IPS:-public}
 
   foundry:
     environment:
@@ -54,7 +55,7 @@ services:
       NEXUS_COOKIE_SECURE: "true"
       # Only containers on the private network can reach Nexus (no host port); trust their X-Forwarded-*.
       NEXUS_TRUSTED_PROXIES: ${BASTION_NETWORK_SUBNET:-10.231.0.0/24}
-      NEXUS_ALLOW_PRIVATE_UPSTREAMS: "false"
+      NEXUS_ALLOW_PRIVATE_UPSTREAMS: ${FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS:-false}
     ports: !reset []
     labels: !override
       <<: *bastion-labels

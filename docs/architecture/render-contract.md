@@ -53,10 +53,12 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` | proxy ports, identical on host and in the container (Edge listens on them; HTTP/3 `Alt-Svc` advertises `FERRUM_PROXY_HTTPS_PORT`, so the public and listener ports must match) | `8000` / `8443` |
 | `FERRUM_EDGE_ADMIN_PORT` | host port for the admin API, always bound to 127.0.0.1 (container port 9000) | `9000` |
 | `FERRUM_EDGE_ENABLE_HTTP3` | `true` publishes UDP on the HTTPS port as well | `false` |
+| `FERRUM_EDGE_BACKEND_ALLOW_IPS` | Edge `FERRUM_BACKEND_ALLOW_IPS` (`both`, `private`, `public`); written only when `products.edge.backendAllowIps` is set | `both` |
 | `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document (file mode) | `./config/resources.yaml` |
 | `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | — / `3000` |
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin | — / `8787` / `http://127.0.0.1:8787` |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` or `postgres` | `sqlite` |
+| `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS`; written only when `products.nexus.allowPrivateUpstreams` is set | `true` (evaluation) |
 | `POSTGRES_IMAGE` | digest-pinned postgres image | `postgres:16-alpine@sha256:…` |
 
 Secret env files (created by the CLI with mode 0600 in `BASTION_SECRETS_DIR`; documented in the
