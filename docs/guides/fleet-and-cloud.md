@@ -136,7 +136,10 @@ What happens per target:
 - `deploy` runs `ansible-playbook -i inventory.yml playbooks/site.yml`; `verify` runs
   `playbooks/verify.yml`.
 - `destroy --env <env> --confirm <env>` runs `playbooks/remove.yml`, which acts only on hosts whose
-  `/etc/ferrum/bastion.json` records this stack and environment as `managed`.
+  `/etc/ferrum/bastion.json` records this stack and environment as `managed`. It keeps the data
+  directories, marked as this stack's; a later `destroy --delete-data` deletes them through those
+  markers once the record is gone, and refuses a host whose data is unmarked or another stack's,
+  or that holds a Ferrum installation Bastion did not record.
 - `drift` reports VM hosts as `not-checked`, and `status` lists the hosts without querying them.
   The bundle's own `playbooks/drift.yml --check --diff` is the manual drift check.
 - Protected environments refuse `generate` secrets on VM targets (BST-3031): use `env`, `file`,
