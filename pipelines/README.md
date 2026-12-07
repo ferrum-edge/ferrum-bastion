@@ -68,10 +68,13 @@ promotion evidence without exporting `.bastion/secrets/`:
     job-level reruns (`github.run_attempt != '1'`) against a frozen staging artifact.
   - GitLab CI: `resource_group: ferrum-bastion-release` prevents staging and production jobs from
     executing concurrently, and `deploy:production` queries the GitLab Deployments API
-    (`environment=staging&order_by=updated_at&sort=desc&per_page=1`) using a masked project access
-    token (`BASTION_GITLAB_API_TOKEN` with `read_api` scope, since `CI_JOB_TOKEN` cannot list
-    project deployments) to fail closed unless the latest staging deployment is this pipeline and
-    succeeded (also enable GitLab's "Skip outdated deployment jobs" setting).
+    (`environment=staging&order_by=updated_at&sort=desc&per_page=100`, filtering to deployments that
+    actually executed: `running`, `success`, `failed`, or `canceled`, so unstarted `blocked`/`created`
+    staging approval gates do not falsely block a valid promotion) using `BASTION_GITLAB_API_TOKEN`
+    — which MUST be configured as a **masked, protected CI/CD variable scoped strictly to the
+    `production` environment** (never `All (default)` or merge-request pipelines) backed by a
+    Reporter-role project access token with `read_api` scope (also enable GitLab's "Skip outdated
+    deployment jobs" setting).
   - Azure DevOps: `deploy_production` queries the Azure DevOps Builds API to refuse promoting a
     frozen artifact if a newer `main` run has superseded the current build.
   In Jenkins, back `BASTION_STATE_DIR` with shared storage across the staging and production stages.
@@ -119,7 +122,7 @@ be a raw executable or a `.tar.gz` containing exactly one `ferrum-bastion` file.
 | Platform | Variables |
 |---|---|
 | GitHub Actions | repository/environment variables `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `BASTION_AWS_REGION`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (example uses AWS; deploy jobs only; for Azure pass `azure-client-id`, `azure-tenant-id`, `azure-subscription-id`; for GCP `gcp-workload-identity-provider`, `gcp-service-account`). GitHub Environments `staging`, `production`. No GitHub secrets. |
-| GitLab CI | CI/CD variables `BASTION_CI_IMAGE` (digest-pinned), `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `AWS_REGION`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (or `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` / `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`), plus either `BASTION_STATE_DIR` (shared state) or masked `BASTION_GITLAB_API_TOKEN` (`read_api` scope, for staging freshness verification). Protected environments `staging`, `production`. |
+| GitLab CI | CI/CD variables `BASTION_CI_IMAGE` (digest-pinned), `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `AWS_REGION`, `BASTION_AWS_DEPLOY_ROLE_ARN`, `BASTION_STAGING_EKS_CLUSTER`, `BASTION_PRODUCTION_EKS_CLUSTER` (or `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` / `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT`), plus either `BASTION_STATE_DIR` (shared state) or `BASTION_GITLAB_API_TOKEN` configured as **masked, protected, and scoped strictly to the `production` environment** (Reporter role, `read_api` scope, never exposed to MR/plan jobs). Protected environments `staging`, `production`. |
 | Azure DevOps | variable group `ferrum-bastion`: `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`, `BASTION_AKS_RESOURCE_GROUP`, `BASTION_STAGING_AKS_CLUSTER`, `BASTION_PRODUCTION_AKS_CLUSTER`; pipeline parameter `serviceConnectionDeploy` (workload identity federation; deployment jobs only); Environments `ferrum-staging`, `ferrum-production`. |
 | Jenkins | job/folder environment `BASTION_CI_IMAGE` (digest-pinned), `BASTION_VERSION`, `BASTION_ASSET`, `BASTION_SHA256`; Secret-file credentials `ferrum-bastion-kubeconfig-staging`, `ferrum-bastion-kubeconfig-production` (kubernetes targets only); approver group `ferrum-deployers`. |
 

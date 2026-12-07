@@ -1,0 +1,60 @@
+# Read-only pre-mutation host identification: gathers each Ferrum host's stable machine identity
+# (machine_id / product_uuid), verifies it against any expected binding and allowed host list,
+# and emits BASTION_PLAYBOOK_COMPLETE without mutating any host.
+- name: Require at least one Ferrum host in the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Assert at least one Ferrum group has a host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get('ferrum_edge', [])
+             + groups.get('ferrum_cp', [])
+             + groups.get('ferrum_dp', [])
+             + groups.get('ferrum_foundry', [])
+             + groups.get('ferrum_nexus', [])) | length > 0
+        fail_msg: >-
+          The inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp,
+          ferrum_dp, ferrum_foundry, ferrum_nexus); refusing to proceed.
+        quiet: true
+
+- name: Identify Ferrum hosts before mutation
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  any_errors_fatal: true
+  become: false
+  tasks:
+    - name: Require host to be in the expected host set when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_hosts is not defined or (inventory_hostname in bastion_allowed_hosts)
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' is not in the recorded bastion_allowed_hosts set;
+          refusing to proceed against an unrecorded host.
+        quiet: true
+
+    - name: Resolve stable machine identity
+      ansible.builtin.set_fact:
+        bastion_resolved_host_id: "{{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}"
+
+    - name: Require non-empty machine identity matching any recorded binding
+      ansible.builtin.assert:
+        that:
+          - bastion_resolved_host_id | length > 0
+          - >-
+            inventory_hostname not in (bastion_expected_host_ids | default({}))
+            or bastion_resolved_host_id == bastion_expected_host_ids[inventory_hostname]
+        fail_msg: >-
+          VM host '{{ inventory_hostname }}' reported machine identity '{{ bastion_resolved_host_id }}',
+          expected '{{ (bastion_expected_host_ids | default({})).get(inventory_hostname, '<non-empty>') }}'.
+          Confirm the original machine is stopped and pass --accept-vm-host-id {{ inventory_hostname }}
+          before reusing its inventory alias.
+        quiet: true
+
+    - name: Emit completion marker with host machine identity
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PLAYBOOK_COMPLETE playbook=identify host={{ inventory_hostname }}
+          host_id={{ bastion_resolved_host_id }}

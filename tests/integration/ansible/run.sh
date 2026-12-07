@@ -115,11 +115,13 @@ t0=$(now)
 record "ansible-lint --profile production --strict" pass "$(elapsed "$t0" "$(now)")"
 
 t0=$(now)
+pb_count=0
 for playbook in "$bundle"/playbooks/*.yml; do
+  pb_count=$((pb_count + 1))
   (cd "$bundle" && ansible-playbook --syntax-check -i inventories/examples/static.yml "$playbook") \
     >>"$work/syntax.log" 2>&1 || { cat "$work/syntax.log" >&2; die "syntax-check $(basename "$playbook")"; }
 done
-record "ansible-playbook --syntax-check (5 playbooks)" pass "$(elapsed "$t0" "$(now)")"
+record "ansible-playbook --syntax-check (${pb_count} playbooks)" pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_host's existing-installation check, on the controller against fixture directories and
 # fixture unit states (no target, no Docker): a host without an ownership record is refused when it

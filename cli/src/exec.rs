@@ -923,17 +923,22 @@ impl<'a> Executor<'a> {
                         "the Ansible bundle (ansible/playbooks/site.yml) is not part of this ferrum-bastion build; VM targets cannot be deployed",
                     ));
                 }
-                // Before mutating any host via an external inventory, resolve and durably persist
-                // its eligible Ferrum hosts in DeploymentRecord.vmHosts AND pin `ansible-playbook`
-                // with `--limit <resolved>` so a dynamic inventory update between the two processes
-                // can never mutate an unrecorded host.
-                let limit = if tc
+                // Before mutating any host:
+                // 1. For external inventories, resolve eligible Ferrum hosts via
+                //    `ansible-inventory --list` and persist them in DeploymentRecord.vmHosts,
+                //    pinning both `--limit` and `bastion_allowed_hosts` so a dynamic inventory
+                //    change (or vanished host alias matching a group) can never mutate an
+                //    unrecorded host.
+                // 2. Run read-only `playbooks/identify.yml` first to verify and durably record
+                //    every host's non-empty machine identity (`vmHostIds`) BEFORE `site.yml`
+                //    mutates any host.
+                let is_external = tc
                     .target
                     .vm
                     .as_ref()
                     .and_then(|v| v.inventory_file.as_ref())
-                    .is_some()
-                {
+                    .is_some();
+                let allowed_hosts: BTreeSet<String> = if is_external {
                     let resolved = self.resolve_external_vm_hosts(tc, false)?;
                     if let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
@@ -949,12 +954,125 @@ impl<'a> Executor<'a> {
                         rec.vm_hosts.sort();
                         rec.save(self.ctx.state)?;
                     }
-                    Some(resolved.into_iter().collect::<Vec<_>>().join(","))
+                    resolved
                 } else {
-                    None
+                    tc.target
+                        .vm
+                        .as_ref()
+                        .map(|v| v.hosts.iter().map(|h| h.name.clone()).collect())
+                        .unwrap_or_default()
                 };
-                let mut spec =
-                    tc.ansible_with_limit(self.ctx, render::vm::PLAYBOOK, &[], limit.as_deref());
+                let limit = is_external
+                    .then(|| allowed_hosts.iter().cloned().collect::<Vec<_>>().join(","));
+                let mut expected_host_ids = crate::state::DeploymentRecord::load(
+                    self.ctx.state,
+                    self.ctx.stack(),
+                    self.ctx.env(),
+                    &tc.target.name,
+                )?
+                .map(|r| r.vm_host_ids)
+                .unwrap_or_default();
+                let build_guard_vars = |ids: &BTreeMap<String, String>| -> Value {
+                    let mut m = serde_json::Map::new();
+                    if !allowed_hosts.is_empty() {
+                        m.insert(
+                            "bastion_allowed_hosts".into(),
+                            json!(allowed_hosts.iter().collect::<Vec<_>>()),
+                        );
+                    }
+                    if !ids.is_empty() {
+                        m.insert("bastion_expected_host_ids".into(), json!(ids));
+                    }
+                    Value::Object(m)
+                };
+                if tc.dir.join(render::vm::IDENTIFY_PLAYBOOK).is_file() {
+                    let guard = build_guard_vars(&expected_host_ids);
+                    let id_spec = tc.ansible_with_opts(
+                        self.ctx,
+                        render::vm::IDENTIFY_PLAYBOOK,
+                        &[],
+                        Some(&guard),
+                        limit.as_deref(),
+                    );
+                    let id_out = self.run(&id_spec)?;
+                    let identified = ansible_completed_host_ids(&id_out.stdout, "identify");
+                    if identified.is_empty() {
+                        return Err(BastionError::failure(
+                            "BST-6015",
+                            "playbook identify.yml exited 0 without reporting any Ferrum host identity (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)",
+                        ));
+                    }
+                    let id_names: BTreeSet<String> = identified.keys().cloned().collect();
+                    let missing: Vec<String> =
+                        allowed_hosts.difference(&id_names).cloned().collect();
+                    if !missing.is_empty() {
+                        return Err(BastionError::failure(
+                            "BST-6015",
+                            format!(
+                                "playbook identify.yml did not report machine identities for host(s) {}: refusing to mutate hosts",
+                                missing.join(", ")
+                            ),
+                        ));
+                    }
+                    let extra: Vec<String> = id_names.difference(&allowed_hosts).cloned().collect();
+                    if !extra.is_empty() && !allowed_hosts.is_empty() {
+                        return Err(BastionError::failure(
+                            "BST-6015",
+                            format!(
+                                "playbook identify.yml matched unrecorded host(s) {}: refusing to mutate hosts",
+                                extra.join(", ")
+                            ),
+                        ));
+                    }
+                    let missing_id_hosts: Vec<String> = identified
+                        .iter()
+                        .filter(|(_, id)| id.as_deref().is_none_or(str::is_empty))
+                        .map(|(h, _)| h.clone())
+                        .collect();
+                    if !missing_id_hosts.is_empty() {
+                        return Err(BastionError::failure(
+                            "BST-6015",
+                            format!(
+                                "VM host(s) {} did not report a stable machine identity (host_id); refusing to mutate hosts",
+                                missing_id_hosts.join(", ")
+                            ),
+                        ));
+                    }
+                    if let Some(mismatch) =
+                        vm_host_id_mismatch(&expected_host_ids, &identified, &[])
+                    {
+                        return Err(BastionError::failure("BST-6015", mismatch).with_hint(
+                            "confirm the previous VM is stopped and pass --accept-vm-host-id <host> to adopt the rebuilt machine under this alias",
+                        ));
+                    }
+                    // Durably record all discovered host identities BEFORE `site.yml` mutates any host.
+                    if let Some(mut rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )? {
+                        for (h, id) in &identified {
+                            if !rec.vm_hosts.contains(h) {
+                                rec.vm_hosts.push(h.clone());
+                            }
+                            if let Some(host_id) = id {
+                                rec.vm_host_ids.insert(h.clone(), host_id.clone());
+                                expected_host_ids.insert(h.clone(), host_id.clone());
+                            }
+                        }
+                        rec.vm_hosts.sort();
+                        rec.save(self.ctx.state)?;
+                    }
+                }
+                let guard = build_guard_vars(&expected_host_ids);
+                let mut spec = tc.ansible_with_opts(
+                    self.ctx,
+                    render::vm::PLAYBOOK,
+                    &[],
+                    Some(&guard),
+                    limit.as_deref(),
+                );
                 for (k, v) in self.vm_env()? {
                     spec = spec.env(&k, v.expose());
                 }
@@ -966,8 +1084,7 @@ impl<'a> Executor<'a> {
                         "playbook site.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)",
                     ));
                 }
-                // Verify machine identities match any previously recorded binding and durably
-                // merge converged hosts + identities into DeploymentRecord.
+                // Verify machine identities match any recorded binding and merge converged hosts.
                 if let Some(mut rec) = crate::state::DeploymentRecord::load(
                     self.ctx.state,
                     self.ctx.stack(),
@@ -976,7 +1093,7 @@ impl<'a> Executor<'a> {
                 )? {
                     if let Some(mismatch) = vm_host_id_mismatch(&rec.vm_host_ids, &completed, &[]) {
                         return Err(BastionError::failure("BST-6015", mismatch).with_hint(
-                            "confirm the previous VM is stopped and pass --retire-vm-host <host> before reusing its inventory alias",
+                            "confirm the previous VM is stopped and pass --accept-vm-host-id <host> to adopt the rebuilt machine under this alias",
                         ));
                     }
                     for (h, id) in &completed {
@@ -2047,7 +2164,26 @@ impl<'a> Executor<'a> {
                 continue;
             }
             match self.live_owner(tc, "secret", s.name)? {
-                LiveOwner::Absent => continue,
+                LiveOwner::Absent => {
+                    // If DeploymentRecord.kubernetes.secretKeys already recorded deployed keys for
+                    // this Secret (for example the Secret was accidentally deleted while persistent
+                    // data remains), still subject its generated keys to the recovery / BST-6113
+                    // check so an unrecoverable credential (like Nexus's `secret-key`) is never
+                    // silently regenerated.
+                    if let Some(rec_keys) = recorded_keys.get(s.name) {
+                        for (k_name, _, gen_name) in gen_keys {
+                            if rec_keys.iter().any(|x| x == k_name) {
+                                missing_entries.push((
+                                    s.name.to_string(),
+                                    k_name.to_string(),
+                                    gen_name,
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 LiveOwner::Foreign(d) => return Err(self.foreign_secret(ns, s.name, &d)),
                 LiveOwner::Ours => {}
             }
@@ -2173,7 +2309,7 @@ impl<'a> Executor<'a> {
                     ),
                 )
                 .with_hint(
-                    "restore the missing key in the Secret (or run from the state directory that holds .bastion/secrets/generated.env), or delete the Secret if intentional rotation is desired",
+                    "restore the missing Secret or key from backup, or run from the state directory that holds .bastion/secrets/generated.env",
                 ));
             }
             missing_keys_in.insert(secret_name);
@@ -2936,7 +3072,7 @@ impl<'a> Executor<'a> {
                         ))
                     } else if let Some(mismatch) = id_mismatch {
                         Err(format!(
-                            "{mismatch} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)"
+                            "{mismatch} (confirm the original machine is stopped and pass --accept-vm-host-id <host> on deploy/destroy to adopt the rebuilt machine)"
                         ))
                     } else {
                         Ok("passed".into())

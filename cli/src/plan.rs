@@ -261,14 +261,15 @@ impl TargetCtx {
         playbook: &str,
         extra_vars: &[(&str, &str)],
     ) -> CommandSpec {
-        self.ansible_with_limit(ctx, playbook, extra_vars, None)
+        self.ansible_with_opts(ctx, playbook, extra_vars, None, None)
     }
 
-    pub fn ansible_with_limit(
+    pub fn ansible_with_opts(
         &self,
         ctx: &Context,
         playbook: &str,
         extra_vars: &[(&str, &str)],
+        extra_json: Option<&Value>,
         limit: Option<&str>,
     ) -> CommandSpec {
         let user_extra = std::env::var("ANSIBLE_SSH_EXTRA_ARGS").unwrap_or_default();
@@ -285,6 +286,10 @@ impl TargetCtx {
         for (k, v) in extra_vars {
             argv.push("-e".into());
             argv.push(format!("{k}={v}"));
+        }
+        if let Some(obj) = extra_json.filter(|v| v.as_object().is_some_and(|m| !m.is_empty())) {
+            argv.push("-e".into());
+            argv.push(obj.to_string());
         }
         CommandSpec::new("ansible-playbook", argv)
             .cwd(&self.dir)
@@ -756,12 +761,20 @@ pub fn render_digest_for_scope(
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
+    let state_base = format!("{}/", ctx.state.root.display());
     for t in targets {
         let (files, _) = render::render_target_scoped_files(ctx, t, scope)?;
         // The render manifest only repeats per-file hashes of un-normalized contents.
         for f in files.iter().filter(|f| f.path != render::MANIFEST_FILE) {
             let contents = match std::str::from_utf8(&f.contents) {
-                Ok(text) if !base.is_empty() => text.replace(base, "./").into_bytes(),
+                Ok(text) => {
+                    let normalized = text.replace(&state_base, "./.bastion/");
+                    if !base.is_empty() {
+                        normalized.replace(base, "./").into_bytes()
+                    } else {
+                        normalized.into_bytes()
+                    }
+                }
                 _ => f.contents.clone(),
             };
             for part in [t.name.as_bytes(), f.path.as_bytes(), &contents] {

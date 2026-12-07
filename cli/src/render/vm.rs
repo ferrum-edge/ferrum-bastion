@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub const BUNDLE: &str = "ansible";
+pub const IDENTIFY_PLAYBOOK: &str = "playbooks/identify.yml";
 pub const PLAYBOOK: &str = "playbooks/site.yml";
 pub const VERIFY_PLAYBOOK: &str = "playbooks/verify.yml";
 pub const REMOVE_PLAYBOOK: &str = "playbooks/remove.yml";

@@ -111,6 +111,10 @@ pub struct DeployFlags {
     /// refused if the host is still declared in the active inventory).
     #[arg(long = "retire-vm-host", value_name = "HOST")]
     pub retire_vm_host: Vec<String>,
+    /// Explicitly accept a new machine identity (host_id) for an active VM hostname rebuilt under
+    /// the same inventory alias (repeatable; clears only its recorded vmHostIds binding).
+    #[arg(long = "accept-vm-host-id", value_name = "HOST")]
+    pub accept_vm_host_id: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -243,6 +247,10 @@ pub enum Command {
         /// destroy can proceed on remaining hosts and managed infrastructure (repeatable).
         #[arg(long = "retire-vm-host", value_name = "HOST")]
         retire_vm_host: Vec<String>,
+        /// Explicitly accept a changed machine identity (host_id) for a VM hostname rebuilt under
+        /// the same inventory alias during destroy (repeatable).
+        #[arg(long = "accept-vm-host-id", value_name = "HOST")]
+        accept_vm_host_id: Vec<String>,
     },
     /// Check local tools against the catalog minimums.
     Doctor,

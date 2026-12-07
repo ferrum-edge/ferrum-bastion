@@ -32,6 +32,30 @@
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
   any_errors_fatal: true
   tasks:
+    - name: Require host to be in bastion_allowed_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_hosts is not defined or (inventory_hostname in bastion_allowed_hosts)
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' is not in the expected bastion_allowed_hosts set;
+          refusing to act on an unexpected host.
+        quiet: true
+
+    - name: Verify host machine identity matches any recorded binding before removal
+      ansible.builtin.assert:
+        that:
+          - >-
+            inventory_hostname not in (bastion_expected_host_ids | default({}))
+            or (ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true))
+               == bastion_expected_host_ids[inventory_hostname]
+        fail_msg: >-
+          VM host '{{ inventory_hostname }}' reported machine identity
+          '{{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}',
+          expected '{{ (bastion_expected_host_ids | default({})).get(inventory_hostname, '') }}'.
+          Confirm the original machine is stopped and pass --accept-vm-host-id {{ inventory_hostname }}
+          (or remove the host and pass --retire-vm-host {{ inventory_hostname }}).
+        quiet: true
+
     - name: Require explicit confirmation
       ansible.builtin.assert:
         that:

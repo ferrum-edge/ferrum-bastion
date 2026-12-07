@@ -112,28 +112,36 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   `ferrum-nexus`). A same-named release without those labels is refused (BST-5302: adopting
   existing releases is not implemented). Verify runs inside the pods (`ferrum-edge health`,
   Foundry `/api/health/ready`, Nexus `/api/health`) plus `helm status` of `ferrum-postgres`.
-- **vm**: `ansible-playbook -i inventory.yml --ssh-extra-args='-o BatchMode=yes' playbooks/site.yml`
-  (see "Tools never prompt"); secrets reach Ansible only as
+- **vm**: before any mutation, `deploy` runs read-only `playbooks/identify.yml` to verify every
+  targeted host's machine identity (`host_id`) against `DeploymentRecord.vmHostIds` and durably
+  persist resolved `vmHostIds` before `ansible-playbook -i inventory.yml --ssh-extra-args='-o BatchMode=yes' playbooks/site.yml`
+  runs (see "Tools never prompt"); secrets reach Ansible only as
   `BASTION_SECRET_<NAME>` variables in its environment; verify runs `playbooks/verify.yml`.
   Inherited Ansible task and host filters (`ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`,
   `ANSIBLE_LIMIT`, `ANSIBLE_CHECK`) are stripped from child `ansible-playbook` runs. For external
   inventories (`vm.inventoryFile`), `deploy` resolves eligible Ferrum hosts with
   `ansible-inventory --list`, persists them into `DeploymentRecord.vmHosts` before invoking
-  `site.yml`, and pins `ansible-playbook` with `--limit <resolved>` so a dynamic inventory update
-  between the two calls can never mutate an unrecorded host.
-  `site.yml`, `verify.yml` and `remove.yml` all assert that at least one Ferrum group has a host
-  and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker with each host's machine identity
-  (`host_id`) per converged host; the CLI verifies both that marker (including recorded `vmHostIds`)
-  and `PLAY RECAP` (`ok > 0`, `failed=0`, `unreachable=0`), records converged VM hostnames and
-  machine identities in `DeploymentRecord`, and requires `verify` (BST-7001) and `destroy`
-  (BST-6015, which skips managed-infrastructure teardown) to cover every recorded host and match
-  its recorded machine identity. To decommission or replace a host removed from the stack/inventory,
-  pass `--retire-vm-host <host>` (repeatable) to `deploy`, `apply`, or `destroy` (BST-5014 refuses
-  retiring any host still present in inline `vm.hosts` or external inventory; on `destroy`, if
-  every recorded host is explicitly retired and an external inventory is now empty, `remove.yml`
-  is skipped so managed infrastructure can still be torn down). On each host, `bastion.json`
-  accumulates the Ferrum product roles installed by Bastion across redeploys, and `remove.yml`
-  refuses removal if the current inventory omits any recorded product role.
+  `identify.yml`/`site.yml`, and pins `ansible-playbook` with `--limit <resolved>` plus explicit
+  `bastion_allowed_hosts` / `bastion_expected_host_ids` playbook assertions so a dynamic inventory
+  update or group-name collision can never mutate an unrecorded host or an unexpectedly rebuilt VM.
+  `identify.yml`, `site.yml`, `verify.yml` and `remove.yml` all assert that at least one Ferrum
+  group has a host and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker with each host's machine
+  identity (`host_id`) per converged host; the CLI verifies both that marker (including recorded
+  `vmHostIds`) and `PLAY RECAP` (`ok > 0`, `failed=0`, `unreachable=0`), records converged VM
+  hostnames and machine identities in `DeploymentRecord`, and requires `verify` (BST-7001) and
+  `destroy` (BST-6015, which skips managed-infrastructure teardown) to cover every recorded host
+  and match its recorded machine identity before mutating hosts. To decommission a host removed
+  from the stack/inventory, pass `--retire-vm-host <host>` (repeatable) to `deploy`, `apply`, or
+  `destroy` (BST-5014 refuses retiring any host still present in inline `vm.hosts` or external
+  inventory; on `destroy`, retiring dead inline hosts pins `remove.yml` to the remaining hosts via
+  `--limit` and `bastion_allowed_hosts`, and if every recorded host is explicitly retired and no
+  active hosts remain, `remove.yml` is skipped so managed infrastructure can still be torn down;
+  removing inline `vm.hosts` on a previously deployed VM target with managed infrastructure is
+  refused with BST-6015 until every recorded host is retired). To adopt a VM rebuilt in place under
+  the same inventory alias, pass `--accept-vm-host-id <host>` (repeatable) to `deploy`, `apply`, or
+  `destroy`. On each host, `bastion.json` accumulates the Ferrum product roles installed by Bastion
+  across redeploys, and `remove.yml` refuses removal if the current inventory omits any recorded
+  product role.
   A vm target with managed infrastructure and no hosts is *blueprint-installed*: the blueprint
   creates the instances and installs Edge; Bastion provisions it and skips Ansible (BST-3073).
   The blueprint's Edge mode variable (`edge_mode` on aws-vm-fleet, `mode` on azure-vmss-fleet

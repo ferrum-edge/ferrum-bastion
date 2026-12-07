@@ -473,8 +473,9 @@ identifies its owner, and the plan would change them: inspect it with `tofu stat
 - BST-6303: after `tofu apply` of the destroy plan, `tofu state list` still lists managed resources
   (or failed to read state). Bastion keeps the render directory, local `terraform.tfstate` and the
   target's deployment record so nothing is orphaned. A succeeded `tofu apply` is journaled as
-  `<target>/infra-destroy-apply`, so retrying `destroy` after a transient state-read error verifies
-  the empty state directly without tripping BST-6302.
+  `<target>/infra-destroy-apply` bound to the SHA-256 of the actual rendered `backend.tf` (or local
+  state path), provider, blueprint, and workspace, so retrying `destroy` against the same backend
+  after a transient state-read error verifies the empty state directly without tripping BST-6302.
 
 Destroy reports the target `failed` and applies nothing (for BST-6301/6302) or keeps local state
 (for BST-6303), because resources may still exist. Check that `infrastructure.backend` (bucket, key
@@ -489,25 +490,33 @@ fresh state directory) is not an error: there is nothing to destroy.
 
 ### `ansible-playbook ...` did not complete on all recorded VM hosts (BST-6015)
 
-`deploy` (`site.yml`), `verify` (`verify.yml`, reported under BST-7001), and `destroy`
-(`remove.yml`, BST-6015) refuse an incomplete or tag-filtered Ansible run: inherited
-`ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`, `ANSIBLE_LIMIT` and `ANSIBLE_CHECK` are stripped, every
-playbook asserts that at least one Ferrum group has a host and emits an untagged
-`BASTION_PLAYBOOK_COMPLETE` marker per host, and the CLI verifies both that marker and `PLAY RECAP`
-for every host recorded in `DeploymentRecord.vmHosts` at deploy time. On `destroy`, a zero-host or
-partial removal skips managed-infrastructure teardown and keeps the deployment record so a broken
-or shrunk external `vm.inventoryFile` cannot delete a backing database while live hosts keep
-running. Fix the inventory (or update retired hosts in the target record) and re-run.
+`deploy` (`identify.yml` then `site.yml`), `verify` (`verify.yml`, reported under BST-7001), and
+`destroy` (`remove.yml`, BST-6015) refuse an incomplete, mismatched, or tag-filtered Ansible run:
+inherited `ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`, `ANSIBLE_LIMIT` and `ANSIBLE_CHECK` are
+stripped, every playbook asserts that at least one Ferrum group has a host, that every targeted
+host belongs to `bastion_allowed_hosts` with its expected `host_id` BEFORE mutating or removing
+anything, and emits an untagged `BASTION_PLAYBOOK_COMPLETE` marker per host. The CLI persists
+`vmHostIds` from read-only `identify.yml` before `site.yml` runs and verifies both the marker and
+`PLAY RECAP` for every host recorded in `DeploymentRecord.vmHosts`. On `destroy`, a zero-host,
+partial, or identity-mismatched removal (including removing inline `vm.hosts` on a previously
+deployed VM target with managed infrastructure) skips managed-infrastructure teardown and keeps the
+deployment record so a broken or shrunk inventory cannot delete a backing database while live hosts
+keep running. Fix the inventory, pass `--retire-vm-host <host>` for decommissioned hosts, or pass
+`--accept-vm-host-id <host>` for a VM intentionally rebuilt under the same alias, and re-run.
 
 ### `owned Secrets ... disagree on generated secret ...` (BST-6113)
 
 Before updating any Kubernetes Secret, Bastion reads existing owned Secrets in the namespace that
 carry Bastion-generated credentials (`edgeAdminJwt`, `postgresPassword`,
-`foundryOidcCookieSecret`, etc.) so a fresh runner without `.bastion/secrets/` reuses the live
-cluster values instead of splitting shared credentials across Secrets. BST-6113 fires before any
-Secret is updated if an owned Secret cannot be read, is missing an expected generated key, or
-disagrees with another owned Secret on the same generated value. Align or remove the divergent
-Secret in the namespace and re-run `deploy`.
+`foundryOidcCookieSecret`, Nexus `secret-key`, etc.) so a fresh runner without `.bastion/secrets/`
+reuses the live cluster values instead of splitting shared credentials across Secrets. BST-6113
+fires before any Secret is updated if an owned Secret cannot be read, if a previously deployed
+Secret or generated key (tracked via `DeploymentRecord.kubernetes.secretKeys` and the
+`bastion.ferrumedge.com/managed-keys` annotation) is missing and unrecoverable from other owned
+Secrets or local `.bastion/secrets/generated.env`, or if existing copies diverge. Restore the
+missing Secret or key from backup, run from the state directory that holds
+`.bastion/secrets/generated.env`, or align the divergent Secret in the namespace and re-run
+`deploy`.
 
 ### `infrastructure (<provider>): not destroyed`: the application teardown failed
 
@@ -640,17 +649,25 @@ of the state directory, or deploy the target again, which writes it anew.
 ### Retiring or replacing a VM host (`BST-6015`, `BST-5014`)
 
 Bastion records every VM inventory host it deploys to in `DeploymentRecord.vmHosts` along with its
-machine identity in `vmHostIds` (external-inventory deploys also pin `site.yml` with `--limit` to
-the exact resolved host set) and requires `verify` and `destroy` to cover every recorded host and
-match its recorded machine identity. When a host has been decommissioned or replaced:
+machine identity in `vmHostIds` (verified before mutation via read-only `identify.yml`, with
+`--limit`, `bastion_allowed_hosts`, and `bastion_expected_host_ids` enforced in `site.yml` and
+`remove.yml`) and requires `verify` and `destroy` to cover every recorded host and match its
+recorded machine identity.
 
-1. Remove the host from inline `vm.hosts` or your external `vm.inventoryFile`.
-2. Pass `--retire-vm-host <host>` (repeatable) to `ferrum-bastion deploy`, `apply`, or `destroy`.
-
-Bastion refuses `--retire-vm-host` with `BST-5014` if the host is still present in the active
-inline or external inventory. On `destroy`, if all recorded hosts are explicitly retired and an
-external inventory now has zero Ferrum hosts, Bastion skips `remove.yml` and proceeds to tear down
-managed infrastructure.
+- **Decommissioning a removed host:**
+  1. Remove the host from inline `vm.hosts` or your external `vm.inventoryFile`.
+  2. Pass `--retire-vm-host <host>` (repeatable) to `ferrum-bastion deploy`, `apply`, or `destroy`.
+  Bastion refuses `--retire-vm-host` with `BST-5014` if the host is still present in the active
+  inline or external inventory. On `destroy`, retiring dead inline hosts pins `remove.yml` to the
+  remaining hosts so dead hosts in preserved `inventory.yml` are not contacted; if every recorded
+  host is explicitly retired and no active hosts remain, Bastion skips `remove.yml` and proceeds to
+  tear down managed infrastructure (keeping `vmHosts` in the record until teardown finishes cleanly
+  so transient infrastructure failures can be retried with the same flag). Removing inline
+  `vm.hosts` on a previously deployed VM target with managed infrastructure is refused with
+  `BST-6015` until every recorded host is explicitly retired.
+- **Rebuilding a VM in place under the same inventory alias:**
+  Pass `--accept-vm-host-id <host>` (repeatable) to `ferrum-bastion deploy`, `apply`, or `destroy`
+  to acknowledge the replacement machine's new `host_id` and record it before mutation.
 
 ### `namespace <ns>: left in place, its remaining objects could not be listed`
 

@@ -20,6 +20,11 @@
 # GCP templates below for those clouds. Restrict the deploy role's trust policy to this project, the
 # default branch and protected environments (ID token claims `project_path`, `ref`, `ref_protected`,
 # `environment`, `environment_protected`).
+#
+# Promotion freshness (staging -> production): either set BASTION_STATE_DIR to shared persistent
+# storage (recommended), OR configure BASTION_GITLAB_API_TOKEN as a MASKED, PROTECTED CI/CD
+# variable scoped STRICTLY to the `production` environment (never `All (default)` — merge-request
+# and plan jobs must never receive it), backed by a Reporter project access token with `read_api`.
 
 stages: [guard, plan, deploy]
 
@@ -161,17 +166,19 @@ deploy:production:
     - |
       if [ -z "${BASTION_STATE_DIR:-}" ]; then
         # When not using shared persistent BASTION_STATE_DIR, verify via the GitLab Deployments
-        # API that this pipeline is still the most recently updated staging deployment and
-        # succeeded. CI_JOB_TOKEN cannot list project deployments, so configure a masked project
-        # access token with read_api scope as BASTION_GITLAB_API_TOKEN (and enable "Skip outdated
-        # deployment jobs" in GitLab CI/CD settings), or set BASTION_STATE_DIR to shared storage.
+        # API that this pipeline is still the latest staging deployment that actually executed
+        # (ignoring unstarted blocked/created approval gates, while keeping running/failed/canceled
+        # runs that may have changed staging). Scope BASTION_GITLAB_API_TOKEN as a masked,
+        # protected variable on the `production` environment ONLY (Reporter role, read_api scope)
+        # so merge-request and plan jobs never receive it.
         if [ -z "${BASTION_GITLAB_API_TOKEN:-}" ]; then
-          echo "Set BASTION_STATE_DIR (shared live state) or BASTION_GITLAB_API_TOKEN (masked" \
-            "project token with read_api) so production can verify frozen staging history." >&2
+          echo "Set BASTION_STATE_DIR (shared live state) or configure BASTION_GITLAB_API_TOKEN" \
+            "(masked, protected, scoped to production only, read_api) to verify frozen staging" \
+            "history." >&2
           exit 1
         fi
         api_url="$CI_API_V4_URL/projects/$CI_PROJECT_ID/deployments"
-        api_query="environment=staging&order_by=updated_at&sort=desc&per_page=1"
+        api_query="environment=staging&order_by=updated_at&sort=desc&per_page=100"
         resp="$(curl -sS -w '\n%{http_code}' \
           --header "PRIVATE-TOKEN: $BASTION_GITLAB_API_TOKEN" \
           "${api_url}?${api_query}")"
@@ -182,10 +189,15 @@ deploy:production:
             "frozen staging history." >&2
           exit 1
         fi
-        latest_pipeline="$(printf '%s' "$body" | jq -r '.[0].deployable.pipeline.id // empty')"
-        latest_status="$(printf '%s' "$body" | jq -r '.[0].status // empty')"
+        latest_exec="$(printf '%s' "$body" | jq -c '
+          [.[] | select(
+            .status == "running" or .status == "success"
+            or .status == "failed" or .status == "canceled"
+          )] | .[0] // empty')"
+        latest_pipeline="$(printf '%s' "$latest_exec" | jq -r '.deployable.pipeline.id // empty')"
+        latest_status="$(printf '%s' "$latest_exec" | jq -r '.status // empty')"
         if [ "$latest_pipeline" != "$CI_PIPELINE_ID" ] || [ "$latest_status" != "success" ]; then
-          echo "Latest staging deployment is pipeline ${latest_pipeline:-unknown}" \
+          echo "Latest executed staging deployment is pipeline ${latest_pipeline:-unknown}" \
             "(status=${latest_status:-unknown}), not succeeded pipeline $CI_PIPELINE_ID;" \
             "refusing to promote frozen staging history." >&2
           exit 1
