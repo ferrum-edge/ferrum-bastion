@@ -480,13 +480,21 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
     let compose = s.compose_cmd(&p.eff, false)?;
     let root = p.state.deployed_dir(ctx.stack(), ctx.env());
     let tcs = s.target_ctxs(&p, &root, &compose)?;
-    let steps = plan::build(&ctx, &tcs, &s.g().targets, true);
+    let mut steps = plan::build(&ctx, &tcs, &s.g().targets, true);
+    // Paths below the stack directory are shown relative to it, so a plan approved in one
+    // checkout compares equal to the same plan made in another (pipelines/scripts).
+    let base = format!("{}/", p.loaded.dir.display());
+    for st in &mut steps {
+        st.command = st.command.replace(&base, "./");
+    }
     let waves = plan::schedule(&p.eff, &s.g().targets);
+    let render_digest = plan::render_digest(&ctx, &s.selected(&p.eff), &base)?;
     let mut human = format!(
-        "Plan for {}/{} (lock {})\n",
+        "Plan for {}/{} (lock {}, render {})\n",
         ctx.stack(),
         ctx.env(),
-        p.lock.digest()
+        p.lock.digest(),
+        render_digest
     );
     for (i, st) in steps.iter().enumerate() {
         human.push_str(&format!(
@@ -500,6 +508,7 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
     }
     human.push_str(&diag_lines(&p.warnings));
     let mut doc = plan::plan_document(&ctx, &steps, &waves);
+    doc["renderDigest"] = json!(render_digest);
     doc["diagnostics"] = json!(p.warnings);
     let body = doc
         .as_object()

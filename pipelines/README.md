@@ -10,7 +10,7 @@ follows the same model:
 
 The deploy step re-plans with the same lockfile and **refuses to deploy if the plan differs from the
 plan that was approved** (`scripts/bastion-deploy.sh`), so an approval always covers exactly what runs.
-The lockfile only changes through `ferrum-bastion lock --update` in a reviewed pull request (ADR-0004);
+The lockfile only changes through `ferrum-bastion lock` in a reviewed pull request (ADR-0004);
 pipelines never update it.
 
 | Path | Platform |
@@ -30,9 +30,9 @@ The pipelines call only these commands:
 | Command | Used in | Source |
 |---|---|---|
 | `ferrum-bastion validate` | plan | `docs/architecture/overview.md` (validate stage) |
-| `ferrum-bastion lock --check` | plan and deploy (fails if the lock is missing or stale) | planned CLI surface; ADR-0004 documents only `lock --update` |
-| `ferrum-bastion plan --env <env> -o json` | plan and deploy (approved-plan comparison) | `render-contract.md` section 6 (Plan JSON, `steps[]` fields) |
-| `ferrum-bastion deploy --env <env>` | deploy | `render-contract.md` section 6 (refuses a missing or stale lock) |
+| `ferrum-bastion lock --check` | plan and deploy (exit 3 if the lock is missing or stale) | ADR-0004; `cli/README.md` |
+| `ferrum-bastion plan --env <env> -o json` | plan and deploy (approved-plan comparison) | `render-contract.md` section 6 (Plan JSON: `steps[]`, `lockDigest`, `renderDigest`) |
+| `ferrum-bastion deploy --env <env> --confirm <env> --non-interactive` | deploy | `render-contract.md` section 6 (refuses a missing or stale lock) |
 | `ferrum-bastion verify --env <env>` | deploy (post-deploy verification) | `render-contract.md` section 2 (`status`/`verify` service names) |
 
 `--update-lock` (render-contract section 6) is never passed: pipelines must not change the lock.
@@ -41,10 +41,19 @@ Commands run from the directory holding `ferrum-stack.yaml` (`STACK_DIR`); no st
 assumed. `destroy` is deliberately absent from every pipeline: it needs `--confirm <environment>` and,
 for protected environments, `--allow-protected` (ADR-0005), and should stay a human action.
 
-**The `ferrum-bastion` CLI is being built in this repository and has no published release yet.**
-Check every command above against `ferrum-bastion --help` of the version you pin. If the pinned CLI
-requires a non-interactive confirmation flag for `deploy` in CI, add it in `scripts/bastion-deploy.sh`
-(marked there). Do not adapt the scripts to undocumented flags.
+`scripts/bastion-deploy.sh` passes `--confirm <env> --non-interactive` to `deploy`: protected
+environments refuse a non-interactive deploy without it (exit 5), and the CI platform's approval of
+the deploy job is the human confirmation. Maintenance windows still apply (exit 5 outside the
+window); the scripts never pass `--ignore-maintenance-window`, `--update-lock` or `--force-unlock`.
+
+The approved-plan comparison is exact. Plans show paths relative to the stack directory and carry
+`renderDigest` (sha256 over the CLI version, the lock digest, every rendered file and the mounted
+Edge resources document), so a plan made in another checkout compares equal only when the same
+parameters would be applied. Make the plan and the deploy on the same runner image: the Compose
+command (`docker compose` or `docker-compose`) found on the runner is part of the plan.
+
+**The `ferrum-bastion` CLI is built in this repository and has no published release yet.** Pin a
+release once one exists and check the commands above against its `--help`.
 
 ### Installing the CLI
 

@@ -27,6 +27,9 @@ if ! cmp -s <(jq -S . "$approved") <(jq -S . "$current"); then
   exit 1
 fi
 
-# Non-interactive confirmation flags, if the pinned CLI requires one for CI, belong here.
-ferrum-bastion deploy --env "$env_name"
-ferrum-bastion verify --env "$env_name"
+# CI runs without a terminal, so a protected environment needs --confirm <env>. The human
+# confirmation is the CI platform's approval of this job, and the comparison above guarantees it
+# covers exactly this plan. Maintenance windows are still enforced (exit 5 outside the window):
+# never add --ignore-maintenance-window, --update-lock or --force-unlock here.
+ferrum-bastion deploy --env "$env_name" --confirm "$env_name" --non-interactive
+ferrum-bastion verify --env "$env_name" --non-interactive

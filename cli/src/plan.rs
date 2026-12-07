@@ -2,7 +2,8 @@
 //! plane before data plane) -> Foundry -> Nexus -> verify, preceded by infrastructure steps
 //! for targets with managed infrastructure.
 
-use crate::error::Result;
+use crate::error::{BastionError, Result};
+use crate::lock::BASTION_VERSION;
 use crate::model::{API_VERSION, Effective, Target, TargetType};
 use crate::render::infra::{PLAN_FILE, workdir};
 use crate::render::kubernetes::{self, Layout};
@@ -10,6 +11,7 @@ use crate::render::{self, Context};
 use crate::runner::CommandSpec;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -573,6 +575,42 @@ pub fn plan_document(ctx: &Context, steps: &[Step], waves: &[Vec<String>]) -> Va
         "waves": waves,
         "steps": steps,
     })
+}
+
+/// Digest of everything a deploy of `targets` would apply: the generator version, the lock digest,
+/// every rendered file (paths and contents) and the Edge file-mode resources document Bastion
+/// mounts. Secret values are never rendered, so
+/// they are not part of it. An approved plan pins this value: a different stack, catalog,
+/// resources document or CLI version gives a different digest. `base` (the stack directory with a
+/// trailing slash) is replaced by `./` in text files first, so the digest does not depend on
+/// where the deployment repository is checked out.
+pub fn render_digest(ctx: &Context, targets: &[&Target], base: &str) -> Result<String> {
+    let mut h = Sha256::new();
+    for part in [BASTION_VERSION, &ctx.lock.digest()] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    for t in targets {
+        let tr = render::render_target(ctx, t)?;
+        // The render manifest only repeats per-file hashes of un-normalized contents.
+        for f in tr.files.iter().filter(|f| f.path != render::MANIFEST_FILE) {
+            let contents = match std::str::from_utf8(&f.contents) {
+                Ok(text) if !base.is_empty() => text.replace(base, "./").into_bytes(),
+                _ => f.contents.clone(),
+            };
+            for part in [t.name.as_bytes(), f.path.as_bytes(), &contents] {
+                h.update((part.len() as u64).to_be_bytes());
+                h.update(part);
+            }
+        }
+    }
+    if let Some(path) = ctx.edge_config_path() {
+        let bytes = std::fs::read(&path).map_err(|e| BastionError::io(path.display(), e))?;
+        h.update(b"edge-config");
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(&bytes);
+    }
+    Ok(format!("sha256:{}", hex::encode(h.finalize())))
 }
 
 /// Build a target context (Kubernetes layout computed when applicable).

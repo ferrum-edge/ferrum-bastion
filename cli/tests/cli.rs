@@ -347,6 +347,35 @@ fn step_ids(plan: &Value) -> Vec<String> {
 }
 
 #[test]
+fn plan_is_portable_and_pins_the_render() {
+    // The same stack in two checkouts plans identically (pipelines compare an approved plan with
+    // a fresh one made elsewhere), with no absolute path of the checkout in it.
+    let (a, b) = (Fixture::new("local-compose"), Fixture::new("local-compose"));
+    json(&a, &["lock"]);
+    json(&b, &["lock"]);
+    let (code, pa) = json(&a, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{pa:#}");
+    let (_, pb) = json(&b, &["plan", "--env", "dev"]);
+    assert_eq!(pa, pb);
+    let text = pa.to_string();
+    assert!(!text.contains(a.dir.to_str().unwrap()), "{pa:#}");
+    let digest = pa["renderDigest"].as_str().unwrap();
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 71,
+        "{digest}"
+    );
+    // A change to the mounted resources document changes the digest (lock unchanged).
+    let res = b.dir.join("gateway/resources.yaml");
+    let mut body = std::fs::read_to_string(&res).unwrap();
+    body.push_str("# reviewed change\n");
+    std::fs::write(&res, body).unwrap();
+    let (code, pb) = json(&b, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{pb:#}");
+    assert_eq!(pa["lockDigest"], pb["lockDigest"]);
+    assert_ne!(pa["renderDigest"], pb["renderDigest"]);
+}
+
+#[test]
 fn plan_orders_steps_by_contract_and_waves() {
     // One cluster: namespace -> lease -> secrets -> database -> edge -> foundry -> nexus -> verify,
     // each step depending on the previous one.

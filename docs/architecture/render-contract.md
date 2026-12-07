@@ -272,7 +272,13 @@ never the value), `ansible_inventory` (map of group -> host list) for VM fleets.
   stack spec. `render`, `plan` and `deploy` refuse to run if the lock is missing or stale unless
   `--update-lock` is given (never implied in protected environments).
 - `ferrum-bastion plan -o json` emits `{"apiVersion":"bastion.ferrumedge.com/v1alpha1","kind":"Plan", ...}`
-  with ordered `steps[]`, each `{id, target, action, tool, command, dependsOn, ownership, destructive}`.
+  with `stack`, `environment`, `protected`, `lockDigest`, `renderDigest`, `waves[]`, `diagnostics[]`
+  and ordered `steps[]`, each `{id, target, action, tool, command, dependsOn, ownership, destructive,
+  wave}`. Paths below the stack directory appear relative to it (`./.bastion/...`). `renderDigest`
+  is `sha256:` over the CLI version, the lock digest, every rendered file of the selected targets
+  except `bastion.render.json` (stack-directory prefix replaced by `./`) and the Edge resources
+  document Bastion mounts. The same inputs in two checkouts give byte-identical plan JSON, which is
+  what `pipelines/scripts/bastion-deploy.sh` compares.
 
 ## 7. Ownership labels
 
