@@ -1,0 +1,169 @@
+# Ferrum Bastion pipeline for Azure DevOps (template). Copy to azure-pipelines.yml in the repository
+# holding ferrum-stack.yaml / ferrum-stack.lock, and copy pipelines/scripts/*.sh to ci/ferrum-bastion/.
+#
+# Pull requests (build validation policy on main): validate + lock --check + plan, plan published as a
+# pipeline artifact. Main: plan, then deployment jobs targeting Azure DevOps Environments
+# `ferrum-staging` and `ferrum-production`. Approvals and checks (required approvers, branch control =
+# refs/heads/main, business hours, exclusive lock) are configured ON THE ENVIRONMENT
+# (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them.
+#
+# Azure access uses an Azure Resource Manager service connection with workload identity federation
+# (no client secret). Marketplace/built-in task versions (AzureCLI@2, ...) cannot be pinned to a
+# commit SHA in Azure DevOps; pin the agent image or use self-hosted agents if you need that control.
+# Bastion never writes gateway resources (ADR-0005).
+#
+# Required variables (non-secret; variable group `ferrum-bastion`): BASTION_VERSION, BASTION_ASSET,
+# BASTION_SHA256, BASTION_AKS_RESOURCE_GROUP, BASTION_STAGING_AKS_CLUSTER, BASTION_PRODUCTION_AKS_CLUSTER.
+# Service connections are authorized when the pipeline is compiled, so their names are parameters,
+# not variable-group variables. Use a read-only identity for plans and grant the deploy connection
+# only to this pipeline.
+
+parameters:
+  - name: serviceConnectionPlan
+    type: string
+    default: ferrum-bastion-plan
+  - name: serviceConnectionDeploy
+    type: string
+    default: ferrum-bastion-deploy
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [ferrum-stack.yaml, ferrum-stack.lock, gateway, ci/ferrum-bastion]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  - group: ferrum-bastion
+  - name: STACK_DIR
+    value: "."
+
+stages:
+  - stage: plan
+    displayName: Validate, lock check, plan
+    jobs:
+      - job: plan
+        timeoutInMinutes: "30"
+        strategy:
+          matrix:
+            staging:
+              BASTION_ENV: staging
+            production:
+              BASTION_ENV: production
+        steps:
+          - checkout: self
+            persistCredentials: "false"
+            fetchDepth: "1"
+          - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
+            displayName: Install ferrum-bastion (pinned, sha256-verified)
+            env:
+              BASTION_VERSION: $(BASTION_VERSION)
+              BASTION_ASSET: $(BASTION_ASSET)
+              BASTION_SHA256: $(BASTION_SHA256)
+          - task: AzureCLI@2
+            displayName: Plan (read-only service connection)
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnectionPlan }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+                # OIDC for OpenTofu's azurerm provider; the federated token is short-lived.
+                export ARM_USE_OIDC=true ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" \
+                  ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                bash ci/ferrum-bastion/bastion-plan.sh "$(Build.ArtifactStagingDirectory)/plan.json"
+          - publish: $(Build.ArtifactStagingDirectory)/plan.json
+            artifact: bastion-plan-$(BASTION_ENV)
+
+  - stage: deploy_staging
+    displayName: Deploy staging
+    dependsOn: plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: deploy
+        environment: ferrum-staging
+        timeoutInMinutes: "120"
+        variables:
+          BASTION_ENV: staging
+          CLUSTER_LOGIN: aks
+          CLUSTER_NAME: $(BASTION_STAGING_AKS_CLUSTER)
+          CLUSTER_LOCATION: $(BASTION_AKS_RESOURCE_GROUP)
+          KUBE_CONTEXT: staging-aks
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: "false"
+                  fetchDepth: "1"
+                - download: current
+                  artifact: bastion-plan-staging
+                - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
+                  displayName: Install ferrum-bastion (pinned, sha256-verified)
+                  env:
+                    BASTION_VERSION: $(BASTION_VERSION)
+                    BASTION_ASSET: $(BASTION_ASSET)
+                    BASTION_SHA256: $(BASTION_SHA256)
+                - task: AzureCLI@2
+                  displayName: Deploy the approved plan, then verify
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnectionDeploy }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" \
+                        ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                      bash ci/ferrum-bastion/cluster-login.sh
+                      bash ci/ferrum-bastion/bastion-deploy.sh "$(Pipeline.Workspace)/bastion-plan-staging/plan.json"
+
+  - stage: deploy_production
+    displayName: Deploy production
+    dependsOn: deploy_staging
+    condition: succeeded()
+    jobs:
+      - deployment: deploy
+        environment: ferrum-production
+        timeoutInMinutes: "120"
+        variables:
+          BASTION_ENV: production
+          CLUSTER_LOGIN: aks
+          CLUSTER_NAME: $(BASTION_PRODUCTION_AKS_CLUSTER)
+          CLUSTER_LOCATION: $(BASTION_AKS_RESOURCE_GROUP)
+          KUBE_CONTEXT: production-aks
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: "false"
+                  fetchDepth: "1"
+                - download: current
+                  artifact: bastion-plan-production
+                - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
+                  displayName: Install ferrum-bastion (pinned, sha256-verified)
+                  env:
+                    BASTION_VERSION: $(BASTION_VERSION)
+                    BASTION_ASSET: $(BASTION_ASSET)
+                    BASTION_SHA256: $(BASTION_SHA256)
+                - task: AzureCLI@2
+                  displayName: Deploy the approved plan, then verify
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnectionDeploy }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" \
+                        ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                      bash ci/ferrum-bastion/cluster-login.sh
+                      bash ci/ferrum-bastion/bastion-deploy.sh "$(Pipeline.Workspace)/bastion-plan-production/plan.json"

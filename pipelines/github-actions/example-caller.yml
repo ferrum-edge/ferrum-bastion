@@ -1,0 +1,95 @@
+# Example caller for bastion-reusable.yml (copy both to .github/workflows/ in your stack repository).
+#
+# Pull requests: validate + lock --check + plan for staging and production (no deploy, no approval).
+# Push to main:  plan + approval-gated deploy to staging, then production. Approvals come from the
+#                GitHub Environments `staging` and `production` (Settings > Environments: required
+#                reviewers, "Prevent self-review", deployment branch rule = main).
+#
+# Non-secret identifiers come from repository or environment variables (vars.*). No cloud key or
+# token is stored as a GitHub secret: cloud access is OIDC; ferrum-bastion resolves secret references
+# itself at deploy time (ADR-0006).
+name: ferrum-stack
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["ferrum-stack.yaml", "ferrum-stack.lock", "gateway/**", "ci/ferrum-bastion/**", ".github/workflows/*bastion*"]
+  push:
+    branches: [main]
+    paths: ["ferrum-stack.yaml", "ferrum-stack.lock", "gateway/**", "ci/ferrum-bastion/**", ".github/workflows/*bastion*"]
+
+permissions: {}
+
+jobs:
+  plan-staging:
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      id-token: write   # the reusable plan job assumes a read-only cloud role; drop with cloud: none
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: staging
+      deploy: false
+      cloud: aws
+      aws-role-to-assume: ${{ vars.BASTION_AWS_PLAN_ROLE_ARN }}
+      aws-region: ${{ vars.BASTION_AWS_REGION }}
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}
+
+  plan-production:
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: production
+      deploy: false
+      cloud: aws
+      aws-role-to-assume: ${{ vars.BASTION_AWS_PLAN_ROLE_ARN }}
+      aws-region: ${{ vars.BASTION_AWS_REGION }}
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}
+
+  deploy-staging:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: staging
+      deploy: true
+      cloud: aws
+      aws-role-to-assume: ${{ vars.BASTION_AWS_DEPLOY_ROLE_ARN }}
+      aws-region: ${{ vars.BASTION_AWS_REGION }}
+      cluster-login: eks
+      cluster-name: ${{ vars.BASTION_STAGING_EKS_CLUSTER }}
+      cluster-location: ${{ vars.BASTION_AWS_REGION }}
+      kube-context: staging-eks
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}
+
+  deploy-production:
+    needs: [deploy-staging]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: production
+      deploy: true
+      cloud: aws
+      aws-role-to-assume: ${{ vars.BASTION_AWS_DEPLOY_ROLE_ARN }}
+      aws-region: ${{ vars.BASTION_AWS_REGION }}
+      cluster-login: eks
+      cluster-name: ${{ vars.BASTION_PRODUCTION_EKS_CLUSTER }}
+      cluster-location: ${{ vars.BASTION_AWS_REGION }}
+      kube-context: production-eks
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}

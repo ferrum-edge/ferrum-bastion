@@ -1,0 +1,150 @@
+# Ferrum Bastion pipeline for GitLab CI (template). Copy to .gitlab-ci.yml in the repository holding
+# ferrum-stack.yaml / ferrum-stack.lock, and copy pipelines/scripts/*.sh to ci/ferrum-bastion/.
+#
+# Merge requests: validate + lock --check + plan (plan.json kept as an artifact). No deploy.
+# Default branch: plan, then a MANUAL deploy job per environment. Protect the environments
+# (Settings > CI/CD > Protected environments: "Allowed to deploy" and, on Premium/Ultimate,
+# "Required approvals") so only approvers can start or approve the deploy job; protect the default
+# branch so only reviewed merges reach it.
+#
+# Cloud access uses GitLab OIDC ID tokens (`id_tokens`); no long-lived cloud key is stored in CI/CD
+# variables. Bastion never writes gateway resources (ADR-0005).
+#
+# Required CI/CD variables (non-secret): BASTION_CI_IMAGE (digest-pinned image providing bash, curl,
+# jq, kubectl/helm/tofu/ansible as your targets need and the cloud CLIs), BASTION_VERSION,
+# BASTION_ASSET, BASTION_SHA256, and per cloud: BASTION_AWS_PLAN_ROLE_ARN + BASTION_AWS_DEPLOY_ROLE_ARN +
+# AWS_REGION | AZURE_CLIENT_ID + AZURE_TENANT_ID + AZURE_SUBSCRIPTION_ID | GCP_WORKLOAD_IDENTITY_PROVIDER +
+# GCP_SERVICE_ACCOUNT. This example wires AWS; switch `.aws-oidc` / `*aws-oidc-login` to the Azure or
+# GCP templates below for those clouds. Restrict the deploy role's trust policy to this project, the
+# default branch and protected environments (ID token claims `project_path`, `ref`, `ref_protected`,
+# `environment`, `environment_protected`).
+
+stages: [guard, plan, deploy]
+
+variables:
+  STACK_DIR: "."
+  GIT_DEPTH: "1"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Refuse to run with a tag-only (mutable) job image or an unpinned CLI.
+pin-guard:
+  stage: guard
+  image: docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+  script:
+    - echo "$BASTION_CI_IMAGE" | grep -Eq '@sha256:[0-9a-f]{64}$' || { echo "BASTION_CI_IMAGE must be pinned by digest"; exit 1; }
+    - test -n "$BASTION_VERSION" && test -n "$BASTION_ASSET" && echo "$BASTION_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+
+.bastion:
+  image: $BASTION_CI_IMAGE
+  timeout: 30 minutes
+  before_script:
+    - export PATH="$HOME/.local/bin:$PATH"
+    - bash ci/ferrum-bastion/install-ferrum-bastion.sh
+
+# OIDC login templates. Each job extends exactly one (or none for compose/vm-only stacks).
+.aws-oidc:
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: sts.amazonaws.com
+  variables:
+    AWS_WEB_IDENTITY_TOKEN_FILE: $CI_PROJECT_DIR/.aws-web-identity-token
+  after_script:
+    - rm -f "$CI_PROJECT_DIR/.aws-web-identity-token"
+
+.aws-oidc-login: &aws-oidc-login
+  # The AWS SDKs and CLI assume AWS_ROLE_ARN with this token file themselves.
+  - (umask 077 && printf '%s' "$AWS_ID_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE")
+  - aws sts get-caller-identity
+
+.azure-oidc:
+  id_tokens:
+    AZURE_ID_TOKEN:
+      aud: api://AzureADTokenExchange
+
+.azure-oidc-login: &azure-oidc-login
+  - az login --service-principal --username "$AZURE_CLIENT_ID" --tenant "$AZURE_TENANT_ID" --federated-token "$AZURE_ID_TOKEN" --output none
+  - az account set --subscription "$AZURE_SUBSCRIPTION_ID"
+
+.gcp-oidc:
+  id_tokens:
+    GCP_ID_TOKEN:
+      aud: https://iam.googleapis.com/$GCP_WORKLOAD_IDENTITY_PROVIDER
+
+.gcp-oidc-login: &gcp-oidc-login
+  - (umask 077 && printf '%s' "$GCP_ID_TOKEN" > "$CI_PROJECT_DIR/.gcp-oidc-token")
+  - >-
+    gcloud iam workload-identity-pools create-cred-config "$GCP_WORKLOAD_IDENTITY_PROVIDER"
+    --service-account="$GCP_SERVICE_ACCOUNT"
+    --credential-source-file="$CI_PROJECT_DIR/.gcp-oidc-token"
+    --output-file="$CI_PROJECT_DIR/.gcp-credentials.json"
+  - export GOOGLE_APPLICATION_CREDENTIALS="$CI_PROJECT_DIR/.gcp-credentials.json"
+  - gcloud auth login --cred-file="$GOOGLE_APPLICATION_CREDENTIALS" --quiet
+
+# ---- plans ---------------------------------------------------------------------------------------
+.plan:
+  extends: [.bastion, .aws-oidc]
+  stage: plan
+  script:
+    - export AWS_ROLE_ARN="$BASTION_AWS_PLAN_ROLE_ARN"   # read-only role: plans run for every merge request
+    - *aws-oidc-login
+    - bash ci/ferrum-bastion/bastion-plan.sh "plan-$BASTION_ENV.json"
+  artifacts:
+    paths: ["plan-$BASTION_ENV.json"]
+    expire_in: 30 days
+
+plan:staging:
+  extends: .plan
+  variables:
+    BASTION_ENV: staging
+
+plan:production:
+  extends: .plan
+  variables:
+    BASTION_ENV: production
+
+# ---- deploys (default branch only, manual, protected environments) ------------------------------
+.deploy:
+  extends: [.bastion, .aws-oidc]
+  stage: deploy
+  timeout: 2 hours
+  when: manual
+  allow_failure: false
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - export AWS_ROLE_ARN="$BASTION_AWS_DEPLOY_ROLE_ARN"
+    - *aws-oidc-login
+    - if [ -n "${CLUSTER_LOGIN:-}" ]; then bash ci/ferrum-bastion/cluster-login.sh; fi
+    - bash ci/ferrum-bastion/bastion-deploy.sh "plan-$BASTION_ENV.json"
+
+deploy:staging:
+  extends: .deploy
+  needs: ["pin-guard", "plan:staging"]
+  resource_group: ferrum-bastion-staging
+  environment:
+    name: staging
+    deployment_tier: staging
+  variables:
+    BASTION_ENV: staging
+    CLUSTER_LOGIN: eks
+    CLUSTER_NAME: $BASTION_STAGING_EKS_CLUSTER
+    CLUSTER_LOCATION: $AWS_REGION
+    KUBE_CONTEXT: staging-eks
+
+deploy:production:
+  extends: .deploy
+  needs: ["pin-guard", "plan:production", "deploy:staging"]
+  resource_group: ferrum-bastion-production
+  environment:
+    name: production
+    deployment_tier: production
+  variables:
+    BASTION_ENV: production
+    CLUSTER_LOGIN: eks
+    CLUSTER_NAME: $BASTION_PRODUCTION_EKS_CLUSTER
+    CLUSTER_LOCATION: $AWS_REGION
+    KUBE_CONTEXT: production-eks
