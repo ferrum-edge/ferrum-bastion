@@ -24,7 +24,7 @@ A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --c
 as evidence of a working deployment anywhere in this document.
 
 Every `partial` status below rests on results files under `tests/` and on the dated record
-[qualification/2026-12-07-local-3.md](qualification/2026-12-07-local-3.md) (commit `6bfc463`, one arm64
+[qualification/2026-12-07-local-4.md](qualification/2026-12-07-local-4.md) (commit `a0652bd`, one arm64
 workstation, no cloud).
 
 ## CLI commands
