@@ -2149,6 +2149,55 @@ fn destroy_without_state_does_not_report_success() {
     let (code, doc) = f.json(&fake, &destroy);
     assert_eq!(code, 0, "{doc:#}");
     assert!(!find(&fake.calls(), &["tofu", "plan", "-destroy"]).is_empty());
+    // That destroy succeeded and took the deployed directory (and its state file) along: the
+    // provision it undid no longer makes a repeated destroy fail with BST-6301.
+    assert!(!wd.exists());
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!doc.to_string().contains("BST-6301"), "{doc:#}");
+    // A new provision counts again.
+    let (code, doc) = f.json(
+        &fleet_fake(plan),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    std::fs::remove_file(wd.join("terraform.tfstate")).ok();
+    let (code, doc) = f.json(&FakeRunner::new(), &destroy);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6301"), "{doc:#}");
+}
+
+/// Destroy renders a selected target that has no rendered directory although the environment
+/// directory exists (another target was deployed before), and keeps a directory that exists.
+#[test]
+fn destroy_renders_a_target_without_a_rendered_directory() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    let root = f.state().join("deployed/demo/dev");
+    std::fs::remove_dir_all(root.join("local")).unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "destroy",
+            "--env",
+            "dev",
+            "--confirm",
+            "dev",
+            "--target",
+            "local",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(root.join("local/compose.yaml").is_file());
+    assert!(root.join("local/bastion.env").is_file());
+    assert_eq!(find(&fake.calls(), &["down", "--remove-orphans"]).len(), 1);
+    assert!(root.join("elsewhere").is_dir());
 }
 
 #[test]

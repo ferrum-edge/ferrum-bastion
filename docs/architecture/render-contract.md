@@ -306,7 +306,8 @@ resources document for every target type.
 
 State: a protected environment with managed infrastructure needs a remote `backend` (s3, azurerm
 or gcs; BST-3094). With local state, `destroy` refuses to report success when the state file is
-missing although the history records a succeeded provision (BST-6301). The CLI consumes one
+missing although the history records a succeeded provision that no later succeeded destroy of
+the target undid (BST-6301). The CLI consumes one
 blueprint output, `gateway_endpoints` (list of `{name, address, port, protocol}`), for `verify`
 probes and the proxy URL. The blueprints also emit `database_url_secret_ref` (provider-native
 secret reference, never the value) and `ansible_inventory` (map of group -> host list) for VM

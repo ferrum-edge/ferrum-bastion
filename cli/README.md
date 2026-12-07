@@ -290,8 +290,13 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
   empty).
 - Infrastructure destroy with local state (no remote `infrastructure.backend`) whose state file
-  is missing although the history records a succeeded provision reports `failed` (BST-6301:
-  resources may still exist) instead of planning against empty state. Protected environments
+  is missing although the history records a succeeded provision of the target that no later
+  succeeded destroy of it undid reports `failed` (BST-6301: resources may still exist) instead
+  of planning against empty state. (A partial or failed destroy undoes nothing here: the history
+  does not record which of its targets it removed.)
+- Destroy works from the deployed render (`deployed/<stack>/<env>/<target>`). A selected target
+  without one (never deployed from this state directory, or its directory was removed) is
+  rendered from the current stack first; an existing target directory is never re-rendered. Protected environments
   need a remote backend for managed infrastructure (BST-3094).
 - In protected environments a saved infrastructure plan that destroys or replaces resources, or
   whose summary cannot be read, is applied only with `--allow-destroy` or after typing the

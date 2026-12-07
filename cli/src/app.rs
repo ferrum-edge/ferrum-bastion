@@ -1582,8 +1582,14 @@ fn cmd_destroy(
     let run_id = state::new_run_id()?;
     let _dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, "destroy"))?;
     let root = p.state.deployed_dir(&stack, &env);
-    if !root.is_dir() {
-        render_deployed(s, &p)?;
+    // A selected target without a rendered directory (never deployed from this state
+    // directory, or its directory is gone) is rendered from the current stack; a directory
+    // that exists is what was deployed, and is kept as it is.
+    for t in s.selected(&p.eff) {
+        let dir = root.join(&t.name);
+        if !dir.is_dir() {
+            render::write_target_dir(&dir, &render::render_target(&ctx, t)?)?;
+        }
     }
     let any_compose = s
         .selected(&p.eff)
