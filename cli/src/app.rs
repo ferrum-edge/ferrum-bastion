@@ -1331,10 +1331,13 @@ fn record_attempts(
         let nexus_key_fingerprint = previous
             .as_ref()
             .and_then(|r| r.nexus_key_fingerprint.clone());
-        let nexus_storages = previous
+        let mut nexus_storages = previous
             .as_ref()
             .map(|r| r.nexus_storages.clone())
             .unwrap_or_default();
+        if nexus_key_fingerprint.is_some() && nexus_storages.is_empty() {
+            nexus_storages.push("unknown-legacy".to_string());
+        }
         let compose_postgres_created = previous
             .as_ref()
             .is_some_and(|r| r.compose_postgres_created);
@@ -1692,10 +1695,13 @@ fn record_deployments(
         let nexus_key_fingerprint = previous
             .as_ref()
             .and_then(|r| r.nexus_key_fingerprint.clone());
-        let nexus_storages = previous
+        let mut nexus_storages = previous
             .as_ref()
             .map(|r| r.nexus_storages.clone())
             .unwrap_or_default();
+        if nexus_key_fingerprint.is_some() && nexus_storages.is_empty() {
+            nexus_storages.push("unknown-legacy".to_string());
+        }
         let compose_postgres_created = previous
             .as_ref()
             .is_some_and(|r| r.compose_postgres_created);
@@ -3026,23 +3032,41 @@ fn cmd_destroy(
             )?;
         }
         if delete_data && tc.target.kind == TargetType::Compose {
-            // Remove `.bastion/secrets/<stack>/<env>/nexus.env` once no other Compose target in
-            // this environment still holds a live deployment record, so a clean rebuild after
-            // `--delete-data` is never blocked by a stale `nexus.env` (referenced external DBs
-            // stay protected via the retained `DeploymentRecord.nexusKeyFingerprint`).
-            let other_compose_active = p
+            // Remove `.bastion/secrets/<stack>/<env>/nexus.env` once no sibling Compose target in
+            // this environment still needs it (i.e. holds a Nexus key/storage binding, a deployed
+            // Compose render enabling the `nexus` profile, or unreadable state/render files).
+            // Referenced external DBs stay protected via the retained
+            // `DeploymentRecord.nexusKeyFingerprint`.
+            let other_compose_needs_nexus_env = p
                 .eff
                 .env
                 .targets
                 .iter()
                 .filter(|other| other.kind == TargetType::Compose && other.name != name)
                 .any(|other| {
-                    state::DeploymentRecord::load(&p.state, &stack, &env, &other.name)
-                        .ok()
-                        .flatten()
-                        .is_some()
+                    match state::DeploymentRecord::load(&p.state, &stack, &env, &other.name) {
+                        Err(_) => true,
+                        Ok(None) => false,
+                        Ok(Some(r)) => {
+                            if r.nexus_key_fingerprint.is_some() || !r.nexus_storages.is_empty() {
+                                return true;
+                            }
+                            let env_file = root.join(&other.name).join(render::compose::ENV_FILE);
+                            match std::fs::read_to_string(&env_file) {
+                                Ok(text) => text.lines().any(|l| {
+                                    l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
+                                        v.trim_matches(|c| c == '"' || c == '\'')
+                                            .split(',')
+                                            .any(|p| p.trim() == "nexus")
+                                    })
+                                }),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                                Err(_) => true,
+                            }
+                        }
+                    }
                 });
-            if !other_compose_active {
+            if !other_compose_needs_nexus_env {
                 let nexus_env = render::compose::secrets_dir(ex.ctx).join("nexus.env");
                 match std::fs::remove_file(&nexus_env) {
                     Ok(()) => {}
@@ -3794,6 +3818,122 @@ pub fn destroy_targets(
         } else if !infra_only {
             match t.kind {
                 TargetType::Compose => {
+                    // Backfill legacy Compose Nexus key binding from `nexus.env` BEFORE `down` /
+                    // cleanup removes credentials, so a legacy Compose deployment against a
+                    // referenced external DB retains its key fingerprint across `--delete-data`.
+                    // Skip backfill if this target's deployed `bastion.env` proves Nexus was not
+                    // enabled on this target (so a sibling target's shared `nexus.env` is never
+                    // attached to an Edge-only target).
+                    if rec
+                        .as_ref()
+                        .is_some_and(|r| r.nexus_key_fingerprint.is_none())
+                    {
+                        let deployed_env = (!rendered_here.iter().any(|n| n == &t.name))
+                            .then(|| {
+                                std::fs::read_to_string(tc.dir.join(render::compose::ENV_FILE)).ok()
+                            })
+                            .flatten();
+                        let deployed_has_nexus = deployed_env.as_deref().is_some_and(|text| {
+                            text.lines().any(|l| {
+                                l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
+                                    v.trim_matches(|c| c == '"' || c == '\'')
+                                        .split(',')
+                                        .any(|p| p.trim() == "nexus")
+                                })
+                            })
+                        });
+                        let may_have_nexus = deployed_env.is_none()
+                            || deployed_has_nexus
+                            || exec::non_k8s_nexus_storage_mode(ex.ctx.eff, t).is_some();
+                        if may_have_nexus {
+                            let nexus_env = render::compose::secrets_dir(ex.ctx).join("nexus.env");
+                            match ex.read_compose_env_key(&nexus_env, "NEXUS_SECRET_KEY") {
+                                Ok(Some(sv)) => {
+                                    let fp = format!(
+                                        "sha256:{}",
+                                        crate::util::sha256_hex(sv.expose().as_bytes())
+                                    );
+                                    let inferred_st = if let Some(text) = deployed_env.as_deref() {
+                                        let driver = text
+                                            .lines()
+                                            .find_map(|l| l.strip_prefix("NEXUS_DB_DRIVER="))
+                                            .map(|v| {
+                                                v.trim().trim_matches(|c| c == '"' || c == '\'')
+                                            });
+                                        let has_pg_profile = text.lines().any(|l| {
+                                            l.strip_prefix("COMPOSE_PROFILES=").is_some_and(|v| {
+                                                v.trim_matches(|c| c == '"' || c == '\'')
+                                                    .split(',')
+                                                    .any(|p| p.trim() == "postgres")
+                                            })
+                                        });
+                                        match driver {
+                                            Some("sqlite") => "sqlite",
+                                            Some("postgres") => {
+                                                let managed_url = ex
+                                                    .read_compose_env_key(
+                                                        &nexus_env,
+                                                        "NEXUS_DB_URL",
+                                                    )
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_some_and(|u| {
+                                                        u.expose().contains("@postgres:5432/")
+                                                    });
+                                                if has_pg_profile && managed_url {
+                                                    "managed-postgres"
+                                                } else {
+                                                    "referenced"
+                                                }
+                                            }
+                                            Some(_) => "referenced",
+                                            None => exec::non_k8s_nexus_storage_mode(ex.ctx.eff, t)
+                                                .unwrap_or("unknown-legacy"),
+                                        }
+                                    } else {
+                                        exec::non_k8s_nexus_storage_mode(ex.ctx.eff, t)
+                                            .unwrap_or("unknown-legacy")
+                                    };
+                                    match state::DeploymentRecord::load(
+                                        ex.ctx.state,
+                                        ex.ctx.stack(),
+                                        ex.ctx.env(),
+                                        &t.name,
+                                    ) {
+                                        Ok(Some(mut r)) => {
+                                            r.set_nexus_binding(fp, Some(inferred_st));
+                                            if let Err(e) = r.save(ex.ctx.state) {
+                                                a.act(
+                                                    &t.name,
+                                                    "backfill Compose nexus.env key binding".into(),
+                                                    Err(e),
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            a.act(
+                                                &t.name,
+                                                "backfill Compose nexus.env key binding".into(),
+                                                Err(e),
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    a.act(
+                                        &t.name,
+                                        "backfill Compose nexus.env key binding".into(),
+                                        Err(e),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let mut args = vec!["down", "--remove-orphans"];
                     if delete_data {
                         args.push("--volumes");
@@ -4081,6 +4221,23 @@ pub fn destroy_targets(
                                             if let Some(host_id) = id {
                                                 observed_ids.insert(h, host_id);
                                             }
+                                        }
+                                        if let Some((fp, driver)) =
+                                            exec::parse_ansible_nexus_key_fingerprint(&o.stdout)
+                                            && let Some(mut r) = state::DeploymentRecord::load(
+                                                ex.ctx.state,
+                                                ex.ctx.stack(),
+                                                ex.ctx.env(),
+                                                &t.name,
+                                            )?
+                                        {
+                                            let st = if driver == "sqlite" {
+                                                "sqlite"
+                                            } else {
+                                                "referenced"
+                                            };
+                                            r.set_nexus_binding(fp, Some(st));
+                                            r.save(ex.ctx.state)?;
                                         }
                                         Ok(())
                                     });

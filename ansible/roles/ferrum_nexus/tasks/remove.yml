@@ -5,6 +5,59 @@
     enabled: false
   failed_when: false
 
+- name: Stat installed Nexus secret settings file before removal
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+  register: ferrum_nexus_remove_secrets_stat
+
+- name: Stat retained Nexus key fingerprint marker before removal
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_data_dir }}/.bastion-nexus-key.sha256"
+  register: ferrum_nexus_remove_marker_stat
+
+- name: Read installed Nexus secret settings file before removal
+  ansible.builtin.slurp:
+    src: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+  register: ferrum_nexus_remove_secrets_raw
+  when: ferrum_nexus_remove_secrets_stat.stat.exists
+  no_log: true
+
+- name: Compute SHA-256 fingerprint of installed NEXUS_SECRET_KEY before removal
+  ansible.builtin.set_fact:
+    ferrum_nexus_remove_env_sha256: >-
+      {%- set lines = (ferrum_nexus_remove_secrets_raw.content | b64decode).splitlines()
+        | select('match', '^NEXUS_SECRET_KEY=') | list -%}
+      {%- if lines | length > 0 -%}
+      {%- set raw = lines[0].split('=', 1)[1] | trim -%}
+      {%- if raw.startswith('"') and raw.endswith('"') -%}
+      {{ (raw | from_json) | hash('sha256') }}
+      {%- elif raw.startswith("'") and raw.endswith("'") -%}
+      {{ raw[1:-1] | hash('sha256') }}
+      {%- else -%}
+      {{ raw | hash('sha256') }}
+      {%- endif -%}
+      {%- else -%}
+      {{- '' -}}
+      {%- endif -%}
+  when: ferrum_nexus_remove_secrets_stat.stat.exists
+  no_log: true
+
+- name: Read retained Nexus key fingerprint marker before removal
+  ansible.builtin.slurp:
+    src: "{{ ferrum_nexus_data_dir }}/.bastion-nexus-key.sha256"
+  register: ferrum_nexus_remove_marker_raw
+  when: ferrum_nexus_remove_marker_stat.stat.exists
+
+- name: Emit non-secret Nexus key fingerprint before deleting files
+  ansible.builtin.debug:
+    msg: >-
+      BASTION_NEXUS_KEY_FINGERPRINT host={{ inventory_hostname }}
+      sha256={{ (ferrum_nexus_remove_env_sha256 | default('') | trim) or (ferrum_nexus_remove_marker_raw.content | b64decode | trim) }}
+      driver={{ ferrum_nexus_db_driver }}
+  when: >-
+    ((ferrum_nexus_remove_env_sha256 | default('') | trim) | length > 0)
+    or (ferrum_nexus_remove_marker_stat.stat.exists and ((ferrum_nexus_remove_marker_raw.content | b64decode | trim) | length > 0))
+
 - name: Remove ferrum-nexus files
   ansible.builtin.file:
     path: "{{ item }}"

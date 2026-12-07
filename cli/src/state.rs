@@ -711,6 +711,19 @@ impl DeploymentRecord {
         }
     }
 
+    /// Record a non-Kubernetes Nexus key fingerprint and storage mode while preserving
+    /// `"unknown-legacy"` if an earlier legacy record already carried a fingerprint without any
+    /// storage history.
+    pub fn set_nexus_binding(&mut self, fp: String, storage: Option<&str>) {
+        if self.nexus_key_fingerprint.is_some() && self.nexus_storages.is_empty() {
+            self.add_nexus_storage("unknown-legacy");
+        }
+        self.nexus_key_fingerprint = Some(fp);
+        if let Some(st) = storage {
+            self.add_nexus_storage(st);
+        }
+    }
+
     /// True when a non-Kubernetes target holds a recorded `NEXUS_SECRET_KEY` fingerprint whose
     /// database data survives local `--delete-data` teardown (referenced external database, or
     /// unknown/legacy storage history).

@@ -83,8 +83,12 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
     (`BST-6113` in the CLI; task failure in `ferrum_nexus`) before overwriting credentials or
     restarting Nexus. When Nexus uses a referenced external database, Bastion retains the target's
     key fingerprint across `destroy --delete-data` so a rebuild cannot silently bind a different
-    key to surviving encrypted data. Migrating `nexusSecretKey` from `generate` to an external
-    store or `kubernetes:` Secret is permitted when the exact existing key value is supplied.
+    key to surviving encrypted data. Migrating `nexusSecretKey` from `generate` to a CLI-verifiable
+    external store (`env`, `file`, `vault`, `aws`, `azure`, `gcp`, `sops`) or a `kubernetes:`
+    Secret is permitted when the exact existing key value is supplied. Handing off an already
+    Bastion-bound `ferrum-nexus-credentials` Secret directly to an `externalSecret:` ref is refused
+    (`BST-6113`) because Bastion cannot verify the remote store's value before External Secrets
+    Operator overwrites `secret-key`.
   - **Bastion-managed PostgreSQL (`postgresPassword`)**: the official PostgreSQL container image
     only applies `POSTGRES_PASSWORD` when initializing an empty `PGDATA` volume; changing the
     Secret or env file alone does not update existing database role passwords inside PostgreSQL. To
