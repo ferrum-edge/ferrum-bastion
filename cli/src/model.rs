@@ -236,6 +236,15 @@ pub struct IssuerRef {
     pub kind: Option<String>,
 }
 
+/// The schema default of `issuerRef.kind`.
+pub const DEFAULT_ISSUER_KIND: &str = "ClusterIssuer";
+
+impl IssuerRef {
+    pub fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or(DEFAULT_ISSUER_KIND)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FoundryAuth {
@@ -502,6 +511,15 @@ pub struct ExternalSecretRef {
     pub remote_key: String,
     #[serde(default)]
     pub property: Option<String>,
+}
+
+/// The schema default of `externalSecret.storeKind`.
+pub const DEFAULT_STORE_KIND: &str = "ClusterSecretStore";
+
+impl ExternalSecretRef {
+    pub fn store_kind(&self) -> &str {
+        self.store_kind.as_deref().unwrap_or(DEFAULT_STORE_KIND)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -873,5 +891,40 @@ impl Effective {
     }
     pub fn has_target_type(&self, t: TargetType) -> bool {
         self.env.targets.iter().any(|x| x.kind == t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Omitted kinds render as the schema documents them.
+    #[test]
+    fn omitted_kinds_follow_the_schema_defaults() {
+        let schema: Value =
+            serde_json::from_str(crate::embedded::text(crate::schema::STACK_SCHEMA_PATH).unwrap())
+                .unwrap();
+        let defs = &schema["$defs"];
+        assert_eq!(
+            defs["secretRef"]["properties"]["externalSecret"]["properties"]["storeKind"]["default"],
+            DEFAULT_STORE_KIND
+        );
+        assert_eq!(
+            defs["tlsSource"]["properties"]["issuerRef"]["properties"]["kind"]["default"],
+            DEFAULT_ISSUER_KIND
+        );
+        let e: ExternalSecretRef =
+            serde_json::from_value(json!({"storeName": "s", "remoteKey": "k"})).unwrap();
+        assert_eq!(e.store_kind(), "ClusterSecretStore");
+        let e: ExternalSecretRef = serde_json::from_value(
+            json!({"storeName": "s", "storeKind": "SecretStore", "remoteKey": "k"}),
+        )
+        .unwrap();
+        assert_eq!(e.store_kind(), "SecretStore");
+        let i: IssuerRef = serde_json::from_value(json!({"name": "ca"})).unwrap();
+        assert_eq!(i.kind(), "ClusterIssuer");
+        let i: IssuerRef = serde_json::from_value(json!({"name": "ca", "kind": "Issuer"})).unwrap();
+        assert_eq!(i.kind(), "Issuer");
     }
 }

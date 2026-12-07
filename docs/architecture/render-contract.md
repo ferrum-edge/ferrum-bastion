@@ -214,7 +214,9 @@ charts; names are fixed per release:
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 
 With `externalSecret` refs the CLI renders `ExternalSecret` objects (external-secrets.io/v1)
-targeting the same Secret names instead of creating Secrets itself.
+targeting the same Secret names instead of creating Secrets itself. An omitted `storeKind` renders
+as `ClusterSecretStore` and an omitted cert-manager `issuerRef.kind` as `ClusterIssuer`, the
+schema defaults.
 
 Clarification (CLI): the upstream chart mounts the whole `tls.dpGrpc` Secret into data-plane pods,
 so mounting `ferrum-cp-grpc-tls` there would also hand every data plane the control plane's

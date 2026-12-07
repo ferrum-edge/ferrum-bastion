@@ -904,7 +904,7 @@ fn external_secrets(ctx: &Context, lay: &Layout) -> Value {
                 KeySource::ManagedDatabaseUrl { .. } => None,
             };
             if let Some(SecretRef::ExternalSecret(e)) = r {
-                let kind = e.store_kind.clone().unwrap_or_else(|| "SecretStore".into());
+                let kind = e.store_kind().to_string();
                 stores.push((e.store_name.clone(), kind.clone()));
                 let mut remote = json!({"key": e.remote_key});
                 if let Some(p) = &e.property {
@@ -952,7 +952,8 @@ fn certificates(ctx: &Context, t: &Target, lay: &Layout) -> Value {
         let (dns, ips): (Vec<String>, Vec<String>) = sans
             .into_iter()
             .partition(|s| s.parse::<std::net::IpAddr>().is_err());
-        let issuer = issuer.map(|i| json!({"name": i.name, "kind": i.kind.clone().unwrap_or_else(|| "Issuer".into()), "group": "cert-manager.io"}));
+        let issuer =
+            issuer.map(|i| json!({"name": i.name, "kind": i.kind(), "group": "cert-manager.io"}));
         docs.push(json!({
             "apiVersion": "cert-manager.io/v1",
             "kind": "Certificate",
