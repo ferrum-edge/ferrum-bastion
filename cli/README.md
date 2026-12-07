@@ -46,7 +46,7 @@ ferrum-bastion deploy --env dev
 | `doctor` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses) |
 | `inventory` | environments, targets, waves |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
-| `history [--env E] [--limit N]` | finished runs (of every environment without `--env`) |
+| `history [--env E] [--limit N]` | runs (of every environment without `--env`): finished ones, and as `running` those cut off before they recorded their end |
 | `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
@@ -55,7 +55,8 @@ environments), `--confirm <env>` (protected environments), `--ignore-maintenance
 environment's ownership labels, BST-5308; `destroy` has no such flag and never takes over a live
 Lease), `--resume <run-id>` (skip the succeeded steps of a failed run with the same lock, command
 and target selection, BST-5012; a run that succeeded, or that another run of the environment
-followed, is not resumed; infrastructure is planned and gated again unless its apply
+followed (one cut off included, by its journaled start or the deployment lock it left), is not
+resumed; infrastructure is planned and gated again unless its apply
 succeeded), `--allow-load-test`,
 `--allow-experimental` (protected environments: act on experimental components, see Safety
 rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
@@ -197,7 +198,9 @@ With `-o json` every command prints exactly one JSON object to stdout with
   secrets/<stack>/<env>/      0700; generated.env, per-service env files, generated TLS (0600)
   locks/<stack>/<env>.lock    deployment lock (OS advisory lock + holder record)
   runs/<run-id>.json          resumable deployment runs (no secret values)
-  history/<stack>/<env>.jsonl one JSON object per finished run
+  history/<stack>/<env>.jsonl one JSON object when a run starts changing anything (status
+                              `running`, written under the deployment lock) and one when it ends;
+                              `history` shows one entry per run (the start of a run cut off)
   deployed/<stack>/<env>/     the rendered output last deployed (diff, drift, status, destroy)
   deployments/<stack>/<env>/<target>.json  what the target's last successful deployment runs, or the data a destroy kept (destroy)
   outputs/<stack>/<env>/<target>.json   blueprint outputs (`tofu output -json`), no secret values

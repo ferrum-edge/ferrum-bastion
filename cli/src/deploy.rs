@@ -95,6 +95,9 @@ pub fn execute(
     opts: &RunOptions,
 ) -> (RunRecord, Exit) {
     let mut run = run;
+    // Running until this call finalizes it (a resumed run carries its earlier outcome).
+    run.status = crate::state::RUN_STARTED.into();
+    run.finished_at = None;
     for s in steps {
         match run.step_mut(&s.id) {
             Some(r) if r.status == StepStatus::Succeeded => {}

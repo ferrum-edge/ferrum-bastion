@@ -298,9 +298,11 @@ conditions:
   (`run ... selected the targets [...]`; BST-5012, exit 2). A resumed run records its steps
   under its own command and targets, which promotion evidence relies on;
 - it must not have succeeded already (`run ... already succeeded`) and no other run of the
-  environment may have followed it (`run ... was followed by <command> run ...`; BST-5012,
-  exit 2): its succeeded steps may have been undone or changed since, and resuming would record
-  them as a new success. Start a new run.
+  environment may have followed it (`run ... was followed by <command> run ...`, also for a run
+  that was cut off after journaling its start, or `run ... was cut off after run ... and left the
+  deployment lock`; BST-5012, exit 2): its succeeded steps may have been undone or changed since,
+  and resuming would record them as a new success. Start a new run. A run refused at its
+  infrastructure plan gate (BST-5104, BST-5105) has not finished and can be resumed.
 
 ### Exit 4: some targets succeeded, some failed
 
@@ -599,7 +601,7 @@ back to `true` (the default) and destroy again.
 |---|---|---|
 | BST-5101 | deploying needs confirmation | pass `--confirm <env>`, or type the environment name at the prompt |
 | BST-5102 | outside the maintenance window | wait for the window, or pass `--ignore-maintenance-window` |
-| BST-5103 | promotion: the latest run that changed a target of the source environment is not a deployment of this lock that deployed and verified it: none recorded, another lock, a run that does not record the target's own deployment and verify steps as succeeded, or a later `provision` or `destroy` (the message names each target) | deploy (or, for a VM fleet whose blueprint installs Edge, `apply`) the same lock to every target of the `promotesFrom` environment first, from the same state directory |
+| BST-5103 | promotion: the latest run that changed a target of the source environment is not a deployment of this lock that deployed and verified it: none recorded, another lock, a run that does not record the target's own deployment and verify steps as succeeded, a later `provision` or `destroy`, or a run that started on the target and never recorded its end (killed or cut off; the message names each target) | deploy (or, for a VM fleet whose blueprint installs Edge, `apply`) the same lock to every target of the `promotesFrom` environment first, from the same state directory |
 | BST-4003 | `--update-lock` | run `ferrum-bastion lock` and commit the change |
 | BST-5104 | infrastructure apply needs confirmation (outside protected environments, after the plan; a protected environment asks before the plan, BST-5101) | review the plan, then pass `--yes` (or `--confirm <env>`) |
 | BST-5105 | the saved infrastructure plan destroys or replaces resources | review the plan, then confirm interactively or pass `--allow-destroy` (current source) |

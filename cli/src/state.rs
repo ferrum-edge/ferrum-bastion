@@ -600,6 +600,44 @@ pub enum PromotionGap {
     /// The latest run that changed the target (run id and command given) was a `provision` or
     /// `destroy`: what the target runs now was not deployed and verified as a whole.
     Superseded(String, String, String),
+    /// The latest run that may have changed the target (run id and command given) started and
+    /// never recorded its end (it was killed or cut off): what it changed is unknown.
+    Unfinished(String, String, String),
+}
+
+/// The status of the history entry a run appends when it starts changing anything, before its
+/// final entry.
+pub const RUN_STARTED: &str = "running";
+
+/// Whether a history entry is the start entry of a run ([`RUN_STARTED`]).
+fn is_start(entry: &Value) -> bool {
+    entry.get("status").and_then(Value::as_str) == Some(RUN_STARTED)
+}
+
+/// The history without the start entries of runs that recorded an end after them: what remains
+/// of a run is its final entry or, for a run cut off before it finished, its start entry, which
+/// stands for whatever that run may have changed. A resumed run that is cut off again keeps its
+/// latest start entry.
+pub fn without_finished_starts(history: Vec<Value>) -> Vec<Value> {
+    let mut ended: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut out: Vec<Value> = Vec::with_capacity(history.len());
+    for e in history.into_iter().rev() {
+        let id = e
+            .get("runId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if is_start(&e) {
+            if ended.contains(&id) {
+                continue;
+            }
+        } else {
+            ended.insert(id);
+        }
+        out.push(e);
+    }
+    out.reverse();
+    out
 }
 
 /// One target of a promotion source environment.
@@ -613,12 +651,13 @@ pub struct PromotionSource {
 
 /// Promotion evidence (`promotesFrom`): for every target of the source environment, the latest
 /// run that changed it (a `deploy`, `apply`, `provision` or `destroy` that covered it with a
-/// step other than `verify`, whatever its outcome) must be a `deploy` or `apply` that used
-/// `digest` and records that the target's own deployment steps and its `<target>/verify` step
-/// succeeded in that run. A later destroy or provision, or a later attempt that failed, takes the
-/// evidence away until the target is deployed and verified again. A run limited with `--target`
-/// covers only the targets it ran. Returns the targets that lack evidence; empty means the
-/// promotion may proceed.
+/// step other than `verify`, whatever its outcome, or one that started and never recorded its
+/// end) must be a `deploy` or `apply` that used `digest` and records that the target's own
+/// deployment steps and its `<target>/verify` step succeeded in that run. A later destroy or
+/// provision, a later attempt that failed, or one cut off before it finished takes the evidence
+/// away until the target is deployed and verified again. A run limited with `--target` covers
+/// only the targets it ran. Returns the targets that lack evidence; empty means the promotion
+/// may proceed.
 pub fn promotion_gaps(
     state: &StateDir,
     stack: &str,
@@ -626,7 +665,7 @@ pub fn promotion_gaps(
     targets: &[PromotionSource],
     digest: &str,
 ) -> Result<Vec<PromotionGap>> {
-    let history = read_history(state, stack, env)?;
+    let history = without_finished_starts(read_history(state, stack, env)?);
     let mut gaps = Vec::new();
     for t in targets {
         let target = &t.name;
@@ -640,6 +679,14 @@ pub fn promotion_gaps(
             .unwrap_or("?")
             .to_string();
         let command = latest.get("command").and_then(Value::as_str).unwrap_or("?");
+        if is_start(latest) {
+            gaps.push(PromotionGap::Unfinished(
+                target.clone(),
+                run,
+                command.to_string(),
+            ));
+            continue;
+        }
         if !matches!(command, "deploy" | "apply") {
             gaps.push(PromotionGap::Superseded(
                 target.clone(),
@@ -702,7 +749,8 @@ fn target_steps<'a>(entry: &'a Value, target: &str) -> Option<Vec<(&'a str, bool
 /// Whether a history entry is a run that changed (or may have changed) `target`: a `destroy`
 /// that covered it, or a `deploy`, `apply` or `provision` that covered it with any step other
 /// than `verify` (a `deploy` of a fleet whose blueprint installs the application only verifies
-/// it). An entry without a step list counts as a change.
+/// it), or the start entry of a run that never recorded its end. An entry without a step list
+/// counts as a change.
 fn changed_target(entry: &Value, target: &str) -> bool {
     let covered = entry
         .get("targets")
@@ -713,8 +761,11 @@ fn changed_target(entry: &Value, target: &str) -> bool {
     }
     match entry.get("command").and_then(Value::as_str) {
         Some("destroy") => true,
-        Some("deploy") | Some("apply") | Some("provision") => target_steps(entry, target)
-            .is_none_or(|steps| steps.iter().any(|(id, _)| *id != "verify")),
+        Some("deploy") | Some("apply") | Some("provision") => {
+            is_start(entry)
+                || target_steps(entry, target)
+                    .is_none_or(|steps| steps.iter().any(|(id, _)| *id != "verify"))
+        }
         _ => false,
     }
 }
@@ -1169,6 +1220,65 @@ mod tests {
         // A deploy only verifies such a fleet: it changes nothing, so r2 remains the evidence.
         record("r3", "deploy", &["f/verify"]);
         assert!(gaps(true).is_empty());
+    }
+
+    #[test]
+    fn a_run_that_never_ended_stands_for_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let entry = |id: &str, command: &str, status: &str, steps: &[&str]| {
+            let mut run = RunRecord::new(id, command, "s", "staging", "sha256:x");
+            for st in steps {
+                run.steps.push(step(st, StepStatus::Succeeded));
+            }
+            run.status = status.into();
+            append_history(&state, "s", "staging", &history_entry(&run, &["a".into()])).unwrap();
+        };
+        let gaps =
+            || promotion_gaps(&state, "s", "staging", &sources(&["a"], false), "sha256:x").unwrap();
+        // A run's start entry is superseded by its final entry.
+        entry("r1", "deploy", RUN_STARTED, &[]);
+        entry("r1", "deploy", "succeeded", &["a/deploy", "a/verify"]);
+        assert!(gaps().is_empty());
+        let h = without_finished_starts(read_history(&state, "s", "staging").unwrap());
+        assert_eq!(h.len(), 1);
+        // A start without an end: the run may have changed the target.
+        entry("r2", "provision", RUN_STARTED, &[]);
+        assert_eq!(
+            gaps(),
+            vec![PromotionGap::Unfinished(
+                "a".into(),
+                "r2".into(),
+                "provision".into()
+            )]
+        );
+        // Even a verify-only deploy counts while it has not ended.
+        entry("r3", "deploy", "succeeded", &["a/deploy", "a/verify"]);
+        entry("r4", "deploy", RUN_STARTED, &["a/verify"]);
+        assert_eq!(
+            gaps(),
+            vec![PromotionGap::Unfinished(
+                "a".into(),
+                "r4".into(),
+                "deploy".into()
+            )]
+        );
+        // A resumed run that ended keeps only its final entry; cut off again, its latest start.
+        entry("r4", "deploy", "failed", &["a/verify"]);
+        entry("r4", "deploy", RUN_STARTED, &["a/verify"]);
+        let h = without_finished_starts(read_history(&state, "s", "staging").unwrap());
+        let r4: Vec<&str> = h
+            .iter()
+            .filter(|e| e["runId"] == "r4")
+            .map(|e| e["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(r4, ["failed", RUN_STARTED]);
+        // A later run that started but never ended is a later run for --resume too.
+        let r3 = RunRecord::new("r3", "deploy", "s", "staging", "sha256:x");
+        assert_eq!(
+            later_run(&state, &r3).unwrap(),
+            Some(("r4".into(), "deploy".into()))
+        );
     }
 
     #[test]

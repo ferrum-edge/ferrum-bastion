@@ -636,6 +636,9 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
                     state::PromotionGap::Superseded(t, run, command) => format!(
                         "target {t} was changed by {command} run {run} after its last deployment, and not deployed and verified since"
                     ),
+                    state::PromotionGap::Unfinished(t, run, command) => format!(
+                        "{command} run {run} started on target {t} and never recorded its end, so what the target runs is unknown"
+                    ),
                 })
                 .collect();
             return Err(BastionError::policy(
@@ -789,6 +792,18 @@ fn cmd_deploy(
     let selected: Vec<String> = s.selected(&p.eff).iter().map(|t| t.name.clone()).collect();
     let run = match &flags.resume {
         Some(id) => {
+            // A deployment lock left by another run means that run was cut off after this one:
+            // it may have changed what this run's succeeded steps did.
+            if let Some(h) = dl.recovered.as_ref().filter(|h| &h.run_id != id) {
+                return Err(BastionError::usage(
+                    "BST-5012",
+                    format!(
+                        "run {} ({}) was cut off after run {id} and left the deployment lock; the succeeded steps of {id} may no longer hold",
+                        h.run_id, h.command
+                    ),
+                )
+                .with_hint("start a new run"));
+            }
             let r = RunRecord::load(&p.state, id)?;
             if r.stack != stack || r.environment != env {
                 return Err(BastionError::usage(
@@ -939,6 +954,11 @@ fn cmd_deploy(
             };
             return finish(s, &p, run, exit, &tcs);
         }
+        // Planning is one phase of the run: until the rest has run, the run is not finished (a
+        // refused gate below or a crash leaves it resumable, never `succeeded`).
+        run.status = state::RUN_STARTED.into();
+        run.finished_at = None;
+        let _ = run.save(&p.state);
         // The plans this run just saved (a resumed run plans again; a target whose apply already
         // succeeded has nothing left to gate).
         let applied: Vec<String> = run
@@ -1034,12 +1054,27 @@ fn cmd_deploy(
         .filter(|st| !matches!(st.kind, StepKind::InfraInit | StepKind::InfraPlan))
         .filter(|st| mode != Mode::Provision || st.is_infra())
         .collect();
+    // Journal the start under the deployment lock before anything changes: a run cut off before
+    // its final entry then still counts as a change of its targets (promotion evidence, BST-5103)
+    // and as a later run (resume, BST-5012).
+    let mut started = run.clone();
+    started.status = state::RUN_STARTED.into();
+    started.finished_at = None;
+    let names: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
+    state::append_history(
+        &p.state,
+        &stack,
+        &env,
+        &state::history_entry(&started, &names),
+    )?;
     let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
-    // Still under the deployment lock: what this run left running, for a later destroy.
+    // Still under the deployment lock: what this run left running, for a later destroy, and
+    // its final history entry.
     let recorded = record_deployments(&exec, &p, &run, &tcs, mode, &clusters);
-    drop(dl);
     let (id, status) = (run.run_id.clone(), run.status.clone());
-    let report = finish(s, &p, run, exit, &tcs)?;
+    let report = finish(s, &p, run, exit, &tcs);
+    drop(dl);
+    let report = report?;
     if let Err(e) = recorded {
         (s.log)(&format!(
             "run {id} finished ({status}), but the record of what it deployed could not be written"
@@ -2095,6 +2130,10 @@ fn cmd_destroy(
     let mut ex = executor(s, &ctx, &resolver, false);
     // The destroy run holds the Kubernetes Lease under its own id (destroy never forces it).
     ex.run_id = run_id.clone();
+    let names: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
+    let mut run = RunRecord::new(&run_id, "destroy", &stack, &env, &p.lock.digest());
+    // Journaled before anything is removed (see cmd_deploy).
+    state::append_history(&p.state, &stack, &env, &state::history_entry(&run, &names))?;
     let (actions, infra) = destroy_targets(&ex, &tcs, delete_data, allow_protected);
     let failed = actions.iter().filter(|a| a["status"] == "failed").count();
     let ok = actions.len() - failed;
@@ -2105,7 +2144,6 @@ fn cmd_destroy(
     } else {
         Exit::Failure
     };
-    let mut run = RunRecord::new(&run_id, "destroy", &stack, &env, &p.lock.digest());
     run.status = if failed == 0 {
         "succeeded"
     } else if ok > 0 {
@@ -2131,7 +2169,6 @@ fn cmd_destroy(
             exit: None,
         })
         .collect();
-    let names: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
     state::append_history(&p.state, &stack, &env, &state::history_entry(&run, &names))?;
     // A target this destroy removed without a failure no longer runs what its deployed render
     // holds: the render goes, so a later destroy, status, drift or diff never takes it for a
@@ -2358,7 +2395,7 @@ fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
                 Some("deploy") | Some("apply") | Some("provision")
             ) && matches!(
                 e.get("status").and_then(Value::as_str),
-                Some("succeeded") | Some("partial")
+                Some("succeeded") | Some("partial") | Some(state::RUN_STARTED)
             )
         });
         let (remote, others): (Vec<&Target>, Vec<&Target>) = selected
@@ -3622,7 +3659,12 @@ fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
         if s.g().env.as_deref().is_some_and(|x| x != e.name) {
             continue;
         }
-        entries.extend(state::read_history(&st, loaded.name(), &e.name)?);
+        // One entry per run: its final entry, or the start entry of a run cut off before it.
+        entries.extend(state::without_finished_starts(state::read_history(
+            &st,
+            loaded.name(),
+            &e.name,
+        )?));
     }
     entries.sort_by(|a, b| {
         a.get("startedAt")

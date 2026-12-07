@@ -66,8 +66,9 @@ Also set:
   refused unless `--ignore-maintenance-window` is given (BST-5102);
 - `promotesFrom`: for every target of the source environment, the latest run that changed it must
   be a `deploy` or `apply` that used the same lock and deployed and verified that target in the
-  same run (BST-5103). A later `provision`, `destroy` or failed deployment of the target takes the
-  evidence away until it is deployed and verified again; a run that only verified a target (a
+  same run (BST-5103). A later `provision`, `destroy` or failed deployment of the target, or one
+  cut off before it recorded its end (every run journals its start), takes the evidence away
+  until it is deployed and verified again; a run that only verified a target (a
   `deploy` of a VM fleet whose blueprint installs Edge) changes nothing. For such a fleet the
   infrastructure apply is the deployment, so its evidence is an `apply`. A run limited with
   `--target` counts only for the targets it ran. That record lives in the state directory, so run promotions from one state directory

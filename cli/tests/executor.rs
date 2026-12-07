@@ -2473,6 +2473,82 @@ fn a_run_followed_by_another_run_is_not_resumed() {
 }
 
 #[test]
+fn a_run_is_not_resumed_after_another_run_was_cut_off() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        2,
+        "fatal: gw-1 unhealthy",
+    );
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_ne!(code, 0, "{out}{err}");
+    let hint = out
+        .lines()
+        .find(|l| l.starts_with("resume with: "))
+        .unwrap_or_else(|| panic!("{out}{err}"));
+    let run_id = hint.rsplit(' ').next().unwrap().to_string();
+    // A later run killed before it released the deployment lock or recorded anything.
+    let lock = f.state().join("locks/edge-gw/staging.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let holder = ferrum_bastion::state::holder("20261207T090000Z-cutoff", "destroy");
+    std::fs::write(&lock, serde_json::to_string(&holder).unwrap()).unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "deploy", "--env", "staging", "--target", "dc1", "--resume", &run_id,
+        ],
+    );
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5012"), "{doc:#}");
+    assert!(text.contains("was cut off after run"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+}
+
+#[test]
+fn a_cut_off_run_takes_promotion_evidence_away() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let production = ["deploy", "--env", "production", "--confirm", "production"];
+    let (code, doc) = f.json(&FakeRunner::new(), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    // Every run journals its start (one entry per run in `history`).
+    let history = std::fs::read_to_string(f.state().join("history/edge-gw/staging.jsonl")).unwrap();
+    assert_eq!(history.lines().count(), 2, "{history}");
+    assert!(
+        history
+            .lines()
+            .next()
+            .unwrap()
+            .contains(r#""status":"running""#),
+        "{history}"
+    );
+    let (code, doc) = f.json(&FakeRunner::new(), &["history", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["entries"].as_array().unwrap().len(), 1, "{doc:#}");
+    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    assert_eq!(code, 0, "{doc:#}");
+    // A destroy of dc1 that was killed after its start entry (and before its end).
+    let cut = json!({"apiVersion": "bastion.ferrum-edge.io/v1alpha1", "kind": "HistoryEntry",
+        "runId": "20261207T090000Z-cutoff", "command": "destroy", "stack": "edge-gw",
+        "environment": "staging", "lockDigest": "sha256:x", "startedAt": "2026-12-07T09:00:00Z",
+        "status": "running", "targets": ["dc1"], "steps": []});
+    let mut history = history;
+    history.push_str(&format!("{cut}\n"));
+    std::fs::write(f.state().join("history/edge-gw/staging.jsonl"), history).unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &production);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5103"), "{doc:#}");
+    assert!(text.contains("never recorded its end"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+}
+
+#[test]
 fn vm_deploy_passes_secrets_through_the_environment_only() {
     let f = Fixture::new("vm-gateway");
     // Point the secret refs at files instead of the operator's environment.
@@ -3490,6 +3566,55 @@ fn protected_infrastructure_gates_experimental_components_and_destroying_plans()
     // Nothing destroyed: the environment confirmation is enough.
     let fake = fleet_fake("Plan: 0 to add, 1 to change, 0 to destroy.\n");
     let (code, doc) = f.json(&fake, &with(&["--allow-experimental"]));
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+}
+
+#[test]
+fn a_provision_refused_at_its_plan_gate_stays_resumable() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      protected: true\n",
+    );
+    edit_stack(
+        &f,
+        "  environments:\n",
+        "  secrets:\n    edgeAdminJwt: {env: SHOP_ADMIN_JWT}\n    edgeBasicAuthHmac: {env: SHOP_BASIC_AUTH_HMAC}\n    edgeMetricsBearer: {env: SHOP_METRICS_BEARER}\n  environments:\n",
+    );
+    f.lock();
+    let base = [
+        "provision",
+        "--env",
+        "staging",
+        "--confirm",
+        "staging",
+        "--allow-experimental",
+    ];
+    // The plan destroys: refused after planning, before anything is applied.
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &base);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5105"), "{doc:#}");
+    assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+    // The run is not finished: planning was only its first phase.
+    let runs: Vec<_> = std::fs::read_dir(f.state().join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run: Value = serde_json::from_str(&std::fs::read_to_string(&runs[0]).unwrap()).unwrap();
+    assert_eq!(run["status"], "running", "{run:#}");
+    let run_id = run["runId"].as_str().unwrap().to_string();
+    // So it can be resumed, here with the plan approved.
+    let resume: Vec<&str> = base
+        .iter()
+        .copied()
+        .chain(["--resume", run_id.as_str(), "--allow-destroy"])
+        .collect();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 1 to destroy.\n");
+    let (code, doc) = f.json(&fake, &resume);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
 }
