@@ -391,6 +391,10 @@ a project started by hand, uses the same name (an explicit `compose.projectName`
 project is, remove it yourself (`docker compose --project-name <project> down`). Deploy refuses
 with exit 5; destroy removes nothing for that target and reports it `failed`.
 
+`COMPOSE_FILE`, `COMPOSE_PROFILES` and other `COMPOSE_*` variables exported in your shell or CI
+job do not reach `docker compose` when Bastion runs it: the rendered `bastion.env` alone selects
+the Compose files and profiles, so that the check above and Compose read the same model.
+
 ## Destroy
 
 ### `<target> has managed infrastructure: ... destroy needs --delete-data` (BST-5203, exit 5)

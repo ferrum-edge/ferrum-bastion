@@ -68,6 +68,10 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
 - **compose**: writes the 0600 env files in `<state>/secrets/<stack>/<env>/`, then
   `docker compose --project-name <stack>_<env> --project-directory <dir> --env-file <dir>/bastion.env up -d --wait --remove-orphans --wait-timeout <timeout>`;
   verify reads `compose ps` health. HTTP/3 selects `COMPOSE_FILE=compose.yaml:compose.http3.yaml`.
+  Only `bastion.env` configures Compose: no `COMPOSE_*` variable of Bastion's own environment
+  (`COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PATH_SEPARATOR`, ...) reaches `docker compose`,
+  because Compose ranks them above the env file and would load another model than the one the
+  ownership check read (see Safety rules).
 - **kubernetes**: every `kubectl`/`helm` call names `--context`/`--kube-context`. First a
   read-only ownership preflight (step `preflight`): the namespace (when Bastion creates it), every
   Helm release of the target, every Secret Bastion manages, the Edge resources ConfigMap, and the
@@ -262,7 +266,10 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`),
   `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
   fails or cannot be parsed (BST-6013). Deploy runs the same check right before
-  `docker compose up` (refused with BST-5307, exit 5).
+  `docker compose up` (refused with BST-5307, exit 5). The check reads the Compose files that
+  `COMPOSE_FILE` in `bastion.env` names, and Compose loads the same ones: Bastion passes no
+  `COMPOSE_*` variable of its own environment to the tools it runs (an exported `COMPOSE_FILE`
+  would take precedence over the env file and select files the check never read).
 - Managed infrastructure (`infrastructure.ownership: managed`) is not gated per database:
   `tofu plan -destroy` and `apply` remove the target's whole blueprint, including any database,
   disks and load balancer, and there is no variant that keeps data. So when a selected target has

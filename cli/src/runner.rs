@@ -214,13 +214,16 @@ const ENV_ALLOW: &[&str] = &[
 ];
 
 /// Parent environment prefixes passed to child processes (tool and cloud credentials the
-/// native tools read themselves; Bastion never reads or logs them).
+/// native tools read themselves; Bastion never reads or logs them). `COMPOSE_` is deliberately
+/// not one of them: Compose settings in the caller's environment (`COMPOSE_FILE`,
+/// `COMPOSE_PROFILES`, `COMPOSE_PATH_SEPARATOR`, ...) take precedence over the rendered
+/// `bastion.env`, so Compose would load another model than the one the ownership preflight
+/// read (BST-5307). Only `bastion.env` (`--env-file`) configures Compose.
 const ENV_ALLOW_PREFIX: &[&str] = &[
     "LC_",
     "XDG_",
     "DOCKER_",
     "BUILDX_",
-    "COMPOSE_",
     "HELM_",
     "AWS_",
     "AZURE_",
@@ -236,7 +239,12 @@ const ENV_ALLOW_PREFIX: &[&str] = &[
 
 /// The allow-listed subset of the current process environment.
 pub fn inherited_env() -> BTreeMap<String, String> {
-    std::env::vars()
+    allowed_env(std::env::vars())
+}
+
+/// The allow-listed subset ([`ENV_ALLOW`], [`ENV_ALLOW_PREFIX`]) of `vars`.
+fn allowed_env(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    vars.into_iter()
         .filter(|(k, _)| {
             !k.starts_with("BASTION_SECRET_")
                 && (ENV_ALLOW.contains(&k.as_str())
@@ -866,6 +874,31 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(out.stdout.trim(), "0");
+    }
+
+    /// Compose settings of the caller never reach a child: `docker compose` must load the model
+    /// of the rendered `bastion.env`, the one the ownership preflight read. Tool settings and
+    /// credentials of other prefixes still do; Bastion's secret variables never do.
+    #[test]
+    fn compose_settings_of_the_caller_never_reach_children() {
+        let vars = [
+            ("COMPOSE_FILE", "/opt/other/compose.yaml"),
+            ("COMPOSE_PROFILES", "other"),
+            ("COMPOSE_PROJECT_NAME", "other"),
+            ("COMPOSE_PATH_SEPARATOR", ";"),
+            ("COMPOSE_ENV_FILES", "/opt/other/other.env"),
+            ("DOCKER_HOST", "unix:///run/docker.sock"),
+            ("AWS_PROFILE", "ops"),
+            ("PATH", "/usr/bin:/bin"),
+            ("BASTION_SECRET_DB", "x"),
+            ("UNRELATED", "y"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = allowed_env(vars);
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["AWS_PROFILE", "DOCKER_HOST", "PATH"]
+        );
     }
 
     #[cfg(unix)]
