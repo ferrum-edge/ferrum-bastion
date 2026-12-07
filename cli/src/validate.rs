@@ -636,6 +636,23 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                                 .hint("add the host to ferrum_cp or ferrum_dp, or set the target role to control-plane/data-plane"),
                             );
                         }
+                        // The groups Bastion passes to Ansible: a host in both runs only the
+                        // control-plane play of site.yml, with the mode of whichever group's vars
+                        // Ansible merges last, so it is refused rather than deployed as one of them.
+                        let resolved = crate::render::vm::host_groups(eff, t, &h.groups);
+                        if resolved.iter().any(|g| g == "ferrum_cp")
+                            && resolved.iter().any(|g| g == "ferrum_dp")
+                        {
+                            push(
+                                Diagnostic::error(
+                                    "BST-3065",
+                                    Category::Validation,
+                                    format!("host '{}' is in both ferrum_cp and ferrum_dp: a host runs a control plane or a data plane, not both", h.name),
+                                )
+                                .target(&t.name)
+                                .hint("keep the host in one of ferrum_cp or ferrum_dp; a target role of control-plane or data-plane adds the host to that group"),
+                            );
+                        }
                     }
                 }
             }

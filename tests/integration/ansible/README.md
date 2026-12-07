@@ -2,7 +2,7 @@
 
 ```bash
 tests/integration/ansible/run.sh                # static checks + real converge (Docker, network)
-tests/integration/ansible/run.sh --static-only  # static checks and the existing-install check (no Docker target)
+tests/integration/ansible/run.sh --static-only  # static checks and the existing-install and remove checks (no Docker target)
 ```
 
 Needs Docker, Python 3, ansible-core 2.17+, ansible-lint, yamllint and the `community.docker`
@@ -25,7 +25,14 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    or the Edge binary is refused with a message naming it and `bastion_adopt_host`; so is a
    `ferrum-*` unit that runs or is installed (stopped and enabled, or disabled), while a unit
    systemd reports as not-found passes; `-e bastion_adopt_host=true` passes; data marked as kept by
-   this stack passes, and data marked for another stack is refused.
+   this stack passes, and data marked for another stack is refused. `remove-check.yml` runs the
+   removal check of `remove.yml` (`ferrum_host`'s `verify_remove.yml`) the same way: a host recorded
+   for this stack may delete every data directory, one recorded for another stack is refused; on a
+   host without a record, removal goes on only when every data directory there carries this
+   stack's kept-data marker (one or both directories), and is refused for an unmarked directory
+   beside a marked one, another stack's marker, a marker not written by Bastion, unmarked data, and
+   kept data beside the Edge binary or a `ferrum-*` unit; without `bastion_remove_data`, or with
+   nothing left, there is nothing to do.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,
@@ -49,6 +56,11 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    `.bastion-kept.json` for this stack. A standalone `/etc/ferrum/ferrum-edge.env` is then written:
    `site.yml` refuses the host without a record (`changed=0`, no record written). Without it,
    `site.yml` takes the kept data back (marker removed, host recorded), and `remove.yml` runs again.
+   Then the kept data is deleted by a later `remove.yml -e bastion_remove_data=true` (the CLI's
+   `destroy --delete-data` after a destroy that kept data) although the record is gone: with the
+   marker rewritten to another stack it is refused before any removal play and the data stays;
+   without `bastion_remove_data` a run changes nothing; with it `/var/lib/ferrum` and the `ferrum`
+   user are gone, and a repeated run changes nothing.
 9. `vm/cloud-init/ferrum-edge.yaml`: `cloud-init schema` (Ubuntu 24.04 cloud-init, unprivileged
    container), then its `packages`, `write_files` and `runcmd` applied by `cloud-init-apply.yml`: download and
    sha256 check, unit active, `/health` 200.
@@ -58,22 +70,22 @@ Every playbook log is checked for the exported secret values (the run fails if o
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
-2026-12-07T01:52:04Z, PASS, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1, ansible-lint 26.11.1):
+2026-12-07T07:36:59Z, PASS, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1, ansible-lint 26.11.1):
 
 - `ferrum_host` and `ferrum_edge` (binary method, file mode) on Ubuntu 24.04 arm64: converge,
   idempotency, verify, drift detection, validated resources swap with SIGHUP reload, upgrade
   no-op with health gate, confirmed removal.
 - Host ownership: a host whose `/etc/ferrum/bastion.json` names another stack is refused by
   `site.yml` (record kept, nothing changed) and by `remove.yml`; `-e bastion_adopt_host=true` takes
-  it over and rewrites the record.
+  it over and rewrites the record. A host without a record that holds an unrecorded install is
+  refused by `site.yml` (`changed=0`, no record written); data kept by this stack's removal is
+  taken back by `site.yml` and deleted by a later `remove.yml -e bastion_remove_data=true` through
+  its marker, and another stack's marker is refused (step 8; the controller scenarios of step 1).
 - Secret handling: values only from `BASTION_SECRET_*`, written 0640 root:ferrum, absent from output.
 - The standalone cloud-init user data installs and starts Edge (applied by a harness, see below).
 
 Not proven (lint, argument specs and syntax-check only):
 
-- Added after the last recorded run, not yet run in the container: the refusal of a host without a
-  record that holds an unrecorded install, and the take-back of this stack's kept data (step 8).
-  The controller-only existing-install scenarios of step 1 have run and pass.
 - `ferrum_edge` container method, `ferrum_container_runtime`, `ferrum_foundry`, `ferrum_nexus`
   (Docker-in-Docker inside the systemd container was not attempted).
 - Edge database, cp and dp modes; `ferrum_edge_secret_refs` (native references); x86_64; Debian,

@@ -39,8 +39,17 @@ overridden. `name_prefix` is limited to 24 characters, because the service accou
 | A VPC only | `existing_network_self_link` | Adds a subnetwork (Private Google Access, flow logs) and Cloud NAT for it |
 | A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret. The Compute Engine (`-compute@developer.gserviceaccount.com`) and App Engine (`@appspot.gserviceaccount.com`) default service accounts are refused: they may hold the project Editor role |
 | Secrets in another project | `edge_secrets = { X = { secret = "...", project = "..." } }` | Binds the accessor role in that project, on that secret only |
-| A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`) | Adds one A record |
+| A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`), `dns_record_replaces_existing = true` | Manages one A record set, replacing one of that name (see below) |
 | Nothing | (defaults) | Creates a custom-mode VPC, a /24 subnetwork and Cloud NAT |
+
+The DNS record is authoritative. The zone is only referenced, but the A record set named
+`dns_record_name` is managed as a whole by `google_dns_record_set`: Bastion does not check the
+zone first, an A record set of that name that already exists (another service's, or one created
+by hand) is replaced on apply, and destroy deletes the record set. So `dns_managed_zone` is
+refused unless `dns_record_replaces_existing = true` says the name is free or this stack may
+take it over. When the name serves something else, leave `dns_managed_zone` unset and point a
+record at the `gateway_endpoints` address yourself. (Route 53 and Azure DNS records of the AWS
+and Azure blueprints fail on an existing record instead.)
 
 Adopt instead of reference:
 
@@ -181,6 +190,7 @@ and updates replace instances.
 | `dns_managed_zone` | `string` | `null` | Existing Cloud DNS managed zone name for an A record (null = no record). |
 | `dns_project_id` | `string` | `null` | Project of the managed zone (null = project_id). |
 | `dns_record_name` | `string` | `null` | Fully qualified record name with trailing dot. |
+| `dns_record_replaces_existing` | `bool` | `false` | Required true with dns_managed_zone: acknowledges that an existing A record set named dns_record_name in the zone is replaced on apply and deleted on destroy (google_dns_record_set is authoritative; Bastion does not check the zone first). |
 
 | Output | Description |
 |---|---|

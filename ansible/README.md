@@ -141,7 +141,15 @@ A secret that is unset on a later run is removed from the secrets file (the file
   Hosts whose `/etc/ferrum/bastion.json` does not record this stack and environment as `managed`
   are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless
   `-e bastion_remove_data=true`; kept data directories get a `.bastion-kept.json` marker so that
-  this stack and environment can take them back (see Ownership). Set `bastion_environment_protected: true` to also require
+  this stack and environment can take them back (see Ownership), and the removal deletes the
+  record. A later `remove.yml -e bastion_remove_data=true` (the CLI's `destroy --delete-data`
+  after a `destroy` that kept data) deletes that data from a host without a record only when every
+  data directory there carries this stack and environment's marker and nothing else of a Ferrum
+  installation is on the host (the same check `site.yml` makes before it records a host); any
+  other host without a record is refused before anything changes. Each data directory is deleted
+  only when the record or its marker established it as this stack's. Without
+  `bastion_remove_data=true`, or on a host where nothing of the stack is left, such a run changes
+  nothing. Set `bastion_environment_protected: true` to also require
   `-e bastion_remove_protected=true`. Kernel settings stay in effect until reboot; images and the
   container runtime are kept.
 - **Drift.** `ansible-playbook playbooks/drift.yml --check --diff` (same `BASTION_SECRET_*` as

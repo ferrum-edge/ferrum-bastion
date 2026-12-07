@@ -47,5 +47,8 @@ target_size        = 2
 distribution_zones = ["europe-west1-b", "europe-west1-c", "europe-west1-d"]
 
 # --- DNS (optional, existing Cloud DNS zone) ---
-# dns_managed_zone = "shop-example-com"
-# dns_record_name  = "api.shop.example.com."
+# The A record set named dns_record_name is authoritative: one that already exists is replaced on
+# apply and deleted on destroy. Set dns_record_replaces_existing only for a name nothing else serves.
+# dns_managed_zone             = "shop-example-com"
+# dns_record_name              = "api.shop.example.com."
+# dns_record_replaces_existing = true

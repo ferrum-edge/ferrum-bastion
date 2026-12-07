@@ -657,6 +657,75 @@ fn a_role_all_vm_target_runs_what_its_hosts_groups_say() {
     assert!(has(&codes(json!([cp_file, all_dp])), "BST-3072"));
 }
 
+#[test]
+fn a_vm_host_runs_a_control_plane_or_a_data_plane_not_both() {
+    let codes = |targets: Value| {
+        let mut p = cpdp(false, "disabled");
+        p["spec"]["profile"] = json!("distributed");
+        p["spec"]["environments"][0]["targets"] = targets;
+        errors(p)
+    };
+    let vm = |name: &str, role: &str, address: &str, groups: Value| {
+        json!({"name": name, "type": "vm", "role": role, "vm": {"hosts": [
+            {"name": format!("{name}1"), "address": address, "groups": groups}
+        ]}})
+    };
+    let cp = vm("cp", "control-plane", "10.0.0.1", json!([]));
+    let dp = vm("dp", "data-plane", "10.0.1.1", json!([]));
+    assert!(!has(&codes(json!([cp.clone(), dp.clone()])), "BST-3065"));
+    // In both groups by its own groups: site.yml runs only the control-plane play there, so the
+    // target runs no data plane either.
+    let both = vm(
+        "fleet",
+        "all",
+        "10.0.1.1",
+        json!(["ferrum_cp", "ferrum_dp"]),
+    );
+    let e = codes(json!([cp.clone(), both]));
+    assert!(has(&e, "BST-3065") && has(&e, "BST-3070"), "{e:?}");
+    // In both through the target's role, which adds its own group to the host's.
+    let dp_in_cp = vm("dp", "data-plane", "10.0.1.1", json!(["ferrum_cp"]));
+    assert!(has(&codes(json!([cp, dp_in_cp])), "BST-3065"));
+    let cp_in_dp = vm("cp", "control-plane", "10.0.0.1", json!(["ferrum_dp"]));
+    assert!(has(&codes(json!([cp_in_dp, dp])), "BST-3065"));
+}
+
+#[test]
+fn vm_roles_and_cp_urls_follow_the_hosts_resolved_groups() {
+    let mut p = cpdp(false, "disabled");
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "fleet", "type": "vm", "vm": {"hosts": [
+            {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+            {"name": "both", "address": "10.0.0.2", "groups": ["ferrum_cp", "ferrum_dp"]}
+        ]}},
+        {"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [
+            {"name": "dp1", "address": "10.0.1.1"},
+            {"name": "dp2", "address": "10.0.1.2", "groups": ["ferrum_cp"]}
+        ]}}
+    ]);
+    let f = fixture(p);
+    let eff = crate::load::effective(&f.loaded, &Catalog::load().unwrap(), "prod").unwrap();
+    let roles: Vec<(bool, bool)> = eff
+        .env
+        .targets
+        .iter()
+        .map(|t| crate::render::vm::edge_roles(&eff, t))
+        .collect();
+    // A host in ferrum_cp runs a control plane only, whatever else it is in (as site.yml plays
+    // it; validation refuses such a host, BST-3065): `fleet` runs no data plane, and the role
+    // data-plane target `dp` runs a control plane on dp2.
+    assert_eq!(roles, [(true, false), (true, true)]);
+    // CP URLs come from every host Ansible runs a control plane on, not from the declared role.
+    assert_eq!(
+        crate::render::vm::cp_grpc_urls(&eff),
+        [
+            "http://10.0.0.1:50051",
+            "http://10.0.0.2:50051",
+            "http://10.0.1.2:50051"
+        ]
+    );
+}
+
 /// cp-dp on one Kubernetes target (role all) with the given grpcTls source.
 fn k8s_cpdp(grpc: Value) -> Value {
     let mut p = cpdp(false, "generated");

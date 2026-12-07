@@ -76,6 +76,11 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
 - Blueprints are brownfield first: pass the IDs of networks, databases and DNS zones you already
   have and they are looked up, not created or modified. Everything a blueprint creates is tagged
   `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.
+- DNS records in an existing zone: the AWS (Route 53, `allow_overwrite` not set) and Azure DNS
+  records fail to create when a record of that name already exists (import it to adopt it). The
+  GCP record (`google_dns_record_set`) is authoritative and would replace an existing A record set
+  of that name, and destroy deletes it, so `gcp-mig-fleet` refuses `dns_managed_zone` unless
+  `dns_record_replaces_existing = true` acknowledges that.
 - Bastion never creates the state backend; `backend.tf` only points at the one you declare.
   `backend.config` takes only the documented non-secret parameters of the backend type (for
   example `bucket`, `key`, `region`, `encrypt`, `use_lockfile`, `profile`, `role_arn` for s3;
@@ -136,7 +141,10 @@ What happens per target:
 - `deploy` runs `ansible-playbook -i inventory.yml playbooks/site.yml`; `verify` runs
   `playbooks/verify.yml`.
 - `destroy --env <env> --confirm <env>` runs `playbooks/remove.yml`, which acts only on hosts whose
-  `/etc/ferrum/bastion.json` records this stack and environment as `managed`.
+  `/etc/ferrum/bastion.json` records this stack and environment as `managed`. It keeps the data
+  directories, marked as this stack's; a later `destroy --delete-data` deletes them through those
+  markers once the record is gone, and refuses a host whose data is unmarked or another stack's,
+  or that holds a Ferrum installation Bastion did not record.
 - `drift` reports VM hosts as `not-checked`, and `status` lists the hosts without querying them.
   The bundle's own `playbooks/drift.yml --check --diff` is the manual drift check.
 - Protected environments refuse `generate` secrets on VM targets (BST-3031): use `env`, `file`,

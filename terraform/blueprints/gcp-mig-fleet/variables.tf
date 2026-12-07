@@ -253,3 +253,14 @@ variable "dns_record_name" {
   type        = string
   default     = null
 }
+
+variable "dns_record_replaces_existing" {
+  description = "Required true with dns_managed_zone: acknowledges that an existing A record set named dns_record_name in the zone is replaced on apply and deleted on destroy (google_dns_record_set is authoritative; Bastion does not check the zone first)."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = var.dns_managed_zone == null || var.dns_record_replaces_existing
+    error_message = "dns_managed_zone is set: set dns_record_replaces_existing = true to acknowledge that an existing A record set named dns_record_name in that zone is replaced on apply and deleted on destroy. Use a name nothing else serves, or leave dns_managed_zone unset and manage the record outside Bastion."
+  }
+}

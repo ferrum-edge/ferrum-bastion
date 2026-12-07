@@ -1,0 +1,27 @@
+# Ownership check of playbooks/remove.yml (read-only). A host with an ownership record
+# (bastion.json) is removed only when the record names this stack and environment (verify.yml,
+# the same check as upgrade.yml), and every data directory may then go with
+# bastion_remove_data=true. A removal that kept data (bastion_remove_data=false) deleted the record
+# and marked each kept data directory with ferrum_host_kept_marker: on a host without a record,
+# verify_kept.yml lets removal go on only through those markers. Sets ferrum_host_remove_runs
+# (whether the removal plays act on the host) and ferrum_host_removable_data_dirs (the data
+# directories the product roles may delete).
+- name: Look for the ownership record
+  ansible.builtin.stat:
+    path: "{{ ferrum_host_config_dir }}/bastion.json"
+    get_checksum: false
+  register: ferrum_host_remove_record_stat
+
+- name: Require the ownership record of this stack and environment
+  ansible.builtin.include_tasks: verify.yml
+  when: ferrum_host_remove_record_stat.stat.exists
+
+- name: Allow the removal of a host recorded for this stack and environment
+  ansible.builtin.set_fact:
+    ferrum_host_remove_runs: true
+    ferrum_host_removable_data_dirs: "{{ ferrum_host_data_dirs | map('regex_replace', '/+$', '') | list }}"
+  when: ferrum_host_remove_record_stat.stat.exists
+
+- name: Check a host without an ownership record
+  ansible.builtin.include_tasks: verify_kept.yml
+  when: not ferrum_host_remove_record_stat.stat.exists

@@ -72,4 +72,6 @@ module "dns" {
   managed_zone = var.dns_managed_zone
   record_name  = var.dns_record_name == null ? "" : var.dns_record_name
   addresses    = [module.fleet.load_balancer_address]
+
+  replaces_existing = var.dns_record_replaces_existing
 }

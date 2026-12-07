@@ -20,8 +20,12 @@
   changed_when: false
 
 # The SQLite database and uploads; Nexus encrypted settings are unreadable without NEXUS_SECRET_KEY.
+# Only a directory playbooks/remove.yml established as this stack's (ferrum_host's
+# verify_remove.yml: the host's ownership record, or the data's kept-data marker).
 - name: Remove the data directory (bastion_remove_data=true only)
   ansible.builtin.file:
     path: "{{ ferrum_nexus_data_dir }}"
     state: absent
-  when: bastion_remove_data | default(false) | bool
+  when:
+    - bastion_remove_data | default(false) | bool
+    - ferrum_nexus_data_dir | regex_replace('/+$', '') in ferrum_host_removable_data_dirs | default([])

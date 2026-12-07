@@ -4,7 +4,8 @@
 #
 #   tests/integration/ansible/run.sh                # static checks + converge
 #   tests/integration/ansible/run.sh --static-only  # yamllint, ansible-lint, syntax-check and
-#                                                    # the controller-only existing-install check
+#                                                    # the controller-only existing-install and
+#                                                    # remove checks
 #
 # Needs: docker, python3, ansible-core >= 2.17, ansible-lint, yamllint and the community.docker
 # collection (docker connection plugin). BASTION_IT_COLLECTIONS_PATH is passed to Ansible as
@@ -180,6 +181,68 @@ existing disabled-unit refuse -e "$(unit ferrum-nexus.service inactive disabled)
 existing running-unit refuse -e "$(unit ferrum-edge.service running not-found)"
 existing absent-unit pass -e "$(unit ferrum-edge.service inactive not-found)"
 record "ferrum_host on a host without a record: refuses existing config (also in a custom ferrum_edge_config_dir), data (also another stack's kept data), the binary, and a running or installed unit; takes back its own kept data, adopts with bastion_adopt_host=true (12 scenarios on the controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
+
+# ferrum_host's removal check (remove.yml), on the controller against fixtures: a recorded host of
+# this stack, or kept data whose every directory carries this stack's marker and nothing else of
+# an installation beside it; anything else is refused before any change.
+t0=$(now)
+remove_check() { # remove_check <name> <refuse-record|refuse|runs|nothing> [ansible-playbook args...]
+  local name=$1 expect=$2 rc=0 log
+  shift 2
+  log="$work/remove-check-$name.log"
+  ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/remove-check.yml" \
+    -e "fixture_root=$fx" "$@" >"$log" 2>&1 || rc=$?
+  case "$expect" in
+    refuse-record) [[ $rc -ne 0 ]] && grep -q 'expected it/ansible (managed)' "$log" ;;
+    refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing to remove anything' "$log" ;;
+    runs) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=yes' "$log" ;;
+    nothing) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=no' "$log" ;;
+  esac || { tail -30 "$log" >&2; die "remove-check $name: expected $expect (exit $rc)"; }
+}
+marker_in() { # marker_in <dir> <stack> <environment> [managedBy]
+  mkdir -p "$fx/$1"
+  printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "%s", "stack": "%s"}\n' \
+    "$3" "${4:-ferrum-bastion}" "$2" >"$fx/$1/.bastion-kept.json"
+}
+record_file() { # record_file <stack>: the ownership record site.yml writes
+  printf '{"environment": "ansible", "ownership": "managed", "stack": "%s"}\n' "$1" >"$fx/etc-ferrum/bastion.json"
+}
+reset_fixture
+record_file it
+remove_check recorded runs -e bastion_remove_data=true
+grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-recorded.log" || die "a recorded host may not delete both data directories"
+record_file other-stack
+remove_check recorded-other refuse-record -e bastion_remove_data=true
+reset_fixture
+marker_in var-lib-ferrum it ansible
+touch "$fx/var-lib-ferrum/ferrum.db"
+remove_check kept runs -e bastion_remove_data=true
+grep -q 'dirs=var-lib-ferrum"' "$work/remove-check-kept.log" || die "kept data: wrong directories to delete"
+remove_check kept-without-delete-data nothing
+marker_in var-lib-ferrum-nexus it ansible
+remove_check kept-both runs -e bastion_remove_data=true
+grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-kept-both.log" || die "kept data: wrong directories to delete"
+rm -f "$fx/var-lib-ferrum-nexus/.bastion-kept.json"
+remove_check kept-and-unmarked refuse -e bastion_remove_data=true
+grep -qF "$fx/var-lib-ferrum-nexus" "$work/remove-check-kept-and-unmarked.log" || die "the refusal does not name the unmarked directory"
+rm -rf "$fx/var-lib-ferrum-nexus"
+marker_in var-lib-ferrum other-stack ansible
+remove_check kept-by-other-stack refuse -e bastion_remove_data=true
+marker_in var-lib-ferrum it ansible someone-else
+remove_check marker-not-bastion refuse -e bastion_remove_data=true
+rm -f "$fx/var-lib-ferrum/.bastion-kept.json"
+remove_check unmarked refuse -e bastion_remove_data=true
+marker_in var-lib-ferrum it ansible
+mkdir -p "$fx/usr-local-bin"
+touch "$fx/usr-local-bin/ferrum-edge"
+remove_check kept-beside-an-install refuse -e bastion_remove_data=true
+grep -qF "$fx/usr-local-bin/ferrum-edge" "$work/remove-check-kept-beside-an-install.log" || die "the refusal does not name the binary"
+rm -rf "$fx/usr-local-bin"
+remove_check kept-beside-a-unit refuse -e bastion_remove_data=true -e "$(unit ferrum-edge.service running enabled)"
+rm -rf "$fx/var-lib-ferrum"
+remove_check nothing-left nothing -e bastion_remove_data=true
+record "ferrum_host's removal check: a recorded host of this stack (another stack's refused); without a record, only data whose every directory carries this stack's marker, with nothing else installed (unmarked, another stack's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (12 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 if [[ $static_only -eq 1 ]]; then
@@ -425,6 +488,39 @@ assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "mana
 record "site.yml takes back data kept by this stack's removal (marker removed, host recorded)" "pass (changed=$play_changed)" "$play_seconds"
 play remove-2 0 remove.yml -e bastion_remove_confirm=ansible
 in_target test ! -e /etc/ferrum || die "second remove.yml left /etc/ferrum"
+
+# 7d. Data kept by a removal is deleted by a later remove.yml with bastion_remove_data=true (the
+# CLI's destroy --delete-data after a destroy that kept data), although the record is gone: only
+# through this stack's marker. Another stack's marker is refused before any change; a removal
+# without bastion_remove_data changes nothing.
+set_kept_stack() { # set_kept_stack <stack>: rewrite the stack named by the kept-data marker
+  in_target python3 -c '
+import json, sys
+p = "/var/lib/ferrum/.bastion-kept.json"
+m = json.load(open(p))
+m["stack"] = sys.argv[1]
+open(p, "w").write(json.dumps(m, indent=2, sort_keys=True) + "\n")
+' "$1"
+}
+set_kept_stack other-stack
+play remove-data-foreign fail remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
+grep -q 'Refusing to remove anything' "$work/remove-data-foreign.log" || die "another stack's kept data was not refused"
+grep -q 'PLAY \[Remove Ferrum' "$work/remove-data-foreign.log" && die "remove.yml went on to remove another stack's kept data"
+in_target test -d /var/lib/ferrum || die "remove.yml deleted another stack's kept data"
+set_kept_stack it
+record "remove.yml -e bastion_remove_data=true refuses data another stack's removal kept (data kept)" pass "$play_seconds"
+play remove-3 0 remove.yml -e bastion_remove_confirm=ansible
+[[ "$play_changed" == "0" ]] || die "a removal without bastion_remove_data changed=$play_changed on a host with only kept data"
+in_target test -f /var/lib/ferrum/.bastion-kept.json || die "a removal without bastion_remove_data touched the kept data"
+record "remove.yml again without bastion_remove_data on a host with only kept data (changed=0)" pass "$play_seconds"
+play remove-data 0 remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
+in_target test ! -e /var/lib/ferrum || die "remove.yml -e bastion_remove_data=true left the kept data"
+in_target id ferrum >/dev/null 2>&1 && die "remove.yml -e bastion_remove_data=true left the ferrum user"
+record "remove.yml -e bastion_remove_data=true after a removal that kept data (/var/lib/ferrum and the ferrum user gone)" \
+  "pass (changed=$play_changed)" "$play_seconds"
+play remove-data-again 0 remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
+[[ "$play_changed" == "0" ]] || die "a repeated removal changed=$play_changed on a host with nothing left"
+record "remove.yml -e bastion_remove_data=true repeated on a host with nothing left (changed=0)" pass "$play_seconds"
 
 # 8. Standalone cloud-init user data (no Ansible roles): schema, then write_files + runcmd.
 t0=$(now)

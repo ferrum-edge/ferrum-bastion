@@ -227,6 +227,68 @@ run "blueprint_fleet_brownfield_and_contract_outputs" {
   }
 }
 
+# google_dns_record_set replaces an existing record set of its name and type: the record is
+# refused until dns_record_replaces_existing acknowledges that.
+run "blueprint_fleet_dns_record_needs_acknowledgement" {
+  command = plan
+
+  module {
+    source = "../../../terraform/blueprints/gcp-mig-fleet"
+  }
+
+  variables {
+    stack_name          = "demo"
+    environment         = "prod"
+    region              = "europe-west1"
+    project_id          = "ferrum-test"
+    ferrum_edge_version = "1.0.1"
+    ferrum_edge_binary_sha256 = {
+      x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+      aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+    }
+    enable_https_listener         = false
+    existing_network_self_link    = "https://www.googleapis.com/compute/v1/projects/ferrum-test/global/networks/corp"
+    existing_subnetwork_self_link = "https://www.googleapis.com/compute/v1/projects/ferrum-test/regions/europe-west1/subnetworks/edge"
+    proxy_ingress_cidrs           = ["0.0.0.0/0"]
+    dns_managed_zone              = "shop-example-com"
+    dns_record_name               = "api.shop.example.com."
+  }
+
+  expect_failures = [var.dns_record_replaces_existing]
+}
+
+run "blueprint_fleet_dns_record_with_acknowledgement" {
+  command = apply
+
+  module {
+    source = "../../../terraform/blueprints/gcp-mig-fleet"
+  }
+
+  variables {
+    stack_name          = "demo"
+    environment         = "prod"
+    region              = "europe-west1"
+    project_id          = "ferrum-test"
+    ferrum_edge_version = "1.0.1"
+    ferrum_edge_binary_sha256 = {
+      x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+      aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+    }
+    enable_https_listener         = false
+    existing_network_self_link    = "https://www.googleapis.com/compute/v1/projects/ferrum-test/global/networks/corp"
+    existing_subnetwork_self_link = "https://www.googleapis.com/compute/v1/projects/ferrum-test/regions/europe-west1/subnetworks/edge"
+    proxy_ingress_cidrs           = ["0.0.0.0/0"]
+    dns_managed_zone              = "shop-example-com"
+    dns_record_name               = "api.shop.example.com."
+    dns_record_replaces_existing  = true
+  }
+
+  assert {
+    condition     = output.dns_fqdn == "api.shop.example.com"
+    error_message = "the acknowledged record is created"
+  }
+}
+
 run "blueprint_cloudsql_contract_outputs" {
   command = plan
 
