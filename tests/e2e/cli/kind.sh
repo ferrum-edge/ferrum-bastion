@@ -361,8 +361,44 @@ t1="$(now)"
 record 5 "secret hygiene" PASS "$(elapsed "$t0" "$t1")" \
   "$nsecrets Secrets, none with last-applied-configuration; no generated value in CLI output, lockfile, rendered files, run records or history"
 
-log "scenario 6: destroy"
+log "scenario 6: managed PostgreSQL rotation guard and destroy"
 t0="$(now)"
+# Live check against bastion-postgres's default pg_hba.conf: rotating an externally sourced
+# postgresPassword without updating the postgres role inside pod/ferrum-postgres-0 first MUST fail
+# closed with BST-6113 (verifying password auth over the non-loopback pod IP with PGREQUIREAUTH,
+# never bypassed by loopback trust), and MUST succeed once ALTER USER updates the role password.
+STACK_FILE="$WORK/stack/ferrum-stack.yaml"
+cp "$STACK_FILE" "$WORK/stack.orig.yaml"
+cp "$WORK/stack/ferrum-stack.lock" "$WORK/stack.orig.lock"
+orig_pg_b64="$(k get secret ferrum-postgres-credentials -n "$NS" -o jsonpath='{.data.postgres-password}')"
+python3 - "$STACK_FILE" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+anchor = "  secrets:\n"
+assert anchor in t
+out = t.replace(anchor, anchor + "    postgresPassword: {env: BASTION_E2E_PG_PW}\n", 1)
+open(p, "w", encoding="utf-8").write(out)
+PY
+run relock-pg-rot 0 lock
+rc=0
+(cd "$WORK/stack" && BASTION_E2E_PG_PW="wrong-pg-rot-val" "$bin" deploy --env dev --non-interactive --timeout 180 -o json) \
+  >"$WORK/out/pg-rot-reject.out" 2>"$WORK/out/pg-rot-reject.err" || rc=$?
+[ "$rc" != 0 ] || die "external postgresPassword rotation with wrong password unexpectedly succeeded"
+grep -q "BST-6113" "$WORK/out/pg-rot-reject.out" "$WORK/out/pg-rot-reject.err" \
+  || die "wrong postgresPassword rotation did not fail with BST-6113"
+after_reject_pg_b64="$(k get secret ferrum-postgres-credentials -n "$NS" -o jsonpath='{.data.postgres-password}')"
+[ "$after_reject_pg_b64" = "$orig_pg_b64" ] \
+  || die "rejected postgresPassword rotation mutated ferrum-postgres-credentials"
+printf "ALTER USER postgres WITH PASSWORD 'rotated-pg-val-ok';\n" \
+  | k exec -i -n "$NS" pod/ferrum-postgres-0 -c postgres -- psql -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null
+BASTION_E2E_PG_PW="rotated-pg-val-ok" run deploy-pg-rot-ok 0 deploy --env dev --non-interactive --timeout 900
+after_ok_pg="$(k get secret ferrum-postgres-credentials -n "$NS" -o jsonpath='{.data.postgres-password}' | base64 -d)"
+[ "$after_ok_pg" = "rotated-pg-val-ok" ] \
+  || die "authenticated postgresPassword rotation did not update ferrum-postgres-credentials"
+mv "$WORK/stack.orig.yaml" "$STACK_FILE"
+mv "$WORK/stack.orig.lock" "$WORK/stack/ferrum-stack.lock"
+
 k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
   || die "ferrum-nexus-key-marker ConfigMap missing or unowned after deploy"
 k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.data.fingerprint}' | grep -q '^sha256:' \
@@ -422,8 +458,8 @@ ns_phase="$(k get ns "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || echo gon
 t1="$(now)"
 [ "$pvcs_final" = 0 ] || die "PVCs left after --delete-data: $pvcs_final"
 case "$ns_phase" in gone|Terminating) ;; *) die "Bastion-created namespace $NS still $ns_phase after --delete-data" ;; esac
-record 6 "destroy" PASS "$(elapsed "$t0" "$t1")" \
-  "no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker ownership=managed + sha256 fingerprint verified after deploy and ownership=managed kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data (createNamespace: false): namespace Active with marker, credentials Secrets, and PVCs explicitly deleted; --delete-data (createNamespace: true): PVCs 0, record removed, namespace $ns_phase"
+record 6 "managed PostgreSQL rotation guard and destroy" PASS "$(elapsed "$t0" "$t1")" \
+  "wrong external postgresPassword refused with BST-6113 (Secret unchanged) and post-ALTER USER rotation applied cleanly against live bastion-postgres; no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker ownership=managed + sha256 fingerprint verified after deploy and ownership=managed kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data (createNamespace: false): namespace Active with marker, credentials Secrets, and PVCs explicitly deleted; --delete-data (createNamespace: true): PVCs 0, record removed, namespace $ns_phase"
 
 overall=PASS
 log "all scenarios passed (results: $results_file)"

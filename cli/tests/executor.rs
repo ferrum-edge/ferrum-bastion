@@ -628,6 +628,8 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 .cloned()
                 .unwrap_or_else(|| uid("pvc", name));
             CommandOutput::ok(&u)
+        } else if kind == "pod" && argv.iter().any(|a| a == "jsonpath={.status.podIP}") {
+            CommandOutput::ok("10.244.0.15")
         } else if kind == "statefulset" && argv.iter().any(|a| a.contains("BASTION_DATABASES")) {
             CommandOutput::ok(
                 c.statefulset_databases
@@ -669,6 +671,34 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         }
         let argv = spec.argv();
         if argv.iter().any(|a| a == "-i") {
+            // Model official postgres:16-alpine default pg_hba.conf:
+            //   host all all 127.0.0.1/32 trust
+            //   host all all ::1/128      trust
+            //   host all all all          scram-sha-256
+            let script = argv.iter().find(|a| a.contains("psql")).map(String::as_str).unwrap_or("");
+            let require_auth = script.contains("PGREQUIREAUTH=");
+            let host = argv.last().map(String::as_str).unwrap_or("");
+            let is_loopback = host == "127.0.0.1"
+                || host == "::1"
+                || script.contains("127.0.0.1")
+                || script.contains("::1");
+            if is_loopback {
+                return if require_auth {
+                    CommandOutput::failed(
+                        1,
+                        "psql: error: authentication method requirement failed: server did not complete authentication",
+                    )
+                } else {
+                    // Loopback trust accepts any password!
+                    CommandOutput::ok("1\n")
+                };
+            }
+            if !require_auth {
+                return CommandOutput::failed(
+                    1,
+                    "test invariant: rotation probe must enforce PGREQUIREAUTH",
+                );
+            }
             let supplied = std::str::from_utf8(spec.stdin.as_deref().unwrap_or_default())
                 .unwrap_or("")
                 .trim_end_matches('\n');
@@ -14777,40 +14807,76 @@ fn external_secret_nexus_key_sqlite_delete_data_removes_namespace_without_marker
     );
 
     // Simulate External Secrets Operator materializing `ferrum-nexus-credentials` and
-    // `ferrum-edge-credentials` without Bastion labels (owned by their ExternalSecrets).
+    // `ferrum-edge-credentials` WITH the ExternalSecret's copied Bastion ownership labels
+    // (real ESO behavior when `target.template` is absent) and ExternalSecret ownerReferences.
     written_secret(
         &cluster,
         "ferrum-nexus-credentials",
         "ferrum-nexus-credentials",
         "",
     );
+    object(&cluster, "secret", "ferrum-nexus-credentials", OWNED);
     written_secret(
         &cluster,
         "ferrum-edge-credentials",
         "ferrum-edge-credentials",
         "",
     );
+    object(&cluster, "secret", "ferrum-edge-credentials", OWNED);
+
+    // Round-25 Opus F2 + Sol F4: even from a fresh CI runner after a failed preflight attempt
+    // (pending DeploymentRecord, no established history, ESO-copied Bastion labels on Secret),
+    // `destroy --delete-data` must recognize the ExternalSecret ownerReference, create NO
+    // `ferrum-nexus-key-marker`, and delete the Bastion-created namespace.
+    let fresh_state = tempfile::tempdir().unwrap();
+    let fail_fake = k8s_fake_on(&cluster);
+    fail_fake.fail(&["helm", "list"], 1, "transient preflight helm timeout");
+    let (code, stdout, stderr) = common::run_args(
+        &fail_fake,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(code, 0, "preflight failure expected: {stdout}\n{stderr}");
 
     let fake = k8s_fake_on(&cluster);
     fake.ok(
         &["helm", "list"],
         r#"[{"name":"ferrum-edge"},{"name":"ferrum-postgres"},{"name":"ferrum-nexus"}]"#,
     );
-    let (code, doc) = f.json(
+    let (code, stdout, stderr) = common::run_args(
         &fake,
         &[
-            "destroy",
-            "--env",
-            "staging",
-            "--delete-data",
-            "--confirm",
-            "staging",
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "destroy".into(),
+            "--env".into(),
+            "staging".into(),
+            "--delete-data".into(),
+            "--confirm".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
         ],
     );
-    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
     assert!(
-        !doc.to_string().contains("referenced external database"),
-        "externalSecret SQLite Nexus must not cite a nonexistent referenced external DB: {doc:#}"
+        !stdout.contains("referenced external database"),
+        "externalSecret SQLite Nexus must not cite a nonexistent referenced external DB: {stdout}"
     );
     let c = cluster.lock().unwrap();
     assert!(
@@ -15230,5 +15296,189 @@ fn sqlite_nexus_beside_managed_pg_edge_records_sqlite_and_deletes_nexus_key_on_s
         !c.objects
             .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
         "SQLite Nexus marker must be deleted even when Edge PostgreSQL PVC survives: {doc:#}"
+    );
+}
+
+/// Round-25 Sol F1: When an Edge-only stack (with managed PostgreSQL) runs `destroy --delete-data`
+/// in a namespace where an owned `ferrum-nexus` Helm release is still running outside its
+/// inventory, Bastion MUST refuse with BST-5302 BEFORE uninstalling `ferrum-postgres` or deleting
+/// its PersistentVolumeClaim.
+#[test]
+fn edge_only_destroy_refuses_before_removing_postgres_when_owned_nexus_release_is_running() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        products:\n          foundry:\n            enabled: false\n          nexus:\n            enabled: false\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    object(&cluster, "pvc", "data-ferrum-postgres-0", OWNED);
+
+    let fake = k8s_fake_on(&cluster);
+    fake.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-postgres"}]"#,
+    );
+    fake.ok(
+        &["helm", "list", "--filter", "^ferrum-nexus$"],
+        r#"[{"name":"ferrum-nexus"}]"#,
+    );
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "destroy must refuse when uninventoried owned ferrum-nexus release is running: {doc:#}"
+    );
+    assert!(
+        doc.to_string().contains("BST-5302"),
+        "refusal must use BST-5302: {doc:#}"
+    );
+    assert!(
+        find(&fake.calls(), &["helm", "uninstall"]).is_empty(),
+        "no Helm release may be uninstalled when uninventoried ferrum-nexus is running: {:#?}",
+        fake.lines()
+    );
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("pvc".into(), "data-ferrum-postgres-0".into())),
+        "shared PostgreSQL PVC must remain untouched"
+    );
+}
+
+/// Round-25 Sol F3: When switching SQLite Nexus to a referenced PostgreSQL database succeeds in
+/// `k8s_secrets` (writing `ferrum-nexus-db`) but fails at an earlier Helm upgrade (`ferrum-edge`)
+/// before `StepKind::K8sRelease("ferrum-nexus")` runs, neither `ferrum-nexus-key-marker` nor
+/// `DeploymentRecord` may promote `"referenced"` (even across retries), and `destroy --delete-data`
+/// (both immediately without reverting and after reverting to SQLite) cleanly removes credentials,
+/// marker, and namespace.
+#[test]
+fn failed_edge_upgrade_during_referenced_db_switch_does_not_promote_nexus_storage() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n",
+        "            namespace: ferrum\n            createNamespace: true\n",
+    );
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: sqlite\n            ownership: managed\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("sqlite")
+    );
+
+    // Edit Nexus to referenced PostgreSQL, re-lock, and fail `helm upgrade --install ferrum-edge`
+    // AFTER `k8s_secrets` succeeds. Run twice to confirm the newly created `ferrum-nexus-db`
+    // Secret from attempt 1 does NOT cause attempt 2 to promote `"referenced"` either.
+    let db_url_file = f.dir.join("ref-nexus-url.txt");
+    std::fs::write(
+        &db_url_file,
+        "postgres://user:pass@rds.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    let sqlite_snippet = "        databases:\n          nexus:\n            engine: sqlite\n            ownership: managed\n";
+    let ref_snippet = format!(
+        "        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {{file: {}}}\n",
+        db_url_file.display()
+    );
+    edit_stack(&f, sqlite_snippet, &ref_snippet);
+    f.lock();
+
+    for attempt in 1..=2 {
+        let fail_fake = k8s_fake_on(&cluster);
+        fail_fake.fail(
+            &["helm", "upgrade", "--install", "ferrum-edge"],
+            1,
+            "simulated edge upgrade failure before nexus",
+        );
+        let (code, doc) = f.json(&fail_fake, &["deploy", "--env", "staging"]);
+        assert_ne!(
+            code, 0,
+            "attempt {attempt} must fail at ferrum-edge: {doc:#}"
+        );
+        assert_eq!(
+            cluster
+                .lock()
+                .unwrap()
+                .cm_data
+                .get("ferrum-nexus-key-marker")
+                .and_then(|d| d.get("storage"))
+                .and_then(Value::as_str),
+            Some("sqlite"),
+            "attempt {attempt}: marker must stay sqlite before ferrum-nexus upgrade runs"
+        );
+        let state = ferrum_bastion::state::StateDir::new(f.state());
+        let rec =
+            ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            rec.kubernetes
+                .as_ref()
+                .map(ferrum_bastion::state::KubernetesRecord::all_nexus_storages)
+                .unwrap_or_default(),
+            std::collections::BTreeSet::from(["sqlite".to_string()]),
+            "attempt {attempt}: DeploymentRecord must stay sqlite before ferrum-nexus upgrade runs"
+        );
+    }
+
+    // Even WITHOUT reverting the stack file, `destroy --delete-data` uses deployed storage history
+    // (`sqlite`) rather than the unexecuted referenced-DB edit, cleanly removing everything.
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        !c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "clean SQLite --delete-data must delete ferrum-nexus-credentials: {doc:#}"
+    );
+    assert!(
+        !c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "clean SQLite --delete-data must delete ferrum-nexus-key-marker: {doc:#}"
+    );
+    assert!(
+        !c.objects
+            .contains_key(&("namespace".into(), "ferrum".into())),
+        "clean SQLite --delete-data must delete Bastion-created namespace: {doc:#}"
     );
 }

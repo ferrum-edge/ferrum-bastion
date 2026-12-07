@@ -4749,6 +4749,28 @@ fn destroy_kubernetes_locked(
             }
         }
     };
+    if owned_nexus_release && !rm.releases.iter().any(|(n, _)| n == "ferrum-nexus") {
+        // An owned `ferrum-nexus` Helm release is still running outside this stack's inventory:
+        // refuse BEFORE uninstalling any release or deleting any PVC (such as a shared
+        // `ferrum-postgres` instance and its claim).
+        a.act(
+            name,
+            "helm release ferrum-nexus (uninventoried owned release): nothing was removed".into(),
+            Err(BastionError::policy(
+                "BST-5302",
+                format!(
+                    "Helm release {}/ferrum-nexus exists for {}/{} but is omitted from the current stack and deployment record; it may depend on ferrum-postgres, PersistentVolumeClaims, or shared Secrets that destroy would remove, so nothing of target {name} was removed",
+                    l.namespace,
+                    ex.ctx.stack(),
+                    ex.ctx.env(),
+                ),
+            )
+            .with_hint(
+                "re-enable Nexus in the stack before running destroy, or uninstall ferrum-nexus yourself after confirming nothing needs its database",
+            )),
+        );
+        return false;
+    }
     let nexus_in_current_layout = l.releases.iter().any(|r| r.product == "nexus");
     let nexus_layout_non_managed_creds = l.secrets.iter().any(|s| {
         s.name == "ferrum-nexus-credentials" && s.mode != crate::secretplan::K8sSecretMode::Managed
@@ -4787,10 +4809,35 @@ fn destroy_kubernetes_locked(
     } else {
         None
     };
-    let owned_nexus_creds_untyped_or_generated =
-        owned_nexus_creds_secret && owned_nexus_creds_source.as_deref() != Some("external");
-    let owned_nexus_creds_confirmed_external =
-        owned_nexus_creds_secret && owned_nexus_creds_source.as_deref() == Some("external");
+    // External Secrets Operator copies the ExternalSecret's Bastion ownership labels onto the
+    // Secret it materializes (without a `nexus-key-source` annotation). Check for a matching
+    // owned `ExternalSecret/ferrum-nexus-credentials` owner reference before treating a labeled
+    // unannotated Secret as a legacy Bastion-generated key.
+    let nexus_creds_eso_owned = if owned_nexus_creds_secret && owned_nexus_creds_source.is_none() {
+        match ex.secret_owned_by_external_secret(
+            tc,
+            "ferrum-nexus-credentials",
+            "ferrum-nexus-credentials",
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                a.act(
+                    name,
+                    "secret ferrum-nexus-credentials (ExternalSecret owner check): nothing was removed"
+                        .into(),
+                    Err(e),
+                );
+                return false;
+            }
+        }
+    } else {
+        false
+    };
+    let owned_nexus_creds_untyped_or_generated = owned_nexus_creds_secret
+        && !nexus_creds_eso_owned
+        && owned_nexus_creds_source.as_deref() != Some("external");
+    let owned_nexus_creds_confirmed_external = nexus_creds_eso_owned
+        || (owned_nexus_creds_secret && owned_nexus_creds_source.as_deref() == Some("external"));
     let owned_nexus_db_secret = if !nexus_marker_owned
         && !owned_nexus_creds_untyped_or_generated
         && !nexus_layout_non_managed_creds
@@ -4843,7 +4890,7 @@ fn destroy_kubernetes_locked(
         || (live_untyped_legacy_nexus
             && (!rm.established_nexus_history || effective_nexus_storages.is_empty()))
         || (!nexus_in_current_layout && nexus_was_deployed && effective_nexus_storages.is_empty());
-    let nexus_uses_referenced_db = ex
+    let current_layout_nexus_referenced = ex
         .ctx
         .eff
         .products
@@ -4857,9 +4904,14 @@ fn destroy_kubernetes_locked(
                 && s.keys
                     .iter()
                     .any(|k| matches!(k.source, crate::secretplan::KeySource::DatabaseUrl(_)))
-        })
-        || effective_nexus_storages.contains("referenced")
-        || legacy_unknown_nexus_storage;
+        });
+    // Use deployed storage history (`effective_nexus_storages` / `legacy_unknown_nexus_storage`)
+    // when available so an undeployed stack edit to a referenced database that never reached Nexus
+    // does not falsely retain credentials and the namespace; fall back to the current layout only
+    // when no deployed storage history is recorded.
+    let nexus_uses_referenced_db = effective_nexus_storages.contains("referenced")
+        || legacy_unknown_nexus_storage
+        || (effective_nexus_storages.is_empty() && current_layout_nexus_referenced);
     // Historical Nexus storage may include managed PostgreSQL unless recorded/cluster metadata
     // establishes that Nexus only ever ran on non-managed-PostgreSQL backends (`sqlite` and/or
     // `referenced`).
@@ -5078,18 +5130,9 @@ fn destroy_kubernetes_locked(
     if !destroy_rendered_objects(a, tc, &l.namespace, &rm.objects) {
         return false;
     }
-    // If Nexus was omitted from the current layout and DeploymentRecord, still check for a
-    // surviving owned `ferrum-nexus` Helm release or surviving Nexus/backing-PostgreSQL PVCs
-    // before deciding whether Nexus credentials, marker, and namespace may be deleted.
-    let uninventoried_nexus_release_survives =
-        owned_nexus_release && !rm.releases.iter().any(|(n, _)| n == "ferrum-nexus");
-    if uninventoried_nexus_release_survives {
-        nexus_pvc_survives = true;
-        a.keep(
-            name,
-            "helm release ferrum-nexus (owned release outside this stack)".into(),
-        );
-    }
+    // If Nexus was omitted from the current layout and DeploymentRecord, still check for surviving
+    // Nexus/backing-PostgreSQL PVCs before deciding whether Nexus credentials, marker, and
+    // namespace may be deleted.
     if delete_data
         && nexus_was_deployed
         && nexus_needs_key_protection

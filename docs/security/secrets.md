@@ -68,12 +68,26 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
 - **Rotation**: Bastion does not rotate secrets. Rotate in the source store, then run `deploy`.
   - On Kubernetes, Secrets fed from external references are re-applied on every deployment.
     Secrets whose values Bastion generated are created only once.
-  - **Bastion-managed PostgreSQL (`postgresPassword`)**: the official PostgreSQL container image
-    only applies `POSTGRES_PASSWORD` when initializing an empty `PGDATA` volume; changing the
-    Secret or env file alone does not update the existing `postgres` role password inside the
-    database. To rotate an externally sourced `postgresPassword` on an existing deployment:
-    1. Update the `postgres` role password inside the running database first (`ALTER USER postgres WITH PASSWORD ...` — for example via `kubectl exec -i -n <ns> pod/ferrum-postgres-0 -c postgres -- psql -U postgres -d postgres -v ON_ERROR_STOP=1` on Kubernetes, or `docker compose exec -T postgres psql -U postgres -d postgres -v ON_ERROR_STOP=1` on Compose, piping the SQL over stdin rather than command-line arguments).
-    2. Update `postgresPassword` in your external secret store (`env`, `file`, `vault`, `sops`, or cloud secret manager) and run `deploy`. On Kubernetes, `deploy` verifies TCP authentication (`127.0.0.1:5432`) against owned `pod/ferrum-postgres-0` before updating `ferrum-postgres-credentials` or application database URL Secrets and fails closed (`BST-6113`) if the replacement password does not authenticate.
+  - **Bastion-managed PostgreSQL (`postgresPassword`, and `nexusDbPassword` on Compose)**: the
+    official PostgreSQL container image only applies `POSTGRES_PASSWORD` when initializing an empty
+    `PGDATA` volume; changing the Secret or env file alone does not update existing database role
+    passwords inside PostgreSQL. To rotate an externally sourced password on an existing
+    deployment:
+    1. Update the database role password inside the running database first, piping the SQL over
+       stdin rather than command-line arguments:
+       - **Kubernetes** (`postgresPassword`, role `postgres`):
+         `kubectl exec -i -n <ns> pod/ferrum-postgres-0 -c postgres -- psql -U postgres -d postgres -v ON_ERROR_STOP=1`
+         with `ALTER USER postgres WITH PASSWORD ...;`
+       - **Compose** (`postgresPassword`, role `ferrum`; and when Nexus uses Compose PostgreSQL,
+         `nexusDbPassword`, role `nexus`): from the rendered target directory,
+         `docker compose --env-file bastion.env exec -T postgres psql -U ferrum -d ferrum -v ON_ERROR_STOP=1`
+         with `ALTER USER ferrum WITH PASSWORD ...;` (and `ALTER USER nexus WITH PASSWORD ...;` if
+         rotating `nexusDbPassword`).
+    2. Update the password in your external secret store (`env`, `file`, `vault`, `sops`, or cloud
+       secret manager) and run `deploy`. On Kubernetes, `deploy` verifies password authentication
+       (`PGREQUIREAUTH=scram-sha-256,md5,password`) against owned `pod/ferrum-postgres-0`'s
+       non-loopback pod IP before updating `ferrum-postgres-credentials` or application database
+       URL Secrets and fails closed (`BST-6113`) if the replacement password does not authenticate.
     3. Restart workloads that read database credentials at startup (below).
   - The products read secrets at startup. If a workload does not restart on its own, restart it
     (`kubectl rollout restart`, `docker compose up -d --force-recreate`, `systemctl restart`).
