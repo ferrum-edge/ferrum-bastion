@@ -667,7 +667,18 @@ fn foundry_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
             "issuerUrl": o.issuer_url,
             "redirectUrl": o.redirect_url.clone().unwrap_or_default(),
             "emailDomains": o.email_domains,
+            "role": o.role(),
         });
+        if let Some(c) = &o.role_claim {
+            v["oauth2Proxy"]["roleClaim"] = json!(c);
+        }
+        // Foundry rejects a non-admin identity without X-Ferrum-Namespaces (ferrum-foundry@v1.0.0
+        // docs/authentication.md:35,53): grant the Edge namespace Foundry manages unless the IdP
+        // supplies the list.
+        match &o.namespaces_claim {
+            Some(c) => v["oauth2Proxy"]["namespacesClaim"] = json!(c),
+            None => v["oauth2Proxy"]["namespaces"] = json!(eff.products.edge.namespace()),
+        }
     }
     if let Some(r) = ctx.catalog.sizing("foundry", eff.products.edge.size()) {
         v["resources"] = r;

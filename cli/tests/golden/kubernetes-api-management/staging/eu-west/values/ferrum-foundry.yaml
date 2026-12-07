@@ -35,5 +35,7 @@ oauth2Proxy:
     digest: sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
     repository: quay.io/oauth2-proxy/oauth2-proxy
   issuerUrl: https://idp.example.com/
+  namespaces: ferrum
   redirectUrl: https://foundry.example.com/oauth2/callback
+  role: viewer
 replicaCount: 2

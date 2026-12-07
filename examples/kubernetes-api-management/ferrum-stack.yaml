@@ -25,6 +25,8 @@ spec:
         clientId: ferrum-foundry
         redirectUrl: https://foundry.example.com/oauth2/callback
         emailDomains: [example.com]
+        # Signed-in users are viewers of the Edge namespace. Set role, or roleClaim and
+        # namespacesClaim to take role and namespaces from the identity provider.
     nexus:
       publicUrl: https://portal.example.com
       # Nexus publishes no image. Build it from the catalog-pinned commit and push it:

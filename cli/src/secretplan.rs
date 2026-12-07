@@ -534,3 +534,70 @@ pub fn kubernetes_secrets(eff: &Effective) -> (Vec<K8sSecret>, Vec<Diagnostic>) 
 pub fn has_type(eff: &Effective, t: TargetType) -> bool {
     eff.env.targets.iter().any(|x| x.kind == t)
 }
+
+/// Generated length of `foundryOidcCookieSecret` when `generate.length` is unset: 32
+/// alphanumeric characters, which oauth2-proxy decodes to a 24-byte AES key.
+pub const FOUNDRY_OIDC_COOKIE_LENGTH: usize = 32;
+
+/// oauth2-proxy's base64 decoding of a cookie secret: Go's `base64.RawURLEncoding`, which
+/// accepts non-zero trailing bits.
+const OAUTH2_PROXY_BASE64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    base64::engine::GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
+        .with_decode_allow_trailing_bits(true),
+);
+
+/// The key length oauth2-proxy derives from a cookie secret (v7.15.6 `pkg/encryption/utils.go`
+/// `SecretBytes`): the base64url-decoded bytes (trailing `=` removed) when they are 16, 24 or 32
+/// long, otherwise the raw bytes. oauth2-proxy refuses to start unless the result is 16, 24 or
+/// 32 (`pkg/validation/cookie.go`).
+pub fn oauth2_proxy_cookie_secret_len(secret: &str) -> usize {
+    use base64::Engine;
+    if let Ok(b) = OAUTH2_PROXY_BASE64.decode(secret.trim_end_matches('='))
+        && matches!(b.len(), 16 | 24 | 32)
+    {
+        return b.len();
+    }
+    secret.len()
+}
+
+/// Whether oauth2-proxy accepts `secret` as its cookie secret.
+pub fn oauth2_proxy_cookie_secret_ok(secret: &str) -> bool {
+    matches!(oauth2_proxy_cookie_secret_len(secret), 16 | 24 | 32)
+}
+
+/// Whether a generated (alphanumeric) value of `length` characters is a valid cookie secret.
+pub fn oauth2_proxy_generated_length_ok(length: usize) -> bool {
+    oauth2_proxy_cookie_secret_ok(&"A".repeat(length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth2_proxy_cookie_secret_follows_upstream_rule() {
+        // Raw 16/24/32-byte secrets.
+        assert!(oauth2_proxy_cookie_secret_ok(&"x".repeat(16)));
+        assert!(oauth2_proxy_cookie_secret_ok(&"!".repeat(32)));
+        // base64 of 32 random bytes (`openssl rand -base64 32`, URL alphabet), without and
+        // with padding.
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xa7u8; 32]);
+        assert_eq!(b64.len(), 43);
+        assert_eq!(oauth2_proxy_cookie_secret_len(&b64), 32);
+        assert!(oauth2_proxy_cookie_secret_ok(&format!("{b64}=")));
+        // 48 alphanumeric characters (the generic generated length): decodes to 36 bytes and
+        // is 48 raw bytes, so oauth2-proxy refuses it.
+        assert!(!oauth2_proxy_cookie_secret_ok(&"a1".repeat(24)));
+        assert!(!oauth2_proxy_cookie_secret_ok("short"));
+        // Generated lengths inside the schema range (32..=128) that oauth2-proxy accepts.
+        let ok: Vec<usize> = (32..=128)
+            .filter(|l| oauth2_proxy_generated_length_ok(*l))
+            .collect();
+        assert_eq!(ok, vec![32, 43]);
+        assert!(oauth2_proxy_generated_length_ok(FOUNDRY_OIDC_COOKIE_LENGTH));
+    }
+}

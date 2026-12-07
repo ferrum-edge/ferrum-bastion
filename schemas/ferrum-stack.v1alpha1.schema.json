@@ -185,8 +185,11 @@
               "properties": {
                 "issuerUrl": {"$ref": "#/$defs/httpsUrl"},
                 "clientId": {"type": "string", "minLength": 1},
-                "emailDomains": {"type": "array", "items": {"type": "string"}},
-                "redirectUrl": {"$ref": "#/$defs/httpsUrl"}
+                "emailDomains": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "accepted e-mail domains; at least one on kubernetes targets (\"*\" accepts any authenticated user)"},
+                "redirectUrl": {"$ref": "#/$defs/httpsUrl", "description": "https://<public host>/oauth2/callback; required on kubernetes targets"},
+                "role": {"enum": ["viewer", "operator", "admin"], "default": "viewer", "description": "Foundry role (X-Ferrum-Role) of every signed-in user when roleClaim is not set"},
+                "roleClaim": {"type": "string", "minLength": 1, "description": "IdP claim carrying viewer, operator or admin; overrides role"},
+                "namespacesClaim": {"type": "string", "minLength": 1, "description": "IdP claim carrying the comma-separated Edge namespaces a user may manage (X-Ferrum-Namespaces); default: the Edge namespace (products.edge.namespace)"}
               }
             }
           }

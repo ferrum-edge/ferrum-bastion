@@ -939,6 +939,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 .path(format!("{pp}/oidc")),
             );
         }
+        foundry_oidc_rules(eff, &mut push);
     }
 
     // --- Nexus ------------------------------------------------------------------------------
@@ -1496,6 +1497,71 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
 
 fn has_type(eff: &Effective, t: TargetType) -> bool {
     eff.env.targets.iter().any(|x| x.kind == t)
+}
+
+/// Foundry OIDC on Kubernetes: the ferrum-foundry bridge chart refuses (at `helm upgrade`) an
+/// oauth2-proxy without an https `/oauth2/callback` redirect URL or without e-mail domains, and
+/// oauth2-proxy refuses to start with a cookie secret that is not 16, 24 or 32 bytes.
+fn foundry_oidc_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let pp = "/spec/products/foundry/oidc";
+    let Some(o) = eff.products.foundry.oidc.as_ref() else {
+        return;
+    };
+    let on_kubernetes = eff
+        .env
+        .targets
+        .iter()
+        .any(|t| t.kind == TargetType::Kubernetes && t.runs_cp());
+    if !on_kubernetes {
+        return;
+    }
+    let callback_ok = o.redirect_url.as_deref().is_some_and(|u| {
+        u.strip_prefix("https://")
+            .and_then(|rest| rest.strip_suffix("/oauth2/callback"))
+            .is_some_and(|host| !host.is_empty())
+    });
+    if !callback_ok {
+        push(
+            Diagnostic::error(
+                "BST-3086",
+                Category::Validation,
+                "foundry.oidc.redirectUrl must be https://<public host>/oauth2/callback on kubernetes targets (oauth2-proxy's callback path)",
+            )
+            .path(format!("{pp}/redirectUrl")),
+        );
+    }
+    if o.email_domains.iter().all(|d| d.trim().is_empty()) {
+        push(
+            Diagnostic::error(
+                "BST-3086",
+                Category::Validation,
+                "foundry.oidc.emailDomains must list at least one domain on kubernetes targets",
+            )
+            .path(format!("{pp}/emailDomains"))
+            .hint("use [\"*\"] to accept any user your identity provider authenticates"),
+        );
+    }
+    if let Some(SecretRef::Generate(g)) = eff
+        .secrets
+        .get(crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET)
+        && let Some(len) = g.length
+        && !crate::secretplan::oauth2_proxy_generated_length_ok(len)
+    {
+        push(
+            Diagnostic::error(
+                "BST-3087",
+                Category::Validation,
+                format!(
+                    "a generated foundryOidcCookieSecret of {len} characters is not a valid oauth2-proxy cookie secret (it needs 16, 24 or 32 bytes, raw or base64url-decoded)"
+                ),
+            )
+            .path("/spec/secrets/foundryOidcCookieSecret/generate/length")
+            .hint(format!(
+                "omit length (Bastion generates {} characters) or use 43",
+                crate::secretplan::FOUNDRY_OIDC_COOKIE_LENGTH
+            )),
+        );
+    }
 }
 
 #[cfg(test)]

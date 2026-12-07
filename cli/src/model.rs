@@ -276,6 +276,19 @@ pub struct Oidc {
     pub email_domains: Vec<String>,
     #[serde(default)]
     pub redirect_url: Option<String>,
+    /// Fixed Foundry role (`viewer`, `operator`, `admin`) when `role_claim` is unset.
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub role_claim: Option<String>,
+    #[serde(default)]
+    pub namespaces_claim: Option<String>,
+}
+
+impl Oidc {
+    pub fn role(&self) -> &str {
+        self.role.as_deref().unwrap_or("viewer")
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

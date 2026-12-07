@@ -142,8 +142,12 @@ oauth2Proxy:
   image: {repository: "", digest: ""}
   existingSecret: ""           # keys: client-id, client-secret, cookie-secret
   issuerUrl: ""
-  redirectUrl: ""
-  emailDomains: []
+  redirectUrl: ""              # https://<public host>/oauth2/callback (validated: BST-3086)
+  emailDomains: []             # at least one (validated: BST-3086)
+  role: viewer                 # foundry.oidc.role (viewer | operator | admin)
+  roleClaim: ""                # foundry.oidc.roleClaim, when set
+  namespaces: ""               # the Edge namespace, unless foundry.oidc.namespacesClaim is set
+  namespacesClaim: ""          # foundry.oidc.namespacesClaim, when set
 service: {type: ClusterIP, port: 80}
 resources: {}
 commonLabels: {}
