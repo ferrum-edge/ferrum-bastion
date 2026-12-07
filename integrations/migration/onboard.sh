@@ -12,7 +12,7 @@
 #   4 validate     ferrum-edge validate --settings ferrum.conf --spec resources.yaml inside the pinned
 #                  Edge image digest (docker run --rm, read-only mounts, --network none)
 #   5 evaluate     ferrum-stack.yaml (profile migration-evaluation, compose target, own project, loopback);
-#                  `ferrum-bastion lock --update` + `deploy --env evaluation` when the CLI is on PATH and can
+#                  `ferrum-bastion lock` + `deploy --env evaluation` when the CLI is on PATH and can
 #                  express the settings, otherwise the Edge container directly in file mode on 127.0.0.1
 #   6 acceptance   Anvil (integrations/anvil/run-acceptance.sh) if installed, otherwise curl route probes
 #   7 cutover-plan.md   (human-approval gates; this script never changes DNS or load balancers)
@@ -440,8 +440,8 @@ else
 fi
 
 if [ "$via" = bastion ]; then
-  log "deploying with ferrum-bastion (lock --update, deploy --env evaluation) in $ev"
-  (cd "$ev" && ferrum-bastion lock --update && ferrum-bastion deploy --env evaluation) >"$ev/bastion.log" 2>&1 \
+  log "deploying with ferrum-bastion (lock, deploy --env evaluation) in $ev"
+  (cd "$ev" && ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive) >"$ev/bastion.log" 2>&1 \
     || { cat "$ev/bastion.log" >&2; die "$EXIT_DEPLOY" "ferrum-bastion deploy failed; see $ev/bastion.log"; }
   ready_cmd=()
 else

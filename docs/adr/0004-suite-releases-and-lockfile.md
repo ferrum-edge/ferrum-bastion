@@ -14,7 +14,8 @@ must run an identical build. ferrum-contracts publishes no cross-product matrix.
   one suite. Bastion refuses product versions outside the selected suite.
 - `ferrum-stack.lock` records exact artifacts (digests, sha256, commits, vendored chart hashes,
   contracts version, spec digest). Deploys use only the lock. The lock changes only through
-  `ferrum-bastion lock --update` and is reviewed like code.
+  `ferrum-bastion lock` (`deploy --update-lock` is refused for protected environments) and is
+  reviewed like code; `lock --check` and every deploying command refuse a missing or stale lock.
 - New upstream releases never upgrade a stack automatically. A scheduled workflow proposes a new
   suite release (pull request) after integration tests; customers adopt it by changing `suite:`
   and re-locking.

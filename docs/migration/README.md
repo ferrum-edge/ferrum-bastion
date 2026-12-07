@@ -140,7 +140,7 @@ Evidence (RESULTS.md case D):
 ## Deploy path (step 5)
 
 - **`ferrum-bastion`**: used when the CLI is on `PATH` **and** the converted settings can be expressed exactly
-  by `ferrum-stack.yaml`. The script runs `ferrum-bastion lock --update && ferrum-bastion deploy --env evaluation`
+  by `ferrum-stack.yaml`. The script runs `ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive`
   in `05-evaluation/`.
   - "Expressible" means no listener, TLS-path or other reserved variable (cli/src/validate.rs
     `RESERVED_EDGE_ENV`) has to be passed through, and no secret-looking variable is needed. The reasons are

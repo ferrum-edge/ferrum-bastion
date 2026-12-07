@@ -18,7 +18,7 @@ cd "${STACK_DIR:-.}"
 [[ -f ferrum-stack.yaml ]] || { echo "no ferrum-stack.yaml in ${STACK_DIR:-.}" >&2; exit 1; }
 
 ferrum-bastion validate
-# The lock changes only through `ferrum-bastion lock --update`, reviewed like code (ADR-0004).
+# The lock changes only through `ferrum-bastion lock`, reviewed like code (ADR-0004).
 ferrum-bastion lock --check
 ferrum-bastion plan --env "$env_name" -o json > "$out"
 
