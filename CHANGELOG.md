@@ -183,6 +183,15 @@ All notable changes to this project are documented here. The format follows
   with role `all`. Render refuses a data plane with no control-plane URL (BST-4113).
 - A repeated destroy of local-state infrastructure no longer fails with BST-6301 after a succeeded
   destroy; destroy renders selected targets that have no rendered directory.
+- Promotion evidence (`promotesFrom`, BST-5103) comes from the latest run that changed each source
+  target: a later `provision`, `destroy` or failed deployment takes it away until the target is
+  deployed and verified again, and a VM fleet whose blueprint installs Edge counts its
+  infrastructure apply as its deployment (it could never supply evidence before).
+- `--resume` refuses a run that already succeeded or that another run of the environment followed
+  (BST-5012): resuming it recorded old results as a new success without running anything.
+- In cp-dp mode a VM target with inline hosts is validated by what its hosts' groups run, so a
+  `role: all` target whose hosts are all data planes needs a reachable control plane (BST-3070,
+  BST-3072) and rollout waves order it as a data plane.
 
 ### Security
 
