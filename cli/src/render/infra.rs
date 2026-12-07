@@ -275,6 +275,50 @@ pub fn local_state_path(infra: &Infrastructure) -> String {
         .to_string()
 }
 
+/// Effective local state path of the OpenTofu working directory `dir`, read from its actual
+/// `backend.tf` (if present). Returns `Ok(Some(path))` when OpenTofu uses a local backend
+/// (either no `backend.tf`, or `backend "local" { ... }`), and `Ok(None)` when `backend.tf`
+/// configures a remote backend (`s3`, `azurerm`, `gcs`, etc.).
+pub fn effective_local_state_path(dir: &std::path::Path) -> Result<Option<String>> {
+    let backend_tf = dir.join("backend.tf");
+    let text = match std::fs::read_to_string(&backend_tf) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some("terraform.tfstate".into()));
+        }
+        Err(e) => return Err(BastionError::io(backend_tf.display(), e)),
+    };
+    let mut backend_kind: Option<&str> = None;
+    let mut local_path: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if backend_kind.is_none()
+            && let Some(rest) = trimmed.strip_prefix("backend ")
+            && let Some(after_quote) = rest.trim_start().strip_prefix('"')
+            && let Some((kind, _)) = after_quote.split_once('"')
+        {
+            backend_kind = Some(kind);
+            continue;
+        }
+        if backend_kind == Some("local")
+            && let Some((lhs, rhs)) = trimmed.split_once('=')
+            && lhs.trim() == "path"
+            && let Ok(parsed) = serde_json::from_str::<String>(rhs.trim())
+        {
+            local_path = Some(parsed);
+        }
+    }
+    match backend_kind {
+        None | Some("local") => Ok(Some(
+            local_path.unwrap_or_else(|| "terraform.tfstate".into()),
+        )),
+        Some(_) => Ok(None),
+    }
+}
+
 /// The target name as a cloud label value (`target_name`, tagged `bastion-target`): lowercase
 /// letters, digits and `-`, at most 63 characters, starting and ending alphanumeric. Target names
 /// also allow upper case, `.` and `_`, which GCP labels do not.
@@ -520,5 +564,38 @@ mod tests {
             s,
             "terraform {\n  backend \"s3\" {\n    bucket  = \"tf-state\"\n    encrypt = true\n    key     = \"ferrum/\\\"x\\\".tfstate\"\n  }\n}\n"
         );
+    }
+
+    #[test]
+    fn effective_local_state_path_reads_rendered_backend_tf() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            effective_local_state_path(d.path()).unwrap(),
+            Some("terraform.tfstate".into())
+        );
+
+        let mut local_cfg = BTreeMap::new();
+        local_cfg.insert("path".into(), json!("state-a.tfstate"));
+        std::fs::write(d.path().join("backend.tf"), backend_tf("local", &local_cfg)).unwrap();
+        assert_eq!(
+            effective_local_state_path(d.path()).unwrap(),
+            Some("state-a.tfstate".into())
+        );
+
+        std::fs::write(
+            d.path().join("backend.tf"),
+            backend_tf("local", &BTreeMap::new()),
+        )
+        .unwrap();
+        assert_eq!(
+            effective_local_state_path(d.path()).unwrap(),
+            Some("terraform.tfstate".into())
+        );
+
+        let mut s3_cfg = BTreeMap::new();
+        s3_cfg.insert("bucket".into(), json!("b"));
+        s3_cfg.insert("key".into(), json!("k"));
+        std::fs::write(d.path().join("backend.tf"), backend_tf("s3", &s3_cfg)).unwrap();
+        assert_eq!(effective_local_state_path(d.path()).unwrap(), None);
     }
 }

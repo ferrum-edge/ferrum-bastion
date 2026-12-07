@@ -17,6 +17,33 @@ pub const PLAYBOOK: &str = "playbooks/site.yml";
 pub const VERIFY_PLAYBOOK: &str = "playbooks/verify.yml";
 pub const REMOVE_PLAYBOOK: &str = "playbooks/remove.yml";
 
+/// Ensure `dir/playbooks/remove.yml` carries the current guarded removal playbook (enforcing
+/// `bastion_allowed_hosts` and `bastion_expected_host_ids` before any host mutation) while
+/// preserving the deployed `inventory.yml`, `group_vars/`, `host_vars/`, and `roles/` in `dir`.
+/// Refuses to run an unguarded legacy playbook if the current embedded bundle is absent.
+pub fn ensure_guarded_remove_playbook(dir: &std::path::Path) -> Result<()> {
+    let dest = dir.join(REMOVE_PLAYBOOK);
+    let embedded_path = format!("{BUNDLE}/{REMOVE_PLAYBOOK}");
+    if let Some(f) = crate::embedded::get(&embedded_path) {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| BastionError::io(parent.display(), e))?;
+        }
+        std::fs::write(&dest, f.contents).map_err(|e| BastionError::io(dest.display(), e))?;
+    }
+    let text = std::fs::read_to_string(&dest).map_err(|e| BastionError::io(dest.display(), e))?;
+    if !text.contains("bastion_allowed_hosts") || !text.contains("bastion_expected_host_ids") {
+        return Err(BastionError::failure(
+            "BST-6015",
+            format!(
+                "preserved {} does not enforce bastion_allowed_hosts and bastion_expected_host_ids; refusing to run unguarded VM removal",
+                REMOVE_PLAYBOOK
+            ),
+        )
+        .with_hint("re-render with a Bastion build that embeds the guarded Ansible bundle before destroying"));
+    }
+    Ok(())
+}
+
 /// Edge secret-capable variables and the `spec.secrets` entry feeding each.
 pub const EDGE_SECRET_VARS: &[(&str, &str, &str)] = &[
     (

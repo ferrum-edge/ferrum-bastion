@@ -509,6 +509,10 @@ pub struct Executor<'a> {
     pub run_id: String,
     pub force_unlock: bool,
     pub allow_load_test: bool,
+    /// VM inventory aliases explicitly approved via `--accept-vm-host-id` for this run.
+    /// Their previous `vmHostIds` bindings stay intact on disk until `identify.yml` succeeds
+    /// and observes the replacement machine identities.
+    pub accept_vm_host_ids: BTreeSet<String>,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -972,6 +976,11 @@ impl<'a> Executor<'a> {
                 )?
                 .map(|r| r.vm_host_ids)
                 .unwrap_or_default();
+                let accept_list: Vec<String> = self.accept_vm_host_ids.iter().cloned().collect();
+                let mut identify_expected_ids = expected_host_ids.clone();
+                for h in &self.accept_vm_host_ids {
+                    identify_expected_ids.remove(h);
+                }
                 let build_guard_vars = |ids: &BTreeMap<String, String>| -> Value {
                     let mut m = serde_json::Map::new();
                     if !allowed_hosts.is_empty() {
@@ -985,8 +994,9 @@ impl<'a> Executor<'a> {
                     }
                     Value::Object(m)
                 };
+                let mut identified_before_site = false;
                 if tc.dir.join(render::vm::IDENTIFY_PLAYBOOK).is_file() {
-                    let guard = build_guard_vars(&expected_host_ids);
+                    let guard = build_guard_vars(&identify_expected_ids);
                     let id_spec = tc.ansible_with_opts(
                         self.ctx,
                         render::vm::IDENTIFY_PLAYBOOK,
@@ -1039,13 +1049,15 @@ impl<'a> Executor<'a> {
                         ));
                     }
                     if let Some(mismatch) =
-                        vm_host_id_mismatch(&expected_host_ids, &identified, &[])
+                        vm_host_id_mismatch(&expected_host_ids, &identified, &accept_list)
                     {
                         return Err(BastionError::failure("BST-6015", mismatch).with_hint(
                             "confirm the previous VM is stopped and pass --accept-vm-host-id <host> to adopt the rebuilt machine under this alias",
                         ));
                     }
-                    // Durably record all discovered host identities BEFORE `site.yml` mutates any host.
+                    // Durably record all discovered host identities (including accepted
+                    // replacements) ONLY AFTER identify.yml succeeds on the full host set and
+                    // BEFORE `site.yml` mutates any host.
                     if let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -1064,8 +1076,14 @@ impl<'a> Executor<'a> {
                         rec.vm_hosts.sort();
                         rec.save(self.ctx.state)?;
                     }
+                    identified_before_site = true;
                 }
-                let guard = build_guard_vars(&expected_host_ids);
+                let site_expected_ids = if identified_before_site {
+                    &expected_host_ids
+                } else {
+                    &identify_expected_ids
+                };
+                let guard = build_guard_vars(site_expected_ids);
                 let mut spec = tc.ansible_with_opts(
                     self.ctx,
                     render::vm::PLAYBOOK,
@@ -1084,14 +1102,35 @@ impl<'a> Executor<'a> {
                         "playbook site.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)",
                     ));
                 }
+                let completed_names: BTreeSet<String> = completed.keys().cloned().collect();
+                let extra: Vec<String> = completed_names
+                    .difference(&allowed_hosts)
+                    .cloned()
+                    .collect();
+                if !extra.is_empty() && !allowed_hosts.is_empty() {
+                    return Err(BastionError::failure(
+                        "BST-6015",
+                        format!(
+                            "playbook site.yml completed on unexpected host(s) {}: refusing to record unrecorded host(s)",
+                            extra.join(", ")
+                        ),
+                    ));
+                }
                 // Verify machine identities match any recorded binding and merge converged hosts.
+                let site_exempt: &[String] = if identified_before_site {
+                    &[]
+                } else {
+                    &accept_list
+                };
                 if let Some(mut rec) = crate::state::DeploymentRecord::load(
                     self.ctx.state,
                     self.ctx.stack(),
                     self.ctx.env(),
                     &tc.target.name,
                 )? {
-                    if let Some(mismatch) = vm_host_id_mismatch(&rec.vm_host_ids, &completed, &[]) {
+                    if let Some(mismatch) =
+                        vm_host_id_mismatch(&rec.vm_host_ids, &completed, site_exempt)
+                    {
                         return Err(BastionError::failure("BST-6015", mismatch).with_hint(
                             "confirm the previous VM is stopped and pass --accept-vm-host-id <host> to adopt the rebuilt machine under this alias",
                         ));
@@ -2167,19 +2206,35 @@ impl<'a> Executor<'a> {
                 LiveOwner::Absent => {
                     // If DeploymentRecord.kubernetes.secretKeys already recorded deployed keys for
                     // this Secret (for example the Secret was accidentally deleted while persistent
-                    // data remains), still subject its generated keys to the recovery / BST-6113
-                    // check so an unrecoverable credential (like Nexus's `secret-key`) is never
-                    // silently regenerated.
-                    if let Some(rec_keys) = recorded_keys.get(s.name) {
-                        for (k_name, _, gen_name) in gen_keys {
-                            if rec_keys.iter().any(|x| x == k_name) {
-                                missing_entries.push((
-                                    s.name.to_string(),
-                                    k_name.to_string(),
-                                    gen_name,
-                                    true,
-                                ));
+                    // data remains), OR if cluster-side prior-use evidence exists for Nexus
+                    // (a surviving `ferrum-nexus` Helm release or Nexus data PVC on a fresh runner
+                    // without local state), still subject its generated keys to the recovery /
+                    // BST-6113 check so an unrecoverable credential (like Nexus's `secret-key`) is
+                    // never silently regenerated.
+                    let rec_keys = recorded_keys.get(s.name);
+                    let mut nexus_prior_use: Option<bool> = None;
+                    for (k_name, _, gen_name) in gen_keys {
+                        let in_record = rec_keys.is_some_and(|ks| ks.iter().any(|x| x == k_name));
+                        let prev_deployed = if in_record {
+                            true
+                        } else if gen_name == secretplan::NEXUS_SECRET_KEY {
+                            if let Some(cached) = nexus_prior_use {
+                                cached
+                            } else {
+                                let has_prior = self.nexus_prior_use_in_cluster(tc, ns)?;
+                                nexus_prior_use = Some(has_prior);
+                                has_prior
                             }
+                        } else {
+                            false
+                        };
+                        if prev_deployed {
+                            missing_entries.push((
+                                s.name.to_string(),
+                                k_name.to_string(),
+                                gen_name,
+                                true,
+                            ));
                         }
                     }
                     continue;
@@ -2318,6 +2373,47 @@ impl<'a> Executor<'a> {
             found.into_iter().map(|(k, (v, _))| (k, v)).collect(),
             missing_keys_in,
         ))
+    }
+
+    /// Cluster-side prior-use check for Ferrum Nexus when `ferrum-nexus-credentials` is absent
+    /// and local `DeploymentRecord.kubernetes.secretKeys` has no entry (e.g. a fresh CI runner).
+    /// Returns `Ok(true)` if the `ferrum-nexus` Helm release or any Nexus data PVC exists in `ns`,
+    /// failing closed with `BST-6113` if either probe fails so Nexus's encryption `secret-key` is
+    /// never silently regenerated against surviving Nexus data.
+    fn nexus_prior_use_in_cluster(&self, tc: &TargetCtx, ns: &str) -> Result<bool> {
+        let releases = self
+            .helm_releases(tc, "^ferrum-nexus$", false)
+            .map_err(|e| {
+                BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "could not check for an existing ferrum-nexus release in {ns} while ferrum-nexus-credentials is absent: {}",
+                        e.message
+                    ),
+                )
+            })?;
+        if !releases.is_empty() {
+            return Ok(true);
+        }
+        let spec = tc.kubectl(&[
+            "get",
+            "pvc",
+            "-l",
+            "app.kubernetes.io/instance=ferrum-nexus",
+            "-o",
+            "jsonpath={.items[*].metadata.name}",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not check for existing ferrum-nexus PVCs in {ns} while ferrum-nexus-credentials is absent: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        Ok(!out.stdout.trim().is_empty())
     }
 
     fn secret_manifest(

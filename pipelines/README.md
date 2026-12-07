@@ -68,9 +68,11 @@ promotion evidence without exporting `.bastion/secrets/`:
     job-level reruns (`github.run_attempt != '1'`) against a frozen staging artifact.
   - GitLab CI: `resource_group: ferrum-bastion-release` prevents staging and production jobs from
     executing concurrently, and `deploy:production` queries the GitLab Deployments API
-    (`environment=staging&order_by=updated_at&sort=desc&per_page=100`, filtering to deployments that
-    actually executed: `running`, `success`, `failed`, or `canceled`, so unstarted `blocked`/`created`
-    staging approval gates do not falsely block a valid promotion) using `BASTION_GITLAB_API_TOKEN`
+    (`environment=staging&order_by=updated_at&sort=desc&per_page=100`, ignoring unstarted
+    `blocked`/`created` approval gates and `canceled`/`failed` rows whose `deployable.started_at`
+    is explicitly `null`, while keeping `running`/`success` and failing closed on any started
+    failure/cancellation or row whose start state cannot be determined) using
+    `BASTION_GITLAB_API_TOKEN`
     — which MUST be configured as a **masked, protected CI/CD variable scoped strictly to the
     `production` environment** (never `All (default)` or merge-request pipelines) backed by a
     Reporter-role project access token with `read_api` scope (also enable GitLab's "Skip outdated

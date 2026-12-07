@@ -167,10 +167,11 @@ deploy:production:
       if [ -z "${BASTION_STATE_DIR:-}" ]; then
         # When not using shared persistent BASTION_STATE_DIR, verify via the GitLab Deployments
         # API that this pipeline is still the latest staging deployment that actually executed
-        # (ignoring unstarted blocked/created approval gates, while keeping running/failed/canceled
-        # runs that may have changed staging). Scope BASTION_GITLAB_API_TOKEN as a masked,
-        # protected variable on the `production` environment ONLY (Reporter role, read_api scope)
-        # so merge-request and plan jobs never receive it.
+        # (ignoring unstarted blocked/created approval gates and canceled/failed rows whose job
+        # provably never started, while keeping running/success and any failed/canceled row that
+        # started or whose start state cannot be determined). Scope BASTION_GITLAB_API_TOKEN as a
+        # masked, protected variable on the `production` environment ONLY (Reporter role, read_api
+        # scope) so merge-request and plan jobs never receive it.
         if [ -z "${BASTION_GITLAB_API_TOKEN:-}" ]; then
           echo "Set BASTION_STATE_DIR (shared live state) or configure BASTION_GITLAB_API_TOKEN" \
             "(masked, protected, scoped to production only, read_api) to verify frozen staging" \
@@ -192,7 +193,10 @@ deploy:production:
         latest_exec="$(printf '%s' "$body" | jq -c '
           [.[] | select(
             .status == "running" or .status == "success"
-            or .status == "failed" or .status == "canceled"
+            or ((.status == "failed" or .status == "canceled")
+                and ((.deployable == null)
+                     or (.deployable | has("started_at") | not)
+                     or (.deployable.started_at != null)))
           )] | .[0] // empty')"
         latest_pipeline="$(printf '%s' "$latest_exec" | jq -r '.deployable.pipeline.id // empty')"
         latest_status="$(printf '%s' "$latest_exec" | jq -r '.status // empty')"

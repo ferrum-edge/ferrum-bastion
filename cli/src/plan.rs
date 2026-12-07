@@ -747,6 +747,52 @@ pub fn render_digest(ctx: &Context, targets: &[&Target], base: &str) -> Result<S
     render_digest_for_scope(ctx, targets, base, render::RenderScope::Full)
 }
 
+/// Replace an absolute stack-directory prefix (`base`, with trailing slash) by `./` in rendered
+/// text or plan commands, removing shell/dotenv single quotes that were only needed because `base`
+/// itself contained spaces or characters requiring quoting.
+pub fn normalize_portable_base(text: &str, base: &str) -> String {
+    if base.is_empty() {
+        return text.to_string();
+    }
+    let replaced = text.replace(base, "./");
+    if !base.contains('\'')
+        && base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+%^".contains(c))
+    {
+        return replaced;
+    }
+    // Strip single quotes around `'./<safe>'` tokens that only needed quoting before `base` was
+    // normalized to `./`.
+    let mut out = String::with_capacity(replaced.len());
+    let mut rest = replaced.as_str();
+    while let Some(idx) = rest.find("'./") {
+        out.push_str(&rest[..idx]);
+        let after_open = &rest[idx + 1..];
+        if let Some(close) = after_open.find('\'') {
+            let token = &after_open[..close];
+            let safe = !token.is_empty()
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+%^".contains(c));
+            if safe {
+                out.push_str(token);
+            } else {
+                out.push('\'');
+                out.push_str(token);
+                out.push('\'');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str(&rest[idx..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// [`render_digest`] limited to `scope`: `provision` hashes only managed-infrastructure renders
 /// (so it does not depend on unbuilt application images), `deploy` hashes application renders
 /// and the Edge file-mode resources document, and `apply`/`plan` hash both.
@@ -761,20 +807,20 @@ pub fn render_digest_for_scope(
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
-    let state_base = format!("{}/", ctx.state.root.display());
+    // Render against a portable logical state root (`./.bastion`) BEFORE serialization so
+    // external `--state-dir` paths containing spaces never introduce spurious dotenv/shell quotes
+    // into Compose `BASTION_SECRETS_DIR` or `README.md`.
+    let portable_state = crate::state::StateDir::new(PathBuf::from("./.bastion"));
+    let portable_ctx = Context {
+        state: &portable_state,
+        ..*ctx
+    };
     for t in targets {
-        let (files, _) = render::render_target_scoped_files(ctx, t, scope)?;
+        let (files, _) = render::render_target_scoped_files(&portable_ctx, t, scope)?;
         // The render manifest only repeats per-file hashes of un-normalized contents.
         for f in files.iter().filter(|f| f.path != render::MANIFEST_FILE) {
             let contents = match std::str::from_utf8(&f.contents) {
-                Ok(text) => {
-                    let normalized = text.replace(&state_base, "./.bastion/");
-                    if !base.is_empty() {
-                        normalized.replace(base, "./").into_bytes()
-                    } else {
-                        normalized.into_bytes()
-                    }
-                }
+                Ok(text) => normalize_portable_base(text, base).into_bytes(),
                 _ => f.contents.clone(),
             };
             for part in [t.name.as_bytes(), f.path.as_bytes(), &contents] {

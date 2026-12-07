@@ -130,18 +130,22 @@ Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate
   `vmHostIds`) and `PLAY RECAP` (`ok > 0`, `failed=0`, `unreachable=0`), records converged VM
   hostnames and machine identities in `DeploymentRecord`, and requires `verify` (BST-7001) and
   `destroy` (BST-6015, which skips managed-infrastructure teardown) to cover every recorded host
-  and match its recorded machine identity before mutating hosts. To decommission a host removed
-  from the stack/inventory, pass `--retire-vm-host <host>` (repeatable) to `deploy`, `apply`, or
-  `destroy` (BST-5014 refuses retiring any host still present in inline `vm.hosts` or external
-  inventory; on `destroy`, retiring dead inline hosts pins `remove.yml` to the remaining hosts via
-  `--limit` and `bastion_allowed_hosts`, and if every recorded host is explicitly retired and no
-  active hosts remain, `remove.yml` is skipped so managed infrastructure can still be torn down;
-  removing inline `vm.hosts` on a previously deployed VM target with managed infrastructure is
-  refused with BST-6015 until every recorded host is retired). To adopt a VM rebuilt in place under
-  the same inventory alias, pass `--accept-vm-host-id <host>` (repeatable) to `deploy`, `apply`, or
-  `destroy`. On each host, `bastion.json` accumulates the Ferrum product roles installed by Bastion
-  across redeploys, and `remove.yml` refuses removal if the current inventory omits any recorded
-  product role.
+  and match its recorded machine identity before mutating hosts. On `destroy`, Bastion refreshes
+  any preserved legacy `playbooks/remove.yml` to the current guarded playbook while keeping the
+  deployed `inventory.yml` and variables, pins `remove.yml` to the target's authorized host set via
+  `--limit` and `bastion_allowed_hosts`, and rejects unexpected host completion markers. To
+  decommission a host removed from the stack/inventory, pass `--retire-vm-host <host>` (repeatable)
+  to `deploy`, `apply`, or `destroy` (BST-5014 refuses retiring any host still present in inline
+  `vm.hosts` or external inventory; on `destroy`, retiring dead inline hosts pins `remove.yml` to
+  the remaining hosts via `--limit` and `bastion_allowed_hosts`, and if every recorded host is
+  explicitly retired and no active hosts remain, `remove.yml` is skipped so managed infrastructure
+  can still be torn down; removing inline `vm.hosts` on a previously deployed VM target with
+  managed infrastructure is refused with BST-6015 until every recorded host is retired). To adopt a
+  VM rebuilt in place under the same inventory alias, pass `--accept-vm-host-id <host>` (repeatable)
+  to `deploy`, `apply`, or `destroy` (previous `vmHostIds` stay intact until `identify.yml`
+  succeeds, and a data-keeping `destroy` retains the observed replacement `host_id`). On each host,
+  `bastion.json` accumulates the Ferrum product roles installed by Bastion across redeploys, and
+  `remove.yml` refuses removal if the current inventory omits any recorded product role.
   A vm target with managed infrastructure and no hosts is *blueprint-installed*: the blueprint
   creates the instances and installs Edge; Bastion provisions it and skips Ansible (BST-3073).
   The blueprint's Edge mode variable (`edge_mode` on aws-vm-fleet, `mode` on azure-vmss-fleet
