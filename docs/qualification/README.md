@@ -61,10 +61,11 @@ provider can be called more than `partial`.
   - AWS: one `t4g.small`, one NAT gateway, one internet-facing NLB.
   - Azure: one `Standard_B2s`, a NAT gateway, one public load balancer, a resource group created for the run.
   - Google Cloud: one `e2-small`, Cloud NAT, one passthrough network load balancer.
-- The deploy phase has a hard step timeout (`ttl_minutes`), and every other step before teardown
-  has its own timeout (build 20, prepare 10, probe 20 minutes). The job timeout, `ttl_minutes + 120`,
-  is the sum of all step timeouts plus a margin, so teardown always gets its full 45 minutes, however
-  long the earlier steps took.
+- The deploy phase has a hard step timeout (`ttl_minutes`), and every other step of the job has
+  its own timeout, setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5,
+  prepare 10, probe 20 minutes). The job timeout, `ttl_minutes + 145`, is the sum of all step
+  timeouts (teardown, record and upload included) plus a margin, so teardown always gets its full
+  45 minutes, however long the earlier steps took.
 - Teardown runs with fresh credentials. On AWS it assumes the role again for a one-hour session
   right before teardown, so an expired deploy session cannot stop the cleanup. Google Cloud
   (workload identity federation) and Azure (`ARM_USE_OIDC`) obtain new tokens from the job's OIDC
