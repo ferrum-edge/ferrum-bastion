@@ -70,12 +70,16 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
     Secrets whose values Bastion generated are created only once.
   - **Nexus master key (`nexusSecretKey`)**: Nexus uses `nexusSecretKey` to encrypt persisted
     settings, so the general source-store rotation procedure does **not** apply to it; replacing
-    the key in place renders existing Nexus settings unreadable. On Kubernetes, `deploy` validates
-    any externally sourced `nexusSecretKey` written to `ferrum-nexus-credentials` against the
-    target's established key fingerprints (`ferrum-nexus-key-marker`, `DeploymentRecord`, and the
-    live `ferrum-nexus-credentials` Secret while Nexus exists) and fails closed (`BST-6113`) on
-    mismatch. Migrating `nexusSecretKey` from `generate` to an external store is permitted when the
-    exact existing key value is supplied.
+    the key in place renders existing Nexus settings unreadable. Across Kubernetes, Compose, and
+    Linux VM (Ansible) deployments, `deploy` validates the resolved `nexusSecretKey` against the
+    target's established key fingerprints (Kubernetes: `ferrum-nexus-key-marker`,
+    `DeploymentRecord`, and live `ferrum-nexus-credentials` while Nexus exists; Compose: existing
+    `nexus.env`, `DeploymentRecord`, and existing Compose Nexus containers/volumes; Linux VMs:
+    `DeploymentRecord`, installed `ferrum-nexus.secrets.env`, and the retained
+    `.bastion-nexus-key.sha256` marker in Nexus's data directory) and fails closed (`BST-6113` in
+    the CLI; task failure in `ferrum_nexus`) before overwriting credentials or restarting Nexus.
+    Migrating `nexusSecretKey` from `generate` to an external store is permitted when the exact
+    existing key value is supplied.
   - **Bastion-managed PostgreSQL (`postgresPassword`)**: the official PostgreSQL container image
     only applies `POSTGRES_PASSWORD` when initializing an empty `PGDATA` volume; changing the
     Secret or env file alone does not update existing database role passwords inside PostgreSQL. To

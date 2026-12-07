@@ -442,6 +442,11 @@ pub struct DeploymentRecord {
     /// while the original VM is still running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vm_host_ids: BTreeMap<String, String>,
+    /// Non-secret SHA-256 fingerprint (`"sha256:<hex>"`) of `NEXUS_SECRET_KEY` deployed for a
+    /// non-Kubernetes target (Compose or VM), retained across data-keeping destroys so a redeploy
+    /// or recovery never silently replaces the master encryption key against existing Nexus data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus_key_fingerprint: Option<String>,
     /// True when a target's recorded VM hosts were all explicitly retired via `--retire-vm-host`
     /// during a data-keeping destroy, making the resulting empty `vm_hosts` set authoritative so
     /// a follow-up destroy never falls back to an external inventory that may hold another
@@ -491,6 +496,11 @@ pub struct KubernetesRecord {
     /// bound to this target.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secret_fingerprints: BTreeMap<String, String>,
+    /// Non-secret SHA-256 fingerprint (`"sha256:<hex>"`) of an externally sourced `nexusSecretKey`
+    /// written by Bastion into `ferrum-nexus-credentials` (kept separate from
+    /// `secret_fingerprints`, which tracks Bastion-generated credentials for destroy retention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_nexus_key_fingerprint: Option<String>,
     /// The Edge resources ConfigMap.
     #[serde(default)]
     pub config_map: bool,
@@ -607,6 +617,9 @@ impl KubernetesRecord {
                 .entry(gen_name.clone())
                 .or_insert_with(|| fp.clone());
         }
+        if self.external_nexus_key_fingerprint.is_none() {
+            self.external_nexus_key_fingerprint = earlier.external_nexus_key_fingerprint.clone();
+        }
         self.config_map |= earlier.config_map;
         self.namespace_created |= earlier.namespace_created;
         if self.cluster_uid.is_none() {
@@ -666,6 +679,7 @@ impl DeploymentRecord {
             kubernetes: None,
             vm_hosts: Vec::new(),
             vm_host_ids: BTreeMap::new(),
+            nexus_key_fingerprint: None,
             vm_hosts_retired: false,
             data_kept_by: None,
             pending_run: None,

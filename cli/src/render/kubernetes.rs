@@ -1662,6 +1662,7 @@ pub fn deployed_inventory(
         secrets,
         secret_keys: Default::default(),
         secret_fingerprints: Default::default(),
+        external_nexus_key_fingerprint: None,
         config_map,
         namespace_created,
         manifest_objects,

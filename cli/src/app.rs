@@ -1328,12 +1328,16 @@ fn record_attempts(
         // replacement identities; a failed `--accept-vm-host-id` attempt must never erase a
         // previous machine-identity binding.
         let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
+        let nexus_key_fingerprint = previous
+            .as_ref()
+            .and_then(|r| r.nexus_key_fingerprint.clone());
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
                 kubernetes,
                 vm_hosts,
                 vm_host_ids,
+                nexus_key_fingerprint,
                 infra_only,
                 ..prev
             },
@@ -1342,6 +1346,7 @@ fn record_attempts(
                 r.kubernetes = kubernetes;
                 r.vm_hosts = vm_hosts;
                 r.vm_host_ids = vm_host_ids;
+                r.nexus_key_fingerprint = nexus_key_fingerprint;
                 r.infra_only = infra_only;
                 r
             }
@@ -1673,10 +1678,14 @@ fn record_deployments(
         // `identify.yml` / `site.yml` already persisted the new host_id for any host accepted via
         // `--accept-vm-host-id` into `previous.vm_host_ids`, so preserve them here.
         let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
+        let nexus_key_fingerprint = previous
+            .as_ref()
+            .and_then(|r| r.nexus_key_fingerprint.clone());
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
         record.vm_hosts = vm_hosts;
         record.vm_host_ids = vm_host_ids;
+        record.nexus_key_fingerprint = nexus_key_fingerprint;
         record.vm_hosts_retired = if mode == Mode::Provision {
             previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
         } else {
@@ -1725,6 +1734,7 @@ fn kubernetes_record(
         secrets: exec::managed_secret_names(l),
         secret_keys: BTreeMap::new(),
         secret_fingerprints: BTreeMap::new(),
+        external_nexus_key_fingerprint: None,
         config_map: l.config_file.is_some(),
         namespace_created: l.create_namespace,
         manifest_objects: objects

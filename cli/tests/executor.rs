@@ -15827,3 +15827,452 @@ fn external_nexus_secret_key_refuses_mismatch_and_allows_matching_migration() {
         "matching external key migration must preserve exact secret-key bytes"
     );
 }
+
+/// Round-27 Sol F1: Switching an already-installed PostgreSQL `Deployment/ferrum-nexus` to a
+/// referenced PostgreSQL database via `externalSecret:` MUST durably record `storage: referenced`
+/// in both any owned `ferrum-nexus-key-marker` and `DeploymentRecord` BEFORE applying
+/// `ExternalSecret/ferrum-nexus-db` (aborting if marker persistence fails), and MUST also update
+/// an existing owned marker after a matching external key-source migration.
+#[test]
+fn external_secret_nexus_db_switch_records_storage_before_applying_manifest() {
+    let f = k8s_fixture();
+    edit_stack(
+        &f,
+        "            namespace: ferrum\n",
+        "            namespace: ferrum\n            createNamespace: true\n",
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    object(&cluster, "deployment", "ferrum-nexus", OWNED);
+    cluster.lock().unwrap().deployment_secret_refs.insert(
+        "ferrum-nexus".into(),
+        vec!["ferrum-nexus-credentials".into(), "ferrum-nexus-db".into()],
+    );
+    // Clear old managed `ferrum-nexus-db` for ExternalSecret controller handoff.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .remove(&("secret".into(), "ferrum-nexus-db".into()));
+        c.secret_data.remove("ferrum-nexus-db");
+    }
+
+    // Switch Nexus DB to referenced PostgreSQL via `externalSecret:`.
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url:\n              externalSecret:\n                storeName: aws-secrets\n                storeKind: ClusterSecretStore\n                remoteKey: staging/ferrum/nexus-db-url\n",
+    );
+    f.lock();
+
+    // Part 1: If persisting `ferrum-nexus-key-marker` fails, `ExternalSecret/ferrum-nexus-db`
+    // MUST NOT be created or applied.
+    let fail_marker = k8s_fake_on(&cluster);
+    fail_marker.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        if v["kind"].as_str() == Some("ConfigMap")
+            && v["metadata"]["name"].as_str() == Some("ferrum-nexus-key-marker")
+        {
+            return CommandOutput::failed(1, "simulated marker apply failure");
+        }
+        CommandOutput::ok("applied")
+    });
+    let (code, doc) = f.json(&fail_marker, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "marker failure must abort k8s_manifests: {doc:#}");
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("externalsecret".into(), "ferrum-nexus-db".into())),
+        "ExternalSecret/ferrum-nexus-db must NOT be created when marker persistence fails"
+    );
+
+    // Part 2: Marker updates to `referenced` BEFORE `ExternalSecret/ferrum-nexus-db` is created,
+    // and failing at `ferrum-edge` before `ferrum-nexus` still retains key, marker, and namespace
+    // on `destroy --delete-data`.
+    let write_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fake_es = k8s_fake_on(&cluster);
+    let order_apply = write_order.clone();
+    let cluster_apply = cluster.clone();
+    fake_es.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        let kind = v["kind"].as_str().unwrap_or("");
+        let name = v["metadata"]["name"].as_str().unwrap_or("");
+        order_apply.lock().unwrap().push(format!("{kind}/{name}"));
+        {
+            let mut c = cluster_apply.lock().unwrap();
+            let k = kind.to_ascii_lowercase();
+            if k == "configmap" && v.get("data").is_some_and(Value::is_object) {
+                c.cm_data.insert(name.to_string(), v["data"].clone());
+            }
+            c.objects
+                .insert((k, name.to_string()), v["metadata"]["labels"].to_string());
+        }
+        CommandOutput::ok("applied")
+    });
+    let order_create = write_order.clone();
+    let cluster_create = cluster.clone();
+    fake_es.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        let kind = v["kind"].as_str().unwrap_or("");
+        let name = v["metadata"]["name"].as_str().unwrap_or("");
+        order_create.lock().unwrap().push(format!("{kind}/{name}"));
+        create_from_stdin(&cluster_create, spec)
+    });
+    fake_es.fail(
+        &["helm", "upgrade", "--install", "ferrum-edge"],
+        1,
+        "simulated edge upgrade failure after ExternalSecret apply",
+    );
+    let (code, doc) = f.json(&fake_es, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "expected ferrum-edge failure: {doc:#}");
+
+    let order = write_order.lock().unwrap().clone();
+    let marker_pos = order
+        .iter()
+        .position(|x| x == "ConfigMap/ferrum-nexus-key-marker")
+        .unwrap_or_else(|| panic!("marker not written: {order:?}"));
+    let es_pos = order
+        .iter()
+        .position(|x| x == "ExternalSecret/ferrum-nexus-db")
+        .unwrap_or_else(|| panic!("ExternalSecret/ferrum-nexus-db not created: {order:?}"));
+    assert!(
+        marker_pos < es_pos,
+        "ferrum-nexus-key-marker MUST be updated BEFORE ExternalSecret/ferrum-nexus-db is created: {order:?}"
+    );
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .cm_data
+            .get("ferrum-nexus-key-marker")
+            .and_then(|d| d.get("storage"))
+            .and_then(Value::as_str),
+        Some("referenced")
+    );
+
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--delete-data",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    assert!(
+        c.objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "ExternalSecret PG->referenced switch MUST preserve ferrum-nexus-credentials on --delete-data"
+    );
+    assert!(
+        c.objects
+            .contains_key(&("configmap".into(), "ferrum-nexus-key-marker".into())),
+        "ExternalSecret PG->referenced switch MUST preserve ferrum-nexus-key-marker on --delete-data"
+    );
+    assert!(
+        c.objects
+            .contains_key(&("namespace".into(), "ferrum".into())),
+        "ExternalSecret PG->referenced switch MUST preserve namespace on --delete-data"
+    );
+}
+
+/// Round-27 Sol F2: Compose and VM deploys MUST NOT silently replace an installed `NEXUS_SECRET_KEY`
+/// with a mismatched key or write an unverified generated key against an existing Compose Nexus
+/// data volume on a fresh state directory.
+#[test]
+fn compose_and_vm_nexus_key_guard_refuses_mismatch_and_fresh_runner_overwrite() {
+    // Part 1: Compose target with Nexus enabled.
+    let f = Fixture::new("local-compose");
+    let key_file = f.dir.join("compose-nexus-key.txt");
+    let orig_key = "compose-orig-nexus-master-key-32chars!!";
+    let wrong_key = "compose-wrong-nexus-master-key-32chars!";
+    std::fs::write(&key_file, format!("{orig_key}\n")).unwrap();
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    edit_stack(
+        &f,
+        "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+        &format!(
+            "    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      publicUrl: http://127.0.0.1:8787\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n  secrets:\n    nexusSecretKey:\n      file: {}\n",
+            key_file.display()
+        ),
+    );
+    f.lock();
+
+    let compose_fake = FakeRunner::new();
+    compose_fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+    compose_fake.ok(&["docker", "ps"], "");
+    compose_fake.ok(&["docker", "network", "ls"], "");
+    compose_fake.ok(&["docker", "volume", "ls"], "");
+    compose_fake.ok(&["docker", "compose", "up"], "");
+    compose_fake.ok(
+        &["ps", "--all", "--format", "json"],
+        r#"{"Service":"edge","State":"running","Health":"healthy"}
+{"Service":"postgres","State":"running","Health":"healthy"}
+{"Service":"foundry","State":"running","Health":"healthy"}
+{"Service":"nexus","State":"running","Health":"healthy"}
+"#,
+    );
+    let (code, doc) = f.json(&compose_fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let nexus_env_path = f.state().join("secrets/demo/dev/nexus.env");
+    let orig_env_text = std::fs::read_to_string(&nexus_env_path).unwrap();
+    assert!(orig_env_text.contains(orig_key));
+
+    // Point key file at wrong key -> MUST fail with BST-6113 WITHOUT overwriting `nexus.env`.
+    std::fs::write(&key_file, format!("{wrong_key}\n")).unwrap();
+    let (code, doc) = f.json(&compose_fake, &["deploy", "--env", "dev"]);
+    assert_ne!(
+        code, 0,
+        "mismatched Compose nexusSecretKey must fail: {doc:#}"
+    );
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "mismatched Compose nexusSecretKey must fail with BST-6113: {doc:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&nexus_env_path).unwrap(),
+        orig_env_text,
+        "nexus.env must remain untouched on key mismatch"
+    );
+
+    // Fresh empty state directory against an existing Compose Nexus volume -> MUST fail BST-6113.
+    let fresh_state = tempfile::tempdir().unwrap();
+    let fresh_fake = FakeRunner::new();
+    fresh_fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+    fresh_fake.ok(&["docker", "ps"], "");
+    fresh_fake.ok(&["docker", "network", "ls"], "");
+    fresh_fake.ok(
+        &["docker", "volume", "ls"],
+        "demo_dev_nexus-data\tdemo_dev\tmanaged\tdemo\tdev\n",
+    );
+    let (code, stdout, stderr) = common::run_args(
+        &fresh_fake,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "dev".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "fresh state dir against existing Compose Nexus volume must fail: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("BST-6113") || stderr.contains("BST-6113"),
+        "fresh state dir against existing Compose Nexus volume must fail BST-6113: {stdout}\n{stderr}"
+    );
+    assert!(
+        !fresh_state
+            .path()
+            .join("secrets/demo/dev/nexus.env")
+            .exists(),
+        "unverified nexus.env must not be written on fresh state dir"
+    );
+
+    // Part 2: VM target with retained `nexusKeyFingerprint` refuses mismatched key before running
+    // ansible-playbook.
+    let vm = Fixture::new("vm-gateway");
+    let vm_key_file = vm.dir.join("vm-nexus-key.txt");
+    let vm_db_file = vm.dir.join("vm-nexus-db.txt");
+    let vm_edge_sec_file = vm.dir.join("vm-edge-sec.txt");
+    let vm_orig = "vm-orig-nexus-master-key-32-chars!!!";
+    let vm_wrong = "vm-wrong-nexus-master-key-32-chars!!";
+    std::fs::write(&vm_key_file, format!("{vm_orig}\n")).unwrap();
+    std::fs::write(
+        &vm_db_file,
+        "postgres://user:pass@rds.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    std::fs::write(&vm_edge_sec_file, "vm-edge-secret-value-32-chars-0123\n").unwrap();
+    edit_stack(
+        &vm,
+        "    edge:\n",
+        &format!(
+            "    nexus:\n      enabled: false\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n    edge:\n"
+        ),
+    );
+    edit_stack(
+        &vm,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {{file: {}}}\n        products:\n          nexus:\n            enabled: true\n            database: nexus\n            publicUrl: https://portal.example.com\n        secrets:\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n          nexusSecretKey: {{file: {}}}\n",
+            vm_db_file.display(),
+            vm_edge_sec_file.display(),
+            vm_edge_sec_file.display(),
+            vm_edge_sec_file.display(),
+            vm_key_file.display()
+        ),
+    );
+    vm.lock();
+
+    // Deploy once with `vm_orig` so Bastion itself persists `nexusKeyFingerprint` into
+    // `DeploymentRecord`.
+    let vm_fake_1 = vm_fake();
+    let (code, doc) = vm.json(&vm_fake_1, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "initial VM deploy must succeed: {doc:#}");
+    let state = ferrum_bastion::state::StateDir::new(vm.state());
+    let rec = ferrum_bastion::state::DeploymentRecord::load(&state, "edge-gw", "staging", "dc1")
+        .unwrap()
+        .unwrap();
+    let vm_orig_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(vm_orig.as_bytes())
+    );
+    assert_eq!(
+        rec.nexus_key_fingerprint.as_deref(),
+        Some(vm_orig_fp.as_str()),
+        "initial VM deploy must record nexusKeyFingerprint"
+    );
+
+    std::fs::write(&vm_key_file, format!("{vm_wrong}\n")).unwrap();
+    let vm_fake_2 = vm_fake();
+    let (code, doc) = vm.json(&vm_fake_2, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "mismatched VM nexusSecretKey must fail: {doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "mismatched VM nexusSecretKey must fail with BST-6113: {doc:#}"
+    );
+    assert!(
+        find(&vm_fake_2.calls(), &["ansible-playbook"]).is_empty(),
+        "ansible-playbook must not run when VM nexusSecretKey disagrees with DeploymentRecord"
+    );
+}
+
+/// Round-27 Sol F3: An externally sourced (`file:`) `nexusSecretKey` written to Bastion-managed
+/// `ferrum-nexus-credentials` MUST persist its fingerprint in
+/// `DeploymentRecord.kubernetes.externalNexusKeyFingerprint` (separate from generated
+/// `secretFingerprints`), refuse a mismatched recovery key when `ferrum-nexus-credentials` is
+/// absent, fail closed with BST-6113 on a fresh runner when both the live Secret and fingerprints
+/// are absent while Nexus prior use exists, and permit recovery when the exact original key matches.
+#[test]
+fn external_nexus_key_persists_fingerprint_and_refuses_unverified_missing_secret() {
+    let f = k8s_fixture();
+    let key_file = f.dir.join("ext-nexus-key.txt");
+    let orig_key = "external-nexus-master-key-value-32b!";
+    let wrong_key = "wrong-recovery-nexus-master-key-32b!";
+    std::fs::write(&key_file, format!("{orig_key}\n")).unwrap();
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        secrets:\n          nexusSecretKey:\n            file: {}\n",
+            key_file.display()
+        ),
+    );
+    f.lock();
+
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let state = ferrum_bastion::state::StateDir::new(f.state());
+    let rec = ferrum_bastion::state::DeploymentRecord::load(&state, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    let k8s = rec.kubernetes.as_ref().unwrap();
+    let expected_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(orig_key.as_bytes())
+    );
+    assert_eq!(
+        k8s.external_nexus_key_fingerprint.as_deref(),
+        Some(expected_fp.as_str()),
+        "externalNexusKeyFingerprint must be recorded for externally sourced Managed Secret"
+    );
+    assert!(
+        !k8s.secret_fingerprints.contains_key("nexusSecretKey"),
+        "external key must not populate generated secretFingerprints"
+    );
+
+    // Simulate namespace recovery: `ferrum-nexus-credentials` is lost while Nexus release/data
+    // survives.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .remove(&("secret".into(), "ferrum-nexus-credentials".into()));
+        c.secret_data.remove("ferrum-nexus-credentials");
+    }
+
+    // Sub-case A: Same state dir with WRONG external key -> refused BST-6113.
+    std::fs::write(&key_file, format!("{wrong_key}\n")).unwrap();
+    let fake_a = k8s_fake_on(&cluster);
+    fake_a.ok(&["helm", "list"], r#"[{"name":"ferrum-nexus"}]"#);
+    let (code, doc) = f.json(&fake_a, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "wrong external recovery key must fail: {doc:#}");
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "wrong external recovery key must fail BST-6113: {doc:#}"
+    );
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "ferrum-nexus-credentials must not be recreated with wrong key"
+    );
+
+    // Sub-case B: Fresh runner (no DeploymentRecord, no marker, no live Secret, live ferrum-nexus
+    // release exists) -> fails closed BST-6113.
+    let fresh_state = tempfile::tempdir().unwrap();
+    let fake_b = k8s_fake_on(&cluster);
+    fake_b.ok(&["helm", "list"], r#"[{"name":"ferrum-nexus"}]"#);
+    let (code, stdout, stderr) = common::run_args(
+        &fake_b,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "fresh runner with missing Secret and no fingerprint must fail: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("BST-6113") || stderr.contains("BST-6113"),
+        "fresh runner missing Secret + no fingerprint must fail BST-6113: {stdout}\n{stderr}"
+    );
+
+    // Sub-case C: Same state dir with EXACT original key -> recovers cleanly.
+    std::fs::write(&key_file, format!("{orig_key}\n")).unwrap();
+    let fake_c = k8s_fake_on(&cluster);
+    fake_c.ok(&["helm", "list"], r#"[{"name":"ferrum-nexus"}]"#);
+    let (code, doc) = f.json(&fake_c, &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "matching external recovery key must succeed: {doc:#}"
+    );
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "ferrum-nexus-credentials must be recreated on verified recovery"
+    );
+}
