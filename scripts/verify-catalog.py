@@ -275,18 +275,22 @@ def check_charts(products: dict, report: Report) -> None:
                     report.check(found == want, f"{what}: {path}/Chart.yaml is {found[0]} {found[1]} (app {found[2]}), the catalog has {want[0]} {want[1]} (app {want[2]})")
 
 
+_LISTINGS: dict[str, list | None] = {}
+
+
 def github_tree_sha(repository: str, ref: str, path: str) -> str | None:
-    """The git tree id of `path` at `ref` in a github.com repository (anonymous contents API)."""
+    """The git tree id of `path` at `ref` in a github.com repository (anonymous contents API; one
+    request per parent directory and ref, which keeps within the anonymous rate limit)."""
     owner_repo = repository.removeprefix("https://github.com/").strip("/")
     parent, _, name = path.strip("/").rpartition("/")
-    text = fetch_text(f"https://api.github.com/repos/{owner_repo}/contents/{parent}?ref={ref}")
-    try:
-        listing = json.loads(text or "null")
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(listing, list):
-        return None
-    return next((e.get("sha") for e in listing if e.get("name") == name and e.get("type") == "dir"), None)
+    url = f"https://api.github.com/repos/{owner_repo}/contents/{parent}?ref={ref}"
+    if url not in _LISTINGS:
+        try:
+            listing = json.loads(fetch_text(url) or "null")
+        except json.JSONDecodeError:
+            listing = None
+        _LISTINGS[url] = listing if isinstance(listing, list) else None
+    return next((e.get("sha") for e in _LISTINGS[url] or [] if e.get("name") == name and e.get("type") == "dir"), None)
 
 
 def check_dependencies(report: Report) -> list[str]:
@@ -438,10 +442,9 @@ def online(products: dict, dependency_refs: list[str], report: Report) -> None:
                 have = vendored_tree.tree_sha(local) if local.is_dir() else None
                 source = chart.get("source") or {}
                 want = github_tree_sha(str(source.get("git", repo)), str(tag), str(source.get("path")))
-                report.check(
-                    want is not None and have == want,
-                    f"online: {pid} {version.get('version')} chart {chart.get('name')}: {chart['vendoredPath']} is tree {have}, {source.get('path')} at {tag} is {want}",
-                )
+                what = f"online: {pid} {version.get('version')} chart {chart.get('name')}"
+                if report.check(want is not None, f"{what}: cannot read the tree of {source.get('path')} at {tag} from GitHub"):
+                    report.check(have == want, f"{what}: {chart['vendoredPath']} is tree {have}, {source.get('path')} at {tag} is {want}")
             sums_name = version.get("checksumsAsset") or dist.get("checksumsAsset")
             if assets and sums_name:
                 sums = parse_sums(fetch_text(base_url + sums_name) or "")
