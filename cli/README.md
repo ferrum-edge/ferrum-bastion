@@ -260,6 +260,17 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   managed infrastructure and `--delete-data` is not given, destroy refuses before any prompt or
   removal (BST-5203, exit 5). Pass `--delete-data` to destroy the blueprint, or `--target` to
   destroy only other targets.
+- Destroy acts on what the stack names now, so it first compares that with what each selected
+  target was deployed to, recorded as `identity` in its deployed render's `bastion.render.json`
+  (Compose project; kube context and namespace; a VM `inventoryFile`; the provider and
+  blueprint of managed infrastructure). A difference, a deployed render that records none
+  (written by an older build), or (destroying the whole environment) a deployed render of a
+  target the stack no longer has refuses the destroy before any prompt or removal (BST-5204,
+  exit 5): restore those values (or check out the stack as deployed), destroy, then change them.
+  A destroy for which nothing was deployed from this state directory (no deployed render of a
+  selected target and no `deploy`, `apply` or `provision` in the history: another stack or
+  environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
+  reporting success, and removes nothing.
 - Kubernetes ownership: Helm releases carry the labels `bastion.ferrumedge.com/stack`,
   `/environment` and `/ownership=managed` (`helm upgrade --labels`). Destroy first takes the
   coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
@@ -341,6 +352,7 @@ Rules worth knowing:
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
+| BST-5204 | destroy: the stack no longer names what a target was deployed to (`identity` in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5) |
 | BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step |
 | BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
 | BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels; `up` and `down` act on the whole project, so neither is run |

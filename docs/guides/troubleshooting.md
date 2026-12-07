@@ -297,7 +297,9 @@ fleet behind an internal load balancer), the target is reported as not verified 
 BST-7002 means the state directory holds no deployment of this stack and environment. `verify`
 and `drift` compare with the last deployment recorded there, as do `status`, `diff` and
 `destroy`, so run them with the same `--state-dir` (default `.bastion/` next to the stack file)
-as the deploy.
+as the deploy. `destroy` fails with it (and removes nothing) when there is neither a deployed
+render of a selected target nor a deployment in the history, instead of reporting a success
+that left the real deployment running; a renamed stack or environment has its own state.
 
 ## Kubernetes ownership
 
@@ -351,6 +353,20 @@ balancer it created go with it. There is no variant that keeps the data, so `des
 before it asks for confirmation or removes anything, in any environment. Pass `--delete-data` to
 destroy the blueprint, or `--target <name>` to destroy only targets without managed
 infrastructure. Infrastructure with `ownership: existing` is never touched.
+
+### `target <name> was deployed to ... but the stack now names ...` (BST-5204, exit 5)
+
+`destroy` removes what the stack names now: the Compose project, the kube context and
+namespace, the VM inventory file, the infrastructure blueprint. Every deployment records those
+values as `identity` in the deployed render (`.bastion/deployed/<stack>/<env>/<target>/bastion.render.json`).
+When the stack names something else, a destroy would look in the wrong place, find nothing,
+and report success while the deployment keeps running, so it refuses before it asks for
+confirmation. Restore the values the message shows as deployed (or check out the stack as it
+was deployed), run `destroy`, then change them. The same code refuses a deployed render that
+records no identity (written by an older build: deploy again with this version first), and a
+destroy of the whole environment while the deployed render holds a target the stack no longer
+has (destroy that target with the stack as it was, pass `--target` for the others, or remove its
+directory if that deployment is gone).
 
 ### `namespace <ns>: left in place, its remaining objects could not be listed`
 

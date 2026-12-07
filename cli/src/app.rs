@@ -1564,6 +1564,7 @@ fn cmd_destroy(
             "pass --delete-data to destroy the blueprint, or --target to destroy only other targets",
         ));
     }
+    check_destroy_identity(s, &p)?;
     let what = format!(
         "destroy the Bastion-managed deployment of {stack}/{env} ({}){}",
         s.selected(&p.eff)
@@ -1578,6 +1579,7 @@ fn cmd_destroy(
         }
     );
     deploy::confirm_env(&env, confirm, s.interactive, s.prompt, &what, "BST-5202")?;
+    check_something_deployed(s, &p)?;
     p.state.ensure()?;
     let run_id = state::new_run_id()?;
     let _dl = DeployLock::acquire(&p.state, &stack, &env, &state::holder(&run_id, "destroy"))?;
@@ -1646,6 +1648,134 @@ fn cmd_destroy(
         human,
         exit,
     ))
+}
+
+/// `key=value` pairs of a recorded or current target identity.
+fn show_identity(v: &Value) -> String {
+    match v.as_object() {
+        Some(m) if !m.is_empty() => m
+            .iter()
+            .map(|(k, x)| match x.as_str() {
+                Some(s) => format!("{k}={s}"),
+                None => format!("{k}={x}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => "nothing recorded".into(),
+    }
+}
+
+/// Before a destroy asks for confirmation or removes anything: it acts on what the stack names
+/// now, so each selected target with a deployed render must have been deployed with the same
+/// identity (the Compose project, kube context and namespace, ...), and a destroy of the whole
+/// environment must not leave out a target the stack no longer has (its render would be
+/// removed and its deployment left running). Both are BST-5204. Otherwise a destroy would
+/// report success while the real deployment keeps running.
+fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
+    let ctx = p.ctx();
+    let (stack, env) = (ctx.stack(), ctx.env());
+    let root = p.state.deployed_dir(stack, env);
+    let selected = s.selected(&p.eff);
+    let restore = "restore those values in the stack (or check out the stack as it was deployed), run destroy, then change them; if that deployment no longer exists, remove its directory under the deployed render";
+    for t in &selected {
+        let dir = root.join(&t.name);
+        if !dir.is_dir() {
+            continue;
+        }
+        let current = render::identity(&p.eff, t);
+        match render::recorded_identity(&dir) {
+            Some(r) if r == current => {}
+            Some(r) => {
+                return Err(BastionError::policy(
+                    "BST-5204",
+                    format!(
+                        "target {} was deployed to {} but the stack now names {}: destroy would act on the new names and leave that deployment running; nothing was removed",
+                        t.name,
+                        show_identity(&r),
+                        show_identity(&current)
+                    ),
+                )
+                .with_hint(format!("{restore} ({})", dir.display())));
+            }
+            None => {
+                return Err(BastionError::policy(
+                    "BST-5204",
+                    format!(
+                        "the deployed render of target {} ({}) does not record what it was deployed to; nothing was removed",
+                        t.name,
+                        dir.join(render::MANIFEST_FILE).display()
+                    ),
+                )
+                .with_hint(
+                    "it was written by an older ferrum-bastion or by hand: deploy the environment again with this version, which records it, then destroy",
+                ));
+            }
+        }
+    }
+    if s.g().targets.is_empty() && root.is_dir() {
+        let names: Vec<&str> = selected.iter().map(|t| t.name.as_str()).collect();
+        let mut gone: Vec<String> = std::fs::read_dir(&root)
+            .map_err(|e| BastionError::io(root.display(), e))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join(render::MANIFEST_FILE).is_file())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !names.contains(&n.as_str()))
+            .collect();
+        gone.sort();
+        if !gone.is_empty() {
+            return Err(BastionError::policy(
+                "BST-5204",
+                format!(
+                    "{stack}/{env} has a deployed render of {} that the stack no longer has: destroying the environment would remove that render and leave the deployment running; nothing was removed",
+                    gone.join(", ")
+                ),
+            )
+            .with_hint(format!(
+                "destroy them first with the stack as it was deployed, or pass --target for the targets the stack still has; if they no longer exist, remove their directories under {}",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Something must have been deployed from this state directory for a destroy to report
+/// anything but failure: a deployed render of a selected target, or a deployment (`deploy`,
+/// `apply` or `provision`, succeeded or partial) in the history (BST-7002, nothing removed).
+fn check_something_deployed(s: &Session, p: &Prepared) -> Result<()> {
+    let ctx = p.ctx();
+    let (stack, env) = (ctx.stack(), ctx.env());
+    let root = p.state.deployed_dir(stack, env);
+    let selected = s.selected(&p.eff);
+    if !selected.iter().any(|t| root.join(&t.name).is_dir()) {
+        let deployed = state::read_history(&p.state, stack, env)?.iter().any(|e| {
+            matches!(
+                e.get("command").and_then(Value::as_str),
+                Some("deploy") | Some("apply") | Some("provision")
+            ) && matches!(
+                e.get("status").and_then(Value::as_str),
+                Some("succeeded") | Some("partial")
+            )
+        });
+        if !deployed {
+            return Err(BastionError::failure(
+                "BST-7002",
+                format!(
+                    "nothing has been deployed for {stack}/{env} from this state directory ({} holds no deployed render of {}, and the history records no deployment): nothing was removed",
+                    root.display(),
+                    selected
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .with_hint(
+                "if it was deployed under another stack or environment name, or with another --state-dir, destroy it with those",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Destroy actions of one run (`status`: done, failed or skipped).

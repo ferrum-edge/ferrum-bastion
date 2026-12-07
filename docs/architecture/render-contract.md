@@ -15,7 +15,9 @@ Change this document in the same pull request as any change to an interface it d
 ```
 rendered/<stack>/<environment>/<target>/
   bastion.render.json        # metadata: stack, environment, target, suite, lock digest,
-                             # generator version, and sha256 of every file written
+                             # identity (what destroy acts on: compose project, kube context
+                             # and namespace, VM inventory file, infrastructure provider and
+                             # blueprint), generator version, and sha256 of every file written
   README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
   <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
   <parameter files>          # generated, listed per target type below

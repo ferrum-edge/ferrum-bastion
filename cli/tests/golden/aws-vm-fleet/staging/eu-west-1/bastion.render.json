@@ -10,6 +10,12 @@
     "name": "ferrum-bastion",
     "version": "0.1.0"
   },
+  "identity": {
+    "infrastructure": {
+      "blueprint": "aws-vm-fleet",
+      "provider": "aws"
+    }
+  },
   "kind": "RenderManifest",
   "lockDigest": "<LOCK_DIGEST>",
   "profile": "gateway",

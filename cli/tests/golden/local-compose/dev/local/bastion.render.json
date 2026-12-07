@@ -9,6 +9,9 @@
     "name": "ferrum-bastion",
     "version": "0.1.0"
   },
+  "identity": {
+    "composeProject": "demo_dev"
+  },
   "kind": "RenderManifest",
   "lockDigest": "<LOCK_DIGEST>",
   "profile": "local",

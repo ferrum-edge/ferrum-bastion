@@ -3154,3 +3154,130 @@ fn compose_up_and_down_refuse_a_project_bastion_does_not_own() {
     assert_eq!(code, 1, "{doc:#}");
     assert!(find(&fake.calls(), &["down"]).is_empty());
 }
+
+/// The `identity` of a deployed render (`bastion.render.json`).
+fn deployed_identity(f: &Fixture, stack: &str, env: &str, target: &str) -> Value {
+    let text = std::fs::read_to_string(f.state().join(format!(
+        "deployed/{stack}/{env}/{target}/bastion.render.json"
+    )))
+    .unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["identity"].clone()
+}
+
+/// Destroy acts on what the stack names now: when that differs from what a target was
+/// deployed to (recorded in its deployed render), it refuses before asking or removing
+/// anything, instead of reporting success while the deployment keeps running.
+#[test]
+fn destroy_refuses_when_the_stack_no_longer_names_what_was_deployed() {
+    // Kubernetes: the namespace changed after the deployment.
+    let f = k8s_fixture();
+    let (_, fake) = deployed_cluster(&f, &[]);
+    assert_eq!(
+        deployed_identity(&f, "shop", "staging", "eu-west"),
+        json!({"context": "staging-eu-west", "namespace": "ferrum"})
+    );
+    edit_stack(&f, "namespace: ferrum", "namespace: ferrum-v2");
+    f.lock();
+    let (code, doc) = f.json(&fake, DESTROY);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5204"), "{doc:#}");
+    assert!(
+        text.contains("namespace=ferrum,") || text.contains("namespace=ferrum but"),
+        "{doc:#}"
+    );
+    assert!(text.contains("namespace=ferrum-v2"), "{doc:#}");
+    assert_eq!(mutations(&fake), Vec::<String>::new());
+    assert!(f.state().join("deployed/shop/staging/eu-west").is_dir());
+
+    // Compose: another project name.
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    assert_eq!(
+        deployed_identity(&f, "demo", "dev", "local"),
+        json!({"composeProject": "demo_dev"})
+    );
+    edit_stack(
+        &f,
+        "          compose:\n",
+        "          compose:\n            projectName: demo-next\n",
+    );
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5204")
+            && text.contains("composeProject=demo_dev")
+            && text.contains("composeProject=demo-next"),
+        "{doc:#}"
+    );
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+
+    // A deployed render that records no identity (an older build) cannot be checked.
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    let manifest = f
+        .state()
+        .join("deployed/demo/dev/local/bastion.render.json");
+    let mut m: Value = serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    m.as_object_mut().unwrap().remove("identity");
+    std::fs::write(&manifest, m.to_string()).unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("does not record"), "{doc:#}");
+    assert!(fake.calls().is_empty());
+
+    // A target the stack no longer has (renamed): destroying the environment would remove its
+    // render and leave it running.
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    edit_stack(&f, "        - name: local\n", "        - name: laptop\n");
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-5204") && text.contains("deployed render of local"),
+        "{doc:#}"
+    );
+    assert!(fake.calls().is_empty());
+    assert!(f.state().join("deployed/demo/dev/local").is_dir());
+}
+
+/// Without a deployed render and without a deployment in the history (another stack or
+/// environment name, another state directory), destroy fails instead of reporting success.
+#[test]
+fn destroy_of_nothing_deployed_is_not_a_success() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert!(doc.to_string().contains("BST-7002"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    assert!(!f.state().join("deployed/demo/dev").exists());
+
+    // After a deployment whose render was removed, destroy still runs (the history records the
+    // deployment).
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+    std::fs::remove_dir_all(f.state().join("deployed/demo/dev")).unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(find(&fake.calls(), &["down", "--remove-orphans"]).len(), 1);
+}
