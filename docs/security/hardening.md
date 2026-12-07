@@ -59,8 +59,9 @@ Also set:
 
 - `maintenanceWindow` (`days`, `start`, `durationMinutes`; times are UTC): deployments outside it are
   refused unless `--ignore-maintenance-window` is given (BST-5102);
-- `promotesFrom`: the source environment's last successful deployment must have used the same lock
-  (BST-5103). That record lives in the state directory, so run promotions from one state directory
+- `promotesFrom`: for every target of the source environment, the latest successful deployment (a
+  run whose verification passed) must have used the same lock (BST-5103). A run limited with
+  `--target` counts only for the targets it ran. That record lives in the state directory, so run promotions from one state directory
   (for example a single CI workspace or a shared, access-controlled volume).
 
 ## Kubernetes targets

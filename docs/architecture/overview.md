@@ -102,7 +102,8 @@ Environments contain targets (regions, clusters, VM groups). A rollout runs wave
 inside a wave run in parallel up to `maxParallel`. A failure stops new work in that environment
 (`haltOnFailure`) and never triggers changes in other targets or environments. Protected environments
 require explicit confirmation, honour maintenance windows, and can require promotion
-(`promotesFrom`: the same lock digest must have succeeded in the previous environment).
+(`promotesFrom`: every target of the previous environment must have been deployed and verified
+successfully with the same lock digest).
 
 ## State and ownership
 

@@ -587,17 +587,35 @@ fn policy_gates(s: &Session, p: &Prepared, flags: &DeployFlags, mode: Mode) -> R
         .with_hint("wait for the window or pass --ignore-maintenance-window"));
     }
     if let Some(src) = &p.eff.env.promotes_from {
+        // Evidence covers every target of the source environment (a `--target` subset is not
+        // enough), each with a succeeded deployment, verification included, under this lock.
         let digest = p.lock.digest();
-        match state::last_successful_lock(&p.state, p.eff.stack(), src)? {
-            Some(d) if d == digest => {}
-            Some(d) => {
-                return Err(BastionError::policy("BST-5103", format!("{env} promotes from {src}, whose last successful deployment used lock {d}, not {digest}"))
-                    .with_hint(format!("deploy this lock to {src} first")));
-            }
-            None => {
-                return Err(BastionError::policy("BST-5103", format!("{env} promotes from {src}, which has no successful deployment recorded in {}", p.state.root.display()))
-                    .with_hint(format!("deploy {src} first (with the same state directory)")));
-            }
+        let source = load::effective(&p.loaded, &p.catalog, src)?;
+        let targets: Vec<String> = source.env.targets.iter().map(|t| t.name.clone()).collect();
+        let gaps = state::promotion_gaps(&p.state, p.eff.stack(), src, &targets, &digest)?;
+        if !gaps.is_empty() {
+            let detail: Vec<String> = gaps
+                .iter()
+                .map(|g| match g {
+                    state::PromotionGap::NeverDeployed(t) => {
+                        format!("target {t} has no successful deployment recorded")
+                    }
+                    state::PromotionGap::OtherLock(t, d) => {
+                        format!("target {t} was last deployed successfully with lock {d}")
+                    }
+                })
+                .collect();
+            return Err(BastionError::policy(
+                "BST-5103",
+                format!(
+                    "{env} promotes from {src}, but {src} has not been deployed and verified with lock {digest} on every target: {}",
+                    detail.join("; ")
+                ),
+            )
+            .with_hint(format!(
+                "deploy this lock to every target of {src} first (with the same state directory, {})",
+                p.state.root.display()
+            )));
         }
     }
     Ok(())

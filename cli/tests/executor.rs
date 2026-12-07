@@ -1460,6 +1460,67 @@ fn secret_values_never_reach_output_untrimmed_or_encoded() {
 }
 
 #[test]
+fn promotion_needs_every_source_target_deployed_with_the_lock() {
+    let f = Fixture::new("vm-gateway");
+    let mut stack = std::fs::read_to_string(f.stack()).unwrap();
+    for (env, file) in [
+        ("FERRUM_EDGE_ADMIN_JWT", "admin.jwt"),
+        ("FERRUM_EDGE_BASIC_AUTH_HMAC", "hmac"),
+        ("FERRUM_EDGE_METRICS_BEARER", "bearer"),
+    ] {
+        std::fs::write(
+            f.dir.join(file),
+            format!("{file}-value-0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+        stack = stack.replace(&format!("{{env: {env}}}"), &format!("{{file: {file}}}"));
+    }
+    std::fs::write(f.stack(), stack).unwrap();
+    // Two staging targets.
+    edit_stack(
+        &f,
+        "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
+        "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n        - name: dc2\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n",
+    );
+    f.lock();
+    let production = ["deploy", "--env", "production", "--confirm", "production"];
+    // Staging deployed on one of its two targets only: not promotion evidence.
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc1"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &production);
+    assert_eq!(code, 5, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-5103"), "{doc:#}");
+    assert!(
+        text.contains("target dc2 has no successful deployment recorded"),
+        "{doc:#}"
+    );
+    assert!(!text.contains("target dc1"), "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    // A failed verification on dc2 is not evidence either: the run is not succeeded.
+    let fake = FakeRunner::new();
+    fake.fail(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        2,
+        "fatal: gw-3 unhealthy",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc2"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(&FakeRunner::new(), &production);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("target dc2"), "{doc:#}");
+    // Every staging target deployed and verified with this lock: production may proceed.
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dc2"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &production);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+}
+
+#[test]
 fn vm_deploy_passes_secrets_through_the_environment_only() {
     let f = Fixture::new("vm-gateway");
     // Point the secret refs at files instead of the operator's environment.

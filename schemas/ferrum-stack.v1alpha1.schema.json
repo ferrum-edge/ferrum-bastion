@@ -462,7 +462,7 @@
         "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}, "minItems": 1},
         "rollout": {"$ref": "#/$defs/rollout"},
         "maintenanceWindow": {"$ref": "#/$defs/maintenanceWindow"},
-        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose last successful lock digest must equal this one before deploy"}
+        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose every target must have been deployed and verified successfully with this lock digest before deploy"}
       }
     },
     "stackSpec": {

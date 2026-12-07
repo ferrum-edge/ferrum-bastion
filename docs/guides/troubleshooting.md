@@ -344,7 +344,7 @@ infrastructure. Infrastructure with `ownership: existing` is never touched.
 |---|---|---|
 | BST-5101 | deploying needs confirmation | pass `--confirm <env>`, or type the environment name at the prompt |
 | BST-5102 | outside the maintenance window | wait for the window, or pass `--ignore-maintenance-window` |
-| BST-5103 | promotion: the source environment has no successful deployment with this lock | deploy the same lock to the `promotesFrom` environment first, from the same state directory |
+| BST-5103 | promotion: a target of the source environment has no successful, verified deployment with this lock (the message names each target) | deploy the same lock to every target of the `promotesFrom` environment first, from the same state directory |
 | BST-4003 | `--update-lock` | run `ferrum-bastion lock` and commit the change |
 | BST-5104 | infrastructure apply needs confirmation (outside protected environments, after the plan; a protected environment asks before the plan, BST-5101) | review the plan, then pass `--yes` (or `--confirm <env>`) |
 | BST-5105 | the saved infrastructure plan destroys or replaces resources | review the plan, then confirm interactively or pass `--allow-destroy` (current source) |
