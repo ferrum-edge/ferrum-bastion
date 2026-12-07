@@ -2305,7 +2305,7 @@ mod tests {
     #[test]
     fn tail_redacts_before_cutting() {
         let r = Redactor::new();
-        let key = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nline-two-of-the-key-material-xyz\n-----END PRIVATE KEY-----";
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nline-two-of-the-key-material-xyz\n-----END PRIVATE KEY-----"; // gitleaks:allow (test stand-in, not a key)
         r.add(key);
         // Cutting first would keep the last two lines of the key, which alone match nothing.
         let t = tail(&r, &format!("error: bad input\n{key}\n"), 2);

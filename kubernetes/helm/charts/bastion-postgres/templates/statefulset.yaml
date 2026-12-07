@@ -4,6 +4,9 @@ kind: StatefulSet
 metadata:
   name: {{ include "bastion-postgres.fullname" . }}
   namespace: {{ .Release.Namespace }}
+  annotations:
+    checkov.io/skip1: CKV_K8S_40=postgres alpine runs as its built-in uid 70, which owns PGDATA (see values.yaml)
+    checkov.io/skip2: CKV_K8S_35=evaluation-only database; the password comes from a Secret reference, never the manifest
   labels:
     {{- include "bastion-postgres.labels" (dict "root" .) | nindent 4 }}
 spec:

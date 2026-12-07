@@ -11,6 +11,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: reference-service
+  annotations:
+    checkov.io/skip1: CKV_K8S_21=kustomization.yaml sets the namespace (reference-apps)
+    checkov.io/skip2: CKV_K8S_14=kustomization.yaml images replaces the name with a pushed digest
+    checkov.io/skip3: CKV_K8S_43=the rendered image is pinned by digest (all-zero and unpullable until edited)
+    checkov.io/skip4: CKV_K8S_15=images are pinned by digest, so IfNotPresent cannot run a different image
 spec:
   replicas: 2
   revisionHistoryLimit: 5

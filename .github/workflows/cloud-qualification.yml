@@ -10,6 +10,7 @@ name: Cloud qualification
 
 on:
   workflow_dispatch:
+    # checkov:skip=CKV_GHA_7: Manual qualification run: provider, region, TTL and the authorization phrase are inputs by design; it builds no artifact.
     inputs:
       provider:
         description: Cloud provider

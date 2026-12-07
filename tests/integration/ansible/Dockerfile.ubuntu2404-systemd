@@ -1,5 +1,8 @@
 # Test fixture only: an Ubuntu 24.04 "VM" with systemd as PID 1 and Python for Ansible.
 # Used by tests/integration/ansible/run.sh; never shipped. Base pinned by digest (resolved 2026-12-06).
+# checkov:skip=CKV_DOCKER_3: A stand-in VM: systemd must run as root (PID 1).
+# checkov:skip=CKV_DOCKER_2: systemd is PID 1; the test checks the Edge unit and /health itself.
+# checkov:skip=CKV2_DOCKER_1: sudo is installed for Ansible become on the stand-in host, never run in the build.
 FROM docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ENV DEBIAN_FRONTEND=noninteractive container=docker
 RUN apt-get update \

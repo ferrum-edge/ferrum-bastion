@@ -95,6 +95,9 @@ lint-terraform:
 security: ## Secret scanning and IaC policy scanning
 	@if $(call have,gitleaks); then gitleaks dir --no-banner --redact .; fi
 	@if $(call have,checkov); then checkov --config-file .checkov.yaml -d .; fi
+	@# Bastion's own charts. checkov renders each into the default namespace while the templates use
+	@# the release namespace (-n), so CKV_K8S_21 is skipped for this Helm scan only.
+	@if $(call have,checkov); then checkov -d kubernetes/helm/charts --framework helm --skip-check CKV_K8S_21 --quiet --compact; fi
 
 .PHONY: test-terraform
 test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn-lint for AWS, Azure, GCP

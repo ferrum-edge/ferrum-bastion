@@ -69,7 +69,7 @@ var allTags = union(tags, {
 })
 
 // Built-in role "Key Vault Secrets User".
-var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
+var keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // gitleaks:allow (public built-in role definition ID)
 
 var proxyRules = [
   {

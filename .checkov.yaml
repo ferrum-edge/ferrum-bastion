@@ -3,13 +3,20 @@
 framework:
   - terraform
   - kubernetes
-  - helm
+  # helm: scanned by a second checkov run in `make security` (kubernetes/helm/charts only).
   - dockerfile
   - github_actions
   - secrets
 skip-path:
   - kubernetes/helm/vendor
+  # Generated helm output of the vendored chart above (regenerate-base.sh), not edited by hand.
+  - kubernetes/kustomize/base/ferrum-gateway.yaml
   - target
   - tests/integration/migration/.work
+skip-check:
+  # Entropy-only detector: here it fires on Secret names, secret keys and secret-store references
+  # (for example `existingSecret: ferrum-nexus-db`), never on a value. Secret values are scanned
+  # by gitleaks in the same `make security` run; the rule-based CKV_SECRET_* checks stay on.
+  - CKV_SECRET_6
 quiet: true
 compact: true

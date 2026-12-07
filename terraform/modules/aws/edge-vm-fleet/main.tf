@@ -326,6 +326,8 @@ resource "aws_iam_role" "instance" {
 # 2024 support only ssmmessages), no ssm:GetParameter(s), no State Manager or Run Command document
 # access. ssmmessages actions take no resource-level restriction, hence "*".
 data "aws_iam_policy_document" "ssm" {
+  # checkov:skip=CKV_AWS_111: AWS's documented minimal Session Manager policy; ssmmessages actions take no resource-level restriction.
+  # checkov:skip=CKV_AWS_356: Same reason: "*" is the only resource these Session Manager actions accept.
   count = var.enable_ssm ? 1 : 0
 
   statement {

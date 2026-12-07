@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn json_strings_with_escapes_are_redacted() {
         let r = Redactor::new();
-        r.add("-----BEGIN PRIVATE KEY-----\nabcdefghijkl\n-----END PRIVATE KEY-----\n");
+        r.add("-----BEGIN PRIVATE KEY-----\nabcdefghijkl\n-----END PRIVATE KEY-----\n"); // gitleaks:allow (test stand-in, not a key)
         let v = serde_json::json!({"detail": ["key: -----BEGIN PRIVATE KEY-----\nabcdefghijkl\n-----END PRIVATE KEY-----\n"]});
         let out = serde_json::to_string(&r.redact_value(&v)).unwrap();
         assert!(!out.contains("abcdefghijkl"), "{out}");

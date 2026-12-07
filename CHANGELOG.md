@@ -82,6 +82,14 @@ All notable changes to this project are documented here. The format follows
   `products.edge.configFile`, and the blueprint's Edge mode variable (`edge_mode` / `mode`) is set
   from `products.edge.mode`. A second `resources_yaml` (BST-3019) or a conflicting mode (BST-3021) in
   `infrastructure.variables` is a validation error.
+- `make security` (the CI security job) passes on a clean checkout. False positives carry their reason
+  next to the resource (`# checkov:skip=` comments, `checkov.io/skipN` annotations on the Alloy
+  sample, the optional Secret-reader RoleBinding and the `bastion-postgres` StatefulSet,
+  `gitleaks:allow` on two test stand-in keys and a public Azure role ID). Bastion's own charts are
+  scanned in a separate Helm run without CKV_K8S_21 (checkov renders charts into `default`); the
+  generated kustomize base joins the vendored chart in `skip-path`; the entropy-only CKV_SECRET_6
+  is off (it flagged Secret names; gitleaks scans values). The `ferrum-foundry` and `ferrum-nexus`
+  charts do not render with their default values, so checkov does not scan them.
 
 ### Security
 

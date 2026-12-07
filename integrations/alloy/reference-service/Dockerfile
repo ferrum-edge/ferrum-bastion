@@ -33,3 +33,4 @@ ENV FERRUM_ALLOY_BIND=0.0.0.0:8080
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/reference-service"]
+# checkov:skip=CKV_DOCKER_2: Distroless image without a shell or HTTP client; Kubernetes probes and the Compose healthcheck use /livez and /readyz.
