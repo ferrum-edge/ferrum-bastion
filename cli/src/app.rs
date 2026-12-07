@@ -701,17 +701,28 @@ fn experimental_components(
     out
 }
 
-/// Render every selected target into `<state>/deployed/<stack>/<env>/<target>`.
-fn render_deployed(s: &Session, p: &Prepared) -> Result<(PathBuf, Vec<Diagnostic>)> {
+/// Render every selected target `mode` acts on into `<state>/deployed/<stack>/<env>/<target>`:
+/// `provision` acts only on targets with managed infrastructure, and leaves the deployed render
+/// of the others as it is (a render reads as a deployment to `status`, `drift`, `diff` and
+/// destroy's checks, so one must never appear for a target the run does not deploy).
+fn render_deployed(s: &Session, p: &Prepared, mode: Mode) -> Result<(PathBuf, Vec<Diagnostic>)> {
     let ctx = p.ctx();
     let root = p.state.deployed_dir(ctx.stack(), ctx.env());
     let mut diags = Vec::new();
     for t in s.selected(&p.eff) {
+        if !acts_on(mode, t) {
+            continue;
+        }
         let tr = render::render_target(&ctx, t)?;
         render::write_target_dir(&root.join(&t.name), &tr)?;
         diags.extend(tr.diagnostics);
     }
     Ok((root, diags))
+}
+
+/// Whether a `mode` run acts on `t`: `provision` only on targets with managed infrastructure.
+fn acts_on(mode: Mode, t: &Target) -> bool {
+    mode != Mode::Provision || t.managed_infra().is_some()
 }
 
 fn run_doc(run: &RunRecord, extra: Value) -> Value {
@@ -889,7 +900,7 @@ fn cmd_deploy(
         log: s.log,
     };
     let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
-    let (_, rdiags) = render_deployed(s, &p)?;
+    let (_, rdiags) = render_deployed(s, &p, mode)?;
     for d in &rdiags {
         (s.log)(&d.to_string());
     }

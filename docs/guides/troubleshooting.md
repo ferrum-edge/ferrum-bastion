@@ -538,8 +538,9 @@ The same code refuses:
 - a destroy of the whole environment while the state directory holds a deployment of a target
   the stack no longer has: destroy that target with the stack as it was, or pass `--target` for
   the others. If that deployment is gone, remove its record and its deployed directory. A target
-  that a destroy (targeted or not) removed without a failed action leaves no deployed directory,
-  and with `--delete-data` no record, so retiring a target is: `destroy --target <name>
+  that a destroy (targeted or not) removed without a failed action leaves no deployed directory
+  (a later `provision` renders only targets with managed infrastructure, so it brings none
+  back), and with `--delete-data` no record, so retiring a target is: `destroy --target <name>
   --delete-data`, then remove it from the stack. Without `--delete-data` its record stays for the
   data it kept, and this check names the target until that data is removed (or its record is).
 

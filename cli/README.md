@@ -198,7 +198,7 @@ With `-o json` every command prints exactly one JSON object to stdout with
   locks/<stack>/<env>.lock    deployment lock (OS advisory lock + holder record)
   runs/<run-id>.json          resumable deployment runs (no secret values)
   history/<stack>/<env>.jsonl one JSON object per finished run
-  deployed/<stack>/<env>/     the rendered output last deployed (diff, drift, status, destroy)
+  deployed/<stack>/<env>/     the rendered output last deployed (diff, drift, status, destroy; provision renders only targets with managed infrastructure)
   deployments/<stack>/<env>/<target>.json  what the target's last successful deployment runs, or the data a destroy kept (destroy)
   outputs/<stack>/<env>/<target>.json   blueprint outputs (`tofu output -json`), no secret values
   reports/<run-id>/<target>/  Anvil acceptance reports

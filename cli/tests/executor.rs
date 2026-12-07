@@ -5474,6 +5474,121 @@ fn data_kept_from_a_failed_first_deployment_stays_tracked() {
     assert!(!f.state().join("deployments/demo/dev/local.json").exists());
 }
 
+/// `provision` acts only on targets with managed infrastructure: it neither renders nor records
+/// another target, so a target it does not deploy never reads as deployed (status) nor blocks a
+/// destroy of the environment once the stack drops it (BST-5206); the record a destroy that kept
+/// data left stays as it was.
+#[test]
+fn provision_leaves_targets_without_infrastructure_alone() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "      targets:\n        - name: eu-west-1\n",
+        "      targets:\n        - name: dc1\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n        - name: eu-west-1\n",
+    );
+    f.lock();
+    let root = f.state().join("deployed/shop/staging");
+    let records = f.state().join("deployments/shop/staging");
+    let provision = [
+        "provision",
+        "--env",
+        "staging",
+        "--yes",
+        "--allow-experimental",
+    ];
+    let fake = fleet_fake("Plan: 12 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &provision);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(root.join("eu-west-1/bastion.render.json").is_file());
+    assert!(records.join("eu-west-1.json").is_file());
+    assert!(!root.join("dc1").exists());
+    assert!(!records.join("dc1.json").exists());
+    let deployed = |name: &str| -> Value {
+        let (_, doc) = f.json(&FakeRunner::new(), &["status", "--env", "staging"]);
+        doc["targets"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["name"] == name))
+            .cloned()
+            .unwrap_or_else(|| panic!("{doc:#}"))
+    };
+    assert_eq!(deployed("dc1")["deployed"], false);
+
+    // dc1 deployed, then destroyed keeping its data: a provision renders nothing for it and
+    // leaves its record as the destroy left it.
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &["deploy", "--env", "staging", "--target", "dc1"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "dc1",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let kept_by = doc["runId"].clone();
+    assert!(!root.join("dc1").exists());
+    let kept = std::fs::read_to_string(records.join("dc1.json")).unwrap();
+    let fake = fleet_fake("Plan: 0 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &provision);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(!root.join("dc1").exists());
+    assert_eq!(
+        std::fs::read_to_string(records.join("dc1.json")).unwrap(),
+        kept
+    );
+    let dc1 = deployed("dc1");
+    assert_eq!(dc1["deployed"], false, "{dc1:#}");
+    assert_eq!(dc1["dataKeptBy"], kept_by, "{dc1:#}");
+
+    // Its data removed and the target dropped from the stack: after another provision, the
+    // environment's destroy is not refused for dc1.
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "dc1",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!records.join("dc1.json").exists());
+    edit_stack(
+        &f,
+        "        - name: dc1\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n",
+        "",
+    );
+    f.lock();
+    let fake = fleet_fake("Plan: 0 to add, 0 to change, 0 to destroy.\n");
+    let (code, doc) = f.json(&fake, &provision);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let fake = FakeRunner::new();
+    let (_, doc) = f.json(
+        &fake,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert!(!doc.to_string().contains("BST-5206"), "{doc:#}");
+}
+
 /// Without a deployed render and without a deployment in the history (another stack or
 /// environment name, another state directory), destroy fails instead of reporting success.
 #[test]
