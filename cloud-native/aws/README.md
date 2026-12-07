@@ -21,7 +21,7 @@ What the stack creates:
 
 | Resource | Details |
 |---|---|
-| Security group | The proxy ports from `ProxyIngressCidr`: TCP 8000 and 8443, plus UDP 8443 with `EnableHttp3=true`. No SSH and no admin port. |
+| Security group | The proxy ports from `ProxyIngressCidr`: TCP `HttpPort` and `HttpsPort` (80/443 in the example), plus UDP `HttpsPort` with HTTP/3. No SSH and no admin port. |
 | IAM role and instance profile | `AmazonSSMManagedInstanceCore`, plus `secretsmanager:GetSecretValue` on exactly `SecretArns` and `kms:Decrypt` through Secrets Manager on `SecretKmsKeyArns` |
 | Launch template | IMDSv2 required (hop limit 1), encrypted gp3 root volume, detailed monitoring, the rendered user data |
 | EC2 instance | In an **existing** VPC and subnet, with no public IP by default |
@@ -78,12 +78,14 @@ aws cloudformation deploy \
   --parameter-overrides \
     BastionStack=demo BastionEnvironment=dev \
     VpcId=vpc-0123456789abcdef0 SubnetId=subnet-0aaaaaaaaaaaaaaa1 \
-    ProxyIngressCidr=10.0.0.0/8 EnableHttp3=false \
+    ProxyIngressCidr=10.0.0.0/8 \
     SecretArns=arn:aws:secretsmanager:eu-west-1:111122223333:secret:demo/edge-tls-AbCdEf
 ```
 
 Things to match:
-- `EnableHttp3` must match `enable_http3` in the tfvars.
+- `HttpPort`, `HttpsPort` and `EnableHttp3` need no override. `render.sh` pins their default and
+  allowed value to the rendered user data (`FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
+  `enable_http3`), so the security group always opens the ports Edge binds.
 - `InstanceType` and `ImageId` must match an architecture that has a checksum (the defaults are
   arm64 / Graviton).
 - For x86, pass `ImageId=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64`.
@@ -120,8 +122,11 @@ aws ssm start-session --target "$id" --document-name AWS-StartPortForwardingSess
 ## Limitations
 
 - One instance: no load balancer, no Auto Scaling, no zero-downtime updates.
-- Clients connect to 8000/8443 directly. The unit grants no `CAP_NET_BIND_SERVICE`, so ports below
-  1024 are not available.
+- Clients connect to the listener ports directly. The example uses 80/443. The canonical unit runs
+  Edge as the unprivileged `ferrum` user with no capabilities, so edge-cloud-init lowers
+  `net.ipv4.ip_unprivileged_port_start` to the lowest listener port. Keep the client-facing port
+  equal to `FERRUM_PROXY_HTTPS_PORT`: Edge advertises HTTP/3 as `Alt-Svc: h3=":<that port>"`
+  (ferrum-edge docs/http3.md:45-46). A port-translating proxy in front breaks HTTP/3 discovery.
 - No IPv6 rules.
 - The rendered template embeds the env file (setting names and secret references, no values).
   Still, treat it as configuration and keep it out of public places.

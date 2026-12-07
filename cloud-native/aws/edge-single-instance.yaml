@@ -14,7 +14,9 @@ Metadata:
       - Label: { default: Ownership tags }
         Parameters: [BastionStack, BastionEnvironment]
       - Label: { default: Network }
-        Parameters: [VpcId, SubnetId, AssociatePublicIpAddress, ProxyIngressCidr, EnableHttp3, EgressCidr]
+        Parameters: [VpcId, SubnetId, AssociatePublicIpAddress, ProxyIngressCidr, EgressCidr]
+      - Label: { default: Edge listeners (pinned by render.sh to the rendered user data) }
+        Parameters: [HttpPort, HttpsPort, EnableHttp3]
       - Label: { default: Instance }
         Parameters: [InstanceType, ImageId, RootVolumeSizeGb, EbsKmsKeyArn]
       - Label: { default: Secret references }
@@ -42,14 +44,29 @@ Parameters:
     Default: "false"
   ProxyIngressCidr:
     Type: String
-    Description: Client CIDR allowed to reach the proxy ports (TCP 8000 and 8443; UDP 8443 with HTTP/3). No default on purpose.
+    Description: Client CIDR allowed to reach the proxy ports (TCP HttpPort and HttpsPort; UDP HttpsPort with HTTP/3). No default on purpose.
     AllowedPattern: "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])$"
     ConstraintDescription: an IPv4 CIDR such as 10.0.0.0/8
+  HttpPort:
+    Type: Number
+    Description: >-
+      Edge plaintext proxy port (FERRUM_PROXY_HTTP_PORT); 0 means no HTTP listener. Clients connect to
+      it directly (no translation). render.sh pins it to the rendered user data.
+    Default: 80 # render:http_port
+    AllowedValues: [80] # render:http_port
+  HttpsPort:
+    Type: Number
+    Description: >-
+      Edge TLS proxy port (FERRUM_PROXY_HTTPS_PORT), also UDP for HTTP/3: Edge advertises
+      Alt-Svc h3=":<this port>", so it must be the port clients reach. 0 means no HTTPS listener.
+      render.sh pins it to the rendered user data.
+    Default: 443 # render:https_port
+    AllowedValues: [443] # render:https_port
   EnableHttp3:
     Type: String
-    Description: Open UDP 8443 for QUIC. Must match enable_http3 in the tfvars given to render.sh.
-    AllowedValues: ["false", "true"]
-    Default: "false"
+    Description: Open UDP HttpsPort for QUIC. render.sh pins it to enable_http3 in the rendered user data.
+    Default: "false" # render:http3
+    AllowedValues: ["false", "true"] # render:http3
   EgressCidr:
     Type: String
     Description: Outbound destination CIDR (release download from github.com, AWS APIs, upstreams).
@@ -94,7 +111,9 @@ Rules:
 
 Conditions:
   PublicIp: !Equals [!Ref AssociatePublicIpAddress, "true"]
-  Http3: !Equals [!Ref EnableHttp3, "true"]
+  HasHttp: !Not [!Equals [!Ref HttpPort, "0"]]
+  HasHttps: !Not [!Equals [!Ref HttpsPort, "0"]]
+  Http3: !And [!Equals [!Ref EnableHttp3, "true"], !Condition HasHttps]
   HasEbsKms: !Not [!Equals [!Ref EbsKmsKeyArn, ""]]
   HasSecrets: !Not [!Equals [!Join ["", !Ref SecretArns], ""]]
   HasSecretKms: !Not [!Equals [!Join ["", !Ref SecretKmsKeyArns], ""]]
@@ -105,17 +124,6 @@ Resources:
     Properties:
       GroupDescription: Ferrum Edge proxy listeners (admin API stays on loopback)
       VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - Description: Edge HTTP proxy (FERRUM_PROXY_HTTP_PORT default 8000)
-          IpProtocol: tcp
-          FromPort: 8000
-          ToPort: 8000
-          CidrIp: !Ref ProxyIngressCidr
-        - Description: Edge HTTPS proxy (FERRUM_PROXY_HTTPS_PORT default 8443)
-          IpProtocol: tcp
-          FromPort: 8443
-          ToPort: 8443
-          CidrIp: !Ref ProxyIngressCidr
       SecurityGroupEgress:
         - Description: Release download, AWS APIs, upstreams
           IpProtocol: "-1"
@@ -126,6 +134,28 @@ Resources:
         - { Key: bastion-stack, Value: !Ref BastionStack }
         - { Key: bastion-environment, Value: !Ref BastionEnvironment }
 
+  HttpIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasHttp
+    Properties:
+      GroupId: !Ref SecurityGroup
+      Description: Edge HTTP proxy (FERRUM_PROXY_HTTP_PORT)
+      IpProtocol: tcp
+      FromPort: !Ref HttpPort
+      ToPort: !Ref HttpPort
+      CidrIp: !Ref ProxyIngressCidr
+
+  HttpsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasHttps
+    Properties:
+      GroupId: !Ref SecurityGroup
+      Description: Edge HTTPS proxy (FERRUM_PROXY_HTTPS_PORT)
+      IpProtocol: tcp
+      FromPort: !Ref HttpsPort
+      ToPort: !Ref HttpsPort
+      CidrIp: !Ref ProxyIngressCidr
+
   Http3Ingress:
     Type: AWS::EC2::SecurityGroupIngress
     Condition: Http3
@@ -133,8 +163,8 @@ Resources:
       GroupId: !Ref SecurityGroup
       Description: Edge HTTP/3 (QUIC) on the HTTPS port (FERRUM_ENABLE_HTTP3)
       IpProtocol: udp
-      FromPort: 8443
-      ToPort: 8443
+      FromPort: !Ref HttpsPort
+      ToPort: !Ref HttpsPort
       CidrIp: !Ref ProxyIngressCidr
 
   InstanceRole:
@@ -238,17 +268,19 @@ Outputs:
     Condition: PublicIp
     Value: !GetAtt Instance.PublicIp
   HttpEndpoint:
-    Description: Plain HTTP proxy listener (disable with FERRUM_PROXY_HTTP_PORT=0)
+    Condition: HasHttp
+    Description: Plain HTTP proxy listener (FERRUM_PROXY_HTTP_PORT)
     Value: !If
       - PublicIp
-      - !Sub "http://${Instance.PublicIp}:8000"
-      - !Sub "http://${Instance.PrivateIp}:8000"
+      - !Sub "http://${Instance.PublicIp}:${HttpPort}"
+      - !Sub "http://${Instance.PrivateIp}:${HttpPort}"
   HttpsEndpoint:
+    Condition: HasHttps
     Description: TLS proxy listener; TLS terminates on Edge (FERRUM_FRONTEND_TLS_CERT_SOURCE / _KEY_SOURCE)
     Value: !If
       - PublicIp
-      - !Sub "https://${Instance.PublicIp}:8443"
-      - !Sub "https://${Instance.PrivateIp}:8443"
+      - !Sub "https://${Instance.PublicIp}:${HttpsPort}"
+      - !Sub "https://${Instance.PrivateIp}:${HttpsPort}"
   SecurityGroupId:
     Value: !Ref SecurityGroup
   InstanceRoleArn:

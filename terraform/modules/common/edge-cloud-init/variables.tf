@@ -84,6 +84,14 @@ variable "env" {
   }
 
   validation {
+    condition = alltrue([
+      for k in ["FERRUM_PROXY_HTTP_PORT", "FERRUM_PROXY_HTTPS_PORT", "FERRUM_ADMIN_HTTP_PORT", "FERRUM_ADMIN_HTTPS_PORT"] :
+      !contains(keys(var.env), k) || (can(regex("^[0-9]{1,5}$", lookup(var.env, k, ""))) && try(tonumber(lookup(var.env, k, "")) <= 65535, false))
+    ])
+    error_message = "FERRUM_PROXY_HTTP(S)_PORT and FERRUM_ADMIN_HTTP(S)_PORT in env must be integers 0-65535 (0 disables the listener)."
+  }
+
+  validation {
     condition     = alltrue([for v in values(var.env) : !can(regex("[\\r\\n\\x00]", v))])
     error_message = "env values must be single-line (no CR, LF or NUL)."
   }
@@ -93,12 +101,16 @@ variable "secret_env" {
   description = <<-EOT
     Map of Edge native-suffix variable name -> provider secret REFERENCE (never a secret value), e.g.
     FERRUM_ADMIN_JWT_SECRET_AWS = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:ferrum/admin-jwt-AbCdEf".
-    Edge resolves the reference at startup with the host identity (FEATURES.md "Secrets Management";
-    docs/configuration.md:8-9). Accepted formats (FEATURES.md, Backend Authentication):
-      _AWS   <secret-name-or-arn>[#<json_key>]
+    Edge resolves the reference at startup (FEATURES.md "Secrets Management" and "Backend
+    Authentication"; docs/configuration.md:8-9). Accepted formats and credentials:
+      _AWS   <secret-name-or-arn>[#<json_key>]             host identity (instance profile, IRSA)
+      _GCP   projects/<project>/secrets/<secret>/versions/<version>   host identity (ADC/metadata)
       _AZURE https://<vault>.vault.azure.net/secrets/<name>[/<version>]
-      _GCP   projects/<project>/secrets/<secret>/versions/<version>
+             service principal only (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET;
+             src/secrets/azure.rs:3-6); Edge v1.0.1 does not use managed identity
       _VAULT <mount>/data/<path>[#<json_key>]   (VAULT_ADDR/VAULT_TOKEN must be provided out of band)
+    Credentials that are secrets (AZURE_CLIENT_SECRET, VAULT_TOKEN) go in the operator-managed
+    /etc/ferrum/ferrum-edge.secrets.env, never in env.
   EOT
   type        = map(string)
   default     = {}

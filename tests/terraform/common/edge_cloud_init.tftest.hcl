@@ -299,3 +299,99 @@ run "rejects_malformed_reference" {
 
   expect_failures = [var.secret_env]
 }
+
+run "default_ports_are_reserved_without_low_port_sysctl" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/common/edge-cloud-init"
+  }
+
+  variables {
+    mode = "file"
+  }
+
+  assert {
+    condition = strcontains(base64decode(one([
+      for f in yamldecode(output.user_data).write_files : f.content if f.path == "/etc/sysctl.d/90-ferrum-edge.conf"
+    ])), "net.ipv4.ip_local_reserved_ports = 8000,8443,9000,9443\n")
+    error_message = "the Edge default listener ports must be reserved"
+  }
+
+  assert {
+    condition = (
+      !strcontains(base64decode(one([for f in yamldecode(output.user_data).write_files : f.content if f.path == "/etc/sysctl.d/90-ferrum-edge.conf"])), "ip_unprivileged_port_start") &&
+      !contains(keys(yamldecode(output.user_data)), "bootcmd") &&
+      output.listener_ports.unprivileged_port_start == null
+    )
+    error_message = "no low-port sysctl when every listener is at or above 1024"
+  }
+}
+
+run "public_ports_follow_env_and_lower_unprivileged_start" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/common/edge-cloud-init"
+  }
+
+  variables {
+    mode = "file"
+    env  = { FERRUM_PROXY_HTTP_PORT = "80", FERRUM_PROXY_HTTPS_PORT = "443", FERRUM_ADMIN_HTTPS_PORT = "0" }
+  }
+
+  assert {
+    condition = strcontains(base64decode(one([
+      for f in yamldecode(output.user_data).write_files : f.content if f.path == "/etc/sysctl.d/90-ferrum-edge.conf"
+      ])), "net.ipv4.ip_local_reserved_ports = 80,443,9000\n") && strcontains(base64decode(one([
+      for f in yamldecode(output.user_data).write_files : f.content if f.path == "/etc/sysctl.d/90-ferrum-edge.conf"
+    ])), "net.ipv4.ip_unprivileged_port_start = 80\n")
+    error_message = "reserved ports must follow env (0 = disabled) and the lowest port must be bindable"
+  }
+
+  assert {
+    condition     = yamldecode(output.user_data).bootcmd == [["sysctl", "-w", "net.ipv4.ip_unprivileged_port_start=80"]]
+    error_message = "bootcmd must lower ip_unprivileged_port_start before Edge starts"
+  }
+
+  assert {
+    condition = (
+      output.listener_ports.FERRUM_PROXY_HTTP_PORT == 80 &&
+      output.listener_ports.FERRUM_PROXY_HTTPS_PORT == 443 &&
+      output.listener_ports.FERRUM_ADMIN_HTTP_PORT == 9000 &&
+      output.listener_ports.FERRUM_ADMIN_HTTPS_PORT == 0 &&
+      output.listener_ports.unprivileged_port_start == 80
+    )
+    error_message = "listener_ports must report the effective ports"
+  }
+}
+
+run "rejects_non_numeric_port" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/common/edge-cloud-init"
+  }
+
+  variables {
+    mode = "file"
+    env  = { FERRUM_PROXY_HTTPS_PORT = "https" }
+  }
+
+  expect_failures = [var.env]
+}
+
+run "rejects_backend_credentials_in_env" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/common/edge-cloud-init"
+  }
+
+  variables {
+    mode = "file"
+    env  = { AZURE_CLIENT_SECRET = "placeholder-not-a-secret" }
+  }
+
+  expect_failures = [output.user_data]
+}

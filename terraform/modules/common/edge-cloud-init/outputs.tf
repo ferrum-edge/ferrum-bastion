@@ -18,6 +18,11 @@ output "user_data" {
   }
 
   precondition {
+    condition     = length(local.env_credential_conflicts) == 0
+    error_message = "env contains secret-backend credentials (${join(", ", local.env_credential_conflicts)}); deliver them through /etc/ferrum/ferrum-edge.secrets.env on the host, or use the host identity (_AWS instance profile, _GCP service account)."
+  }
+
+  precondition {
     condition     = length(local.secret_source_conflicts) == 0
     error_message = "More than one source configured for ${join(", ", local.secret_source_conflicts)}; Ferrum Edge refuses to start with a base variable and a suffixed source (or two suffixes) for the same key."
   }
@@ -37,4 +42,11 @@ output "user_data_base64gzip" {
 output "missing_required_settings" {
   description = "Settings the selected mode cannot start without that are absent from env/secret_env. Consumers without another delivery path should fail on a non-empty list."
   value       = local.missing_required_settings
+}
+
+output "listener_ports" {
+  description = "Listener ports Edge will bind (env values or Edge defaults; 0 = disabled), keyed by setting name, plus ip_unprivileged_port_start when a listener is below 1024 (null otherwise). Callers open firewalls and map load balancers 1:1 to these ports."
+  value = merge(local.listener_ports, {
+    unprivileged_port_start = local.low_port_floor
+  })
 }

@@ -110,20 +110,42 @@ variable "associate_public_ip_address" {
 
 # --- Load balancer ----------------------------------------------------------------------------
 
+variable "http_port" {
+  description = "Public HTTP port. The NLB listener, the target group and Edge (FERRUM_PROXY_HTTP_PORT) all use it: there is no port translation."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.http_port >= 1 && var.http_port <= 65535 && floor(var.http_port) == var.http_port
+    error_message = "http_port must be an integer from 1 to 65535."
+  }
+}
+
+variable "https_port" {
+  description = "Public HTTPS port (TCP, and UDP for HTTP/3). The NLB listener, the target group and Edge (FERRUM_PROXY_HTTPS_PORT) all use it: Edge advertises HTTP/3 as Alt-Svc h3=\":<FERRUM_PROXY_HTTPS_PORT>\" (docs/http3.md:45-46), so the public and listener ports must match."
+  type        = number
+  default     = 443
+
+  validation {
+    condition     = var.https_port >= 1 && var.https_port <= 65535 && floor(var.https_port) == var.https_port
+    error_message = "https_port must be an integer from 1 to 65535."
+  }
+}
+
 variable "enable_http_listener" {
-  description = "NLB TCP 80 -> Edge plaintext proxy port 8000."
+  description = "NLB TCP http_port -> Edge plaintext proxy on the same port. false sets FERRUM_PROXY_HTTP_PORT=0 (listener off)."
   type        = bool
   default     = true
 }
 
 variable "enable_https_listener" {
-  description = "NLB 443 -> Edge TLS proxy port 8443 (TLS passthrough: certificates live in Edge). Requires FERRUM_FRONTEND_TLS_CERT_*/KEY_* in edge_env or edge_secret_env except in dp mode."
+  description = "NLB https_port -> Edge TLS proxy on the same port (TLS passthrough: certificates live in Edge). Requires FERRUM_FRONTEND_TLS_CERT_*/KEY_* in edge_env or edge_secret_env except in dp mode. false sets FERRUM_PROXY_HTTPS_PORT=0."
   type        = bool
   default     = true
 }
 
 variable "enable_http3" {
-  description = "Serve HTTP/3: sets FERRUM_ENABLE_HTTP3=true and turns the 443 listener and 8443 target group into TCP_UDP so QUIC reaches Edge."
+  description = "Serve HTTP/3: sets FERRUM_ENABLE_HTTP3=true and turns the https_port listener and target group into TCP_UDP so QUIC reaches Edge on the port it advertises."
   type        = bool
   default     = false
 }
@@ -349,7 +371,7 @@ variable "namespace" {
 }
 
 variable "edge_env" {
-  description = "Non-secret Edge settings (documented FERRUM_* names). The module sets AWS_REGION, admin bind/allowlist and PROXY protocol settings itself."
+  description = "Non-secret Edge settings (documented FERRUM_* names). The module sets AWS_REGION (overridable), the proxy ports (FERRUM_PROXY_HTTP_PORT/FERRUM_PROXY_HTTPS_PORT from http_port/https_port), admin bind/allowlist and PROXY protocol settings itself."
   type        = map(string)
   default     = {}
 }

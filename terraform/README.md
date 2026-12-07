@@ -64,9 +64,18 @@ review the plan before applying.
     URL secret is created empty.
   - Other providers use their own mechanisms (for example write-only arguments); see their module
     READMEs.
-  - Edge reads its secrets at startup through native suffixes (`_AWS`, `_AZURE`, `_GCP`, `_VAULT`)
-    with the host's cloud identity.
+  - Edge resolves references at startup. `_AWS` (instance profile, IRSA) and `_GCP` (service
+    account, ADC) use the host identity.
+  - Edge v1.0.1's `_AZURE` takes only a service principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+    `AZURE_CLIENT_SECRET`; upstream `src/secrets/azure.rs:3-6`), not managed identity. The Azure
+    fleet therefore reads Key Vault with the VM's managed identity through a boot-time helper and
+    hands Edge `_FILE` settings (`terraform/modules/azure/edge-vmss-fleet`,
+    `docs/providers/azure.md`).
+  - Details per backend: `terraform/modules/common/edge-cloud-init/README.md`.
 - **Least privilege.** The instance identity can read only the secrets it is given.
+- **No port translation in front of Edge.** Load balancers forward to the same port Edge listens
+  on (default 80/443), because Edge advertises HTTP/3 as `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`.
+  edge-cloud-init lowers `net.ipv4.ip_unprivileged_port_start` when a listener is below 1024.
 - **Nothing is exposed by default.**
   - The admin API stays on loopback.
   - SSH is closed.

@@ -152,14 +152,26 @@ variable "health_check_mode" {
   default     = "tcp"
 }
 
+variable "http_port" {
+  description = "Public HTTP port; NLB listener, target group and Edge listener use the same port (no translation)."
+  type        = number
+  default     = 80
+}
+
+variable "https_port" {
+  description = "Public HTTPS (and HTTP/3 UDP) port; NLB listener, target group and Edge listener use the same port so Alt-Svc advertises a reachable port."
+  type        = number
+  default     = 443
+}
+
 variable "enable_http_listener" {
-  description = "NLB TCP 80 -> 8000."
+  description = "NLB TCP http_port -> Edge on the same port."
   type        = bool
   default     = true
 }
 
 variable "enable_https_listener" {
-  description = "NLB 443 -> 8443 TLS passthrough (needs frontend TLS settings in edge_env/edge_secret_env)."
+  description = "NLB https_port -> Edge on the same port, TLS passthrough (needs frontend TLS settings in edge_env/edge_secret_env)."
   type        = bool
   default     = true
 }

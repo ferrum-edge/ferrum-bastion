@@ -1,9 +1,9 @@
 output "gateway_endpoints" {
   description = "Client endpoints on the NLB: list of {name, address, port, protocol} (render contract section 5)."
   value = concat(
-    var.enable_http_listener ? [{ name = "http", address = aws_lb.this.dns_name, port = 80, protocol = "tcp" }] : [],
-    var.enable_https_listener ? [{ name = "https", address = aws_lb.this.dns_name, port = 443, protocol = "tcp" }] : [],
-    var.enable_https_listener && var.enable_http3 ? [{ name = "http3", address = aws_lb.this.dns_name, port = 443, protocol = "udp" }] : [],
+    var.enable_http_listener ? [{ name = "http", address = aws_lb.this.dns_name, port = var.http_port, protocol = "tcp" }] : [],
+    var.enable_https_listener ? [{ name = "https", address = aws_lb.this.dns_name, port = var.https_port, protocol = "tcp" }] : [],
+    var.enable_https_listener && var.enable_http3 ? [{ name = "http3", address = aws_lb.this.dns_name, port = var.https_port, protocol = "udp" }] : [],
   )
 }
 
@@ -23,7 +23,7 @@ output "lb_zone_id" {
 }
 
 output "target_group_arns" {
-  description = "Target group ARNs (8000, then 8443)."
+  description = "Target group ARNs (http_port, then https_port)."
   value       = local.target_group_arns
 }
 

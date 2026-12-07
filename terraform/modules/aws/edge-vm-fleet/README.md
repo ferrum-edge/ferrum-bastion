@@ -18,7 +18,7 @@ the opt-in procedure.
 | `aws_launch_template` | Settings below |
 | `aws_autoscaling_group` | Spread across `instance_subnet_ids`. ELB health checks with a grace period. Rolling instance refresh (`min_healthy_percentage = 100`, `max_healthy_percentage = 200`, auto rollback) on every launch template change. Optional CPU target tracking. |
 | `aws_lb` (network) | Internal by default, with its own security group. Cross-zone load balancing is on. |
-| `aws_lb_target_group` / `aws_lb_listener` | 80/TCP → 8000. 443/TCP → 8443, or 443/TCP_UDP → 8443/TCP_UDP with `enable_http3`. Client IPs are preserved. Deregistration delay is 120 s, with connection termination. |
+| `aws_lb_target_group` / `aws_lb_listener` | `http_port`/TCP → the same port on the instances (default 80). `https_port`/TCP → the same port (default 443), or TCP_UDP on both sides with `enable_http3`. No port translation. Client IPs are preserved. Deregistration delay is 120 s, with connection termination. |
 | Security groups | **lb**: the client CIDRs. **fleet**: the client CIDRs plus the NLB security group on the proxy ports (instance targets see the real client IP). **admin**: no rules unless `admin_ingress_cidrs` is set. |
 | IAM role and instance profile | `AmazonSSMManagedInstanceCore` (optional). An inline policy grants `secretsmanager:GetSecretValue` on exactly `secret_arns`, plus `kms:Decrypt` on `secret_kms_key_arns` only through Secrets Manager in this region. Optional permissions boundary. |
 
@@ -28,13 +28,24 @@ Launch template settings:
 - No public IP and no SSH key by default.
 - Detailed monitoring.
 - Gzipped user data: EC2 allows 16 KiB, and a plan-time check enforces it.
+- Edge binds the public ports directly. edge-cloud-init lowers `net.ipv4.ip_unprivileged_port_start`
+  to the lowest listener port (sysctl file plus `bootcmd`), because the canonical unit runs Edge as
+  the unprivileged `ferrum` user with no capabilities. It also reserves the listener ports
+  (`ip_local_reserved_ports`).
 
 ## Ports and protocols
 
-| Client port | NLB protocol | Target port | Edge setting |
+| Client port | NLB protocol | Target port | Edge setting (module-owned) |
 |---|---|---|---|
-| 80 | TCP | 8000 | `FERRUM_PROXY_HTTP_PORT` default (docs/configuration.md:127) |
-| 443 | TCP, or TCP_UDP with `enable_http3` | 8443 | `FERRUM_PROXY_HTTPS_PORT` default (docs/configuration.md:128); `FERRUM_ENABLE_HTTP3` runs QUIC on the HTTPS port (docs/configuration.md:1021) |
+| `http_port` (80) | TCP | `http_port` | `FERRUM_PROXY_HTTP_PORT` = `http_port`, or `0` when `enable_http_listener = false` (docs/configuration.md:127, 12-13) |
+| `https_port` (443) | TCP, or TCP_UDP with `enable_http3` | `https_port` | `FERRUM_PROXY_HTTPS_PORT` = `https_port`, or `0` when `enable_https_listener = false` (docs/configuration.md:128); `FERRUM_ENABLE_HTTP3` runs QUIC on the HTTPS port (docs/configuration.md:1021) |
+
+**Why there is no 443 → 8443 translation.** Edge advertises HTTP/3 as
+`Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (ferrum-edge docs/http3.md:45-46). If the NLB mapped 443
+to 8443, browsers would try QUIC on UDP 8443 *at the NLB*, where nothing listens, and HTTP/3 would
+never be used. The listener port, the target port and Edge's port are therefore always the same. The tests
+assert this for HTTP/3. A plan-time check refuses proxy ports that collide with each other or with
+the admin ports (9000/9443).
 
 TLS is not terminated on AWS. Edge holds the certificate, so HTTP/3, client mTLS and SNI routing
 work end to end. An ACM certificate cannot be used: ACM does not export private keys of
@@ -55,7 +66,7 @@ Edge v1.0.1). Every ARN referenced in `edge_env` or `edge_secret_env` must appea
 block warns about them.
 
 With HTTP/3:
-- The 8443 target group uses **source-IP stickiness**. Ferrum documents that QUIC must be routed by
+- The HTTPS target group uses **source-IP stickiness**. Ferrum documents that QUIC must be routed by
   client address behind a load balancer (docs/http3.md:1644-1647).
 - `proxy_protocol_v2` is refused: PROXY protocol has no QUIC carriage
   (docs/client_ip_resolution.md:204).
@@ -130,9 +141,11 @@ edge-cloud-init):
 | `ssh_ingress_cidrs` | `list(string)` | `[]` | IPv4 CIDRs allowed to SSH (22). Empty by default; prefer Session Manager. |
 | `egress_cidrs` | `list(string)` | `["0.0.0.0/0"]` | IPv4 CIDRs instances may connect to (upstreams, release download, Secrets Manager, SSM, database). A gateway proxies to arbitrary upstreams, so the default is unrestricted; narrow it when upstreams and endpoints are known. |
 | `associate_public_ip_address` | `bool` | `false` | Give instances public IPv4 addresses. Off by default; instances live in private subnets behind the NLB. |
-| `enable_http_listener` | `bool` | `true` | NLB TCP 80 -> Edge plaintext proxy port 8000. |
-| `enable_https_listener` | `bool` | `true` | NLB 443 -> Edge TLS proxy port 8443 (TLS passthrough: certificates live in Edge). Requires FERRUM_FRONTEND_TLS_CERT_*/KEY_* in edge_env or edge_secret_env except in dp mode. |
-| `enable_http3` | `bool` | `false` | Serve HTTP/3: sets FERRUM_ENABLE_HTTP3=true and turns the 443 listener and 8443 target group into TCP_UDP so QUIC reaches Edge. |
+| `http_port` | `number` | `80` | Public HTTP port. The NLB listener, the target group and Edge (FERRUM_PROXY_HTTP_PORT) all use it: there is no port translation. |
+| `https_port` | `number` | `443` | Public HTTPS port (TCP, and UDP for HTTP/3). The NLB listener, the target group and Edge (FERRUM_PROXY_HTTPS_PORT) all use it: Edge advertises HTTP/3 as Alt-Svc h3=":<FERRUM_PROXY_HTTPS_PORT>" (docs/http3.md:45-46), so the public and listener ports must match. |
+| `enable_http_listener` | `bool` | `true` | NLB TCP http_port -> Edge plaintext proxy on the same port. false sets FERRUM_PROXY_HTTP_PORT=0 (listener off). |
+| `enable_https_listener` | `bool` | `true` | NLB https_port -> Edge TLS proxy on the same port (TLS passthrough: certificates live in Edge). Requires FERRUM_FRONTEND_TLS_CERT_*/KEY_* in edge_env or edge_secret_env except in dp mode. false sets FERRUM_PROXY_HTTPS_PORT=0. |
+| `enable_http3` | `bool` | `false` | Serve HTTP/3: sets FERRUM_ENABLE_HTTP3=true and turns the https_port listener and target group into TCP_UDP so QUIC reaches Edge on the port it advertises. |
 | `health_check_mode` | `string` | `"tcp"` | `tcp` (default: TCP connect to the proxy port, admin on loopback) or `admin-http` (GET /health on 9000 from the NLB subnets; see above). |
 | `proxy_protocol_v2` | `bool` | `false` | Send PROXY protocol v2 from the NLB to the TCP target groups and configure Edge to require it (docs/client_ip_resolution.md). Unneeded with instance targets, which preserve client IPs; not allowed with HTTP/3. |
 | `cross_zone_load_balancing` | `bool` | `true` | Enable NLB cross-zone load balancing (inter-AZ data transfer is billed). |
@@ -163,7 +176,7 @@ edge-cloud-init):
 | `binary_url_base` | `string` | `null` | Release asset directory (null = GitHub release of ferrum_edge_version). |
 | `mode` | `string` | `"file"` | Edge mode: file, database or dp. |
 | `namespace` | `string` | `"ferrum"` | FERRUM_NAMESPACE. |
-| `edge_env` | `map(string)` | `{}` | Non-secret Edge settings (documented FERRUM_* names). The module sets AWS_REGION, admin bind/allowlist and PROXY protocol settings itself. |
+| `edge_env` | `map(string)` | `{}` | Non-secret Edge settings (documented FERRUM_* names). The module sets AWS_REGION (overridable), the proxy ports (FERRUM_PROXY_HTTP_PORT/FERRUM_PROXY_HTTPS_PORT from http_port/https_port), admin bind/allowlist and PROXY protocol settings itself. |
 | `edge_secret_env` | `map(string)` | `{}` | Native-suffix references, e.g. { FERRUM_ADMIN_JWT_SECRET_AWS = "arn:aws:secretsmanager:..." }. |
 | `resources_yaml` | `string` | `""` | File-mode resources document (travels in user data; no credentials). |
 | `lock_digest` | `string` | `""` | Optional ferrum-stack.lock digest recorded on hosts. |
@@ -174,7 +187,7 @@ edge-cloud-init):
 | `lb_arn` | NLB ARN. |
 | `lb_dns_name` | NLB DNS name. |
 | `lb_zone_id` | NLB canonical hosted zone ID (for Route 53 alias records). |
-| `target_group_arns` | Target group ARNs (8000, then 8443). |
+| `target_group_arns` | Target group ARNs (http_port, then https_port). |
 | `autoscaling_group_name` | Auto Scaling group name. |
 | `launch_template_id` | Launch template ID. |
 | `security_group_ids` | Security group IDs: fleet (instances), admin (operators; empty by default), lb (NLB). |

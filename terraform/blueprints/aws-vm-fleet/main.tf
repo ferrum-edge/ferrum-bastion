@@ -92,6 +92,8 @@ module "fleet" {
   proxy_ingress_cidrs   = var.proxy_ingress_cidrs
   admin_ingress_cidrs   = var.admin_ingress_cidrs
   health_check_mode     = var.health_check_mode
+  http_port             = var.http_port
+  https_port            = var.https_port
   enable_http_listener  = var.enable_http_listener
   enable_https_listener = var.enable_https_listener
   enable_http3          = var.enable_http3

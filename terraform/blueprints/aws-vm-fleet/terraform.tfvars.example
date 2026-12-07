@@ -20,6 +20,9 @@ private_subnet_ids = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0aaaaaaaaaaaaaaa2", "s
 # public_subnet_ids = [...]   # only for lb_internal = false
 
 # --- Exposure ---
+# NLB listener == target == Edge port (no translation; Alt-Svc advertises FERRUM_PROXY_HTTPS_PORT).
+http_port           = 80
+https_port          = 443
 lb_internal         = true
 proxy_ingress_cidrs = ["10.0.0.0/8"]
 admin_ingress_cidrs = [] # admin API stays on loopback; use SSM port forwarding

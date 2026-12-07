@@ -9,6 +9,11 @@
 #   restricted by FERRUM_ADMIN_ALLOWED_CIDRS (docs/configuration.md:145-172) and security groups.
 # - TLS (including client mTLS) terminates in Edge, so the NLB forwards TCP (and UDP for HTTP/3)
 #   unmodified; ACM certificates cannot be used on this path.
+# - No port translation: Edge listens on the public ports (http_port/https_port, default 80/443) and
+#   every NLB listener forwards to the same target port. Edge advertises HTTP/3 as
+#   Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>" (docs/http3.md:45-46), so a 443 -> 8443 mapping would
+#   send QUIC clients to UDP 8443 on the NLB. edge-cloud-init lowers ip_unprivileged_port_start so the
+#   unprivileged ferrum user can bind ports below 1024.
 
 data "aws_region" "current" {}
 data "aws_partition" "current" {}
@@ -54,10 +59,11 @@ locals {
   # --- Listeners ---------------------------------------------------------------------------------
   https_protocol = var.enable_http3 ? "TCP_UDP" : "TCP"
 
+  # Listener port == target port == Edge listener port (no translation; see the header).
   listener_ports = concat(
-    var.enable_http_listener ? [{ key = "http-tcp", lb_port = 80, target_port = 8000, protocol = "tcp" }] : [],
-    var.enable_https_listener ? [{ key = "https-tcp", lb_port = 443, target_port = 8443, protocol = "tcp" }] : [],
-    var.enable_http3 && var.enable_https_listener ? [{ key = "https-udp", lb_port = 443, target_port = 8443, protocol = "udp" }] : [],
+    var.enable_http_listener ? [{ key = "http-tcp", lb_port = var.http_port, target_port = var.http_port, protocol = "tcp" }] : [],
+    var.enable_https_listener ? [{ key = "https-tcp", lb_port = var.https_port, target_port = var.https_port, protocol = "tcp" }] : [],
+    var.enable_http3 && var.enable_https_listener ? [{ key = "https-udp", lb_port = var.https_port, target_port = var.https_port, protocol = "udp" }] : [],
   )
 
   # --- Edge settings this module owns ------------------------------------------------------------
@@ -78,6 +84,11 @@ locals {
   )
 
   module_env = merge(
+    {
+      # Port 0 disables a listener (docs/configuration.md:12-13).
+      FERRUM_PROXY_HTTP_PORT  = var.enable_http_listener ? tostring(var.http_port) : "0"
+      FERRUM_PROXY_HTTPS_PORT = var.enable_https_listener ? tostring(var.https_port) : "0"
+    },
     local.admin_exposed ? {
       FERRUM_ADMIN_BIND_ADDRESS  = "0.0.0.0"
       FERRUM_ADMIN_ALLOWED_CIDRS = join(",", local.admin_allowed_cidrs)
@@ -93,7 +104,7 @@ locals {
   # defaults to the fleet's region; edge_env may override it for secrets held in another region.
   edge_env = merge({ AWS_REGION = local.region }, var.edge_env, local.module_env)
 
-  # --- Frontend TLS presence (8443 is bound only with a frontend cert and key, docs/configuration.md:127-141)
+  # --- Frontend TLS presence (the HTTPS port is bound only with a frontend cert and key, docs/configuration.md:127-141)
   setting_names  = keys(merge(var.edge_env, var.edge_secret_env))
   tls_cert_given = length([for k in local.setting_names : k if startswith(k, "FERRUM_FRONTEND_TLS_CERT_")]) > 0
   tls_key_given  = length([for k in local.setting_names : k if startswith(k, "FERRUM_FRONTEND_TLS_KEY_")]) > 0
@@ -107,6 +118,11 @@ locals {
   name_references      = [for r in local.aws_references : r if !startswith(r, "arn:")]
 
   target_group_arns = concat(aws_lb_target_group.http[*].arn, aws_lb_target_group.https[*].arn)
+
+  # Ports Edge binds on the host (edge-cloud-init reads them from the env it writes); proxy ports must
+  # not collide with each other or with the admin listeners (Edge refuses overlapping binds,
+  # docs/configuration.md:12-16).
+  bound_ports = [for p in values({ for k, v in module.cloud_init.listener_ports : k => v if k != "unprivileged_port_start" }) : p if p > 0]
 
   instance_tags = merge(var.tags, { Name = var.name })
 }
@@ -420,7 +436,11 @@ resource "aws_launch_template" "this" {
     }
     precondition {
       condition     = !var.enable_https_listener || var.mode == "dp" || (local.tls_cert_given && local.tls_key_given)
-      error_message = "enable_https_listener needs frontend TLS: set FERRUM_FRONTEND_TLS_CERT_SOURCE/KEY_SOURCE (e.g. aws:// sources) in edge_env or a _AWS reference in edge_secret_env. Edge binds 8443 only with a cert and key."
+      error_message = "enable_https_listener needs frontend TLS: set FERRUM_FRONTEND_TLS_CERT_SOURCE/KEY_SOURCE (e.g. aws:// sources) in edge_env or a _AWS reference in edge_secret_env. Edge binds the HTTPS port only with a cert and key."
+    }
+    precondition {
+      condition     = length(distinct(local.bound_ports)) == length(local.bound_ports)
+      error_message = "http_port, https_port and the admin ports (FERRUM_ADMIN_HTTP_PORT/FERRUM_ADMIN_HTTPS_PORT, default 9000/9443) must all differ."
     }
     precondition {
       condition     = !var.enable_http3 || var.enable_https_listener
@@ -517,7 +537,7 @@ resource "aws_autoscaling_policy" "cpu" {
 }
 
 # =============================================================================================
-# Network Load Balancer (TLS passthrough; TCP_UDP on 443 when HTTP/3 is enabled)
+# Network Load Balancer (TLS passthrough; TCP_UDP on https_port when HTTP/3 is enabled)
 # =============================================================================================
 
 resource "aws_lb" "this" {
@@ -538,8 +558,8 @@ resource "aws_lb" "this" {
 resource "aws_lb_target_group" "http" {
   count = var.enable_http_listener ? 1 : 0
 
-  name                   = "${local.short}-p8000-tcp"
-  port                   = 8000
+  name                   = "${local.short}-p${var.http_port}-tcp"
+  port                   = var.http_port
   protocol               = "TCP"
   vpc_id                 = var.vpc_id
   target_type            = "instance"
@@ -559,7 +579,7 @@ resource "aws_lb_target_group" "http" {
     unhealthy_threshold = 3
   }
 
-  tags = merge(var.tags, { Name = "${var.name}-p8000" })
+  tags = merge(var.tags, { Name = "${var.name}-p${var.http_port}" })
 
   lifecycle {
     create_before_destroy = true
@@ -569,9 +589,9 @@ resource "aws_lb_target_group" "http" {
 resource "aws_lb_target_group" "https" {
   count = var.enable_https_listener ? 1 : 0
 
-  # The protocol is part of the name so TCP <-> TCP_UDP can be replaced create-before-destroy.
-  name                   = "${local.short}-p8443-${var.enable_http3 ? "tcpudp" : "tcp"}"
-  port                   = 8443
+  # Port and protocol are part of the name so a change is replaced create-before-destroy.
+  name                   = "${local.short}-p${var.https_port}-${var.enable_http3 ? "tcpudp" : "tcp"}"
+  port                   = var.https_port
   protocol               = local.https_protocol
   vpc_id                 = var.vpc_id
   target_type            = "instance"
@@ -598,7 +618,7 @@ resource "aws_lb_target_group" "https" {
     unhealthy_threshold = 3
   }
 
-  tags = merge(var.tags, { Name = "${var.name}-p8443" })
+  tags = merge(var.tags, { Name = "${var.name}-p${var.https_port}" })
 
   lifecycle {
     create_before_destroy = true
@@ -609,9 +629,9 @@ resource "aws_lb_listener" "http" {
   count = var.enable_http_listener ? 1 : 0
 
   load_balancer_arn = aws_lb.this.arn
-  port              = 80
+  port              = var.http_port
   protocol          = "TCP"
-  # checkov:skip=CKV_AWS_2: TCP passthrough to Edge's plaintext listener; HTTPS is served on 443 by Edge itself (TLS passthrough).
+  # checkov:skip=CKV_AWS_2: TCP passthrough to Edge's plaintext listener; HTTPS is served by Edge itself on https_port (TLS passthrough).
   tags = var.tags
 
   default_action {
@@ -624,7 +644,7 @@ resource "aws_lb_listener" "https" {
   count = var.enable_https_listener ? 1 : 0
 
   load_balancer_arn = aws_lb.this.arn
-  port              = 443
+  port              = var.https_port
   protocol          = local.https_protocol
   # checkov:skip=CKV_AWS_2: TLS (and QUIC) terminate in Edge to keep HTTP/3 and client mTLS; the NLB must pass TCP/UDP through.
   tags = var.tags

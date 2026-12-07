@@ -34,6 +34,11 @@ locals {
   ]
   env_suffix_conflicts = [for k in keys(var.env) : k if anytrue([for s in local.native_suffixes : endswith(k, s)])]
 
+  # Secret-backend credentials (FEATURES.md "Backend Authentication") are secret values too. They
+  # belong in the operator-managed /etc/ferrum/ferrum-edge.secrets.env, never in user data.
+  credential_env_names     = ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AZURE_CLIENT_SECRET", "VAULT_TOKEN"]
+  env_credential_conflicts = [for k in keys(var.env) : k if contains(local.credential_env_names, k)]
+
   # Base variable name of every secret reference (FERRUM_DB_URL_AWS -> FERRUM_DB_URL).
   secret_bases = { for k in keys(var.secret_env) : k => replace(k, "/_(AWS|AZURE|GCP|VAULT)$/", "") }
   # Edge refuses a base variable and a suffixed source for the same key ("Multiple secret sources",
@@ -68,7 +73,8 @@ locals {
     [
       "# Managed by Ferrum Bastion (terraform/modules/common/edge-cloud-init). Do not edit on the host.\n",
       "# Holds settings and secret REFERENCES only (native _AWS/_AZURE/_GCP/_VAULT suffixes); Edge resolves\n",
-      "# references at startup with the host identity. Secret values never appear in this file.\n",
+      "# them at startup (_AWS/_GCP with the host identity; _AZURE/_VAULT need credentials from\n",
+      "# /etc/ferrum/ferrum-edge.secrets.env). Secret values never appear in this file.\n",
     ],
     [
       for k in sort(keys(local.effective_env)) :
@@ -76,18 +82,46 @@ locals {
     ],
   ))
 
+  # Listener ports Edge binds: env values or the Edge defaults (docs/configuration.md:127-128,
+  # 176-177). Port 0 disables a listener (docs/configuration.md:12-13). CP gRPC is not listed:
+  # this module does not run cp mode.
+  listener_port_defaults = {
+    FERRUM_PROXY_HTTP_PORT  = 8000
+    FERRUM_PROXY_HTTPS_PORT = 8443
+    FERRUM_ADMIN_HTTP_PORT  = 9000
+    FERRUM_ADMIN_HTTPS_PORT = 9443
+  }
+  listener_ports = { for k, d in local.listener_port_defaults : k => try(tonumber(var.env[k]), d) }
+  active_listener_ports = [
+    for p in sort(distinct([for v in values(local.listener_ports) : format("%05d", v) if v > 0])) : tonumber(p)
+  ]
+  lowest_listener_port = length(local.active_listener_ports) > 0 ? min(local.active_listener_ports...) : 1024
+  # The unit runs Edge as the unprivileged ferrum user with an empty capability set
+  # (vm/systemd/ferrum-edge.service), so a listener below 1024 (for example 80/443 behind a
+  # passthrough load balancer, where Alt-Svc must advertise the public port) needs
+  # net.ipv4.ip_unprivileged_port_start lowered to that port.
+  low_port_floor = local.lowest_listener_port < 1024 ? local.lowest_listener_port : null
+
   # docs/infrastructure_sizing.md "OS-Level Tuning". ip_local_reserved_ports is a Bastion addition:
   # widening the ephemeral range to 1024-65535 would otherwise let outbound sockets take the
-  # listener ports before Edge binds them at (re)start.
-  sysctl_conf = join("", [
-    "# Managed by Ferrum Bastion. Source: ferrum-edge docs/infrastructure_sizing.md (OS-Level Tuning).\n",
-    "net.core.somaxconn = 4096\n",
-    "net.ipv4.tcp_tw_reuse = 1\n",
-    "net.ipv4.ip_local_port_range = 1024 65535\n",
-    "net.ipv4.ip_local_reserved_ports = 8000,8443,9000,9443,50051\n",
-    "net.core.rmem_max = 16777216\n",
-    "net.core.wmem_max = 16777216\n",
-  ])
+  # listener ports before Edge binds them at (re)start. It follows the actual listener ports.
+  sysctl_conf = join("", concat(
+    [
+      "# Managed by Ferrum Bastion. Source: ferrum-edge docs/infrastructure_sizing.md (OS-Level Tuning).\n",
+      "net.core.somaxconn = 4096\n",
+      "net.ipv4.tcp_tw_reuse = 1\n",
+      "net.ipv4.ip_local_port_range = 1024 65535\n",
+    ],
+    length(local.active_listener_ports) > 0 ? ["net.ipv4.ip_local_reserved_ports = ${join(",", local.active_listener_ports)}\n"] : [],
+    [
+      "net.core.rmem_max = 16777216\n",
+      "net.core.wmem_max = 16777216\n",
+    ],
+    local.low_port_floor != null ? [
+      "# Lets the unprivileged ferrum user bind the listener ports below 1024 directly.\n",
+      "net.ipv4.ip_unprivileged_port_start = ${local.low_port_floor}\n",
+    ] : [],
+  ))
 
   bastion_json = jsonencode({
     apiVersion  = "bastion.ferrumedge.com/v1alpha1"
@@ -169,10 +203,16 @@ locals {
     ] : [],
   )
 
-  cloud_config = {
-    write_files = local.write_files
-    runcmd      = [["/usr/local/sbin/ferrum-edge-install"]]
-  }
+  cloud_config = merge(
+    local.low_port_floor != null ? {
+      # bootcmd runs early on every boot, before Edge starts; the sysctl.d file covers it as well.
+      bootcmd = [["sysctl", "-w", "net.ipv4.ip_unprivileged_port_start=${local.low_port_floor}"]]
+    } : {},
+    {
+      write_files = local.write_files
+      runcmd      = [["/usr/local/sbin/ferrum-edge-install"]]
+    },
+  )
 
   user_data = "#cloud-config\n${yamlencode(local.cloud_config)}"
 

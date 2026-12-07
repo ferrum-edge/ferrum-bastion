@@ -119,15 +119,37 @@ run "secure_defaults" {
     error_message = "AWS_REGION must default to the fleet region"
   }
 
-  # HTTP/3 off: TCP listener and target group, no UDP rules.
+  # HTTP/3 off: TCP listener and target group, no UDP rules. No port translation: 443 -> 443, 80 -> 80.
   assert {
-    condition     = aws_lb_listener.https[0].protocol == "TCP" && aws_lb_target_group.https[0].protocol == "TCP" && aws_lb_listener.https[0].port == 443 && aws_lb_target_group.https[0].port == 8443
-    error_message = "443 -> 8443 must be TCP without HTTP/3"
+    condition     = aws_lb_listener.https[0].protocol == "TCP" && aws_lb_target_group.https[0].protocol == "TCP" && aws_lb_listener.https[0].port == 443 && aws_lb_target_group.https[0].port == 443
+    error_message = "443 -> 443 must be TCP without HTTP/3"
   }
 
   assert {
-    condition     = aws_lb_listener.http[0].protocol == "TCP" && aws_lb_listener.http[0].port == 80 && aws_lb_target_group.http[0].port == 8000
-    error_message = "80 -> 8000 TCP listener expected"
+    condition     = aws_lb_listener.http[0].protocol == "TCP" && aws_lb_listener.http[0].port == 80 && aws_lb_target_group.http[0].port == 80
+    error_message = "80 -> 80 TCP listener expected"
+  }
+
+  # Edge listens on the public ports; the unprivileged ferrum user may bind them.
+  assert {
+    condition = (
+      output.edge_env["FERRUM_PROXY_HTTP_PORT"] == "80" &&
+      output.edge_env["FERRUM_PROXY_HTTPS_PORT"] == "443" &&
+      yamldecode(output.user_data).bootcmd == [["sysctl", "-w", "net.ipv4.ip_unprivileged_port_start=80"]] &&
+      strcontains(base64decode(one([
+        for f in yamldecode(output.user_data).write_files : f.content if f.path == "/etc/sysctl.d/90-ferrum-edge.conf"
+      ])), "net.ipv4.ip_local_reserved_ports = 80,443,9000,9443\n")
+    )
+    error_message = "Edge must bind 80/443 directly, with ip_unprivileged_port_start lowered and the ports reserved"
+  }
+
+  assert {
+    condition = (
+      length([for r in aws_vpc_security_group_ingress_rule.fleet_clients : r if r.from_port == 443 && r.to_port == 443]) == 2 &&
+      length([for r in aws_vpc_security_group_ingress_rule.fleet_from_lb : r if r.from_port == 80]) == 1 &&
+      length([for r in aws_vpc_security_group_ingress_rule.fleet_clients : r if r.from_port == 8000 || r.from_port == 8443]) == 0
+    )
+    error_message = "instance security group rules must use the public ports"
   }
 
   assert {
@@ -209,7 +231,18 @@ run "http3_adds_udp_end_to_end" {
 
   assert {
     condition     = aws_lb_listener.https[0].protocol == "TCP_UDP" && aws_lb_target_group.https[0].protocol == "TCP_UDP"
-    error_message = "HTTP/3 must turn 443 -> 8443 into TCP_UDP"
+    error_message = "HTTP/3 must turn the 443 listener and target group into TCP_UDP"
+  }
+
+  # Alt-Svc advertises h3=":<FERRUM_PROXY_HTTPS_PORT>" (ferrum-edge docs/http3.md:45-46): the UDP
+  # port clients dial on the NLB must be the port Edge listens on.
+  assert {
+    condition = (
+      aws_lb_listener.https[0].port == aws_lb_target_group.https[0].port &&
+      tostring(aws_lb_target_group.https[0].port) == output.edge_env["FERRUM_PROXY_HTTPS_PORT"] &&
+      aws_lb_listener.https[0].port == 443
+    )
+    error_message = "with HTTP/3, NLB listener port == target port == FERRUM_PROXY_HTTPS_PORT"
   }
 
   assert {
@@ -220,11 +253,11 @@ run "http3_adds_udp_end_to_end" {
   assert {
     condition = (
       length([for r in aws_vpc_security_group_ingress_rule.lb_clients : r if r.ip_protocol == "udp" && r.from_port == 443]) == 2 &&
-      length([for r in aws_vpc_security_group_ingress_rule.fleet_clients : r if r.ip_protocol == "udp" && r.from_port == 8443]) == 2 &&
-      length([for r in aws_vpc_security_group_ingress_rule.fleet_from_lb : r if r.ip_protocol == "udp" && r.from_port == 8443]) == 1 &&
-      length([for r in aws_vpc_security_group_egress_rule.lb_to_fleet : r if r.ip_protocol == "udp" && r.from_port == 8443]) == 1
+      length([for r in aws_vpc_security_group_ingress_rule.fleet_clients : r if r.ip_protocol == "udp" && r.from_port == 443]) == 2 &&
+      length([for r in aws_vpc_security_group_ingress_rule.fleet_from_lb : r if r.ip_protocol == "udp" && r.from_port == 443]) == 1 &&
+      length([for r in aws_vpc_security_group_egress_rule.lb_to_fleet : r if r.ip_protocol == "udp" && r.from_port == 443]) == 1
     )
-    error_message = "UDP 443/8443 must be opened on the NLB and instance security groups"
+    error_message = "UDP 443 must be opened on the NLB and instance security groups"
   }
 
   assert {
@@ -240,7 +273,7 @@ run "http3_adds_udp_end_to_end" {
   }
 
   assert {
-    condition     = aws_lb_target_group.https[0].name == "demo-prod-p8443-tcpudp"
+    condition     = aws_lb_target_group.https[0].name == "demo-prod-p443-tcpudp"
     error_message = "the protocol is part of the target group name (create-before-destroy on toggle)"
   }
 }
@@ -419,4 +452,48 @@ run "x86_instance_type_selects_x86_asset" {
     condition     = output.architecture.binary == "x86_64" && aws_launch_template.this.image_id == "ami-0fedcba9876543210" && length(data.aws_ssm_parameter.al2023) == 0
     error_message = "x86_64 instance types must select the x86_64 asset; a pinned AMI skips the SSM lookup"
   }
+}
+
+run "custom_https_port_stays_one_to_one_with_http3" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/edge-vm-fleet"
+  }
+
+  variables {
+    enable_http3         = true
+    enable_http_listener = false
+    https_port           = 8443
+  }
+
+  assert {
+    condition = (
+      aws_lb_listener.https[0].port == 8443 &&
+      aws_lb_target_group.https[0].port == 8443 &&
+      output.edge_env["FERRUM_PROXY_HTTPS_PORT"] == "8443" &&
+      output.edge_env["FERRUM_PROXY_HTTP_PORT"] == "0" &&
+      length(aws_lb_listener.http) == 0
+    )
+    error_message = "a custom https_port must be used by the NLB listener, the target group and Edge alike"
+  }
+
+  assert {
+    condition     = !contains(keys(yamldecode(output.user_data)), "bootcmd")
+    error_message = "no low-port sysctl when every listener is at or above 1024"
+  }
+}
+
+run "rejects_proxy_port_colliding_with_admin" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/aws/edge-vm-fleet"
+  }
+
+  variables {
+    https_port = 9000
+  }
+
+  expect_failures = [aws_launch_template.this]
 }

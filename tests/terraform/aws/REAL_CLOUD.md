@@ -53,7 +53,7 @@ Scenarios to cover, each with recorded evidence (command output, redacted):
 |---|---|
 | Greenfield VPC, file mode, 2 instances, internal NLB | ASG `InService` 2/2, target health `healthy`, `curl` through the NLB from inside the VPC |
 | Brownfield VPC (pre-created by a separate root) | `network_created = false`, and the pre-created VPC unchanged (`tofu plan` of that root shows no changes) |
-| HTTP/3 | Listener and target group are `TCP_UDP`; an HTTP/3 request succeeds (`curl --http3-only`) with the frontend certificate loaded from `aws://` |
+| HTTP/3 | Listener and target group are `TCP_UDP` on 443 → 443. An HTTP/2 response through the NLB carries `Alt-Svc: h3=":443"`. An HTTP/3 request to the NLB succeeds (`curl --http3-only`) with the frontend certificate loaded from `aws://`. On a host, `ss -ltnu` shows Edge bound to 80/443 as user `ferrum`, and `sysctl net.ipv4.ip_unprivileged_port_start` returns 80. |
 | `health_check_mode = admin-http` | Targets healthy; port 9000 unreachable from outside the NLB subnets |
 | `create_database = true` with the staged bootstrap | Edge starts in database mode after the URL secret is populated; admin API works over SSM port forwarding |
 | Instance refresh | A version or AMI change rolls the fleet with no failed requests from a steady `curl` loop |

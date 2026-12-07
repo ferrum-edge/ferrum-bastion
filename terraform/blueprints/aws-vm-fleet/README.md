@@ -35,6 +35,14 @@ Every taggable resource carries `managed-by = ferrum-bastion`, `bastion-stack` a
   volumes and ENIs
 - these three keys cannot be overridden through `labels`
 
+## Ports
+
+The NLB, the target groups and Edge use the same ports: `http_port` (80) and `https_port` (443),
+TCP_UDP with `enable_http3`. There is no 443 → 8443 translation: Edge advertises HTTP/3 as
+`Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (ferrum-edge docs/http3.md:45-46), so the advertised
+port must be the one clients reach. edge-cloud-init lowers `net.ipv4.ip_unprivileged_port_start`
+on the hosts so the unprivileged `ferrum` user can bind 80/443. See the edge-vm-fleet README.
+
 ## Brownfield first
 
 | You already have | Pass | The blueprint then |
@@ -119,8 +127,10 @@ using it.
 | `proxy_ingress_cidrs` | `list(string)` | required | Client CIDRs allowed to the gateway (required; use ["0.0.0.0/0"] deliberately for a public gateway). |
 | `admin_ingress_cidrs` | `list(string)` | `[]` | Operator CIDRs for the admin API. Empty (default) keeps admin on loopback; use Session Manager port forwarding. |
 | `health_check_mode` | `string` | `"tcp"` | tcp (default, admin on loopback) or admin-http (GET /health on 9000 from the NLB subnets). |
-| `enable_http_listener` | `bool` | `true` | NLB TCP 80 -> 8000. |
-| `enable_https_listener` | `bool` | `true` | NLB 443 -> 8443 TLS passthrough (needs frontend TLS settings in edge_env/edge_secret_env). |
+| `http_port` | `number` | `80` | Public HTTP port; NLB listener, target group and Edge listener use the same port (no translation). |
+| `https_port` | `number` | `443` | Public HTTPS (and HTTP/3 UDP) port; NLB listener, target group and Edge listener use the same port so Alt-Svc advertises a reachable port. |
+| `enable_http_listener` | `bool` | `true` | NLB TCP http_port -> Edge on the same port. |
+| `enable_https_listener` | `bool` | `true` | NLB https_port -> Edge on the same port, TLS passthrough (needs frontend TLS settings in edge_env/edge_secret_env). |
 | `proxy_protocol_v2` | `bool` | `false` | PROXY protocol v2 from the NLB (not with HTTP/3). |
 | `instance_type` | `string` | `"c7g.large"` | EC2 instance type (arm64 Graviton by default). |
 | `ami_id` | `string` | `null` | AMI ID; null = latest Amazon Linux 2023 at plan time (pin in production). |

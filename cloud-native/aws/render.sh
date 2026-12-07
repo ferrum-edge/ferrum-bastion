@@ -62,9 +62,28 @@ user_data="${user_data%\"}"
 # EC2 accepts at most 16 KiB of user data before base64 encoding.
 ((${#user_data} <= 21844)) || fail "user data exceeds the EC2 16 KiB limit (${#user_data} base64 chars)"
 
+# The stack's listener parameters are pinned to what the user data makes Edge bind, so the security
+# group always opens the ports Edge listens on (and advertises in Alt-Svc for HTTP/3).
+http_port="$(console 'module.edge.listener_ports.FERRUM_PROXY_HTTP_PORT')" || fail "edge-cloud-init rejected the inputs"
+https_port="$(console 'module.edge.listener_ports.FERRUM_PROXY_HTTPS_PORT')" || fail "edge-cloud-init rejected the inputs"
+http3="$(console 'strcontains(base64decode(one([for f in yamldecode(module.edge.user_data).write_files : f.content if f.path == "/etc/ferrum/ferrum-edge.env"])), "FERRUM_ENABLE_HTTP3=\"true\"")')" ||
+  fail "edge-cloud-init rejected the inputs"
+[[ "$http_port" =~ ^[0-9]+$ && "$https_port" =~ ^[0-9]+$ ]] || fail "unexpected listener port output"
+[[ "$http3" == "true" || "$http3" == "false" ]] || fail "unexpected HTTP/3 output"
+[[ "$http_port" != "0" || "$https_port" != "0" ]] || fail "both proxy listeners are disabled (port 0)"
+
 {
   printf '# Rendered by cloud-native/aws/render.sh from %s; do not edit.\n' "$(basename "$tfvars")"
-  sed -e "s|$placeholder|$user_data|" "$template"
+  sed -e "s|$placeholder|$user_data|" \
+    -e "s|^\(    Default: \)[0-9]* # render:http_port\$|\1$http_port # rendered|" \
+    -e "s|^\(    AllowedValues: \)\[[0-9]*\] # render:http_port\$|\1[$http_port] # rendered|" \
+    -e "s|^\(    Default: \)[0-9]* # render:https_port\$|\1$https_port # rendered|" \
+    -e "s|^\(    AllowedValues: \)\[[0-9]*\] # render:https_port\$|\1[$https_port] # rendered|" \
+    -e "s|^\(    Default: \)\"[a-z]*\" # render:http3\$|\1\"$http3\" # rendered|" \
+    -e "s|^\(    AllowedValues: \)\[.*\] # render:http3\$|\1[\"$http3\"] # rendered|" \
+    "$template"
 } >"$out"
 grep -q "$placeholder" "$out" && fail "placeholder not replaced"
-printf 'render.sh: wrote %s (user data: %d base64 chars, gzip)\n' "$out" "${#user_data}" >&2
+[[ "$(grep -c ' # rendered$' "$out")" == "6" ]] || fail "listener parameters were not pinned"
+printf 'render.sh: wrote %s (user data: %d base64 chars, gzip; ports http=%s https=%s, http3=%s)\n' \
+  "$out" "${#user_data}" "$http_port" "$https_port" "$http3" >&2

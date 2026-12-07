@@ -17,9 +17,15 @@ mode = "file"
 # Non-secret settings (ferrum-edge docs/configuration.md). The HTTPS listener needs a frontend
 # certificate: aws:// sources are read from Secrets Manager with the instance role
 # (docs/configuration.md: FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE).
+# Clients reach the listener ports directly. Use the public ports: HTTP/3 is advertised as
+# Alt-Svc h3=":<FERRUM_PROXY_HTTPS_PORT>" (docs/http3.md:45-46). edge-cloud-init lowers
+# net.ipv4.ip_unprivileged_port_start so the unprivileged ferrum user can bind 80/443. render.sh
+# pins the stack's HttpPort/HttpsPort/EnableHttp3 parameters to these values.
 env = {
   AWS_REGION                      = "eu-west-1"
   FERRUM_LOG_LEVEL                = "info"
+  FERRUM_PROXY_HTTP_PORT          = "80"
+  FERRUM_PROXY_HTTPS_PORT         = "443"
   FERRUM_FRONTEND_TLS_CERT_SOURCE = "aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:demo/edge-tls-AbCdEf#cert"
   FERRUM_FRONTEND_TLS_KEY_SOURCE  = "aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:demo/edge-tls-AbCdEf#key"
 }
@@ -31,5 +37,5 @@ secret_env = {}
 # Empty installs the minimal document.
 resources_yaml = ""
 
-# true also needs EnableHttp3=true on the stack (UDP 8443).
+# true opens UDP on the HTTPS port (render.sh pins the stack's EnableHttp3 parameter).
 enable_http3 = false
