@@ -2082,6 +2082,115 @@ fn check_deploy_identity(s: &Session, p: &Prepared, mode: Mode) -> Result<()> {
         };
         return Err(e);
     }
+    if mode != Mode::Provision {
+        check_compose_project_collisions(s, p)?;
+    }
+    Ok(())
+}
+
+/// Refuse a Compose deploy or destroy when a selected target's Compose project name collides with
+/// another target's recorded or preserved Compose project in the same stack environment (including
+/// targets removed from `ferrum-stack.yaml`), so a targeted deploy/destroy of a replacement target
+/// can never mutate or delete a sibling target's containers, networks, or volumes (BST-5210).
+fn check_compose_project_collisions(s: &Session, p: &Prepared) -> Result<()> {
+    let ctx = p.ctx();
+    let (stack, env) = (ctx.stack(), ctx.env());
+    let selected: Vec<(&str, String)> = s
+        .selected(&p.eff)
+        .into_iter()
+        .filter(|t| t.kind == TargetType::Compose)
+        .map(|t| (t.name.as_str(), render::compose::project_name(&p.eff, t)))
+        .collect();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    // Check for collisions among selected targets themselves.
+    for (i, (name_a, proj_a)) in selected.iter().enumerate() {
+        for (name_b, proj_b) in selected.iter().skip(i + 1) {
+            if proj_a == proj_b {
+                return Err(BastionError::policy(
+                    "BST-5210",
+                    format!(
+                        "Compose targets {name_a} and {name_b} in {stack}/{env} resolve to the same Compose project '{proj_a}'; refusing to collide"
+                    ),
+                )
+                .with_hint(
+                    "set a distinct compose.projectName on each Compose target in the environment",
+                ));
+            }
+        }
+    }
+    let mut recorded_projects: Vec<(String, String)> = Vec::new();
+    let dep_records_dir = p.state.deployments_dir(stack, env);
+    match std::fs::read_dir(&dep_records_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let e = entry.map_err(|err| BastionError::io(dep_records_dir.display(), err))?;
+                let path = e.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("json")
+                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    && let Some(r) = state::DeploymentRecord::load(&p.state, stack, env, stem)?
+                    && let Some(proj) = r.identity.get("composeProject").and_then(Value::as_str)
+                {
+                    recorded_projects.push((stem.to_string(), proj.to_string()));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(BastionError::io(dep_records_dir.display(), e)),
+    }
+    let root = p.state.deployed_dir(stack, env);
+    match std::fs::read_dir(&root) {
+        Ok(entries) => {
+            for entry in entries {
+                let e = entry.map_err(|err| BastionError::io(root.display(), err))?;
+                let path = e.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some(proj) = render::recorded_identity(&path).and_then(|id| {
+                    id.get("composeProject")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                }) {
+                    recorded_projects.push((dir_name.to_string(), proj));
+                    continue;
+                }
+                let env_file = path.join(render::compose::ENV_FILE);
+                if env_file.is_file() {
+                    let text = std::fs::read_to_string(&env_file)
+                        .map_err(|err| BastionError::io(env_file.display(), err))?;
+                    if let Some(proj) = text.lines().find_map(|l| {
+                        l.strip_prefix("COMPOSE_PROJECT_NAME=")
+                            .map(|v| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                            .filter(|v| !v.is_empty())
+                    }) {
+                        recorded_projects.push((dir_name.to_string(), proj));
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(BastionError::io(root.display(), e)),
+    }
+    for (sel_name, sel_proj) in &selected {
+        for (other_name, other_proj) in &recorded_projects {
+            if other_name != sel_name && other_proj == sel_proj {
+                return Err(BastionError::policy(
+                    "BST-5210",
+                    format!(
+                        "Compose target {sel_name} uses project '{sel_proj}', which is already recorded for target {other_name} in {stack}/{env}: refusing to collide with another target's containers, networks, or volumes"
+                    ),
+                )
+                .with_hint(format!(
+                    "set a distinct compose.projectName on target {sel_name} or destroy target {other_name} first"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3081,8 +3190,10 @@ fn cmd_destroy(
                                         &p.state, &stack, &env, stem,
                                     ) {
                                         Ok(Some(r)) => {
-                                            if r.identity.get("type").and_then(Value::as_str)
-                                                == Some("compose")
+                                            if r.identity
+                                                .get("composeProject")
+                                                .and_then(Value::as_str)
+                                                .is_some()
                                             {
                                                 compose_siblings.insert(stem.to_string());
                                             }
@@ -3112,12 +3223,11 @@ fn cmd_destroy(
                                 {
                                     let is_compose_dir = render::recorded_identity(&path)
                                         .and_then(|id| {
-                                            id.get("type")
+                                            id.get("composeProject")
                                                 .and_then(Value::as_str)
                                                 .map(str::to_string)
                                         })
-                                        .as_deref()
-                                        == Some("compose")
+                                        .is_some()
                                         || path.join(render::compose::ENV_FILE).is_file()
                                         || path.join("compose.yaml").is_file();
                                     if is_compose_dir {
@@ -3485,6 +3595,7 @@ fn check_destroy_identity(s: &Session, p: &Prepared) -> Result<()> {
             )));
         }
     }
+    check_compose_project_collisions(s, p)?;
     Ok(())
 }
 
@@ -3968,7 +4079,7 @@ fn backfill_k8s_external_nexus_binding(
     run: &RunRecord,
     tc: &TargetCtx,
     fp: String,
-    eso_ref: Option<String>,
+    eso_ref: Option<state::EsoKeyRef>,
     storage: Option<&str>,
 ) -> Result<()> {
     let mut rec = match state::DeploymentRecord::load(
@@ -4465,22 +4576,44 @@ pub fn destroy_targets(
                                             match exec::parse_ansible_nexus_key_state(&id_out.stdout) {
                                                 Some(exec::AnsibleNexusKeyState::Present {
                                                     fingerprint: fp,
-                                                    driver,
+                                                    drivers,
                                                 }) => {
-                                                    let st = match driver
-                                                        .as_deref()
-                                                        .or(gv_nexus_driver.as_deref())
-                                                    {
-                                                        Some("sqlite") => "sqlite",
-                                                        Some(d) if !d.is_empty() => "referenced",
-                                                        _ => {
-                                                            preflight_inferred_unknown = true;
-                                                            "unknown-legacy"
-                                                        }
-                                                    };
-                                                    backfill_non_k8s_nexus_binding(
-                                                        ex, run, tc, fp, st, false,
-                                                    )?;
+                                                    let mut recorded_any = false;
+                                                    for drv in drivers {
+                                                        let st = match drv
+                                                            .as_deref()
+                                                            .or(gv_nexus_driver.as_deref())
+                                                        {
+                                                            Some("sqlite") => "sqlite",
+                                                            Some(d) if !d.is_empty() => "referenced",
+                                                            _ => {
+                                                                preflight_inferred_unknown = true;
+                                                                "unknown-legacy"
+                                                            }
+                                                        };
+                                                        backfill_non_k8s_nexus_binding(
+                                                            ex,
+                                                            run,
+                                                            tc,
+                                                            fp.clone(),
+                                                            st,
+                                                            false,
+                                                        )?;
+                                                        recorded_any = true;
+                                                    }
+                                                    if !recorded_any {
+                                                        let st = match gv_nexus_driver.as_deref() {
+                                                            Some("sqlite") => "sqlite",
+                                                            Some(d) if !d.is_empty() => "referenced",
+                                                            _ => {
+                                                                preflight_inferred_unknown = true;
+                                                                "unknown-legacy"
+                                                            }
+                                                        };
+                                                        backfill_non_k8s_nexus_binding(
+                                                            ex, run, tc, fp, st, false,
+                                                        )?;
+                                                    }
                                                 }
                                                 Some(exec::AnsibleNexusKeyState::Conflict) => {
                                                     return Err(BastionError::failure(
@@ -4582,24 +4715,29 @@ pub fn destroy_targets(
                                                     observed_ids.insert(h, host_id);
                                                 }
                                             }
-                                            if let Some((fp, driver)) =
-                                                exec::parse_ansible_nexus_key_fingerprint(&o.stdout)
+                                            if let Some((fp, drivers)) =
+                                                exec::parse_ansible_nexus_key_fingerprints(&o.stdout)?
                                             {
-                                                let st = if driver == "sqlite" {
-                                                    "sqlite"
-                                                } else if driver == "unknown" || driver.is_empty() {
-                                                    "unknown-legacy"
-                                                } else {
-                                                    "referenced"
-                                                };
-                                                backfill_non_k8s_nexus_binding(
-                                                    ex,
-                                                    run,
-                                                    tc,
-                                                    fp,
-                                                    st,
-                                                    preflight_inferred_unknown,
-                                                )?;
+                                                let all_known = drivers
+                                                    .iter()
+                                                    .all(|d| !d.is_empty() && d != "unknown");
+                                                for (idx, driver) in drivers.iter().enumerate() {
+                                                    let st = if driver == "sqlite" {
+                                                        "sqlite"
+                                                    } else if driver == "unknown" || driver.is_empty() {
+                                                        "unknown-legacy"
+                                                    } else {
+                                                        "referenced"
+                                                    };
+                                                    backfill_non_k8s_nexus_binding(
+                                                        ex,
+                                                        run,
+                                                        tc,
+                                                        fp.clone(),
+                                                        st,
+                                                        idx == 0 && preflight_inferred_unknown && all_known,
+                                                    )?;
+                                                }
                                             }
                                             Ok(())
                                         });
@@ -5634,7 +5772,8 @@ fn destroy_kubernetes_locked(
             || nexus_es_obj.is_some());
     let mut pre_uninstall_live_dep_secret: Option<String> = None;
     let mut pre_uninstall_owned_nexus_es = false;
-    let mut pre_uninstall_live_eso_ref: Option<String> = None;
+    let mut pre_uninstall_live_eso_ref: Option<state::EsoKeyRef> = None;
+    let mut pre_uninstall_eso_ever_synced = false;
     if may_have_ext_nexus {
         pre_uninstall_live_dep_secret = match ex.owned_nexus_deployment_secret_key_secret(tc) {
             Ok(s) => s,
@@ -5667,12 +5806,16 @@ fn destroy_kubernetes_locked(
         // Only treat Nexus as established when the Helm release, live Deployment, or synced
         // Secret actually exists (an unsynced ExternalSecret alone from a failed first deploy
         // before `ferrum-nexus` installed must not block cleanup).
-        let established_ext_nexus = owned_nexus_release
+        let mut established_ext_nexus = owned_nexus_release
             || pre_uninstall_live_dep_secret.is_some()
             || owned_nexus_creds_confirmed_external;
         if pre_uninstall_owned_nexus_es && established_ext_nexus {
-            pre_uninstall_live_eso_ref = match ex.owned_nexus_external_secret_ref(tc) {
-                Ok(r) => r,
+            match ex.owned_nexus_external_secret_info(tc) {
+                Ok(Some((r, synced))) => {
+                    pre_uninstall_live_eso_ref = Some(r);
+                    pre_uninstall_eso_ever_synced = synced;
+                }
+                Ok(None) => {}
                 Err(e) => {
                     a.act(
                         name,
@@ -5682,19 +5825,65 @@ fn destroy_kubernetes_locked(
                     );
                     return false;
                 }
+            }
+        }
+        // If ESO never synced `ferrum-nexus-credentials` (target Secret is absent AND
+        // ExternalSecret status shows no sync) AND no `ferrum-nexus` Helm revision ever reached
+        // `deployed`/`superseded`, a failed first-time install (e.g. typo'd remoteKey where
+        // `helm upgrade --install --wait` timed out) could never have started Nexus with any key:
+        // allow clean teardown instead of deadlocking with BST-6113.
+        if established_ext_nexus
+            && pre_uninstall_owned_nexus_es
+            && !owned_nexus_creds_confirmed_external
+            && !pre_uninstall_eso_ever_synced
+            && pre_uninstall_live_dep_secret
+                .as_deref()
+                .is_none_or(|s| s == "ferrum-nexus-credentials")
+        {
+            let creds_absent = match ex.live_owner(tc, "secret", "ferrum-nexus-credentials") {
+                Ok(exec::LiveOwner::Absent) => true,
+                Ok(_) => false,
+                Err(e) => {
+                    a.act(
+                        name,
+                        "check Secret ferrum-nexus-credentials before teardown: nothing was removed"
+                            .into(),
+                        Err(e),
+                    );
+                    return false;
+                }
             };
+            if creds_absent {
+                match ex.helm_nexus_ever_deployed(tc) {
+                    Ok(false) => {
+                        established_ext_nexus = false;
+                    }
+                    Ok(true) => {}
+                    Err(e) => {
+                        a.act(
+                            name,
+                            "check helm history for ferrum-nexus before teardown: nothing was removed"
+                                .into(),
+                            Err(e),
+                        );
+                        return false;
+                    }
+                }
+            }
         }
         if established_ext_nexus && (nexus_uses_referenced_db || !delete_data) {
-            // Identify the deployed Secret STRICTLY from live cluster evidence (live Deployment,
-            // ESO-managed `ferrum-nexus-credentials`, or installed Helm release values) — never
-            // from the current (possibly edited) stack layout.
+            // Identify the deployed Secret STRICTLY from live cluster evidence with precedence:
+            // 1) live `Deployment/ferrum-nexus` secretKeyRef,
+            // 2) installed Helm `ferrum-nexus` release `.existingSecret`,
+            // 3) confirmed ESO/external `ferrum-nexus-credentials` (only when neither Deployment
+            //    nor Helm release exists). Never fall back to the current (possibly edited) stack.
             let secret_to_read_res: Result<Option<String>> =
                 if let Some(sec) = pre_uninstall_live_dep_secret.clone() {
                     Ok(Some(sec))
-                } else if owned_nexus_creds_confirmed_external || pre_uninstall_owned_nexus_es {
-                    Ok(Some("ferrum-nexus-credentials".to_string()))
                 } else if owned_nexus_release {
                     ex.helm_nexus_existing_secret(tc)
+                } else if owned_nexus_creds_confirmed_external {
+                    Ok(Some("ferrum-nexus-credentials".to_string()))
                 } else {
                     Ok(None)
                 };
@@ -5702,7 +5891,7 @@ fn destroy_kubernetes_locked(
                 Some(sec) => ex
                     .read_k8s_nexus_secret_key_fp(tc, &l.namespace, &sec)
                     .and_then(|opt| {
-                        opt.ok_or_else(|| {
+                        opt.map(|fp| (sec.clone(), fp)).ok_or_else(|| {
                             BastionError::failure(
                                 "BST-6113",
                                 format!(
@@ -5723,8 +5912,21 @@ fn destroy_kubernetes_locked(
                 )),
             });
             match captured {
-                Ok(fp) => {
-                    let eso_ref_to_save = if pre_uninstall_owned_nexus_es || nexus_creds_eso_owned {
+                Ok((selected_sec, fp)) => {
+                    // Associate ESO provenance ONLY when the selected deployed Secret is actually
+                    // `ferrum-nexus-credentials` owned by our ExternalSecret (never attach ESO
+                    // provenance to an Adopted Secret).
+                    let selected_is_eso = selected_sec == "ferrum-nexus-credentials"
+                        && (nexus_creds_eso_owned
+                            || matches!(
+                                ex.secret_owned_by_external_secret(
+                                    tc,
+                                    "ferrum-nexus-credentials",
+                                    "ferrum-nexus-credentials",
+                                ),
+                                Ok(true)
+                            ));
+                    let eso_ref_to_save = if selected_is_eso {
                         pre_uninstall_live_eso_ref.clone()
                     } else {
                         None
@@ -5895,7 +6097,7 @@ fn destroy_kubernetes_locked(
                 match ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, sec) {
                     Ok(Some(fp)) => {
                         let eso_ref_to_save =
-                            if pre_uninstall_owned_nexus_es || nexus_creds_eso_owned {
+                            if sec == "ferrum-nexus-credentials" && nexus_creds_eso_owned {
                                 pre_uninstall_live_eso_ref.clone()
                             } else {
                                 None

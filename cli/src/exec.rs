@@ -805,24 +805,26 @@ pub fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Canonical ExternalSecret mapping (`"<storeKind>/<storeName>/<remoteKey>/<property>"`) for
-/// `nexusSecretKey` when configured via `externalSecret:`.
-pub fn nexus_eso_ref(eff: &crate::model::Effective) -> Option<String> {
+/// Structured ExternalSecret mapping for `nexusSecretKey` when configured via `externalSecret:`.
+pub fn nexus_eso_ref(eff: &crate::model::Effective) -> Option<crate::state::EsoKeyRef> {
     match eff.secrets.get(secretplan::NEXUS_SECRET_KEY) {
-        Some(SecretRef::ExternalSecret(e)) => Some(format!(
-            "{}/{}/{}/{}",
-            e.store_kind(),
-            e.store_name,
-            e.remote_key,
-            e.property.as_deref().unwrap_or("")
-        )),
+        Some(SecretRef::ExternalSecret(e)) => Some(crate::state::EsoKeyRef {
+            store_kind: e.store_kind().to_string(),
+            store_name: e.store_name.clone(),
+            remote_key: e.remote_key.clone(),
+            property: e
+                .property
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+        }),
         _ => None,
     }
 }
 
-/// Parse the canonical `secret-key` ExternalSecret mapping from a Kubernetes `ExternalSecret` JSON
-/// document.
-fn parse_external_secret_nexus_ref(json_text: &str) -> Option<String> {
+/// Parse the structured `secret-key` ExternalSecret mapping and whether ESO has ever synced from a
+/// Kubernetes `ExternalSecret` JSON document.
+fn parse_external_secret_nexus_info(json_text: &str) -> Option<(crate::state::EsoKeyRef, bool)> {
     let v: Value = serde_json::from_str(json_text.trim()).ok()?;
     let spec = v.get("spec")?.as_object()?;
     let top_store = spec.get("secretStoreRef").and_then(Value::as_object);
@@ -851,15 +853,46 @@ fn parse_external_secret_nexus_ref(json_text: &str) -> Option<String> {
     if remote_key.is_empty() {
         return None;
     }
-    let prop = remote.get("property").and_then(Value::as_str).unwrap_or("");
-    Some(format!("{store_kind}/{store_name}/{remote_key}/{prop}"))
+    let property = remote
+        .get("property")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let status = v.get("status").and_then(Value::as_object);
+    let ever_synced = status.is_some_and(|st| {
+        st.get("syncedResourceVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || st
+                .get("refreshTime")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            || st
+                .get("conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|cs| {
+                    cs.iter().any(|c| {
+                        c.get("type").and_then(Value::as_str) == Some("Ready")
+                            && c.get("status").and_then(Value::as_str) == Some("True")
+                    })
+                })
+    });
+    Some((
+        crate::state::EsoKeyRef {
+            store_kind: store_kind.to_string(),
+            store_name: store_name.to_string(),
+            remote_key: remote_key.to_string(),
+            property,
+        },
+        ever_synced,
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnsibleNexusKeyState {
     Present {
         fingerprint: String,
-        driver: Option<String>,
+        drivers: Vec<Option<String>>,
     },
     Conflict,
     UnverifiedData,
@@ -870,10 +903,14 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parse `BASTION_NEXUS_KEY_STATE host=<h> state=<present|conflict|unverified_data|fresh> [sha256=<64hex>] [driver=<driver>]`
-/// emitted by read-only `playbooks/identify.yml`.
+/// Parse and aggregate ALL `BASTION_NEXUS_KEY_STATE` lines emitted across Nexus hosts by read-only
+/// `playbooks/identify.yml`. Strictly fail-closed regardless of host output order:
+/// `Conflict` (or disagreeing fingerprints across hosts) > `UnverifiedData` > `Present` > `Fresh`.
 pub fn parse_ansible_nexus_key_state(stdout: &str) -> Option<AnsibleNexusKeyState> {
-    let mut result: Option<AnsibleNexusKeyState> = None;
+    let mut saw_unverified = false;
+    let mut saw_fresh = false;
+    let mut agreed_fp: Option<String> = None;
+    let mut drivers: Vec<Option<String>> = Vec::new();
     for line in stdout.lines() {
         let Some(pos) = line.find("BASTION_NEXUS_KEY_STATE ") else {
             continue;
@@ -898,38 +935,55 @@ pub fn parse_ansible_nexus_key_state(stdout: &str) -> Option<AnsibleNexusKeyStat
         match state {
             Some("conflict") => return Some(AnsibleNexusKeyState::Conflict),
             Some("present") => {
-                if let Some(hex) = sha.filter(|h| is_sha256_hex(h)) {
-                    result = Some(AnsibleNexusKeyState::Present {
-                        fingerprint: format!("sha256:{}", hex.to_ascii_lowercase()),
-                        driver: driver.map(str::to_string),
-                    });
-                } else {
+                let Some(hex) = sha.filter(|h| is_sha256_hex(h)) else {
+                    return Some(AnsibleNexusKeyState::Conflict);
+                };
+                let fp = format!("sha256:{}", hex.to_ascii_lowercase());
+                if let Some(prev) = agreed_fp.as_deref()
+                    && prev != fp
+                {
                     return Some(AnsibleNexusKeyState::Conflict);
                 }
+                agreed_fp = Some(fp);
+                drivers.push(driver.map(str::to_string));
             }
-            Some("unverified_data") if result.is_none() => {
-                result = Some(AnsibleNexusKeyState::UnverifiedData);
+            Some("unverified_data") => {
+                saw_unverified = true;
             }
-            Some("fresh") if result.is_none() => {
-                result = Some(AnsibleNexusKeyState::Fresh);
+            Some("fresh") => {
+                saw_fresh = true;
             }
             _ => {}
         }
     }
-    result
+    if saw_unverified {
+        return Some(AnsibleNexusKeyState::UnverifiedData);
+    }
+    if let Some(fingerprint) = agreed_fp {
+        return Some(AnsibleNexusKeyState::Present {
+            fingerprint,
+            drivers,
+        });
+    }
+    if saw_fresh {
+        return Some(AnsibleNexusKeyState::Fresh);
+    }
+    None
 }
 
-/// Parse `BASTION_NEXUS_KEY_FINGERPRINT host=<h> sha256=<64hex> driver=<driver>` emitted by
-/// `ansible/roles/ferrum_nexus/tasks/remove.yml` before deleting files, returning
-/// `Some(("sha256:<64hex>", driver))`.
-pub fn parse_ansible_nexus_key_fingerprint(stdout: &str) -> Option<(String, String)> {
+/// Parse and aggregate ALL `BASTION_NEXUS_KEY_FINGERPRINT host=<h> sha256=<64hex> driver=<driver>`
+/// lines emitted by `ansible/roles/ferrum_nexus/tasks/remove.yml` before deleting files.
+/// Fails closed (`BST-6113`) if two hosts report disagreeing fingerprints.
+pub fn parse_ansible_nexus_key_fingerprints(stdout: &str) -> Result<Option<(String, Vec<String>)>> {
+    let mut agreed_fp: Option<String> = None;
+    let mut drivers: Vec<String> = Vec::new();
     for line in stdout.lines() {
         let Some(pos) = line.find("BASTION_NEXUS_KEY_FINGERPRINT ") else {
             continue;
         };
         let rest = &line[pos + "BASTION_NEXUS_KEY_FINGERPRINT ".len()..];
         let mut sha: Option<&str> = None;
-        let mut driver = "postgres".to_string();
+        let mut driver = "unknown".to_string();
         for tok in rest.split_whitespace() {
             let tok = tok.trim_matches(|c: char| c == '"' || c == '\'' || c == ',' || c == '}');
             if let Some(v) = tok.strip_prefix("sha256=") {
@@ -941,10 +995,20 @@ pub fn parse_ansible_nexus_key_fingerprint(stdout: &str) -> Option<(String, Stri
             }
         }
         if let Some(hex) = sha.filter(|h| is_sha256_hex(h)) {
-            return Some((format!("sha256:{}", hex.to_ascii_lowercase()), driver));
+            let fp = format!("sha256:{}", hex.to_ascii_lowercase());
+            if let Some(prev) = agreed_fp.as_deref()
+                && prev != fp
+            {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    "VM hosts reported conflicting NEXUS_SECRET_KEY fingerprints during removal; refusing to discard disagreement",
+                ));
+            }
+            agreed_fp = Some(fp);
+            drivers.push(driver);
         }
     }
-    None
+    Ok(agreed_fp.map(|fp| (fp, drivers)))
 }
 
 /// Return the recorded managed-PostgreSQL PVC creation UID when `prev_k8s` proves this state
@@ -1220,18 +1284,34 @@ impl<'a> Executor<'a> {
                     BastionError::failure("BST-6010", format!("unknown release {name}"))
                 })?;
                 self.check_release_owner(tc, l, name)?;
-                if rel.product == "nexus"
-                    && let Some(st) = nexus_storage_mode(self.ctx.eff, l)
-                {
-                    self.record_nexus_storage_durable(
-                        tc,
-                        &l.namespace,
-                        st,
-                        None,
-                        self.uses_generated_nexus_key(l),
-                        false,
-                        false,
-                    )?;
+                if rel.product == "nexus" {
+                    // When rebuilding an ESO-backed Nexus target against surviving data (retained
+                    // `external_nexus_key_fingerprint`), wait briefly for External Secrets
+                    // Operator to materialize `ferrum-nexus-credentials` and verify its
+                    // `secret-key` fingerprint BEFORE installing/upgrading `ferrum-nexus`.
+                    if nexus_eso_ref(self.ctx.eff).is_some()
+                        && let Some(expected_fp) = crate::state::DeploymentRecord::load(
+                            self.ctx.state,
+                            self.ctx.stack(),
+                            self.ctx.env(),
+                            &tc.target.name,
+                        )?
+                        .and_then(|r| r.kubernetes)
+                        .and_then(|k| k.external_nexus_key_fingerprint)
+                    {
+                        self.verify_eso_synced_nexus_key(tc, &l.namespace, &expected_fp)?;
+                    }
+                    if let Some(st) = nexus_storage_mode(self.ctx.eff, l) {
+                        self.record_nexus_storage_durable(
+                            tc,
+                            &l.namespace,
+                            st,
+                            None,
+                            self.uses_generated_nexus_key(l),
+                            false,
+                            false,
+                        )?;
+                    }
                 }
                 let pre_upgrade_pvc_absent = if rel.product == "postgres" {
                     matches!(
@@ -1243,7 +1323,6 @@ impl<'a> Executor<'a> {
                 };
                 self.run(&tc.helm_upgrade(rel))?;
                 if rel.product == "nexus"
-                    && let Some(eso_ref) = nexus_eso_ref(self.ctx.eff)
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -1252,7 +1331,10 @@ impl<'a> Executor<'a> {
                     )?
                     && let Some(k) = rec.kubernetes.as_mut()
                 {
-                    k.external_nexus_eso_ref = Some(eso_ref);
+                    // Update or clear `external_nexus_eso_ref` ONLY once `helm upgrade
+                    // ferrum-nexus` actually succeeds, so an interrupted migration never leaves
+                    // the target unable to return to its unchanged ESO configuration.
+                    k.external_nexus_eso_ref = nexus_eso_ref(self.ctx.eff);
                     rec.save(self.ctx.state)?;
                 }
                 if rel.product == "postgres"
@@ -4367,11 +4449,13 @@ impl<'a> Executor<'a> {
         )))
     }
 
-    /// Return the canonical `secret-key` remote mapping of an owned
-    /// `ExternalSecret/ferrum-nexus-credentials` in the target namespace, or `Ok(None)` when no
-    /// owned ExternalSecret exists. Fails closed with `BST-6113` if an owned ExternalSecret cannot
-    /// be read or lacks a `secret-key` entry.
-    pub fn owned_nexus_external_secret_ref(&self, tc: &TargetCtx) -> Result<Option<String>> {
+    /// Return `(EsoKeyRef, ever_synced)` for an owned `ExternalSecret/ferrum-nexus-credentials` in
+    /// the target namespace, or `Ok(None)` when absent. Fails closed (`BST-6113`) if foreign,
+    /// unreadable, or missing a `secret-key` mapping.
+    pub fn owned_nexus_external_secret_info(
+        &self,
+        tc: &TargetCtx,
+    ) -> Result<Option<(crate::state::EsoKeyRef, bool)>> {
         match self.live_owner(
             tc,
             "externalsecret.external-secrets.io",
@@ -4406,13 +4490,108 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
-        let parsed = parse_external_secret_nexus_ref(&out.stdout).ok_or_else(|| {
+        let parsed = parse_external_secret_nexus_info(&out.stdout).ok_or_else(|| {
             BastionError::failure(
                 "BST-6113",
                 "owned ExternalSecret ferrum-nexus-credentials has an unreadable or missing secret-key mapping; refusing unverified Nexus key change",
             )
         })?;
         Ok(Some(parsed))
+    }
+
+    /// Return `Ok(true)` iff Helm history for `ferrum-nexus` records at least one revision that
+    /// reached `deployed` or `superseded`, or `Ok(false)` when no release exists or only failed/
+    /// pending-install revisions exist. Fails closed (`BST-6113`) on read/parse errors.
+    pub fn helm_nexus_ever_deployed(&self, tc: &TargetCtx) -> Result<bool> {
+        let spec = tc.helm(&["history", "ferrum-nexus", "-o", "json"]);
+        let out = self.probe(&spec)?;
+        if out.timed_out {
+            return Err(BastionError::failure(
+                "BST-6113",
+                "helm history ferrum-nexus timed out while checking prior Nexus deployment status",
+            ));
+        }
+        if !out.success() {
+            let err_l = out.stderr.to_ascii_lowercase();
+            if err_l.contains("release: not found") || err_l.contains("not found") {
+                return Ok(false);
+            }
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "could not read helm history for ferrum-nexus: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let trimmed = out.stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let revs: Vec<Value> = serde_json::from_str(trimmed).map_err(|e| {
+            BastionError::failure(
+                "BST-6113",
+                format!("helm history ferrum-nexus returned invalid JSON ({e})"),
+            )
+        })?;
+        Ok(revs.iter().any(|r| {
+            matches!(
+                r.get("status").and_then(Value::as_str),
+                Some("deployed" | "superseded")
+            )
+        }))
+    }
+
+    /// Wait briefly for External Secrets Operator to materialize `ferrum-nexus-credentials` and
+    /// verify that its `secret-key` matches the retained `expected_fp` BEFORE installing or
+    /// upgrading `ferrum-nexus`.
+    fn verify_eso_synced_nexus_key(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        expected_fp: &str,
+    ) -> Result<()> {
+        const ESO_SYNC_WAIT: Duration = Duration::from_secs(3);
+        const ESO_SYNC_POLL: Duration = Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + ESO_SYNC_WAIT;
+        loop {
+            let is_eso = self.secret_owned_by_external_secret(
+                tc,
+                "ferrum-nexus-credentials",
+                "ferrum-nexus-credentials",
+            )?;
+            if is_eso
+                && let Some(actual_fp) =
+                    self.read_k8s_nexus_secret_key_fp(tc, ns, "ferrum-nexus-credentials")?
+            {
+                if actual_fp == expected_fp {
+                    return Ok(());
+                }
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "refusing to deploy ferrum-nexus on target {}: Secret {ns}/ferrum-nexus-credentials materialized by External Secrets Operator holds a secret-key that does not match the previously bound Nexus master encryption key",
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "restore the original NEXUS_SECRET_KEY value in the remote secret store (matching the surviving Nexus database) and re-run deploy",
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key matching the retained Nexus key fingerprint",
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "check ExternalSecret ferrum-nexus-credentials status so ESO syncs the original NEXUS_SECRET_KEY, then re-run deploy",
+                ));
+            }
+            std::thread::sleep(ESO_SYNC_POLL);
+        }
     }
 
     /// Recover `.existingSecret` from an installed Helm `ferrum-nexus` release (`helm get values
@@ -4450,7 +4629,7 @@ impl<'a> Executor<'a> {
     /// `ferrum-nexus-credentials/secret-key`, because External Secrets Operator would overwrite
     /// `secret-key` from a remote store whose value Bastion cannot verify against the established
     /// Nexus master key fingerprint. Unchanged ESO redeploys (matching the live or recorded
-    /// `externalNexusEsoRef`) are permitted.
+    /// `externalNexusEsoRef`) and fixing a typo on a never-synced failed first deploy are permitted.
     fn verify_external_secret_nexus_handoff(&self, tc: &TargetCtx, ns: &str) -> Result<()> {
         let desired_eso_ref = nexus_eso_ref(self.ctx.eff);
         let mut bound = self.nexus_key_marker_fingerprint(tc, ns)?.is_some();
@@ -4469,27 +4648,33 @@ impl<'a> Executor<'a> {
         {
             bound = true;
         }
-        if !bound
-            && matches!(
-                self.live_owner(tc, "secret", "ferrum-nexus-credentials")?,
-                LiveOwner::Ours
-            )
-            && !self.secret_owned_by_external_secret(
+        let live_creds_owner = self.live_owner(tc, "secret", "ferrum-nexus-credentials")?;
+        let live_creds_exists = live_creds_owner != LiveOwner::Absent;
+        let live_creds_is_eso = if live_creds_exists {
+            self.secret_owned_by_external_secret(
                 tc,
                 "ferrum-nexus-credentials",
                 "ferrum-nexus-credentials",
             )?
-        {
+        } else {
+            false
+        };
+        if !bound && live_creds_owner == LiveOwner::Ours && !live_creds_is_eso {
             bound = true;
         }
+        let live_eso_info = if !bound {
+            self.owned_nexus_external_secret_info(tc)?
+        } else {
+            None
+        };
         if !bound
             && let Some(live_sec) = self.owned_nexus_deployment_secret_key_secret(tc)?
             && (live_sec != "ferrum-nexus-credentials"
-                || !self.secret_owned_by_external_secret(
-                    tc,
-                    "ferrum-nexus-credentials",
-                    "ferrum-nexus-credentials",
-                )?)
+                || (live_creds_exists && !live_creds_is_eso)
+                || (!live_creds_exists
+                    && (live_eso_info.is_none()
+                        || (matches!(live_eso_info, Some((_, false)))
+                            && self.helm_nexus_ever_deployed(tc)?))))
         {
             bound = true;
         }
@@ -4508,19 +4693,26 @@ impl<'a> Executor<'a> {
             }
         }
         if !bound
-            && let Some(live_eso_ref) = self.owned_nexus_external_secret_ref(tc)?
-            && desired_eso_ref.as_deref() != Some(live_eso_ref.as_str())
+            && let Some((live_eso_ref, ever_synced)) = live_eso_info
+            && desired_eso_ref.as_ref() != Some(&live_eso_ref)
         {
-            return Err(BastionError::failure(
-                "BST-6113",
-                format!(
-                    "refusing to change ExternalSecret {ns}/ferrum-nexus-credentials secret-key remote mapping for target {}: External Secrets Operator would overwrite NEXUS_SECRET_KEY from a different remote reference whose value Bastion cannot verify",
-                    tc.target.name
-                ),
-            )
-            .with_hint(
-                "keep the original externalSecret mapping, or migrate nexusSecretKey through a CLI-verifiable source (file:/env:/vault:/aws:/azure:/gcp:/sops:) or a customer-managed kubernetes: Secret whose secret-key matches the original key",
-            ));
+            // Allow correcting a typo'd remoteKey on a never-synced failed first attempt ONLY
+            // when the target Secret does not exist, the ExternalSecret has never synced, and no
+            // `ferrum-nexus` Helm revision ever reached `deployed`/`superseded`.
+            let may_have_been_used =
+                live_creds_exists || ever_synced || self.helm_nexus_ever_deployed(tc)?;
+            if may_have_been_used {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "refusing to change ExternalSecret {ns}/ferrum-nexus-credentials secret-key remote mapping for target {}: External Secrets Operator would overwrite NEXUS_SECRET_KEY from a different remote reference whose value Bastion cannot verify",
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "keep the original externalSecret mapping, or migrate nexusSecretKey through a CLI-verifiable source (file:/env:/vault:/aws:/azure:/gcp:/sops:) or a customer-managed kubernetes: Secret whose secret-key matches the original key",
+                ));
+            }
         }
         if bound {
             return Err(BastionError::failure(
@@ -5367,14 +5559,10 @@ impl<'a> Executor<'a> {
                 entry.sort();
             }
             for (gn, fp) in deployed_fingerprints {
-                if gn == secretplan::NEXUS_SECRET_KEY {
-                    k.external_nexus_eso_ref = None;
-                }
                 k.secret_fingerprints.insert(gn, fp);
             }
             if let Some(fp) = external_nexus_key_fp {
                 k.external_nexus_key_fingerprint = Some(fp);
-                k.external_nexus_eso_ref = None;
             }
             if let Some(st) = recorded_marker_storage {
                 k.add_nexus_storage(&st);

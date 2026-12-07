@@ -491,6 +491,18 @@ pub struct DeploymentRecord {
 /// deployment adds to the record what it may install (before its first step) and keeps what
 /// earlier ones did (while the kube context and namespace stay the same). Destroy removes all
 /// of it, each object only after its ownership labels were read.
+/// Structured ExternalSecret mapping for `ferrum-nexus-credentials/secret-key` (preserves exact
+/// field boundaries even when `remoteKey` or `property` contains `/`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EsoKeyRef {
+    pub store_kind: String,
+    pub store_name: String,
+    pub remote_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KubernetesRecord {
@@ -515,12 +527,11 @@ pub struct KubernetesRecord {
     /// `secret_fingerprints`, which tracks Bastion-generated credentials for destroy retention).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_nexus_key_fingerprint: Option<String>,
-    /// Canonical ExternalSecret mapping (`"<storeKind>/<storeName>/<remoteKey>/<property>"`) of
-    /// `ferrum-nexus-credentials/secret-key` once Nexus has deployed in `externalSecret:` mode.
-    /// Allows unchanged ESO redeploys after `destroy` while refusing (`BST-6113`) handoffs from
-    /// non-ESO sources or changes to the remote key mapping.
+    /// Structured ExternalSecret mapping of `ferrum-nexus-credentials/secret-key` once Nexus has
+    /// deployed in `externalSecret:` mode. Allows unchanged ESO redeploys after `destroy` while
+    /// refusing (`BST-6113`) handoffs from non-ESO sources or changes to the remote key mapping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_nexus_eso_ref: Option<String>,
+    pub external_nexus_eso_ref: Option<EsoKeyRef>,
     /// The Edge resources ConfigMap.
     #[serde(default)]
     pub config_map: bool,
