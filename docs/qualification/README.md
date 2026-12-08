@@ -91,10 +91,13 @@ request or schedule. The only way to start one is the manually dispatched
    because the qualification resources document has no routes.
 6. `deploy`: `ferrum-bastion deploy` and `verify` against the ready fleet.
 7. `teardown` (always, also after failure, timeout or cancellation):
-   `ferrum-bastion destroy --env qual --confirm qual --delete-data`, then a fresh render, `tofu init`
-   against the same remote state, and a check via `tofu state pull` and `tofu show -json` that a
-   real remote state object exists and holds no managed resource (failing closed as **unverified**
-   if the remote state object is absent, so a misconfigured backend cannot falsely report clean).
+   first performs a read-only provider check (`aws s3api head-object`, `az storage blob exists` /
+   Azure Storage `HEAD`, or `gcloud storage objects describe`) to confirm the remote state object
+   exists before invoking OpenTofu (failing closed as **unverified** if the state object is absent,
+   so a misconfigured backend cannot initialize a fresh empty state and falsely report clean), then
+   runs `ferrum-bastion destroy --env qual --confirm qual --delete-data`, a fresh render, `tofu init`
+   against the same remote state, and a check via `tofu state pull` and `tofu show -json` that the
+   existing remote state holds no managed resource.
 8. `record`: a Markdown record with the commit, versions, lock digest, per-step exit codes and
    timings, and the probe result. It is uploaded with the redacted CLI JSON output as a workflow
    artifact (30 days). Copy it into this directory as `<date>-<provider>.md` in the pull request
@@ -192,19 +195,21 @@ TTL, and type the authorization phrase. A reviewer approves the `qualify` job.
 ### Recovering from a run that did not tear down
 
 If teardown fails, times out, or the runner dies before teardown completes, **billable resources
-may still exist and charges continue until they are deleted.** First check the original run's
-`cloud-qualification-<label>-prepare` artifact (`prepare.json`) to confirm the exact remote state
-backend settings (`backend`), then dispatch the workflow again with `mode: teardown` and
-`run_label: bq-<run id>`, using the same provider, region, backend variables and a matching
-authorization phrase (outside GitHub Actions, set `QUAL_EXPECTED_PREPARE_JSON=/path/to/prepare.json`
-to verify the backend automatically). It regenerates the stack under the same label, which points at
-the same remote state, then runs the same destroy and remote-state verification. If no remote state
-object exists at the selected backend (for example because a backend variable changed), teardown
-exits non-zero as **unverified** rather than reporting clean; check the original backend and the
-provider's console for resources labelled `bastion-qualification=bq-<run id>`. Destroy runs from the
-new runner's empty state directory because the blueprint's state is remote: the owner check of the
-destroy plan (BST-5204, BST-5205) confirms that state belongs to the run's stack and environment
-before anything is destroyed.
+may still exist and charges continue until they are deleted.** Dispatch the workflow again with
+`mode: teardown`, `run_label: bq-<run id>`, and `source_run_id: <run id>` (the workflow run ID of
+the original `qualify` run), using the same provider, region, backend variables and a matching
+authorization phrase. The workflow downloads the original run's
+`cloud-qualification-<label>-prepare` artifact (`prepare.json`) and passes it via
+`QUAL_EXPECTED_PREPARE_JSON` so teardown refuses to proceed if the configured remote state backend
+does not match the original run (outside GitHub Actions, pass
+`QUAL_EXPECTED_PREPARE_JSON=/path/to/prepare.json` explicitly when running `QUAL_MODE=teardown`).
+Before running `ferrum-bastion destroy` or `tofu init`, teardown verifies via a read-only provider
+object lookup that the exact remote state object exists; if it is absent, teardown exits non-zero as
+**unverified** rather than initializing an empty state and reporting clean. Check the original
+backend and the provider's console for resources labelled `bastion-qualification=bq-<run id>`.
+Destroy runs from the new runner's empty state directory because the blueprint's state is remote:
+the owner check of the destroy plan (BST-5204, BST-5205) confirms that state belongs to the run's
+stack and environment before anything is destroyed.
 
 ### Running it outside GitHub Actions
 

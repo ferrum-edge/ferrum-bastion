@@ -99,6 +99,14 @@ stack_sha=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.arg
 lock_sha=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$work_dir/ferrum-stack.lock")
 cat >"$work_dir/prepare.json" <<JSON
 {
+  "backend": {
+    "config": {
+      "bucket": "qual-bucket-a",
+      "key": "bastion-qualification/bq-12345.tfstate",
+      "region": "eu-west-1"
+    },
+    "type": "s3"
+  },
   "label": "bq-12345",
   "lockSha256": "$lock_sha",
   "provider": "aws",
@@ -120,22 +128,149 @@ elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
 else
   echo "ok: provision: rejects region mismatch against prepare.json before calling bastion"
 fi
-# Round-48 Sol F3: an active `.qual.lock` must serialize overlapping operations on the same $WORK.
-mkdir -p "$work_dir/.qual.lock"
-echo "99999" >"$work_dir/.qual.lock/pid"
+# Round-49 Opus F2 / Sol F2: live OS flock lock blocks overlapping provision, and SIGKILLing the
+# lock holder releases the kernel lock automatically so teardown is NEVER blocked by a stale lock.
+lock_ready="$tmpdir/lock-ready"
+python3 -I - "$work_dir/.qual.lock" "$lock_ready" <<'PY' &
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.ftruncate(fd, 0)
+os.write(fd, f"{os.getpid()}\n".encode())
+open(sys.argv[2], "w").write("locked\n")
+time.sleep(60)
+PY
+lock_pid=$!
+for _ in $(seq 1 50); do [ -f "$lock_ready" ] && break; sleep 0.1; done
 if QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
    QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
    QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
    "$run" provision >"$out_err" 2>&1; then
-  echo "FAIL: provision must fail when $work_dir/.qual.lock is held" >&2
+  echo "FAIL: provision must fail while live process holds .qual.lock" >&2
   fail=1
 elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
   echo "FAIL: provision invoked bastion despite active .qual.lock" >&2
   fail=1
 else
-  echo "ok: provision: refuses overlapping operation when .qual.lock is held"
+  echo "ok: provision: refuses overlapping operation while live process holds OS flock"
 fi
-rm -rf "$work_dir/.qual.lock"
+kill -9 "$lock_pid" 2>/dev/null || true
+wait "$lock_pid" 2>/dev/null || true
+# Teardown after SIGKILL of lock holder must NOT be blocked by the leftover .qual.lock file.
+if QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+   QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "ok: teardown: acquires OS flock cleanly after SIGKILLed lock holder"
+else
+  echo "FAIL: teardown was blocked after SIGKILLed lock holder: $(cat "$out_err")" >&2
+  fail=1
+fi
+
+# Round-49 Opus F1 / Sol F1: recovery teardown must require expected prepare.json, verify backend
+# match, and run read-only provider state lookup BEFORE invoking bastion destroy or tofu.
+stub_bin="$tmpdir/bin"
+mkdir -p "$stub_bin"
+td_log="$tmpdir/td.log"
+cat >"$stub_bin/aws" <<SH
+#!/usr/bin/env bash
+echo "aws \$*" >>"$td_log"
+if [ "\${STUB_AWS_STATE:-absent}" = present ]; then
+  echo '{"ContentLength": 128}'
+  exit 0
+fi
+echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2
+exit 254
+SH
+cat >"$stub_bin/tofu" <<SH
+#!/usr/bin/env bash
+echo "tofu \$*" >>"$td_log"
+case "\$*" in
+  *"init"*) exit 0 ;;
+  *"state pull"*)
+    echo '{"version":4,"terraform_version":"1.13.11","serial":2,"lineage":"abc-123","resources":[]}'
+    exit 0 ;;
+  *"show -json"*)
+    echo '{"format_version":"1.0","values":{"root_module":{}}}'
+    exit 0 ;;
+esac
+exit 0
+SH
+td_bastion="$tmpdir/td-bastion"
+cat >"$td_bastion" <<SH
+#!/usr/bin/env bash
+echo "bastion \$*" >>"$td_log"
+if [ "\${1:-}" = render ]; then
+  out=""
+  while [ \$# -gt 0 ]; do
+    [ "\$1" = "--out" ] && { out="\$2"; shift 2; continue; }
+    shift
+  done
+  mkdir -p "\$out/infrastructure/blueprints/aws-vm-fleet"
+  : >"\$out/infrastructure/blueprints/aws-vm-fleet/backend.tf"
+fi
+echo '{"status":"succeeded"}'
+exit 0
+SH
+chmod +x "$stub_bin/aws" "$stub_bin/tofu" "$td_bastion"
+cp "$work_dir/prepare.json" "$tmpdir/expected-match.json"
+sed 's/qual-bucket-a/qual-bucket-orig/' "$work_dir/prepare.json" >"$tmpdir/expected-diff.json"
+
+# 1) mode=teardown without QUAL_EXPECTED_PREPARE_JSON must fail closed before touching aws/bastion/tofu.
+: >"$td_log"
+if PATH="$stub_bin:$PATH" QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: mode=teardown must require QUAL_EXPECTED_PREPARE_JSON" >&2
+  fail=1
+elif [ -s "$td_log" ]; then
+  echo "FAIL: mode=teardown ran external tools without QUAL_EXPECTED_PREPARE_JSON: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: teardown: mode=teardown requires QUAL_EXPECTED_PREPARE_JSON"
+fi
+
+# 2) mode=teardown with mismatched backend bucket must fail BEFORE aws/bastion/tofu.
+: >"$td_log"
+if PATH="$stub_bin:$PATH" QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   QUAL_EXPECTED_PREPARE_JSON="$tmpdir/expected-diff.json" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: mode=teardown must reject mismatched backend bucket" >&2
+  fail=1
+elif [ -s "$td_log" ]; then
+  echo "FAIL: mode=teardown ran external tools despite backend mismatch: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: teardown: rejects mismatched backend locator before calling aws/bastion/tofu"
+fi
+
+# 3) Absent remote state object must fail as UNVERIFIED BEFORE bastion destroy or tofu runs.
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=absent QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   QUAL_EXPECTED_PREPARE_JSON="$tmpdir/expected-match.json" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: teardown must fail as UNVERIFIED when remote state object is absent" >&2
+  fail=1
+elif grep -qE '^(bastion|tofu) ' "$td_log"; then
+  echo "FAIL: teardown invoked bastion/tofu despite absent remote state: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: teardown: absent remote state fails UNVERIFIED before calling bastion destroy or tofu"
+fi
+
+# 4) Present remote state object + verified empty state after destroy succeeds.
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   QUAL_EXPECTED_PREPARE_JSON="$tmpdir/expected-match.json" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "ok: teardown: verified present state + clean destroy succeeds"
+else
+  echo "FAIL: teardown failed with present state and empty post-destroy state: $(cat "$out_err")" >&2
+  fail=1
+fi
+
 # Also refuse when stack file was modified after prepare.json was written.
 printf '# tampered\n' >>"$work_dir/ferrum-stack.yaml"
 if QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \

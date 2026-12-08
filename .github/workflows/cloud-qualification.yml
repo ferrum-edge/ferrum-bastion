@@ -13,8 +13,8 @@
 # is their sum plus a margin, so however long the earlier steps take, teardown always gets its full
 # 45 minutes and fresh credentials:
 #   checkout 5 + toolchain 10 + build 20 + tools 5 + credentials 5 (one provider step runs)
-#   + prepare 10 + deploy ttl + probe 20 + teardown credentials 5 + teardown 45 + record 5
-#   + upload 5 = ttl + 140; the job allows ttl + 145 (the margin covers runner overhead).
+#   + prepare 10 + upload-prepare 5 + provision ttl + probe 20 + deploy 20 + teardown credentials 5
+#   + teardown 45 + record 5 + upload 5 = ttl + 160; the job allows ttl + 175 (15m overhead).
 name: Cloud qualification
 
 on:
@@ -42,6 +42,10 @@ on:
         default: qualify
       run_label:
         description: For mode=teardown only, the label of the run to remove (bq-<run id>)
+        type: string
+        default: ""
+      source_run_id:
+        description: For mode=teardown only, the GitHub Actions run ID of the original qualify run (to verify backend locator from its prepare artifact)
         type: string
         default: ""
       authorization:
@@ -79,6 +83,7 @@ jobs:
           QUAL_AUTHORIZATION: ${{ inputs.authorization }}
           QUAL_MODE: ${{ inputs.mode }}
           QUAL_TEARDOWN_LABEL: ${{ inputs.run_label }}
+          QUAL_SOURCE_RUN_ID: ${{ inputs.source_run_id }}
           RUN_ID: ${{ github.run_id }}
           REF: ${{ github.ref }}
           DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
@@ -89,6 +94,16 @@ jobs:
             exit 1
           fi
           if [ "$QUAL_MODE" = teardown ]; then
+            if ! [[ "$QUAL_SOURCE_RUN_ID" =~ ^[0-9]{1,20}$ ]]; then
+              echo "::error::mode=teardown requires numeric source_run_id from the original qualify run so its prepare artifact can be verified"
+              exit 1
+            fi
+            expected_label="bq-$QUAL_SOURCE_RUN_ID"
+            expected_label="${expected_label:0:20}"
+            if [ "$QUAL_TEARDOWN_LABEL" != "$expected_label" ]; then
+              echo "::error::run_label ($QUAL_TEARDOWN_LABEL) does not match source_run_id ($QUAL_SOURCE_RUN_ID -> expected $expected_label)"
+              exit 1
+            fi
             label="$QUAL_TEARDOWN_LABEL"
           else
             label="bq-$RUN_ID"
@@ -119,6 +134,7 @@ jobs:
     environment: cloud-qualification
     timeout-minutes: ${{ fromJSON(needs.authorize.outputs.job_timeout) }}
     permissions:
+      actions: read
       contents: read
       id-token: write
     env:
@@ -187,6 +203,15 @@ jobs:
           QUAL_STATE_CONTAINER: ${{ vars.BASTION_QUAL_AZURE_STATE_CONTAINER }}
           QUAL_PROJECT_ID: ${{ vars.BASTION_QUAL_GCP_PROJECT_ID }}
         run: tests/qualification/cloud/run.sh prepare
+      - name: Download original prepared backend locator (teardown recovery)
+        if: inputs.mode == 'teardown'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloud-qualification-${{ needs.authorize.outputs.label }}-prepare
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/expected-prepare
       - name: Upload prepared backend locator (before provision)
         if: inputs.mode == 'qualify'
         timeout-minutes: 5
@@ -224,7 +249,11 @@ jobs:
       - name: Teardown (always)
         if: always()
         timeout-minutes: 45
-        run: tests/qualification/cloud/run.sh teardown
+        run: |
+          if [ "$QUAL_MODE" = teardown ]; then
+            export QUAL_EXPECTED_PREPARE_JSON="tests/qualification/cloud/.work/$QUAL_RUN_LABEL/expected-prepare/prepare.json"
+          fi
+          tests/qualification/cloud/run.sh teardown
       - name: Write the qualification record
         if: always()
         timeout-minutes: 5

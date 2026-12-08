@@ -119,30 +119,171 @@ else:
 PY
 }
 
-WORK_LOCK_HELD=0
-WORK_LOCK_DIR=""
-release_work_lock() {
-  if [ "${WORK_LOCK_HELD:-0}" = 1 ] && [ -n "${WORK_LOCK_DIR:-}" ]; then
-    rm -rf "$WORK_LOCK_DIR"
-    WORK_LOCK_HELD=0
-  fi
-}
-
-# Serialize prepare, provision, deploy and teardown on the same $WORK directory through their final
-# file access so overlapping invocations cannot interleave stack/lock writes and hash bindings.
-acquire_work_lock() {
+# Serialize prepare, provision, deploy and teardown on the same $WORK directory using an OS-managed
+# advisory lock (`fcntl.flock`) on a persistent lock file. Because the kernel releases the lock
+# automatically on process death (including SIGKILL from a step timeout or cancellation), a killed
+# provision/deploy step can never leave a stale lock blocking the always-run teardown step.
+with_work_lock() {
+  local wait_secs=$1 subcmd=$2
+  check_inputs
   mkdir -p "$WORK"
   chmod 0700 "$WORK"
-  local lock_dir="$WORK/.qual.lock"
-  if ! mkdir "$lock_dir" 2>/dev/null; then
-    local holder
-    holder=$(cat "$lock_dir/pid" 2>/dev/null || echo unknown)
-    die "another cloud-qualification operation holds $lock_dir (pid $holder); wait for it to finish or remove the stale lock directory"
-  fi
-  WORK_LOCK_DIR="$lock_dir"
-  WORK_LOCK_HELD=1
-  trap release_work_lock EXIT
-  printf '%s\n' "$$" >"$lock_dir/pid"
+  local lock_file="$WORK/.qual.lock"
+  _QUAL_LOCKED=1 python3 -I - "$lock_file" "$wait_secs" "$0" "$subcmd" <<'PY'
+import errno, fcntl, os, subprocess, sys, time
+lock_path, wait_secs, prog, subcmd = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+deadline = time.monotonic() + wait_secs
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError as e:
+        if e.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        if time.monotonic() >= deadline:
+            try:
+                holder = open(lock_path).read().strip() or "unknown"
+            except Exception:
+                holder = "unknown"
+            sys.exit(
+                f"[cloud-qualification] FAIL: another cloud-qualification operation holds "
+                f"{lock_path} (pid {holder})"
+            )
+        time.sleep(0.2)
+os.ftruncate(fd, 0)
+os.lseek(fd, 0, os.SEEK_SET)
+os.write(fd, f"{os.getpid()}\n".encode())
+proc = subprocess.run([prog, subcmd])
+sys.exit(proc.returncode)
+PY
+}
+
+# check_remote_state_exists PREPARE_JSON: read-only provider lookup verifying that the remote state
+# object actually exists BEFORE invoking `bastion destroy` or `tofu init`/`tofu state pull` (which
+# can initialize a new empty remote state on Azure/GCS/S3 when pointed at a missing key).
+# Prints `present` or `absent`; exits non-zero on transport/auth/config errors.
+check_remote_state_exists() {
+  python3 -I - "$1" <<'PY'
+import json, os, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+prep_path = sys.argv[1]
+meta = json.load(open(prep_path))
+backend = meta.get("backend") or {}
+btype = backend.get("type", "")
+cfg = backend.get("config") or {}
+
+if btype == "s3":
+    bucket, key, region = cfg.get("bucket", ""), cfg.get("key", ""), cfg.get("region", "")
+    if not (bucket and key and region):
+        sys.exit("[cloud-qualification] FAIL: incomplete S3 backend locator in prepare.json")
+    proc = subprocess.run(
+        ["aws", "s3api", "head-object", "--bucket", bucket, "--key", key, "--region", region],
+        capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        print("present")
+        sys.exit(0)
+    err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    low = err.lower()
+    if any(tok in low for tok in ("404", "not found", "nosuchkey", "nosuchbucket")):
+        print("absent")
+        sys.exit(0)
+    sys.exit(f"[cloud-qualification] FAIL: aws s3api head-object failed: {err.strip()}")
+
+if btype == "gcs":
+    bucket, prefix = cfg.get("bucket", ""), cfg.get("prefix", "").rstrip("/")
+    if not (bucket and prefix):
+        sys.exit("[cloud-qualification] FAIL: incomplete GCS backend locator in prepare.json")
+    obj_uri = f"gs://{bucket}/{prefix}/default.tfstate"
+    proc = subprocess.run(
+        ["gcloud", "storage", "objects", "describe", obj_uri, "--format=value(name)"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        print("present")
+        sys.exit(0)
+    err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    low = err.lower()
+    if any(tok in low for tok in ("matched no objects", "not found", "404", "does not exist")):
+        print("absent")
+        sys.exit(0)
+    sys.exit(f"[cloud-qualification] FAIL: gcloud storage objects describe failed: {err.strip()}")
+
+if btype == "azurerm":
+    account = cfg.get("storage_account_name", "")
+    container = cfg.get("container_name", "")
+    key = cfg.get("key", "")
+    if not (account and container and key):
+        sys.exit("[cloud-qualification] FAIL: incomplete azurerm backend locator in prepare.json")
+    # Prefer GitHub Actions OIDC federated token exchange when ARM_USE_OIDC=true (no az login needed).
+    oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    oidc_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    client_id = os.environ.get("ARM_CLIENT_ID", "")
+    tenant_id = os.environ.get("ARM_TENANT_ID", "")
+    if os.environ.get("ARM_USE_OIDC") == "true" and oidc_url and oidc_tok and client_id and tenant_id:
+        sep = "&" if "?" in oidc_url else "?"
+        req1 = urllib.request.Request(
+            f"{oidc_url}{sep}audience=api://AzureADTokenExchange",
+            headers={"Authorization": f"Bearer {oidc_tok}"},
+        )
+        with urllib.request.urlopen(req1, timeout=15) as r1:
+            assertion = json.loads(r1.read().decode())["value"]
+        body = urllib.parse.urlencode({
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "client_assertion": assertion,
+            "scope": "https://storage.azure.com/.default",
+        }).encode()
+        req2 = urllib.request.Request(
+            f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urllib.request.urlopen(req2, timeout=15) as r2:
+            access_token = json.loads(r2.read().decode())["access_token"]
+        blob_url = f"https://{account}.blob.core.windows.net/{urllib.parse.quote(container)}/{urllib.parse.quote(key, safe='/')}"
+        req3 = urllib.request.Request(
+            blob_url,
+            method="HEAD",
+            headers={"Authorization": f"Bearer {access_token}", "x-ms-version": "2020-10-02"},
+        )
+        try:
+            with urllib.request.urlopen(req3, timeout=15) as r3:
+                if r3.status == 200:
+                    print("present")
+                    sys.exit(0)
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                print("absent")
+                sys.exit(0)
+            sys.exit(f"[cloud-qualification] FAIL: Azure blob HEAD failed with HTTP {he.code}")
+        sys.exit("[cloud-qualification] FAIL: unexpected Azure blob HEAD response")
+    proc = subprocess.run(
+        [
+            "az", "storage", "blob", "exists", "--auth-mode", "login",
+            "--account-name", account, "--container-name", container,
+            "--name", key, "--output", "tsv",
+        ],
+        capture_output=True, text=True,
+    )
+    if proc.returncode == 0:
+        val = proc.stdout.strip().lower()
+        if val == "true":
+            print("present")
+            sys.exit(0)
+        if val == "false":
+            print("absent")
+            sys.exit(0)
+    err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    if "containernotfound" in err.lower() or "blobnotfound" in err.lower():
+        print("absent")
+        sys.exit(0)
+    sys.exit(f"[cloud-qualification] FAIL: az storage blob exists failed: {err.strip()}")
+
+sys.exit(f"[cloud-qualification] FAIL: unsupported backend type in prepare.json: {btype!r}")
+PY
 }
 
 cmd_authorize() {
@@ -155,7 +296,6 @@ cmd_authorize() {
 cmd_prepare() {
   check_inputs
   cmd_authorize
-  acquire_work_lock
   : >"$STEPS"
   local cidr="${QUAL_CLIENT_CIDR:-}"
   if [ -z "$cidr" ]; then
@@ -308,7 +448,6 @@ PY
 
 cmd_provision() {
   cmd_authorize
-  acquire_work_lock
   verify_prepare_binding
   step plan bastion plan --env "$ENV_NAME" -o json >"$WORK/plan.json"
   step provision bastion provision --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/provision.json"
@@ -316,7 +455,6 @@ cmd_provision() {
 
 cmd_deploy() {
   check_inputs
-  acquire_work_lock
   verify_prepare_binding
   step deploy bastion deploy --env "$ENV_NAME" --non-interactive --timeout 1800 -o json >"$WORK/deploy.json"
   step verify bastion verify --env "$ENV_NAME" --non-interactive -o json >"$WORK/verify.json"
@@ -358,12 +496,15 @@ cmd_probe() {
 # prepare or deploy failed half way.
 cmd_teardown() {
   check_inputs
-  acquire_work_lock
   if [ "${QUAL_MODE:-}" = qualify ] && [ ! -f "$WORK/plan.json" ] && [ ! -f "$WORK/provision.json" ] && [ ! -d "$WORK/.bastion/deployments" ]; then
     log "teardown skipped: provision did not start in this run"
     return 0
   fi
   verify_prepare_binding
+  if [ "${QUAL_MODE:-}" = teardown ]; then
+    [ -n "${QUAL_EXPECTED_PREPARE_JSON:-}" ] && [ -f "$QUAL_EXPECTED_PREPARE_JSON" ] \
+      || die "mode=teardown requires QUAL_EXPECTED_PREPARE_JSON pointing to the original run's prepare.json artifact so the remote backend locator is verified before teardown"
+  fi
   if [ -n "${QUAL_EXPECTED_PREPARE_JSON:-}" ]; then
     python3 -I - "$QUAL_EXPECTED_PREPARE_JSON" "$WORK/prepare.json" <<'PY'
 import json, sys
@@ -377,6 +518,22 @@ for k in ("provider", "region", "label", "backend"):
         )
 PY
   fi
+  # Verify via a read-only provider lookup that the remote state object exists BEFORE invoking
+  # `bastion destroy` or `tofu init`/`state pull` (which can create an empty remote state object
+  # on Azure/GCS/S3 when pointed at an absent key).
+  local pre_status
+  pre_status=$(check_remote_state_exists "$WORK/prepare.json") || {
+    printf 'state-empty\t2\t0\n' >>"$STEPS"
+    die "teardown UNVERIFIED: could not check remote state object before teardown"
+  }
+  if [ "$pre_status" = absent ]; then
+    printf 'state-empty\t2\t0\n' >>"$STEPS"
+    die "teardown UNVERIFIED: no remote state object exists at the configured backend for $LABEL before destroy; confirm backend variables match the original run's cloud-qualification-$LABEL-prepare artifact (prepare.json) and check the cloud console for resources labelled bastion-qualification=$LABEL"
+  fi
+  [ "$pre_status" = present ] || {
+    printf 'state-empty\t2\t0\n' >>"$STEPS"
+    die "teardown UNVERIFIED: unexpected remote state lookup result: $pre_status"
+  }
   local rc=0
   step destroy bastion destroy --env "$ENV_NAME" --confirm "$ENV_NAME" --delete-data --non-interactive \
     --timeout 1800 -o json >"$WORK/destroy.json" || rc=$?
@@ -440,15 +597,20 @@ cmd_record() {
 
 case "${1:-}" in
   authorize) cmd_authorize ;;
-  prepare) cmd_prepare ;;
-  provision) cmd_provision ;;
-  deploy) cmd_deploy ;;
+  prepare) with_work_lock 0 _prepare ;;
+  provision) with_work_lock 0 _provision ;;
+  deploy) with_work_lock 0 _deploy ;;
   probe) cmd_probe ;;
-  teardown) cmd_teardown ;;
+  teardown) with_work_lock 15 _teardown ;;
   record) cmd_record ;;
+  _prepare) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_prepare ;;
+  _provision) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_provision ;;
+  _deploy) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_deploy ;;
+  _teardown) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_teardown ;;
   # Offline helpers (no cloud access), exercised by tests/unit/qualification_helpers.sh.
   endpoints) [ "$#" -eq 2 ] || { echo "usage: $0 endpoints <outputs.json>" >&2; exit 2; }; http_endpoints "$2" ;;
   state-addresses) [ "$#" -eq 2 ] || { echo "usage: $0 state-addresses <tofu show -json file>" >&2; exit 2; }; state_addresses "$2" ;;
   state-status) [ "$#" -eq 3 ] || { echo "usage: $0 state-status <state-pull.json> <tofu-show.json>" >&2; exit 2; }; state_status "$2" "$3" ;;
+  remote-state-exists) [ "$#" -eq 2 ] || { echo "usage: $0 remote-state-exists <prepare.json>" >&2; exit 2; }; check_remote_state_exists "$2" ;;
   *) echo "usage: $0 authorize|prepare|provision|probe|deploy|teardown|record" >&2; exit 2 ;;
 esac
