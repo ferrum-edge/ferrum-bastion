@@ -333,8 +333,11 @@ Examples:
   automated sync only for environments other than `prod`. The manifests ApplicationSet never
   prunes, and both ApplicationSets set `spec.syncPolicy.preserveResourcesOnDeletion: true` so
   removing an environment or deleting an ApplicationSet never cascade-deletes a live namespace,
-  PVCs, or Secrets. To tear down deliberately, detach or delete the ApplicationSet first (leaving
-  resources intact) and then remove the releases/namespace explicitly or run `ferrum-bastion destroy`.
+  PVCs, or Secrets. To tear down Argo-managed workloads deliberately, detach or delete the
+  ApplicationSet first (leaving resources intact), then remove the Argo-managed Kubernetes
+  resources explicitly and handle persistent PVCs and Secrets as a separate step (`ferrum-bastion
+  destroy` applies only to deployments installed and tracked directly by the CLI; Argo CD renders
+  Helm via `helm template` and creates no Helm release records).
 - [`gitops/flux`](../../gitops/flux/): a `GitRepository` whose production ref is a release branch
   (`release/prod`), so moving that ref is the rollout; `HelmRelease`s where Foundry and Nexus depend
   on Edge and Nexus has no upgrade remediation; a `Kustomization` for the manifests with

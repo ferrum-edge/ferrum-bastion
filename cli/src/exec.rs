@@ -1315,7 +1315,7 @@ impl<'a> Executor<'a> {
                     // BEFORE installing/upgrading `ferrum-nexus`. That guarantees a typo'd or
                     // unsynced remoteKey fails before any `ferrum-nexus` Helm release or
                     // Deployment is ever created.
-                    if nexus_eso_ref(self.ctx.eff).is_some() {
+                    if let Some(eso_ref) = nexus_eso_ref(self.ctx.eff) {
                         let expected_fp = crate::state::DeploymentRecord::load(
                             self.ctx.state,
                             self.ctx.stack(),
@@ -1324,7 +1324,30 @@ impl<'a> Executor<'a> {
                         )?
                         .and_then(|r| r.kubernetes)
                         .and_then(|k| k.external_nexus_key_fingerprint);
-                        self.verify_eso_synced_nexus_key(tc, &l.namespace, expected_fp.as_deref())?;
+                        let verified_fp = self.verify_eso_synced_nexus_key(
+                            tc,
+                            &l.namespace,
+                            expected_fp.as_deref(),
+                        )?;
+                        // Persist the verified fingerprint and ESO mapping BEFORE `helm upgrade`
+                        // can start a Nexus pod with this key so later rollouts and teardowns
+                        // detect silent remote-store drift even if Helm subsequently fails.
+                        if let Some(mut rec) = crate::state::DeploymentRecord::load(
+                            self.ctx.state,
+                            self.ctx.stack(),
+                            self.ctx.env(),
+                            &tc.target.name,
+                        )? && let Some(k) = rec.kubernetes.as_mut()
+                        {
+                            if k.external_nexus_key_fingerprint.is_none() {
+                                k.external_nexus_key_fingerprint = Some(verified_fp);
+                            }
+                            if k.external_nexus_eso_ref.is_none() {
+                                k.external_nexus_eso_ref =
+                                    Some(crate::state::StoredEsoKeyRef::Structured(eso_ref));
+                            }
+                            rec.save(self.ctx.state)?;
+                        }
                     }
                     if let Some(st) = nexus_storage_mode(self.ctx.eff, l) {
                         self.record_nexus_storage_durable(
@@ -2854,9 +2877,10 @@ impl<'a> Executor<'a> {
                     ),
                 )
                 .with_hint(format!(
-                    "give target {} its own namespace, or destroy target '{}' first",
+                    "give target {} its own namespace, destroy target '{}' first, or if you intentionally renamed the target, update ConfigMap {ns}/{} data.target after verifying ownership (see docs/guides/troubleshooting.md)",
                     tc.target.name,
-                    if bound.is_empty() { "the existing target" } else { bound }
+                    if bound.is_empty() { "the existing target" } else { bound },
+                    kubernetes::TARGET_BINDING_CM
                 )))
             }
             LiveOwner::Absent => {
@@ -2876,8 +2900,10 @@ impl<'a> Executor<'a> {
                             ),
                         )
                         .with_hint(format!(
-                            "run from the state directory that deployed namespace {ns} so Bastion can write target binding ConfigMap {}, or give target {} its own namespace",
+                            "run from the state directory that deployed namespace {ns} so Bastion can write target binding ConfigMap {}, or if deployed via standalone deploy.sh/GitOps verify namespace ownership and create ConfigMap {ns}/{} with Bastion ownership labels and data.target={} (see docs/guides/troubleshooting.md), or give target {} its own namespace",
                             kubernetes::TARGET_BINDING_CM,
+                            kubernetes::TARGET_BINDING_CM,
+                            tc.target.name,
                             tc.target.name
                         )));
                     }
@@ -2922,8 +2948,8 @@ impl<'a> Executor<'a> {
     }
 
     /// True when the namespace already holds any Bastion-owned Helm release, ConfigMap, Secret,
-    /// or rendered manifest object for this stack/environment (used to gate adopting legacy
-    /// untargeted namespaces when `ferrum-bastion-target` is absent).
+    /// PersistentVolumeClaim, or rendered manifest object for this stack/environment (used to gate
+    /// adopting legacy untargeted namespaces when `ferrum-bastion-target` is absent).
     fn has_live_owned_k8s_resources(
         &self,
         tc: &TargetCtx,
@@ -2931,6 +2957,11 @@ impl<'a> Executor<'a> {
     ) -> Result<bool> {
         if !self.helm_releases(tc, ".*", true)?.is_empty() {
             return Ok(true);
+        }
+        for (pvc_name, _) in self.list_pvcs_with_instance(tc)? {
+            if self.live_owner(tc, "pvc", &pvc_name)? == LiveOwner::Ours {
+                return Ok(true);
+            }
         }
         for cm in [kubernetes::CONFIG_MAP, kubernetes::NEXUS_KEY_MARKER_CM] {
             if self.live_owner(tc, "configmap", cm)? == LiveOwner::Ours {
@@ -2959,6 +2990,15 @@ impl<'a> Executor<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// True when any `ferrum-nexus` PVC (by `app.kubernetes.io/instance` or claim name) exists in
+    /// the target namespace.
+    pub fn nexus_has_pvc(&self, tc: &TargetCtx) -> Result<bool> {
+        let pvcs = self.list_pvcs_with_instance(tc)?;
+        Ok(pvcs
+            .iter()
+            .any(|(n, inst)| inst == "ferrum-nexus" || n.contains("ferrum-nexus")))
     }
 
     pub fn k8s_preflight(&self, tc: &TargetCtx) -> Result<String> {
@@ -4720,6 +4760,7 @@ impl<'a> Executor<'a> {
                 "-o",
                 "jsonpath={.data.secret-key}",
             ])
+            .timeout(Duration::from_secs(30).min(tc.timeout))
             .sensitive();
         let out = self.probe(&spec)?;
         if out.timed_out || !out.success() {
@@ -4868,19 +4909,25 @@ impl<'a> Executor<'a> {
         Ok(!self.helm_releases(tc, &filter, false)?.is_empty())
     }
 
-    /// Wait briefly for External Secrets Operator to materialize an ESO-owned
+    /// Wait within the target's configured rollout budget (`tc.timeout`, renewing the Lease
+    /// periodically) for External Secrets Operator to materialize an ESO-owned
     /// `ferrum-nexus-credentials` Secret with a valid `>= 32`-character `secret-key` (and when
     /// `expected_fp` is `Some`, matching the retained Nexus master encryption key fingerprint)
-    /// BEFORE installing or upgrading `ferrum-nexus`.
+    /// BEFORE installing or upgrading `ferrum-nexus`. Returns the verified `"sha256:<hex>"`
+    /// fingerprint so the caller can persist it before Helm runs.
     fn verify_eso_synced_nexus_key(
         &self,
         tc: &TargetCtx,
         ns: &str,
         expected_fp: Option<&str>,
-    ) -> Result<()> {
-        const ESO_SYNC_WAIT: Duration = Duration::from_secs(3);
-        const ESO_SYNC_POLL: Duration = Duration::from_millis(250);
-        let deadline = std::time::Instant::now() + ESO_SYNC_WAIT;
+    ) -> Result<String> {
+        const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
+        const MAX_POLL_STEP: Duration = Duration::from_secs(2);
+        let budget = tc.timeout;
+        let started = std::time::Instant::now();
+        let mut simulated_elapsed = Duration::ZERO;
+        let mut since_renew = Duration::ZERO;
+        let mut poll_step = Duration::from_millis(500);
         loop {
             let is_eso = self.secret_owned_by_external_secret(
                 tc,
@@ -4891,10 +4938,9 @@ impl<'a> Executor<'a> {
                 && let Some(actual_fp) =
                     self.read_k8s_nexus_secret_key_fp(tc, ns, "ferrum-nexus-credentials")?
             {
-                if let Some(exp) = expected_fp {
-                    if actual_fp == exp {
-                        return Ok(());
-                    }
+                if let Some(exp) = expected_fp
+                    && actual_fp != exp
+                {
                     return Err(BastionError::failure(
                         "BST-6113",
                         format!(
@@ -4906,21 +4952,43 @@ impl<'a> Executor<'a> {
                         "restore the original NEXUS_SECRET_KEY value in the remote secret store (matching the surviving Nexus database) and re-run deploy",
                     ));
                 }
-                return Ok(());
+                return Ok(actual_fp);
             }
-            if std::time::Instant::now() >= deadline {
+            let elapsed = if self.runner.simulated_clock() {
+                simulated_elapsed
+            } else {
+                started.elapsed()
+            };
+            if elapsed >= budget {
                 return Err(BastionError::failure(
                     "BST-6113",
                     format!(
-                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key",
-                        tc.target.name
+                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key within {}s",
+                        tc.target.name,
+                        budget.as_secs()
                     ),
                 )
                 .with_hint(
                     "check ExternalSecret ferrum-nexus-credentials status so ESO syncs a valid NEXUS_SECRET_KEY (>= 32 characters), then re-run deploy",
                 ));
             }
-            std::thread::sleep(ESO_SYNC_POLL);
+            let remaining = budget.saturating_sub(elapsed);
+            let wait = poll_step.min(remaining);
+            if self.runner.poll_sleep(wait) {
+                return Err(BastionError::failure(
+                    "BST-6005",
+                    format!(
+                        "interrupted while waiting for External Secrets Operator to materialize Secret {ns}/ferrum-nexus-credentials"
+                    ),
+                ));
+            }
+            simulated_elapsed += wait;
+            since_renew += wait;
+            poll_step = (poll_step * 2).min(MAX_POLL_STEP);
+            if since_renew >= LEASE_RENEW_INTERVAL {
+                self.k8s_renew_lease(tc)?;
+                since_renew = Duration::ZERO;
+            }
         }
     }
 
@@ -5078,15 +5146,31 @@ impl<'a> Executor<'a> {
             && let Some((live_eso_ref, ever_synced)) = live_eso_info
             && desired_eso_ref.as_ref() != Some(&live_eso_ref)
         {
-            // Allow correcting a typo'd remoteKey on a never-synced failed first attempt ONLY
-            // when no target Secret exists, the ExternalSecret has never synced, no
-            // `Deployment/ferrum-nexus` exists, and no `ferrum-nexus` Helm release exists.
-            let may_have_been_used = live_creds_exists
-                || ever_synced
-                || live_dep_secret.is_some()
-                || self.helm_nexus_release_exists(tc)?
-                || self.helm_nexus_ever_deployed(tc)?;
-            if may_have_been_used {
+            // Allow correcting a typo'd remoteKey on a failed first attempt BEFORE `ferrum-nexus`
+            // was ever installed: either no Secret materialized and ESO never synced, OR ESO
+            // materialized an invalid (< 32 chars, BST-6112) or empty secret-key that failed
+            // pre-Helm validation before any Nexus Helm release, Deployment, or PVC existed.
+            let no_nexus_ever_installed = live_dep_secret.is_none()
+                && !self.helm_nexus_release_exists(tc)?
+                && !self.helm_nexus_ever_deployed(tc)?
+                && !self.nexus_has_pvc(tc)?
+                && prev_k8s.as_ref().is_none_or(|p| {
+                    p.external_nexus_key_fingerprint.is_none()
+                        && !p
+                            .secret_fingerprints
+                            .contains_key(secretplan::NEXUS_SECRET_KEY)
+                        && !p.secret_keys.contains_key("ferrum-nexus-credentials")
+                });
+            let pre_helm_unusable_eso_key = live_creds_exists
+                && live_creds_is_eso
+                && match self.read_k8s_nexus_secret_key_fp(tc, ns, "ferrum-nexus-credentials") {
+                    Ok(None) => true,
+                    Err(e) if e.code == "BST-6112" => true,
+                    _ => false,
+                };
+            let can_correct_first_attempt = no_nexus_ever_installed
+                && ((!live_creds_exists && !ever_synced) || pre_helm_unusable_eso_key);
+            if !can_correct_first_attempt {
                 return Err(BastionError::failure(
                     "BST-6113",
                     format!(

@@ -403,6 +403,10 @@ k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.metadata.labels.
   || die "ferrum-nexus-key-marker ConfigMap missing or unowned after deploy"
 k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.data.fingerprint}' | grep -q '^sha256:' \
   || die "ferrum-nexus-key-marker ConfigMap missing sha256 fingerprint after deploy"
+k get configmap ferrum-bastion-target -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
+  || die "ferrum-bastion-target ConfigMap missing or unowned after deploy"
+k get configmap ferrum-bastion-target -n "$NS" -o jsonpath='{.data.target}' | grep -qx kind \
+  || die "ferrum-bastion-target ConfigMap missing target=kind after deploy"
 run destroy-refused 5 destroy --env dev --non-interactive
 [ -n "$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q)" ] || die "refused destroy removed releases"
 pvcs_before="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
@@ -412,6 +416,10 @@ left_rel="$(helm --kubeconfig "$KCFG" --kube-context "$CTX" list -n "$NS" -q --d
 left_sec="$(k get secrets -n "$NS" --no-headers 2>/dev/null | awk '{print $1}' | grep -v '^sh\.helm\.' | tr '\n' ' ' || true)"
 k get configmap ferrum-nexus-key-marker -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
   || die "data-keeping destroy removed or unowned ferrum-nexus-key-marker ConfigMap"
+k get configmap ferrum-bastion-target -n "$NS" -o jsonpath='{.metadata.labels.bastion\.ferrumedge\.com/ownership}' | grep -qx managed \
+  || die "data-keeping destroy removed or unowned ferrum-bastion-target ConfigMap"
+k get configmap ferrum-bastion-target -n "$NS" -o jsonpath='{.data.target}' | grep -qx kind \
+  || die "data-keeping destroy altered ferrum-bastion-target target binding"
 left_lease="$(k get lease -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 pvcs_after="$(k get pvc -n "$NS" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
 [ "$pvcs_after" = "$pvcs_before" ] || die "destroy without --delete-data removed PVCs ($pvcs_before -> $pvcs_after)"
@@ -440,6 +448,8 @@ ns_keep_phase="$(k get ns "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || ech
 [ "$ns_keep_phase" = Active ] || die "namespace $NS did not remain Active with createNamespace: false ($ns_keep_phase)"
 ! k get configmap ferrum-nexus-key-marker -n "$NS" >/dev/null 2>&1 \
   || die "destroy --delete-data left ferrum-nexus-key-marker ConfigMap in surviving namespace"
+! k get configmap ferrum-bastion-target -n "$NS" >/dev/null 2>&1 \
+  || die "destroy --delete-data left ferrum-bastion-target ConfigMap in surviving namespace"
 ! k get secret ferrum-nexus-credentials -n "$NS" >/dev/null 2>&1 \
   || die "destroy --delete-data left ferrum-nexus-credentials Secret in surviving namespace"
 ! k get secret ferrum-postgres-credentials -n "$NS" >/dev/null 2>&1 \
@@ -459,7 +469,7 @@ t1="$(now)"
 [ "$pvcs_final" = 0 ] || die "PVCs left after --delete-data: $pvcs_final"
 case "$ns_phase" in gone|Terminating) ;; *) die "Bastion-created namespace $NS still $ns_phase after --delete-data" ;; esac
 record 6 "managed PostgreSQL rotation guard and destroy" PASS "$(elapsed "$t0" "$t1")" \
-  "wrong external postgresPassword refused with BST-6113 (Secret unchanged) and post-ALTER USER rotation applied cleanly against live bastion-postgres; no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker ownership=managed + sha256 fingerprint verified after deploy and ownership=managed kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data (createNamespace: false): namespace Active with marker, credentials Secrets, and PVCs explicitly deleted; --delete-data (createNamespace: true): PVCs 0, record removed, namespace $ns_phase"
+  "wrong external postgresPassword refused with BST-6113 (Secret unchanged) and post-ALTER USER rotation applied cleanly against live bastion-postgres; no --confirm: exit 5, releases kept; --confirm: no Helm releases, Secrets left: [${left_sec% }], marker ConfigMap ferrum-nexus-key-marker ownership=managed + sha256 fingerprint and target binding ConfigMap ferrum-bastion-target (target=kind) verified after deploy and kept after data-keeping destroy, Lease removed, PVCs kept ($pvcs_before), record kept with dataKeptBy, render removed; --delete-data (createNamespace: false): namespace Active with marker, target binding, credentials Secrets, and PVCs explicitly deleted; --delete-data (createNamespace: true): PVCs 0, record removed, namespace $ns_phase"
 
 overall=PASS
 log "all scenarios passed (results: $results_file)"

@@ -664,9 +664,43 @@ longer runs there, destroy it first (with the stack as it was deployed), or remo
 file the hint names.
 
 The check needs the uid: where a cluster cannot be identified (RBAC without `get` on the
-`kube-system` namespace), or a record of an older build names no `clusterUid`, only the
-context-name check of BST-3066 applies, and two aliases of one cluster are not detected. Grant
-`get` on that namespace to the deploying identity to close the gap.
+`kube-system` namespace), or a record of an older build names no `clusterUid`, `deploy` and `apply`
+fail closed with BST-5210 whenever two targets share a namespace and distinct cluster UIDs cannot be
+proven. Grant `get` on `kube-system` to the deploying identity so distinct clusters can be verified.
+
+### `namespace <ns> is already bound to target '...'` / `holds legacy untargeted Bastion resources` (BST-5210, exit 5)
+
+To prevent two independent checkouts or state directories from overwriting or destroying each
+other's workloads in the same Kubernetes namespace, Bastion (and the rendered standalone `deploy.sh`
+script) persists a Bastion-labelled ConfigMap `ferrum-bastion-target` (`data.target: <target-name>`)
+in the target namespace under the deployment Lease, and keeps it across data-keeping destroys until
+a full `--delete-data` teardown removes all data and credentials. Both the CLI (`deploy`, `apply`,
+`destroy`) and rendered standalone `deploy.sh`/`uninstall.sh` refuse before any mutation if
+`ferrum-bastion-target` carries another target name, lacks Bastion ownership labels (BST-5304), or
+is absent while owned resources already exist without prior local state for that target.
+
+Recovery:
+- **Moving from an older pre-binding `deploy.sh` or GitOps apply to CI / CLI:** inspect the
+  namespace to confirm it belongs to this target, then create `ConfigMap/ferrum-bastion-target`
+  carrying this stack environment's ownership labels (`bastion.ferrumedge.com/stack`,
+  `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership=managed`) and
+  `data.target=<target>` (or re-run the rendered `deploy.sh` once with
+  `BASTION_ADOPT_TARGET_BINDING=1`).
+- **Intentional target rename:** confirm no other target still uses the namespace, then update
+  `ConfigMap/<ns>/ferrum-bastion-target` `data.target` to the new target name before running
+  `deploy` or `destroy`.
+- **Two distinct targets:** give each target its own namespace, or destroy the existing target first
+  with `--delete-data`.
+
+### Compose daemon ID / target label mismatch (`BST-5307`, exit 5)
+
+Compose deployments label containers, networks, and volumes with
+`com.ferrumedge.bastion.target=<target>` (via `BASTION_TARGET` in `bastion.env`) and record the
+creating Docker daemon's ID (`docker info --format '{{.ID}}'`) in `DeploymentRecord.composeDaemonId`.
+Bastion refuses (`BST-5307`) before running `up` or `down` if an object carries another target's
+label, or if legacy untargeted objects exist on a different Docker daemon (for example after
+changing `DOCKER_HOST` or the active Docker context) or without prior local target state. Point
+Docker back to the original daemon or remove the conflicting project first.
 
 ### `deployment record ... cannot be read` (BST-5013, exit 1)
 

@@ -17,10 +17,38 @@ for _v in "${!HELM_KUBE@}"; do
   unset "$_v"
 done
 unset _v
+kubectl() { command kubectl --context "$CONTEXT" "$@"; }
 helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
+OWNER=global-edge/production/managed
+TARGET_NAME=ap-south
+TARGET_BINDING_CM=ferrum-bastion-target
 RELEASE_LABELS=bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge
+LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
 refuse() { echo "error: $*" >&2; exit 1; }
+# check_target_binding: refuse to uninstall workloads in a namespace bound to another target
+# (BST-5210) or carrying a foreign ferrum-bastion-target ConfigMap (BST-5304). An unbound legacy
+# namespace with owned releases requires BASTION_ADOPT_TARGET_BINDING=1 after verifying ownership.
+check_target_binding() {
+  local got labels bound existing_rel
+  got=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.target}")
+  if [ -n "$got" ]; then
+    IFS='|' read -r _ labels bound <<<"$got"
+    if [ "$labels" != "$OWNER" ]; then
+      refuse "ConfigMap $NAMESPACE/$TARGET_BINDING_CM exists and was not created by Bastion for global-edge/production (BST-5304): nothing was removed"
+    fi
+    if [ "$bound" != "$TARGET_NAME" ]; then
+      refuse "namespace $NAMESPACE is bound to target '${bound:-<unreadable>}' for global-edge/production, not '$TARGET_NAME' (BST-5210): nothing was removed"
+    fi
+    return 0
+  fi
+  if [ "${BASTION_ADOPT_TARGET_BINDING:-0}" != "1" ]; then
+    existing_rel=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --selector "$RELEASE_LABELS" -q)
+    if [ -n "$existing_rel" ]; then
+      refuse "namespace $NAMESPACE holds legacy untargeted Bastion releases for global-edge/production without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1"
+    fi
+  fi
+}
 # check_release NAME FILTER: refuse to uninstall any release lacking this stack environment's
 # ownership labels (BST-5302). A listing failure stops before anything is removed.
 check_release() {
@@ -37,6 +65,7 @@ check_release() {
 }
 
 # Before anything is removed.
+check_target_binding
 check_release ferrum-dp '^(ferrum-dp)$'
 check_release ferrum-cp '^(ferrum-cp)$'
 

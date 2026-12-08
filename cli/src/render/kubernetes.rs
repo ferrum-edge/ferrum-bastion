@@ -1070,21 +1070,27 @@ fn multi_doc(ctx: &Context, target: &str, docs: &Value) -> Result<String> {
 }
 
 /// The shell helpers of `deploy.sh` that keep it from taking over objects this stack environment
-/// does not own, as `ferrum-bastion deploy` refuses them: Helm releases (BST-5302), the Edge
-/// resources ConfigMap (BST-5304), ExternalSecrets and Certificates (BST-5305) and the Secrets
-/// their controllers write (BST-5306). `controlled`: emit `check_owned` (ExternalSecrets and
-/// Certificates); `create`: emit `create_absent`.
-fn ownership_helpers(ctx: &Context, controlled: bool, create: bool) -> String {
+/// does not own, as `ferrum-bastion deploy` refuses them: namespace target binding (BST-5210),
+/// Helm releases (BST-5302), the Edge resources ConfigMap (BST-5304), ExternalSecrets and
+/// Certificates (BST-5305) and the Secrets their controllers write (BST-5306). `controlled`: emit
+/// `check_owned` (ExternalSecrets and Certificates); `create`: emit `create_absent`.
+fn ownership_helpers(ctx: &Context, target_name: &str, controlled: bool, create: bool) -> String {
     let who = format!("{}/{}", ctx.stack(), ctx.env());
     let mut s = String::new();
-    s.push_str("\n# Objects of the same name are never taken over (as `ferrum-bastion deploy` refuses them,\n# BST-5302 to BST-5306): each must be absent or carry this stack environment's ownership labels.\n# Absent objects are created (`kubectl create`, never replacing one), checked again, and only\n# then updated with apply; every release is checked again right before its upgrade.\n");
+    s.push_str("\n# Objects of the same name are never taken over (as `ferrum-bastion deploy` refuses them,\n# BST-5210 and BST-5302 to BST-5306): each must be absent or carry this stack environment's\n# ownership labels, and ConfigMap ferrum-bastion-target binds the namespace to this target.\n# Absent objects are created (`kubectl create`, never replacing one), checked again, and only\n# then updated with apply; every release is checked again right before its upgrade.\n");
     s.push_str(&format!("OWNER={}\n", sq(&format!("{who}/managed"))));
+    s.push_str(&format!("TARGET_NAME={}\n", sq(target_name)));
+    s.push_str(&format!("TARGET_BINDING_CM={}\n", sq(TARGET_BINDING_CM)));
     s.push_str(&format!(
         "RELEASE_LABELS={}\n",
         sq(&super::owner_selector(ctx.eff))
     ));
     s.push_str("LABELS='{.metadata.labels.bastion\\.ferrumedge\\.com/stack}/{.metadata.labels.bastion\\.ferrumedge\\.com/environment}/{.metadata.labels.bastion\\.ferrumedge\\.com/ownership}'\n");
     s.push_str("refuse() { echo \"$*\" >&2; exit 1; }\n");
+    s.push_str(&format!(
+        "# check_target_binding [adopt_check]: refuse a namespace bound to another target (BST-5210)\n# or a foreign {TARGET_BINDING_CM} ConfigMap (BST-5304). With adopt_check, also refuse an\n# unbound legacy namespace holding owned releases or PVCs unless BASTION_ADOPT_TARGET_BINDING=1.\ncheck_target_binding() {{\n  local adopt_check=${{1:-}} got labels bound existing_rel existing_pvc\n  got=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o \"jsonpath={{.metadata.name}}|$LABELS|{{.data.target}}\")\n  if [ -n \"$got\" ]; then\n    IFS='|' read -r _ labels bound <<<\"$got\"\n    if [ \"$labels\" != \"$OWNER\" ]; then\n      refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM exists and was not created by Bastion for {who} (BST-5304): remove or rename it, or deploy to another namespace\"\n    fi\n    if [ \"$bound\" != \"$TARGET_NAME\" ]; then\n      refuse \"namespace $NAMESPACE is already bound to target '${{bound:-<unreadable>}}' for {who}, not '$TARGET_NAME' (BST-5210): refusing to mutate another target's workloads\"\n    fi\n    return 0\n  fi\n  if [ -n \"$adopt_check\" ] && [ \"${{BASTION_ADOPT_TARGET_BINDING:-0}}\" != \"1\" ]; then\n    existing_rel=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --selector \"$RELEASE_LABELS\" -q)\n    existing_pvc=$(kubectl -n \"$NAMESPACE\" get pvc -l \"$RELEASE_LABELS\" -o name 2>/dev/null || true)\n    if [ -n \"$existing_rel\" ] || [ -n \"$existing_pvc\" ]; then\n      refuse \"namespace $NAMESPACE holds legacy untargeted Bastion resources for {who} without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1, or deploy to another namespace\"\n    fi\n  fi\n}}\n"
+    ));
+    s.push_str("# create_absent_stdin: create an object from stdin only when absent (AlreadyExists is ignored).\ncreate_absent_stdin() {\n  local err\n  if ! err=$(kubectl create -f - 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
     // FOUND (whether the object exists) is read only by check_owned.
     let found = |line: &str| {
         if controlled {
@@ -1221,10 +1227,12 @@ fn deploy_script(
     }
     s.push_str(&ownership_helpers(
         ctx,
+        &t.name,
         !controlled.is_empty(),
         !controlled.is_empty() || lay.config_file.is_some(),
     ));
     s.push_str("# Before anything is changed.\n");
+    s.push_str("check_target_binding adopt\n");
     for r in &lay.releases {
         s.push_str(&check_release_call(&r.name));
     }
@@ -1235,12 +1243,42 @@ fn deploy_script(
         s.push_str(&check_calls(objects, false));
     }
     s.push('\n');
+    let mut target_bound_emitted = false;
+    let binding_doc = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": TARGET_BINDING_CM,
+            "namespace": lay.namespace,
+            "labels": super::k8s_labels(ctx.eff),
+        },
+        "data": {
+            "target": t.name,
+        },
+    })
+    .to_string();
+    let emit_target_binding = |out: &mut String| {
+        out.push_str(&format!(
+            "# Establish target binding for this namespace (matching `ferrum-bastion deploy`, BST-5210).\ncreate_absent_stdin <<'BASTION_TARGET_EOF'\n{binding_doc}\nBASTION_TARGET_EOF\ncheck_target_binding\n"
+        ));
+    };
     for m in &lay.manifests {
         if let Some((_, objects)) = controlled.iter().find(|(f, _)| f == m) {
+            if !target_bound_emitted {
+                emit_target_binding(&mut s);
+                target_bound_emitted = true;
+            }
             s.push_str(&format!("create_absent {}\n", sq(m)));
             s.push_str(&check_calls(objects, true));
         }
         s.push_str(&format!("apply -f {}\n", sq(m)));
+        if m == "manifests/namespace.yaml" && !target_bound_emitted {
+            emit_target_binding(&mut s);
+            target_bound_emitted = true;
+        }
+    }
+    if !target_bound_emitted {
+        emit_target_binding(&mut s);
     }
     if lay.config_file.is_some() {
         let labels = super::k8s_labels(ctx.eff)
@@ -1287,18 +1325,24 @@ fn uninstall_script(ctx: &Context, t: &Target, lay: &Layout) -> String {
         "# Match deploy.sh and the CLI runner: drop Helm cluster, namespace and driver overrides so\n# helm targets the exact context and kubeconfig selected here.\nunset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING\nfor _v in \"${!HELM_KUBE@}\"; do\n  unset \"$_v\"\ndone\nunset _v\n",
     );
     s.push_str(&format!(
-        "helm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"
+        "kubectl() {{ command kubectl --context \"$CONTEXT\"{kc} \"$@\"; }}\nhelm() {{ command helm --kube-context \"$CONTEXT\"{kc} \"$@\"; }}\n\n"
     ));
     s.push_str(&format!(
-        "RELEASE_LABELS={}\nrefuse() {{ echo \"error: $*\" >&2; exit 1; }}\n",
+        "OWNER={}\nTARGET_NAME={}\nTARGET_BINDING_CM={}\nRELEASE_LABELS={}\nLABELS='{{.metadata.labels.bastion\\.ferrumedge\\.com/stack}}/{{.metadata.labels.bastion\\.ferrumedge\\.com/environment}}/{{.metadata.labels.bastion\\.ferrumedge\\.com/ownership}}'\nrefuse() {{ echo \"error: $*\" >&2; exit 1; }}\n",
+        sq(&format!("{who}/managed")),
+        sq(&t.name),
+        sq(TARGET_BINDING_CM),
         sq(&owner)
+    ));
+    s.push_str(&format!(
+        "# check_target_binding: refuse to uninstall workloads in a namespace bound to another target\n# (BST-5210) or carrying a foreign {TARGET_BINDING_CM} ConfigMap (BST-5304). An unbound legacy\n# namespace with owned releases requires BASTION_ADOPT_TARGET_BINDING=1 after verifying ownership.\ncheck_target_binding() {{\n  local got labels bound existing_rel\n  got=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o \"jsonpath={{.metadata.name}}|$LABELS|{{.data.target}}\")\n  if [ -n \"$got\" ]; then\n    IFS='|' read -r _ labels bound <<<\"$got\"\n    if [ \"$labels\" != \"$OWNER\" ]; then\n      refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM exists and was not created by Bastion for {who} (BST-5304): nothing was removed\"\n    fi\n    if [ \"$bound\" != \"$TARGET_NAME\" ]; then\n      refuse \"namespace $NAMESPACE is bound to target '${{bound:-<unreadable>}}' for {who}, not '$TARGET_NAME' (BST-5210): nothing was removed\"\n    fi\n    return 0\n  fi\n  if [ \"${{BASTION_ADOPT_TARGET_BINDING:-0}}\" != \"1\" ]; then\n    existing_rel=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --selector \"$RELEASE_LABELS\" -q)\n    if [ -n \"$existing_rel\" ]; then\n      refuse \"namespace $NAMESPACE holds legacy untargeted Bastion releases for {who} without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1\"\n    fi\n  fi\n}}\n"
     ));
     s.push_str(
         "# check_release NAME FILTER: refuse to uninstall any release lacking this stack environment's\n# ownership labels (BST-5302). A listing failure stops before anything is removed.\ncheck_release() {\n  local name=$1 filter=$2 all owned\n  all=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter \"$filter\" -q)\n  if ! grep -qxF -- \"$name\" <<<\"$all\"; then\n    return 0\n  fi\n  owned=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter \"$filter\" --selector \"$RELEASE_LABELS\" -q)\n  if grep -qxF -- \"$name\" <<<\"$owned\"; then\n    return 0\n  fi\n  refuse \"Helm release $NAMESPACE/$name exists and was not created by Bastion for ",
     );
     s.push_str(&who);
     s.push_str(
-        " (it lacks the release labels $RELEASE_LABELS; BST-5302): nothing was removed\"\n}\n\n# Before anything is removed.\n",
+        " (it lacks the release labels $RELEASE_LABELS; BST-5302): nothing was removed\"\n}\n\n# Before anything is removed.\ncheck_target_binding\n",
     );
     for r in lay.releases.iter().rev() {
         s.push_str(&check_release_call(&r.name));

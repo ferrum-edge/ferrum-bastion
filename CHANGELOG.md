@@ -9,6 +9,14 @@ All notable changes to this project are documented here. The format follows
 ### Added
 
 - Verified product catalog for the Ferrum Edge v1.0 family and suite release `2026.12.0`.
+- Per-target ownership bindings across independent state directories: Kubernetes namespaces record
+  `ConfigMap/ferrum-bastion-target` (`data.target`, enforced by both the CLI and rendered standalone
+  `deploy.sh`/`uninstall.sh`, BST-5210) and Compose deployments record target labels
+  (`com.ferrumedge.bastion.target`) and Docker daemon ID (`DeploymentRecord.composeDaemonId`,
+  BST-5307).
+- Argo CD `ApplicationSet` examples set `spec.syncPolicy.preserveResourcesOnDeletion: true` so
+  detaching or deleting an ApplicationSet never cascade-deletes live workloads, namespaces, PVCs,
+  or Secrets.
 - `FerrumStack` v1alpha1 schema, eleven deployment profiles and the render contract.
 - Architecture decision records ADR-0001 to ADR-0012 (ADR-0011: lifecycle changes such as upgrade,
   rollback and scale go through the stack file and `deploy`; there are no dedicated commands).

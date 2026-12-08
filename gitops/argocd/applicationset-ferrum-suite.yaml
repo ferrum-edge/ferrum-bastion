@@ -27,8 +27,11 @@ spec:
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
   # Keep live workloads intact if an environment entry is removed or the ApplicationSet is deleted
-  # (for example during a GitOps handoff). Tear down deliberately by removing workloads/releases
-  # explicitly or running `ferrum-bastion destroy` after detaching Argo CD.
+  # (for example during a GitOps handoff). To tear down Argo-managed workloads deliberately, detach
+  # or delete the ApplicationSet first, then remove the Argo-managed Kubernetes resources explicitly
+  # (handling persistent PVCs and Secrets separately); `ferrum-bastion destroy` applies only to
+  # deployments installed and tracked directly by the Bastion CLI (Argo CD renders Helm via
+  # `helm template` and creates no Helm release records).
   syncPolicy:
     preserveResourcesOnDeletion: true
   generators:

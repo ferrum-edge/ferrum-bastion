@@ -216,15 +216,59 @@ impl Session<'_> {
             .into_iter()
             .map(|t| {
                 let mut tc = plan::target_ctx(ctx, t, root, compose, timeout)?;
-                let prev =
-                    state::DeploymentRecord::load(&p.state, ctx.stack(), ctx.env(), &t.name)?;
-                tc.had_prior_state = match prev.as_ref() {
-                    Some(r) => !never_deployed(r),
-                    None => render::has_application_render(&tc.dir),
-                };
+                tc.had_prior_state = has_prior_app_state(&p.state, &p.eff, t, &tc.dir)?;
                 Ok(tc)
             })
             .collect()
+    }
+}
+
+/// True iff this state directory holds application deployment evidence matching `t`'s current
+/// destination (excluding pure `infra_only` records from `provision`, verifying matching
+/// application identity, and accepting a `pendingRun` record ONLY when its `RunRecord` succeeded
+/// on at least one mutating step past `check-ownership`).
+fn has_prior_app_state(state: &StateDir, eff: &Effective, t: &Target, dir: &Path) -> Result<bool> {
+    let current_app_id = application_identity(&render::identity(eff, t));
+    if current_app_id.as_object().is_none_or(|m| m.is_empty()) {
+        return Ok(false);
+    }
+    let prev = state::DeploymentRecord::load(state, eff.stack(), &eff.env.name, &t.name)?;
+    match prev.as_ref() {
+        Some(r) => {
+            if r.infra_only {
+                return Ok(false);
+            }
+            let rec_app_id = application_identity(&r.identity);
+            if rec_app_id != current_app_id {
+                return Ok(false);
+            }
+            if !never_deployed(r) {
+                return Ok(true);
+            }
+            // A genuine legacy first deployment that mutated the cluster/host before failing
+            // later (e.g. during verify) has at least one succeeded non-preflight step in its
+            // pending RunRecord; a failed preflight (`check-ownership` only) has none.
+            let Some(run_id) = r.pending_run.as_deref() else {
+                return Ok(false);
+            };
+            let Ok(run) = state::RunRecord::load(state, run_id) else {
+                return Ok(false);
+            };
+            Ok(run.steps.iter().any(|s| {
+                s.target == t.name
+                    && s.status == state::StepStatus::Succeeded
+                    && s.action != "check-ownership"
+            }))
+        }
+        None => {
+            if !render::has_application_render(dir) {
+                return Ok(false);
+            }
+            match render::recorded_identity(dir) {
+                Some(id) => Ok(application_identity(&id) == current_app_id),
+                None => Ok(true),
+            }
+        }
     }
 }
 
@@ -238,6 +282,14 @@ impl Runner for TracingRunner<'_> {
     fn run(&self, spec: &CommandSpec) -> std::result::Result<CommandOutput, RunError> {
         (self.log)(&format!("+ {}", spec.display()));
         self.inner.run(spec)
+    }
+
+    fn poll_sleep(&self, dur: Duration) -> bool {
+        self.inner.poll_sleep(dur)
+    }
+
+    fn simulated_clock(&self) -> bool {
+        self.inner.simulated_clock()
     }
 }
 
@@ -5520,10 +5572,15 @@ fn destroy_kubernetes_locked(
     } else {
         Vec::new()
     };
-    // Verify namespace target binding under the Lease before removing anything (BST-5210).
-    if let Err(e) =
-        ex.verify_or_bind_k8s_target(tc, l, false, (!owned_releases.is_empty()).then_some(true))
-    {
+    // Verify (and for verified prior-state legacy namespaces, persist) namespace target binding
+    // under the Lease before removing anything (BST-5210) so surviving data/PVCs stay bound to
+    // this target after teardown.
+    if let Err(e) = ex.verify_or_bind_k8s_target(
+        tc,
+        l,
+        tc.had_prior_state,
+        (!owned_releases.is_empty()).then_some(true),
+    ) {
         a.act(
             name,
             format!(
@@ -5877,13 +5934,28 @@ fn destroy_kubernetes_locked(
             };
         }
         // Only treat Nexus as established when the Helm release, live Deployment, or synced
-        // Secret actually exists (an unsynced ExternalSecret alone from a failed first deploy
-        // before `ferrum-nexus` installed — now guaranteed by pre-Helm ESO sync verification —
-        // does not block cleanup, while any existing `ferrum-nexus` release or Deployment always
-        // requires key capture).
-        let established_ext_nexus = owned_nexus_release
+        // Secret actually exists. Exclude a pre-Helm first ESO attempt whose synced Secret held
+        // an invalid (< 32 chars, BST-6112) or empty key and never reached `helm upgrade` (no
+        // Helm release/history, no Deployment, no marker, no PVC, no recorded history/fingerprint),
+        // so operators can cleanly destroy and recover without manual kubectl cleanup.
+        let pre_helm_invalid_eso_only = !owned_nexus_release
+            && pre_uninstall_live_dep_secret.is_none()
+            && owned_nexus_creds_confirmed_external
+            && nexus_creds_eso_owned
+            && !nexus_marker_owned
+            && !rm.established_nexus_history
+            && !rm.nexus_key_fingerprint_recorded
+            && matches!(ex.helm_nexus_ever_deployed(tc), Ok(false))
+            && matches!(ex.nexus_has_pvc(tc), Ok(false))
+            && match ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, "ferrum-nexus-credentials") {
+                Ok(None) => true,
+                Err(e) if e.code == "BST-6112" => true,
+                _ => false,
+            };
+        let established_ext_nexus = (owned_nexus_release
             || pre_uninstall_live_dep_secret.is_some()
-            || owned_nexus_creds_confirmed_external;
+            || owned_nexus_creds_confirmed_external)
+            && !pre_helm_invalid_eso_only;
         if pre_uninstall_owned_nexus_es && established_ext_nexus {
             match ex.owned_nexus_external_secret_info(tc) {
                 Ok(Some((r, _))) => {
@@ -6257,14 +6329,26 @@ fn destroy_kubernetes_locked(
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
-    if delete_data && !keep_nexus_creds && !keep_postgres_data && kept_pg_url_secrets.is_empty() {
+    let delete_target_binding = delete_data
+        && pvc_delete_ok
+        && !nexus_pvc_survives
+        && !postgres_pvc_survives
+        && !keep_nexus_creds
+        && !keep_postgres_data
+        && kept_pg_url_secrets.is_empty();
+    if delete_target_binding {
         // Delete the namespace target-binding ConfigMap ONLY on full `--delete-data` teardown
-        // (keep it on data-keeping destroys and surviving-data teardowns so another target cannot
-        // hijack the retained namespace).
+        // with no surviving PVCs or credentials (keep it on data-keeping destroys and
+        // surviving-data teardowns so another target cannot hijack the retained namespace).
         objects.push((
             "configmap",
             render::kubernetes::TARGET_BINDING_CM.to_string(),
         ));
+    } else if delete_data && (nexus_pvc_survives || postgres_pvc_survives || !pvc_delete_ok) {
+        a.keep(
+            name,
+            format!("configmap {}", render::kubernetes::TARGET_BINDING_CM),
+        );
     }
     if !keep_nexus_creds {
         // Delete the durable Nexus key-use marker ConfigMap ONLY when Nexus data is actually

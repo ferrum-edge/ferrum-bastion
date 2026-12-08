@@ -176,6 +176,17 @@ impl fmt::Display for RunError {
 
 pub trait Runner: Send + Sync {
     fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, RunError>;
+
+    /// Sleep for `dur` between polling attempts, returning `true` when interrupted.
+    fn poll_sleep(&self, dur: Duration) -> bool {
+        std::thread::sleep(dur);
+        false
+    }
+
+    /// True for fake/test runners whose polling loops advance simulated time instead of sleeping.
+    fn simulated_clock(&self) -> bool {
+        false
+    }
 }
 
 /// Parent environment variables passed to child processes (exact names).
@@ -624,6 +635,18 @@ impl Runner for SystemRunner {
             duration_ms: started.elapsed().as_millis() as u64,
         })
     }
+
+    fn poll_sleep(&self, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        while Instant::now() < deadline {
+            if interrupt::interrupted() {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(200)));
+        }
+        interrupt::interrupted()
+    }
 }
 
 /// A computed [`FakeRunner`] answer (for stateful fakes, e.g. a Lease read back after create).
@@ -734,6 +757,14 @@ impl Runner for FakeRunner {
             Some(FakeResponse::Computed(f)) => Ok(f(spec)),
             None => Ok(CommandOutput::ok("")),
         }
+    }
+
+    fn poll_sleep(&self, _dur: Duration) -> bool {
+        false
+    }
+
+    fn simulated_clock(&self) -> bool {
+        true
     }
 }
 

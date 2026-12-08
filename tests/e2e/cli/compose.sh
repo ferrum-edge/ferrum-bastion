@@ -136,9 +136,14 @@ code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:9
 [ "$code" = 200 ] || fail "Edge admin /health returned $code"
 admin_bind="$(docker port "$project-edge-1" 9000/tcp 2>/dev/null | head -1)"
 [ "$admin_bind" = "127.0.0.1:9000" ] || fail "admin port published as '$admin_bind', expected 127.0.0.1:9000"
+target_label="$(docker inspect --format '{{index .Config.Labels "com.ferrumedge.bastion.target"}}' "$project-edge-1" 2>/dev/null || true)"
+[ "$target_label" = "local" ] || fail "edge container com.ferrumedge.bastion.target='$target_label', expected local"
+live_daemon_id="$(docker info --format '{{.ID}}' 2>/dev/null || true)"
+rec_daemon_id="$(json_get ".bastion/deployments/demo/dev/local.json" 'd.get("composeDaemonId", "")')"
+[ -n "$live_daemon_id" ] && [ "$rec_daemon_id" = "$live_daemon_id" ] || fail "deployment record composeDaemonId='$rec_daemon_id' did not match docker info ID '$live_daemon_id'"
 t1="$(now)"
 record 1 "stack A deploy through the CLI (Edge database + PostgreSQL + Foundry)" PASS "$(elapsed "$t0" "$t1")" \
-  "validate; lock; lock --check; plan -o json; deploy exit 0; verify exit 0; status; Foundry ready 200; Edge admin /health 200 on 127.0.0.1 only"
+  "validate; lock; lock --check; plan -o json; deploy exit 0; verify exit 0; status; Foundry ready 200; Edge admin /health 200 on 127.0.0.1 only; com.ferrumedge.bastion.target=local and composeDaemonId verified"
 
 log "scenario 2: idempotency"
 t0="$(now)"
