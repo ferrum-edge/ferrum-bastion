@@ -24,11 +24,11 @@ A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --c
 as evidence of a working deployment anywhere in this document.
 
 Every `partial` status below rests on results files under `tests/` and on the dated record
-[qualification/2026-12-08-local-59.md](qualification/2026-12-08-local-59.md) (commit `bc5c545`
-live Ansible systemd-container integration 49/49, full 405/405 Rust CLI tests, and static/unit/
-security/lint checks, with unchanged GCP Terraform offline suite from `e5b1bf6` in
-[qualification/2026-12-08-local-52.md](qualification/2026-12-08-local-52.md), unchanged live CLI kind,
-CLI Compose, and migration runs from `611136f` in
+[qualification/2026-12-08-local-60.md](qualification/2026-12-08-local-60.md) (commit `18a83d6`
+full 406/406 Rust CLI tests and static/unit/security/lint checks, plus live Ansible
+systemd-container integration 51/51 at `c235190`, with unchanged GCP Terraform offline suite from
+`e5b1bf6` in [qualification/2026-12-08-local-52.md](qualification/2026-12-08-local-52.md), unchanged
+live CLI kind, CLI Compose, and migration runs from `611136f` in
 [qualification/2026-12-08-local-49.md](qualification/2026-12-08-local-49.md), unchanged standalone
 Kubernetes bundle run from `fe0c1df` in
 [qualification/2026-12-08-local-45.md](qualification/2026-12-08-local-45.md), and unchanged
