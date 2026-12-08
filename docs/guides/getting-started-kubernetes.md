@@ -331,7 +331,10 @@ Examples:
   and `ApplicationSet`s for the three releases and for the plain manifests. **Production is synced
   manually**: the production Application has no `automated` block, and both ApplicationSets enable
   automated sync only for environments other than `prod`. The manifests ApplicationSet never
-  prunes.
+  prunes, and both ApplicationSets set `spec.syncPolicy.preserveResourcesOnDeletion: true` so
+  removing an environment or deleting an ApplicationSet never cascade-deletes a live namespace,
+  PVCs, or Secrets. To tear down deliberately, detach or delete the ApplicationSet first (leaving
+  resources intact) and then remove the releases/namespace explicitly or run `ferrum-bastion destroy`.
 - [`gitops/flux`](../../gitops/flux/): a `GitRepository` whose production ref is a release branch
   (`release/prod`), so moving that ref is the rollout; `HelmRelease`s where Foundry and Nexus depend
   on Edge and Nexus has no upgrade remediation; a `Kustomization` for the manifests with

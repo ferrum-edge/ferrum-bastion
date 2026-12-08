@@ -293,6 +293,11 @@ struct Cluster {
     eso_auto_sync: BTreeMap<String, Value>,
     /// Optional explicit `helm history <release> -o json` output override per release name.
     helm_history: BTreeMap<String, String>,
+    /// Per-(kube context, namespace) `ConfigMap/ferrum-bastion-target` bindings: `(labels, target)`.
+    target_bindings: BTreeMap<(String, String), (String, String)>,
+    /// `(context, namespace)` scopes where `(kind, name)` was created/applied via kubectl; absent
+    /// entries act as scope-agnostic (for tests that seed `objects` directly via `object()`).
+    object_namespaces: BTreeMap<(String, String), std::collections::BTreeSet<(String, String)>>,
     lease: Option<Value>,
     /// The uid of the cluster's kube-system namespace, when it is not [`KUBE_SYSTEM_UID`];
     /// [`FORBIDDEN`] makes reading it fail.
@@ -385,12 +390,33 @@ fn kind_name(kind: &str) -> String {
     }
 }
 
+/// Bind `(context, namespace)` to `target` in the fake cluster (simulating an existing modern
+/// deployment of `target` in that namespace).
+fn bind_target(c: &Shared, ctx: &str, ns: &str, target: &str) {
+    c.lock().unwrap().target_bindings.insert(
+        (ctx.to_string(), ns.to_string()),
+        (OWNED.to_string(), target.to_string()),
+    );
+}
+
 /// `kubectl create -f -` against the fake cluster: AlreadyExists for an existing object.
 fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
+    let argv = spec.argv();
     let v = stdin_json(spec);
     let mut c = c.lock().unwrap();
     let kind = v["kind"].as_str().unwrap_or("").to_ascii_lowercase();
     let name = v["metadata"]["name"].as_str().unwrap_or("").to_string();
+    if kind == "configmap" && name == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM {
+        let ctx = after(&argv, "--context", 1).to_string();
+        let ns = after(&argv, "--namespace", 1).to_string();
+        if c.target_bindings.contains_key(&(ctx.clone(), ns.clone())) {
+            return CommandOutput::failed(1, "Error from server (AlreadyExists): already exists");
+        }
+        let target = v["data"]["target"].as_str().unwrap_or("").to_string();
+        c.target_bindings
+            .insert((ctx, ns), (v["metadata"]["labels"].to_string(), target));
+        return CommandOutput::ok("created");
+    }
     if kind == "lease" {
         if c.lease.is_some() {
             return CommandOutput::failed(
@@ -403,7 +429,14 @@ fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
         c.lease = Some(l);
         return CommandOutput::ok("lease created");
     }
-    if c.objects.contains_key(&(kind.clone(), name.clone())) {
+    let ctx = after(&argv, "--context", 1).to_string();
+    let ns = after(&argv, "--namespace", 1).to_string();
+    let scope = (ctx, ns.clone());
+    let exists_here = c.objects.contains_key(&(kind.clone(), name.clone()))
+        && c.object_namespaces
+            .get(&(kind.clone(), name.clone()))
+            .is_none_or(|scopes| ns.is_empty() || scopes.contains(&scope));
+    if exists_here {
         return CommandOutput::failed(1, "Error from server (AlreadyExists): already exists");
     }
     if kind == "secret" && v.get("data").is_some_and(Value::is_object) {
@@ -431,8 +464,20 @@ fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
                 .insert(name.clone(), (name.clone(), String::new()));
             c.objects
                 .insert(("secret".into(), name.clone()), OWNED.into());
+            if !ns.is_empty() {
+                c.object_namespaces
+                    .entry(("secret".into(), name.clone()))
+                    .or_default()
+                    .insert(scope.clone());
+            }
             c.secret_data.insert(name.clone(), data);
         }
+    }
+    if kind != "namespace" && !ns.is_empty() {
+        c.object_namespaces
+            .entry((kind.clone(), name.clone()))
+            .or_default()
+            .insert(scope);
     }
     c.objects
         .insert((kind, name), v["metadata"]["labels"].to_string());
@@ -453,6 +498,23 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         {
             *rem -= 1;
             return CommandOutput::failed(1, "transient API timeout");
+        }
+        if kind == "configmap" && name == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM {
+            let ctx = after(&argv, "--context", 1).to_string();
+            let ns = after(&argv, "--namespace", 1).to_string();
+            let Some((labels, target)) = c.target_bindings.get(&(ctx, ns)).cloned() else {
+                if argv.iter().any(|a| a == "--ignore-not-found") {
+                    return CommandOutput::ok("");
+                }
+                return CommandOutput::failed(
+                    1,
+                    "Error from server (NotFound): configmaps \"ferrum-bastion-target\" not found",
+                );
+            };
+            if argv.iter().any(|a| a == "jsonpath={.data.target}") {
+                return CommandOutput::ok(&target);
+            }
+            return CommandOutput::ok(&format!("{name}\t{labels}"));
         }
         if kind == "namespace" && name == "kube-system" {
             return match c.kube_system_uid.as_deref() {
@@ -543,9 +605,27 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 .map(|l| l["metadata"]["labels"].to_string())
         } else {
             let base = kind.split('.').next().unwrap_or(kind);
+            let req_ctx = after(&argv, "--context", 1).to_string();
+            let req_ns = if kind == "namespace" {
+                name.to_string()
+            } else {
+                after(&argv, "--namespace", 1).to_string()
+            };
+            let scope = (req_ctx, req_ns.clone());
+            let in_ns = |k: &str| {
+                req_ns.is_empty()
+                    || c.object_namespaces
+                        .get(&(k.to_string(), name.to_string()))
+                        .is_none_or(|scopes| scopes.contains(&scope))
+            };
             c.objects
                 .get(&(kind.to_string(), name.to_string()))
-                .or_else(|| c.objects.get(&(base.to_string(), name.to_string())))
+                .filter(|_| in_ns(kind))
+                .or_else(|| {
+                    c.objects
+                        .get(&(base.to_string(), name.to_string()))
+                        .filter(|_| in_ns(base))
+                })
                 .cloned()
         };
         let Some(labels) = labels else {
@@ -801,14 +881,24 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
     let c = cluster.clone();
     fake.on_fn(&["kubectl", "create", "-f"], move |spec| {
         let argv = spec.argv();
+        let ctx = after(&argv, "--context", 1).to_string();
         let ns = after(&argv, "--namespace", 1).to_string();
+        let scope = (ctx, ns.clone());
         let mut c = c.lock().unwrap();
-        if c.objects.contains_key(&("namespace".into(), ns.clone())) {
+        let exists_here = c.objects.contains_key(&("namespace".into(), ns.clone()))
+            && c.object_namespaces
+                .get(&("namespace".into(), ns.clone()))
+                .is_none_or(|scopes| scopes.contains(&scope));
+        if exists_here {
             return CommandOutput::failed(
                 1,
                 "Error from server (AlreadyExists): namespaces already exists",
             );
         }
+        c.object_namespaces
+            .entry(("namespace".into(), ns.clone()))
+            .or_default()
+            .insert(scope);
         c.objects.insert(("namespace".into(), ns), OWNED.into());
         CommandOutput::ok("namespace created")
     });
@@ -843,8 +933,20 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
     fake.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
         let v = stdin_json(spec);
         if let (Some(kind), Some(name)) = (v["kind"].as_str(), v["metadata"]["name"].as_str()) {
+            let argv = spec.argv();
             let mut c = c.lock().unwrap();
             let k = kind.to_ascii_lowercase();
+            if k == "configmap" && name == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM {
+                let ctx = after(&argv, "--context", 1).to_string();
+                let ns = after(&argv, "--namespace", 1).to_string();
+                let target = v["data"]["target"].as_str().unwrap_or("").to_string();
+                c.target_bindings
+                    .insert((ctx, ns), (v["metadata"]["labels"].to_string(), target));
+                return CommandOutput::ok("applied");
+            }
+            let ctx = after(&argv, "--context", 1).to_string();
+            let ns = after(&argv, "--namespace", 1).to_string();
+            let scope = (ctx, ns.clone());
             if k == "secret" && v.get("data").is_some_and(Value::is_object) {
                 c.secret_data.insert(name.to_string(), v["data"].clone());
                 if let Some(anns) = v["metadata"]["annotations"].as_object() {
@@ -871,8 +973,20 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                         .insert(name.to_string(), (name.to_string(), String::new()));
                     c.objects
                         .insert(("secret".into(), name.to_string()), OWNED.into());
+                    if !ns.is_empty() {
+                        c.object_namespaces
+                            .entry(("secret".into(), name.to_string()))
+                            .or_default()
+                            .insert(scope.clone());
+                    }
                     c.secret_data.insert(name.to_string(), data);
                 }
+            }
+            if k != "namespace" && !ns.is_empty() {
+                c.object_namespaces
+                    .entry((k.clone(), name.to_string()))
+                    .or_default()
+                    .insert(scope);
             }
             c.objects
                 .insert((k, name.to_string()), v["metadata"]["labels"].to_string());
@@ -908,23 +1022,52 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         }
         for name in argv.iter().skip(i + 2).filter(|a| !a.starts_with('-')) {
             if kind == "namespace" {
+                let ctx = after(&argv, "--context", 1).to_string();
+                c.target_bindings.remove(&(ctx, name.to_string()));
                 c.objects.clear();
+                c.object_namespaces.clear();
                 c.owners.clear();
                 c.secret_data.clear();
                 c.cm_data.clear();
                 c.externalsecret_specs.clear();
                 c.lease = None;
+            } else if kind == "configmap"
+                && name == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM
+            {
+                let ctx = after(&argv, "--context", 1).to_string();
+                let ns = after(&argv, "--namespace", 1).to_string();
+                c.target_bindings.remove(&(ctx, ns));
             } else {
                 let base = kind.split('.').next().unwrap_or(&kind).to_string();
-                if base == "secret" {
-                    c.secret_data.remove(name);
-                } else if base == "configmap" {
-                    c.cm_data.remove(name);
-                } else if base == "externalsecret" {
-                    c.externalsecret_specs.remove(name);
+                let req_ctx = after(&argv, "--context", 1).to_string();
+                let req_ns = after(&argv, "--namespace", 1).to_string();
+                let scope = (req_ctx, req_ns.clone());
+                let mut fully_removed = true;
+                for k_key in [kind.clone(), base.clone()] {
+                    if let Some(scopes) =
+                        c.object_namespaces.get_mut(&(k_key.clone(), name.clone()))
+                    {
+                        if !req_ns.is_empty() {
+                            scopes.remove(&scope);
+                        }
+                        if scopes.is_empty() {
+                            c.object_namespaces.remove(&(k_key, name.clone()));
+                        } else {
+                            fully_removed = false;
+                        }
+                    }
                 }
-                c.objects.remove(&(kind.clone(), name.clone()));
-                c.objects.remove(&(base, name.clone()));
+                if fully_removed {
+                    if base == "secret" {
+                        c.secret_data.remove(name);
+                    } else if base == "configmap" {
+                        c.cm_data.remove(name);
+                    } else if base == "externalsecret" {
+                        c.externalsecret_specs.remove(name);
+                    }
+                    c.objects.remove(&(kind.clone(), name.clone()));
+                    c.objects.remove(&(base, name.clone()));
+                }
             }
         }
         CommandOutput::ok("deleted")
@@ -959,6 +1102,10 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             CommandOutput::ok(r#"[{"revision":1,"status":"deployed"}]"#)
         }
     });
+    fake.ok(
+        &["helm", "get", "values"],
+        r#"{"existingSecret":"ferrum-nexus-credentials"}"#,
+    );
     fake.ok(&["helm", "status"], r#"{"info":{"status":"deployed"}}"#);
     fake
 }
@@ -1092,6 +1239,7 @@ fn kubernetes_existing_secrets_are_kept_and_live_lease_blocks() {
     let cluster = Shared::default();
     object(&cluster, "secret", "ferrum-edge-credentials", OWNED);
     object(&cluster, "secret", "ferrum-postgres-credentials", OWNED);
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     {
         use base64::Engine as _;
         let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
@@ -1218,7 +1366,13 @@ fn kubernetes_lease_is_taken_atomically() {
     assert!(
         find(&fake.calls(), &["kubectl", "create", "-f", "-"])
             .iter()
-            .all(|c| stdin_json(c)["kind"] == "Lease")
+            .all(|c| {
+                let j = stdin_json(c);
+                j["kind"] == "Lease"
+                    || (j["kind"] == "ConfigMap"
+                        && j["metadata"]["name"]
+                            == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM)
+            })
     );
     assert_eq!(upgrades(&fake), 0);
 
@@ -1697,9 +1851,12 @@ fn kubernetes_never_takes_over_a_foreign_resources_config_map() {
     assert_eq!(code, 5, "{doc:#}");
     assert!(doc.to_string().contains("BST-5304"), "{doc:#}");
     assert!(
-        fake.calls()
-            .iter()
-            .all(|c| c.stdin.is_none() || stdin_json(c)["kind"] != "ConfigMap"),
+        fake.calls().iter().all(|c| {
+            c.stdin.is_none()
+                || stdin_json(c)["kind"] != "ConfigMap"
+                || stdin_json(c)["metadata"]["name"]
+                    == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM
+        }),
         "{:#?}",
         fake.lines()
     );
@@ -4827,6 +4984,7 @@ fn kubernetes_deploy_refuses_foreign_external_secrets_certificates_and_their_sec
     }
     // A Secret written for Bastion's own ExternalSecret is fine.
     let cluster = fresh();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     object(&cluster, "externalsecret", "ferrum-edge-db", OWNED);
     written_secret(&cluster, "ferrum-edge-db", "ferrum-edge-db", "");
     let fake = k8s_fake_on(&cluster);
@@ -9552,6 +9710,7 @@ fn fresh_runner_blocks_deleted_nexus_secret_when_release_or_pvc_survives() {
     // Case A: fresh workspace, `ferrum-nexus` release exists in cluster (owned by this stack),
     // Secret is absent -> must fail closed with BST-6113.
     let cluster_rel = Shared::default();
+    bind_target(&cluster_rel, "staging-eu-west", "ferrum", "eu-west");
     {
         let mut c = cluster_rel.lock().unwrap();
         c.objects
@@ -9599,6 +9758,7 @@ fn fresh_runner_blocks_deleted_nexus_secret_when_release_or_pvc_survives() {
     let f3 = k8s_fixture();
     f3.lock();
     let cluster_cm = Shared::default();
+    bind_target(&cluster_cm, "staging-eu-west", "ferrum", "eu-west");
     {
         let mut c = cluster_cm.lock().unwrap();
         c.objects
@@ -11983,6 +12143,7 @@ fn fresh_runner_managed_pg_nexus_fails_closed_on_restored_pg_pvc_with_usable_pg_
     let f = k8s_fixture();
     f.lock();
     let cluster = Shared::default();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     const OWNED: &str = r#"{"bastion.ferrumedge.com/stack":"shop","bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed"}"#;
     {
         let mut c = cluster.lock().unwrap();
@@ -13819,6 +13980,7 @@ fn fresh_runner_sqlite_redeploy_preserves_unknown_legacy_on_storage_less_marker(
         "existing-admin-jwt-secret-32bytes-min",
     );
     let cluster = Shared::default();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     {
         let mut c = cluster.lock().unwrap();
         c.objects
@@ -14133,6 +14295,7 @@ fn failed_fresh_runner_sqlite_deploy_never_erases_storage_less_marker_on_destroy
     let existing_key_b64 =
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, existing_key);
     let cluster = Shared::default();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     {
         let mut c = cluster.lock().unwrap();
         c.objects
@@ -14225,6 +14388,7 @@ fn fresh_runner_pre_marker_sqlite_deploy_stamps_unknown_legacy_not_sqlite() {
         "pre-marker-admin-jwt-secret-32bytes-min",
     );
     let cluster = Shared::default();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     {
         let mut c = cluster.lock().unwrap();
         c.objects
@@ -14332,6 +14496,7 @@ spec:
             OWNED.into(),
         );
     }
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
 
@@ -14500,6 +14665,7 @@ fn failed_fresh_runner_sqlite_deploy_on_pre_marker_cluster_preserves_key_on_dest
     let existing_key_b64 =
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, existing_key);
     let cluster = Shared::default();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     {
         let mut c = cluster.lock().unwrap();
         c.objects
@@ -14881,6 +15047,10 @@ fn external_secret_nexus_key_sqlite_delete_data_removes_namespace_without_marker
     f.lock();
 
     let cluster = Shared::default();
+    cluster.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "eso-sqlite-nexus-key-32-chars-min!")}),
+    );
     let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(
@@ -14998,6 +15168,7 @@ fn edge_only_delete_data_preserves_legacy_pre_marker_nexus_credentials_and_names
     f.lock();
 
     let cluster = Shared::default();
+    bind_target(&cluster, "staging-eu-west", "ferrum", "eu-west");
     // Simulate a pre-marker legacy Nexus deployment whose data-keeping destroy left the owned
     // namespace and owned `ferrum-nexus-credentials` Secret (no marker, no annotation).
     object(&cluster, "namespace", "ferrum", OWNED);
@@ -16993,6 +17164,7 @@ fn round29_k8s_external_secret_handoff_adopted_switch_and_short_recovered_key() 
     // BST-6112 without creating `ferrum-nexus-key-marker`.
     let f3 = k8s_fixture();
     let cluster3 = Shared::default();
+    bind_target(&cluster3, "staging-eu-west", "ferrum", "eu-west");
     object(
         &cluster3,
         "secret",
@@ -18030,6 +18202,10 @@ fn round31_k8s_generate_switch_and_eso_legacy_adopted_destroy_capture() {
 
     let c2 = Shared::default();
     object(&c2, "secret", "existing-admin-tls", "{}");
+    c2.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": base64::engine::general_purpose::STANDARD.encode("eso-nexus-key-round31-32-chars-min")}),
+    );
     let (code, doc) = f2.json(&k8s_fake_on(&c2), &["deploy", "--env", "staging"]);
     assert_eq!(code, 0, "ESO deploy must succeed: {doc:#}");
     // ESO controller materializes `ferrum-nexus-credentials` with ExternalSecret ownerReference.
@@ -18043,6 +18219,10 @@ fn round31_k8s_generate_switch_and_eso_legacy_adopted_destroy_capture() {
 
     // Without usable secret-key data, destroy --delete-data MUST refuse BST-6113 before removing
     // the ExternalSecret or Helm release.
+    c2.lock()
+        .unwrap()
+        .secret_data
+        .remove("ferrum-nexus-credentials");
     let (code, doc) = f2.json(&k8s_fake_on(&c2), DESTROY);
     assert_ne!(
         code, 0,
@@ -19450,9 +19630,9 @@ fn round33_eso_typo_recovery_slash_tuple_rebuild_verify_interrupted_migration_an
         )
     };
 
-    // Part 1A & 1B (Opus F1 + Opus F2 + Sol F8): Typo'd remoteKey on first deploy -> `ferrum-nexus`
-    // Helm install fails while ExternalSecret never synced -> BOTH corrected redeploy AND destroy
-    // succeed without BST-6113 deadlock!
+    // Part 1A & 1B (Opus F1 + Opus F2 + Sol F8, hardened by Round-35 Sol F6): Typo'd remoteKey on
+    // first deploy fails pre-Helm ESO sync verification BEFORE `helm upgrade --install ferrum-nexus`
+    // ever creates a release or Deployment -> BOTH corrected redeploy AND destroy succeed cleanly!
     let f1 = k8s_fixture();
     let typo_override = make_eso_stack("staging/nexus-key-typo", None);
     edit_stack(&f1, "    - name: staging\n", &typo_override);
@@ -19460,75 +19640,51 @@ fn round33_eso_typo_recovery_slash_tuple_rebuild_verify_interrupted_migration_an
     let c1 = Shared::default();
     object(&c1, "secret", "existing-admin-tls", "{}");
     let fail_nx = k8s_fake_on(&c1);
-    fail_nx.fail(
-        &["helm", "upgrade", "--install", "ferrum-nexus"],
-        1,
-        "timed out waiting for condition: CreateContainerConfigError",
+    let (code, doc) = f1.json(&fail_nx, &["deploy", "--env", "staging"]);
+    assert_ne!(
+        code, 0,
+        "unsynced typo'd remoteKey must fail before Helm: {doc:#}"
     );
-    let (code, _doc) = f1.json(&fail_nx, &["deploy", "--env", "staging"]);
-    assert_ne!(code, 0);
-    // Simulate failed Helm release + Deployment/ferrum-nexus left behind, Secret never synced.
-    object(&c1, "deployment", "ferrum-nexus", OWNED);
-    c1.lock().unwrap().helm_history.insert(
-        "ferrum-nexus".into(),
-        r#"[{"revision":1,"status":"failed"}]"#.into(),
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        find(
+            &fail_nx.calls(),
+            &["helm", "upgrade", "--install", "ferrum-nexus"]
+        )
+        .is_empty(),
+        "helm upgrade ferrum-nexus must NOT run while ESO Secret is unsynced"
     );
 
-    // Part 1A (Opus F2): Fix typo and redeploy -> MUST SUCCEED!
+    // Part 1A (Opus F2): Fix typo and redeploy (now ESO syncs valid key) -> MUST SUCCEED!
     edit_stack(&f1, "staging/nexus-key-typo", "staging/nexus-key-fixed");
     f1.lock();
-    let fix_fake = k8s_fake_on(&c1);
-    fix_fake.ok(
-        &[
-            "kubectl",
-            "get",
-            "deployment",
-            "ferrum-nexus",
-            "jsonpath={.spec.template.spec.containers[*].env[?(@.name==\"NEXUS_SECRET_KEY\")].valueFrom.secretKeyRef.name}",
-        ],
-        "ferrum-nexus-credentials\n",
+    c1.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key1_b64}),
     );
+    c1.lock()
+        .unwrap()
+        .helm_history
+        .insert("ferrum-nexus".into(), "[]".into());
+    let fix_fake = k8s_fake_on(&c1);
     let (code, doc) = f1.json(&fix_fake, &["deploy", "--env", "staging"]);
     assert_eq!(
         code, 0,
         "correcting typo'd remoteKey after failed never-synced first deploy must succeed: {doc:#}"
     );
 
-    // Part 1B (Opus F1 + Sol F8): Same failed first-time ESO state -> `destroy --delete-data` MUST
-    // SUCCEED without BST-6113 deadlock!
+    // Part 1B (Opus F1 + Sol F8): Same failed first-time ESO state (no ferrum-nexus release) ->
+    // `destroy --delete-data` MUST SUCCEED without BST-6113 deadlock!
     let f1b = k8s_fixture();
     edit_stack(&f1b, "    - name: staging\n", &typo_override);
     f1b.lock();
     let c1b = Shared::default();
     object(&c1b, "secret", "existing-admin-tls", "{}");
     let fail_nxb = k8s_fake_on(&c1b);
-    fail_nxb.fail(
-        &["helm", "upgrade", "--install", "ferrum-nexus"],
-        1,
-        "timed out waiting for condition: CreateContainerConfigError",
-    );
     let (code, _) = f1b.json(&fail_nxb, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0);
-    object(&c1b, "deployment", "ferrum-nexus", OWNED);
-    c1b.lock().unwrap().helm_history.insert(
-        "ferrum-nexus".into(),
-        r#"[{"revision":1,"status":"failed"}]"#.into(),
-    );
     let destroy_nxb = k8s_fake_on(&c1b);
-    destroy_nxb.ok(
-        &["helm", "list"],
-        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
-    );
-    destroy_nxb.ok(
-        &[
-            "kubectl",
-            "get",
-            "deployment",
-            "ferrum-nexus",
-            "jsonpath={.spec.template.spec.containers[*].env[?(@.name==\"NEXUS_SECRET_KEY\")].valueFrom.secretKeyRef.name}",
-        ],
-        "ferrum-nexus-credentials\n",
-    );
+    destroy_nxb.ok(&["helm", "list"], r#"[{"name":"ferrum-edge"}]"#);
     let (code, doc) = f1b.json(&destroy_nxb, DESTROY);
     assert_eq!(
         code, 0,
@@ -20473,4 +20629,526 @@ fn round34_vm_deploy_preserves_observed_installed_drivers() {
         .unwrap()
         .expect("retained referenced-DB history must survive SQLite --delete-data");
     assert_eq!(kept.nexus_key_fingerprint.as_deref(), Some(key_fp.as_str()));
+}
+
+/// Round-35 Sol F2 + Sol F3:
+/// 1) Sol F2: Checkout A deploys Kubernetes target `blue` (persisting `ConfigMap/ferrum-bastion-target`
+///    under the Lease). Checkout B with an independent state directory cannot deploy `green` into
+///    the same namespace (`BST-5210`) nor destroy `blue`'s releases, and also refuses legacy
+///    untargeted namespaces when lacking prior target state.
+/// 2) Sol F3: Compose legacy untargeted objects with `had_prior_state == true` refuse `BST-5307`
+///    when `DOCKER_HOST` switches to a different Docker daemon ID (or when `compose_daemon_id` is
+///    absent), succeeding only when the live daemon ID matches the recorded daemon ID.
+#[test]
+fn round35_k8s_cross_state_dir_target_binding_and_compose_daemon_id_guard() {
+    // Part 1 (Sol F2): Checkout A deploys `blue`, Checkout B attempts deploy & destroy of `green`.
+    let a = k8s_fixture();
+    edit_stack(&a, "- name: eu-west\n", "- name: blue\n");
+    a.lock();
+    let cluster = Shared::default();
+    let (code, doc) = a.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "Checkout A deploy of blue must succeed: {doc:#}");
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .target_bindings
+            .get(&("staging-eu-west".into(), "ferrum".into()))
+            .map(|(_, t)| t.as_str()),
+        Some("blue")
+    );
+
+    let b = k8s_fixture();
+    edit_stack(&b, "- name: eu-west\n", "- name: green\n");
+    b.lock();
+    let fk_b_dep = k8s_fake_on(&cluster);
+    let (code, doc) = b.json(
+        &fk_b_dep,
+        &["deploy", "--env", "staging", "--target", "green"],
+    );
+    assert_ne!(
+        code, 0,
+        "Checkout B deploy of green into blue's namespace must fail: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert_eq!(mutations(&fk_b_dep), Vec::<String>::new());
+
+    // Even if Checkout B has a deployment record for `green`, destroy MUST still check
+    // `ferrum-bastion-target` under the Lease and refuse removing `blue`'s releases!
+    let b_state = ferrum_bastion::state::StateDir::new(b.state());
+    let mut rec_b = ferrum_bastion::state::DeploymentRecord::load(
+        &ferrum_bastion::state::StateDir::new(a.state()),
+        "shop",
+        "staging",
+        "blue",
+    )
+    .unwrap()
+    .unwrap();
+    rec_b.target = "green".into();
+    rec_b.save(&b_state).unwrap();
+    let fk_b_del = k8s_fake_on(&cluster);
+    fk_b_del.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    let (code, doc) = b.json(
+        &fk_b_del,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "green",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "Checkout B destroy of green must refuse removing blue's namespace: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(find(&fk_b_del.calls(), &["helm", "uninstall"]).is_empty());
+
+    // Part 2 (Sol F3): Compose legacy untargeted objects refuse a different Docker daemon ID.
+    let cf = Fixture::new("local-compose");
+    cf.lock();
+    let dep = FakeRunner::new();
+    dep.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+    dep.ok(&["docker", "ps"], "");
+    dep.ok(&["docker", "network", "ls"], "");
+    dep.ok(&["docker", "volume", "ls"], "");
+    dep.ok(&["docker", "compose", "up"], "");
+    dep.ok(
+        &["docker", "info", "--format", "{{.ID}}"],
+        "daemon-host-1\n",
+    );
+    dep.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    let (code, doc) = cf.json(&dep, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let rec = ferrum_bastion::state::DeploymentRecord::load(
+        &ferrum_bastion::state::StateDir::new(cf.state()),
+        "demo",
+        "dev",
+        "local",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec.compose_daemon_id.as_deref(), Some("daemon-host-1"));
+
+    // Switch to daemon-host-2 where legacy untargeted `demo_dev` belongs to another host/target.
+    let legacy_row = "demo_dev-edge-1\tdemo_dev\tdemo\tdev\tmanaged\t\n";
+    let fk_other_daemon = FakeRunner::new();
+    fk_other_daemon.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+    compose_objects(&fk_other_daemon, legacy_row, "", "");
+    fk_other_daemon.ok(
+        &["docker", "info", "--format", "{{.ID}}"],
+        "daemon-host-2\n",
+    );
+    let (code, doc) = cf.json(
+        &fk_other_daemon,
+        &[
+            "destroy",
+            "--env",
+            "dev",
+            "--confirm",
+            "dev",
+            "--delete-data",
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "switched Docker daemon must refuse legacy untargeted destroy: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-5307"), "{doc:#}");
+    assert!(find(&fk_other_daemon.calls(), &["down"]).is_empty());
+
+    // On the original daemon-host-1, legacy untargeted destroy succeeds!
+    let fk_same_daemon = FakeRunner::new();
+    fk_same_daemon.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+    compose_objects(&fk_same_daemon, legacy_row, "", "");
+    fk_same_daemon.ok(
+        &["docker", "info", "--format", "{{.ID}}"],
+        "daemon-host-1\n",
+    );
+    fk_same_daemon.ok(&["docker", "compose", "down"], "");
+    let (code, doc) = cf.json(
+        &fk_same_daemon,
+        &[
+            "destroy",
+            "--env",
+            "dev",
+            "--confirm",
+            "dev",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(
+        code, 0,
+        "matching daemon ID must allow legacy untargeted destroy: {doc:#}"
+    );
+}
+
+/// Round-35 Sol F4 + Sol F6 + Opus F1 + Sol F7:
+/// 1) Sol F4: Local SQLite `--delete-data` with Adopted Secret A + absent Deployment + unrelated
+///    ESO Secret B persists Secret A BEFORE `helm uninstall` so an interrupted destroy followed by
+///    a retry never falls back to Secret B.
+/// 2) Sol F6: A failed `ferrum-nexus` Helm release with absent Secret and never-synced
+///    ExternalSecret refuses teardown (`BST-6113`) instead of skipping capture.
+/// 3) Opus F1: Live running ESO target with slash-bearing legacy string `externalNexusEsoRef`
+///    succeeds on unchanged redeploy (disambiguated by live owned ExternalSecret) and upgrades to
+///    `StoredEsoKeyRef::Structured`.
+/// 4) Sol F7: Data-keeping destroy of a legacy ESO record (`Legacy(A)`) while live ExternalSecret
+///    drifted to `B` retains `Legacy(A)` instead of blindly overwriting with `B`.
+#[test]
+fn round35_k8s_pre_uninstall_local_pvc_capture_failed_release_no_skip_and_legacy_eso_disambiguation()
+ {
+    use base64::Engine as _;
+
+    // Part 1 (Sol F4): Persist Secret A BEFORE `helm uninstall` on SQLite `--delete-data`.
+    let f1 = k8s_fixture();
+    edit_stack(
+        &f1,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        products:\n          foundry:\n            enabled: false\n          nexus:\n            enabled: true\n            database: nexus\n            publicUrl: https://nexus.example.com\n        databases:\n          nexus: {engine: sqlite, ownership: managed}\n        secrets:\n          edgeAdminJwt:\n            kubernetes: {name: adopted-a, key: admin-jwt-secret}\n          edgeBasicAuthHmac:\n            kubernetes: {name: adopted-a, key: basic-auth-hmac-secret}\n          edgeMetricsBearer:\n            kubernetes: {name: adopted-a, key: metrics-bearer-token}\n          nexusSecretKey:\n            kubernetes: {name: adopted-a, key: secret-key}\n          nexusBootstrapToken:\n            kubernetes: {name: adopted-a, key: bootstrap-token}\n",
+    );
+    f1.lock();
+    let c1 = Shared::default();
+    let key_a = "round35-adopted-secret-a-32chars!!";
+    let key_a_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(key_a.as_bytes())
+    );
+    let key_a_b64 = base64::engine::general_purpose::STANDARD.encode(key_a);
+    let key_b = "round35-unrelated-eso-b-32chars!!!";
+    let key_b_b64 = base64::engine::general_purpose::STANDARD.encode(key_b);
+    object(&c1, "secret", "adopted-a", "{}");
+    c1.lock()
+        .unwrap()
+        .secret_data
+        .insert("adopted-a".into(), json!({"secret-key": key_a_b64}));
+    let (code, doc) = f1.json(&k8s_fake_on(&c1), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let st1 = ferrum_bastion::state::StateDir::new(f1.state());
+    let mut r1 = ferrum_bastion::state::DeploymentRecord::load(&st1, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    r1.kubernetes
+        .as_mut()
+        .unwrap()
+        .external_nexus_key_fingerprint = None;
+    r1.kubernetes.as_mut().unwrap().external_nexus_eso_ref = None;
+    r1.kubernetes
+        .as_mut()
+        .unwrap()
+        .manifest_objects
+        .push(ferrum_bastion::state::RecordedObject {
+            kind: "ExternalSecret".into(),
+            resource: "externalsecret.external-secrets.io".into(),
+            name: "ferrum-nexus-credentials".into(),
+            produces: Some("ferrum-nexus-credentials".into()),
+        });
+    r1.save(&st1).unwrap();
+    object(&c1, "externalsecret", "ferrum-nexus-credentials", OWNED);
+    c1.lock().unwrap().externalsecret_specs.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({
+            "spec": {
+                "secretStoreRef": {"kind": "ClusterSecretStore", "name": "vault"},
+                "data": [{"secretKey": "secret-key", "remoteRef": {"key": "stale/eso"}}]
+            },
+            "status": {"syncedResourceVersion": "1"}
+        }),
+    );
+    written_secret(
+        &c1,
+        "ferrum-nexus-credentials",
+        "ferrum-nexus-credentials",
+        "",
+    );
+    object(&c1, "secret", "ferrum-nexus-credentials", OWNED);
+    c1.lock().unwrap().secret_data.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_b_b64}),
+    );
+    // First destroy fails right after `helm uninstall` (simulated interruption at PVC delete).
+    let fk_int = k8s_fake_on(&c1);
+    fk_int.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    fk_int.ok(
+        &["helm", "get", "values", "ferrum-nexus"],
+        r#"{"existingSecret":"adopted-a"}"#,
+    );
+    fk_int.fail(&["kubectl", "delete", "pvc"], 1, "simulated interruption");
+    fk_int.ok(
+        &["kubectl", "get", "pvc"],
+        "data-ferrum-nexus-0\tferrum-nexus\n",
+    );
+    let (code, _) = f1.json(&fk_int, DESTROY);
+    assert_ne!(code, 0);
+    // Secret A MUST already be persisted in DeploymentRecord (never Secret B!).
+    let mid = ferrum_bastion::state::DeploymentRecord::load(&st1, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mid.kubernetes
+            .as_ref()
+            .unwrap()
+            .external_nexus_key_fingerprint
+            .as_deref(),
+        Some(key_a_fp.as_str()),
+        "Secret A must be persisted BEFORE helm uninstall so retries never bind unrelated ESO Secret B"
+    );
+    // Retry destroy after Helm release is gone, PVC still survives -> keeps Secret A!
+    let fk_retry = k8s_fake_on(&c1);
+    fk_retry.ok(&["helm", "list"], "[]");
+    fk_retry.ok(
+        &["kubectl", "get", "pvc"],
+        "data-ferrum-nexus-0\tferrum-nexus\n",
+    );
+    let (code, doc) = f1.json(&fk_retry, DESTROY);
+    assert_eq!(code, 0, "{doc:#}");
+    let after_retry =
+        ferrum_bastion::state::DeploymentRecord::load(&st1, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        after_retry
+            .kubernetes
+            .as_ref()
+            .unwrap()
+            .external_nexus_key_fingerprint
+            .as_deref(),
+        Some(key_a_fp.as_str())
+    );
+    assert!(
+        after_retry
+            .kubernetes
+            .unwrap()
+            .external_nexus_eso_ref
+            .is_none()
+    );
+
+    // Part 2 (Sol F6): Failed `ferrum-nexus` Helm release + absent Secret + never-synced
+    // ExternalSecret -> destroy MUST refuse BST-6113 (never skip capture!).
+    let f2 = k8s_fixture();
+    let db2 = f2.dir.join("r35-db2.txt");
+    std::fs::write(&db2, "postgres://nexus:pw@rds.example.com:5432/nexus\n").unwrap();
+    let eso_slash = format!(
+        "    - name: staging\n      overrides:\n        products:\n          foundry:\n            enabled: false\n          nexus:\n            enabled: true\n            database: nexus\n            publicUrl: https://nexus.example.com\n        databases:\n          nexus:\n            engine: postgres\n            ownership: referenced\n            url: {{file: {}}}\n        secrets:\n          edgeAdminJwt:\n            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: secret/data/ferrum/edge, property: admin-jwt}}\n          edgeBasicAuthHmac:\n            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: secret/data/ferrum/edge, property: basic-auth}}\n          edgeMetricsBearer:\n            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: secret/data/ferrum/edge, property: metrics-bearer}}\n          nexusSecretKey:\n            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: secret/data/ferrum/nexus, property: secret-key}}\n          nexusBootstrapToken:\n            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: secret/data/ferrum/nexus, property: bootstrap-token}}\n",
+        db2.display()
+    );
+    edit_stack(&f2, "    - name: staging\n", &eso_slash);
+    f2.lock();
+    let c2 = Shared::default();
+    let key2 = "round35-eso-slash-live-key-32chr!!";
+    let key2_b64 = base64::engine::general_purpose::STANDARD.encode(key2);
+    c2.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key2_b64}),
+    );
+    let (code, doc) = f2.json(&k8s_fake_on(&c2), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Part 3 (Opus F1): Rewrite record's `externalNexusEsoRef` to slash-bearing legacy string on
+    // this LIVE running target -> unchanged redeploy MUST succeed and upgrade to Structured!
+    let st2 = ferrum_bastion::state::StateDir::new(f2.state());
+    let rec2_path = st2.deployment_record_file("shop", "staging", "eu-west");
+    let mut raw2: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec2_path).unwrap()).unwrap();
+    raw2["kubernetes"]["externalNexusEsoRef"] =
+        json!("ClusterSecretStore/vault/secret/data/ferrum/nexus/secret-key");
+    std::fs::write(&rec2_path, serde_json::to_string_pretty(&raw2).unwrap()).unwrap();
+    // Mark live ExternalSecret as synced (like real ESO).
+    if let Some(spec) = c2
+        .lock()
+        .unwrap()
+        .externalsecret_specs
+        .get_mut("ferrum-nexus-credentials")
+    {
+        spec["status"] = json!({"syncedResourceVersion": "2-synced"});
+    }
+    let (code, doc) = f2.json(&k8s_fake_on(&c2), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "unchanged redeploy of live ESO target with slash-bearing legacy ref must succeed: {doc:#}"
+    );
+    let upgraded2 =
+        ferrum_bastion::state::DeploymentRecord::load(&st2, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap();
+    assert!(matches!(
+        upgraded2
+            .kubernetes
+            .as_ref()
+            .unwrap()
+            .external_nexus_eso_ref,
+        Some(ferrum_bastion::state::StoredEsoKeyRef::Structured(_))
+    ));
+
+    // Part 4 (Sol F7): Legacy ESO mapping A in record while live ExternalSecret drifted to B ->
+    // data-keeping destroy MUST retain Legacy(A), NOT overwrite with B!
+    let mut raw2: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec2_path).unwrap()).unwrap();
+    raw2["kubernetes"]["externalNexusEsoRef"] =
+        json!("ClusterSecretStore/vault/legacy-path-a/secret-key");
+    raw2["kubernetes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("externalNexusKeyFingerprint");
+    std::fs::write(&rec2_path, serde_json::to_string_pretty(&raw2).unwrap()).unwrap();
+    c2.lock().unwrap().externalsecret_specs.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({
+            "spec": {
+                "secretStoreRef": {"kind": "ClusterSecretStore", "name": "vault"},
+                "data": [{"secretKey": "secret-key", "remoteRef": {"key": "drifted-path-b", "property": "secret-key"}}]
+            },
+            "status": {"syncedResourceVersion": "3-drifted"}
+        }),
+    );
+    let fk_keep = k8s_fake_on(&c2);
+    fk_keep.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    fk_keep.ok(
+        &["helm", "get", "values", "ferrum-nexus"],
+        r#"{"existingSecret":"ferrum-nexus-credentials"}"#,
+    );
+    let (code, doc) = f2.json(
+        &fk_keep,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let after_keep =
+        ferrum_bastion::state::DeploymentRecord::load(&st2, "shop", "staging", "eu-west")
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        after_keep
+            .kubernetes
+            .as_ref()
+            .unwrap()
+            .external_nexus_eso_ref,
+        Some(ferrum_bastion::state::StoredEsoKeyRef::Legacy(
+            "ClusterSecretStore/vault/legacy-path-a/secret-key".into()
+        )),
+        "destroy must NOT overwrite legacy ESO mapping A with drifted live mapping B"
+    );
+
+    // Part 2 check (Sol F6): Now clear recorded fp, remove Secret, clear synced status, set
+    // failed Helm release -> destroy MUST refuse BST-6113 instead of skipping capture!
+    let mut raw2: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec2_path).unwrap()).unwrap();
+    raw2["kubernetes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("externalNexusKeyFingerprint");
+    std::fs::write(&rec2_path, serde_json::to_string_pretty(&raw2).unwrap()).unwrap();
+    {
+        let mut st = c2.lock().unwrap();
+        st.objects
+            .remove(&("secret".into(), "ferrum-nexus-credentials".into()));
+        st.secret_data.remove("ferrum-nexus-credentials");
+        st.origins.remove("ferrum-nexus-credentials");
+        st.helm_history.insert(
+            "ferrum-nexus".into(),
+            r#"[{"revision":1,"status":"failed"}]"#.into(),
+        );
+        st.externalsecret_specs.insert(
+            "ferrum-nexus-credentials".into(),
+            json!({
+                "spec": {
+                    "secretStoreRef": {"kind": "ClusterSecretStore", "name": "vault"},
+                    "data": [{"secretKey": "secret-key", "remoteRef": {"key": "typo/key"}}]
+                }
+            }),
+        );
+    }
+    let fk_fail_rel = k8s_fake_on(&c2);
+    fk_fail_rel.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    fk_fail_rel.ok(
+        &["helm", "get", "values", "ferrum-nexus"],
+        r#"{"existingSecret":"ferrum-nexus-credentials"}"#,
+    );
+    let (code, doc) = f2.json(&fk_fail_rel, DESTROY);
+    assert_ne!(
+        code, 0,
+        "failed ferrum-nexus Helm release with absent Secret must NOT skip capture: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(find(&fk_fail_rel.calls(), &["helm", "uninstall"]).is_empty());
+}
+
+/// Round-35 Sol F5: When Nexus is disabled in the desired VM stack, an unrelated `ferrum_nexus`
+/// host reporting key B MUST NOT overwrite a retained key A in `DeploymentRecord` — deploy refuses
+/// with `BST-6113` before `site.yml` and preserves key A.
+#[test]
+fn round35_vm_disabled_nexus_preserves_retained_key_on_host_mismatch() {
+    let vm = Fixture::new("vm-gateway");
+    let edge_file = vm.dir.join("r35-edge.txt");
+    std::fs::write(&edge_file, "round35-vm-edge-secret-32-chars00\n").unwrap();
+    edit_stack(
+        &vm,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        secrets:\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n",
+            edge_file.display(),
+            edge_file.display(),
+            edge_file.display()
+        ),
+    );
+    vm.lock();
+
+    // Seed a DeploymentRecord retaining key A for a referenced DB (after prior teardown).
+    let st = ferrum_bastion::state::StateDir::new(vm.state());
+    let key_a_hex = ferrum_bastion::util::sha256_hex(b"round35-retained-vm-key-a-32chars!");
+    let key_a_fp = format!("sha256:{key_a_hex}");
+    let key_b_hex = ferrum_bastion::util::sha256_hex(b"round35-unrelated-vm-key-b-32chr!");
+    let (code, doc) = vm.json(&vm_fake(), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "edge-gw", "staging", "dc1")
+        .unwrap()
+        .unwrap();
+    rec.set_nexus_binding(key_a_fp.clone(), Some("referenced"));
+    rec.save(&st).unwrap();
+
+    // Now `identify.yml` discovers a host reporting unrelated key B while Nexus is disabled.
+    let fake_mismatch = vm_fake();
+    fake_mismatch.ok(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        &format!(
+            "ok: [gw-1] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=gw-1 host_id=mid-gw-1\"}}\nok: [gw-2] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=gw-2 host_id=mid-gw-2\"}}\nok: [gw-1] => {{\"msg\": \"BASTION_NEXUS_KEY_STATE host=gw-1 state=present sha256={key_b_hex} driver=postgres\"}}\nPLAY RECAP\ngw-1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\ngw-2 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n"
+        ),
+    );
+    let (code, doc) = vm.json(&fake_mismatch, &["deploy", "--env", "staging"]);
+    assert_ne!(
+        code, 0,
+        "observed unrelated VM key B must NOT overwrite retained key A: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        find(
+            &fake_mismatch.calls(),
+            &["ansible-playbook", "playbooks/site.yml"]
+        )
+        .is_empty(),
+        "site.yml must not run after observed/retained key mismatch"
+    );
+    let preserved = ferrum_bastion::state::DeploymentRecord::load(&st, "edge-gw", "staging", "dc1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.nexus_key_fingerprint.as_deref(),
+        Some(key_a_fp.as_str()),
+        "retained key A must remain intact in DeploymentRecord"
+    );
 }

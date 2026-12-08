@@ -484,6 +484,11 @@ pub struct DeploymentRecord {
     /// managed infrastructure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub infra_only: bool,
+    /// Docker daemon ID (`docker info --format '{{.ID}}'`) that created a Compose target's
+    /// project, used to verify legacy untargeted Compose objects belong to the same Docker daemon
+    /// even if `DOCKER_HOST` or the active Docker context changes (BST-5307).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_daemon_id: Option<String>,
 }
 
 /// What the deployments of a Kubernetes target installed since the record began. A deployment
@@ -501,6 +506,19 @@ pub struct EsoKeyRef {
     pub remote_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property: Option<String>,
+}
+
+impl EsoKeyRef {
+    /// Slash-joined format written by earlier builds (`"<storeKind>/<storeName>/<remoteKey>/<property>"`).
+    pub fn legacy_joined(&self) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            self.store_kind,
+            self.store_name,
+            self.remote_key,
+            self.property.as_deref().unwrap_or("")
+        )
+    }
 }
 
 /// Persisted ExternalSecret mapping supporting both the current structured [`EsoKeyRef`] object
@@ -756,6 +774,7 @@ impl DeploymentRecord {
             data_kept_by: None,
             pending_run: None,
             infra_only: false,
+            compose_daemon_id: None,
         }
     }
 

@@ -26,6 +26,11 @@ metadata:
 spec:
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
+  # Keep live workloads intact if an environment entry is removed or the ApplicationSet is deleted
+  # (for example during a GitOps handoff). Tear down deliberately by removing workloads/releases
+  # explicitly or running `ferrum-bastion destroy` after detaching Argo CD.
+  syncPolicy:
+    preserveResourcesOnDeletion: true
   generators:
     - matrix:
         generators:
@@ -80,6 +85,10 @@ metadata:
 spec:
   goTemplate: true
   goTemplateOptions: ["missingkey=error"]
+  # Never cascade-delete a live Namespace (and its PVCs, Secrets, and customer workloads) when an
+  # environment entry is removed or this ApplicationSet is deleted.
+  syncPolicy:
+    preserveResourcesOnDeletion: true
   generators:
     - list:
         elements:

@@ -25,6 +25,10 @@ pub const GATEWAY_CHART_NAME: &str = "ferrum-gateway";
 /// a fresh CI runner deploying against PostgreSQL-backed Nexus detects prior key use if
 /// `ferrum-nexus-credentials` was deleted.
 pub const NEXUS_KEY_MARKER_CM: &str = "ferrum-nexus-key-marker";
+/// ConfigMap persisted in the target namespace under the Lease binding the namespace to one
+/// Bastion target name (`data.target`), preventing another checkout/state directory from
+/// overwriting or destroying a sibling target's workloads in the same namespace (BST-5210).
+pub const TARGET_BINDING_CM: &str = "ferrum-bastion-target";
 
 /// Embedded path of the vendored gateway chart the lock pins for this stack's Edge version.
 fn gateway_chart(ctx: &Context) -> Result<String> {

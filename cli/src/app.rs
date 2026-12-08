@@ -1350,6 +1350,7 @@ fn record_attempts(
         let compose_postgres_created = previous
             .as_ref()
             .is_some_and(|r| r.compose_postgres_created);
+        let compose_daemon_id = previous.as_ref().and_then(|r| r.compose_daemon_id.clone());
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
@@ -1360,6 +1361,7 @@ fn record_attempts(
                 nexus_storages,
                 compose_postgres_created,
                 infra_only,
+                compose_daemon_id,
                 ..prev
             },
             _ => {
@@ -1371,6 +1373,7 @@ fn record_attempts(
                 r.nexus_storages = nexus_storages;
                 r.compose_postgres_created = compose_postgres_created;
                 r.infra_only = infra_only;
+                r.compose_daemon_id = compose_daemon_id;
                 r
             }
         };
@@ -1714,6 +1717,7 @@ fn record_deployments(
         let compose_postgres_created = previous
             .as_ref()
             .is_some_and(|r| r.compose_postgres_created);
+        let compose_daemon_id = previous.as_ref().and_then(|r| r.compose_daemon_id.clone());
         let mut record = state::DeploymentRecord::new(run, &t.name, identity);
         record.kubernetes = kubernetes;
         record.vm_hosts = vm_hosts;
@@ -1721,6 +1725,7 @@ fn record_deployments(
         record.nexus_key_fingerprint = nexus_key_fingerprint;
         record.nexus_storages = nexus_storages;
         record.compose_postgres_created = compose_postgres_created;
+        record.compose_daemon_id = compose_daemon_id;
         record.vm_hosts_retired = if mode == Mode::Provision {
             previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
         } else {
@@ -4149,14 +4154,19 @@ fn backfill_k8s_external_nexus_binding(
     if k.external_nexus_key_fingerprint.is_none() {
         k.external_nexus_key_fingerprint = Some(fp);
     }
-    if let Some(r) = eso_ref
-        && (k.external_nexus_eso_ref.is_none()
-            || matches!(
-                k.external_nexus_eso_ref,
-                Some(state::StoredEsoKeyRef::Legacy(_))
-            ))
-    {
-        k.external_nexus_eso_ref = Some(state::StoredEsoKeyRef::Structured(r));
+    if let Some(r) = eso_ref {
+        // Populate when absent, or normalize a legacy string ONLY when `stored.matches(&r)`
+        // proves an unambiguous match; never overwrite a mismatched or ambiguous legacy mapping
+        // with drifted live state.
+        match k.external_nexus_eso_ref.as_ref() {
+            None => {
+                k.external_nexus_eso_ref = Some(state::StoredEsoKeyRef::Structured(r));
+            }
+            Some(stored @ state::StoredEsoKeyRef::Legacy(_)) if stored.matches(&r) => {
+                k.external_nexus_eso_ref = Some(state::StoredEsoKeyRef::Structured(r));
+            }
+            _ => {}
+        }
     }
     if let Some(st) = storage {
         k.add_nexus_storage(st);
@@ -5510,6 +5520,20 @@ fn destroy_kubernetes_locked(
     } else {
         Vec::new()
     };
+    // Verify namespace target binding under the Lease before removing anything (BST-5210).
+    if let Err(e) =
+        ex.verify_or_bind_k8s_target(tc, l, false, (!owned_releases.is_empty()).then_some(true))
+    {
+        a.act(
+            name,
+            format!(
+                "configmap {} (target binding): nothing was removed",
+                render::kubernetes::TARGET_BINDING_CM
+            ),
+            Err(e),
+        );
+        return false;
+    }
     let owned_nexus_release = if owned_releases.iter().any(|r| r == "ferrum-nexus") {
         true
     } else if rel_names.contains(&"ferrum-nexus") {
@@ -5796,7 +5820,7 @@ fn destroy_kubernetes_locked(
     // `destroy_rendered_objects` removes `Deployment/ferrum-nexus`, `ExternalSecret`, and its
     // materialized Secret. Fail closed (`BST-6113`) when an established installation whose data
     // survives teardown has no trustworthy key evidence.
-    let mut k8s_ext_fp_recorded =
+    let k8s_ext_fp_recorded =
         match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name) {
             Ok(r) => r
                 .and_then(|r| r.kubernetes)
@@ -5823,10 +5847,6 @@ fn destroy_kubernetes_locked(
             || nexus_es_obj.is_some());
     let mut pre_uninstall_owned_nexus_es = false;
     let mut pre_uninstall_live_eso_ref: Option<state::EsoKeyRef> = None;
-    let mut pre_uninstall_eso_ever_synced = false;
-    let mut pre_uninstall_established_ext_nexus = false;
-    let mut pre_uninstall_deployed_secret: Option<String> = None;
-    let mut pre_uninstall_deployed_secret_err: Option<BastionError> = None;
     if may_have_ext_nexus {
         let pre_uninstall_live_dep_secret = match ex.owned_nexus_deployment_secret_key_secret(tc) {
             Ok(s) => s,
@@ -5858,15 +5878,16 @@ fn destroy_kubernetes_locked(
         }
         // Only treat Nexus as established when the Helm release, live Deployment, or synced
         // Secret actually exists (an unsynced ExternalSecret alone from a failed first deploy
-        // before `ferrum-nexus` installed must not block cleanup).
-        let mut established_ext_nexus = owned_nexus_release
+        // before `ferrum-nexus` installed — now guaranteed by pre-Helm ESO sync verification —
+        // does not block cleanup, while any existing `ferrum-nexus` release or Deployment always
+        // requires key capture).
+        let established_ext_nexus = owned_nexus_release
             || pre_uninstall_live_dep_secret.is_some()
             || owned_nexus_creds_confirmed_external;
         if pre_uninstall_owned_nexus_es && established_ext_nexus {
             match ex.owned_nexus_external_secret_info(tc) {
-                Ok(Some((r, synced))) => {
+                Ok(Some((r, _))) => {
                     pre_uninstall_live_eso_ref = Some(r);
-                    pre_uninstall_eso_ever_synced = synced;
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -5880,100 +5901,46 @@ fn destroy_kubernetes_locked(
                 }
             }
         }
-        // Resolve the deployed Secret BEFORE `helm uninstall` (for both immediate capture and any
-        // surviving-PVC fallback) STRICTLY from live cluster evidence with precedence:
-        // 1) live `Deployment/ferrum-nexus` secretKeyRef,
-        // 2) installed Helm `ferrum-nexus` release `.existingSecret`,
-        // 3) confirmed ESO/external `ferrum-nexus-credentials` (only when neither Deployment
-        //    nor Helm release exists). Never fall back to the current (possibly edited) stack.
+        // Capture and durably persist the verified key fingerprint (and ESO provenance ONLY for
+        // ESO-owned `ferrum-nexus-credentials`) BEFORE `helm uninstall` for EVERY established
+        // external/adopted Nexus deployment — including local storage with `--delete-data` where
+        // PVCs might survive an interruption or failed deletion. If `--delete-data` later removes
+        // all local data cleanly, `cmd_destroy` discards the record.
         if established_ext_nexus {
-            let resolved = if let Some(sec) = pre_uninstall_live_dep_secret.clone() {
-                Ok(Some(sec))
-            } else if owned_nexus_release {
-                ex.helm_nexus_existing_secret(tc)
-            } else if owned_nexus_creds_confirmed_external {
-                Ok(Some("ferrum-nexus-credentials".to_string()))
-            } else {
-                Ok(None)
-            };
-            match resolved {
-                Ok(opt) => pre_uninstall_deployed_secret = opt,
-                Err(e) => pre_uninstall_deployed_secret_err = Some(e),
-            }
-        }
-        // If the resolved deployed Secret IS `ferrum-nexus-credentials` AND ESO never synced it
-        // (target Secret is absent AND ExternalSecret status shows no sync) AND no `ferrum-nexus`
-        // Helm revision ever reached `deployed`/`superseded`, a failed first-time ESO install
-        // (e.g. typo'd remoteKey where `helm upgrade --install --wait` timed out) could never have
-        // started Nexus with any key: allow clean teardown instead of deadlocking with BST-6113.
-        // Because we check `pre_uninstall_deployed_secret == Some("ferrum-nexus-credentials")`, an
-        // unrelated unsynced ExternalSecret can never suppress capture for a failed Adopted release.
-        if established_ext_nexus
-            && pre_uninstall_owned_nexus_es
-            && !owned_nexus_creds_confirmed_external
-            && !pre_uninstall_eso_ever_synced
-            && pre_uninstall_deployed_secret.as_deref() == Some("ferrum-nexus-credentials")
-        {
-            let creds_absent = match ex.live_owner(tc, "secret", "ferrum-nexus-credentials") {
-                Ok(exec::LiveOwner::Absent) => true,
-                Ok(_) => false,
-                Err(e) => {
-                    a.act(
-                        name,
-                        "check Secret ferrum-nexus-credentials before teardown: nothing was removed"
-                            .into(),
-                        Err(e),
-                    );
-                    return false;
-                }
-            };
-            if creds_absent {
-                match ex.helm_nexus_ever_deployed(tc) {
-                    Ok(false) => {
-                        established_ext_nexus = false;
-                    }
-                    Ok(true) => {}
-                    Err(e) => {
-                        a.act(
-                            name,
-                            "check helm history for ferrum-nexus before teardown: nothing was removed"
-                                .into(),
-                            Err(e),
-                        );
-                        return false;
-                    }
-                }
-            }
-        }
-        pre_uninstall_established_ext_nexus = established_ext_nexus;
-        if established_ext_nexus && (nexus_uses_referenced_db || !delete_data) {
-            let captured = match pre_uninstall_deployed_secret_err.take() {
-                Some(e) => Err(e),
-                None => match pre_uninstall_deployed_secret.clone() {
-                    Some(sec) => ex
-                        .read_k8s_nexus_secret_key_fp(tc, &l.namespace, &sec)
-                        .and_then(|opt| {
-                            opt.map(|fp| (sec.clone(), fp)).ok_or_else(|| {
-                                BastionError::failure(
-                                    "BST-6113",
-                                    format!(
-                                        "refusing to destroy target {name}: established Nexus Secret {}/{sec} is missing a usable secret-key before teardown would erase the last key evidence",
-                                        l.namespace
-                                    ),
-                                )
-                                .with_hint(
-                                    "restore the live Nexus secret-key in the cluster (or ensure External Secrets Operator has synced ferrum-nexus-credentials) so Bastion can persist its fingerprint before teardown",
-                                )
-                            })
-                        }),
-                    None => Err(BastionError::failure(
-                        "BST-6113",
-                        format!(
-                            "refusing to destroy target {name}: established Nexus installation has no identifiable deployed Secret from which to capture NEXUS_SECRET_KEY before teardown"
-                        ),
-                    )),
-                },
-            };
+            let resolved: Result<Option<String>> =
+                if let Some(sec) = pre_uninstall_live_dep_secret.clone() {
+                    Ok(Some(sec))
+                } else if owned_nexus_release {
+                    ex.helm_nexus_existing_secret(tc)
+                } else if owned_nexus_creds_confirmed_external {
+                    Ok(Some("ferrum-nexus-credentials".to_string()))
+                } else {
+                    Ok(None)
+                };
+            let captured = resolved.and_then(|opt| match opt {
+                Some(sec) => ex
+                    .read_k8s_nexus_secret_key_fp(tc, &l.namespace, &sec)
+                    .and_then(|fp_opt| {
+                        fp_opt.map(|fp| (sec.clone(), fp)).ok_or_else(|| {
+                            BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "refusing to destroy target {name}: established Nexus Secret {}/{sec} is missing a usable secret-key before teardown would erase the last key evidence",
+                                    l.namespace
+                                ),
+                            )
+                            .with_hint(
+                                "restore the live Nexus secret-key in the cluster (or ensure External Secrets Operator has synced ferrum-nexus-credentials) so Bastion can persist its fingerprint before teardown",
+                            )
+                        })
+                    }),
+                None => Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "refusing to destroy target {name}: established Nexus installation has no identifiable deployed Secret from which to capture NEXUS_SECRET_KEY before teardown"
+                    ),
+                )),
+            });
             match captured {
                 Ok((selected_sec, fp)) => {
                     // Associate ESO provenance ONLY when the selected deployed Secret is actually
@@ -6010,7 +5977,6 @@ fn destroy_kubernetes_locked(
                         );
                         return false;
                     }
-                    k8s_ext_fp_recorded = true;
                 }
                 Err(e) => {
                     a.act(
@@ -6141,84 +6107,6 @@ fn destroy_kubernetes_locked(
                 } else {
                     nexus_marker_owned = true;
                     marker_storage_persisted = true;
-                }
-            }
-            // If PVC deletion failed (or an unowned PVC survived) on an ESO/Adopted Nexus target
-            // whose fingerprint was not captured before `helm uninstall`, capture it NOW from the
-            // Secret resolved BEFORE `helm uninstall` (never guessing `ferrum-nexus-credentials`)
-            // before `destroy_rendered_objects` deletes `ExternalSecret/ferrum-nexus-credentials`
-            // and its materialized Secret.
-            if nexus_data_pvc_survives_now
-                && !k8s_ext_fp_recorded
-                && !nexus_deployed_generated_key
-                && pre_uninstall_established_ext_nexus
-            {
-                let late_captured = match pre_uninstall_deployed_secret_err.take() {
-                    Some(e) => Err(e),
-                    None => match pre_uninstall_deployed_secret.as_deref() {
-                        Some(sec) => ex
-                            .read_k8s_nexus_secret_key_fp(tc, &l.namespace, sec)
-                            .and_then(|opt| {
-                                opt.map(|fp| (sec, fp)).ok_or_else(|| {
-                                    BastionError::failure(
-                                        "BST-6113",
-                                        format!(
-                                            "refusing to delete ExternalSecret/ferrum-nexus-credentials for target {name}: Nexus data PVC survived but deployed Secret {}/{sec} is missing secret-key",
-                                            l.namespace
-                                        ),
-                                    )
-                                })
-                            }),
-                        None => Err(BastionError::failure(
-                            "BST-6113",
-                            format!(
-                                "refusing to delete ExternalSecret/ferrum-nexus-credentials for target {name}: Nexus data PVC survived but no deployed Secret could be identified before helm uninstall"
-                            ),
-                        )),
-                    },
-                };
-                match late_captured {
-                    Ok((sec, fp)) => {
-                        let selected_is_eso = sec == "ferrum-nexus-credentials"
-                            && (nexus_creds_eso_owned
-                                || matches!(
-                                    ex.secret_owned_by_external_secret(
-                                        tc,
-                                        "ferrum-nexus-credentials",
-                                        "ferrum-nexus-credentials",
-                                    ),
-                                    Ok(true)
-                                ));
-                        let eso_ref_to_save = if selected_is_eso {
-                            pre_uninstall_live_eso_ref.clone()
-                        } else {
-                            None
-                        };
-                        if let Err(e) = backfill_k8s_external_nexus_binding(
-                            ex,
-                            run,
-                            tc,
-                            fp,
-                            eso_ref_to_save,
-                            marker_backfill_storage,
-                        ) {
-                            a.act(
-                                name,
-                                "persist external Nexus key fingerprint alongside surviving PVC"
-                                    .into(),
-                                Err(e),
-                            );
-                            return false;
-                        }
-                    }
-                    Err(e) => {
-                        a.act(
-                            name,
-                            "capture external Nexus key fingerprint alongside surviving PVC".into(),
-                            Err(e),
-                        );
-                        return false;
-                    }
                 }
             }
         }
@@ -6368,6 +6256,15 @@ fn destroy_kubernetes_locked(
     }
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
+    }
+    if delete_data && !keep_nexus_creds && !keep_postgres_data && kept_pg_url_secrets.is_empty() {
+        // Delete the namespace target-binding ConfigMap ONLY on full `--delete-data` teardown
+        // (keep it on data-keeping destroys and surviving-data teardowns so another target cannot
+        // hijack the retained namespace).
+        objects.push((
+            "configmap",
+            render::kubernetes::TARGET_BINDING_CM.to_string(),
+        ));
     }
     if !keep_nexus_creds {
         // Delete the durable Nexus key-use marker ConfigMap ONLY when Nexus data is actually

@@ -1264,7 +1264,9 @@ impl<'a> Executor<'a> {
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
                 self.run(&tc.compose_up())?;
-                if compose::profiles(self.ctx.eff).contains(&"postgres")
+                let daemon_id = self.docker_daemon_id()?;
+                let uses_pg = compose::profiles(self.ctx.eff).contains(&"postgres");
+                if (uses_pg || daemon_id.is_some())
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -1272,7 +1274,12 @@ impl<'a> Executor<'a> {
                         &tc.target.name,
                     )?
                 {
-                    rec.compose_postgres_created = true;
+                    if uses_pg {
+                        rec.compose_postgres_created = true;
+                    }
+                    if let Some(id) = daemon_id {
+                        rec.compose_daemon_id = Some(id);
+                    }
                     rec.save(self.ctx.state)?;
                 }
                 Ok(format!(
@@ -1282,7 +1289,12 @@ impl<'a> Executor<'a> {
             }
             StepKind::K8sPreflight => self.k8s_preflight(tc),
             StepKind::K8sNamespace => self.k8s_namespace(tc),
-            StepKind::K8sLease => self.k8s_lease(tc),
+            StepKind::K8sLease => {
+                let msg = self.k8s_lease(tc)?;
+                let lay = self.layout(tc)?;
+                self.verify_or_bind_k8s_target(tc, lay, true, None)?;
+                Ok(msg)
+            }
             StepKind::K8sSecrets => self.k8s_secrets(tc),
             StepKind::K8sManifests => self.k8s_manifests(tc),
             StepKind::K8sConfig => self.k8s_config(tc),
@@ -1296,21 +1308,23 @@ impl<'a> Executor<'a> {
                 })?;
                 self.check_release_owner(tc, l, name)?;
                 if rel.product == "nexus" {
-                    // When rebuilding an ESO-backed Nexus target against surviving data (retained
-                    // `external_nexus_key_fingerprint`), wait briefly for External Secrets
-                    // Operator to materialize `ferrum-nexus-credentials` and verify its
-                    // `secret-key` fingerprint BEFORE installing/upgrading `ferrum-nexus`.
-                    if nexus_eso_ref(self.ctx.eff).is_some()
-                        && let Some(expected_fp) = crate::state::DeploymentRecord::load(
+                    // For EVERY ESO-backed Nexus deploy (both first-time installs and rebuilds
+                    // against surviving data), wait briefly for External Secrets Operator to
+                    // materialize an ESO-owned `ferrum-nexus-credentials/secret-key` (validating
+                    // `>= 32` chars and matching any retained `external_nexus_key_fingerprint`)
+                    // BEFORE installing/upgrading `ferrum-nexus`. That guarantees a typo'd or
+                    // unsynced remoteKey fails before any `ferrum-nexus` Helm release or
+                    // Deployment is ever created.
+                    if nexus_eso_ref(self.ctx.eff).is_some() {
+                        let expected_fp = crate::state::DeploymentRecord::load(
                             self.ctx.state,
                             self.ctx.stack(),
                             self.ctx.env(),
                             &tc.target.name,
                         )?
                         .and_then(|r| r.kubernetes)
-                        .and_then(|k| k.external_nexus_key_fingerprint)
-                    {
-                        self.verify_eso_synced_nexus_key(tc, &l.namespace, &expected_fp)?;
+                        .and_then(|k| k.external_nexus_key_fingerprint);
+                        self.verify_eso_synced_nexus_key(tc, &l.namespace, expected_fp.as_deref())?;
                     }
                     if let Some(st) = nexus_storage_mode(self.ctx.eff, l) {
                         self.record_nexus_storage_durable(
@@ -1643,6 +1657,33 @@ impl<'a> Executor<'a> {
                         }
                         None => {}
                     }
+                }
+                // When Nexus is disabled in the desired stack (`vm_nexus_fp` is None) yet
+                // `identify.yml` observed an installed Nexus key on a host, verify it does not
+                // conflict with a retained key binding in `DeploymentRecord` BEFORE updating the
+                // record or running `site.yml` (preventing an unrelated host from overwriting a
+                // retained referenced-DB key).
+                if vm_nexus_fp.is_none()
+                    && let Some(host_fp) = observed_vm_fp.as_deref()
+                    && let Some(rec) = crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                    && let Some(retained_fp) = rec.nexus_key_fingerprint.as_deref()
+                    && retained_fp != host_fp
+                {
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "refusing to deploy VM target {}: discovered Nexus host holds a NEXUS_SECRET_KEY fingerprint that differs from the retained key binding in the deployment record",
+                            tc.target.name
+                        ),
+                    )
+                    .with_hint(
+                        "check that the inventory points to the expected Nexus host(s) rather than an unrelated installation, and reconcile NEXUS_SECRET_KEY before redeploying",
+                    ));
                 }
                 // Only persist the Nexus key binding before `site.yml` once `identify.yml`
                 // affirmatively verified the host state (matching installed key or fresh host);
@@ -2321,6 +2362,19 @@ impl<'a> Executor<'a> {
     /// removed. Networks and volumes are matched by the exact names the project's Compose files
     /// resolve to as well ([`compose_resource_names`]), whatever Compose project label they
     /// carry. Returns how many objects the project has.
+    /// Return the current Docker daemon's unique engine ID (`docker info --format '{{.ID}}'`), or
+    /// `Ok(None)` when empty/unreported.
+    pub fn docker_daemon_id(&self) -> Result<Option<String>> {
+        let spec = CommandSpec::new("docker", ["info", "--format", "{{.ID}}"])
+            .timeout(COMPOSE_LISTING_TIMEOUT);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Ok(None);
+        }
+        let id = out.stdout.trim();
+        Ok((!id.is_empty()).then(|| id.to_string()))
+    }
+
     pub fn compose_ownership(&self, tc: &TargetCtx) -> Result<usize> {
         let project = compose::project_name(self.ctx.eff, &tc.target);
         let names = compose_resource_names(&tc.dir, &project)?;
@@ -2366,20 +2420,58 @@ impl<'a> Executor<'a> {
                 "`docker compose up` and `down` act on the whole project, so Bastion never runs them on a project it does not own: set `compose.projectName` on this target to a name no other deployment uses, or remove that project yourself (`docker compose --project-name {project} down`) after checking it"
             )));
         }
-        if saw_legacy_untargeted && !tc.had_prior_state {
-            return Err(BastionError::policy(
-                "BST-5307",
-                format!(
-                    "Compose project {project} holds legacy untargeted Bastion objects for {}/{} and this state directory has no prior deployment state for target {}: refusing to mutate or delete a project that may belong to another target",
-                    self.ctx.stack(),
-                    self.ctx.env(),
+        if saw_legacy_untargeted {
+            if !tc.had_prior_state {
+                return Err(BastionError::policy(
+                    "BST-5307",
+                    format!(
+                        "Compose project {project} holds legacy untargeted Bastion objects for {}/{} and this state directory has no prior deployment state for target {}: refusing to mutate or delete a project that may belong to another target",
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        tc.target.name
+                    ),
+                )
+                .with_hint(format!(
+                    "run from the state directory that deployed Compose project {project}, or set a distinct `compose.projectName` on target {}",
                     tc.target.name
-                ),
-            )
-            .with_hint(format!(
-                "run from the state directory that deployed Compose project {project}, or set a distinct `compose.projectName` on target {}",
-                tc.target.name
-            )));
+                )));
+            }
+            let recorded_daemon = crate::state::DeploymentRecord::load(
+                self.ctx.state,
+                self.ctx.stack(),
+                self.ctx.env(),
+                &tc.target.name,
+            )?
+            .and_then(|r| r.compose_daemon_id);
+            let live_daemon = self.docker_daemon_id()?;
+            match (recorded_daemon.as_deref(), live_daemon.as_deref()) {
+                (Some(rec_id), Some(cur_id)) if rec_id == cur_id => {}
+                (Some(rec_id), Some(cur_id)) => {
+                    return Err(BastionError::policy(
+                        "BST-5307",
+                        format!(
+                            "Compose project {project} holds legacy untargeted Bastion objects on Docker daemon {cur_id}, but target {} was recorded on Docker daemon {rec_id}: refusing to mutate or delete a legacy project on another Docker daemon",
+                            tc.target.name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "switch DOCKER_HOST / Docker context back to daemon {rec_id}, or explicitly migrate/remove Compose project {project} on daemon {cur_id} first"
+                    )));
+                }
+                _ => {
+                    return Err(BastionError::policy(
+                        "BST-5307",
+                        format!(
+                            "Compose project {project} holds legacy untargeted Bastion objects without a verifiable Docker daemon binding for target {}: refusing to mutate or delete a legacy project whose daemon identity cannot be proven",
+                            tc.target.name
+                        ),
+                    )
+                    .with_hint(format!(
+                        "verify you are targeting the intended Docker daemon and migrate Compose project {project} by recreating it with target label com.ferrumedge.bastion.target={} (or remove it explicitly with `docker compose --project-name {project} down`)",
+                        tc.target.name
+                    )));
+                }
+            }
         }
         Ok(found)
     }
@@ -2719,6 +2811,156 @@ impl<'a> Executor<'a> {
     /// ConfigMap (BST-5304), and the rendered ExternalSecrets and Certificates (BST-5305) with
     /// the Secrets their controllers write (BST-5306). The checks of the later steps stay: they
     /// catch objects created between this preflight and the step.
+    /// Verify (and on deploy, persist under the Lease) the namespace's target binding ConfigMap
+    /// (`ferrum-bastion-target`), preventing another checkout/state directory targeting the same
+    /// stack, environment, and namespace under a different target name from overwriting or
+    /// destroying live workloads (BST-5210).
+    pub fn verify_or_bind_k8s_target(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+        allow_create: bool,
+        known_live_owned: Option<bool>,
+    ) -> Result<()> {
+        let ns = lay.namespace.as_str();
+        match self.live_owner(tc, "configmap", kubernetes::TARGET_BINDING_CM)? {
+            LiveOwner::Foreign(d) => Err(self.not_ours(
+                "BST-5304",
+                &format!("ConfigMap {ns}/{}", kubernetes::TARGET_BINDING_CM),
+                &d,
+                "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
+            )),
+            LiveOwner::Ours => {
+                let spec = tc.kubectl(&[
+                    "get",
+                    "configmap",
+                    kubernetes::TARGET_BINDING_CM,
+                    "-o",
+                    "jsonpath={.data.target}",
+                ]);
+                let out = self.run_read(&spec)?;
+                let bound = out.stdout.trim();
+                if bound == tc.target.name {
+                    return Ok(());
+                }
+                Err(BastionError::policy(
+                    "BST-5210",
+                    format!(
+                        "namespace {ns} is already bound to target '{}' for {}/{}, not '{}': refusing to mutate or destroy another target's workloads",
+                        if bound.is_empty() { "<unreadable>" } else { bound },
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        tc.target.name
+                    ),
+                )
+                .with_hint(format!(
+                    "give target {} its own namespace, or destroy target '{}' first",
+                    tc.target.name,
+                    if bound.is_empty() { "the existing target" } else { bound }
+                )))
+            }
+            LiveOwner::Absent => {
+                if !tc.had_prior_state {
+                    let has_legacy_owned = match known_live_owned {
+                        Some(v) => v,
+                        None => self.has_live_owned_k8s_resources(tc, lay)?,
+                    };
+                    if has_legacy_owned {
+                        return Err(BastionError::policy(
+                            "BST-5210",
+                            format!(
+                                "namespace {ns} holds legacy untargeted Bastion resources for {}/{} and this state directory has no prior deployment state for target '{}': refusing to adopt or destroy a namespace that may belong to another target",
+                                self.ctx.stack(),
+                                self.ctx.env(),
+                                tc.target.name
+                            ),
+                        )
+                        .with_hint(format!(
+                            "run from the state directory that deployed namespace {ns} so Bastion can write target binding ConfigMap {}, or give target {} its own namespace",
+                            kubernetes::TARGET_BINDING_CM,
+                            tc.target.name
+                        )));
+                    }
+                }
+                if allow_create {
+                    let doc = json!({
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {
+                            "name": kubernetes::TARGET_BINDING_CM,
+                            "namespace": ns,
+                            "labels": render::k8s_labels(self.ctx.eff),
+                        },
+                        "data": {
+                            "target": tc.target.name,
+                        },
+                    })
+                    .to_string()
+                    .into_bytes();
+                    self.put_owned(
+                        tc,
+                        (
+                            "configmap",
+                            kubernetes::TARGET_BINDING_CM,
+                            &format!("ConfigMap {ns}/{}", kubernetes::TARGET_BINDING_CM),
+                        ),
+                        doc,
+                        false,
+                        &|d| {
+                            self.not_ours(
+                                "BST-5304",
+                                &format!("ConfigMap {ns}/{}", kubernetes::TARGET_BINDING_CM),
+                                d,
+                                "Bastion never overwrites or adopts a ConfigMap it did not create: remove or rename that ConfigMap, or deploy to another namespace",
+                            )
+                        },
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// True when the namespace already holds any Bastion-owned Helm release, ConfigMap, Secret,
+    /// or rendered manifest object for this stack/environment (used to gate adopting legacy
+    /// untargeted namespaces when `ferrum-bastion-target` is absent).
+    fn has_live_owned_k8s_resources(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+    ) -> Result<bool> {
+        if !self.helm_releases(tc, ".*", true)?.is_empty() {
+            return Ok(true);
+        }
+        for cm in [kubernetes::CONFIG_MAP, kubernetes::NEXUS_KEY_MARKER_CM] {
+            if self.live_owner(tc, "configmap", cm)? == LiveOwner::Ours {
+                return Ok(true);
+            }
+        }
+        let mut secrets = managed_secret_names(lay);
+        for standard in [
+            "ferrum-edge-credentials",
+            "ferrum-postgres-credentials",
+            "ferrum-foundry-credentials",
+            "ferrum-nexus-credentials",
+        ] {
+            if !secrets.iter().any(|s| s == standard) {
+                secrets.push(standard.to_string());
+            }
+        }
+        for s in secrets {
+            if self.live_owner(tc, "secret", &s)? == LiveOwner::Ours {
+                return Ok(true);
+            }
+        }
+        for o in self.rendered_objects(tc, &lay.manifests)? {
+            if self.live_owner(tc, &o.resource, &o.name)? == LiveOwner::Ours {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn k8s_preflight(&self, tc: &TargetCtx) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -2733,6 +2975,9 @@ impl<'a> Executor<'a> {
                 LiveOwner::Ours => {}
             }
         }
+        // Fail fast before mutating anything if the namespace is bound to another target or holds
+        // legacy untargeted Bastion resources without prior local state for this target (BST-5210).
+        self.verify_or_bind_k8s_target(tc, lay, false, None)?;
         let names: Vec<&str> = lay.releases.iter().map(|r| r.name.as_str()).collect();
         if !names.is_empty() {
             let filter = exact_filter(&names);
@@ -4616,14 +4861,22 @@ impl<'a> Executor<'a> {
         }))
     }
 
-    /// Wait briefly for External Secrets Operator to materialize `ferrum-nexus-credentials` and
-    /// verify that its `secret-key` matches the retained `expected_fp` BEFORE installing or
-    /// upgrading `ferrum-nexus`.
+    /// Return `Ok(true)` iff Helm currently lists an installed (any status, including failed)
+    /// `ferrum-nexus` release in the target namespace.
+    pub fn helm_nexus_release_exists(&self, tc: &TargetCtx) -> Result<bool> {
+        let filter = exact_filter(&["ferrum-nexus"]);
+        Ok(!self.helm_releases(tc, &filter, false)?.is_empty())
+    }
+
+    /// Wait briefly for External Secrets Operator to materialize an ESO-owned
+    /// `ferrum-nexus-credentials` Secret with a valid `>= 32`-character `secret-key` (and when
+    /// `expected_fp` is `Some`, matching the retained Nexus master encryption key fingerprint)
+    /// BEFORE installing or upgrading `ferrum-nexus`.
     fn verify_eso_synced_nexus_key(
         &self,
         tc: &TargetCtx,
         ns: &str,
-        expected_fp: &str,
+        expected_fp: Option<&str>,
     ) -> Result<()> {
         const ESO_SYNC_WAIT: Duration = Duration::from_secs(3);
         const ESO_SYNC_POLL: Duration = Duration::from_millis(250);
@@ -4638,30 +4891,33 @@ impl<'a> Executor<'a> {
                 && let Some(actual_fp) =
                     self.read_k8s_nexus_secret_key_fp(tc, ns, "ferrum-nexus-credentials")?
             {
-                if actual_fp == expected_fp {
-                    return Ok(());
+                if let Some(exp) = expected_fp {
+                    if actual_fp == exp {
+                        return Ok(());
+                    }
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "refusing to deploy ferrum-nexus on target {}: Secret {ns}/ferrum-nexus-credentials materialized by External Secrets Operator holds a secret-key that does not match the previously bound Nexus master encryption key",
+                            tc.target.name
+                        ),
+                    )
+                    .with_hint(
+                        "restore the original NEXUS_SECRET_KEY value in the remote secret store (matching the surviving Nexus database) and re-run deploy",
+                    ));
                 }
-                return Err(BastionError::failure(
-                    "BST-6113",
-                    format!(
-                        "refusing to deploy ferrum-nexus on target {}: Secret {ns}/ferrum-nexus-credentials materialized by External Secrets Operator holds a secret-key that does not match the previously bound Nexus master encryption key",
-                        tc.target.name
-                    ),
-                )
-                .with_hint(
-                    "restore the original NEXUS_SECRET_KEY value in the remote secret store (matching the surviving Nexus database) and re-run deploy",
-                ));
+                return Ok(());
             }
             if std::time::Instant::now() >= deadline {
                 return Err(BastionError::failure(
                     "BST-6113",
                     format!(
-                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key matching the retained Nexus key fingerprint",
+                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key",
                         tc.target.name
                     ),
                 )
                 .with_hint(
-                    "check ExternalSecret ferrum-nexus-credentials status so ESO syncs the original NEXUS_SECRET_KEY, then re-run deploy",
+                    "check ExternalSecret ferrum-nexus-credentials status so ESO syncs a valid NEXUS_SECRET_KEY (>= 32 characters), then re-run deploy",
                 ));
             }
             std::thread::sleep(ESO_SYNC_POLL);
@@ -4779,9 +5035,10 @@ impl<'a> Executor<'a> {
             && (live_sec != "ferrum-nexus-credentials"
                 || (live_creds_exists && !live_creds_is_eso)
                 || (!live_creds_exists
-                    && (live_eso_info.is_none()
-                        || (matches!(live_eso_info, Some((_, false)))
-                            && self.helm_nexus_ever_deployed(tc)?))))
+                    && !matches!(
+                        (&live_eso_info, &desired_eso_ref),
+                        (Some((live_ref, true)), Some(desired)) if live_ref == desired
+                    )))
         {
             bound = true;
         }
@@ -4791,13 +5048,27 @@ impl<'a> Executor<'a> {
                 || prev.external_nexus_eso_ref.is_some())
         {
             // Permit unchanged ESO redeploy when `external_nexus_eso_ref` unambiguously matches
-            // the desired remote mapping; refuse handoff from Adopted/Managed
-            // (`external_nexus_eso_ref` is None), ambiguous legacy slash-bearing strings, or any
-            // change to the remote key mapping.
+            // the desired remote mapping. For a legacy slash-bearing string record on a live
+            // running target, also disambiguate via the live owned ExternalSecret's structured
+            // mapping when it equals `desired`, joins to the exact stored legacy string, and has
+            // synced (keeping post-destroy slash-bearing legacy strings fail-closed).
             let same_eso_ref = desired_eso_ref.as_ref().is_some_and(|desired| {
-                prev.external_nexus_eso_ref
-                    .as_ref()
-                    .is_some_and(|stored| stored.matches(desired))
+                prev.external_nexus_eso_ref.as_ref().is_some_and(|stored| {
+                    stored.matches(desired)
+                        || match stored {
+                            crate::state::StoredEsoKeyRef::Legacy(raw) => {
+                                matches!(
+                                    &live_eso_info,
+                                    Some((live_ref, ever_synced))
+                                        if live_ref == desired
+                                            && raw == &desired.legacy_joined()
+                                            && (*ever_synced
+                                                || (live_creds_exists && live_creds_is_eso))
+                                )
+                            }
+                            crate::state::StoredEsoKeyRef::Structured(_) => false,
+                        }
+                })
             });
             if !same_eso_ref {
                 bound = true;
@@ -4808,10 +5079,13 @@ impl<'a> Executor<'a> {
             && desired_eso_ref.as_ref() != Some(&live_eso_ref)
         {
             // Allow correcting a typo'd remoteKey on a never-synced failed first attempt ONLY
-            // when the target Secret does not exist, the ExternalSecret has never synced, and no
-            // `ferrum-nexus` Helm revision ever reached `deployed`/`superseded`.
-            let may_have_been_used =
-                live_creds_exists || ever_synced || self.helm_nexus_ever_deployed(tc)?;
+            // when no target Secret exists, the ExternalSecret has never synced, no
+            // `Deployment/ferrum-nexus` exists, and no `ferrum-nexus` Helm release exists.
+            let may_have_been_used = live_creds_exists
+                || ever_synced
+                || live_dep_secret.is_some()
+                || self.helm_nexus_release_exists(tc)?
+                || self.helm_nexus_ever_deployed(tc)?;
             if may_have_been_used {
                 return Err(BastionError::failure(
                     "BST-6113",
