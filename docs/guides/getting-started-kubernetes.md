@@ -328,22 +328,28 @@ contains no secret values. `render` refuses to overwrite a directory Bastion did
 Examples:
 
 - [`gitops/argocd`](../../gitops/argocd/): an `AppProject`, an `Application` for `ferrum-edge`,
-  and `ApplicationSet`s for the three releases and for the plain manifests. **Production is synced
-  manually**: the production Application has no `automated` block, and both ApplicationSets enable
-  automated sync only for environments that explicitly set `autoSync: true` (`prod` sets
+  and `ApplicationSet`s for the three application releases (`ferrum-edge`, `ferrum-foundry`,
+  `ferrum-nexus`) and for the plain manifests, plus a staging `Application`
+  (`ferrum-postgres-staging`) for staging's managed PostgreSQL release (`helm/charts/bastion-postgres`
+  with `values/ferrum-postgres.yaml`; `prod` uses referenced external PostgreSQL). **Production is
+  synced manually**: the production Application has no `automated` block, and both ApplicationSets
+  enable automated sync only for environments that explicitly set `autoSync: true` (`prod` sets
   `autoSync: false`, and newly added destinations stay manual by default). The manifests
-  ApplicationSet never
-  prunes, and both ApplicationSets set `spec.syncPolicy.preserveResourcesOnDeletion: true` so
-  removing an environment or deleting an ApplicationSet never cascade-deletes a live namespace,
-  PVCs, or Secrets. To tear down Argo-managed workloads deliberately, detach or delete the
-  ApplicationSet first (leaving resources intact), then remove the Argo-managed Kubernetes
-  resources explicitly and handle persistent PVCs and Secrets as a separate step (`ferrum-bastion
-  destroy` applies only to deployments installed and tracked directly by the CLI; Argo CD renders
-  Helm via `helm template` and creates no Helm release records).
+  ApplicationSet and `ferrum-postgres-staging` never prune, and both ApplicationSets set
+  `spec.syncPolicy.preserveResourcesOnDeletion: true` so removing an environment or deleting an
+  ApplicationSet never cascade-deletes a live namespace, PVCs, or Secrets. To tear down
+  Argo-managed workloads deliberately, detach or delete the ApplicationSet first (leaving resources
+  intact), then remove the Argo-managed Kubernetes resources explicitly and handle persistent PVCs
+  and Secrets as a separate step (`ferrum-bastion destroy` applies only to deployments installed and
+  tracked directly by the CLI; Argo CD renders Helm via `helm template` and creates no Helm release
+  records).
 - [`gitops/flux`](../../gitops/flux/): a `GitRepository` whose production ref is a release branch
-  (`release/prod`), so moving that ref is the rollout; `HelmRelease`s where Foundry and Nexus depend
-  on Edge and Nexus has no upgrade remediation; a `Kustomization` for the manifests with
-  `prune: false`.
+  (`release/prod`), so moving that ref is the rollout; `HelmRelease`s for `ferrum-edge`,
+  `ferrum-foundry` and `ferrum-nexus` (assuming referenced external databases for production; for an
+  environment using managed PostgreSQL, add a `HelmRelease` for `ferrum-postgres` pointing at
+  `helm/charts/bastion-postgres` and `values/ferrum-postgres.yaml` before Edge and Nexus, without
+  destructive remediation) where Foundry and Nexus depend on Edge and Nexus has no upgrade
+  remediation; a `Kustomization` for the manifests with `prune: false`.
 
 Before you use them:
 

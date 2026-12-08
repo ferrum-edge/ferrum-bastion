@@ -270,3 +270,63 @@ pub enum Command {
     #[command(subcommand)]
     Build(BuildCommand),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Round-48 Sol F1: every `bastion ...` invocation inside `tests/qualification/cloud/run.sh`
+    /// must parse cleanly against the real CLI argument definitions.
+    #[test]
+    fn cloud_qualification_script_cli_invocations_parse() {
+        let script = include_str!("../../tests/qualification/cloud/run.sh");
+        // Join line continuations so multi-line `bastion ... \` commands are checked in full.
+        let mut joined = Vec::new();
+        let mut current = String::new();
+        for raw in script.lines() {
+            let trimmed = raw.trim();
+            if let Some(prefix) = trimmed.strip_suffix('\\') {
+                current.push_str(prefix.trim_end());
+                current.push(' ');
+            } else {
+                current.push_str(trimmed);
+                joined.push(std::mem::take(&mut current));
+            }
+        }
+        let mut checked = 0usize;
+        for line in joined {
+            if line.starts_with('#') || line.starts_with("bastion()") {
+                continue;
+            }
+            let Some(pos) = line.find("bastion ") else {
+                continue;
+            };
+            // Ensure `bastion` is a standalone word (start of line or preceded by whitespace).
+            if pos > 0 && !line.as_bytes()[pos - 1].is_ascii_whitespace() {
+                continue;
+            }
+            let after = &line[pos + "bastion ".len()..];
+            let mut argv = vec!["ferrum-bastion".to_string()];
+            for tok in after.split_whitespace() {
+                if tok.starts_with('>') || tok.starts_with("2>") || tok == "||" || tok == "&&" {
+                    break;
+                }
+                let cleaned = tok
+                    .trim_matches('"')
+                    .replace("$ENV_NAME", "qual")
+                    .replace("$WORK", "/tmp/qual");
+                argv.push(cleaned);
+            }
+            assert!(argv.len() >= 2, "empty bastion invocation in line: {line}");
+            Cli::try_parse_from(&argv).unwrap_or_else(|err| {
+                panic!("cloud qualification CLI invocation failed to parse ({argv:?}): {err}")
+            });
+            checked += 1;
+        }
+        assert!(
+            checked >= 6,
+            "expected at least 6 bastion invocations in cloud/run.sh, found {checked}"
+        );
+    }
+}

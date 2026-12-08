@@ -164,13 +164,13 @@ teardown_env() {
     local __kind=$1 __ref=$2 __err=$3
     case "$__kind" in
       container)
-        printf '%s' "$__err" | grep -Fq "No such container: $__ref" \
-          || printf '%s' "$__err" | grep -Fq "No such object: $__ref"
+        printf '%s' "$__err" | grep -Fiq "no such container: $__ref" \
+          || printf '%s' "$__err" | grep -Fiq "no such object: $__ref"
         ;;
       network)
-        printf '%s' "$__err" | grep -Fq "network $__ref not found" \
-          || printf '%s' "$__err" | grep -Fq "No such network: $__ref" \
-          || printf '%s' "$__err" | grep -Fq "No such object: $__ref"
+        printf '%s' "$__err" | grep -Fiq "network $__ref not found" \
+          || printf '%s' "$__err" | grep -Fiq "no such network: $__ref" \
+          || printf '%s' "$__err" | grep -Fiq "no such object: $__ref"
         ;;
       *) return 1 ;;
     esac
@@ -214,11 +214,11 @@ teardown_env() {
     if [ -s "$wd_abs/05-evaluation/container.id" ]; then
       rec_cid="$(head -n1 "$wd_abs/05-evaluation/container.id")"
       inspect_rc=0
-      docker_inspect_or_absent c_meta container "$rec_cid" inspect -f '{{.Name}}|{{index .Config.Labels "com.ferrumedge.bastion.purpose"}}|{{index .Config.Labels "com.ferrumedge.bastion.stack"}}|{{index .Config.Labels "com.ferrumedge.bastion.environment"}}|{{index .Config.Labels "com.ferrumedge.bastion.ownership"}}' || inspect_rc=$?
+      docker_inspect_or_absent c_meta container "$rec_cid" container inspect -f '{{.Name}}|{{index .Config.Labels "com.ferrumedge.bastion.purpose"}}|{{index .Config.Labels "com.ferrumedge.bastion.stack"}}|{{index .Config.Labels "com.ferrumedge.bastion.environment"}}|{{index .Config.Labels "com.ferrumedge.bastion.ownership"}}' || inspect_rc=$?
       if [ "$inspect_rc" -eq 0 ] && [ "$c_meta" = "/${container}|migration-evaluation|${project}|evaluation|managed" ]; then
         ids="$rec_cid"
         inspect_rc=0
-        docker_inspect_or_absent attached_net_ids container "$rec_cid" inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{"\n"}}{{end}}' || inspect_rc=$?
+        docker_inspect_or_absent attached_net_ids container "$rec_cid" container inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{"\n"}}{{end}}' || inspect_rc=$?
       fi
     elif [ ! -f "$wd_abs/.ferrum-migration-onboarding" ] && [ ! -d "$wd_abs/05-evaluation" ]; then
       ids="$(docker ps -aq \

@@ -97,17 +97,17 @@ jobs:
           QUAL_RUN_LABEL="$label" tests/qualification/cloud/run.sh authorize
           {
             echo "label=$label"
-            # The first AWS session covers prepare (10), provision (ttl), probe (20) and deploy/verify
-            # (20), plus margin (1 hour is sufficient for teardown-only runs); teardown gets a fresh
-            # one-hour session of its own. Job timeout sums every step (setup 45 + prepare 10 +
-            # provision ttl + probe 20 + deploy 20 + teardown creds 5 + teardown 45 + record 5 +
-            # upload 5 = ttl + 155) plus 15 minutes of runner overhead.
+            # The first AWS session covers prepare (10), upload-prepare (5), provision (ttl), probe
+            # (20) and deploy/verify (20), plus margin (1 hour is sufficient for teardown-only runs);
+            # teardown gets a fresh one-hour session of its own. Job timeout sums every step (setup
+            # 45 + prepare 10 + upload-prepare 5 + provision ttl + probe 20 + deploy 20 + teardown
+            # creds 5 + teardown 45 + record 5 + upload 5 = ttl + 160) plus 15 minutes overhead.
             if [ "$QUAL_MODE" = teardown ]; then
               echo "session_seconds=3600"
             else
               echo "session_seconds=$(( (QUAL_TTL_MINUTES + 65) * 60 ))"
             fi
-            echo "job_timeout=$(( QUAL_TTL_MINUTES + 170 ))"
+            echo "job_timeout=$(( QUAL_TTL_MINUTES + 175 ))"
           } >>"$GITHUB_OUTPUT"
 
   qualify:
@@ -122,6 +122,7 @@ jobs:
       contents: read
       id-token: write
     env:
+      QUAL_MODE: ${{ inputs.mode }}
       QUAL_PROVIDER: ${{ inputs.provider }}
       QUAL_REGION: ${{ inputs.region }}
       QUAL_TTL_MINUTES: ${{ inputs.ttl_minutes }}
@@ -186,6 +187,13 @@ jobs:
           QUAL_STATE_CONTAINER: ${{ vars.BASTION_QUAL_AZURE_STATE_CONTAINER }}
           QUAL_PROJECT_ID: ${{ vars.BASTION_QUAL_GCP_PROJECT_ID }}
         run: tests/qualification/cloud/run.sh prepare
+      - name: Upload prepared backend locator (before provision)
+        if: inputs.mode == 'qualify'
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-qualification-${{ needs.authorize.outputs.label }}-prepare
+          path: tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/prepare.json
 
       - name: Provision infrastructure
         if: inputs.mode == 'qualify'

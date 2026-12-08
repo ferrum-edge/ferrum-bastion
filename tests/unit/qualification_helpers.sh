@@ -69,6 +69,19 @@ expect "state-addresses: managed resources, child modules included" \
 echo '{"format_version": "1.0"}' >"$tmpdir/empty-state.json"
 expect "state-addresses: empty state" "" "$("$run" state-addresses "$tmpdir/empty-state.json")"
 
+# Round-48 Sol F2: `state-status` must distinguish an absent remote state object from a present
+# empty state or a non-empty state.
+: >"$tmpdir/pull-absent.json"
+expect "state-status: absent state pull" "absent" \
+  "$("$run" state-status "$tmpdir/pull-absent.json" "$tmpdir/empty-state.json")"
+cat >"$tmpdir/pull-empty.json" <<'JSON'
+{"version": 4, "terraform_version": "1.13.11", "serial": 2, "lineage": "0a507e81-37f7-3b32-1d6e-7655c8c5d9d0", "resources": []}
+JSON
+expect "state-status: present empty state" "empty" \
+  "$("$run" state-status "$tmpdir/pull-empty.json" "$tmpdir/empty-state.json")"
+expect "state-status: present non-empty state" "non-empty" \
+  "$("$run" state-status "$tmpdir/pull-empty.json" "$tmpdir/state.json")"
+
 # Round-47 Sol F3: `provision` must refuse a saved stack prepared for a different authorized
 # region/provider/TTL/label or edited after `prepare`, before invoking ferrum-bastion.
 stub_bastion="$tmpdir/stub-bastion"
@@ -107,6 +120,22 @@ elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
 else
   echo "ok: provision: rejects region mismatch against prepare.json before calling bastion"
 fi
+# Round-48 Sol F3: an active `.qual.lock` must serialize overlapping operations on the same $WORK.
+mkdir -p "$work_dir/.qual.lock"
+echo "99999" >"$work_dir/.qual.lock/pid"
+if QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+   QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+   QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
+   "$run" provision >"$out_err" 2>&1; then
+  echo "FAIL: provision must fail when $work_dir/.qual.lock is held" >&2
+  fail=1
+elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
+  echo "FAIL: provision invoked bastion despite active .qual.lock" >&2
+  fail=1
+else
+  echo "ok: provision: refuses overlapping operation when .qual.lock is held"
+fi
+rm -rf "$work_dir/.qual.lock"
 # Also refuse when stack file was modified after prepare.json was written.
 printf '# tampered\n' >>"$work_dir/ferrum-stack.yaml"
 if QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \

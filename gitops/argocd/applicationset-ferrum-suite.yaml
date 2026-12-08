@@ -150,3 +150,37 @@ spec:
           prune: false
           selfHeal: true
     {{- end }}
+---
+# Managed PostgreSQL for staging (matching examples/kubernetes-api-management where staging uses
+# managed PostgreSQL and production uses referenced external PostgreSQL). Omit this Application
+# when staging uses referenced databases, or add a matching Application per environment that
+# renders `helm/charts/bastion-postgres` and `values/ferrum-postgres.yaml`. Never prune automatically
+# so the database StatefulSet and PVC cannot be deleted by accident.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ferrum-postgres-staging
+  namespace: argocd
+  labels:
+    bastion.ferrumedge.com/stack: acme
+    bastion.ferrumedge.com/environment: staging
+spec:
+  project: ferrum
+  source:
+    repoURL: https://git.example.com/platform/ferrum-deploy.git
+    targetRevision: main
+    path: rendered/acme/staging/kubernetes/helm/charts/bastion-postgres
+    helm:
+      releaseName: ferrum-postgres
+      valueFiles:
+        - '../../../values/ferrum-postgres.yaml'
+  destination:
+    server: "https://staging.k8s.example.com"
+    namespace: ferrum
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=false
+      - ServerSideApply=true
