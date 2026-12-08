@@ -20,6 +20,9 @@
 #   QUAL_WORK            work directory (default tests/qualification/cloud/.work/<label>)
 #   QUAL_BASTION         ferrum-bastion binary (default: on PATH)
 #   QUAL_EXPECTED_PREPARE_JSON  path to original run's prepare.json (required for recovery teardown)
+#   QUAL_TEARDOWN_LOCK_WAIT     seconds teardown waits on an active/orphaned lock (default: 90)
+#   QUAL_TEARDOWN_TERM_GRACE    seconds after first SIGINT before escalating to SIGTERM on an
+#                               orphaned worker (default: 70, covering Bastion's 60s interrupt grace)
 #   aws:   QUAL_STATE_BUCKET, QUAL_STATE_REGION
 #   azure: QUAL_STATE_RESOURCE_GROUP, QUAL_STATE_ACCOUNT, QUAL_STATE_CONTAINER (ARM_* for OIDC)
 #   gcp:   QUAL_STATE_BUCKET, QUAL_PROJECT_ID (ADC / GOOGLE_OAUTH_ACCESS_TOKEN or gcloud auth)
@@ -55,6 +58,12 @@ check_inputs() {
   [[ "$REGION" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || die "QUAL_REGION is not a region name"
   case "$TTL" in 30|60|90|120) ;; *) die "QUAL_TTL_MINUTES must be 30, 60, 90 or 120" ;; esac
   [[ "$LABEL" =~ ^[a-z][a-z0-9-]{2,19}$ ]] || die "QUAL_RUN_LABEL must match ^[a-z][a-z0-9-]{2,19}$"
+  if [ -n "${QUAL_TEARDOWN_LOCK_WAIT:-}" ] && ! [[ "$QUAL_TEARDOWN_LOCK_WAIT" =~ ^[0-9]+$ ]]; then
+    die "QUAL_TEARDOWN_LOCK_WAIT must be a non-negative integer"
+  fi
+  if [ -n "${QUAL_TEARDOWN_TERM_GRACE:-}" ] && ! [[ "$QUAL_TEARDOWN_TERM_GRACE" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    die "QUAL_TEARDOWN_TERM_GRACE must be a non-negative number"
+  fi
 }
 
 # step NAME CMD...: run a command, record its exit code and wall clock in steps.tsv.
@@ -181,7 +190,9 @@ def pid_dead(p):
 start = time.monotonic()
 deadline = start + wait_secs
 raw_grace = os.environ.get("QUAL_TEARDOWN_TERM_GRACE", "").strip()
-term_grace = float(raw_grace) if raw_grace else (max(5.0, wait_secs * 0.5) if wait_secs >= 10 else None)
+# Default 70s = Bastion's 60s INTERRUPT_GRACE (cli/src/runner.rs) + 10s shutdown margin so a
+# second signal never cuts short OpenTofu's state-persistence window after the first SIGINT.
+term_grace = float(raw_grace) if raw_grace else 70.0
 sent_int = False
 first_int_at = None
 sent_term = False
@@ -230,6 +241,8 @@ while True:
             )
         time.sleep(0.2)
 
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 proc = subprocess.Popen([prog, subcmd], pass_fds=(fd,), start_new_session=True)
 os.ftruncate(fd, 0)
 os.lseek(fd, 0, os.SEEK_SET)
@@ -310,8 +323,8 @@ PY
 # Follows OpenTofu's backend-native credential precedence:
 #   - s3: AWS_* / shared credentials / STS via aws CLI
 #   - gcs: GOOGLE_OAUTH_ACCESS_TOKEN -> GOOGLE_BACKEND_CREDENTIALS -> GOOGLE_CREDENTIALS -> ADC ->
-#          gcloud storage (honoring GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT and optional
-#          GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT_DELEGATES)
+#          gcloud storage (honoring backend config / GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT /
+#          GOOGLE_IMPERSONATE_SERVICE_ACCOUNT, and HCL impersonate_service_account_delegates)
 #   - azurerm: ARM_OIDC_TOKEN -> ARM_OIDC_TOKEN_FILE_PATH -> AZURE_FEDERATED_TOKEN_FILE ->
 #              ARM_OIDC_TOKEN_FILE -> GitHub OIDC -> az CLI
 # Prints `present` or `absent`; exits non-zero on transport/auth/config errors.
@@ -351,12 +364,17 @@ if btype == "gcs":
     if not (bucket and prefix):
         sys.exit("[cloud-qualification] FAIL: incomplete GCS backend locator in prepare.json")
     obj_name = f"{prefix}/default.tfstate"
-    impersonate_sa = os.environ.get("GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT", "").strip()
-    impersonate_delegates = [
-        d.strip()
-        for d in os.environ.get("GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT_DELEGATES", "").split(",")
-        if d.strip()
-    ]
+    impersonate_sa = (
+        str(cfg.get("impersonate_service_account") or "").strip()
+        or os.environ.get("GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT", "").strip()
+        or os.environ.get("GOOGLE_IMPERSONATE_SERVICE_ACCOUNT", "").strip()
+    )
+    raw_delegates = cfg.get("impersonate_service_account_delegates") or []
+    impersonate_delegates = (
+        [str(d).strip() for d in raw_delegates if str(d).strip()]
+        if isinstance(raw_delegates, list)
+        else []
+    )
 
     def gcs_impersonate_token(base_tok):
         payload = {"scope": ["https://www.googleapis.com/auth/devstorage.read_only"]}
@@ -421,7 +439,7 @@ if btype == "gcs":
         if impersonate_sa and impersonate_delegates:
             sys.exit(
                 f"[cloud-qualification] FAIL: GCS lookup with {label} requires ADC token exchange "
-                f"when GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT_DELEGATES is set"
+                f"when impersonate_service_account_delegates is configured"
             )
         obj_uri = f"gs://{bucket}/{obj_name}"
         argv = ["gcloud", "storage", "objects", "describe", obj_uri, "--format=value(name)"]

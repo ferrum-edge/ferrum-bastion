@@ -258,6 +258,13 @@ else
   bad "Argo CD destinations (see $OUT/gitops-destinations.log)"
   sed 's/^/      /' "$OUT/gitops-destinations.log" | head -20
 fi
+# Nexus SQLite PVC must carry both helm keep and Argo CD Prune=false so automated pruning cannot delete data.
+if grep -q 'helm.sh/resource-policy: keep' "$OUT/rendered/local-ferrum-nexus.yaml" \
+    && grep -q 'argocd.argoproj.io/sync-options: Prune=false' "$OUT/rendered/local-ferrum-nexus.yaml"; then
+  ok "ferrum-nexus SQLite PVC carries helm keep and Argo CD Prune=false annotations"
+else
+  bad "ferrum-nexus SQLite PVC missing helm keep or argocd.argoproj.io/sync-options: Prune=false"
+fi
 
 echo
 echo "static: $CHECKS checks, $FAILURES failed (outputs in $OUT)"

@@ -83,6 +83,57 @@
     quiet: true
   loop: "{{ ferrum_host_configured_data_dirs | dict2items }}"
 
+- name: Refuse custom ferrum_edge_state_dir for binary Ferrum Edge installs
+  ansible.builtin.assert:
+    that:
+      - ferrum_host_configured_data_dirs['edge'] == '/var/lib/ferrum'
+    fail_msg: >-
+      ferrum_edge_install_method=binary uses the canonical systemd unit hardcoded to
+      /var/lib/ferrum; custom ferrum_edge_state_dir='{{ ferrum_host_configured_data_dirs['edge'] }}'
+      is unsupported for binary installs (use /var/lib/ferrum or ferrum_edge_install_method=container).
+    quiet: true
+  when:
+    - "'edge' in ferrum_host_configured_data_dirs"
+    - (ferrum_edge_install_method | default('binary')) == 'binary'
+
+- name: Resolve configured per-product data directories on the host
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve: "{{ ferrum_host_configured_data_dirs }}"
+  when: (ferrum_host_configured_data_dirs | length) > 0
+
+- name: Require resolved product data directories to be valid non-symlink paths
+  ansible.builtin.assert:
+    that:
+      - not (item.value.islink | bool)
+      - item.value.realpath is match('^/')
+      - item.value.realpath != '/'
+      - >-
+        (item.key != 'edge')
+        or ((ferrum_edge_install_method | default('binary')) != 'binary')
+        or (item.value.realpath == '/var/lib/ferrum')
+    fail_msg: >-
+      Resolved {{ item.key }} data directory '{{ item.value.configured }}' -> '{{ item.value.realpath }}'
+      (islink={{ item.value.islink }}) is invalid or redirects binary Edge away from /var/lib/ferrum.
+    quiet: true
+  loop: "{{ (ferrum_host_resolved_paths | default({})) | dict2items }}"
+  when: (ferrum_host_configured_data_dirs | length) > 0
+
+- name: Build host-resolved data directory maps for this deployment
+  ansible.builtin.set_fact:
+    ferrum_host_configured_real_data_dirs: >-
+      {%- set out = {} -%}
+      {%- for k, v in (ferrum_host_resolved_paths | default({})).items() -%}
+      {%- set _ = out.update({k: v.realpath}) -%}
+      {%- endfor -%}
+      {{ out }}
+    ferrum_host_configured_data_dir_bindings: >-
+      {%- set out = {} -%}
+      {%- for k, v in (ferrum_host_resolved_paths | default({})).items() -%}
+      {%- set _ = out.update({k: {'configured': v.configured, 'realpath': v.realpath, 'dev': v.dev, 'ino': v.ino}}) -%}
+      {%- endfor -%}
+      {{ out }}
+
 - name: Collect previously recorded data directories on an already managed host
   ansible.builtin.set_fact:
     ferrum_host_has_recorded_data_dirs_existing: >-
@@ -97,6 +148,9 @@
       {%- endfor -%}
       {%- endif -%}
       {{ out }}
+    ferrum_host_recorded_data_dir_bindings_existing: >-
+      {%- set raw = (ferrum_host_record_existing.content | b64decode | from_json).dataDirBindings | default({}) -%}
+      {{ raw if (raw is mapping) else {} }}
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
@@ -108,19 +162,32 @@
     - not (ferrum_host_adopt | bool)
     - not (ferrum_host_has_recorded_data_dirs_existing | default(false) | bool)
 
-- name: Identify newly configured data directories not yet recorded in bastion.json
+- name: Identify newly configured or replaced data directories not yet owned in bastion.json
   ansible.builtin.set_fact:
     ferrum_host_unrecorded_new_data_dirs: >-
-      {%- set known = (ferrum_host_recorded_data_dirs_existing | default({})).values() | list -%}
+      {%- set out = [] -%}
+      {%- set existing_dirs = ferrum_host_recorded_data_dirs_existing | default({}) -%}
+      {%- set existing_bindings = ferrum_host_recorded_data_dir_bindings_existing | default({}) -%}
+      {%- set legacy_known = [] -%}
       {%- if not (ferrum_host_has_recorded_data_dirs_existing | default(false) | bool) -%}
       {%- if (ferrum_host_legacy_edge_unit_dir | default('') | length) > 0 -%}
-      {%- set _ = known.append(ferrum_host_legacy_edge_unit_dir) -%}
+      {%- set _ = legacy_known.append(ferrum_host_legacy_edge_unit_dir) -%}
       {%- endif -%}
       {%- if (ferrum_host_legacy_nexus_unit_dir | default('') | length) > 0 -%}
-      {%- set _ = known.append(ferrum_host_legacy_nexus_unit_dir) -%}
+      {%- set _ = legacy_known.append(ferrum_host_legacy_nexus_unit_dir) -%}
       {%- endif -%}
       {%- endif -%}
-      {{ ferrum_host_configured_data_dirs.values() | reject('in', known) | unique | list }}
+      {%- for k, b in (ferrum_host_configured_data_dir_bindings | default({})).items() -%}
+      {%- set prev_b = existing_bindings.get(k, {}) -%}
+      {%- set prev_real = prev_b.get('realpath', existing_dirs.get(k, '')) -%}
+      {%- set same_real = (prev_real == b.realpath) or (b.realpath in legacy_known) -%}
+      {%- set dev_match = (prev_b.get('dev') is none) or (b.dev is none)
+                          or (prev_b.get('dev') == b.dev and prev_b.get('ino') == b.ino) -%}
+      {%- if (not same_real) or (not dev_match) -%}
+      {%- set _ = out.append(b.realpath) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out | unique | list }}
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
@@ -242,7 +309,11 @@
     ferrum_host_effective_data_dirs: >-
       {{ (ferrum_host_recorded_data_dirs_existing
           if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {})
-         | combine(ferrum_host_configured_data_dirs | default({})) }}
+         | combine(ferrum_host_configured_real_data_dirs | default({})) }}
+    ferrum_host_effective_data_dir_bindings: >-
+      {{ (ferrum_host_recorded_data_dir_bindings_existing
+          if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {})
+         | combine(ferrum_host_configured_data_dir_bindings | default({})) }}
 
 - name: Write the ownership record
   ansible.builtin.template:

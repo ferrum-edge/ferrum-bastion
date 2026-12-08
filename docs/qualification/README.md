@@ -101,7 +101,7 @@ request or schedule. The only way to start one is the manually dispatched
    `ARM_OIDC_TOKEN`/`ARM_OIDC_TOKEN_FILE_PATH`/`AZURE_FEDERATED_TOKEN_FILE`/GitHub OIDC or
    `az storage blob exists`, or GCS lookup following OpenTofu's `GOOGLE_OAUTH_ACCESS_TOKEN` ->
    `GOOGLE_BACKEND_CREDENTIALS` -> `GOOGLE_CREDENTIALS` -> ADC -> `gcloud` precedence, honoring
-   `GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT`) to confirm the
+   `GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT` / `GOOGLE_IMPERSONATE_SERVICE_ACCOUNT`) to confirm the
    remote state object exists before invoking OpenTofu (failing closed as **unverified** if the
    state object is absent, so a misconfigured backend cannot initialize a fresh empty state and
    falsely report clean), then runs `ferrum-bastion destroy --env qual --confirm qual --delete-data`,

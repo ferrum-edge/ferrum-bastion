@@ -1,0 +1,38 @@
+# Persist verified legacy dataDirs and dataDirBindings into an older bastion.json BEFORE
+# playbooks/remove.yml deletes systemd units, so an interruption after unit removal still leaves
+# full path provenance in bastion.json for retry.
+- name: Persist verified legacy data-directory bindings in bastion.json before removing units
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, sys
+        rec_path = sys.argv[1]
+        bindings = json.loads(sys.argv[2])
+        if not os.path.isfile(rec_path):
+            print("UNCHANGED")
+            sys.exit(0)
+        with open(rec_path, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        data_dirs = {k: v["realpath"] for k, v in bindings.items() if isinstance(v, dict) and v.get("realpath")}
+        if rec.get("dataDirs") == data_dirs and rec.get("dataDirBindings") == bindings:
+            print("UNCHANGED")
+            sys.exit(0)
+        rec["dataDirs"] = data_dirs
+        rec["dataDirBindings"] = bindings
+        tmp_path = rec_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, rec_path)
+        print("CHANGED")
+      - "{{ ferrum_host_config_dir }}/bastion.json"
+      - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
+  register: ferrum_host_persist_legacy_result
+  changed_when: ferrum_host_persist_legacy_result.stdout | trim == 'CHANGED'
+  when:
+    - not ansible_check_mode
+    - ferrum_host_remove_record_stat.stat.exists | default(false)
+    - not (ferrum_host_remove_has_data_dirs | default(true) | bool)

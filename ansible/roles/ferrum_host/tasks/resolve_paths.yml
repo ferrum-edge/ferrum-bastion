@@ -1,0 +1,44 @@
+# Resolve a dict of {key: path} on the target host (read-only, runs in check mode too).
+# Sets fact ferrum_host_resolved_paths: {key: {configured, realpath, exists, isdir, islink, dev, ino}}.
+- name: Resolve data directory paths and filesystem identities on the host
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, stat, sys
+        paths = json.loads(sys.argv[1])
+        out = {}
+        for k, raw in paths.items():
+            if not isinstance(raw, str) or not raw:
+                continue
+            norm_cfg = os.path.normpath(raw)
+            islink = os.path.islink(norm_cfg)
+            real = os.path.realpath(norm_cfg)
+            exists = os.path.exists(real)
+            isdir = False
+            dev = None
+            ino = None
+            if exists:
+                st = os.lstat(real)
+                isdir = stat.S_ISDIR(st.st_mode)
+                dev = int(st.st_dev)
+                ino = int(st.st_ino)
+            out[k] = {
+                "configured": norm_cfg,
+                "realpath": real,
+                "exists": exists,
+                "isdir": isdir,
+                "islink": islink,
+                "dev": dev,
+                "ino": ino,
+            }
+        print(json.dumps(out, sort_keys=True))
+      - "{{ ferrum_host_paths_to_resolve | to_json }}"
+  register: ferrum_host_resolve_paths_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Parse resolved data directory paths
+  ansible.builtin.set_fact:
+    ferrum_host_resolved_paths: "{{ ferrum_host_resolve_paths_cmd.stdout | from_json }}"

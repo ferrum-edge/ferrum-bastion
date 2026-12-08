@@ -7,8 +7,11 @@ metadata:
   labels:
     {{- include "ferrum-nexus.labels" (dict "root" .) | nindent 4 }}
   annotations:
-    # `helm uninstall` keeps the portal database; delete the PVC explicitly to drop it.
+    # `helm uninstall` and Argo CD sync pruning keep the portal database; delete the PVC explicitly
+    # to drop it. Existing Argo CD Applications must sync this annotation before switching Nexus
+    # off SQLite so automated pruning cannot delete the SQLite claim.
     helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false
     {{- with .Values.persistence.annotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

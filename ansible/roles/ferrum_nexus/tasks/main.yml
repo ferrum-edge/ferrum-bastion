@@ -77,6 +77,14 @@
     group: "{{ ferrum_nexus_gid_runtime }}"
     mode: "0750"
 
+- name: Record resolved Nexus data directory identity in bastion.json
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_data_dir_binding.yml
+  vars:
+    ferrum_host_binding_product: nexus
+    ferrum_host_binding_configured_dir: "{{ ferrum_nexus_data_dir }}"
+
 - name: Look up the pinned image
   ansible.builtin.command:
     argv: ["{{ ferrum_nexus_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_nexus_image }}"]

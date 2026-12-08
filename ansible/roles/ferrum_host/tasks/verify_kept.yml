@@ -1,13 +1,19 @@
 # remove.yml on a host WITHOUT an ownership record (included from verify_remove.yml). The only
 # thing of this stack such a host can hold is data an earlier removal kept and marked. Removal
 # goes on only when every existing data directory carries a kept-data marker of this stack and
-# environment (managedBy ferrum-bastion), and nothing else of a Ferrum installation is on the host
+# environment (managedBy ferrum-bastion) matching its host-resolved realpath and filesystem
+# identity (dev, ino when recorded), and nothing else of a Ferrum installation is on the host
 # (existing_scan.yml, the check site.yml makes before it records a host); anything else is refused
-# before any change. Then only those directories may be deleted, with bastion_remove_data=true;
-# without it, or on a host with nothing at all (a removal that already finished there), there is
-# nothing to do.
+# before any change.
 - name: Scan for an existing Ferrum installation and kept data
   ansible.builtin.include_tasks: existing_scan.yml
+
+- name: Resolve candidate data directories on a host without an ownership record
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve:
+      edge: "{{ ferrum_host_edge_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
+      nexus: "{{ ferrum_host_nexus_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
 
 - name: Look for the data directories
   ansible.builtin.stat:
@@ -46,8 +52,38 @@
 - name: Allow the removal of data this stack's removal kept
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: "{{ (bastion_remove_data | default(false) | bool) and ferrum_host_remove_data_present | length > 0 }}"
-    ferrum_host_removable_data_dirs: "{{ ferrum_host_remove_data_present }}"
-    ferrum_host_kept_marker_dirs: "{{ ferrum_host_remove_data_present }}"
+    ferrum_host_verified_data_dir_bindings: >-
+      {%- set out = {} -%}
+      {%- for p in ['edge', 'nexus'] -%}
+      {%- set cur = ferrum_host_resolved_paths[p] -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) -%}
+      {%- set _ = out.update({p: {
+            'configured': cur.configured,
+            'realpath': cur.realpath,
+            'dev': cur.dev,
+            'ino': cur.ino,
+          }}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    ferrum_host_removable_data_dirs: >-
+      {%- set dirs = [] -%}
+      {%- for p in ['edge', 'nexus'] -%}
+      {%- set cur = ferrum_host_resolved_paths[p] -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) -%}
+      {%- set _ = dirs.append(cur.realpath) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ dirs | unique | list }}
+    ferrum_host_kept_marker_dirs: >-
+      {%- set dirs = [] -%}
+      {%- for p in ['edge', 'nexus'] -%}
+      {%- set cur = ferrum_host_resolved_paths[p] -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) -%}
+      {%- set _ = dirs.append(cur.realpath) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ dirs | unique | list }}
 
 - name: Report a host with nothing to remove
   ansible.builtin.debug:

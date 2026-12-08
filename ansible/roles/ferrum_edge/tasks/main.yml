@@ -4,6 +4,7 @@
       - ferrum_edge_arch != 'unsupported'
       - ferrum_edge_namespace | length > 0
       - ferrum_edge_install_method != 'binary' or ferrum_edge_expected_sha256 is match('^[0-9a-f]{64}$')
+      - ferrum_edge_install_method != 'binary' or (ferrum_edge_state_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '')) == '/var/lib/ferrum'
       - ferrum_edge_install_method != 'container' or ferrum_edge_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
       - ferrum_edge_mode != 'dp' or ferrum_edge_cp_grpc_urls | length > 0
       - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
@@ -71,6 +72,14 @@
     owner: "{{ ferrum_edge_user }}"
     group: "{{ ferrum_edge_group }}"
     mode: "0750"
+
+- name: Record resolved Edge state directory identity in bastion.json
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_data_dir_binding.yml
+  vars:
+    ferrum_host_binding_product: edge
+    ferrum_host_binding_configured_dir: "{{ ferrum_edge_state_dir }}"
 
 - name: Install from the release binary
   ansible.builtin.include_tasks: binary.yml

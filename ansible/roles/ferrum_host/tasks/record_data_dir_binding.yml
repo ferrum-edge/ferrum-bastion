@@ -1,0 +1,58 @@
+# Record host-resolved realpath and filesystem identity (dev, ino) of a product data directory
+# into bastion.json right after the product role creates/ensures it. Idempotent (changed=0 when
+# already matching). Inputs: ferrum_host_binding_product ('edge'|'nexus'),
+# ferrum_host_binding_configured_dir.
+- name: Record host-resolved data directory binding in bastion.json
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, stat, sys
+        rec_path, product, configured = sys.argv[1], sys.argv[2], sys.argv[3]
+        if not os.path.isfile(rec_path):
+            print("UNCHANGED")
+            sys.exit(0)
+        norm_cfg = os.path.normpath(configured)
+        if os.path.islink(norm_cfg):
+            sys.exit(f"Refusing symlink as {product} data directory: {norm_cfg}")
+        real = os.path.realpath(norm_cfg)
+        if real == "/" or not os.path.isabs(real):
+            sys.exit(f"Invalid resolved {product} data directory: {real}")
+        st = os.lstat(real)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.exit(f"Resolved {product} data path is not a directory: {real}")
+        with open(rec_path, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        data_dirs = rec.get("dataDirs")
+        if not isinstance(data_dirs, dict):
+            data_dirs = {}
+        bindings = rec.get("dataDirBindings")
+        if not isinstance(bindings, dict):
+            bindings = {}
+        new_binding = {
+            "configured": norm_cfg,
+            "realpath": real,
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+        }
+        if data_dirs.get(product) == real and bindings.get(product) == new_binding:
+            print("UNCHANGED")
+            sys.exit(0)
+        data_dirs[product] = real
+        bindings[product] = new_binding
+        rec["dataDirs"] = data_dirs
+        rec["dataDirBindings"] = bindings
+        tmp_path = rec_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, rec_path)
+        print("CHANGED")
+      - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+      - "{{ ferrum_host_binding_product }}"
+      - "{{ ferrum_host_binding_configured_dir }}"
+  register: ferrum_host_record_binding_result
+  changed_when: ferrum_host_record_binding_result.stdout | trim == 'CHANGED'
+  when: not ansible_check_mode

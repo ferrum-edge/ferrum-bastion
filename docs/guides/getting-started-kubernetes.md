@@ -388,6 +388,12 @@ Before you use them:
      `spec.values.secretKeySecret` in `gitops/flux/helmreleases.yaml`). ESO continues refreshing the
      other keys in `ferrum-nexus-credentials` while Nexus always reads `NEXUS_SECRET_KEY` from the
      immutable pin.
+- **Argo CD SQLite PVC retention**: the `ferrum-nexus` chart annotates its SQLite
+  `PersistentVolumeClaim` with both `helm.sh/resource-policy: keep` and
+  `argocd.argoproj.io/sync-options: Prune=false` so automated Argo CD sync pruning cannot delete
+  the claim if Nexus switches from SQLite to PostgreSQL. If an existing Argo CD-managed cluster
+  created the SQLite PVC before this chart revision, sync the updated chart first (so the live PVC
+  receives `argocd.argoproj.io/sync-options: Prune=false`) before switching storage backends.
 - Gateway resources (proxies, consumers, upstreams, plugin configs) belong to GitForgeOps or to
   you, never to Argo CD, Flux or Bastion (ADR-0005).
 - No Argo CD or Flux sync has been exercised by a test in this repository.

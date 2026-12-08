@@ -1,0 +1,56 @@
+# Re-verify a product data directory's host-resolved realpath and filesystem identity (dev, ino)
+# immediately before removing it. Refuses symlink redirects or same-path replacements.
+# Inputs: ferrum_host_remove_product ('edge'|'nexus'), ferrum_host_remove_configured_dir.
+- name: Verify and remove owned product data directory
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, shutil, stat, sys
+        product, configured = sys.argv[1], sys.argv[2]
+        bindings = json.loads(sys.argv[3])
+        removable = set(json.loads(sys.argv[4]))
+        binding = bindings.get(product)
+        if not isinstance(binding, dict) or not binding.get("realpath"):
+            print("SKIP")
+            sys.exit(0)
+        expected_real = binding["realpath"]
+        if expected_real not in removable:
+            print("SKIP")
+            sys.exit(0)
+        norm_cfg = os.path.normpath(configured)
+        if os.path.islink(norm_cfg) or os.path.islink(expected_real):
+            sys.exit(f"Refusing to remove symlinked {product} data directory: {norm_cfg}")
+        actual_real = os.path.realpath(norm_cfg)
+        if actual_real != expected_real:
+            sys.exit(
+                f"Refusing to remove {product} data directory: {norm_cfg} now resolves to "
+                f"{actual_real}, expected {expected_real}"
+            )
+        if not os.path.exists(expected_real):
+            print("UNCHANGED")
+            sys.exit(0)
+        st = os.lstat(expected_real)
+        if not stat.S_ISDIR(st.st_mode):
+            sys.exit(f"Refusing to remove non-directory {product} data path: {expected_real}")
+        exp_dev = binding.get("dev")
+        exp_ino = binding.get("ino")
+        if exp_dev is not None and exp_ino is not None:
+            if int(st.st_dev) != int(exp_dev) or int(st.st_ino) != int(exp_ino):
+                sys.exit(
+                    f"Refusing to remove {product} data directory {expected_real}: filesystem "
+                    f"identity changed (got dev={st.st_dev} ino={st.st_ino}, expected "
+                    f"dev={exp_dev} ino={exp_ino})"
+                )
+        shutil.rmtree(expected_real)
+        print("CHANGED")
+      - "{{ ferrum_host_remove_product }}"
+      - "{{ ferrum_host_remove_configured_dir }}"
+      - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
+      - "{{ ferrum_host_removable_data_dirs | default([]) | to_json }}"
+  register: ferrum_host_remove_dir_result
+  changed_when: ferrum_host_remove_dir_result.stdout | trim == 'CHANGED'
+  when:
+    - not ansible_check_mode
+    - bastion_remove_data | default(false) | bool

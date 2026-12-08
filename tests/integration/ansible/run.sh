@@ -228,8 +228,9 @@ marker_in() { # marker_in <dir> <stack> <environment> [managedBy] [target]
   fi
 }
 record_file() { # record_file <stack> [target]: the ownership record site.yml writes
-  local dirs
-  dirs=$(printf '{"edge": "%s/var-lib-ferrum", "nexus": "%s/var-lib-ferrum-nexus"}' "$fx" "$fx")
+  local fx_real dirs
+  fx_real=$(cd "$fx" && pwd -P)
+  dirs=$(printf '{"edge": "%s/var-lib-ferrum", "nexus": "%s/var-lib-ferrum-nexus"}' "$fx_real" "$fx_real")
   if [[ -n "${2:-}" ]]; then
     printf '{"dataDirs": %s, "environment": "ansible", "ownership": "managed", "stack": "%s", "target": "%s"}\n' "$dirs" "$1" "$2" >"$fx/etc-ferrum/bastion.json"
   else
@@ -245,6 +246,38 @@ mkdir -p "$fx/shared-data"
 remove_check recorded-changed-edge-dir refuse-data-dir -e bastion_remove_data=true -e "ferrum_edge_state_dir=$fx/shared-data"
 remove_check recorded-changed-edge-dir-keep refuse-data-dir -e bastion_remove_data=false -e "ferrum_edge_state_dir=$fx/shared-data"
 remove_check recorded-changed-nexus-dir refuse-data-dir -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx/shared-data"
+# Round-53 Sol F1: redirected parent symlink and same-path inode replacement must both be refused.
+mkdir -p "$fx/tree-a/nexus" "$fx/tree-b/nexus"
+ln -sfn "$fx/tree-a" "$fx/current"
+python3 - "$fx" <<'PY'
+import json, os, sys
+fx = sys.argv[1]
+fx_real = os.path.realpath(fx)
+edge_real = os.path.realpath(os.path.join(fx, "var-lib-ferrum"))
+nexus_real = os.path.realpath(os.path.join(fx, "current", "nexus"))
+es = os.lstat(edge_real)
+ns = os.lstat(nexus_real)
+rec = {
+    "environment": "ansible",
+    "ownership": "managed",
+    "stack": "it",
+    "dataDirs": {"edge": edge_real, "nexus": nexus_real},
+    "dataDirBindings": {
+        "edge": {"configured": os.path.join(fx, "var-lib-ferrum"), "realpath": edge_real, "dev": es.st_dev, "ino": es.st_ino},
+        "nexus": {"configured": os.path.join(fx, "current", "nexus"), "realpath": nexus_real, "dev": ns.st_dev, "ino": ns.st_ino},
+    },
+}
+open(os.path.join(fx, "etc-ferrum", "bastion.json"), "w").write(json.dumps(rec, indent=2) + "\n")
+PY
+remove_check symlink-parent-match runs -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx/current/nexus"
+ln -sfn "$fx/tree-b" "$fx/current"
+remove_check symlink-parent-redirected refuse-data-dir -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx/current/nexus"
+ln -sfn "$fx/tree-a" "$fx/current"
+mv "$fx/var-lib-ferrum" "$fx/var-lib-ferrum-orig"
+mkdir -p "$fx/var-lib-ferrum"
+remove_check replaced-inode refuse-data-dir -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx/current/nexus"
+rm -rf "$fx/var-lib-ferrum" "$fx/tree-a" "$fx/tree-b" "$fx/current"
+mv "$fx/var-lib-ferrum-orig" "$fx/var-lib-ferrum"
 # Legacy bastion.json (no dataDirs): requires installed unit or verified marker provenance.
 printf '{"environment": "ansible", "ownership": "managed", "stack": "it"}\n' >"$fx/etc-ferrum/bastion.json"
 remove_check legacy-no-provenance refuse-data-dir -e bastion_remove_data=true
@@ -298,7 +331,7 @@ rm -rf "$fx/usr-local-bin"
 remove_check kept-beside-a-unit refuse -e bastion_remove_data=true -e "$(unit ferrum-edge.service running enabled)"
 rm -rf "$fx/var-lib-ferrum"
 remove_check nothing-left nothing -e bastion_remove_data=true
-record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs (another stack's, target's, changed dataDirs, or legacy record without unit/marker provenance refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (25 scenarios on the controller)" \
+record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs/dataDirBindings (another stack's, target's, changed dataDirs, redirected parent symlink, replaced inode, or legacy record without unit/marker provenance refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (28 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
@@ -453,7 +486,12 @@ except Exception:
 ' "$1"
 }
 
-# 1. First converge.
+# 1. Binary Edge refuses custom ferrum_edge_state_dir before recording the host (Sol F4), then first converge.
+play site-custom-state-refuse fail site.yml -e ferrum_edge_state_dir=/var/lib/custom-edge
+grep -q 'unsupported for binary installs' "$work/site-custom-state-refuse.log" || die "binary Edge did not refuse custom ferrum_edge_state_dir"
+in_target test ! -e /etc/ferrum/bastion.json || die "site.yml wrote bastion.json despite refusing custom binary ferrum_edge_state_dir"
+record "site.yml refuses custom ferrum_edge_state_dir on binary Edge before recording host" pass "$play_seconds"
+
 play site-1 0 site.yml
 [[ "$(in_target systemctl is-active ferrum-edge.service)" == "active" ]] || die "ferrum-edge.service not active"
 ready=$(in_target python3 -c 'import json, urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:9000/health")).get("ready"))')
@@ -472,6 +510,8 @@ import json
 r = json.load(open("/etc/ferrum/bastion.json"))
 assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
 assert r.get("dataDirs") == {"edge": "/var/lib/ferrum"}, r
+b = r.get("dataDirBindings", {}).get("edge", {})
+assert b.get("realpath") == "/var/lib/ferrum" and isinstance(b.get("dev"), int) and isinstance(b.get("ino"), int), b
 ' || die "/etc/ferrum/bastion.json"
 [[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "unexpected route before the resources change"
 record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, env files 0640 root:ferrum)" \
@@ -625,13 +665,30 @@ r = json.load(open("/etc/ferrum/bastion.json"))
 assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
 ' || die "site.yml did not record the host after taking back its kept data"
 record "site.yml takes back data kept by this stack's removal (marker removed, host recorded)" "pass (changed=$play_changed)" "$play_seconds"
-# If writing a kept-data marker fails, bastion.json stays on the host so a retry still has
-# ownership proof and can finish marking the kept data before deleting bastion.json.
+# If writing a kept-data marker fails on a legacy host (bastion.json without dataDirs),
+# remove.yml persists verified legacy dataDirs/dataDirBindings BEFORE deleting ferrum-edge.service
+# and keeps bastion.json on the host so retrying after the unit is already gone still succeeds (Sol F3).
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r.pop("dataDirs", None)
+r.pop("dataDirBindings", None)
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
 in_target mkdir /var/lib/ferrum/.bastion-kept.json
 play remove-2-interrupted fail remove.yml -e bastion_remove_confirm=ansible
+in_target test ! -e /etc/systemd/system/ferrum-edge.service || die "expected ferrum-edge.service to be removed before marker failure"
 in_target test -f /etc/ferrum/bastion.json || die "remove.yml deleted bastion.json before marking kept data"
+in_target python3 -c '
+import json
+r = json.load(open("/etc/ferrum/bastion.json"))
+assert r.get("dataDirs") == {"edge": "/var/lib/ferrum"}, r
+b = r.get("dataDirBindings", {}).get("edge", {})
+assert b.get("realpath") == "/var/lib/ferrum" and isinstance(b.get("dev"), int) and isinstance(b.get("ino"), int), b
+' || die "legacy remove.yml did not persist dataDirs/dataDirBindings before unit deletion"
 in_target rmdir /var/lib/ferrum/.bastion-kept.json
-record "remove.yml keeps bastion.json when marking kept data fails" pass "$play_seconds"
+record "remove.yml persists legacy dataDirs before unit removal and keeps bastion.json when marking kept data fails" pass "$play_seconds"
 play remove-2 0 remove.yml -e bastion_remove_confirm=ansible
 in_target test ! -e /etc/ferrum || die "second remove.yml left /etc/ferrum"
 

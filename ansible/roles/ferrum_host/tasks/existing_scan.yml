@@ -29,6 +29,17 @@
   register: ferrum_host_kept_markers
   failed_when: false
 
+- name: Resolve data directories for kept-data marker identity checks
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve: >-
+      {%- set m = {} -%}
+      {%- for d in ferrum_host_data_dirs -%}
+      {%- set k = d | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') -%}
+      {%- set _ = m.update({k: k}) -%}
+      {%- endfor -%}
+      {{ m }}
+
 - name: Read the service states
   ansible.builtin.service_facts:
 
@@ -45,21 +56,34 @@
 
 - name: Note data directories this stack's own removal kept
   ansible.builtin.set_fact:
-    ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [item.item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '')] }}"
+    ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [ferrum_host_kept_key] }}"
   loop: "{{ ferrum_host_kept_markers.results }}"
   loop_control:
     label: "{{ item.item }}"
+  vars:
+    ferrum_host_kept_key: "{{ item.item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
+    ferrum_host_kept_meta: "{{ ferrum_host_resolved_paths.get(ferrum_host_kept_key, {}) }}"
+    ferrum_host_kept_doc: "{{ (item.content | b64decode | from_json) if (item.content is defined) else {} }}"
   when:
     - item.content is defined
-    - (item.content | b64decode | from_json).managedBy | default('') == 'ferrum-bastion'
-    - (item.content | b64decode | from_json).stack | default('') == bastion_stack
-    - (item.content | b64decode | from_json).environment | default('') == bastion_environment
+    - not (ferrum_host_kept_meta.islink | default(false) | bool)
+    - ferrum_host_kept_doc.managedBy | default('') == 'ferrum-bastion'
+    - ferrum_host_kept_doc.stack | default('') == bastion_stack
+    - ferrum_host_kept_doc.environment | default('') == bastion_environment
     - >-
-      ((item.content | b64decode | from_json).target | default('') == ferrum_host_target)
+      (ferrum_host_kept_doc.target | default('') == ferrum_host_target)
       or ((ferrum_host_target | length > 0)
-          and ((item.content | b64decode | from_json).target | default('') | length == 0)
+          and (ferrum_host_kept_doc.target | default('') | length == 0)
           and ((ferrum_host_adopt_legacy_target | bool)
                or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))
+    - >-
+      (ferrum_host_kept_doc.realpath is not defined)
+      or (ferrum_host_kept_doc.realpath == (ferrum_host_kept_meta.realpath | default('')))
+    - >-
+      (ferrum_host_kept_doc.dev is not defined)
+      or (ferrum_host_kept_doc.dev is none)
+      or ((ferrum_host_kept_doc.dev == ferrum_host_kept_meta.dev)
+          and (ferrum_host_kept_doc.ino == ferrum_host_kept_meta.ino))
 
 - name: Collect what belongs to an installation Bastion did not record
   ansible.builtin.set_fact:

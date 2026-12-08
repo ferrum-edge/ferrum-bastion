@@ -10,36 +10,81 @@
 # Data kept by this removal (bastion_remove_data=false) is marked as this stack's BEFORE
 # bastion.json is removed: if the run is interrupted or a marker write fails, the host still
 # carries its ownership record so a retry (or remove.yml -e bastion_remove_data=true) succeeds.
-# Any other data on a host without an ownership record is refused (tasks/main.yml, verify_kept.yml).
-- name: Find the data directories this removal keeps
-  ansible.builtin.stat:
-    path: "{{ item }}"
-  loop: "{{ ferrum_host_kept_marker_dirs | default([]) }}"
-  register: ferrum_host_data_dir_stats
-  when: not (bastion_remove_data | default(false) | bool)
-
-- name: Mark kept data as this stack's
-  ansible.builtin.copy:
-    dest: "{{ item.item }}/{{ ferrum_host_kept_marker }}"
-    content: "{{ ferrum_host_kept_record | to_nice_json(indent=2, sort_keys=true) }}\n"
-    owner: root
-    group: root
-    mode: "0644"
-  loop: "{{ ferrum_host_data_dir_stats.results | default([]) }}"
-  loop_control:
-    label: "{{ item.item }}"
-  vars:
-    ferrum_host_kept_record:
-      apiVersion: bastion.ferrumedge.com/v1alpha1
-      kind: KeptData
-      managedBy: ferrum-bastion
-      stack: "{{ bastion_stack }}"
-      environment: "{{ bastion_environment }}"
-      target: "{{ ferrum_host_target }}"
+# Re-verifies each directory's host-resolved realpath and filesystem identity (dev, ino) right
+# before writing the marker so a redirected parent symlink or replaced directory is never marked.
+- name: Verify and mark kept data directories as this stack's
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, stat, sys
+        bindings = json.loads(sys.argv[1])
+        marker_name = sys.argv[2]
+        stack, env, target = sys.argv[3], sys.argv[4], sys.argv[5]
+        changed = False
+        for product, b in sorted(bindings.items()):
+            if not isinstance(b, dict) or not b.get("realpath"):
+                continue
+            configured = b.get("configured") or b["realpath"]
+            expected_real = b["realpath"]
+            norm_cfg = os.path.normpath(configured)
+            if os.path.islink(norm_cfg) or os.path.islink(expected_real):
+                sys.exit(f"Refusing to mark symlinked {product} data directory: {norm_cfg}")
+            actual_real = os.path.realpath(norm_cfg)
+            if actual_real != expected_real:
+                sys.exit(
+                    f"Refusing to mark {product} data directory: {norm_cfg} now resolves to "
+                    f"{actual_real}, expected {expected_real}"
+                )
+            if not os.path.exists(expected_real):
+                continue
+            st = os.lstat(expected_real)
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            exp_dev = b.get("dev")
+            exp_ino = b.get("ino")
+            if exp_dev is not None and exp_ino is not None:
+                if int(st.st_dev) != int(exp_dev) or int(st.st_ino) != int(exp_ino):
+                    sys.exit(
+                        f"Refusing to mark {product} data directory {expected_real}: filesystem "
+                        f"identity changed (got dev={st.st_dev} ino={st.st_ino}, expected "
+                        f"dev={exp_dev} ino={exp_ino})"
+                    )
+            marker_path = os.path.join(expected_real, marker_name)
+            payload = {
+                "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+                "kind": "KeptData",
+                "managedBy": "ferrum-bastion",
+                "stack": stack,
+                "environment": env,
+                "target": target,
+                "realpath": expected_real,
+                "dev": int(st.st_dev),
+                "ino": int(st.st_ino),
+            }
+            rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+            if os.path.isfile(marker_path):
+                try:
+                    if open(marker_path, "r", encoding="utf-8").read() == rendered:
+                        continue
+                except OSError:
+                    pass
+            with open(marker_path, "w", encoding="utf-8") as fh:
+                fh.write(rendered)
+            os.chmod(marker_path, 0o644)
+            changed = True
+        print("CHANGED" if changed else "UNCHANGED")
+      - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
+      - "{{ ferrum_host_kept_marker }}"
+      - "{{ bastion_stack }}"
+      - "{{ bastion_environment }}"
+      - "{{ ferrum_host_target }}"
+  register: ferrum_host_mark_kept_result
+  changed_when: ferrum_host_mark_kept_result.stdout | trim == 'CHANGED'
   when:
+    - not ansible_check_mode
     - not (bastion_remove_data | default(false) | bool)
-    - item.stat is defined
-    - item.stat.isdir | default(false)
 
 - name: Remove the ownership record
   ansible.builtin.file:

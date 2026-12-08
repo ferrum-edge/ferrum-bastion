@@ -385,6 +385,45 @@ else
   fi
 fi
 
+# Round-53 Sol F5: when wait budget extends beyond term_grace, teardown sends SIGINT, waits the full
+# grace window, then escalates to SIGTERM, acquires the lock, and runs destroy.
+rm -f "$block_marker" "$sig_log"
+: >"$td_log"
+PATH="$stub_bin:$PATH" STUB_AWS_STATE=present \
+  QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+  QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+  QUAL_WORK="$work_dir" QUAL_BASTION="$late_bastion" \
+  "$run" provision >"$tmpdir/esc-prov.out" 2>&1 &
+esc_outer=$!
+for _ in $(seq 1 80); do [ -f "$block_marker" ] && break; sleep 0.1; done
+if [ ! -f "$block_marker" ]; then
+  echo "FAIL: escalation provision stub did not start" >&2
+  fail=1
+else
+  esc_wrapper=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
+  kill -9 "$esc_outer" "$esc_wrapper" 2>/dev/null || true
+  wait "$esc_outer" 2>/dev/null || true
+  : >"$work_dir/provision-complete.ok"
+  t0=$(python3 -I -c 'import time; print(time.monotonic())')
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=6 QUAL_TEARDOWN_TERM_GRACE=1.5 \
+     QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+     QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+     "$run" teardown >"$out_err" 2>&1; then
+    t1=$(python3 -I -c 'import time; print(time.monotonic())')
+    elapsed_ok=$(python3 -I -c 'import sys; print("yes" if (float(sys.argv[2]) - float(sys.argv[1])) >= 1.3 else "no")' "$t0" "$t1")
+    got_sigs=$(tr '\n' ',' <"$sig_log" 2>/dev/null || true)
+    if [ "$got_sigs" = "SIGINT,SIGTERM," ] && [ "$elapsed_ok" = "yes" ] && grep -q '^bastion destroy ' "$td_log"; then
+      echo "ok: teardown: escalates to SIGTERM only after full grace window and completes destroy"
+    else
+      echo "FAIL: escalation test unexpected result: sigs='$got_sigs' elapsed_ok='$elapsed_ok' log=$(cat "$td_log")" >&2
+      fail=1
+    fi
+  else
+    echo "FAIL: teardown escalation failed: $(cat "$out_err")" >&2
+    fail=1
+  fi
+fi
+
 # Sol F2: omitted QUAL_MODE defaults to recovery (requiring QUAL_EXPECTED_PREPARE_JSON), and
 # misspelled QUAL_MODE is rejected immediately — even when remote state exists.
 : >"$td_log"
@@ -572,6 +611,14 @@ if [ "\$1 \$2 \$3" = "auth application-default print-access-token" ]; then
   # Force fallback to storage objects describe so we verify credential env without live HTTP.
   exit 1
 fi
+if [ -n "\${STUB_GCP_REQUIRE_IMPERSONATE:-}" ]; then
+  if printf '%s\n' "\$@" | grep -Fxq -- "--impersonate-service-account=\${STUB_GCP_REQUIRE_IMPERSONATE}"; then
+    echo "bastion-qualification/bq-12345/default.tfstate"
+    exit 0
+  fi
+  echo "ERROR: 403 base identity lacks bucket permission (must impersonate \${STUB_GCP_REQUIRE_IMPERSONATE})" >&2
+  exit 1
+fi
 if [ "\${GOOGLE_APPLICATION_CREDENTIALS:-}" = "$gcp_cred_file" ] && [ "\${CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE:-}" = "$gcp_cred_file" ]; then
   echo "bastion-qualification/bq-12345/default.tfstate"
   exit 0
@@ -619,6 +666,32 @@ if [ "$got_gcs_imp" = "present" ] && grep -q -- '--impersonate-service-account=t
 else
   echo "FAIL: gcloud fallback did not pass --impersonate-service-account: got='$got_gcs_imp' log=$(cat "$gcloud_log") err=$(cat "$out_err")" >&2
   fail=1
+fi
+# Round-53 Sol F6: GOOGLE_IMPERSONATE_SERVICE_ACCOUNT fallback (matching OpenTofu 1.13.11) when
+# only the impersonated principal can read the bucket (base identity gets 403).
+: >"$gcloud_log"
+if PATH="$stub_bin:$PATH" STUB_GCP_REQUIRE_IMPERSONATE="tf-state@proj.iam.gserviceaccount.com" \
+   GOOGLE_BACKEND_CREDENTIALS="$gcp_cred_file" \
+   "$run" remote-state-exists "$gcp_prep" >"$out_err" 2>&1; then
+  echo "FAIL: un-impersonated base identity should fail with 403 in stub" >&2
+  fail=1
+else
+  got_gcs_fb=$(PATH="$stub_bin:$PATH" STUB_GCP_REQUIRE_IMPERSONATE="tf-state@proj.iam.gserviceaccount.com" \
+    GOOGLE_BACKEND_CREDENTIALS="$gcp_cred_file" \
+    GOOGLE_IMPERSONATE_SERVICE_ACCOUNT="tf-state@proj.iam.gserviceaccount.com" \
+    "$run" remote-state-exists "$gcp_prep" 2>"$out_err" || true)
+  expect "remote-state-exists: honors GOOGLE_IMPERSONATE_SERVICE_ACCOUNT fallback when base identity gets 403" "present" "$got_gcs_fb"
+fi
+if PATH="$stub_bin:$PATH" HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1" \
+   GOOGLE_OAUTH_ACCESS_TOKEN="fresh-token" GOOGLE_IMPERSONATE_SERVICE_ACCOUNT="tf-state-fb@proj.iam.gserviceaccount.com" \
+   "$run" remote-state-exists "$gcp_prep" >"$out_err" 2>&1; then
+  echo "FAIL: impersonated token fallback with closed loopback proxy should not succeed" >&2
+  fail=1
+elif ! grep -q 'IAM impersonation for tf-state-fb@proj.iam.gserviceaccount.com failed' "$out_err"; then
+  echo "FAIL: GOOGLE_IMPERSONATE_SERVICE_ACCOUNT fallback was not applied on token lookup: $(cat "$out_err")" >&2
+  fail=1
+else
+  echo "ok: remote-state-exists: applies GOOGLE_IMPERSONATE_SERVICE_ACCOUNT fallback on token lookup"
 fi
 
 az_prep="$tmpdir/az-prepare.json"

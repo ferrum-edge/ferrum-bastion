@@ -71,6 +71,15 @@
         name: ferrum_host
         tasks_from: verify_remove.yml
 
+    - name: Persist verified legacy data-directory bindings before removing units
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: persist_legacy_data_dirs.yml
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - ferrum_host_remove_record_stat.stat.exists | default(false)
+        - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+
 - name: Remove Ferrum Nexus
   hosts: ferrum_nexus
   tasks:
