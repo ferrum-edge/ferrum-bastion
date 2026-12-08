@@ -987,27 +987,59 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     }
 
     // --- Foundry ----------------------------------------------------------------------------
-    // Blueprint-installed VM fleets (hostless VM targets with managed fleet blueprints) install
-    // Edge only via cloud-init and never run Ansible; data-plane targets never run Foundry/Nexus.
-    // Refuse enabling Foundry or Nexus when the environment has no eligible target to deploy it.
-    let has_cp_app_target = eff.env.targets.iter().any(|t| {
-        t.runs_cp() && !(t.kind == TargetType::Vm && crate::render::vm::blueprint_installed(t))
-    });
+    // Blueprint-installed VM fleets install Edge only via cloud-init; data-plane targets never run
+    // Foundry/Nexus; and inline VM targets deploy Foundry/Nexus only on hosts whose resolved
+    // Ansible groups include `ferrum_foundry` / `ferrum_nexus` (external `vm.inventoryFile`
+    // targets are verified against `ansible-inventory --list` before mutation).
+    let target_can_deploy_product = |t: &crate::model::Target, vm_group: &str| -> bool {
+        if !t.runs_cp() {
+            return false;
+        }
+        match t.kind {
+            TargetType::Compose | TargetType::Kubernetes => true,
+            TargetType::Vm => {
+                if crate::render::vm::blueprint_installed(t) {
+                    return false;
+                }
+                let Some(vm) = t.vm.as_ref() else {
+                    return false;
+                };
+                if vm.inventory_file.is_some() {
+                    return true;
+                }
+                vm.hosts.iter().any(|h| {
+                    crate::render::vm::host_groups(eff, t, &h.groups)
+                        .iter()
+                        .any(|g| g == vm_group)
+                })
+            }
+        }
+    };
+    let has_foundry_target = eff
+        .env
+        .targets
+        .iter()
+        .any(|t| target_can_deploy_product(t, "ferrum_foundry"));
+    let has_nexus_target = eff
+        .env
+        .targets
+        .iter()
+        .any(|t| target_can_deploy_product(t, "ferrum_nexus"));
     if eff.foundry_enabled() {
         let pp = "/spec/products/foundry";
         let foundry = &eff.products.foundry;
-        if !has_cp_app_target {
+        if !has_foundry_target {
             push(
                 Diagnostic::error(
                     "BST-3075",
                     Category::Compatibility,
                     format!(
-                        "Foundry is enabled, but environment '{}' has no eligible target to deploy it (blueprint-installed VM fleets install Edge only and data-plane targets do not run Foundry)",
+                        "Foundry is enabled, but environment '{}' has no eligible target to deploy it (blueprint-installed VM fleets install Edge only, data-plane targets do not run Foundry, and inline VM hosts need the `ferrum_foundry` group)",
                         eff.env.name
                     ),
                 )
                 .path(pp)
-                .hint("add a Compose, Kubernetes, or Ansible-managed VM control-plane target, or set products.foundry.enabled: false"),
+                .hint("add a Compose, Kubernetes, or Ansible VM host in `ferrum_foundry` (or an external inventory defining `ferrum_foundry`), or set products.foundry.enabled: false"),
             );
         }
         if !eff.edge_enabled() {
@@ -1069,18 +1101,18 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     if eff.nexus_enabled() {
         let pp = "/spec/products/nexus";
         let nexus = &eff.products.nexus;
-        if !has_cp_app_target {
+        if !has_nexus_target {
             push(
                 Diagnostic::error(
                     "BST-3075",
                     Category::Compatibility,
                     format!(
-                        "Nexus is enabled, but environment '{}' has no eligible target to deploy it (blueprint-installed VM fleets install Edge only and data-plane targets do not run Nexus)",
+                        "Nexus is enabled, but environment '{}' has no eligible target to deploy it (blueprint-installed VM fleets install Edge only, data-plane targets do not run Nexus, and inline VM hosts need the `ferrum_nexus` group)",
                         eff.env.name
                     ),
                 )
                 .path(pp)
-                .hint("add a Compose, Kubernetes, or Ansible-managed VM control-plane target, or set products.nexus.enabled: false"),
+                .hint("add a Compose, Kubernetes, or Ansible VM host in `ferrum_nexus` (or an external inventory defining `ferrum_nexus`), or set products.nexus.enabled: false"),
             );
         }
         if !eff.edge_enabled() {

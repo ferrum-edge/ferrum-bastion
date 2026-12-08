@@ -1179,6 +1179,7 @@ fn cmd_deploy(
     for d in &rdiags {
         (s.log)(&d.to_string());
     }
+    validate_external_vm_product_groups(&exec, &tcs, &p.eff, mode)?;
     // Before the first step: what this run may create is recorded, whatever happens next.
     record_attempts(
         &exec,
@@ -1599,6 +1600,99 @@ fn merged_vm_verified_host_ids(
         ids.remove(h);
     }
     ids
+}
+
+/// Verify before any mutation that when Foundry or Nexus is enabled and the environment relies on
+/// external Ansible inventory target(s) (`vm.inventoryFile`) to deploy it (no Compose, Kubernetes
+/// control-plane, or inline VM target satisfies the group, and no unselected external VM target
+/// remains outside `tcs`), at least one resolved external inventory contains a host in
+/// `ferrum_foundry` / `ferrum_nexus` (`BST-3075`).
+fn validate_external_vm_product_groups(
+    ex: &Executor,
+    tcs: &[TargetCtx],
+    eff: &crate::model::Effective,
+    mode: Mode,
+) -> Result<()> {
+    if mode == Mode::Provision {
+        return Ok(());
+    }
+    let selected_names: std::collections::BTreeSet<&str> =
+        tcs.iter().map(|tc| tc.target.name.as_str()).collect();
+    let is_external_cp_vm = |t: &Target| -> bool {
+        t.kind == TargetType::Vm
+            && t.runs_cp()
+            && !render::vm::blueprint_installed(t)
+            && t.vm
+                .as_ref()
+                .and_then(|v| v.inventory_file.as_ref())
+                .is_some()
+    };
+    let has_unselected_external_vm = eff
+        .env
+        .targets
+        .iter()
+        .any(|t| is_external_cp_vm(t) && !selected_names.contains(t.name.as_str()));
+    if has_unselected_external_vm {
+        return Ok(());
+    }
+    let mut needed: Vec<(&str, &str)> = Vec::new();
+    for (product, vm_group, enabled) in [
+        ("Foundry", "ferrum_foundry", eff.foundry_enabled()),
+        ("Nexus", "ferrum_nexus", eff.nexus_enabled()),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let covered_without_external = eff.env.targets.iter().any(|t| {
+            if !t.runs_cp() {
+                return false;
+            }
+            match t.kind {
+                TargetType::Compose | TargetType::Kubernetes => true,
+                TargetType::Vm => {
+                    if render::vm::blueprint_installed(t) {
+                        return false;
+                    }
+                    t.vm.as_ref().is_some_and(|v| {
+                        v.inventory_file.is_none()
+                            && v.hosts.iter().any(|h| {
+                                render::vm::host_groups(eff, t, &h.groups)
+                                    .iter()
+                                    .any(|g| g == vm_group)
+                            })
+                    })
+                }
+            }
+        });
+        if !covered_without_external {
+            needed.push((product, vm_group));
+        }
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let mut resolved_groups = std::collections::BTreeSet::new();
+    for tc in tcs {
+        if is_external_cp_vm(&tc.target) {
+            let (_, groups) = ex.resolve_external_vm_hosts_with_groups(tc, false)?;
+            resolved_groups.extend(groups);
+        }
+    }
+    for (product, vm_group) in needed {
+        if !resolved_groups.contains(vm_group) {
+            return Err(BastionError::failure(
+                "BST-3075",
+                format!(
+                    "{product} is enabled, but none of the resolved external VM inventories in environment '{}' define any host in group `{vm_group}`",
+                    eff.env.name
+                ),
+            )
+            .with_hint(format!(
+                "assign at least one host to `{vm_group}` in the external Ansible inventory, add an eligible Compose/Kubernetes target, or disable {product}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Full validation for `--retire-vm-host` under lock: enforces inline checks and also refuses
@@ -5824,14 +5918,38 @@ fn destroy_kubernetes_locked(
     } else {
         false
     };
+    // Read cluster-side ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`,
+    // `nexusStorage`) on `ConfigMap/ferrum-bastion-target` BEFORE computing storage retention so
+    // a standalone promotion (e.g. `sqlite` -> `managed-postgres` or `referenced`) is included in
+    // `effective_nexus_storages`, `nexus_may_use_managed_pg`, and surviving-PVC checks.
+    let mut cm_eso_meta = match ex.target_binding_eso_metadata(tc) {
+        Ok(m) => m,
+        Err(e) => {
+            a.act(
+                name,
+                format!(
+                    "read ESO provenance from configmap {}: nothing was removed",
+                    render::kubernetes::TARGET_BINDING_CM
+                ),
+                Err(e),
+            );
+            return false;
+        }
+    };
     let mut effective_nexus_storages = rm.nexus_storages.clone();
     if let Some(st) = &marker_storage {
         effective_nexus_storages.insert(st.clone());
+    }
+    if let Some(st) = &cm_eso_meta.nexus_storage {
+        effective_nexus_storages.insert(st.clone());
+    } else if cm_eso_meta.fingerprint.is_some() {
+        effective_nexus_storages.insert("unknown-legacy".to_string());
     }
     let nexus_was_deployed = rm.releases.iter().any(|(n, _)| n == "ferrum-nexus")
         || rm.secrets.iter().any(|n| n == "ferrum-nexus-credentials")
         || rm.prior_nexus_recorded
         || nexus_marker_owned
+        || cm_eso_meta.fingerprint.is_some()
         || owned_nexus_release
         || owned_nexus_creds_untyped_or_generated
         || owned_nexus_db_secret;
@@ -5970,24 +6088,6 @@ fn destroy_kubernetes_locked(
         nexus_marker_owned = true;
         marker_storage_persisted = true;
     }
-    // Read cluster-side ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`,
-    // `nexusStorage`) on `ConfigMap/ferrum-bastion-target` BEFORE any teardown mutations so we
-    // fail closed on conflicts and preserve surviving referenced-DB provenance even on a later
-    // Edge-only teardown.
-    let mut cm_eso_meta = match ex.target_binding_eso_metadata(tc) {
-        Ok(m) => m,
-        Err(e) => {
-            a.act(
-                name,
-                format!(
-                    "read ESO provenance from configmap {}: nothing was removed",
-                    render::kubernetes::TARGET_BINDING_CM
-                ),
-                Err(e),
-            );
-            return false;
-        }
-    };
     // For non-generated Kubernetes Nexus installations (ExternalSecret or legacy all-Adopted
     // deployments lacking a recorded `externalNexusKeyFingerprint`), capture and durably persist
     // the live `NEXUS_SECRET_KEY` fingerprint under the Lease BEFORE `helm uninstall` or
@@ -6041,7 +6141,7 @@ fn destroy_kubernetes_locked(
     }
     if let (Some(loc_stored), Some(cm_ref)) =
         (local_stored_eso_ref.as_ref(), cm_eso_meta.eso_ref.as_ref())
-        && !loc_stored.matches(cm_ref)
+        && !loc_stored.consistent_with_cluster_ref(cm_ref)
     {
         a.act(
             name,
@@ -6530,7 +6630,7 @@ fn destroy_kubernetes_locked(
                     {
                         nexus_pvc_survives = true;
                     }
-                    if data.contains(&"ferrum-postgres")
+                    if (data.contains(&"ferrum-postgres") || nexus_may_use_managed_pg)
                         && remaining.iter().any(|(n, inst)| {
                             inst == "ferrum-postgres" || n.contains("ferrum-postgres")
                         })
@@ -6547,7 +6647,7 @@ fn destroy_kubernetes_locked(
                     if data.contains(&"ferrum-nexus") {
                         nexus_pvc_survives = true;
                     }
-                    if data.contains(&"ferrum-postgres") {
+                    if data.contains(&"ferrum-postgres") || nexus_may_use_managed_pg {
                         postgres_pvc_survives = true;
                     }
                 }
@@ -6591,7 +6691,7 @@ fn destroy_kubernetes_locked(
     // namespace may be deleted.
     if delete_data
         && nexus_was_deployed
-        && nexus_needs_key_protection
+        && (nexus_needs_key_protection || cm_eso_meta.fingerprint.is_some())
         && !rm
             .releases
             .iter()

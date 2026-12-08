@@ -121,23 +121,12 @@ if sleep 0.1 2>/dev/null; then
 fi
 ACTIVE_CHILD_PID=''
 LEASE_EXPIRES_AT=0
-kill_descendants() {
-  local sig=$1 pid=$2 child
-  if command -v pgrep >/dev/null 2>&1; then
-    while IFS= read -r child; do
-      [ -n "$child" ] && kill_descendants "$sig" "$child"
-    done < <(pgrep -P "$pid" 2>/dev/null || true)
-  elif command -v pkill >/dev/null 2>&1; then
-    pkill "-$sig" -P "$pid" 2>/dev/null || true
-  fi
-  kill "-$sig" "$pid" 2>/dev/null || true
-}
 kill_child_tree() {
   local pid=$1
-  kill_descendants TERM "$pid"
-  if kill -0 "$pid" 2>/dev/null; then
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
     sleep 1
-    kill_descendants KILL "$pid"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$pid" 2>/dev/null || true
 }
@@ -145,8 +134,10 @@ run_with_timeout() {
   local limit=$1; shift
   local start now pid rc=0
   start=$(date +%s)
+  set -m
   "$@" &
   pid=$!
+  set +m
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
     if [ $((now - start)) -ge "$limit" ]; then
@@ -169,8 +160,10 @@ run_under_lease() {
   fi
   LEASE_EXPIRES_AT=$((attempt_start + LEASE_DURATION_SECONDS))
   last_renew=$attempt_start
+  set -m
   "$@" &
   pid=$!
+  set +m
   ACTIVE_CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
@@ -198,7 +191,12 @@ run_under_lease() {
   ACTIVE_CHILD_PID=''
   return "$rc"
 }
-trap release_lease EXIT
+TARGET_BINDING_FILE=''
+cleanup() {
+  release_lease
+  [ -n "$TARGET_BINDING_FILE" ] && rm -f "$TARGET_BINDING_FILE"
+}
+trap cleanup EXIT
 list_legacy_crd() {
   local kind=$1 out err_file err_msg rc=0
   err_file=$(mktemp)
@@ -242,15 +240,6 @@ check_target_binding() {
     existing_cert=$(list_legacy_crd certificate.cert-manager.io)
     if [ -n "$existing_rel" ] || [ -n "$existing_obj" ] || [ -n "$existing_es" ] || [ -n "$existing_cert" ]; then
       refuse "namespace $NAMESPACE holds legacy untargeted Bastion resources for shop/production without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1, or deploy to another namespace"
-    fi
-  fi
-}
-# create_absent_stdin: create an object from stdin only when absent (AlreadyExists is ignored).
-create_absent_stdin() {
-  local err
-  if ! err=$(kubectl create -f - 2>&1 >/dev/null); then
-    if grep -qv 'AlreadyExists' <<<"$err"; then
-      refuse "$err"
     fi
   fi
 }
@@ -327,20 +316,52 @@ sha256_stdin() {
     refuse "sha256sum or shasum is required to verify NEXUS_SECRET_KEY (BST-6113)"
   fi
 }
+check_nexus_key_chars() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); sys.exit(0 if len(s) >= 32 else 1)' 2>/dev/null
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MEncode -e 'local $/; my $b = <STDIN>; my $s = eval { Encode::decode("UTF-8", $b, Encode::FB_CROAK) }; exit(defined($s) && length($s) >= 32 ? 0 : 1)' 2>/dev/null
+  elif command -v iconv >/dev/null 2>&1; then
+    local raw n
+    raw=$(iconv -f UTF-8 -t UTF-8 2>/dev/null) || return 1
+    n=$(printf '%s' "$raw" | LC_ALL=C.UTF-8 wc -m 2>/dev/null || printf '%s' "$raw" | LC_ALL=UTF-8 wc -m 2>/dev/null || echo 0)
+    n=${n//[[:space:]]/}
+    [ "${n:-0}" -ge 32 ]
+  else
+    refuse "python3, perl, or iconv is required to verify NEXUS_SECRET_KEY UTF-8 character length (BST-6112)"
+  fi
+}
 NEXUS_SECRET_NAME=ferrum-nexus-credentials
-# Always verify the effective Nexus Secret holds a secret-key of at least 32 bytes
-# (BST-6112) before mutating any release, and match any retained nexusEsoFingerprint (BST-6113).
+# Always verify the effective Nexus Secret holds a valid UTF-8 secret-key of at least 32
+# characters (BST-6112) before mutating any release, and match any owned generated-key marker
+# (ConfigMap/ferrum-nexus-key-marker) or retained nexusEsoFingerprint (BST-6113).
 verify_nexus_key_against_binding() {
-  local cm_fp b64 key_len actual_fp
+  local b64 actual_fp cm_fp marker_meta marker_labels marker_fp=''
   b64=$(kubectl -n "$NAMESPACE" get secret "$NEXUS_SECRET_NAME" --ignore-not-found -o 'jsonpath={.data.secret-key}')
   [ -n "$b64" ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112): create the Secrets listed in README.md before running deploy.sh"
-  key_len=$(printf '%s' "$b64" | base64 -d | wc -c | tr -d '[:space:]')
-  [ "$key_len" -ge 32 ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key is shorter than 32 bytes (BST-6112)"
-  cm_fp=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')
-  [ -n "$cm_fp" ] || return 0
+  if ! printf '%s' "$b64" | base64 -d | check_nexus_key_chars; then
+    refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)"
+  fi
   actual_fp="sha256:$(printf '%s' "$b64" | base64 -d | sha256_stdin)"
-  if [ "$actual_fp" != "$cm_fp" ]; then
-    refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)"
+  marker_meta=$(kubectl -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.fingerprint}")
+  if [ -n "$marker_meta" ]; then
+    IFS='|' read -r _ marker_labels marker_fp <<<"$marker_meta"
+    if [ "$marker_labels" != "$OWNER" ]; then
+      refuse "ConfigMap $NAMESPACE/ferrum-nexus-key-marker exists and was not created by Bastion for this stack environment (BST-5304)"
+    fi
+    [ -n "$marker_fp" ] || refuse "ConfigMap $NAMESPACE/ferrum-nexus-key-marker is missing fingerprint metadata (BST-6113)"
+    if [ "$actual_fp" != "$marker_fp" ]; then
+      refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match fingerprint recorded on ConfigMap $NAMESPACE/ferrum-nexus-key-marker (BST-6113)"
+    fi
+  fi
+  cm_fp=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')
+  if [ -n "$cm_fp" ]; then
+    if [ -n "$marker_fp" ] && [ "$cm_fp" != "$marker_fp" ]; then
+      refuse "ConfigMap $NAMESPACE/$TARGET_BINDING_CM and ConfigMap $NAMESPACE/ferrum-nexus-key-marker record conflicting Nexus key fingerprints (BST-6113)"
+    fi
+    if [ "$actual_fp" != "$cm_fp" ]; then
+      refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)"
+    fi
   fi
 }
 # Before anything is changed.
@@ -351,12 +372,14 @@ check_release ferrum-nexus '^(ferrum-nexus)$'
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-nexus-db ferrum-nexus-db
 
-# Acquire the deployment Lease and establish target binding (matching `ferrum-bastion deploy`, BST-5002/5210).
+# Acquire the deployment Lease and establish target binding under the Lease watchdog (matching `ferrum-bastion deploy`, BST-5002/5210).
 acquire_lease
 check_target_binding adopt
-create_absent_stdin <<'BASTION_TARGET_EOF'
+TARGET_BINDING_FILE=$(mktemp)
+cat >"$TARGET_BINDING_FILE" <<'BASTION_TARGET_EOF'
 {"apiVersion":"v1","data":{"target":"eu-west"},"kind":"ConfigMap","metadata":{"labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"},"name":"ferrum-bastion-target","namespace":"ferrum"}}
 BASTION_TARGET_EOF
+run_under_lease create_absent "$TARGET_BINDING_FILE"
 check_target_binding present
 run_under_lease create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present

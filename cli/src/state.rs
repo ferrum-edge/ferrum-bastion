@@ -574,6 +574,17 @@ impl StoredEsoKeyRef {
             }
         }
     }
+
+    /// True iff `self` agrees with an independently recorded structured cluster reference
+    /// `cm_ref` (from owned `ConfigMap/ferrum-bastion-target`). Unlike [`Self::matches`], this
+    /// permits a slash-bearing legacy string when `cm_ref.legacy_joined()` reproduces it verbatim
+    /// while still failing closed on any mismatch.
+    pub fn consistent_with_cluster_ref(&self, cm_ref: &EsoKeyRef) -> bool {
+        match self {
+            Self::Structured(s) => s == cm_ref,
+            Self::Legacy(raw) => raw == &cm_ref.legacy_joined(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

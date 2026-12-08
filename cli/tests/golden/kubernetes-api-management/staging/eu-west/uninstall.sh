@@ -123,23 +123,12 @@ if sleep 0.1 2>/dev/null; then
 fi
 ACTIVE_CHILD_PID=''
 LEASE_EXPIRES_AT=0
-kill_descendants() {
-  local sig=$1 pid=$2 child
-  if command -v pgrep >/dev/null 2>&1; then
-    while IFS= read -r child; do
-      [ -n "$child" ] && kill_descendants "$sig" "$child"
-    done < <(pgrep -P "$pid" 2>/dev/null || true)
-  elif command -v pkill >/dev/null 2>&1; then
-    pkill "-$sig" -P "$pid" 2>/dev/null || true
-  fi
-  kill "-$sig" "$pid" 2>/dev/null || true
-}
 kill_child_tree() {
   local pid=$1
-  kill_descendants TERM "$pid"
-  if kill -0 "$pid" 2>/dev/null; then
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
     sleep 1
-    kill_descendants KILL "$pid"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$pid" 2>/dev/null || true
 }
@@ -147,8 +136,10 @@ run_with_timeout() {
   local limit=$1; shift
   local start now pid rc=0
   start=$(date +%s)
+  set -m
   "$@" &
   pid=$!
+  set +m
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
     if [ $((now - start)) -ge "$limit" ]; then
@@ -171,8 +162,10 @@ run_under_lease() {
   fi
   LEASE_EXPIRES_AT=$((attempt_start + LEASE_DURATION_SECONDS))
   last_renew=$attempt_start
+  set -m
   "$@" &
   pid=$!
+  set +m
   ACTIVE_CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)

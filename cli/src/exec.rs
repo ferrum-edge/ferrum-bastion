@@ -146,8 +146,10 @@ pub const NEXUS_MARKER_META_FIELDS: &str = r#"jsonpath={.data.fingerprint}{"\t"}
 /// (`ferrum_edge`, `ferrum_cp`, `ferrum_dp`, `ferrum_foundry`, `ferrum_nexus`), following nested
 /// `children` groups. Refuses hostnames containing Ansible host-pattern metacharacters so
 /// `--limit` can safely target the exact resolved host set.
-/// Parse `ansible-inventory --list` JSON and return `(all_ferrum_hosts, has_nexus_hosts)`.
-pub fn parse_ansible_inventory_hosts_with_nexus(stdout: &str) -> Result<(BTreeSet<String>, bool)> {
+/// Parse `ansible-inventory --list` JSON and return `(all_ferrum_hosts, non_empty_ferrum_groups)`.
+pub fn parse_ansible_inventory_groups(
+    stdout: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
     const FERRUM_GROUPS: &[&str] = &[
         "ferrum_edge",
         "ferrum_cp",
@@ -187,14 +189,17 @@ pub fn parse_ansible_inventory_hosts_with_nexus(stdout: &str) -> Result<(BTreeSe
             }
         }
     }
-    let mut seen = BTreeSet::new();
     let mut hosts = BTreeSet::new();
+    let mut present_groups = BTreeSet::new();
     for g in FERRUM_GROUPS {
-        collect(&root, g, &mut seen, &mut hosts);
+        let mut g_seen = BTreeSet::new();
+        let mut g_hosts = BTreeSet::new();
+        collect(&root, g, &mut g_seen, &mut g_hosts);
+        if !g_hosts.is_empty() {
+            present_groups.insert((*g).to_string());
+            hosts.extend(g_hosts);
+        }
     }
-    let mut nexus_seen = BTreeSet::new();
-    let mut nexus_hosts = BTreeSet::new();
-    collect(&root, "ferrum_nexus", &mut nexus_seen, &mut nexus_hosts);
     for h in &hosts {
         let unsafe_host = h.starts_with('-')
             || h.chars().any(|c| {
@@ -213,7 +218,13 @@ pub fn parse_ansible_inventory_hosts_with_nexus(stdout: &str) -> Result<(BTreeSe
             ));
         }
     }
-    Ok((hosts, !nexus_hosts.is_empty()))
+    Ok((hosts, present_groups))
+}
+
+/// Parse `ansible-inventory --list` JSON and return `(all_ferrum_hosts, has_nexus_hosts)`.
+pub fn parse_ansible_inventory_hosts_with_nexus(stdout: &str) -> Result<(BTreeSet<String>, bool)> {
+    let (hosts, groups) = parse_ansible_inventory_groups(stdout)?;
+    Ok((hosts, groups.contains("ferrum_nexus")))
 }
 
 pub fn parse_ansible_inventory_hosts(stdout: &str) -> Result<BTreeSet<String>> {
@@ -1229,14 +1240,14 @@ impl<'a> Executor<'a> {
         Err(last.unwrap_or_else(|| BastionError::failure("BST-6004", "command failed")))
     }
 
-    /// Resolve eligible Ferrum hosts (and whether `ferrum_nexus` has any host) from an external
-    /// Ansible inventory (`ansible-inventory --list`). Set `allow_empty` only during `destroy`
-    /// when every recorded host is explicitly retired.
-    pub fn resolve_external_vm_hosts_with_nexus(
+    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
+    /// inventory (`ansible-inventory --list`). Set `allow_empty` only during `destroy` when every
+    /// recorded host is explicitly retired.
+    pub fn resolve_external_vm_hosts_with_groups(
         &self,
         tc: &TargetCtx,
         allow_empty: bool,
-    ) -> Result<(BTreeSet<String>, bool)> {
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         let inv_spec = tc.ansible_inventory(self.ctx);
         let inv_out = self.probe(&inv_spec)?;
         if inv_out.timed_out || !inv_out.success() {
@@ -1248,14 +1259,26 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
-        let (resolved, has_nexus) = parse_ansible_inventory_hosts_with_nexus(&inv_out.stdout)?;
+        let (resolved, groups) = parse_ansible_inventory_groups(&inv_out.stdout)?;
         if resolved.is_empty() && !allow_empty {
             return Err(BastionError::failure(
                 "BST-6015",
                 "external VM inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus)",
             ));
         }
-        Ok((resolved, has_nexus))
+        Ok((resolved, groups))
+    }
+
+    /// Resolve eligible Ferrum hosts (and whether `ferrum_nexus` has any host) from an external
+    /// Ansible inventory (`ansible-inventory --list`). Set `allow_empty` only during `destroy`
+    /// when every recorded host is explicitly retired.
+    pub fn resolve_external_vm_hosts_with_nexus(
+        &self,
+        tc: &TargetCtx,
+        allow_empty: bool,
+    ) -> Result<(BTreeSet<String>, bool)> {
+        let (resolved, groups) = self.resolve_external_vm_hosts_with_groups(tc, allow_empty)?;
+        Ok((resolved, groups.contains("ferrum_nexus")))
     }
 
     /// Resolve eligible Ferrum hosts from an external Ansible inventory (`ansible-inventory --list`).

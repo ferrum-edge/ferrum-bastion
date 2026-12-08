@@ -1070,32 +1070,23 @@ fn multi_doc(ctx: &Context, target: &str, docs: &Value) -> Result<String> {
 }
 
 /// Shell helpers supervising standalone mutating operations under the coordination Lease:
-/// bounds `renew_lease` with a wall-clock timeout (immune to hung kubeconfig credential helpers),
-/// renews the Lease every 60s while a mutation runs, and kills the descendant process tree
-/// strictly before Lease expiry or whenever renewal fails (`BST-5002`).
+/// runs each mutation and renewal in its own bash job-control process group (`set -m`), bounds
+/// `renew_lease` with a wall-clock timeout (immune to hung kubeconfig credential helpers), renews
+/// the Lease every 60s while a mutation runs, and kills the entire process group (`-- -$pid`,
+/// including orphaned grandchildren even after the wrapper exits) strictly before Lease expiry or
+/// whenever renewal fails (`BST-5002`).
 const LEASE_SUPERVISION_HELPERS: &str = r#"SLEEP_STEP=1
 if sleep 0.1 2>/dev/null; then
   SLEEP_STEP=0.1
 fi
 ACTIVE_CHILD_PID=''
 LEASE_EXPIRES_AT=0
-kill_descendants() {
-  local sig=$1 pid=$2 child
-  if command -v pgrep >/dev/null 2>&1; then
-    while IFS= read -r child; do
-      [ -n "$child" ] && kill_descendants "$sig" "$child"
-    done < <(pgrep -P "$pid" 2>/dev/null || true)
-  elif command -v pkill >/dev/null 2>&1; then
-    pkill "-$sig" -P "$pid" 2>/dev/null || true
-  fi
-  kill "-$sig" "$pid" 2>/dev/null || true
-}
 kill_child_tree() {
   local pid=$1
-  kill_descendants TERM "$pid"
-  if kill -0 "$pid" 2>/dev/null; then
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
     sleep 1
-    kill_descendants KILL "$pid"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
   fi
   wait "$pid" 2>/dev/null || true
 }
@@ -1103,8 +1094,10 @@ run_with_timeout() {
   local limit=$1; shift
   local start now pid rc=0
   start=$(date +%s)
+  set -m
   "$@" &
   pid=$!
+  set +m
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
     if [ $((now - start)) -ge "$limit" ]; then
@@ -1127,8 +1120,10 @@ run_under_lease() {
   fi
   LEASE_EXPIRES_AT=$((attempt_start + LEASE_DURATION_SECONDS))
   last_renew=$attempt_start
+  set -m
   "$@" &
   pid=$!
+  set +m
   ACTIVE_CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
@@ -1162,14 +1157,12 @@ run_under_lease() {
 /// does not own, as `ferrum-bastion deploy` refuses them: coordination Lease (BST-5002/5308),
 /// namespace target binding (BST-5210), Helm releases (BST-5302), the Edge resources ConfigMap
 /// (BST-5304), ExternalSecrets and Certificates (BST-5305) and the Secrets their controllers write
-/// (BST-5306). `controlled`: emit `check_owned` (ExternalSecrets and Certificates); `create`: emit
-/// `create_absent`.
+/// (BST-5306). `controlled`: emit `check_owned` (ExternalSecrets and Certificates).
 fn ownership_helpers(
     ctx: &Context,
     target_name: &str,
     release_count: usize,
     controlled: bool,
-    create: bool,
     has_config_dir: bool,
 ) -> String {
     let who = format!("{}/{}", ctx.stack(), ctx.env());
@@ -1200,16 +1193,16 @@ fn ownership_helpers(
     ));
     s.push_str("release_lease() {\n  if [ -n \"${ACTIVE_CHILD_PID:-}\" ]; then\n    kill_child_tree \"$ACTIVE_CHILD_PID\"\n    ACTIVE_CHILD_PID=''\n  fi\n  [ \"$LEASE_HELD\" = \"1\" ] || return 0\n  LEASE_HELD=0\n  local got rv holder path\n  got=$(kubectl -n \"$NAMESPACE\" get lease \"$LEASE_NAME\" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0\n  [ -n \"$got\" ] || return 0\n  IFS='|' read -r rv holder <<<\"$got\"\n  [ \"$holder\" = \"$LEASE_HOLDER\" ] || return 0\n  path=\"/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}\"\n  kubectl delete --raw \"$path\" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true\n{\"apiVersion\":\"v1\",\"kind\":\"DeleteOptions\",\"preconditions\":{\"resourceVersion\":\"$rv\"}}\nBASTION_REL_EOF\n}\n");
     s.push_str(LEASE_SUPERVISION_HELPERS);
+    s.push_str("TARGET_BINDING_FILE=''\n");
     if has_config_dir {
-        s.push_str("CONFIG_DIR=''\ncleanup() {\n  release_lease\n  [ -n \"$CONFIG_DIR\" ] && rm -rf \"$CONFIG_DIR\"\n}\ntrap cleanup EXIT\n");
+        s.push_str("CONFIG_DIR=''\ncleanup() {\n  release_lease\n  [ -n \"$TARGET_BINDING_FILE\" ] && rm -f \"$TARGET_BINDING_FILE\"\n  [ -n \"$CONFIG_DIR\" ] && rm -rf \"$CONFIG_DIR\"\n}\ntrap cleanup EXIT\n");
     } else {
-        s.push_str("trap release_lease EXIT\n");
+        s.push_str("cleanup() {\n  release_lease\n  [ -n \"$TARGET_BINDING_FILE\" ] && rm -f \"$TARGET_BINDING_FILE\"\n}\ntrap cleanup EXIT\n");
     }
     s.push_str("list_legacy_crd() {\n  local kind=$1 out err_file err_msg rc=0\n  err_file=$(mktemp)\n  out=$(kubectl -n \"$NAMESPACE\" get \"$kind\" -l \"$RELEASE_LABELS\" -o name 2>\"$err_file\") || rc=$?\n  if [ \"$rc\" -ne 0 ]; then\n    if grep -qiE \"the server doesn't have a resource type|no matches for kind|could not find the requested resource\" \"$err_file\"; then\n      rm -f \"$err_file\"\n      return 0\n    fi\n    err_msg=$(cat \"$err_file\")\n    rm -f \"$err_file\"\n    refuse \"could not inspect legacy $kind objects in namespace $NAMESPACE (BST-5304): $err_msg\"\n  fi\n  rm -f \"$err_file\"\n  printf '%s' \"$out\"\n}\n");
     s.push_str(&format!(
         "# check_target_binding [adopt|present]: refuse a namespace bound to another target (BST-5210)\n# or a foreign {TARGET_BINDING_CM} ConfigMap (BST-5304). With adopt, fail closed on an unbound\n# legacy namespace holding any owned release, ConfigMap, Secret, PVC, ExternalSecret, or\n# Certificate unless BASTION_ADOPT_TARGET_BINDING=1. With present, require the binding ConfigMap to exist.\ncheck_target_binding() {{\n  local mode=${{1:-}} got labels bound existing_rel existing_obj existing_es existing_cert\n  got=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o \"jsonpath={{.metadata.name}}|$LABELS|{{.data.target}}\")\n  if [ -n \"$got\" ]; then\n    IFS='|' read -r _ labels bound <<<\"$got\"\n    if [ \"$labels\" != \"$OWNER\" ]; then\n      refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM exists and was not created by Bastion for {who} (BST-5304): remove or rename it, or deploy to another namespace\"\n    fi\n    if [ \"$bound\" != \"$TARGET_NAME\" ]; then\n      refuse \"namespace $NAMESPACE is already bound to target '${{bound:-<unreadable>}}' for {who}, not '$TARGET_NAME' (BST-5210): refusing to mutate another target's workloads\"\n    fi\n    return 0\n  fi\n  if [ \"$mode\" = \"present\" ]; then\n    refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM was not created or could not be read back (BST-5210)\"\n  fi\n  if [ \"$mode\" = \"adopt\" ] && [ \"${{BASTION_ADOPT_TARGET_BINDING:-0}}\" != \"1\" ]; then\n    existing_rel=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --selector \"$RELEASE_LABELS\" -q)\n    existing_obj=$(kubectl -n \"$NAMESPACE\" get configmap,secret,pvc -l \"$RELEASE_LABELS\" -o name)\n    existing_es=$(list_legacy_crd externalsecret.external-secrets.io)\n    existing_cert=$(list_legacy_crd certificate.cert-manager.io)\n    if [ -n \"$existing_rel\" ] || [ -n \"$existing_obj\" ] || [ -n \"$existing_es\" ] || [ -n \"$existing_cert\" ]; then\n      refuse \"namespace $NAMESPACE holds legacy untargeted Bastion resources for {who} without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1, or deploy to another namespace\"\n    fi\n  fi\n}}\n"
     ));
-    s.push_str("# create_absent_stdin: create an object from stdin only when absent (AlreadyExists is ignored).\ncreate_absent_stdin() {\n  local err\n  if ! err=$(kubectl create -f - 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
     // FOUND (whether the object exists) is read only by check_owned.
     let found = |line: &str| {
         if controlled {
@@ -1253,10 +1246,8 @@ fn ownership_helpers(
         s.push_str(&format!("  refuse \"Secret $NAMESPACE/$secret, which $kind $NAMESPACE/$name writes, exists and was neither created by Bastion for {who} nor written for that $kind (BST-5306): remove or rename it, or deploy to another namespace\"\n"));
         s.push_str("}\n");
     }
-    if create {
-        s.push_str("# create_absent FILE: create the objects of FILE that do not exist yet; an existing one is\n# left as it is (AlreadyExists), any other error stops the script.\n");
-        s.push_str("create_absent() {\n  local err\n  if ! err=$(kubectl create -f \"$1\" 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
-    }
+    s.push_str("# create_absent FILE: create the objects of FILE that do not exist yet; an existing one is\n# left as it is (AlreadyExists), any other error stops the script.\n");
+    s.push_str("create_absent() {\n  local err\n  if ! err=$(kubectl create -f \"$1\" 2>&1 >/dev/null); then\n    if grep -qv 'AlreadyExists' <<<\"$err\"; then\n      refuse \"$err\"\n    fi\n  fi\n}\n");
     s
 }
 
@@ -1349,7 +1340,6 @@ fn deploy_script(
         &t.name,
         lay.releases.len(),
         !controlled.is_empty(),
-        !controlled.is_empty() || lay.config_file.is_some(),
         lay.config_file.is_some(),
     ));
     if lay.create_namespace {
@@ -1377,6 +1367,7 @@ fn deploy_script(
     };
     if has_nexus_release {
         s.push_str("sha256_stdin() {\n  if command -v sha256sum >/dev/null 2>&1; then\n    sha256sum | awk '{print $1}'\n  elif command -v shasum >/dev/null 2>&1; then\n    shasum -a 256 | awk '{print $1}'\n  else\n    refuse \"sha256sum or shasum is required to verify NEXUS_SECRET_KEY (BST-6113)\"\n  fi\n}\n");
+        s.push_str("check_nexus_key_chars() {\n  if command -v python3 >/dev/null 2>&1; then\n    python3 -c 'import sys; s = sys.stdin.buffer.read().decode(\"utf-8\"); sys.exit(0 if len(s) >= 32 else 1)' 2>/dev/null\n  elif command -v perl >/dev/null 2>&1; then\n    perl -MEncode -e 'local $/; my $b = <STDIN>; my $s = eval { Encode::decode(\"UTF-8\", $b, Encode::FB_CROAK) }; exit(defined($s) && length($s) >= 32 ? 0 : 1)' 2>/dev/null\n  elif command -v iconv >/dev/null 2>&1; then\n    local raw n\n    raw=$(iconv -f UTF-8 -t UTF-8 2>/dev/null) || return 1\n    n=$(printf '%s' \"$raw\" | LC_ALL=C.UTF-8 wc -m 2>/dev/null || printf '%s' \"$raw\" | LC_ALL=UTF-8 wc -m 2>/dev/null || echo 0)\n    n=${n//[[:space:]]/}\n    [ \"${n:-0}\" -ge 32 ]\n  else\n    refuse \"python3, perl, or iconv is required to verify NEXUS_SECRET_KEY UTF-8 character length (BST-6112)\"\n  fi\n}\n");
         if let Some(eso_ref) = &nexus_eso {
             let eso_ref_json = serde_json::to_string(eso_ref).unwrap_or_default();
             let nexus_storage =
@@ -1391,8 +1382,8 @@ fn deploy_script(
                 sq(nexus_storage),
             ));
             s.push_str("nexus_storage_rank() {\n  case \"$1\" in\n    referenced) echo 4 ;;\n    unknown-legacy) echo 3 ;;\n    managed-postgres) echo 2 ;;\n    sqlite) echo 1 ;;\n    *) echo 0 ;;\n  esac\n}\nmerge_nexus_storage() {\n  local a=$1 b=$2 ra rb\n  ra=$(nexus_storage_rank \"$a\")\n  rb=$(nexus_storage_rank \"$b\")\n  if [ \"$ra\" -ge \"$rb\" ]; then printf '%s' \"$a\"; else printf '%s' \"$b\"; fi\n}\n");
-            s.push_str("# Refuse remapping an established ESO Nexus key or handing off a live non-ESO Nexus key.\ncheck_nexus_eso_binding() {\n  local marker cm_fp cm_ref es_name es_kind es_store es_key es_prop sec_meta sec_es_owners sec_key_src dep_meta dep_sec live_nexus_rel live_nexus_pvc\n  marker=$(kubectl -n \"$NAMESPACE\" get configmap ferrum-nexus-key-marker --ignore-not-found -o 'jsonpath={.metadata.name}')\n  if [ -n \"$marker\" ]; then\n    refuse \"ConfigMap $NAMESPACE/ferrum-nexus-key-marker exists (BST-6113): standalone deploy.sh cannot verify handoff from a generated Nexus key to ExternalSecret; use ferrum-bastion deploy\"\n  fi\n  cm_fp=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')\n  cm_ref=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o 'jsonpath={.data.nexusEsoRef}')\n  if [ -n \"$cm_ref\" ] && [ \"$cm_ref\" != \"$NEXUS_ESO_REF\" ]; then\n    refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM already binds ExternalSecret ferrum-nexus-credentials to a different remote reference (BST-6113): refusing to remap NEXUS_SECRET_KEY\"\n  fi\n  if [ -n \"$cm_fp\" ] && [ -z \"$cm_ref\" ]; then\n    refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM records nexusEsoFingerprint without nexusEsoRef (BST-6113): refusing unverified ESO remap\"\n  fi\n  es_name=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.metadata.name}')\n  if [ -n \"$es_name\" ]; then\n    es_kind=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].sourceRef.storeRef.kind}')\n    [ -n \"$es_kind\" ] || es_kind=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.secretStoreRef.kind}')\n    es_store=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].sourceRef.storeRef.name}')\n    [ -n \"$es_store\" ] || es_store=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.secretStoreRef.name}')\n    es_key=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].remoteRef.key}')\n    es_prop=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].remoteRef.property}')\n    if [ \"$es_kind\" != \"$NEXUS_ESO_STORE_KIND\" ] || [ \"$es_store\" != \"$NEXUS_ESO_STORE_NAME\" ] || [ \"$es_key\" != \"$NEXUS_ESO_REMOTE_KEY\" ] || [ \"$es_prop\" != \"$NEXUS_ESO_REMOTE_PROP\" ]; then\n      refuse \"ExternalSecret $NAMESPACE/ferrum-nexus-credentials already maps secret-key to a different remote reference (BST-6113): refusing to remap NEXUS_SECRET_KEY\"\n    fi\n  fi\n  sec_meta=$(kubectl -n \"$NAMESPACE\" get secret ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.metadata.name}|{.metadata.ownerReferences[?(@.kind==\"ExternalSecret\")].name}|{.metadata.annotations.bastion\\.ferrumedge\\.com/nexus-key-source}')\n  if [ -n \"$sec_meta\" ]; then\n    IFS='|' read -r _ sec_es_owners sec_key_src <<<\"$sec_meta\"\n    if [[ \" $sec_es_owners \" != *\" ferrum-nexus-credentials \"* ]] || [ -n \"$sec_key_src\" ]; then\n      refuse \"Secret $NAMESPACE/ferrum-nexus-credentials exists and is not owned solely by ExternalSecret ferrum-nexus-credentials (BST-6113): standalone deploy.sh cannot verify handoff from a non-ESO Nexus key; use ferrum-bastion deploy\"\n    fi\n  fi\n  dep_meta=$(kubectl -n \"$NAMESPACE\" get deployment ferrum-nexus --ignore-not-found -o 'jsonpath={.metadata.name}|{.spec.template.spec.containers[*].env[?(@.name==\"NEXUS_SECRET_KEY\")].valueFrom.secretKeyRef.name}')\n  if [ -n \"$dep_meta\" ]; then\n    dep_sec=${dep_meta#*|};\n    if [ \"$dep_sec\" != \"ferrum-nexus-credentials\" ]; then\n      refuse \"Deployment $NAMESPACE/ferrum-nexus reads NEXUS_SECRET_KEY from Secret '${dep_sec:-<unknown>}', not ExternalSecret-managed ferrum-nexus-credentials (BST-6113): standalone deploy.sh cannot verify handoff from a live non-ESO key; use ferrum-bastion deploy\"\n    fi\n    if [ -z \"$cm_fp\" ] && [ -z \"$es_name\" ]; then\n      refuse \"Deployment $NAMESPACE/ferrum-nexus is already running without an existing ExternalSecret or nexusEsoFingerprint (BST-6113): standalone deploy.sh cannot verify handoff to ExternalSecret; use ferrum-bastion deploy\"\n    fi\n  fi\n  if [ -z \"$cm_fp\" ] && [ -z \"$es_name\" ]; then\n    live_nexus_rel=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter '^(ferrum-nexus)$' -q)\n    if [ -n \"$live_nexus_rel\" ]; then\n      refuse \"Helm release $NAMESPACE/ferrum-nexus already exists without an ExternalSecret or nexusEsoFingerprint (BST-6113): standalone deploy.sh cannot verify handoff to ExternalSecret; use ferrum-bastion deploy\"\n    fi\n    live_nexus_pvc=$(kubectl -n \"$NAMESPACE\" get pvc -l 'app.kubernetes.io/instance=ferrum-nexus' -o name)\n    if [ -n \"$live_nexus_pvc\" ]; then\n      refuse \"PersistentVolumeClaim for ferrum-nexus already exists without an ExternalSecret or nexusEsoFingerprint (BST-6113): standalone deploy.sh cannot verify handoff to ExternalSecret; use ferrum-bastion deploy\"\n    fi\n  fi\n}\n");
-            s.push_str("# Wait for ESO to materialize ferrum-nexus-credentials/secret-key (>= 32 bytes), check\n# against any stored nexusEsoFingerprint, and persist/promote provenance before Helm upgrades Nexus.\nverify_nexus_eso_secret() {\n  local cm_rv cm_fp cm_ref cm_st eff_cm_st merged_st start now last_renew owners b64 key_len actual_fp esc_ref patch\n  cm_rv=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.metadata.resourceVersion}')\n  cm_fp=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.data.nexusEsoFingerprint}')\n  cm_ref=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.data.nexusEsoRef}')\n  cm_st=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.data.nexusStorage}')\n  start=$(date +%s)\n  last_renew=$start\n  while true; do\n    now=$(date +%s)\n    if [ $((now - last_renew)) -ge 60 ]; then\n      run_with_timeout 60 renew_lease || refuse \"Lease $NAMESPACE/$LEASE_NAME lost or renewal timed out while waiting for ESO (BST-5002)\"\n      last_renew=$now\n    fi\n    owners=$(kubectl -n \"$NAMESPACE\" get secret ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.metadata.ownerReferences[?(@.kind==\"ExternalSecret\")].name}')\n    if [[ \" $owners \" == *\" ferrum-nexus-credentials \"* ]]; then\n      b64=$(kubectl -n \"$NAMESPACE\" get secret ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.data.secret-key}')\n      if [ -n \"$b64\" ]; then\n        key_len=$(printf '%s' \"$b64\" | base64 -d | wc -c | tr -d '[:space:]')\n        if [ \"$key_len\" -lt 32 ]; then\n          refuse \"Secret $NAMESPACE/ferrum-nexus-credentials/secret-key is shorter than 32 bytes (BST-6112)\"\n        fi\n        actual_fp=\"sha256:$(printf '%s' \"$b64\" | base64 -d | sha256_stdin)\"\n        if [ -n \"$cm_fp\" ] && [ \"$actual_fp\" != \"$cm_fp\" ]; then\n          refuse \"Secret $NAMESPACE/ferrum-nexus-credentials/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)\"\n        fi\n        eff_cm_st=$cm_st\n        if [ -n \"$cm_fp\" ] && [ -z \"$eff_cm_st\" ]; then\n          eff_cm_st=\"unknown-legacy\"\n        fi\n        merged_st=$(merge_nexus_storage \"$eff_cm_st\" \"$NEXUS_STORAGE\")\n        if [ -z \"$cm_fp\" ] || [ -z \"$cm_ref\" ] || [ \"$merged_st\" != \"$cm_st\" ]; then\n          esc_ref=$(printf '%s' \"$NEXUS_ESO_REF\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/^/\"/; s/$/\"/')\n          patch=$(printf '{\"metadata\":{\"resourceVersion\":\"%s\"},\"data\":{\"nexusEsoFingerprint\":\"%s\",\"nexusEsoRef\":%s,\"nexusStorage\":\"%s\"}}' \"$cm_rv\" \"${cm_fp:-$actual_fp}\" \"$esc_ref\" \"$merged_st\")\n          run_under_lease kubectl -n \"$NAMESPACE\" patch configmap \"$TARGET_BINDING_CM\" --type=merge -p \"$patch\" >/dev/null\n        fi\n        return 0\n      fi\n    fi\n    if [ $((now - start)) -ge \"$HELM_TIMEOUT_SECS\" ]; then\n      refuse \"External Secrets Operator did not materialize owned Secret $NAMESPACE/ferrum-nexus-credentials/secret-key within ${HELM_TIMEOUT_SECS}s (BST-6113)\"\n    fi\n    sleep 2\n  done\n}\n");
+            s.push_str("# Refuse remapping an established ESO Nexus key or handing off an existing Nexus installation without prior fingerprint provenance.\ncheck_nexus_eso_binding() {\n  local marker cm_fp cm_ref es_name es_kind es_store es_key es_prop sec_meta sec_es_owners sec_key_src dep_meta dep_sec live_nexus_rel live_nexus_pvc\n  marker=$(kubectl -n \"$NAMESPACE\" get configmap ferrum-nexus-key-marker --ignore-not-found -o 'jsonpath={.metadata.name}')\n  if [ -n \"$marker\" ]; then\n    refuse \"ConfigMap $NAMESPACE/ferrum-nexus-key-marker exists (BST-6113): standalone deploy.sh cannot verify handoff from a generated Nexus key to ExternalSecret; use ferrum-bastion deploy\"\n  fi\n  cm_fp=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')\n  cm_ref=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o 'jsonpath={.data.nexusEsoRef}')\n  if [ -n \"$cm_ref\" ] && [ \"$cm_ref\" != \"$NEXUS_ESO_REF\" ]; then\n    refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM already binds ExternalSecret ferrum-nexus-credentials to a different remote reference (BST-6113): refusing to remap NEXUS_SECRET_KEY\"\n  fi\n  if [ -n \"$cm_fp\" ] && [ -z \"$cm_ref\" ]; then\n    refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM records nexusEsoFingerprint without nexusEsoRef (BST-6113): refusing unverified ESO remap\"\n  fi\n  es_name=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.metadata.name}')\n  if [ -n \"$es_name\" ]; then\n    es_kind=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].sourceRef.storeRef.kind}')\n    [ -n \"$es_kind\" ] || es_kind=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.secretStoreRef.kind}')\n    es_store=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].sourceRef.storeRef.name}')\n    [ -n \"$es_store\" ] || es_store=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.secretStoreRef.name}')\n    es_key=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].remoteRef.key}')\n    es_prop=$(kubectl -n \"$NAMESPACE\" get externalsecret.external-secrets.io ferrum-nexus-credentials -o 'jsonpath={.spec.data[?(@.secretKey==\"secret-key\")].remoteRef.property}')\n    if [ \"$es_kind\" != \"$NEXUS_ESO_STORE_KIND\" ] || [ \"$es_store\" != \"$NEXUS_ESO_STORE_NAME\" ] || [ \"$es_key\" != \"$NEXUS_ESO_REMOTE_KEY\" ] || [ \"$es_prop\" != \"$NEXUS_ESO_REMOTE_PROP\" ]; then\n      refuse \"ExternalSecret $NAMESPACE/ferrum-nexus-credentials already maps secret-key to a different remote reference (BST-6113): refusing to remap NEXUS_SECRET_KEY\"\n    fi\n  fi\n  sec_meta=$(kubectl -n \"$NAMESPACE\" get secret ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.metadata.name}|{.metadata.ownerReferences[?(@.kind==\"ExternalSecret\")].name}|{.metadata.annotations.bastion\\.ferrumedge\\.com/nexus-key-source}')\n  if [ -n \"$sec_meta\" ]; then\n    IFS='|' read -r _ sec_es_owners sec_key_src <<<\"$sec_meta\"\n    if [[ \" $sec_es_owners \" != *\" ferrum-nexus-credentials \"* ]] || [ -n \"$sec_key_src\" ]; then\n      refuse \"Secret $NAMESPACE/ferrum-nexus-credentials exists and is not owned solely by ExternalSecret ferrum-nexus-credentials (BST-6113): standalone deploy.sh cannot verify handoff from a non-ESO Nexus key; use ferrum-bastion deploy\"\n    fi\n  fi\n  dep_meta=$(kubectl -n \"$NAMESPACE\" get deployment ferrum-nexus --ignore-not-found -o 'jsonpath={.metadata.name}|{.spec.template.spec.containers[*].env[?(@.name==\"NEXUS_SECRET_KEY\")].valueFrom.secretKeyRef.name}')\n  if [ -n \"$dep_meta\" ]; then\n    dep_sec=${dep_meta#*|};\n    if [ \"$dep_sec\" != \"ferrum-nexus-credentials\" ]; then\n      refuse \"Deployment $NAMESPACE/ferrum-nexus reads NEXUS_SECRET_KEY from Secret '${dep_sec:-<unknown>}', not ExternalSecret-managed ferrum-nexus-credentials (BST-6113): standalone deploy.sh cannot verify handoff from a live non-ESO key; use ferrum-bastion deploy\"\n    fi\n    if [ -z \"$cm_fp\" ]; then\n      refuse \"Deployment $NAMESPACE/ferrum-nexus already exists without nexusEsoFingerprint on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113): standalone deploy.sh cannot verify an established Nexus key without prior fingerprint provenance; use ferrum-bastion deploy\"\n    fi\n  fi\n  if [ -z \"$cm_fp\" ]; then\n    live_nexus_rel=$(helm list --namespace \"$NAMESPACE\" --deployed --failed --pending --uninstalling --uninstalled --filter '^(ferrum-nexus)$' -q)\n    if [ -n \"$live_nexus_rel\" ]; then\n      refuse \"Helm release $NAMESPACE/ferrum-nexus already exists without nexusEsoFingerprint on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113): standalone deploy.sh cannot verify an established Nexus key without prior fingerprint provenance; use ferrum-bastion deploy\"\n    fi\n    live_nexus_pvc=$(kubectl -n \"$NAMESPACE\" get pvc -l 'app.kubernetes.io/instance=ferrum-nexus' -o name)\n    if [ -n \"$live_nexus_pvc\" ]; then\n      refuse \"PersistentVolumeClaim for ferrum-nexus already exists without nexusEsoFingerprint on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113): standalone deploy.sh cannot verify an established Nexus key without prior fingerprint provenance; use ferrum-bastion deploy\"\n    fi\n  fi\n}\n");
+            s.push_str("# Wait for ESO to materialize ferrum-nexus-credentials/secret-key (UTF-8, >= 32 characters),\n# check against any stored nexusEsoFingerprint, and persist/promote provenance before any Helm upgrade.\nverify_nexus_eso_secret() {\n  local cm_rv cm_fp cm_ref cm_st eff_cm_st merged_st start now last_renew owners b64 actual_fp esc_ref patch\n  cm_rv=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.metadata.resourceVersion}')\n  cm_fp=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.data.nexusEsoFingerprint}')\n  cm_ref=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.data.nexusEsoRef}')\n  cm_st=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" -o 'jsonpath={.data.nexusStorage}')\n  start=$(date +%s)\n  last_renew=$start\n  while true; do\n    now=$(date +%s)\n    if [ $((now - last_renew)) -ge 60 ]; then\n      run_with_timeout 60 renew_lease || refuse \"Lease $NAMESPACE/$LEASE_NAME lost or renewal timed out while waiting for ESO (BST-5002)\"\n      last_renew=$now\n    fi\n    owners=$(kubectl -n \"$NAMESPACE\" get secret ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.metadata.ownerReferences[?(@.kind==\"ExternalSecret\")].name}')\n    if [[ \" $owners \" == *\" ferrum-nexus-credentials \"* ]]; then\n      b64=$(kubectl -n \"$NAMESPACE\" get secret ferrum-nexus-credentials --ignore-not-found -o 'jsonpath={.data.secret-key}')\n      if [ -n \"$b64\" ]; then\n        if ! printf '%s' \"$b64\" | base64 -d | check_nexus_key_chars; then\n          refuse \"Secret $NAMESPACE/ferrum-nexus-credentials/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)\"\n        fi\n        actual_fp=\"sha256:$(printf '%s' \"$b64\" | base64 -d | sha256_stdin)\"\n        if [ -n \"$cm_fp\" ] && [ \"$actual_fp\" != \"$cm_fp\" ]; then\n          refuse \"Secret $NAMESPACE/ferrum-nexus-credentials/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)\"\n        fi\n        eff_cm_st=$cm_st\n        if [ -n \"$cm_fp\" ] && [ -z \"$eff_cm_st\" ]; then\n          eff_cm_st=\"unknown-legacy\"\n        fi\n        merged_st=$(merge_nexus_storage \"$eff_cm_st\" \"$NEXUS_STORAGE\")\n        if [ -z \"$cm_fp\" ] || [ -z \"$cm_ref\" ] || [ \"$merged_st\" != \"$cm_st\" ]; then\n          esc_ref=$(printf '%s' \"$NEXUS_ESO_REF\" | sed 's/\\\\/\\\\\\\\/g; s/\"/\\\\\"/g; s/^/\"/; s/$/\"/')\n          patch=$(printf '{\"metadata\":{\"resourceVersion\":\"%s\"},\"data\":{\"nexusEsoFingerprint\":\"%s\",\"nexusEsoRef\":%s,\"nexusStorage\":\"%s\"}}' \"$cm_rv\" \"${cm_fp:-$actual_fp}\" \"$esc_ref\" \"$merged_st\")\n          run_under_lease kubectl -n \"$NAMESPACE\" patch configmap \"$TARGET_BINDING_CM\" --type=merge -p \"$patch\" >/dev/null\n        fi\n        return 0\n      fi\n    fi\n    if [ $((now - start)) -ge \"$HELM_TIMEOUT_SECS\" ]; then\n      refuse \"External Secrets Operator did not materialize owned Secret $NAMESPACE/ferrum-nexus-credentials/secret-key within ${HELM_TIMEOUT_SECS}s (BST-6113)\"\n    fi\n    sleep 2\n  done\n}\n");
         } else {
             let nexus_secret_name = lay
                 .secrets
@@ -1413,7 +1404,7 @@ fn deploy_script(
                 })
                 .unwrap_or("ferrum-nexus-credentials");
             s.push_str(&format!("NEXUS_SECRET_NAME={}\n", sq(nexus_secret_name)));
-            s.push_str("# Always verify the effective Nexus Secret holds a secret-key of at least 32 bytes\n# (BST-6112) before mutating any release, and match any retained nexusEsoFingerprint (BST-6113).\nverify_nexus_key_against_binding() {\n  local cm_fp b64 key_len actual_fp\n  b64=$(kubectl -n \"$NAMESPACE\" get secret \"$NEXUS_SECRET_NAME\" --ignore-not-found -o 'jsonpath={.data.secret-key}')\n  [ -n \"$b64\" ] || refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112): create the Secrets listed in README.md before running deploy.sh\"\n  key_len=$(printf '%s' \"$b64\" | base64 -d | wc -c | tr -d '[:space:]')\n  [ \"$key_len\" -ge 32 ] || refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key is shorter than 32 bytes (BST-6112)\"\n  cm_fp=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')\n  [ -n \"$cm_fp\" ] || return 0\n  actual_fp=\"sha256:$(printf '%s' \"$b64\" | base64 -d | sha256_stdin)\"\n  if [ \"$actual_fp\" != \"$cm_fp\" ]; then\n    refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)\"\n  fi\n}\n");
+            s.push_str("# Always verify the effective Nexus Secret holds a valid UTF-8 secret-key of at least 32\n# characters (BST-6112) before mutating any release, and match any owned generated-key marker\n# (ConfigMap/ferrum-nexus-key-marker) or retained nexusEsoFingerprint (BST-6113).\nverify_nexus_key_against_binding() {\n  local b64 actual_fp cm_fp marker_meta marker_labels marker_fp=''\n  b64=$(kubectl -n \"$NAMESPACE\" get secret \"$NEXUS_SECRET_NAME\" --ignore-not-found -o 'jsonpath={.data.secret-key}')\n  [ -n \"$b64\" ] || refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112): create the Secrets listed in README.md before running deploy.sh\"\n  if ! printf '%s' \"$b64\" | base64 -d | check_nexus_key_chars; then\n    refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)\"\n  fi\n  actual_fp=\"sha256:$(printf '%s' \"$b64\" | base64 -d | sha256_stdin)\"\n  marker_meta=$(kubectl -n \"$NAMESPACE\" get configmap ferrum-nexus-key-marker --ignore-not-found -o \"jsonpath={.metadata.name}|$LABELS|{.data.fingerprint}\")\n  if [ -n \"$marker_meta\" ]; then\n    IFS='|' read -r _ marker_labels marker_fp <<<\"$marker_meta\"\n    if [ \"$marker_labels\" != \"$OWNER\" ]; then\n      refuse \"ConfigMap $NAMESPACE/ferrum-nexus-key-marker exists and was not created by Bastion for this stack environment (BST-5304)\"\n    fi\n    [ -n \"$marker_fp\" ] || refuse \"ConfigMap $NAMESPACE/ferrum-nexus-key-marker is missing fingerprint metadata (BST-6113)\"\n    if [ \"$actual_fp\" != \"$marker_fp\" ]; then\n      refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match fingerprint recorded on ConfigMap $NAMESPACE/ferrum-nexus-key-marker (BST-6113)\"\n    fi\n  fi\n  cm_fp=$(kubectl -n \"$NAMESPACE\" get configmap \"$TARGET_BINDING_CM\" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')\n  if [ -n \"$cm_fp\" ]; then\n    if [ -n \"$marker_fp\" ] && [ \"$cm_fp\" != \"$marker_fp\" ]; then\n      refuse \"ConfigMap $NAMESPACE/$TARGET_BINDING_CM and ConfigMap $NAMESPACE/ferrum-nexus-key-marker record conflicting Nexus key fingerprints (BST-6113)\"\n    fi\n    if [ \"$actual_fp\" != \"$cm_fp\" ]; then\n      refuse \"Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)\"\n    fi\n  fi\n}\n");
         }
     }
     s.push_str("# Before anything is changed.\n");
@@ -1444,7 +1435,7 @@ fn deploy_script(
     .to_string();
     let emit_target_binding = |out: &mut String| {
         out.push_str(&format!(
-            "# Acquire the deployment Lease and establish target binding (matching `ferrum-bastion deploy`, BST-5002/5210).\nacquire_lease\ncheck_target_binding adopt\ncreate_absent_stdin <<'BASTION_TARGET_EOF'\n{binding_doc}\nBASTION_TARGET_EOF\ncheck_target_binding present\n"
+            "# Acquire the deployment Lease and establish target binding under the Lease watchdog (matching `ferrum-bastion deploy`, BST-5002/5210).\nacquire_lease\ncheck_target_binding adopt\nTARGET_BINDING_FILE=$(mktemp)\ncat >\"$TARGET_BINDING_FILE\" <<'BASTION_TARGET_EOF'\n{binding_doc}\nBASTION_TARGET_EOF\nrun_under_lease create_absent \"$TARGET_BINDING_FILE\"\ncheck_target_binding present\n"
         ));
     };
     for m in &lay.manifests {
@@ -1473,8 +1464,12 @@ fn deploy_script(
     if !target_bound_emitted {
         emit_target_binding(&mut s);
     }
-    if has_nexus_release && nexus_eso.is_none() {
-        s.push_str("verify_nexus_key_against_binding\n");
+    if has_nexus_release {
+        if nexus_eso.is_some() {
+            s.push_str("verify_nexus_eso_secret\n");
+        } else {
+            s.push_str("verify_nexus_key_against_binding\n");
+        }
     }
     if lay.config_file.is_some() {
         let labels = super::k8s_labels(ctx.eff)
@@ -1492,9 +1487,6 @@ fn deploy_script(
         ));
     }
     for r in &lay.releases {
-        if r.product == "nexus" && nexus_eso.is_some() {
-            s.push_str("verify_nexus_eso_secret\n");
-        }
         s.push_str(&check_release_call(&r.name));
         s.push_str(&format!(
             "run_under_lease helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --labels {} --wait --timeout \"$HELM_TIMEOUT\"\n",
