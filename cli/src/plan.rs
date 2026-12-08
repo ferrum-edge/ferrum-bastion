@@ -197,6 +197,39 @@ impl TargetCtx {
         CommandSpec::new("helm", argv).timeout(self.timeout + Duration::from_secs(30))
     }
 
+    pub fn helm_upgrade_reuse_values_with_sets(
+        &self,
+        rel: &kubernetes::Release,
+        sets: &[String],
+    ) -> CommandSpec {
+        let l = self.layout.as_ref();
+        let mut argv = vec![
+            "upgrade".to_string(),
+            rel.name.clone(),
+            self.dir.join(&rel.chart).display().to_string(),
+        ];
+        if let Some(l) = l {
+            argv.extend(["--kube-context".to_string(), l.context.clone()]);
+            if let Some(k) = &l.kubeconfig {
+                argv.extend(["--kubeconfig".to_string(), k.clone()]);
+            }
+            argv.extend(["--namespace".to_string(), l.namespace.clone()]);
+        }
+        argv.push("--reuse-values".into());
+        for s in sets {
+            argv.push("--set".into());
+            argv.push(s.clone());
+        }
+        argv.extend([
+            "--labels".into(),
+            self.owner_selector.clone(),
+            "--wait".into(),
+            "--timeout".into(),
+            format!("{}s", self.timeout.as_secs()),
+        ]);
+        CommandSpec::new("helm", argv).timeout(self.timeout + Duration::from_secs(30))
+    }
+
     pub fn helm(&self, args: &[&str]) -> CommandSpec {
         let mut argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         if let Some(l) = &self.layout {

@@ -37,7 +37,6 @@ OWNER=shop/staging/managed
 TARGET_NAME=eu-west
 TARGET_BINDING_CM=ferrum-bastion-target
 LEASE_NAME=bastion.shop.staging
-LEASE_HOLDER="standalone-${TARGET_NAME}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 LEASE_HELD=0
 RELEASE_COUNT=4
 RELEASE_LABELS=bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop
@@ -93,21 +92,27 @@ run_with_timeout() {
   "$@" &
   pid=$!
   set +m
+  _RWT_PID=$pid
+  trap 'if [ -n "${_RWT_PID:-}" ]; then kill_child_tree "$_RWT_PID"; _RWT_PID=""; fi; exit 143' TERM INT
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
     if [ $((now - start)) -ge "$limit" ]; then
       kill_child_tree "$pid"
+      _RWT_PID=''
+      trap - TERM INT
       return 124
     fi
     sleep "$SLEEP_STEP"
   done
   wait "$pid" || rc=$?
+  _RWT_PID=''
+  trap - TERM INT
   return "$rc"
 }
-run_under_lease() {
-  local attempt_start op_limit op_deadline now remaining renew_budget pid rc=0 last_renew
+run_under_lease_bounded() {
+  local op_limit=$1; shift
+  local attempt_start op_deadline now remaining renew_budget pid rc=0 last_renew
   attempt_start=$(date +%s)
-  op_limit=$((HELM_TIMEOUT_SECS + LEASE_CALL_TIMEOUT * 2 + 60))
   op_deadline=$((attempt_start + op_limit))
   renew_budget=$((LEASE_DURATION_SECONDS / 4))
   [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
@@ -153,6 +158,29 @@ run_under_lease() {
   ACTIVE_CHILD_PID=''
   return "$rc"
 }
+run_under_lease() {
+  run_under_lease_bounded $((HELM_TIMEOUT_SECS + LEASE_CALL_TIMEOUT * 2 + 60)) "$@"
+}
+_lease_nonce() {
+  local raw
+  if [ -r /proc/sys/kernel/random/uuid ] && IFS= read -r raw </proc/sys/kernel/random/uuid; then
+    raw=${raw//-/}
+    printf '%s' "${raw:0:16}"
+  elif command -v uuidgen >/dev/null 2>&1; then
+    raw=$(uuidgen)
+    raw=${raw//-/}
+    printf '%s' "${raw:0:16}" | tr '[:upper:]' '[:lower:]'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 8
+  elif command -v od >/dev/null 2>&1 && [ -r /dev/urandom ]; then
+    raw=$(od -An -tx1 -N8 /dev/urandom)
+    printf '%s' "${raw//[[:space:]]/}"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import secrets; print(secrets.token_hex(8))'
+  else
+    refuse "no random source available to construct unique Lease holder identity (BST-5002)"
+  fi
+}
 parse_rfc3339_epoch() {
   local ts=$1 stripped
   [ -n "$ts" ] || return 1
@@ -165,6 +193,7 @@ parse_rfc3339_epoch() {
     date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$stripped" +%s 2>/dev/null
   fi
 }
+LEASE_HOLDER="standalone-${TARGET_NAME}-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(_lease_nonce)"
 _create_lease_api() {
   local now=$1 err_file=$2
   kubectl create -f - >/dev/null 2>"$err_file" <<BASTION_LEASE_EOF

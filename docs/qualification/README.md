@@ -79,13 +79,15 @@ request or schedule. The only way to start one is the manually dispatched
 3. `prepare`: fills in a fixed stack (`tests/qualification/cloud/stacks/<provider>.yaml`) with a unique
    label `bq-<run id>`, the runner's public IPv4 address as the only allowed client (`/32`), and
    an expiry label. It then runs `ferrum-bastion validate` and `lock`.
-4. `deploy`: `ferrum-bastion plan` and `apply --yes` (tofu init, plan, apply), then `verify`.
+4. `provision`: `ferrum-bastion plan` and `provision --yes` (tofu init, plan, apply).
 5. `probe`: an HTTP request through the load balancer must get a complete answer from Edge within 15
-   minutes. A 404 is expected, because the qualification resources document has no routes.
-6. `teardown` (always, also after failure, timeout or cancellation):
+   minutes (giving cloud-init and load balancer health checks time to settle). A 404 is expected,
+   because the qualification resources document has no routes.
+6. `deploy`: `ferrum-bastion deploy --yes` and `verify` against the ready fleet.
+7. `teardown` (always, also after failure, timeout or cancellation):
    `ferrum-bastion destroy --env qual --confirm qual --delete-data`, then a fresh render, `tofu init`
    against the same remote state, and a check that the state holds no managed resource.
-7. `record`: a Markdown record with the commit, versions, lock digest, per-step exit codes and
+8. `record`: a Markdown record with the commit, versions, lock digest, per-step exit codes and
    timings, and the probe result. It is uploaded with the redacted CLI JSON output as a workflow
    artifact (30 days). Copy it into this directory as `<date>-<provider>.md` in the pull request
    that changes the provider's status.

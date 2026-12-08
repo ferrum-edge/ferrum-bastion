@@ -37,6 +37,7 @@ onboard="$repo/integrations/migration/onboard.sh"
 readonly NGINX_FIXTURE_SHA="0c583df0806b1bdc9785d9a3c3d3122a7298a7df78871440116c623d5d03faa8"
 # Stub backend image (digest-pinned): python:3.13-alpine.
 readonly STUB_IMAGE="python:3.13-alpine@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8"
+readonly STUB_UID="65532:65532"
 readonly NET="bastion-mig-it-backends"
 
 checkout=""
@@ -48,8 +49,8 @@ while [ "$#" -gt 0 ]; do
 done
 [ -d "$checkout/tests/fixtures/nginx" ] || { echo "run.sh: --migration-checkout must be a ferrum-migration v1.0.1 checkout" >&2; exit 2; }
 
-work="$here/.work/run"     # under the repository: Docker Desktop does not share every temp directory
-rm -rf "$work"; mkdir -p "$work"
+mkdir -p "$here/.work"
+work="$(mktemp -d "$here/.work/run.XXXXXX")"   # per-invocation under the repository: Docker Desktop does not share every temp directory
 results="$work/results.txt"
 : >"$results"
 failures=0
@@ -68,7 +69,15 @@ foreign_cid=""
 created_net_id=""
 created_stub_cids=()
 cleanup() {
-  for n in it-a it-b it-g it-h it-j it-l1 it-l2; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m; do
+    if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
+      [ -s "$work/$n/05-evaluation/container.id" ] ||
+      [ -s "$work/$n/05-evaluation/network.id" ] ||
+      [ -d "$work/$n/05-evaluation/state" ]
+    }; then
+      "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true
+    fi
+  done
   if [ -n "$foreign_cid" ]; then
     docker rm -f "$foreign_cid" >/dev/null 2>&1 || true
   fi
@@ -316,6 +325,34 @@ expect_true L "it-l1 container still running untouched after refused --replace" 
 expect_true L "it-l1 workdir preserved after refused --replace" test -s "$work/it-l1/onboarding-summary.md"
 "$onboard" --teardown --name it-l1 --workdir "$work/it-l1" >/dev/null 2>&1 || true
 "$onboard" --teardown --name it-l2 --workdir "$work/it-l2" >/dev/null 2>&1 || true
+
+# --- case M ------------------------------------------------------------------------------------------
+# Legacy workdir (missing network.id): when an attached debugging container blocks bridge removal,
+# teardown persists network.id BEFORE removing Edge and returns non-zero; after detaching the
+# debugging container, a second teardown removes the bridge cleanly using persisted network.id.
+rc="$(run_case it-m "$work/case-m.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+  --acceptance curl --http-port 18189 --https-port 18552)"
+check M 7 "$rc" "evaluation it-m starts on its own bridge (unreachable backends exit 7)"
+m_net_id="$(head -n1 "$work/it-m/05-evaluation/network.id")"
+rm -f "$work/it-m/05-evaluation/network.id"
+dbg_cid="$(docker run -d --network "$m_net_id" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --user "$STUB_UID" "$STUB_IMAGE" python -I -c 'import time; time.sleep(300)')"
+created_stub_cids+=("$dbg_cid")
+set +e
+"$onboard" --teardown --name it-m --workdir "$work/it-m" >"$work/case-m-td1.log" 2>&1
+m_td1_rc=$?
+set -e
+check M 6 "$m_td1_rc" "legacy teardown fails non-zero when attached container blocks bridge removal"
+expect_true M "legacy teardown persisted verified network.id before removing Edge" \
+  test "$(head -n1 "$work/it-m/05-evaluation/network.id" 2>/dev/null || true)" = "$m_net_id"
+docker rm -f "$dbg_cid" >/dev/null 2>&1 || true
+set +e
+"$onboard" --teardown --name it-m --workdir "$work/it-m" >"$work/case-m-td2.log" 2>&1
+m_td2_rc=$?
+set -e
+check M 0 "$m_td2_rc" "retry teardown succeeds after detaching extra container"
+network_absent() { ! docker network inspect "$1" >/dev/null 2>&1; }
+expect_true M "legacy bridge network removed on retry" network_absent "$m_net_id"
 
 note "failures: $failures"
 [ "$failures" -eq 0 ]

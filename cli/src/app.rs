@@ -1178,8 +1178,8 @@ fn cmd_deploy(
         }
     }
     // Before `render_deployed` writes candidate files into `deployed/`, preserve any legacy
-    // pre-`baseline/` succeeded deployment render into `baseline/` so a failed or rejected run
-    // never advances `diff`'s comparison baseline.
+    // pre-`baseline/` succeeded deployment render into `baseline/` ONLY when positive provenance
+    // links the on-disk files and render manifest to the last successful run's `renderDigest`.
     for tc in &tcs {
         if !acts_on(mode, &tc.target) {
             continue;
@@ -1189,7 +1189,7 @@ fn cmd_deploy(
             let prev = state::DeploymentRecord::load(&p.state, &stack, &env, &tc.target.name)?;
             if prev
                 .as_ref()
-                .is_none_or(|r| !never_deployed(r) && r.pending_run.is_none())
+                .is_some_and(|r| legacy_deployed_baseline_verified(&p, r, &tc.target.name))
             {
                 snapshot_render_baseline(&tc.dir, &baseline_target)?;
             }
@@ -1988,6 +1988,169 @@ fn record_deployments(
         let _ = render::write_target_scoped(&baseline_target, &p.ctx(), t, mode.render_scope())?;
     }
     Ok(())
+}
+
+/// Positively verify that a legacy pre-`baseline/` `deployed/` directory on disk matches the last
+/// succeeded run recorded on `rec`: requires `pending_run.is_none()`, `!never_deployed(rec)`, a
+/// matching succeeded [`state::RunRecord`] with `renderDigest`, intact per-file SHA-256 hashes in
+/// `bastion.render.json`, and a recomputed portable render digest across `run.targets` matching
+/// `run.render_digest`. Fails closed (`false`) if an interrupted pre-`record_attempts` render
+/// overwrote any target's files or if linkage cannot be verified.
+fn legacy_deployed_baseline_verified(
+    p: &Prepared,
+    rec: &state::DeploymentRecord,
+    target_name: &str,
+) -> bool {
+    use sha2::{Digest, Sha256};
+
+    if rec.pending_run.is_some() || never_deployed(rec) {
+        return false;
+    }
+    let Ok(run) = state::RunRecord::load(&p.state, &rec.run_id) else {
+        return false;
+    };
+    if run.status != "succeeded"
+        || run.lock_digest != rec.lock_digest
+        || !run.targets.iter().any(|t| t == target_name)
+    {
+        return false;
+    }
+    let Some(expected_rd) = run.render_digest.as_deref() else {
+        return false;
+    };
+    let scope = match run.command.as_str() {
+        "provision" => render::RenderScope::Infra,
+        "deploy" => render::RenderScope::App,
+        "apply" => render::RenderScope::Full,
+        _ => return false,
+    };
+    let ctx = p.ctx();
+    let deployed_root = p.state.deployed_dir(ctx.stack(), ctx.env());
+    let target_dir = deployed_root.join(target_name);
+    let Ok(tm_text) = std::fs::read_to_string(target_dir.join(render::MANIFEST_FILE)) else {
+        return false;
+    };
+    let Ok(tm_val) = serde_json::from_str::<Value>(&tm_text) else {
+        return false;
+    };
+    let Some(gen_ver) = tm_val
+        .get("generator")
+        .and_then(|g| g.get("version"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let base = format!("{}/", p.loaded.dir.display());
+    let state_root = p.state.root.display().to_string();
+    let default_state_root = p.loaded.dir.join(".bastion").display().to_string();
+    let mut h = Sha256::new();
+    for part in [gen_ver, rec.lock_digest.as_str()] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    for rt in &run.targets {
+        let rt_dir = deployed_root.join(rt);
+        if render::is_destroy_synthesized(&rt_dir) {
+            return false;
+        }
+        let Ok(m_text) = std::fs::read_to_string(rt_dir.join(render::MANIFEST_FILE)) else {
+            return false;
+        };
+        let Ok(m_val) = serde_json::from_str::<Value>(&m_text) else {
+            return false;
+        };
+        if m_val.get("stack").and_then(Value::as_str) != Some(ctx.stack())
+            || m_val.get("environment").and_then(Value::as_str) != Some(ctx.env())
+            || m_val.get("target").and_then(Value::as_str) != Some(rt.as_str())
+            || m_val.get("lockDigest").and_then(Value::as_str) != Some(rec.lock_digest.as_str())
+        {
+            return false;
+        }
+        let Some(files_map) = m_val.get("files").and_then(Value::as_object) else {
+            return false;
+        };
+        let has_infra = files_map.keys().any(|k| k.starts_with("infrastructure/"));
+        let mut entries: Vec<(&str, &str)> = Vec::new();
+        for (path, val) in files_map {
+            if path == render::MANIFEST_FILE {
+                continue;
+            }
+            let include = match scope {
+                render::RenderScope::Full => true,
+                render::RenderScope::App => !path.starts_with("infrastructure/"),
+                render::RenderScope::Infra => {
+                    has_infra && (path.starts_with("infrastructure/") || path == "README.md")
+                }
+            };
+            if !include {
+                continue;
+            }
+            let Some(sha) = val.as_str() else {
+                return false;
+            };
+            entries.push((path.as_str(), sha));
+        }
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let rel_paths: Vec<String> = p
+            .eff
+            .env
+            .targets
+            .iter()
+            .find(|t| &t.name == rt)
+            .map(|t| {
+                let mut rels = Vec::new();
+                if let Some(inv) = t.vm.as_ref().and_then(|v| v.inventory_file.as_ref()) {
+                    rels.push(inv.clone());
+                }
+                if let Some(kc) = t.kubernetes.as_ref().and_then(|k| k.kubeconfig.as_ref()) {
+                    rels.push(kc.clone());
+                }
+                if let Some(cf) = p.eff.products.edge.config_file.as_ref() {
+                    rels.push(cf.clone());
+                }
+                rels
+            })
+            .unwrap_or_default();
+        for (path, expected_sha) in entries {
+            let Ok(raw) = std::fs::read(rt_dir.join(path)) else {
+                return false;
+            };
+            if format!("sha256:{}", crate::util::sha256_hex(&raw)) != expected_sha {
+                return false;
+            }
+            let contents = match std::str::from_utf8(&raw) {
+                Ok(text) => {
+                    let mut norm = text.to_string();
+                    if state_root != default_state_root {
+                        norm = norm.replace(&state_root, "./.bastion");
+                    }
+                    for rel in &rel_paths {
+                        if !std::path::Path::new(rel).is_absolute() {
+                            let resolved = p.loaded.resolve(rel).display().to_string();
+                            norm = norm.replace(&resolved, rel);
+                        }
+                    }
+                    plan::normalize_portable_base(&norm, &base).into_bytes()
+                }
+                Err(_) => raw,
+            };
+            for part in [rt.as_bytes(), path.as_bytes(), &contents] {
+                h.update((part.len() as u64).to_be_bytes());
+                h.update(part);
+            }
+        }
+    }
+    if scope != render::RenderScope::Infra
+        && let Some(path) = ctx.edge_config_path()
+    {
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        h.update(b"edge-config");
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(&bytes);
+    }
+    format!("sha256:{}", hex::encode(h.finalize())) == expected_rd
 }
 
 /// Copy the tracked rendered files (and `bastion.render.json`) of a prior succeeded deployment
@@ -2951,14 +3114,24 @@ fn cmd_diff(s: &Session) -> Result<Report> {
             baseline_target
         } else {
             let prev = state::DeploymentRecord::load(&p.state, ctx.stack(), ctx.env(), &t.name)?;
-            if prev.as_ref().is_some_and(never_deployed) {
+            let legacy_dir = deployed.join(&t.name);
+            if prev.as_ref().is_some_and(never_deployed) || (prev.is_none() && !legacy_dir.is_dir())
+            {
                 baseline_target
-            } else if let Some(pending) = prev.as_ref().and_then(|r| r.pending_run.as_deref()) {
+            } else if prev
+                .as_ref()
+                .is_some_and(|r| legacy_deployed_baseline_verified(&p, r, &t.name))
+            {
+                legacy_dir
+            } else {
                 changed_any = true;
-                human.push_str(&format!(
-                    "{}: baseline unavailable (last attempt '{}' did not succeed before baseline tracking was established; run deploy to establish a baseline)\n",
-                    t.name, pending
-                ));
+                let reason = match prev.as_ref().and_then(|r| r.pending_run.as_deref()) {
+                    Some(pending) => format!(
+                        "last attempt '{pending}' did not succeed before baseline tracking was established; run deploy to establish a baseline"
+                    ),
+                    None => "legacy deployed files could not be verified against the last successful run; run deploy to establish a baseline".to_string(),
+                };
+                human.push_str(&format!("{}: baseline unavailable ({reason})\n", t.name));
                 items.push(json!({
                     "target": t.name,
                     "deployed": true,
@@ -2969,8 +3142,6 @@ fn cmd_diff(s: &Session) -> Result<Report> {
                     "diff": ""
                 }));
                 continue;
-            } else {
-                deployed.join(&t.name)
             }
         };
         let old: Vec<String> = render::previous_files(&dir).unwrap_or_default();

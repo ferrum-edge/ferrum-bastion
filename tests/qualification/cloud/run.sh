@@ -6,7 +6,7 @@
 # phrase, a protected GitHub environment with required reviewers, OIDC credentials and a hard
 # time limit. Running it by hand requires the same authorization phrase.
 #
-# Usage: run.sh authorize | prepare | deploy | probe | teardown | record
+# Usage: run.sh authorize | prepare | provision | probe | deploy | teardown | record
 #        run.sh endpoints <outputs.json> | state-addresses <tofu show -json file>   (offline helpers)
 #
 # Environment (all non-secret identifiers; credentials come from the ambient OIDC session):
@@ -156,11 +156,17 @@ PY
   log "prepared $WORK/ferrum-stack.yaml (ingress $cidr, expires $expires)"
 }
 
-cmd_deploy() {
+cmd_provision() {
   check_inputs
   [ -f "$WORK/ferrum-stack.yaml" ] || die "run prepare first"
   step plan bastion plan --env "$ENV_NAME" -o json >"$WORK/plan.json"
-  step apply bastion apply --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/apply.json"
+  step provision bastion provision --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/provision.json"
+}
+
+cmd_deploy() {
+  check_inputs
+  [ -f "$WORK/ferrum-stack.yaml" ] || die "run prepare first"
+  step deploy bastion deploy --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/deploy.json"
   step verify bastion verify --env "$ENV_NAME" --non-interactive -o json >"$WORK/verify.json"
 }
 
@@ -255,6 +261,7 @@ cmd_record() {
 case "${1:-}" in
   authorize) cmd_authorize ;;
   prepare) cmd_prepare ;;
+  provision) cmd_provision ;;
   deploy) cmd_deploy ;;
   probe) cmd_probe ;;
   teardown) cmd_teardown ;;
@@ -262,5 +269,5 @@ case "${1:-}" in
   # Offline helpers (no cloud access), exercised by tests/unit/qualification_helpers.sh.
   endpoints) [ "$#" -eq 2 ] || { echo "usage: $0 endpoints <outputs.json>" >&2; exit 2; }; http_endpoints "$2" ;;
   state-addresses) [ "$#" -eq 2 ] || { echo "usage: $0 state-addresses <tofu show -json file>" >&2; exit 2; }; state_addresses "$2" ;;
-  *) echo "usage: $0 authorize|prepare|deploy|probe|teardown|record" >&2; exit 2 ;;
+  *) echo "usage: $0 authorize|prepare|provision|probe|deploy|teardown|record" >&2; exit 2 ;;
 esac

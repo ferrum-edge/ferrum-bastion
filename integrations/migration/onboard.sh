@@ -185,6 +185,18 @@ teardown_env() {
       --filter "label=com.ferrumedge.bastion.environment=evaluation" \
       --filter "label=com.ferrumedge.bastion.ownership=managed")"
   fi
+  if [ "$has_workdir" = 1 ] && [ ! -s "$wd_abs/05-evaluation/network.id" ] && [ -n "$attached_net_ids" ]; then
+    while IFS= read -r net_id; do
+      [ -n "$net_id" ] || continue
+      net_name="$(docker network inspect -f '{{.Name}}' "$net_id" 2>/dev/null || true)"
+      net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$net_id" 2>/dev/null || true)"
+      if [ "$net_name" = "${project}-net" ] && [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
+        mkdir -p "$wd_abs/05-evaluation"
+        printf '%s\n' "$net_id" >"$wd_abs/05-evaluation/network.id"
+        break
+      fi
+    done <<<"$attached_net_ids"
+  fi
   if [ -n "$ids" ]; then
     while IFS= read -r cid; do
       [ -n "$cid" ] || continue
@@ -197,25 +209,14 @@ teardown_env() {
   if [ "$has_workdir" = 1 ]; then
     if [ -s "$wd_abs/05-evaluation/network.id" ]; then
       rec_net_id="$(head -n1 "$wd_abs/05-evaluation/network.id")"
-      net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$rec_net_id" 2>/dev/null || true)"
-      if [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
-        docker network rm "$rec_net_id" >/dev/null && log "removed network ${project}-net ($rec_net_id)"
-      fi
-    elif [ -n "$attached_net_ids" ]; then
-      local removed_legacy_net=0
-      while IFS= read -r net_id; do
-        [ -n "$net_id" ] || continue
-        net_name="$(docker network inspect -f '{{.Name}}' "$net_id" 2>/dev/null || true)"
-        net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$net_id" 2>/dev/null || true)"
-        if [ "$net_name" = "${project}-net" ] && [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
-          docker network rm "$net_id" >/dev/null && log "removed legacy network ${project}-net ($net_id)"
-          removed_legacy_net=1
-        fi
-      done <<<"$attached_net_ids"
-      if [ "$removed_legacy_net" = 0 ] && net_id="$(docker network inspect -f '{{.Id}}' "${project}-net" 2>/dev/null)" && [ -n "$net_id" ]; then
-        net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$net_id" 2>/dev/null || true)"
+      if docker network inspect "$rec_net_id" >/dev/null 2>&1; then
+        net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$rec_net_id" 2>/dev/null || true)"
         if [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
-          log "warning: leaving legacy network ${project}-net ($net_id) because it was not recorded in $wd_abs/05-evaluation/network.id or attached to the removed container; remove manually if unused"
+          if docker network rm "$rec_net_id" >/dev/null; then
+            log "removed network ${project}-net ($rec_net_id)"
+          else
+            die "$EXIT_DEPLOY" "failed to remove network ${project}-net ($rec_net_id); detach any attached containers and re-run --teardown"
+          fi
         fi
       fi
     elif net_id="$(docker network inspect -f '{{.Id}}' "${project}-net" 2>/dev/null)" && [ -n "$net_id" ]; then
@@ -227,7 +228,11 @@ teardown_env() {
   elif net_id="$(docker network inspect -f '{{.Id}}' "${project}-net" 2>/dev/null)" && [ -n "$net_id" ]; then
     net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$net_id" 2>/dev/null || true)"
     if [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
-      docker network rm "$net_id" >/dev/null && log "removed network ${project}-net ($net_id)"
+      if docker network rm "$net_id" >/dev/null; then
+        log "removed network ${project}-net ($net_id)"
+      else
+        die "$EXIT_DEPLOY" "failed to remove network ${project}-net ($net_id); detach any attached containers and re-run --teardown"
+      fi
     fi
   fi
 }

@@ -3170,6 +3170,12 @@ impl<'a> Executor<'a> {
                     false,
                 )?;
             }
+            if o.kind == "ExternalSecret"
+                && o.produces.as_deref() == Some("ferrum-nexus-credentials")
+                && let Some(eso_ref) = nexus_eso_ref(self.ctx.eff)
+            {
+                self.transition_legacy_eso_nexus_to_immutable_pin(tc, lay, &eso_ref)?;
+            }
             self.put_owned(
                 tc,
                 (&o.resource, &o.name, &o.display(ns)),
@@ -5637,6 +5643,150 @@ impl<'a> Executor<'a> {
         Ok(Some((sv, fp)))
     }
 
+    /// When upgrading an existing ESO-backed `Deployment/ferrum-nexus` that still reads
+    /// `NEXUS_SECRET_KEY` directly from mutable `ferrum-nexus-credentials`, verify the live key
+    /// against established provenance, stage the Bastion-owned `immutable: true` Secret
+    /// `ferrum-nexus-key-<fp12>`, and roll `ferrum-nexus` onto that pin BEFORE applying
+    /// `ExternalSecret/ferrum-nexus-credentials` with `refreshInterval: 1h`. That guarantees ESO
+    /// cannot overwrite the last cluster copy of key A before pinning completes.
+    fn transition_legacy_eso_nexus_to_immutable_pin(
+        &self,
+        tc: &TargetCtx,
+        lay: &kubernetes::Layout,
+        eso_ref: &crate::state::EsoKeyRef,
+    ) -> Result<()> {
+        if self
+            .owned_nexus_deployment_secret_key_secret(tc)?
+            .as_deref()
+            != Some("ferrum-nexus-credentials")
+        {
+            return Ok(());
+        }
+        let ns = lay.namespace.as_str();
+        let rec_fp = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )?
+        .and_then(|r| r.kubernetes)
+        .and_then(|k| k.external_nexus_key_fingerprint);
+        let cm_fp = self.target_binding_eso_metadata(tc)?.fingerprint;
+        let expected_fp = match (rec_fp, cm_fp) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "refusing to transition ferrum-nexus on target {} to immutable key pin: local DeploymentRecord and ConfigMap {ns}/{} record conflicting ESO Nexus key fingerprints",
+                        tc.target.name,
+                        kubernetes::TARGET_BINDING_CM
+                    ),
+                ));
+            }
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if expected_fp.is_none() && !tc.had_prior_state {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to transition established ESO-backed ferrum-nexus on target {} from a fresh state directory: neither ConfigMap {ns}/{} nor local state records nexusEsoFingerprint",
+                    tc.target.name,
+                    kubernetes::TARGET_BINDING_CM
+                ),
+            ));
+        }
+        if !self.secret_owned_by_external_secret(
+            tc,
+            "ferrum-nexus-credentials",
+            "ferrum-nexus-credentials",
+        )? {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to transition ferrum-nexus on target {}: Secret {ns}/ferrum-nexus-credentials is not owned by ExternalSecret ferrum-nexus-credentials",
+                    tc.target.name
+                ),
+            ));
+        }
+        let Some((verified_key, actual_fp)) = self.read_k8s_nexus_secret_key_value_and_fp_bounded(
+            tc,
+            ns,
+            "ferrum-nexus-credentials",
+            Duration::from_secs(30).min(tc.timeout),
+        )?
+        else {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to transition ferrum-nexus on target {}: live Secret {ns}/ferrum-nexus-credentials is missing secret-key before immutable pinning",
+                    tc.target.name
+                ),
+            ));
+        };
+        if let Some(exp) = expected_fp.as_deref()
+            && actual_fp != exp
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to transition ferrum-nexus on target {}: live Secret {ns}/ferrum-nexus-credentials/secret-key does not match established Nexus key fingerprint before immutable pinning",
+                    tc.target.name
+                ),
+            ));
+        }
+        let mut merged_eso_storage = nexus_storage_mode(self.ctx.eff, lay).map(str::to_string);
+        if let Some(rec) = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )? && let Some(k) = rec.kubernetes.as_ref()
+        {
+            for st in k.all_nexus_storages() {
+                merged_eso_storage = merge_target_binding_nexus_storage(
+                    merged_eso_storage.as_deref(),
+                    Some(st.as_str()),
+                );
+            }
+        }
+        self.persist_target_binding_eso_metadata(
+            tc,
+            ns,
+            &actual_fp,
+            Some(eso_ref),
+            merged_eso_storage.as_deref(),
+        )?;
+        if let Some(mut rec) = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )? && let Some(k) = rec.kubernetes.as_mut()
+        {
+            if k.external_nexus_key_fingerprint.is_none() {
+                k.external_nexus_key_fingerprint = Some(actual_fp.clone());
+            }
+            if k.external_nexus_eso_ref.is_none() {
+                k.external_nexus_eso_ref =
+                    Some(crate::state::StoredEsoKeyRef::Structured(eso_ref.clone()));
+            }
+            rec.save(self.ctx.state)?;
+        }
+        let pinned =
+            self.ensure_immutable_nexus_eso_key_secret(tc, ns, &actual_fp, &verified_key)?;
+        if let Some(nexus_rel) = lay.releases.iter().find(|r| r.product == "nexus") {
+            self.check_release_owner(tc, lay, &nexus_rel.name)?;
+            self.k8s_renew_lease(tc)?;
+            self.run(&tc.helm_upgrade_reuse_values_with_sets(
+                nexus_rel,
+                &[format!("secretKeySecret={pinned}")],
+            ))?;
+        }
+        Ok(())
+    }
+
     /// Stage the verified ESO `NEXUS_SECRET_KEY` into a Bastion-owned `immutable: true` Secret
     /// named `ferrum-nexus-key-<fp12>`, verifying ownership, immutability, and exact fingerprint.
     fn ensure_immutable_nexus_eso_key_secret(
@@ -6199,7 +6349,10 @@ impl<'a> Executor<'a> {
                         .as_deref()
                         == Some(live_sec))
             {
-                matches!(self.live_owner(tc, "secret", live_sec)?, LiveOwner::Ours)
+                matches!(
+                    self.live_owner(tc, "secret", live_sec)?,
+                    LiveOwner::Ours | LiveOwner::Absent
+                )
             } else {
                 false
             };

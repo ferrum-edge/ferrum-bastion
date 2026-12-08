@@ -180,14 +180,18 @@ jobs:
           QUAL_PROJECT_ID: ${{ vars.BASTION_QUAL_GCP_PROJECT_ID }}
         run: tests/qualification/cloud/run.sh prepare
 
-      - name: Provision, deploy and verify
+      - name: Provision infrastructure
         if: inputs.mode == 'qualify'
         timeout-minutes: ${{ fromJSON(inputs.ttl_minutes) }}
-        run: tests/qualification/cloud/run.sh deploy
-      - name: Probe the gateway endpoint
+        run: tests/qualification/cloud/run.sh provision
+      - name: Probe the gateway endpoint (wait for readiness)
         if: inputs.mode == 'qualify'
         timeout-minutes: 20
         run: tests/qualification/cloud/run.sh probe
+      - name: Deploy and verify
+        if: inputs.mode == 'qualify'
+        timeout-minutes: 20
+        run: tests/qualification/cloud/run.sh deploy
 
       # Fresh credentials for teardown, so a long deploy or probe cannot leave it with an expired
       # session. GCP (workload identity federation) and Azure (ARM_USE_OIDC) mint new tokens from
