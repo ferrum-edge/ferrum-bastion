@@ -306,6 +306,34 @@ done
 record "zero-host inventory guard: site.yml, verify.yml and remove.yml refuse an inventory with no Ferrum hosts (controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
+# Limited required-product-group guard: when the CLI passes `--limit <hosts>` (which drops Play 1's
+# implicit `localhost`), Play 2's pre_tasks must still refuse a missing `bastion_required_groups`
+# entry before `ferrum_host` or any product role runs.
+t0=$(now)
+cat >"$work/missing-group-inv.yml" <<'YAML'
+all:
+  children:
+    ferrum_edge:
+      hosts:
+        gw-1:
+          ansible_connection: local
+          ansible_become: false
+YAML
+rc=0
+log="$work/missing-required-group.log"
+ANSIBLE_CONFIG="$bundle/ansible.cfg" ansible-playbook -i "$work/missing-group-inv.yml" \
+  --limit gw-1 \
+  -e '{"bastion_allowed_hosts": ["gw-1"], "bastion_required_groups": ["ferrum_foundry"]}' \
+  "$bundle/playbooks/site.yml" >"$log" 2>&1 || rc=$?
+if ! { [[ $rc -ne 0 ]] \
+  && grep -q "Required Ferrum product group 'ferrum_foundry' has no allowed hosts" "$log" \
+  && ! grep -q 'ferrum_host :' "$log"; }; then
+  tail -30 "$log" >&2
+  die "limited required-group guard: expected site.yml --limit gw-1 to fail before ferrum_host (exit $rc)"
+fi
+record "limited required-group guard: site.yml with --limit refuses missing bastion_required_groups before ferrum_host (controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
+
 if [[ $static_only -eq 1 ]]; then
   status="PASS (static only)"
   exit 0

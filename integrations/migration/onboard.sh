@@ -125,11 +125,27 @@ readonly label_purpose="com.ferrumedge.bastion.purpose=migration-evaluation"
 is_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]; }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 3600 ]; }
 
+recorded_workdir_project() {
+  local dir=$1 rec=""
+  if [ -f "$dir/.ferrum-migration-onboarding" ]; then
+    rec="$(awk -F= '$1 == "project" { print $2; exit }' "$dir/.ferrum-migration-onboarding" 2>/dev/null || true)"
+  fi
+  if [ -z "$rec" ] && [ -f "$dir/05-evaluation/ferrum-stack.yaml" ]; then
+    rec="$(awk -F': *' '/^[[:space:]]*projectName:[[:space:]]*/ { gsub(/["'\'']/, "", $2); print $2; exit }' "$dir/05-evaluation/ferrum-stack.yaml" 2>/dev/null || true)"
+  fi
+  printf '%s' "$rec"
+}
+
 teardown_env() {
   command -v docker >/dev/null 2>&1 || die "$EXIT_PREREQ" "docker is required"
-  local wd_abs="" via="container"
+  local wd_abs="" via="container" rec_project="" has_workdir=0
   if [ -d "$workdir" ]; then
+    has_workdir=1
     wd_abs="$(cd "$workdir" && pwd)"
+    rec_project="$(recorded_workdir_project "$wd_abs")"
+    if [ -n "$rec_project" ] && [ "$rec_project" != "$project" ]; then
+      die "$EXIT_USAGE" "$workdir belongs to evaluation project '$rec_project', not '$project'; pass matching --name or a different --workdir"
+    fi
     [ -f "$wd_abs/05-evaluation/deploy-path.txt" ] && via="$(head -n1 "$wd_abs/05-evaluation/deploy-path.txt")"
   fi
   if [ "$via" = "bastion" ]; then
@@ -144,23 +160,48 @@ teardown_env() {
     log "ferrum-bastion destroy: done"
     return 0
   fi
-  local ids cid net_id net_ok
-  ids="$(docker ps -aq \
-    --filter "name=^/${container}$" \
-    --filter "label=$label_purpose" \
-    --filter "label=com.ferrumedge.bastion.stack=$project" \
-    --filter "label=com.ferrumedge.bastion.environment=evaluation" \
-    --filter "label=com.ferrumedge.bastion.ownership=managed")"
+  local ids="" cid="" c_meta="" rec_cid="" rec_net_id="" net_id="" net_ok=""
+  if [ "$has_workdir" = 1 ]; then
+    if [ -s "$wd_abs/05-evaluation/container.id" ]; then
+      rec_cid="$(head -n1 "$wd_abs/05-evaluation/container.id")"
+      c_meta="$(docker inspect -f '{{.Name}}|{{index .Config.Labels "com.ferrumedge.bastion.purpose"}}|{{index .Config.Labels "com.ferrumedge.bastion.stack"}}|{{index .Config.Labels "com.ferrumedge.bastion.environment"}}|{{index .Config.Labels "com.ferrumedge.bastion.ownership"}}' "$rec_cid" 2>/dev/null || true)"
+      if [ "$c_meta" = "/${container}|migration-evaluation|${project}|evaluation|managed" ]; then
+        ids="$rec_cid"
+      fi
+    elif [ ! -f "$wd_abs/.ferrum-migration-onboarding" ] && [ ! -d "$wd_abs/05-evaluation" ]; then
+      ids="$(docker ps -aq \
+        --filter "name=^/${container}$" \
+        --filter "label=$label_purpose" \
+        --filter "label=com.ferrumedge.bastion.stack=$project" \
+        --filter "label=com.ferrumedge.bastion.environment=evaluation" \
+        --filter "label=com.ferrumedge.bastion.ownership=managed")"
+    fi
+  else
+    ids="$(docker ps -aq \
+      --filter "name=^/${container}$" \
+      --filter "label=$label_purpose" \
+      --filter "label=com.ferrumedge.bastion.stack=$project" \
+      --filter "label=com.ferrumedge.bastion.environment=evaluation" \
+      --filter "label=com.ferrumedge.bastion.ownership=managed")"
+  fi
   if [ -n "$ids" ]; then
     while IFS= read -r cid; do
       [ -n "$cid" ] || continue
-      [ -n "$wd_abs" ] && docker logs "$cid" >"$wd_abs/05-evaluation/edge.log" 2>&1 || true
+      [ -n "$wd_abs" ] && [ -d "$wd_abs/05-evaluation" ] && docker logs "$cid" >"$wd_abs/05-evaluation/edge.log" 2>&1 || true
       docker rm -f "$cid" >/dev/null && log "removed container $container ($cid)"
     done <<<"$ids"
   else
-    log "no owned container $container labelled $label_purpose for stack $project"
+    log "no owned container $container recorded for this evaluation"
   fi
-  if net_id="$(docker network inspect -f '{{.Id}}' "${project}-net" 2>/dev/null)" && [ -n "$net_id" ]; then
+  if [ "$has_workdir" = 1 ]; then
+    if [ -s "$wd_abs/05-evaluation/network.id" ]; then
+      rec_net_id="$(head -n1 "$wd_abs/05-evaluation/network.id")"
+      net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$rec_net_id" 2>/dev/null || true)"
+      if [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
+        docker network rm "$rec_net_id" >/dev/null && log "removed network ${project}-net ($rec_net_id)"
+      fi
+    fi
+  elif net_id="$(docker network inspect -f '{{.Id}}' "${project}-net" 2>/dev/null)" && [ -n "$net_id" ]; then
     net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$net_id" 2>/dev/null || true)"
     if [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
       docker network rm "$net_id" >/dev/null && log "removed network ${project}-net ($net_id)"
@@ -235,6 +276,11 @@ if [ -e "$workdir" ]; then
   if [ -n "$(ls -A "$workdir" 2>/dev/null)" ]; then
     [ "$replace" = 1 ] || die "$EXIT_USAGE" "$workdir is not empty (use --replace to reuse it, or pick a new --workdir)"
     [ -f "$workdir/.ferrum-migration-onboarding" ] || die "$EXIT_USAGE" "$workdir was not created by onboard.sh; refusing --replace"
+    wd_check="$(cd "$workdir" && pwd)"
+    rec_project="$(recorded_workdir_project "$wd_check")"
+    if [ -n "$rec_project" ] && [ "$rec_project" != "$project" ]; then
+      die "$EXIT_USAGE" "$workdir belongs to evaluation project '$rec_project', not '$project'; refusing --replace"
+    fi
     teardown_env
     rm -rf "${workdir:?}/01-inspect" "${workdir:?}/02-convert" "${workdir:?}/03-config" "${workdir:?}/04-validate" \
       "${workdir:?}/05-evaluation" "${workdir:?}/06-acceptance"
@@ -245,7 +291,7 @@ mkdir -p "$workdir"
 chmod 0700 "$workdir"
 wd="$(cd "$workdir" && pwd)"
 readonly wd
-: >"$wd/.ferrum-migration-onboarding"
+printf 'project=%s\n' "$project" >"$wd/.ferrum-migration-onboarding"
 summary="$wd/onboarding-summary.md"
 {
   echo "# Migration onboarding summary: $name"
@@ -466,7 +512,7 @@ else
     if ! docker network inspect "$net" >/dev/null 2>&1; then
       docker network create --driver bridge --label "$label_purpose" \
         --label "com.ferrumedge.bastion.stack=$project" --label "com.ferrumedge.bastion.environment=evaluation" \
-        --label "com.ferrumedge.bastion.ownership=managed" "$net" >/dev/null
+        --label "com.ferrumedge.bastion.ownership=managed" "$net" >"$ev/network.id"
     fi
   else
     docker network inspect "$eval_network" >/dev/null 2>&1 || die "$EXIT_DEPLOY" "--eval-network $eval_network does not exist"

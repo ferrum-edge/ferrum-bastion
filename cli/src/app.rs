@@ -1177,6 +1177,21 @@ fn cmd_deploy(
             }
         }
     }
+    // Before `render_deployed` writes candidate files into `deployed/`, preserve any legacy
+    // pre-`baseline/` succeeded deployment render into `baseline/` so a failed or rejected run
+    // never advances `diff`'s comparison baseline.
+    for tc in &tcs {
+        if !acts_on(mode, &tc.target) {
+            continue;
+        }
+        let baseline_target = p.state.baseline_dir(&stack, &env).join(&tc.target.name);
+        if !baseline_target.is_dir() && tc.dir.join(render::MANIFEST_FILE).is_file() {
+            let prev = state::DeploymentRecord::load(&p.state, &stack, &env, &tc.target.name)?;
+            if prev.as_ref().is_none_or(|r| !never_deployed(r)) {
+                snapshot_render_baseline(&tc.dir, &baseline_target)?;
+            }
+        }
+    }
     let (_, rdiags) = render_deployed(s, &p, mode)?;
     for d in &rdiags {
         (s.log)(&d.to_string());
@@ -1966,6 +1981,31 @@ fn record_deployments(
             record.data_kept_by = previous.and_then(|r| r.data_kept_by);
         }
         record.save(&p.state)?;
+        let baseline_target = p.state.baseline_dir(stack, env).join(&t.name);
+        let _ = render::write_target_scoped(&baseline_target, &p.ctx(), t, mode.render_scope())?;
+    }
+    Ok(())
+}
+
+/// Copy the tracked rendered files (and `bastion.render.json`) of a prior succeeded deployment
+/// from `src` (`deployed/<target>`) into `dst` (`baseline/<target>`) before candidate files
+/// overwrite `deployed/<target>`. Never copies `.terraform/`, state files, or secrets.
+fn snapshot_render_baseline(src: &Path, dst: &Path) -> Result<()> {
+    let files = render::previous_files(src).unwrap_or_default();
+    std::fs::create_dir_all(dst).map_err(|e| BastionError::io(dst.display(), e))?;
+    for rel in files
+        .into_iter()
+        .chain(std::iter::once(render::MANIFEST_FILE.to_string()))
+    {
+        let from = src.join(&rel);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dst.join(&rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| BastionError::io(parent.display(), e))?;
+        }
+        std::fs::copy(&from, &to).map_err(|e| BastionError::io(to.display(), e))?;
     }
     Ok(())
 }
@@ -2897,12 +2937,25 @@ fn cmd_diff(s: &Session) -> Result<Report> {
     let p = s.prepare(false, false)?;
     let ctx = p.ctx();
     let deployed = p.state.deployed_dir(ctx.stack(), ctx.env());
+    let baseline = p.state.baseline_dir(ctx.stack(), ctx.env());
     let mut items = Vec::new();
     let mut human = String::new();
     let mut changed_any = false;
     for t in s.selected(&p.eff) {
         let tr = render::render_target(&ctx, t)?;
-        let dir = deployed.join(&t.name);
+        let baseline_target = baseline.join(&t.name);
+        let dir = if baseline_target.is_dir() {
+            baseline_target
+        } else {
+            let prior_never_deployed =
+                state::DeploymentRecord::load(&p.state, ctx.stack(), ctx.env(), &t.name)?
+                    .is_some_and(|r| never_deployed(&r));
+            if prior_never_deployed {
+                baseline_target
+            } else {
+                deployed.join(&t.name)
+            }
+        };
         let old: Vec<String> = render::previous_files(&dir).unwrap_or_default();
         let mut added = Vec::new();
         let mut changed = Vec::new();
@@ -3565,15 +3618,18 @@ fn cmd_destroy(
             }
         }
         remove_deployed_render(&root.join(name))?;
+        remove_deployed_render(&p.state.baseline_dir(&stack, &env).join(name))?;
         if tc.dir != root.join(name) {
             remove_deployed_render(&tc.dir)?;
         }
     }
     if failed == 0 && s.g().targets.is_empty() {
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(p.state.baseline_dir(&stack, &env));
     }
     // An environment none of whose targets keeps a render.
     let _ = std::fs::remove_dir(&root);
+    let _ = std::fs::remove_dir(p.state.baseline_dir(&stack, &env));
     let mut human = String::new();
     for a in &actions {
         human.push_str(&format!(

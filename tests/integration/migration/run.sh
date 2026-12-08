@@ -64,9 +64,13 @@ check() {  # check <case> <expected> <actual> <text>
 
 shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
+foreign_cid=""
 cleanup() {
-  for n in it-a it-b it-g it-h it-j; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
-  docker rm -f it-k-mig-eval-edge bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
+  if [ -n "$foreign_cid" ]; then
+    docker rm -f "$foreign_cid" >/dev/null 2>&1 || true
+  fi
+  docker rm -f bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
     bastion-mig-it-kong9000 >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -279,6 +283,33 @@ expect_true K "foreign container still exists with the same ID after failed onbo
 expect_true K "foreign container still exists after --teardown" \
   test "$(docker inspect -f '{{.Id}}' it-k-mig-eval-edge 2>/dev/null || true)" = "$foreign_cid"
 docker rm -f "$foreign_cid" >/dev/null 2>&1 || true
+foreign_cid=""
+
+# --- case L ------------------------------------------------------------------------------------------
+# Mismatched --name with --replace against another evaluation's workdir must refuse (exit 2) without
+# tearing down either evaluation or wiping the workdir.
+rc="$(run_case it-l1 "$work/case-l1.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+  --acceptance curl --eval-network "$NET" --http-port 18186 --https-port 18549)"
+check L 0 "$rc" "first evaluation it-l1 starts cleanly"
+rc="$(run_case it-l2 "$work/case-l2.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+  --acceptance curl --eval-network "$NET" --http-port 18187 --https-port 18550)"
+check L 0 "$rc" "second evaluation it-l2 starts cleanly"
+l1_cid="$(head -n1 "$work/it-l1/05-evaluation/container.id")"
+l2_cid="$(head -n1 "$work/it-l2/05-evaluation/container.id")"
+set +e
+"$onboard" --name it-l2 --workdir "$work/it-l1" --replace --from nginx --input "$work/nginx.conf" \
+  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18188 --https-port 18551 \
+  >"$work/case-l-mismatch.log" 2>&1
+l_rc=$?
+set -e
+check L 2 "$l_rc" "mismatched --name/--workdir --replace refuses (exit 2)"
+expect_true L "it-l2 container still running untouched after refused --replace" \
+  test "$(docker inspect -f '{{.State.Running}}' "$l2_cid" 2>/dev/null || true)" = "true"
+expect_true L "it-l1 container still running untouched after refused --replace" \
+  test "$(docker inspect -f '{{.State.Running}}' "$l1_cid" 2>/dev/null || true)" = "true"
+expect_true L "it-l1 workdir preserved after refused --replace" test -s "$work/it-l1/onboarding-summary.md"
+"$onboard" --teardown --name it-l1 --workdir "$work/it-l1" >/dev/null 2>&1 || true
+"$onboard" --teardown --name it-l2 --workdir "$work/it-l2" >/dev/null 2>&1 || true
 
 note "failures: $failures"
 [ "$failures" -eq 0 ]

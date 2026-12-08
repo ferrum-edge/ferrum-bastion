@@ -76,6 +76,11 @@ impl StateDir {
     pub fn deployed_dir(&self, stack: &str, env: &str) -> PathBuf {
         self.root.join("deployed").join(stack).join(env)
     }
+    /// Last successfully deployed render baseline used by `diff` (advanced only after a target's
+    /// deployment/provision succeeds, so failed or pre-mutation-rejected runs never mask changes).
+    pub fn baseline_dir(&self, stack: &str, env: &str) -> PathBuf {
+        self.root.join("baseline").join(stack).join(env)
+    }
     pub fn summary_file(&self, stack: &str, env: &str) -> PathBuf {
         self.root
             .join("summaries")

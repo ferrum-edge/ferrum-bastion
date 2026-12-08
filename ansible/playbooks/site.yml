@@ -39,6 +39,19 @@
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
   any_errors_fatal: true
   pre_tasks:
+    - name: Assert every required Ferrum product group has an allowed host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get(item, [])
+             | intersect(bastion_allowed_hosts | default(groups.get(item, [])))
+             | length) > 0
+        fail_msg: >-
+          Required Ferrum product group '{{ item }}' has no allowed hosts in the inventory;
+          refusing to mutate hosts or treat a skipped product as succeeded.
+        quiet: true
+      loop: "{{ bastion_required_groups | default([]) }}"
+
     - name: Require host to be in bastion_allowed_hosts when constrained
       ansible.builtin.assert:
         that:

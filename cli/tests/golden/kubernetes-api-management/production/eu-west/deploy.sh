@@ -140,36 +140,58 @@ run_under_lease() {
   ACTIVE_CHILD_PID=''
   return "$rc"
 }
+parse_rfc3339_epoch() {
+  local ts=$1 stripped
+  [ -n "$ts" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, datetime; s = sys.argv[1].replace("Z", "+00:00"); print(int(datetime.datetime.fromisoformat(s).timestamp()))' "$ts" 2>/dev/null
+  elif date -u -d "$ts" +%s >/dev/null 2>&1; then
+    date -u -d "$ts" +%s
+  else
+    stripped=$(printf '%s' "$ts" | sed -E 's/\.[0-9]+Z$/Z/')
+    date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$stripped" +%s 2>/dev/null
+  fi
+}
 _create_lease_api() {
   local now=$1 err_file=$2
   kubectl create -f - >/dev/null 2>"$err_file" <<BASTION_LEASE_EOF
 {"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
 BASTION_LEASE_EOF
 }
+_takeover_lease_api() {
+  local rv=$1 now=$2 err_file=$3
+  kubectl replace -f - >/dev/null 2>"$err_file" <<BASTION_TAKEOVER_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
+BASTION_TAKEOVER_EOF
+}
 _inspect_lease_api() {
   local out_file=$1
-  kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}" >"$out_file"
+  kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}|{.spec.leaseDurationSeconds}" >"$out_file"
 }
 acquire_lease() {
-  local now err got labels holder renew rc=0
+  local now now_epoch err got rv labels holder renew dur renew_epoch rc=0
   now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  now_epoch=$(date +%s)
   LEASE_TMP_FILE=$(mktemp)
   run_with_timeout "$LEASE_CALL_TIMEOUT" _create_lease_api "$now" "$LEASE_TMP_FILE" || rc=$?
   if [ "$rc" -eq 0 ]; then
     rm -f "$LEASE_TMP_FILE"
     LEASE_TMP_FILE=''
     LEASE_HELD=1
+    LEASE_EXPIRES_AT=$((now_epoch + LEASE_DURATION_SECONDS))
     return 0
   fi
   if [ "$rc" -eq 124 ]; then
     rm -f "$LEASE_TMP_FILE"
     LEASE_TMP_FILE=''
+    LEASE_HELD=1
     refuse "timed out acquiring Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
   fi
   err=$(cat "$LEASE_TMP_FILE")
   rm -f "$LEASE_TMP_FILE"
   LEASE_TMP_FILE=''
   if grep -qv 'AlreadyExists' <<<"$err"; then
+    LEASE_HELD=1
     refuse "$err"
   fi
   LEASE_TMP_FILE=$(mktemp)
@@ -188,9 +210,35 @@ acquire_lease() {
   got=$(cat "$LEASE_TMP_FILE")
   rm -f "$LEASE_TMP_FILE"
   LEASE_TMP_FILE=''
-  IFS='|' read -r _ labels holder renew <<<"$got"
+  IFS='|' read -r rv labels holder renew dur <<<"$got"
   if [ "$labels" != "$OWNER" ]; then
     refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/production (BST-5308): nothing was changed"
+  fi
+  if [ -n "$rv" ] && [[ "$dur" =~ ^[0-9]+$ ]] && [ "$dur" -gt 0 ] && renew_epoch=$(parse_rfc3339_epoch "$renew"); then
+    now_epoch=$(date +%s)
+    if [ "$now_epoch" -ge $((renew_epoch + dur)) ]; then
+      now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+      LEASE_TMP_FILE=$(mktemp)
+      rc=0
+      run_with_timeout "$LEASE_CALL_TIMEOUT" _takeover_lease_api "$rv" "$now" "$LEASE_TMP_FILE" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        rm -f "$LEASE_TMP_FILE"
+        LEASE_TMP_FILE=''
+        LEASE_HELD=1
+        LEASE_EXPIRES_AT=$((now_epoch + LEASE_DURATION_SECONDS))
+        return 0
+      fi
+      if [ "$rc" -eq 124 ]; then
+        rm -f "$LEASE_TMP_FILE"
+        LEASE_TMP_FILE=''
+        LEASE_HELD=1
+        refuse "timed out taking over expired Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
+      fi
+      err=$(cat "$LEASE_TMP_FILE")
+      rm -f "$LEASE_TMP_FILE"
+      LEASE_TMP_FILE=''
+      refuse "Lease $NAMESPACE/$LEASE_NAME expired takeover failed (another run may have taken it; BST-5002): $err"
+    fi
   fi
   refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish, or run ferrum-bastion deploy --force-unlock if it crashed"
 }
@@ -402,6 +450,40 @@ check_nexus_key_chars() {
   fi
 }
 NEXUS_SECRET_NAME=ferrum-nexus-credentials
+# Read-only non-ESO key verification run inside `run_under_lease` immediately before and after
+# `helm upgrade --install ferrum-nexus`.
+check_nexus_key_current() {
+  local b64 actual_fp cm_meta cm_fp='' marker_meta marker_labels='' marker_fp=''
+  b64=$(kubectl -n "$NAMESPACE" get secret "$NEXUS_SECRET_NAME" --ignore-not-found -o 'jsonpath={.data.secret-key}')
+  [ -n "$b64" ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112)"
+  if ! printf '%s' "$b64" | base64 -d | check_nexus_key_chars; then
+    refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)"
+  fi
+  actual_fp="sha256:$(printf '%s' "$b64" | base64 -d | sha256_stdin)"
+  marker_meta=$(kubectl -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|{.metadata.resourceVersion}|$LABELS|{.data.fingerprint}|{.data.storage}")
+  if [ -n "$marker_meta" ]; then
+    IFS='|' read -r _ _ marker_labels marker_fp _ <<<"$marker_meta"
+    if [ "$marker_labels" != "$OWNER" ]; then
+      refuse "ConfigMap $NAMESPACE/ferrum-nexus-key-marker exists and was not created by Bastion for this stack environment (BST-5304)"
+    fi
+    [ -n "$marker_fp" ] || refuse "ConfigMap $NAMESPACE/ferrum-nexus-key-marker is missing fingerprint metadata (BST-6113)"
+    if [ "$actual_fp" != "$marker_fp" ]; then
+      refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match fingerprint recorded on ConfigMap $NAMESPACE/ferrum-nexus-key-marker (BST-6113)"
+    fi
+  fi
+  cm_meta=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.data.nexusEsoFingerprint}|{.data.nexusStorage}')
+  if [ -n "$cm_meta" ]; then
+    IFS='|' read -r _ cm_fp _ <<<"$cm_meta"
+    if [ -n "$cm_fp" ]; then
+      if [ -n "$marker_fp" ] && [ "$cm_fp" != "$marker_fp" ]; then
+        refuse "ConfigMap $NAMESPACE/$TARGET_BINDING_CM and ConfigMap $NAMESPACE/ferrum-nexus-key-marker record conflicting Nexus key fingerprints (BST-6113)"
+      fi
+      if [ "$actual_fp" != "$cm_fp" ]; then
+        refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)"
+      fi
+    fi
+  fi
+}
 # Always verify the effective Nexus Secret holds a valid UTF-8 secret-key of at least 32
 # characters (BST-6112) before mutating any release, match any owned generated-key marker
 # (ConfigMap/ferrum-nexus-key-marker) or retained nexusEsoFingerprint (BST-6113), and promote
@@ -486,6 +568,10 @@ check_release ferrum-edge '^(ferrum-edge)$'
 run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
 check_release ferrum-foundry '^(ferrum-foundry)$'
 run_under_lease helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
-verify_nexus_key_against_binding
 check_release ferrum-nexus '^(ferrum-nexus)$'
-run_under_lease helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+upgrade_nexus_release() {
+  check_nexus_key_current
+  helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+  check_nexus_key_current
+}
+run_under_lease upgrade_nexus_release
