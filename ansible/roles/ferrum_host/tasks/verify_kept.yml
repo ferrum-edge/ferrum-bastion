@@ -56,12 +56,12 @@
       {%- set out = {} -%}
       {%- for p in ['edge', 'nexus'] -%}
       {%- set cur = ferrum_host_resolved_paths[p] -%}
-      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
       {%- set _ = out.update({p: {
             'configured': cur.configured,
             'realpath': cur.realpath,
-            'dev': cur.dev,
-            'ino': cur.ino,
+            'id': cur.id,
+            'status': 'bound',
           }}) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -70,7 +70,7 @@
       {%- set dirs = [] -%}
       {%- for p in ['edge', 'nexus'] -%}
       {%- set cur = ferrum_host_resolved_paths[p] -%}
-      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
       {%- set _ = dirs.append(cur.realpath) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -79,7 +79,7 @@
       {%- set dirs = [] -%}
       {%- for p in ['edge', 'nexus'] -%}
       {%- set cur = ferrum_host_resolved_paths[p] -%}
-      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
       {%- set _ = dirs.append(cur.realpath) -%}
       {%- endif -%}
       {%- endfor -%}

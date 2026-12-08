@@ -75,6 +75,9 @@ argument_specs:
       ferrum_host_kept_marker:
         type: str
         description: File name of the kept-data marker inside a data directory.
+      ferrum_host_dir_id_file:
+        type: str
+        description: File name of the per-directory random identity token inside a bound data directory.
       ferrum_host_packages_debian:
         type: list
         elements: str

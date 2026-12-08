@@ -561,6 +561,44 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     };
                     push(d.target(&t.name));
                 }
+                for (k, v) in &b.config {
+                    let is_string_list_key =
+                        b.kind == "gcs" && k == "impersonate_service_account_delegates";
+                    if is_string_list_key {
+                        let valid_list = v.as_array().is_some_and(|items| {
+                            items
+                                .iter()
+                                .all(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                        });
+                        if !valid_list {
+                            push(
+                                Diagnostic::error(
+                                    "BST-3024",
+                                    Category::Validation,
+                                    format!(
+                                        "infrastructure.backend.config.{k} must be a list of non-empty strings"
+                                    ),
+                                )
+                                .target(&t.name)
+                                .path(format!("{ip}/backend/config/{k}")),
+                            );
+                        }
+                    } else if v.is_array()
+                        && crate::render::infra::backend_allowed_keys(&b.kind).contains(&k.as_str())
+                    {
+                        push(
+                            Diagnostic::error(
+                                "BST-3024",
+                                Category::Validation,
+                                format!(
+                                    "infrastructure.backend.config.{k} must be a scalar value (string, boolean or number)"
+                                ),
+                            )
+                            .target(&t.name)
+                            .path(format!("{ip}/backend/config/{k}")),
+                        );
+                    }
+                }
             }
             if infra.ownership == InfraOwnership::Managed
                 && protected

@@ -1174,6 +1174,111 @@ fn backend_parameter_lists_never_overlap() {
 }
 
 #[test]
+fn gcs_backend_allows_impersonate_service_account_delegates_list_and_renders_hcl() {
+    use crate::render::infra::backend_tf;
+    let mut cfg = std::collections::BTreeMap::new();
+    cfg.insert("bucket".into(), json!("qual-state"));
+    cfg.insert("prefix".into(), json!("bastion/bq-1"));
+    cfg.insert(
+        "impersonate_service_account".into(),
+        json!("tf-state@proj.iam.gserviceaccount.com"),
+    );
+    cfg.insert(
+        "impersonate_service_account_delegates".into(),
+        json!(["hop1@proj.iam.gserviceaccount.com"]),
+    );
+    let hcl = backend_tf("gcs", &cfg);
+    assert!(
+        hcl.contains(
+            "impersonate_service_account_delegates = [\"hop1@proj.iam.gserviceaccount.com\"]"
+        ),
+        "{hcl}"
+    );
+    let stack = json!({
+        "spec": {
+            "environments": [{
+                "name": "dev",
+                "targets": [{
+                    "name": "gcp",
+                    "type": "vm",
+                    "region": "europe-west1",
+                    "infrastructure": {
+                        "provider": "gcp",
+                        "ownership": "managed",
+                        "blueprint": "gcp-mig-fleet",
+                        "backend": {
+                            "type": "gcs",
+                            "config": {
+                                "bucket": "qual-state",
+                                "prefix": "bastion/bq-1",
+                                "impersonate_service_account": "tf-state@proj.iam.gserviceaccount.com",
+                                "impersonate_service_account_delegates": ["hop1@proj.iam.gserviceaccount.com"]
+                            }
+                        },
+                        "variables": {"project_id": "demo", "proxy_ingress_cidrs": ["10.0.0.1/32"]}
+                    }
+                }]
+            }]
+        }
+    });
+    let e = errors(stack);
+    assert!(!has(&e, "BST-3024") && !has(&e, "BST-3023"), "{e:?}");
+    let bad_scalar_for_delegates = json!({
+        "spec": {
+            "environments": [{
+                "name": "dev",
+                "targets": [{
+                    "name": "gcp",
+                    "type": "vm",
+                    "region": "europe-west1",
+                    "infrastructure": {
+                        "provider": "gcp",
+                        "ownership": "managed",
+                        "blueprint": "gcp-mig-fleet",
+                        "backend": {
+                            "type": "gcs",
+                            "config": {
+                                "bucket": "qual-state",
+                                "prefix": "bastion/bq-1",
+                                "impersonate_service_account_delegates": "not-a-list"
+                            }
+                        },
+                        "variables": {"project_id": "demo", "proxy_ingress_cidrs": ["10.0.0.1/32"]}
+                    }
+                }]
+            }]
+        }
+    });
+    assert!(has(&errors(bad_scalar_for_delegates), "BST-3024"));
+    let bad_list_for_scalar = json!({
+        "spec": {
+            "environments": [{
+                "name": "dev",
+                "targets": [{
+                    "name": "gcp",
+                    "type": "vm",
+                    "region": "europe-west1",
+                    "infrastructure": {
+                        "provider": "gcp",
+                        "ownership": "managed",
+                        "blueprint": "gcp-mig-fleet",
+                        "backend": {
+                            "type": "gcs",
+                            "config": {
+                                "bucket": ["qual-state"],
+                                "prefix": "bastion/bq-1"
+                            }
+                        },
+                        "variables": {"project_id": "demo", "proxy_ingress_cidrs": ["10.0.0.1/32"]}
+                    }
+                }]
+            }]
+        }
+    });
+    assert!(has(&errors(bad_list_for_scalar), "BST-3024"));
+}
+
+#[test]
 fn jinja_in_values_that_reach_ansible_is_refused() {
     let vm = |edge: Value, address: &str| {
         json!({"spec": {"products": {"edge": edge}, "environments": [{"name": "dev", "targets": [

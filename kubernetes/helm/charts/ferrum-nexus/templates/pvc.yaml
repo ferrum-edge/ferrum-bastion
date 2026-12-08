@@ -7,14 +7,25 @@ metadata:
   labels:
     {{- include "ferrum-nexus.labels" (dict "root" .) | nindent 4 }}
   annotations:
-    # `helm uninstall` and Argo CD sync pruning keep the portal database; delete the PVC explicitly
-    # to drop it. Existing Argo CD Applications must sync this annotation before switching Nexus
-    # off SQLite so automated pruning cannot delete the SQLite claim.
-    helm.sh/resource-policy: keep
-    argocd.argoproj.io/sync-options: Prune=false
-    {{- with .Values.persistence.annotations }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- /*
+      Merge customer persistence.annotations into a single YAML map so duplicate keys can never
+      discard `helm.sh/resource-policy: keep` or `argocd.argoproj.io/sync-options: Prune=false`.
+      Existing Argo CD Applications must sync this annotation before switching Nexus off SQLite.
+    */ -}}
+    {{- $ann := deepCopy (default dict .Values.persistence.annotations) -}}
+    {{- $syncKey := "argocd.argoproj.io/sync-options" -}}
+    {{- $syncRaw := toString (default "" (index $ann $syncKey)) -}}
+    {{- $syncOpts := list -}}
+    {{- range (splitList "," $syncRaw) -}}
+      {{- $opt := trim . -}}
+      {{- if and $opt (not (hasPrefix "Prune=" $opt)) -}}
+        {{- $syncOpts = append $syncOpts $opt -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $syncOpts = append $syncOpts "Prune=false" -}}
+    {{- $_ := set $ann "helm.sh/resource-policy" "keep" -}}
+    {{- $_ := set $ann $syncKey (join "," $syncOpts) -}}
+    {{- toYaml $ann | nindent 4 }}
 spec:
   accessModes:
     {{- toYaml .Values.persistence.accessModes | nindent 4 }}

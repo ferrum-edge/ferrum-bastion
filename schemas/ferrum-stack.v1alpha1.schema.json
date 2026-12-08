@@ -400,7 +400,18 @@
           "required": ["type"],
           "properties": {
             "type": {"enum": ["local", "s3", "azurerm", "gcs"]},
-            "config": {"type": "object", "description": "documented non-secret parameters of the backend type only (backend.tf is generated and shareable): credential parameters are refused (BST-3023) and so is any other unknown key (BST-3024); authenticate the backend natively", "additionalProperties": {"type": ["string", "boolean", "number"]}}
+            "config": {
+              "type": "object",
+              "description": "documented non-secret parameters of the backend type only (backend.tf is generated and shareable): credential parameters are refused (BST-3023) and so is any other unknown key (BST-3024); authenticate the backend natively",
+              "additionalProperties": {
+                "oneOf": [
+                  {"type": "string"},
+                  {"type": "boolean"},
+                  {"type": "number"},
+                  {"type": "array", "items": {"type": "string"}}
+                ]
+              }
+            }
           }
         }
       }

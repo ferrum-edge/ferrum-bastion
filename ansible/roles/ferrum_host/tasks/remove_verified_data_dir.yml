@@ -1,5 +1,6 @@
-# Re-verify a product data directory's host-resolved realpath and filesystem identity (dev, ino)
-# immediately before removing it. Refuses symlink redirects or same-path replacements.
+# Re-verify a product data directory's host-resolved realpath and .bastion-id identity (and
+# same-run dir_fd stat identity) immediately before removing it. Refuses pending/absent bindings
+# when a directory exists, symlink redirects, or replaced directories.
 # Inputs: ferrum_host_remove_product ('edge'|'nexus'), ferrum_host_remove_configured_dir.
 - name: Verify and remove owned product data directory
   ansible.builtin.command:
@@ -7,19 +8,23 @@
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, shutil, stat, sys
-        product, configured = sys.argv[1], sys.argv[2]
-        bindings = json.loads(sys.argv[3])
-        removable = set(json.loads(sys.argv[4]))
+        import json, os, re, shutil, stat, sys
+        product, configured, id_name = sys.argv[1], sys.argv[2], sys.argv[3]
+        bindings = json.loads(sys.argv[4])
+        removable = set(json.loads(sys.argv[5]))
         binding = bindings.get(product)
-        if not isinstance(binding, dict) or not binding.get("realpath"):
-            print("SKIP")
-            sys.exit(0)
-        expected_real = binding["realpath"]
-        if expected_real not in removable:
-            print("SKIP")
-            sys.exit(0)
         norm_cfg = os.path.normpath(configured)
+        if not isinstance(binding, dict) or binding.get("status") in ("pending", "absent"):
+            if os.path.exists(os.path.realpath(norm_cfg)):
+                sys.exit(
+                    f"Refusing to remove {product} directory at {norm_cfg}: binding is not finalized"
+                )
+            print("SKIP")
+            sys.exit(0)
+        expected_real = binding.get("realpath")
+        if not expected_real or expected_real not in removable:
+            print("SKIP")
+            sys.exit(0)
         if os.path.islink(norm_cfg) or os.path.islink(expected_real):
             sys.exit(f"Refusing to remove symlinked {product} data directory: {norm_cfg}")
         actual_real = os.path.realpath(norm_cfg)
@@ -31,22 +36,38 @@
         if not os.path.exists(expected_real):
             print("UNCHANGED")
             sys.exit(0)
-        st = os.lstat(expected_real)
-        if not stat.S_ISDIR(st.st_mode):
-            sys.exit(f"Refusing to remove non-directory {product} data path: {expected_real}")
-        exp_dev = binding.get("dev")
-        exp_ino = binding.get("ino")
-        if exp_dev is not None and exp_ino is not None:
-            if int(st.st_dev) != int(exp_dev) or int(st.st_ino) != int(exp_ino):
-                sys.exit(
-                    f"Refusing to remove {product} data directory {expected_real}: filesystem "
-                    f"identity changed (got dev={st.st_dev} ino={st.st_ino}, expected "
-                    f"dev={exp_dev} ino={exp_ino})"
-                )
+        dfd = os.open(expected_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fst = os.fstat(dfd)
+            exp_id = binding.get("id")
+            if exp_id:
+                try:
+                    ist = os.lstat(id_name, dir_fd=dfd)
+                except FileNotFoundError:
+                    sys.exit(
+                        f"Refusing to remove {product} data directory {expected_real}: missing {id_name}"
+                    )
+                if not stat.S_ISREG(ist.st_mode):
+                    sys.exit(
+                        f"Refusing to remove {product} data directory {expected_real}: non-regular {id_name}"
+                    )
+                ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                live_id = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                if live_id != exp_id:
+                    sys.exit(
+                        f"Refusing to remove {product} data directory {expected_real}: {id_name} mismatch "
+                        f"(got {live_id!r}, expected {exp_id!r})"
+                    )
+        finally:
+            os.close(dfd)
+        lst = os.lstat(expected_real)
+        if lst.st_dev != fst.st_dev or lst.st_ino != fst.st_ino:
+            sys.exit(f"Refusing to remove {product} data directory {expected_real}: changed during check")
         shutil.rmtree(expected_real)
         print("CHANGED")
       - "{{ ferrum_host_remove_product }}"
       - "{{ ferrum_host_remove_configured_dir }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
       - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
       - "{{ ferrum_host_removable_data_dirs | default([]) | to_json }}"
   register: ferrum_host_remove_dir_result

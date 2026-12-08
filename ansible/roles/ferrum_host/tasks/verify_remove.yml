@@ -2,13 +2,13 @@
 # (bastion.json) is removed only when the record names this stack, environment and target
 # (verify.yml), its recorded Ferrum groups are covered by the current inventory, and every product
 # data directory configured for removal resolves on the host to the canonical realpath and
-# filesystem identity (dev, ino) recorded during deployment (bastion.json.dataDirs /
-# dataDirBindings). For older records without dataDirs, path provenance is required from the
-# installed systemd unit (ferrum-edge.service / ferrum-nexus.service) or a verified kept-data
-# marker (.bastion-kept.json) before deleting or marking data (and playbooks/remove.yml persists
-# those verified bindings into bastion.json before deleting any systemd unit so retries succeed).
-# Sets ferrum_host_remove_runs, ferrum_host_removable_data_dirs, ferrum_host_kept_marker_dirs, and
-# ferrum_host_verified_data_dir_bindings.
+# .bastion-id identity recorded during deployment (bastion.json.dataDirs / dataDirBindings).
+# Pending/absent bindings are permitted only while the directory remains absent; if a directory
+# appeared without a finalized identity, removal refuses before any mutation.
+# For older records without dataDirs, path provenance is required from the installed systemd unit
+# (with no symlinked path components) or a verified kept-data marker (.bastion-kept.json), and
+# playbooks/remove.yml persists those verified bindings (including explicit absent status) into
+# bastion.json before deleting any systemd unit so retries succeed.
 - name: Look for the ownership record
   ansible.builtin.stat:
     path: "{{ ferrum_host_config_dir }}/bastion.json"
@@ -57,7 +57,8 @@
   ansible.builtin.set_fact:
     ferrum_host_remove_resolved: "{{ ferrum_host_resolved_paths }}"
     ferrum_host_remove_has_data_dirs: >-
-      {{ ('dataDirs' in ferrum_host_remove_record) and (ferrum_host_remove_record.dataDirs is mapping) }}
+      {{ (('dataDirs' in ferrum_host_remove_record) and (ferrum_host_remove_record.dataDirs is mapping))
+         or (('dataDirBindings' in ferrum_host_remove_record) and (ferrum_host_remove_record.dataDirBindings is mapping)) }}
     ferrum_host_remove_recorded_data_dirs: >-
       {%- set raw = ferrum_host_remove_record.dataDirs | default({}) -%}
       {%- set out = {} -%}
@@ -75,45 +76,64 @@
     ferrum_host_remove_has_nexus_group: "{{ 'ferrum_nexus' in ferrum_host_groups }}"
   when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Check configured removal paths against recorded realpath and filesystem identity
+- name: Check configured removal paths against recorded realpath and directory identity
   ansible.builtin.set_fact:
     ferrum_host_remove_binding_errors: >-
       {%- set errs = [] -%}
       {%- set products = [] -%}
-      {%- if (ferrum_host_remove_has_edge_group | bool) or ('edge' in ferrum_host_remove_recorded_data_dirs) -%}
+      {%- if (ferrum_host_remove_has_edge_group | bool)
+             or ('edge' in ferrum_host_remove_recorded_data_dirs)
+             or ('edge' in ferrum_host_remove_recorded_bindings) -%}
       {%- set _ = products.append('edge') -%}
       {%- endif -%}
-      {%- if (ferrum_host_remove_has_nexus_group | bool) or ('nexus' in ferrum_host_remove_recorded_data_dirs) -%}
+      {%- if (ferrum_host_remove_has_nexus_group | bool)
+             or ('nexus' in ferrum_host_remove_recorded_data_dirs)
+             or ('nexus' in ferrum_host_remove_recorded_bindings) -%}
       {%- set _ = products.append('nexus') -%}
       {%- endif -%}
       {%- for p in products -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
       {%- set rec_b = ferrum_host_remove_recorded_bindings.get(p, {}) -%}
       {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs.get(p, '')) -%}
-      {%- if not rec_real -%}
-      {%- set _ = errs.append(p ~ ': missing from bastion.json dataDirs') -%}
-      {%- elif cur.islink -%}
-      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink') -%}
+      {%- set rec_id = rec_b.get('id') -%}
+      {%- set rec_status = rec_b.get('status',
+            'bound' if rec_id else (
+              'pending' if (p in ferrum_host_remove_recorded_bindings) else (
+                'legacy_dirs_only' if rec_real else 'missing'
+              )
+            )) -%}
+      {%- if cur.islink or cur.id_invalid -%}
+      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
+      {%- elif rec_status in ['pending', 'absent', 'missing'] -%}
+      {%- if cur.exists -%}
+      {%- set _ = errs.append(p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status ~ ' without finalized identity') -%}
+      {%- endif -%}
       {%- elif cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
-      {%- elif cur.exists and (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none)
-               and ((cur.dev != rec_b.get('dev')) or (cur.ino != rec_b.get('ino'))) -%}
-      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' filesystem identity changed (dev/ino mismatch)') -%}
+      {%- elif rec_id and cur.exists and (cur.id != rec_id) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded ' ~ ferrum_host_dir_id_file) -%}
       {%- endif -%}
       {%- endfor -%}
       {{ errs }}
     ferrum_host_remove_modern_bindings: >-
       {%- set out = {} -%}
       {%- for p in ['edge', 'nexus'] -%}
-      {%- if p in ferrum_host_remove_recorded_data_dirs -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
       {%- set rec_b = ferrum_host_remove_recorded_bindings.get(p, {}) -%}
-      {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs[p]) -%}
+      {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs.get(p, '')) -%}
+      {%- set rec_id = rec_b.get('id') -%}
+      {%- set rec_status = rec_b.get('status',
+            'bound' if rec_id else (
+              'pending' if (p in ferrum_host_remove_recorded_bindings) else (
+                'legacy_dirs_only' if rec_real else 'missing'
+              )
+            )) -%}
+      {%- if rec_status in ['bound', 'legacy_dirs_only'] and rec_real -%}
       {%- set _ = out.update({p: {
             'configured': cur.configured,
             'realpath': rec_real,
-            'dev': rec_b.get('dev', cur.dev),
-            'ino': rec_b.get('ino', cur.ino),
+            'id': rec_id,
+            'status': rec_status,
           }}) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -147,7 +167,7 @@
     - ferrum_host_remove_has_data_dirs | bool
 
 # Legacy bastion.json (written before dataDirs was recorded): require path provenance from the
-# installed systemd unit or a verified kept-data marker before deleting or marking any directory.
+# installed systemd unit (without symlinked components) or a verified kept-data marker.
 - name: Inspect installed systemd units for legacy data-directory provenance
   ansible.builtin.include_tasks: legacy_data_provenance.yml
   when:
@@ -188,9 +208,9 @@
       {%- set out = {} -%}
       {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
       {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set unit_real = {
-            'edge': (ferrum_host_resolved_paths.get('edge_unit', {}).get('realpath', '')),
-            'nexus': (ferrum_host_resolved_paths.get('nexus_unit', {}).get('realpath', '')),
+      {%- set unit_meta = {
+            'edge': ferrum_host_resolved_paths.get('edge_unit', {}),
+            'nexus': ferrum_host_resolved_paths.get('nexus_unit', {}),
           } -%}
       {%- set marker_ok = {} -%}
       {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
@@ -205,18 +225,66 @@
                       and ((ferrum_host_adopt_legacy_target | bool)
                            or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
              and ((m.realpath is not defined) or (m.realpath == cur.realpath))
-             and ((m.dev is not defined) or (m.dev is none) or (cur.dev == m.dev and cur.ino == m.ino)) -%}
+             and ((m.id is not defined) or (m.id is none) or (m.id == cur.id)) -%}
       {%- set _ = marker_ok.update({r.item.product: true}) -%}
       {%- endif -%}
       {%- endfor -%}
       {%- for p, active in [('edge', edge_active), ('nexus', nexus_active)] if active -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- if (not cur.islink) and ((unit_real[p] == cur.realpath) or marker_ok.get(p, false)) -%}
+      {%- set um = unit_meta[p] -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
+      {%- if (not cur.islink) and (not cur.id_invalid) and (unit_ok or marker_ok.get(p, false)) -%}
       {%- set _ = out.update({p: {
             'configured': cur.configured,
             'realpath': cur.realpath,
-            'dev': cur.dev,
-            'ino': cur.ino,
+            'id': cur.id,
+            'status': ('bound' if cur.id else 'legacy_proven'),
+          }}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    ferrum_host_legacy_persist_bindings: >-
+      {%- set out = {} -%}
+      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
+      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
+      {%- set unit_meta = {
+            'edge': ferrum_host_resolved_paths.get('edge_unit', {}),
+            'nexus': ferrum_host_resolved_paths.get('nexus_unit', {}),
+          } -%}
+      {%- set marker_ok = {} -%}
+      {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
+      {%- set m = r.content | b64decode | from_json -%}
+      {%- set cur = ferrum_host_remove_resolved[r.item.product] -%}
+      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
+             and (m.stack | default('')) == bastion_stack
+             and (m.environment | default('')) == bastion_environment
+             and ((m.target | default('')) == ferrum_host_target
+                  or ((ferrum_host_target | length > 0)
+                      and ((m.target | default('')) | length == 0)
+                      and ((ferrum_host_adopt_legacy_target | bool)
+                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
+             and ((m.realpath is not defined) or (m.realpath == cur.realpath))
+             and ((m.id is not defined) or (m.id is none) or (m.id == cur.id)) -%}
+      {%- set _ = marker_ok.update({r.item.product: true}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- for p, active in [('edge', edge_active), ('nexus', nexus_active)] if active -%}
+      {%- set cur = ferrum_host_remove_resolved[p] -%}
+      {%- set um = unit_meta[p] -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
+      {%- if (not cur.islink) and (not cur.id_invalid) and (unit_ok or marker_ok.get(p, false)) -%}
+      {%- set _ = out.update({p: {
+            'configured': cur.configured,
+            'realpath': cur.realpath,
+            'id': cur.id,
+            'status': ('bound' if cur.id else 'legacy_proven'),
+          }}) -%}
+      {%- elif (not cur.exists) and (not um.get('realpath', '')) -%}
+      {%- set _ = out.update({p: {
+            'configured': cur.configured,
+            'realpath': cur.realpath,
+            'id': none,
+            'status': 'absent',
           }}) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -225,9 +293,9 @@
       {%- set errs = [] -%}
       {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
       {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set unit_real = {
-            'edge': (ferrum_host_resolved_paths.get('edge_unit', {}).get('realpath', '')),
-            'nexus': (ferrum_host_resolved_paths.get('nexus_unit', {}).get('realpath', '')),
+      {%- set unit_meta = {
+            'edge': ferrum_host_resolved_paths.get('edge_unit', {}),
+            'nexus': ferrum_host_resolved_paths.get('nexus_unit', {}),
           } -%}
       {%- set marker_ok = {} -%}
       {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
@@ -242,17 +310,21 @@
                       and ((ferrum_host_adopt_legacy_target | bool)
                            or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
              and ((m.realpath is not defined) or (m.realpath == cur.realpath))
-             and ((m.dev is not defined) or (m.dev is none) or (cur.dev == m.dev and cur.ino == m.ino)) -%}
+             and ((m.id is not defined) or (m.id is none) or (m.id == cur.id)) -%}
       {%- set _ = marker_ok.update({r.item.product: true}) -%}
       {%- endif -%}
       {%- endfor -%}
       {%- for p, active in [('edge', edge_active), ('nexus', nexus_active)] if active -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- if cur.islink -%}
-      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink') -%}
-      {%- elif (unit_real[p] | length) > 0 and unit_real[p] != cur.realpath -%}
-      {%- set _ = errs.append(p ~ ': installed unit uses ' ~ unit_real[p] ~ ', configured resolves to ' ~ cur.realpath) -%}
-      {%- elif (unit_real[p] | length) == 0 and (not marker_ok.get(p, false)) and cur.exists -%}
+      {%- set um = unit_meta[p] -%}
+      {%- set unit_real = um.get('realpath', '') -%}
+      {%- if cur.islink or cur.id_invalid -%}
+      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
+      {%- elif (unit_real | length) > 0 and um.get('has_symlink_component', false) and (not marker_ok.get(p, false)) -%}
+      {%- set _ = errs.append(p ~ ': installed unit path ' ~ um.get('configured', '') ~ ' contains a symlink component without an identity-bearing marker') -%}
+      {%- elif (unit_real | length) > 0 and unit_real != cur.realpath -%}
+      {%- set _ = errs.append(p ~ ': installed unit uses ' ~ unit_real ~ ', configured resolves to ' ~ cur.realpath) -%}
+      {%- elif (unit_real | length) == 0 and (not marker_ok.get(p, false)) and cur.exists -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' has no unit or kept-data provenance') -%}
       {%- endif -%}
       {%- endfor -%}

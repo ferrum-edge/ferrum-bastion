@@ -1,37 +1,119 @@
-# Persist verified legacy dataDirs and dataDirBindings into an older bastion.json BEFORE
-# playbooks/remove.yml deletes systemd units, so an interruption after unit removal still leaves
-# full path provenance in bastion.json for retry.
+# Persist verified legacy dataDirs and dataDirBindings (including explicit 'absent' status for
+# checked active products with no directory/unit, and minting .bastion-id inside proven existing
+# legacy directories) into bastion.json BEFORE playbooks/remove.yml deletes systemd units, so an
+# interruption after unit removal still leaves full path provenance for retry.
 - name: Persist verified legacy data-directory bindings in bastion.json before removing units
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, sys
-        rec_path = sys.argv[1]
-        bindings = json.loads(sys.argv[2])
+        import json, os, re, secrets, stat, sys
+        rec_path, id_name = sys.argv[1], sys.argv[2]
+        bindings = json.loads(sys.argv[3])
         if not os.path.isfile(rec_path):
             print("UNCHANGED")
             sys.exit(0)
         with open(rec_path, "r", encoding="utf-8") as fh:
             rec = json.load(fh)
-        data_dirs = {k: v["realpath"] for k, v in bindings.items() if isinstance(v, dict) and v.get("realpath")}
-        if rec.get("dataDirs") == data_dirs and rec.get("dataDirBindings") == bindings:
-            print("UNCHANGED")
-            sys.exit(0)
-        rec["dataDirs"] = data_dirs
-        rec["dataDirBindings"] = bindings
-        tmp_path = rec_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, rec_path)
-        print("CHANGED")
+        changed = False
+        final_bindings = {}
+        data_dirs = {}
+        for p, b in sorted(bindings.items()):
+            if not isinstance(b, dict):
+                continue
+            status = b.get("status", "bound")
+            real = b.get("realpath", "")
+            cfg = b.get("configured", real)
+            if status == "absent":
+                final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
+                continue
+            if not real:
+                continue
+            dir_id = b.get("id")
+            if os.path.exists(real):
+                dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    try:
+                        ist = os.lstat(id_name, dir_fd=dfd)
+                    except FileNotFoundError:
+                        ist = None
+                    if ist is not None:
+                        if not stat.S_ISREG(ist.st_mode):
+                            sys.exit(f"Refusing non-regular {id_name} inside legacy {real}")
+                        ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                        tok = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                        if not re.fullmatch(r"[0-9a-f]{32}", tok):
+                            sys.exit(f"Malformed {id_name} inside legacy {real}")
+                        dir_id = tok
+                    else:
+                        dir_id = secrets.token_hex(16)
+                        tmp_id = f"{id_name}.tmp.{os.getpid()}"
+                        tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+                        try:
+                            os.fchmod(tfd, 0o640)
+                            with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                                tf.write(dir_id + "\n")
+                                tf.flush()
+                                os.fsync(tf.fileno())
+                            os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                        except Exception:
+                            try:
+                                os.unlink(tmp_id, dir_fd=dfd)
+                            except OSError:
+                                pass
+                            raise
+                        changed = True
+                finally:
+                    os.close(dfd)
+                final_bindings[p] = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
+                data_dirs[p] = real
+            else:
+                final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
+        if rec.get("dataDirs") != data_dirs or rec.get("dataDirBindings") != final_bindings:
+            rec["dataDirs"] = data_dirs
+            rec["dataDirBindings"] = final_bindings
+            tmp_path = rec_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, rec_path)
+            changed = True
+        print("CHANGED" if changed else "UNCHANGED")
       - "{{ ferrum_host_config_dir }}/bastion.json"
-      - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
+      - "{{ ferrum_host_legacy_persist_bindings | default({}) | to_json }}"
   register: ferrum_host_persist_legacy_result
   changed_when: ferrum_host_persist_legacy_result.stdout | trim == 'CHANGED'
+  when:
+    - not ansible_check_mode
+    - ferrum_host_remove_record_stat.stat.exists | default(false)
+    - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+
+- name: Refresh verified bindings after persisting legacy directory identities
+  ansible.builtin.slurp:
+    src: "{{ ferrum_host_config_dir }}/bastion.json"
+  register: ferrum_host_post_persist_record
+  when:
+    - not ansible_check_mode
+    - ferrum_host_remove_record_stat.stat.exists | default(false)
+    - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+
+- name: Update in-memory verified bindings with newly minted legacy directory ids
+  ansible.builtin.set_fact:
+    ferrum_host_verified_data_dir_bindings: >-
+      {%- set out = {} -%}
+      {%- for k, v in ((ferrum_host_post_persist_record.content | b64decode | from_json).dataDirBindings | default({})).items() -%}
+      {%- if v is mapping and v.get('status') == 'bound' and v.get('realpath') -%}
+      {%- set _ = out.update({k: v}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    ferrum_host_removable_data_dirs: >-
+      {{ ((ferrum_host_post_persist_record.content | b64decode | from_json).dataDirs | default({})).values() | unique | list }}
+    ferrum_host_kept_marker_dirs: >-
+      {{ ((ferrum_host_post_persist_record.content | b64decode | from_json).dataDirs | default({})).values() | unique | list }}
   when:
     - not ansible_check_mode
     - ferrum_host_remove_record_stat.stat.exists | default(false)

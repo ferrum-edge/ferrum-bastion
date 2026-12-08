@@ -424,6 +424,48 @@ else
   fi
 fi
 
+# Round-54 Sol F7: two concurrent teardown contenders against the same orphaned worker must
+# coordinate via .qual.lock.signal.state so the worker receives AT MOST ONE SIGINT during the grace window.
+rm -f "$block_marker" "$sig_log"
+PATH="$stub_bin:$PATH" STUB_AWS_STATE=present \
+  QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+  QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+  QUAL_WORK="$work_dir" QUAL_BASTION="$late_bastion" \
+  "$run" provision >"$tmpdir/conc-prov.out" 2>&1 &
+conc_outer=$!
+for _ in $(seq 1 80); do [ -f "$block_marker" ] && break; sleep 0.1; done
+if [ ! -f "$block_marker" ]; then
+  echo "FAIL: concurrent-recovery provision stub did not start" >&2
+  fail=1
+else
+  conc_wrapper=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
+  conc_pgid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pgid",""))' "$work_dir/.qual.lock")
+  kill -9 "$conc_outer" "$conc_wrapper" 2>/dev/null || true
+  wait "$conc_outer" 2>/dev/null || true
+  PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=2 QUAL_TEARDOWN_TERM_GRACE=10 \
+    QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+    QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+    "$run" teardown >"$tmpdir/conc-td1.out" 2>&1 &
+  td1_pid=$!
+  sleep 0.3
+  PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=2 QUAL_TEARDOWN_TERM_GRACE=10 \
+    QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+    QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+    "$run" teardown >"$tmpdir/conc-td2.out" 2>&1 &
+  td2_pid=$!
+  wait "$td1_pid" 2>/dev/null || true
+  wait "$td2_pid" 2>/dev/null || true
+  got_sigs=$(tr '\n' ',' <"$sig_log" 2>/dev/null || true)
+  kill -9 -- "-$conc_pgid" 2>/dev/null || true
+  sleep 0.2
+  if [ "$got_sigs" = "SIGINT," ]; then
+    echo "ok: teardown: concurrent recovery contenders deliver at most one SIGINT during grace window"
+  else
+    echo "FAIL: concurrent recovery contenders sent unexpected signals: '$got_sigs'" >&2
+    fail=1
+  fi
+fi
+
 # Sol F2: omitted QUAL_MODE defaults to recovery (requiring QUAL_EXPECTED_PREPARE_JSON), and
 # misspelled QUAL_MODE is rejected immediately — even when remote state exists.
 : >"$td_log"
@@ -692,6 +734,55 @@ elif ! grep -q 'IAM impersonation for tf-state-fb@proj.iam.gserviceaccount.com f
   fail=1
 else
   echo "ok: remote-state-exists: applies GOOGLE_IMPERSONATE_SERVICE_ACCOUNT fallback on token lookup"
+fi
+
+# Round-54 Sol F8: prepare -> prepare.json preserves GCS impersonate_service_account_delegates list
+# and feeds it through to remote-state-exists.
+gcp_work="$tmpdir/gcp-prep-work"
+gcp_prep_bastion="$tmpdir/gcp-prep-bastion"
+cat >"$gcp_prep_bastion" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = lock ]; then
+  echo 'version: 1' > ferrum-stack.lock
+fi
+exit 0
+SH
+chmod +x "$gcp_prep_bastion"
+if PATH="$stub_bin:$PATH" QUAL_PROVIDER=gcp QUAL_REGION=europe-west1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-99999 \
+   QUAL_AUTHORIZATION="I authorize billable gcp resources in europe-west1 for 60 minutes" \
+   QUAL_STATE_BUCKET=gcp-state-bucket QUAL_PROJECT_ID=demo-proj QUAL_CLIENT_CIDR=203.0.113.10/32 \
+   QUAL_GCS_IMPERSONATE_SERVICE_ACCOUNT="tf-state@proj.iam.gserviceaccount.com" \
+   QUAL_GCS_IMPERSONATE_DELEGATES="hop1@proj.iam.gserviceaccount.com,hop2@proj.iam.gserviceaccount.com" \
+   QUAL_WORK="$gcp_work" QUAL_BASTION="$gcp_prep_bastion" \
+   "$run" prepare >"$out_err" 2>&1; then
+  if python3 -I - "$gcp_work/prepare.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+cfg = d["backend"]["config"]
+assert cfg["impersonate_service_account"] == "tf-state@proj.iam.gserviceaccount.com", cfg
+assert cfg["impersonate_service_account_delegates"] == [
+    "hop1@proj.iam.gserviceaccount.com",
+    "hop2@proj.iam.gserviceaccount.com",
+], cfg
+PY
+  then
+    if PATH="$stub_bin:$PATH" GOOGLE_BACKEND_CREDENTIALS="$gcp_cred_file" \
+       "$run" remote-state-exists "$gcp_work/prepare.json" >"$out_err" 2>&1; then
+      echo "FAIL: delegates in prepare.json should require ADC token exchange instead of silently dropping delegates on gcloud fallback" >&2
+      fail=1
+    elif grep -q 'impersonate_service_account_delegates is configured' "$out_err"; then
+      echo "ok: prepare -> remote-state-exists: preserves and consumes GCS impersonate_service_account_delegates list"
+    else
+      echo "FAIL: unexpected delegates lookup error: $(cat "$out_err")" >&2
+      fail=1
+    fi
+  else
+    echo "FAIL: prepare.json did not preserve impersonate_service_account_delegates list" >&2
+    fail=1
+  fi
+else
+  echo "FAIL: gcp prepare with delegates failed: $(cat "$out_err")" >&2
+  fail=1
 fi
 
 az_prep="$tmpdir/az-prepare.json"

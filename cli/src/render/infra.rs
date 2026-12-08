@@ -184,6 +184,7 @@ pub fn backend_allowed_keys(kind: &str) -> &'static [&'static str] {
             "bucket",
             "prefix",
             "impersonate_service_account",
+            "impersonate_service_account_delegates",
             "kms_encryption_key",
             "storage_custom_endpoint",
             "universe_domain",

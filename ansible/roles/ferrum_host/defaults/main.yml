@@ -57,6 +57,7 @@ ferrum_host_container_names:
   - "{{ ferrum_foundry_container_name | default('ferrum-foundry') }}"
   - "{{ ferrum_nexus_container_name | default('ferrum-nexus') }}"
 ferrum_host_kept_marker: .bastion-kept.json
+ferrum_host_dir_id_file: .bastion-id
 
 # Packages installed on every host (Debian/Ubuntu and RHEL-family names).
 ferrum_host_packages_debian: [ca-certificates, gnupg]

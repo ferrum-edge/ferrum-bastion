@@ -258,12 +258,35 @@ else
   bad "Argo CD destinations (see $OUT/gitops-destinations.log)"
   sed 's/^/      /' "$OUT/gitops-destinations.log" | head -20
 fi
-# Nexus SQLite PVC must carry both helm keep and Argo CD Prune=false so automated pruning cannot delete data.
+# Nexus SQLite PVC must carry both helm keep and Argo CD Prune=false so automated pruning cannot delete data,
+# and custom persistence.annotations sync-options must merge cleanly without duplicate keys or losing Prune=false.
 if grep -q 'helm.sh/resource-policy: keep' "$OUT/rendered/local-ferrum-nexus.yaml" \
     && grep -q 'argocd.argoproj.io/sync-options: Prune=false' "$OUT/rendered/local-ferrum-nexus.yaml"; then
   ok "ferrum-nexus SQLite PVC carries helm keep and Argo CD Prune=false annotations"
 else
   bad "ferrum-nexus SQLite PVC missing helm keep or argocd.argoproj.io/sync-options: Prune=false"
+fi
+if helm template ferrum-nexus "$K8S/helm/charts/ferrum-nexus" --namespace ferrum --kube-version "$KUBE_VERSION" \
+    -f "$K8S/helm/values-profiles/local/ferrum-nexus.yaml" --set-string "image.digest=$PLACEHOLDER_DIGEST" \
+    --set-string 'persistence.annotations.argocd\.argoproj\.io/sync-options=Delete=false\,Prune=true' \
+    >"$OUT/rendered/local-ferrum-nexus-custom-sync.yaml" 2>"$OUT/rendered/local-ferrum-nexus-custom-sync.err" \
+    && "${PYTHON:-python3}" - "$OUT/rendered/local-ferrum-nexus-custom-sync.yaml" <<'PY'
+import sys, yaml
+docs = list(yaml.safe_load_all(open(sys.argv[1])))
+pvcs = [d for d in docs if isinstance(d, dict) and d.get("kind") == "PersistentVolumeClaim"]
+assert len(pvcs) == 1, pvcs
+ann = pvcs[0]["metadata"]["annotations"]
+assert ann.get("helm.sh/resource-policy") == "keep", ann
+opts = [o.strip() for o in ann.get("argocd.argoproj.io/sync-options", "").split(",") if o.strip()]
+assert "Delete=false" in opts and "Prune=false" in opts and "Prune=true" not in opts, opts
+# Ensure no duplicate key lines in the PVC block.
+raw = open(sys.argv[1]).read()
+assert raw.count("argocd.argoproj.io/sync-options:") == 1, raw
+PY
+then
+  ok "ferrum-nexus SQLite PVC merges custom Argo CD sync-options while preserving Prune=false"
+else
+  bad "ferrum-nexus SQLite PVC failed custom Argo CD sync-options merge check"
 fi
 
 echo

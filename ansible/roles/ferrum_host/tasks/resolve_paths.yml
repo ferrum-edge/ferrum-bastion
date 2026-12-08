@@ -1,13 +1,17 @@
 # Resolve a dict of {key: path} on the target host (read-only, runs in check mode too).
-# Sets fact ferrum_host_resolved_paths: {key: {configured, realpath, exists, isdir, islink, dev, ino}}.
-- name: Resolve data directory paths and filesystem identities on the host
+# Sets fact ferrum_host_resolved_paths:
+#   {key: {configured, realpath, has_symlink_component, exists, isdir, islink, id, id_invalid}}.
+# Does NOT persist fragile st_dev across runs; instead reads the directory's .bastion-id token
+# safely via dir_fd + O_NOFOLLOW.
+- name: Resolve data directory paths and directory identity tokens on the host
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, stat, sys
+        import errno, json, os, re, stat, sys
         paths = json.loads(sys.argv[1])
+        id_name = sys.argv[2]
         out = {}
         for k, raw in paths.items():
             if not isinstance(raw, str) or not raw:
@@ -15,26 +19,50 @@
             norm_cfg = os.path.normpath(raw)
             islink = os.path.islink(norm_cfg)
             real = os.path.realpath(norm_cfg)
+            has_symlink_component = (norm_cfg != real)
             exists = os.path.exists(real)
             isdir = False
-            dev = None
-            ino = None
+            dir_id = None
+            id_invalid = False
             if exists:
                 st = os.lstat(real)
                 isdir = stat.S_ISDIR(st.st_mode)
-                dev = int(st.st_dev)
-                ino = int(st.st_ino)
+                if isdir:
+                    dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        try:
+                            ist = os.lstat(id_name, dir_fd=dfd)
+                        except FileNotFoundError:
+                            ist = None
+                        if ist is not None:
+                            if not stat.S_ISREG(ist.st_mode):
+                                id_invalid = True
+                            else:
+                                ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                                try:
+                                    tok = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                                except Exception:
+                                    id_invalid = True
+                                    tok = ""
+                                if re.fullmatch(r"[0-9a-f]{32}", tok):
+                                    dir_id = tok
+                                else:
+                                    id_invalid = True
+                    finally:
+                        os.close(dfd)
             out[k] = {
                 "configured": norm_cfg,
                 "realpath": real,
+                "has_symlink_component": has_symlink_component,
                 "exists": exists,
                 "isdir": isdir,
                 "islink": islink,
-                "dev": dev,
-                "ino": ino,
+                "id": dir_id,
+                "id_invalid": id_invalid,
             }
         print(json.dumps(out, sort_keys=True))
       - "{{ ferrum_host_paths_to_resolve | to_json }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
   register: ferrum_host_resolve_paths_cmd
   changed_when: false
   check_mode: false

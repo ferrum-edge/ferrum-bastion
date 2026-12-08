@@ -25,7 +25,8 @@
 #                               orphaned worker (default: 70, covering Bastion's 60s interrupt grace)
 #   aws:   QUAL_STATE_BUCKET, QUAL_STATE_REGION
 #   azure: QUAL_STATE_RESOURCE_GROUP, QUAL_STATE_ACCOUNT, QUAL_STATE_CONTAINER (ARM_* for OIDC)
-#   gcp:   QUAL_STATE_BUCKET, QUAL_PROJECT_ID (ADC / GOOGLE_OAUTH_ACCESS_TOKEN or gcloud auth)
+#   gcp:   QUAL_STATE_BUCKET, QUAL_PROJECT_ID (ADC / GOOGLE_OAUTH_ACCESS_TOKEN or gcloud auth;
+#          optional QUAL_GCS_IMPERSONATE_SERVICE_ACCOUNT, QUAL_GCS_IMPERSONATE_DELEGATES comma list)
 #   QUAL_CLIENT_CIDR     proxy ingress CIDR (default: this machine's public IPv4 address /32,
 #                        from https://checkip.amazonaws.com)
 set -euo pipefail
@@ -193,9 +194,55 @@ raw_grace = os.environ.get("QUAL_TEARDOWN_TERM_GRACE", "").strip()
 # Default 70s = Bastion's 60s INTERRUPT_GRACE (cli/src/runner.rs) + 10s shutdown margin so a
 # second signal never cuts short OpenTofu's state-persistence window after the first SIGINT.
 term_grace = float(raw_grace) if raw_grace else 70.0
-sent_int = False
-first_int_at = None
-sent_term = False
+sig_lock_path = lock_path + ".signal.lock"
+sig_state_path = lock_path + ".signal.state"
+
+def coordinate_orphan_signal(holder, pgid):
+    # Serialize signal delivery across concurrent/repeated recovery processes so two contenders
+    # never send duplicate SIGINTs (which Bastion treats as an immediate SIGKILL of OpenTofu).
+    worker_key = f"{holder.get('label')}:{holder.get('operation')}:{pgid}:{holder.get('wrapperPid')}"
+    sfd = os.open(sig_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(sfd, fcntl.LOCK_EX)
+        state = {}
+        try:
+            raw = open(sig_state_path, "r", encoding="utf-8").read().strip()
+            if raw.startswith("{"):
+                state = json.loads(raw)
+        except Exception:
+            state = {}
+        if state.get("workerKey") != worker_key:
+            state = {"workerKey": worker_key, "firstIntAt": None, "termSentAt": None}
+        now_wall = time.time()
+        if state.get("firstIntAt") is None:
+            state["firstIntAt"] = now_wall
+            tmp = sig_state_path + ".tmp"
+            tfd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(tfd, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, sig_state_path)
+            try:
+                os.killpg(pgid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError):
+                pass
+        elif state.get("termSentAt") is None and (now_wall - float(state["firstIntAt"])) >= term_grace:
+            state["termSentAt"] = now_wall
+            tmp = sig_state_path + ".tmp"
+            tfd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(tfd, "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, sig_state_path)
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+    finally:
+        os.close(sfd)
+
 while True:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -216,30 +263,18 @@ while True:
             and orphaned
         )
         if can_interrupt:
-            if not sent_int:
-                try:
-                    os.killpg(pgid, signal.SIGINT)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                sent_int = True
-                first_int_at = now
-            elif (
-                not sent_term
-                and term_grace is not None
-                and first_int_at is not None
-                and (now - first_int_at) >= term_grace
-            ):
-                try:
-                    os.killpg(pgid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                sent_term = True
+            coordinate_orphan_signal(holder, pgid)
         if now >= deadline:
             sys.exit(
                 f"[cloud-qualification] FAIL: another cloud-qualification operation holds "
                 f"{lock_path} ({holder or 'unknown'})"
             )
         time.sleep(0.2)
+
+try:
+    os.unlink(sig_state_path)
+except FileNotFoundError:
+    pass
 
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -635,6 +670,32 @@ for key in sorted(set(re.findall(r"@([A-Z_]+)@", text))):
     if value is None:
         value = need(f"QUAL_{key}")
     text = text.replace(f"@{key}@", value)
+if os.environ.get("QUAL_PROVIDER") == "gcp":
+    imp_sa = os.environ.get("QUAL_GCS_IMPERSONATE_SERVICE_ACCOUNT", "").strip()
+    imp_del_raw = os.environ.get("QUAL_GCS_IMPERSONATE_DELEGATES", "").strip()
+    extra_lines = []
+    if imp_sa:
+        if not re.fullmatch(r"[A-Za-z0-9._:@/-]+", imp_sa):
+            sys.exit("[cloud-qualification] FAIL: QUAL_GCS_IMPERSONATE_SERVICE_ACCOUNT has unexpected characters")
+        extra_lines.append(f'                impersonate_service_account: {json.dumps(imp_sa)}')
+    if imp_del_raw:
+        delegates = [d.strip() for d in imp_del_raw.split(",") if d.strip()]
+        for d in delegates:
+            if not re.fullmatch(r"[A-Za-z0-9._:@/-]+", d):
+                sys.exit("[cloud-qualification] FAIL: QUAL_GCS_IMPERSONATE_DELEGATES has unexpected characters")
+        if delegates:
+            extra_lines.append(f'                impersonate_service_account_delegates: {json.dumps(delegates)}')
+    if extra_lines:
+        marker = '                prefix: "bastion-qualification/'
+        lines = text.splitlines()
+        out_lines = []
+        inserted = False
+        for ln in lines:
+            out_lines.append(ln)
+            if not inserted and ln.startswith(marker):
+                out_lines.extend(extra_lines)
+                inserted = True
+        text = "\n".join(out_lines) + "\n"
 open(dst, "w").write(text)
 PY
   step validate bastion validate
@@ -661,6 +722,36 @@ in_backend = False
 in_cfg = False
 backend_indent = 0
 cfg_indent = 0
+list_key = None
+list_key_indent = 0
+
+def parse_yaml_value(raw):
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.startswith("[") and raw.endswith("]"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except Exception:
+            inner = raw[1:-1].strip()
+            if not inner:
+                return []
+            return [p.strip().strip('"').strip("'") for p in inner.split(",") if p.strip()]
+    if raw in ("true", "false"):
+        return raw == "true"
+    if re.fullmatch(r"-?[0-9]+", raw):
+        return int(raw)
+    if (raw.startswith('"') and raw.endswith('"')) or (raw.startswith("'") and raw.endswith("'")):
+        try:
+            if raw.startswith('"'):
+                return json.loads(raw)
+        except Exception:
+            pass
+        return raw[1:-1]
+    return raw
+
 for line in lines:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
@@ -669,25 +760,40 @@ for line in lines:
     if stripped == "backend:":
         in_backend = True
         in_cfg = False
+        list_key = None
         backend_indent = indent
         continue
     if in_backend:
         if indent <= backend_indent:
             in_backend = False
             in_cfg = False
+            list_key = None
             continue
         if stripped.startswith("type:"):
-            backend_type = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+            backend_type = str(parse_yaml_value(stripped.split(":", 1)[1]) or "")
             in_cfg = False
+            list_key = None
         elif stripped == "config:":
             in_cfg = True
+            list_key = None
             cfg_indent = indent
         elif in_cfg:
             if indent <= cfg_indent:
                 in_cfg = False
+                list_key = None
+            elif list_key is not None and indent > list_key_indent and stripped.startswith("- "):
+                backend_cfg[list_key].append(parse_yaml_value(stripped[2:]))
             elif ":" in stripped:
+                list_key = None
                 k, v = stripped.split(":", 1)
-                backend_cfg[k.strip()] = v.strip().strip('"').strip("'")
+                k = k.strip()
+                parsed = parse_yaml_value(v)
+                if parsed is None:
+                    backend_cfg[k] = []
+                    list_key = k
+                    list_key_indent = indent
+                else:
+                    backend_cfg[k] = parsed
 with open(dst, "w") as f:
     json.dump({
         "backend": {"type": backend_type, "config": backend_cfg},

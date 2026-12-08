@@ -67,6 +67,7 @@
   when:
     - item.content is defined
     - not (ferrum_host_kept_meta.islink | default(false) | bool)
+    - not (ferrum_host_kept_meta.id_invalid | default(false) | bool)
     - ferrum_host_kept_doc.managedBy | default('') == 'ferrum-bastion'
     - ferrum_host_kept_doc.stack | default('') == bastion_stack
     - ferrum_host_kept_doc.environment | default('') == bastion_environment
@@ -80,10 +81,9 @@
       (ferrum_host_kept_doc.realpath is not defined)
       or (ferrum_host_kept_doc.realpath == (ferrum_host_kept_meta.realpath | default('')))
     - >-
-      (ferrum_host_kept_doc.dev is not defined)
-      or (ferrum_host_kept_doc.dev is none)
-      or ((ferrum_host_kept_doc.dev == ferrum_host_kept_meta.dev)
-          and (ferrum_host_kept_doc.ino == ferrum_host_kept_meta.ino))
+      (ferrum_host_kept_doc.id is not defined)
+      or (ferrum_host_kept_doc.id is none)
+      or (ferrum_host_kept_doc.id == (ferrum_host_kept_meta.id | default('')))
 
 - name: Collect what belongs to an installation Bastion did not record
   ansible.builtin.set_fact:

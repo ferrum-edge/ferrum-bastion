@@ -1,0 +1,93 @@
+# Read-only data-directory ownership preflight for playbooks/upgrade.yml (runs in Play 1 with
+# any_errors_fatal: true after verify.yml and BEFORE any product role touches the host).
+# Refuses changed paths, symlink redirects, or replaced directories whose .bastion-id does not
+# match bastion.json so an upgrade can never claim or chmod an unowned directory.
+- name: Compute configured per-product data directories for upgrade preflight
+  ansible.builtin.set_fact:
+    ferrum_host_upgrade_configured_dirs: >-
+      {%- set dirs = {} -%}
+      {%- if (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0 -%}
+      {%- set _ = dirs.update({'edge': (ferrum_host_edge_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', ''))}) -%}
+      {%- endif -%}
+      {%- if 'ferrum_nexus' in ferrum_host_groups -%}
+      {%- set _ = dirs.update({'nexus': (ferrum_host_nexus_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', ''))}) -%}
+      {%- endif -%}
+      {{ dirs }}
+    ferrum_host_upgrade_record: "{{ ferrum_host_record_raw.content | b64decode | from_json }}"
+
+- name: Refuse custom ferrum_edge_state_dir for binary Ferrum Edge upgrades
+  ansible.builtin.assert:
+    that:
+      - ferrum_host_upgrade_configured_dirs['edge'] == '/var/lib/ferrum'
+    fail_msg: >-
+      ferrum_edge_install_method=binary uses the canonical systemd unit hardcoded to
+      /var/lib/ferrum; custom ferrum_edge_state_dir='{{ ferrum_host_upgrade_configured_dirs['edge'] }}'
+      is unsupported for binary installs.
+    quiet: true
+  when:
+    - "'edge' in ferrum_host_upgrade_configured_dirs"
+    - (ferrum_edge_install_method | default('binary')) == 'binary'
+
+- name: Resolve configured product data directories for upgrade preflight
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve: "{{ ferrum_host_upgrade_configured_dirs }}"
+  when: (ferrum_host_upgrade_configured_dirs | length) > 0
+
+- name: Inspect installed systemd units for legacy upgrade data-directory provenance
+  ansible.builtin.include_tasks: legacy_data_provenance.yml
+  when:
+    - (ferrum_host_upgrade_configured_dirs | length) > 0
+    - ('dataDirs' not in ferrum_host_upgrade_record) and ('dataDirBindings' not in ferrum_host_upgrade_record)
+
+- name: Check upgrade data directories against recorded bindings
+  ansible.builtin.set_fact:
+    ferrum_host_upgrade_binding_errors: >-
+      {%- set errs = [] -%}
+      {%- set rec_dirs = ferrum_host_upgrade_record.dataDirs | default({}) -%}
+      {%- set rec_bindings = ferrum_host_upgrade_record.dataDirBindings | default({}) -%}
+      {%- set has_modern = ('dataDirs' in ferrum_host_upgrade_record) or ('dataDirBindings' in ferrum_host_upgrade_record) -%}
+      {%- for p in ferrum_host_upgrade_configured_dirs.keys() -%}
+      {%- set cur = ferrum_host_resolved_paths[p] -%}
+      {%- if cur.islink or cur.id_invalid -%}
+      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
+      {%- elif (p == 'edge') and ((ferrum_edge_install_method | default('binary')) == 'binary') and (cur.realpath != '/var/lib/ferrum') -%}
+      {%- set _ = errs.append('edge: binary install resolved away from /var/lib/ferrum (' ~ cur.realpath ~ ')') -%}
+      {%- elif has_modern -%}
+      {%- set rec_b = rec_bindings.get(p, {}) if (rec_bindings is mapping) else {} -%}
+      {%- set rec_real = rec_b.get('realpath', rec_dirs.get(p, '') if (rec_dirs is mapping) else '') -%}
+      {%- set rec_id = rec_b.get('id') -%}
+      {%- set rec_status = rec_b.get('status', 'bound' if rec_id else ('pending' if (p in rec_bindings) else 'legacy_dirs_only')) -%}
+      {%- if rec_id -%}
+      {%- if cur.realpath != rec_real -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif cur.exists and (cur.id != rec_id) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded binding') -%}
+      {%- endif -%}
+      {%- elif rec_status in ['pending', 'absent'] -%}
+      {%- if cur.exists -%}
+      {%- set _ = errs.append(p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status) -%}
+      {%- endif -%}
+      {%- elif rec_real and (cur.realpath != rec_real) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- endif -%}
+      {%- else -%}
+      {%- set unit_dir = (ferrum_host_legacy_edge_unit_dir | default('')) if p == 'edge' else (ferrum_host_legacy_nexus_unit_dir | default('')) -%}
+      {%- if (unit_dir | length) > 0 and (cur.has_symlink_component or (unit_dir != cur.realpath)) -%}
+      {%- set _ = errs.append(p ~ ': legacy unit path ' ~ unit_dir ~ ' does not cleanly match ' ~ cur.realpath) -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ errs }}
+  when: (ferrum_host_upgrade_configured_dirs | length) > 0
+
+- name: Refuse upgrade when a configured data directory conflicts with established ownership
+  ansible.builtin.assert:
+    that:
+      - (ferrum_host_upgrade_binding_errors | default([])) | length == 0
+    fail_msg: >-
+      Refusing upgrade on {{ inventory_hostname }}: data directory ownership check failed
+      ({{ ferrum_host_upgrade_binding_errors | join('; ') }}). Run site.yml (or restore the
+      established data path) before upgrading.
+    quiet: true
+  when: (ferrum_host_upgrade_configured_dirs | length) > 0

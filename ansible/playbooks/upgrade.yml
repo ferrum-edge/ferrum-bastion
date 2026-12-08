@@ -16,6 +16,11 @@
         name: ferrum_host
         tasks_from: verify.yml
 
+    - name: Verify product data directory bindings before upgrading
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify_upgrade.yml
+
 - name: Check upgrade preconditions
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_nexus
   any_errors_fatal: true

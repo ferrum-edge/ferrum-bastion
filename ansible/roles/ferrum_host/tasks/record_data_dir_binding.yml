@@ -1,15 +1,18 @@
-# Record host-resolved realpath and filesystem identity (dev, ino) of a product data directory
-# into bastion.json right after the product role creates/ensures it. Idempotent (changed=0 when
-# already matching). Inputs: ferrum_host_binding_product ('edge'|'nexus'),
-# ferrum_host_binding_configured_dir.
+# Finalize or verify a product data directory's host-resolved realpath and random .bastion-id
+# token in bastion.json right after the product role creates/ensures it.
+# Refuses to overwrite a conflicting finalized binding (unless bastion_adopt_host=true) and
+# refuses to bind a non-empty unowned directory. Idempotent (changed=0 when already matching).
+# Inputs: ferrum_host_binding_product ('edge'|'nexus'), ferrum_host_binding_configured_dir.
 - name: Record host-resolved data directory binding in bastion.json
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, stat, sys
-        rec_path, product, configured = sys.argv[1], sys.argv[2], sys.argv[3]
+        import json, os, re, secrets, stat, sys
+        rec_path, product, configured, id_name, kept_name = sys.argv[1:6]
+        stack, env, target = sys.argv[6:9]
+        adopt = sys.argv[9].lower() == "true"
         if not os.path.isfile(rec_path):
             print("UNCHANGED")
             sys.exit(0)
@@ -19,40 +22,137 @@
         real = os.path.realpath(norm_cfg)
         if real == "/" or not os.path.isabs(real):
             sys.exit(f"Invalid resolved {product} data directory: {real}")
-        st = os.lstat(real)
-        if not stat.S_ISDIR(st.st_mode):
-            sys.exit(f"Resolved {product} data path is not a directory: {real}")
-        with open(rec_path, "r", encoding="utf-8") as fh:
-            rec = json.load(fh)
-        data_dirs = rec.get("dataDirs")
-        if not isinstance(data_dirs, dict):
-            data_dirs = {}
-        bindings = rec.get("dataDirBindings")
-        if not isinstance(bindings, dict):
-            bindings = {}
-        new_binding = {
-            "configured": norm_cfg,
-            "realpath": real,
-            "dev": int(st.st_dev),
-            "ino": int(st.st_ino),
-        }
-        if data_dirs.get(product) == real and bindings.get(product) == new_binding:
-            print("UNCHANGED")
-            sys.exit(0)
-        data_dirs[product] = real
-        bindings[product] = new_binding
-        rec["dataDirs"] = data_dirs
-        rec["dataDirBindings"] = bindings
-        tmp_path = rec_path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.chmod(tmp_path, 0o644)
-        os.replace(tmp_path, rec_path)
-        print("CHANGED")
+        dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with open(rec_path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            data_dirs = rec.get("dataDirs") if isinstance(rec.get("dataDirs"), dict) else {}
+            bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
+            prev_b = bindings.get(product) if isinstance(bindings.get(product), dict) else {}
+            prev_real = prev_b.get("realpath") or data_dirs.get(product) or ""
+            prev_id = prev_b.get("id")
+
+            # Read existing .bastion-id safely via dir_fd + O_NOFOLLOW.
+            live_id = None
+            try:
+                ist = os.lstat(id_name, dir_fd=dfd)
+            except FileNotFoundError:
+                ist = None
+            if ist is not None:
+                if not stat.S_ISREG(ist.st_mode):
+                    sys.exit(f"Refusing non-regular {id_name} inside {real}")
+                ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                tok = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                if not re.fullmatch(r"[0-9a-f]{32}", tok):
+                    sys.exit(f"Malformed {id_name} inside {real}")
+                live_id = tok
+
+            # Never overwrite a conflicting finalized binding unless explicitly adopting.
+            if prev_id and not adopt:
+                if prev_real != real:
+                    sys.exit(
+                        f"Refusing to replace established {product} binding {prev_real} with {real}; "
+                        f"re-run with bastion_adopt_host=true to adopt a new directory"
+                    )
+                if live_id != prev_id:
+                    sys.exit(
+                        f"Refusing to overwrite {product} binding at {real}: live {id_name}={live_id!r} "
+                        f"does not match recorded {prev_id!r}"
+                    )
+
+            # Check whether this directory carries a valid kept-data marker for this stack/env/target.
+            kept_ok = False
+            kept_id = None
+            try:
+                kst = os.lstat(kept_name, dir_fd=dfd)
+            except FileNotFoundError:
+                kst = None
+            if kst is not None and stat.S_ISREG(kst.st_mode):
+                kfd = os.open(kept_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                try:
+                    kdoc = json.loads(os.fdopen(kfd, "r", encoding="utf-8").read())
+                except Exception:
+                    kdoc = {}
+                if (
+                    kdoc.get("managedBy") == "ferrum-bastion"
+                    and kdoc.get("stack") == stack
+                    and kdoc.get("environment") == env
+                    and (kdoc.get("target", "") == target or (target and not kdoc.get("target", "")))
+                    and (kdoc.get("realpath") in (None, real))
+                ):
+                    kept_ok = True
+                    kept_id = kdoc.get("id")
+
+            # Decide final directory id.
+            changed = False
+            if prev_id and not adopt:
+                final_id = prev_id
+            elif live_id is not None:
+                # Only reuse an existing .bastion-id if adopting, matching a verified kept marker,
+                # or upgrading a pre-id dataDirs record at the same realpath.
+                if adopt or (kept_ok and kept_id in (None, live_id)) or (prev_real == real and prev_b.get("status") != "pending"):
+                    final_id = live_id
+                else:
+                    sys.exit(
+                        f"Refusing to bind {product} directory {real}: already contains foreign {id_name}"
+                    )
+            else:
+                # Mint a new .bastion-id only if directory is empty (or contains only Bastion files),
+                # adopting, kept by this stack, or upgrading a pre-id record at the same realpath.
+                entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
+                legacy_same_real = (prev_real == real and prev_b.get("status") not in ("pending", "absent"))
+                if entries and not (adopt or kept_ok or legacy_same_real):
+                    sys.exit(
+                        f"Refusing to bind non-empty unowned {product} directory {real}: {entries[:5]}"
+                    )
+                final_id = secrets.token_hex(16)
+                tmp_id = f"{id_name}.tmp.{os.getpid()}"
+                tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+                try:
+                    os.fchmod(tfd, 0o640)
+                    with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                        tf.write(final_id + "\n")
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_id, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+                changed = True
+
+            new_binding = {
+                "configured": norm_cfg,
+                "realpath": real,
+                "id": final_id,
+                "status": "bound",
+            }
+            if data_dirs.get(product) != real or bindings.get(product) != new_binding:
+                data_dirs[product] = real
+                bindings[product] = new_binding
+                rec["dataDirs"] = data_dirs
+                rec["dataDirBindings"] = bindings
+                tmp_path = rec_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    json.dump(rec, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                os.chmod(tmp_path, 0o644)
+                os.replace(tmp_path, rec_path)
+                changed = True
+            print("CHANGED" if changed else "UNCHANGED")
+        finally:
+            os.close(dfd)
       - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
       - "{{ ferrum_host_binding_product }}"
       - "{{ ferrum_host_binding_configured_dir }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
+      - "{{ ferrum_host_kept_marker | default('.bastion-kept.json') }}"
+      - "{{ bastion_stack | default('') }}"
+      - "{{ bastion_environment | default('') }}"
+      - "{{ ferrum_host_target | default(bastion_target | default('')) }}"
+      - "{{ (ferrum_host_adopt | default(bastion_adopt_host | default(false)) | bool) | string }}"
   register: ferrum_host_record_binding_result
   changed_when: ferrum_host_record_binding_result.stdout | trim == 'CHANGED'
   when: not ansible_check_mode

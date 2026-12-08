@@ -106,6 +106,7 @@
   ansible.builtin.assert:
     that:
       - not (item.value.islink | bool)
+      - not (item.value.id_invalid | default(false) | bool)
       - item.value.realpath is match('^/')
       - item.value.realpath != '/'
       - >-
@@ -114,23 +115,38 @@
         or (item.value.realpath == '/var/lib/ferrum')
     fail_msg: >-
       Resolved {{ item.key }} data directory '{{ item.value.configured }}' -> '{{ item.value.realpath }}'
-      (islink={{ item.value.islink }}) is invalid or redirects binary Edge away from /var/lib/ferrum.
+      (islink={{ item.value.islink }}, id_invalid={{ item.value.id_invalid | default(false) }}) is
+      invalid or redirects binary Edge away from /var/lib/ferrum.
     quiet: true
   loop: "{{ (ferrum_host_resolved_paths | default({})) | dict2items }}"
-  when: (ferrum_host_configured_data_dirs | length) > 0
+  when:
+    - (ferrum_host_configured_data_dirs | length) > 0
+    - item.key in ferrum_host_configured_data_dirs
 
-- name: Build host-resolved data directory maps for this deployment
+- name: Build host-resolved data directory maps for configured products only
   ansible.builtin.set_fact:
     ferrum_host_configured_real_data_dirs: >-
       {%- set out = {} -%}
-      {%- for k, v in (ferrum_host_resolved_paths | default({})).items() -%}
+      {%- for k in (ferrum_host_configured_data_dirs | default({})).keys() -%}
+      {%- set v = (ferrum_host_resolved_paths | default({})).get(k, {}) -%}
+      {%- if v.get('realpath') -%}
       {%- set _ = out.update({k: v.realpath}) -%}
+      {%- endif -%}
       {%- endfor -%}
       {{ out }}
     ferrum_host_configured_data_dir_bindings: >-
       {%- set out = {} -%}
-      {%- for k, v in (ferrum_host_resolved_paths | default({})).items() -%}
-      {%- set _ = out.update({k: {'configured': v.configured, 'realpath': v.realpath, 'dev': v.dev, 'ino': v.ino}}) -%}
+      {%- for k in (ferrum_host_configured_data_dirs | default({})).keys() -%}
+      {%- set v = (ferrum_host_resolved_paths | default({})).get(k, {}) -%}
+      {%- if v.get('realpath') -%}
+      {%- set has_id = (v.get('exists', false)) and (v.get('id') is not none) -%}
+      {%- set _ = out.update({k: {
+            'configured': v.configured,
+            'realpath': v.realpath,
+            'id': (v.id if has_id else none),
+            'status': ('bound' if has_id else 'pending'),
+          }}) -%}
+      {%- endif -%}
       {%- endfor -%}
       {{ out }}
 
@@ -178,12 +194,13 @@
       {%- endif -%}
       {%- endif -%}
       {%- for k, b in (ferrum_host_configured_data_dir_bindings | default({})).items() -%}
-      {%- set prev_b = existing_bindings.get(k, {}) -%}
+      {%- set cur = (ferrum_host_resolved_paths | default({})).get(k, {}) -%}
+      {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
       {%- set prev_real = prev_b.get('realpath', existing_dirs.get(k, '')) -%}
-      {%- set same_real = (prev_real == b.realpath) or (b.realpath in legacy_known) -%}
-      {%- set dev_match = (prev_b.get('dev') is none) or (b.dev is none)
-                          or (prev_b.get('dev') == b.dev and prev_b.get('ino') == b.ino) -%}
-      {%- if (not same_real) or (not dev_match) -%}
+      {%- set prev_id = prev_b.get('id') -%}
+      {%- set same_real = (prev_real == b.realpath) or ((not cur.get('has_symlink_component', false)) and (b.realpath in legacy_known)) -%}
+      {%- set id_match = (prev_id is none) or (not cur.get('exists', false)) or (cur.get('id') == prev_id) -%}
+      {%- if (not same_real) or (not id_match) -%}
       {%- set _ = out.append(b.realpath) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -323,9 +340,10 @@
     group: root
     mode: "0644"
 
-# The record now covers the data a previous removal kept; its marker has done its job.
+# The record now covers the data a previous removal kept for products this run configured; leave
+# kept-data markers intact for any products this deployment did not bind.
 - name: Remove markers of data kept by an earlier removal
   ansible.builtin.file:
     path: "{{ item }}/{{ ferrum_host_kept_marker }}"
     state: absent
-  loop: "{{ (ferrum_host_effective_data_dirs | default({})).values() | unique | list }}"
+  loop: "{{ (ferrum_host_configured_real_data_dirs | default({})).values() | unique | list }}"
