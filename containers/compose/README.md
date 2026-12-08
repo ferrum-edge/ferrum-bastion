@@ -104,7 +104,7 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 | `COMPOSE_PROFILES` | comma list of `edge`, `postgres`, `foundry`, `nexus` | `edge` (Compose itself has no default: set it) |
 | `COMPOSE_FILE` | optional overlays, e.g. `compose.yaml:compose.http3.yaml` | `compose.yaml` |
 | `BASTION_SECRETS_DIR` | absolute directory holding `edge.env`, `postgres.env`, `foundry.env`, `nexus.env` | required |
-| `BASTION_STACK`, `BASTION_ENVIRONMENT` | values of the `com.ferrumedge.bastion.*` labels | required |
+| `BASTION_STACK`, `BASTION_ENVIRONMENT`, `BASTION_TARGET` | values of the `com.ferrumedge.bastion.*` labels (`BASTION_TARGET` optional for standalone use) | required (`BASTION_TARGET` empty) |
 | `BASTION_BIND_ADDRESS` | host address for published ports (not the Edge admin port, see below) | `127.0.0.1` |
 | `BASTION_NETWORK_SUBNET` | subnet of the private network; also added to the Edge admin allowlist | `10.231.0.0/24` |
 | `FERRUM_EDGE_IMAGE` | Edge image, `repo@sha256:...` | required |
@@ -154,7 +154,8 @@ Every long-running service: read-only root filesystem with `tmpfs` scratch space
 Edge state (`managed-tls`, admin audit spool/fallback) lives on the `edge-state` volume, chowned to
 UID 65532 by `edge-init` (the only service with `CHOWN`/`FOWNER`, no network). PostgreSQL runs as
 UID 70 and is not published. All resources carry `com.ferrumedge.bastion.stack`,
-`com.ferrumedge.bastion.environment` and `com.ferrumedge.bastion.ownership=managed`.
+`com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed`, and
+`com.ferrumedge.bastion.target`.
 
 ## HTTP/3
 

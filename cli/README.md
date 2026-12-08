@@ -314,7 +314,8 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   they carry: Compose would use a same-named one it did not create, and `down --volumes` would
   delete it. A Compose file that cannot be read, or a network or volume `name:` that Compose
   would interpolate, fails the check (BST-6013). If any of them lacks this stack
-  environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`),
+  environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`, and
+  matching `.target`, or prior local state evidence for this target on legacy untargeted objects),
   `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
   fails or cannot be parsed (BST-6013). Deploy runs the same check right before
   `docker compose up` (refused with BST-5307, exit 5). The check reads the Compose files that

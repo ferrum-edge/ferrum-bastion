@@ -503,6 +503,41 @@ pub struct EsoKeyRef {
     pub property: Option<String>,
 }
 
+/// Persisted ExternalSecret mapping supporting both the current structured [`EsoKeyRef`] object
+/// and legacy slash-joined string records written by earlier builds so existing deployment records
+/// stay readable instead of failing with `BST-5013`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredEsoKeyRef {
+    Structured(EsoKeyRef),
+    Legacy(String),
+}
+
+impl StoredEsoKeyRef {
+    /// True iff this persisted ESO mapping unambiguously matches `desired`. Structured records
+    /// compare exact fields; legacy slash-joined strings match only when both the stored string
+    /// (exactly 3 `/` separators) and `desired` contain no `/` inside any field, failing closed
+    /// on ambiguous slash-bearing legacy strings without making the deployment record unreadable.
+    pub fn matches(&self, desired: &EsoKeyRef) -> bool {
+        match self {
+            Self::Structured(s) => s == desired,
+            Self::Legacy(raw) => {
+                let prop = desired.property.as_deref().unwrap_or("");
+                raw.matches('/').count() == 3
+                    && !desired.store_kind.contains('/')
+                    && !desired.store_name.contains('/')
+                    && !desired.remote_key.contains('/')
+                    && !prop.contains('/')
+                    && raw
+                        == &format!(
+                            "{}/{}/{}/{}",
+                            desired.store_kind, desired.store_name, desired.remote_key, prop
+                        )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct KubernetesRecord {
@@ -527,11 +562,12 @@ pub struct KubernetesRecord {
     /// `secret_fingerprints`, which tracks Bastion-generated credentials for destroy retention).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_nexus_key_fingerprint: Option<String>,
-    /// Structured ExternalSecret mapping of `ferrum-nexus-credentials/secret-key` once Nexus has
-    /// deployed in `externalSecret:` mode. Allows unchanged ESO redeploys after `destroy` while
+    /// ExternalSecret mapping of `ferrum-nexus-credentials/secret-key` once Nexus has deployed in
+    /// `externalSecret:` mode (structured [`EsoKeyRef`] for current builds, with backward-compatible
+    /// decoding for legacy string records). Allows unchanged ESO redeploys after `destroy` while
     /// refusing (`BST-6113`) handoffs from non-ESO sources or changes to the remote key mapping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_nexus_eso_ref: Option<EsoKeyRef>,
+    pub external_nexus_eso_ref: Option<StoredEsoKeyRef>,
     /// The Edge resources ConfigMap.
     #[serde(default)]
     pub config_map: bool,

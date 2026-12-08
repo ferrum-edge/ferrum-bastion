@@ -78,6 +78,9 @@ pub struct TargetCtx {
     /// Extra environment of this target's OpenTofu commands only (see
     /// [`azure_oidc_request_env`]). Never shown: command displays carry argv only.
     pub provisioner_env: BTreeMap<String, String>,
+    /// True when this state directory held prior deployment evidence for this target before the
+    /// current run started (used to gate legacy untargeted Compose ownership checks).
+    pub had_prior_state: bool,
 }
 
 /// GitHub Actions' OIDC request variables, which the azurerm provider and backend read to
@@ -889,6 +892,7 @@ pub fn target_ctx(
         project,
         owner_selector: render::owner_selector(ctx.eff),
         provisioner_env: azure_oidc_request_env(t, |k| std::env::var(k).ok()),
+        had_prior_state: false,
     })
 }
 
@@ -974,6 +978,7 @@ mod tests {
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN".to_string(),
                 "request-token-value".to_string(),
             )]),
+            had_prior_state: false,
         };
         let Some(spec) = tc.tofu(&["plan"]) else {
             panic!("no tofu command for a managed target");

@@ -22,6 +22,7 @@ x-bastion-labels: &bastion-labels
   com.ferrumedge.bastion.stack: ${BASTION_STACK:?set BASTION_STACK in bastion.env}
   com.ferrumedge.bastion.environment: ${BASTION_ENVIRONMENT:?set BASTION_ENVIRONMENT in bastion.env}
   com.ferrumedge.bastion.ownership: managed
+  com.ferrumedge.bastion.target: ${BASTION_TARGET:-}
 
 x-hardening: &hardening
   read_only: true

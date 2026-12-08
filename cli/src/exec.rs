@@ -574,8 +574,8 @@ pub fn lease_delete_options(resource_version: &str) -> Vec<u8> {
 
 /// Detect the compose CLI: `docker compose` (plugin) or the standalone `docker-compose`.
 /// The labels `docker` prints for each object of a Compose project listing, after its name:
-/// the Compose project, then Bastion's stack, environment and ownership labels.
-const COMPOSE_LABEL_FIELDS: &str = "\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.ferrumedge.bastion.stack\"}}\t{{.Label \"com.ferrumedge.bastion.environment\"}}\t{{.Label \"com.ferrumedge.bastion.ownership\"}}";
+/// the Compose project, then Bastion's stack, environment, ownership and target labels.
+const COMPOSE_LABEL_FIELDS: &str = "\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.ferrumedge.bastion.stack\"}}\t{{.Label \"com.ferrumedge.bastion.environment\"}}\t{{.Label \"com.ferrumedge.bastion.ownership\"}}\t{{.Label \"com.ferrumedge.bastion.target\"}}";
 
 /// How long one `docker` listing of a Compose project may take.
 const COMPOSE_LISTING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -621,26 +621,29 @@ pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
 }
 
 /// The objects of Compose project `project` in a [`compose_listings`] output of `kind`: how
-/// many there are, and those without this stack environment's three ownership labels (as
-/// `kind name (detail)`). An object is the project's when it carries the project label, when it
-/// has no project label and is named `<project>_*`, or when its name is one of `names`, the
-/// names the project's Compose files give their networks and volumes
+/// many there are, those without this target's ownership labels (as `kind name (detail)`), and
+/// whether any legacy object carried matching stack/environment/ownership labels without a
+/// `com.ferrumedge.bastion.target` label. An object is the project's when it carries the project
+/// label, when it has no project label and is named `<project>_*`, or when its name is one of
+/// `names`, the names the project's Compose files give their networks and volumes
 /// ([`compose_resource_names`]), whatever project label it carries: `up` would use it and
-/// `down --volumes` would delete it. A line that is not five tab-separated fields is an error
+/// `down --volumes` would delete it. A line that is not six tab-separated fields is an error
 /// (BST-6013): what the project holds is never guessed.
 pub fn parse_compose_listing(
     eff: &crate::model::Effective,
+    target_name: &str,
     project: &str,
     kind: &str,
     text: &str,
     names: &BTreeSet<String>,
-) -> Result<(usize, Vec<String>)> {
+) -> Result<(usize, Vec<String>, bool)> {
     let prefix = format!("{project}_");
     let mut found = 0;
     let mut foreign = Vec::new();
+    let mut saw_legacy_untargeted = false;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
-        let [name, proj, stack, env, own] = f[..] else {
+        let [name, proj, stack, env, own, target] = f[..] else {
             return Err(BastionError::failure(
                 "BST-6013",
                 format!(
@@ -658,12 +661,20 @@ pub fn parse_compose_listing(
         }
         found += 1;
         if stack == eff.stack() && env == eff.env.name && own == "managed" {
-            continue;
+            if target == target_name {
+                continue;
+            }
+            if target.is_empty() {
+                saw_legacy_untargeted = true;
+                continue;
+            }
         }
-        let labels = if stack.is_empty() && env.is_empty() && own.is_empty() {
+        let labels = if stack.is_empty() && env.is_empty() && own.is_empty() && target.is_empty() {
             "no Bastion ownership labels".to_string()
-        } else {
+        } else if target.is_empty() {
             format!("labels stack={stack}, environment={env}, ownership={own}")
+        } else {
+            format!("labels stack={stack}, environment={env}, ownership={own}, target={target}")
         };
         let detail = if proj.is_empty() || proj == project {
             labels
@@ -672,7 +683,7 @@ pub fn parse_compose_listing(
         };
         foreign.push(format!("{kind} {name} ({detail})"));
     }
-    Ok((found, foreign))
+    Ok((found, foreign, saw_legacy_untargeted))
 }
 
 /// The Compose files `docker compose` loads from render directory `dir`: `COMPOSE_FILE` of
@@ -1334,7 +1345,8 @@ impl<'a> Executor<'a> {
                     // Update or clear `external_nexus_eso_ref` ONLY once `helm upgrade
                     // ferrum-nexus` actually succeeds, so an interrupted migration never leaves
                     // the target unable to return to its unchanged ESO configuration.
-                    k.external_nexus_eso_ref = nexus_eso_ref(self.ctx.eff);
+                    k.external_nexus_eso_ref =
+                        nexus_eso_ref(self.ctx.eff).map(crate::state::StoredEsoKeyRef::Structured);
                     rec.save(self.ctx.state)?;
                 }
                 if rel.product == "postgres"
@@ -1556,7 +1568,32 @@ impl<'a> Executor<'a> {
                 // Verify incoming NEXUS_SECRET_KEY against any read-only host-side state reported
                 // by `identify.yml` BEFORE mutating `DeploymentRecord` or running `site.yml`, so a
                 // key that Ansible would reject on a legacy VM can never poison the CLI record.
+                // Also capture every observed installed storage driver so switching a legacy host
+                // from referenced PostgreSQL to SQLite never loses the referenced-DB history.
                 let mut pre_persist_vm_nexus_fp = false;
+                let mut observed_vm_drivers: Vec<&'static str> = Vec::new();
+                let mut observed_vm_fp: Option<String> = None;
+                if let Some(AnsibleNexusKeyState::Present {
+                    fingerprint: host_fp,
+                    drivers,
+                }) = identified_nexus_state.as_ref()
+                {
+                    observed_vm_fp = Some(host_fp.clone());
+                    if drivers.is_empty() {
+                        observed_vm_drivers.push("unknown-legacy");
+                    } else {
+                        for drv in drivers {
+                            let mapped = match drv.as_deref() {
+                                Some("sqlite") => "sqlite",
+                                Some(d) if !d.is_empty() => "referenced",
+                                _ => "unknown-legacy",
+                            };
+                            if !observed_vm_drivers.contains(&mapped) {
+                                observed_vm_drivers.push(mapped);
+                            }
+                        }
+                    }
+                }
                 if let Some(fp) = vm_nexus_fp.as_deref() {
                     match identified_nexus_state.as_ref() {
                         Some(AnsibleNexusKeyState::Present {
@@ -1610,9 +1647,10 @@ impl<'a> Executor<'a> {
                 // Only persist the Nexus key binding before `site.yml` once `identify.yml`
                 // affirmatively verified the host state (matching installed key or fresh host);
                 // otherwise persist after `site.yml` succeeds so a host-side rejection never
-                // records an unverified key.
-                if pre_persist_vm_nexus_fp
-                    && let Some(fp) = vm_nexus_fp.as_deref()
+                // records an unverified key. Preserve every observed installed driver alongside
+                // the desired stack driver before `site.yml` overwrites host configs.
+                if (pre_persist_vm_nexus_fp || (vm_nexus_fp.is_none() && observed_vm_fp.is_some()))
+                    && let Some(fp) = vm_nexus_fp.as_deref().or(observed_vm_fp.as_deref())
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -1620,7 +1658,16 @@ impl<'a> Executor<'a> {
                         &tc.target.name,
                     )?
                 {
-                    rec.set_nexus_binding(fp.to_string(), vm_nexus_st);
+                    if observed_vm_drivers.is_empty() {
+                        rec.set_nexus_binding(fp.to_string(), vm_nexus_st);
+                    } else {
+                        for st in &observed_vm_drivers {
+                            rec.set_nexus_binding(fp.to_string(), Some(st));
+                        }
+                        if let Some(st) = vm_nexus_st {
+                            rec.add_nexus_storage(st);
+                        }
+                    }
                     rec.save(self.ctx.state)?;
                 }
                 for (k, v) in vm_env {
@@ -1689,6 +1736,9 @@ impl<'a> Executor<'a> {
                         }
                     }
                     rec.vm_hosts.sort();
+                    for st in &observed_vm_drivers {
+                        rec.add_nexus_storage(st);
+                    }
                     if let Some(fp) = vm_nexus_fp {
                         rec.set_nexus_binding(fp, vm_nexus_st);
                     } else if let Some(st) = vm_nexus_st {
@@ -2276,38 +2326,62 @@ impl<'a> Executor<'a> {
         let names = compose_resource_names(&tc.dir, &project)?;
         let mut found = 0;
         let mut foreign = Vec::new();
+        let mut saw_legacy_untargeted = false;
         for (kind, args) in compose_listings(&project) {
             let spec = CommandSpec::new("docker", args).timeout(COMPOSE_LISTING_TIMEOUT);
             let out = self.run_read(&spec)?;
-            let (n, f) = parse_compose_listing(self.ctx.eff, &project, kind, &out.stdout, &names)?;
+            let (n, f, legacy) = parse_compose_listing(
+                self.ctx.eff,
+                &tc.target.name,
+                &project,
+                kind,
+                &out.stdout,
+                &names,
+            )?;
             found += n;
             foreign.extend(f);
+            saw_legacy_untargeted |= legacy;
         }
-        if foreign.is_empty() {
-            return Ok(found);
+        if !foreign.is_empty() {
+            let shown: Vec<&String> = foreign.iter().take(5).collect();
+            let more = if foreign.len() > shown.len() {
+                format!(" and {} more", foreign.len() - shown.len())
+            } else {
+                String::new()
+            };
+            return Err(BastionError::policy(
+                "BST-5307",
+                format!(
+                    "Compose project {project} holds objects not created by Bastion for {}/{}: {}{more}",
+                    self.ctx.stack(),
+                    self.ctx.env(),
+                    shown
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .with_hint(format!(
+                "`docker compose up` and `down` act on the whole project, so Bastion never runs them on a project it does not own: set `compose.projectName` on this target to a name no other deployment uses, or remove that project yourself (`docker compose --project-name {project} down`) after checking it"
+            )));
         }
-        let shown: Vec<&String> = foreign.iter().take(5).collect();
-        let more = if foreign.len() > shown.len() {
-            format!(" and {} more", foreign.len() - shown.len())
-        } else {
-            String::new()
-        };
-        Err(BastionError::policy(
-            "BST-5307",
-            format!(
-                "Compose project {project} holds objects not created by Bastion for {}/{}: {}{more}",
-                self.ctx.stack(),
-                self.ctx.env(),
-                shown
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        )
-        .with_hint(format!(
-            "`docker compose up` and `down` act on the whole project, so Bastion never runs them on a project it does not own: set `compose.projectName` on this target to a name no other deployment uses, or remove that project yourself (`docker compose --project-name {project} down`) after checking it"
-        )))
+        if saw_legacy_untargeted && !tc.had_prior_state {
+            return Err(BastionError::policy(
+                "BST-5307",
+                format!(
+                    "Compose project {project} holds legacy untargeted Bastion objects for {}/{} and this state directory has no prior deployment state for target {}: refusing to mutate or delete a project that may belong to another target",
+                    self.ctx.stack(),
+                    self.ctx.env(),
+                    tc.target.name
+                ),
+            )
+            .with_hint(format!(
+                "run from the state directory that deployed Compose project {project}, or set a distinct `compose.projectName` on target {}",
+                tc.target.name
+            )));
+        }
+        Ok(found)
     }
 
     // --- kubernetes --------------------------------------------------------------------------
@@ -4659,7 +4733,40 @@ impl<'a> Executor<'a> {
         } else {
             false
         };
-        if !bound && live_creds_owner == LiveOwner::Ours && !live_creds_is_eso {
+        let live_dep_secret = if !bound {
+            self.owned_nexus_deployment_secret_key_secret(tc)?
+        } else {
+            None
+        };
+        // Recognize an aborted migration away from ESO to a CLI-managed Secret (`file:`/`env:`):
+        // `k8s_secrets` staged Bastion-owned `ferrum-nexus-credentials` with the matching key, but
+        // an earlier Helm step failed before `ferrum-nexus` installed so `Deployment/ferrum-nexus`
+        // is absent and `external_nexus_eso_ref` still matches the unchanged ESO configuration.
+        let mut staged_matching_secret = false;
+        if !bound
+            && live_creds_owner == LiveOwner::Ours
+            && !live_creds_is_eso
+            && live_dep_secret.is_none()
+            && let Some(prev) = prev_k8s.as_ref()
+            && let Some(desired) = desired_eso_ref.as_ref()
+            && prev
+                .external_nexus_eso_ref
+                .as_ref()
+                .is_some_and(|r| r.matches(desired))
+            && let Some(expected_fp) = prev.external_nexus_key_fingerprint.as_deref()
+            && self
+                .read_k8s_nexus_secret_key_fp(tc, ns, "ferrum-nexus-credentials")?
+                .as_deref()
+                == Some(expected_fp)
+            && !self.helm_nexus_ever_deployed(tc)?
+        {
+            staged_matching_secret = true;
+        }
+        if !bound
+            && live_creds_owner == LiveOwner::Ours
+            && !live_creds_is_eso
+            && !staged_matching_secret
+        {
             bound = true;
         }
         let live_eso_info = if !bound {
@@ -4668,7 +4775,7 @@ impl<'a> Executor<'a> {
             None
         };
         if !bound
-            && let Some(live_sec) = self.owned_nexus_deployment_secret_key_secret(tc)?
+            && let Some(live_sec) = live_dep_secret.as_deref()
             && (live_sec != "ferrum-nexus-credentials"
                 || (live_creds_exists && !live_creds_is_eso)
                 || (!live_creds_exists
@@ -4683,11 +4790,15 @@ impl<'a> Executor<'a> {
             && (prev.external_nexus_key_fingerprint.is_some()
                 || prev.external_nexus_eso_ref.is_some())
         {
-            // Permit unchanged ESO redeploy when `external_nexus_eso_ref` matches the desired
-            // remote mapping; refuse handoff from Adopted/Managed (`external_nexus_eso_ref` is
-            // None) or any change to the remote key mapping.
-            let same_eso_ref = prev.external_nexus_eso_ref.is_some()
-                && prev.external_nexus_eso_ref == desired_eso_ref;
+            // Permit unchanged ESO redeploy when `external_nexus_eso_ref` unambiguously matches
+            // the desired remote mapping; refuse handoff from Adopted/Managed
+            // (`external_nexus_eso_ref` is None), ambiguous legacy slash-bearing strings, or any
+            // change to the remote key mapping.
+            let same_eso_ref = desired_eso_ref.as_ref().is_some_and(|desired| {
+                prev.external_nexus_eso_ref
+                    .as_ref()
+                    .is_some_and(|stored| stored.matches(desired))
+            });
             if !same_eso_ref {
                 bound = true;
             }
@@ -4725,6 +4836,27 @@ impl<'a> Executor<'a> {
             .with_hint(
                 "keep the original externalSecret mapping, or migrate nexusSecretKey through a CLI-verifiable source (file:/env:/vault:/aws:/azure:/gcp:/sops:) or a customer-managed kubernetes: Secret whose secret-key matches the original key",
             ));
+        }
+        if staged_matching_secret {
+            // Safely roll back the staged Bastion-owned Secret from the aborted migration so ESO
+            // can materialize an ESO-owned Secret whose fingerprint `verify_eso_synced_nexus_key`
+            // still verifies before `helm upgrade ferrum-nexus`.
+            self.run(&tc.kubectl(&[
+                "delete",
+                "secret",
+                "ferrum-nexus-credentials",
+                "--ignore-not-found",
+            ]))?;
+            if let Some(mut rec) = crate::state::DeploymentRecord::load(
+                self.ctx.state,
+                self.ctx.stack(),
+                self.ctx.env(),
+                &tc.target.name,
+            )? && let Some(k) = rec.kubernetes.as_mut()
+                && k.secret_keys.remove("ferrum-nexus-credentials").is_some()
+            {
+                rec.save(self.ctx.state)?;
+            }
         }
         Ok(())
     }

@@ -156,6 +156,7 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
     );
     set("BASTION_STACK", eff.stack().to_string());
     set("BASTION_ENVIRONMENT", eff.env.name.clone());
+    set("BASTION_TARGET", t.name.clone());
     set(
         "BASTION_BIND_ADDRESS",
         c.bind_address.clone().unwrap_or_else(|| "127.0.0.1".into()),
