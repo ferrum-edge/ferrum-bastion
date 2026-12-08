@@ -8,6 +8,10 @@
       - ferrum_edge_install_method != 'container' or ferrum_edge_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
       - ferrum_edge_mode != 'dp' or ferrum_edge_cp_grpc_urls | length > 0
       - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - >-
+        ferrum_edge_env.keys()
+        | select('match', '^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$')
+        | list | length == 0
       - ferrum_edge_env.keys() | intersect(ferrum_edge_reserved_env) | length == 0
       - ferrum_edge_env.keys() | intersect(ferrum_edge_secret_env_names.keys()) | length == 0
       - ferrum_edge_secret_refs.keys() | difference(ferrum_edge_secret_env_names.keys()) | length == 0
@@ -17,7 +21,8 @@
       Invalid ferrum_edge inputs: need a supported architecture (x86_64/aarch64, got {{ ansible_facts['architecture'] }}),
       a 64-hex ferrum_edge_binary_sha256 for it (binary) or a repo@sha256 ferrum_edge_image (container),
       ferrum_edge_cp_grpc_urls on dp hosts, upper-case ferrum_edge_env names that are neither role-owned
-      ({{ ferrum_edge_reserved_env | join(', ') }}) nor secret, and ferrum_edge_secret_refs providers vault|aws|azure|gcp.
+      ({{ ferrum_edge_reserved_env | join(', ') }}), secret, nor container-runtime context overrides,
+      and ferrum_edge_secret_refs providers vault|aws|azure|gcp.
     quiet: true
 
 # Lookups run on the controller (render contract section 4). Only names leave this task.

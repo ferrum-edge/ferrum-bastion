@@ -218,7 +218,9 @@
       {%- elif (not cur.exists) or not (((cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino'))) or marker_id_ok.get(p, false)) -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified') -%}
       {%- endif -%}
-      {%- elif rec_status in ['pending', 'absent', 'deleted'] -%}
+      {%- elif rec_status == 'pending' -%}
+      {%- set _ = errs.append(p ~ ': unfinalized pending binding; run site.yml to establish ownership before upgrading') -%}
+      {%- elif rec_status in ['absent', 'deleted'] -%}
       {%- if cur.exists and (dir_nonempty or (cur.id is not none)) and (not marker_ok.get(p, false)) -%}
       {%- set _ = errs.append(p ~ ': unowned directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status) -%}
       {%- endif -%}

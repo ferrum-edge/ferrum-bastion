@@ -1,9 +1,14 @@
-# Fail-closed check for unmanaged product artifacts (files, systemd unit, and exact runtime
-# container) BEFORE a product role records ownership in bastion.json or creates/overwrites any
-# product files or containers.
-# Runs after runtime preparation (`ferrum_container_runtime`) so Docker/Podman is ready, and
-# distinguishes a confirmed absent container ("no such container/object") from runtime/daemon
-# errors (which fail closed).
+# Fail-closed check for unmanaged product artifacts (files, systemd unit, drop-ins, and exact
+# runtime container) BEFORE a product role records ownership in bastion.json or creates/overwrites
+# any product files or containers.
+# Runs after runtime preparation (`ferrum_container_runtime`) so Docker/Podman is ready:
+# - Uses a sanitized host default runtime environment matching the generated systemd unit, and
+#   refuses systemd drop-ins that override container runtime context (DOCKER_*, CONTAINER_*, etc.).
+# - Treats legacy group + `status: "pending"` bindings as unowned/ambiguous.
+# - Even when a product is already owned, re-verifies container non-collision whenever the target
+#   runtime binary or container name changes from the previously owned identity.
+# - Distinguishes a confirmed absent container ("no such container/object") from runtime/daemon
+#   errors (which fail closed).
 # Inputs:
 #   ferrum_host_check_product: 'edge' | 'foundry' | 'nexus'
 #   ferrum_host_check_files: list of paths to check for existence
@@ -17,7 +22,7 @@
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, re, subprocess, sys
+        import json, os, re, shlex, subprocess, sys
         rec_path, product, unit_name = sys.argv[1], sys.argv[2], sys.argv[3]
         files = json.loads(sys.argv[4])
         container_backed = sys.argv[5].lower() == "true"
@@ -26,6 +31,198 @@
         if adopt or not os.path.isfile(rec_path):
             print("OK")
             sys.exit(0)
+
+        CTX_ENV_RE = re.compile(
+            r"^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$"
+        )
+        CLEAN_ENV = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+        }
+        VAL_FLAGS = {
+            "-H", "--host", "-c", "--context", "--config", "--tlscacert", "--tlscert", "--tlskey",
+            "--url", "--connection", "--identity", "--root", "--runroot", "--storage-driver",
+            "--storage-opt", "--cgroup-manager", "--events-backend", "--hooks-dir",
+            "--network-config-dir", "--runtime", "--tmpdir", "--log-level", "-l",
+        }
+        BOOL_FLAGS = {"-D", "--debug", "--tls", "--tlsverify", "--remote", "--syslog", "--noout"}
+
+        def parse_env_file_ctx(path):
+            out = {}
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    if CTX_ENV_RE.match(k):
+                        out[k] = v.strip()
+            return out
+
+        def parse_exec_container(cmd):
+            cmd = cmd.strip().lstrip("-@+!:")
+            if not cmd:
+                return None
+            try:
+                toks = shlex.split(cmd)
+            except ValueError:
+                return ("unparseable", "", [])
+            if not toks:
+                return None
+            base = os.path.basename(toks[0])
+            idx = 1
+            gargs = []
+            while idx < len(toks) and toks[idx].startswith("-"):
+                flag = toks[idx]
+                if "=" in flag:
+                    fname = flag.split("=", 1)[0]
+                    if fname in VAL_FLAGS or fname in BOOL_FLAGS:
+                        gargs.append(flag)
+                        idx += 1
+                        continue
+                    return ("unparseable", toks[0], [flag])
+                if flag in BOOL_FLAGS:
+                    gargs.append(flag)
+                    idx += 1
+                elif flag in VAL_FLAGS and idx + 1 < len(toks):
+                    gargs.extend([flag, toks[idx + 1]])
+                    idx += 2
+                else:
+                    return ("unparseable", toks[0], [flag])
+            if idx >= len(toks):
+                return None
+            sub = toks[idx]
+            rest = toks[idx + 1 :]
+            if sub == "run" and (base in ("docker", "podman") or "--name" in rest):
+                cname = ""
+                for i, tok in enumerate(rest):
+                    if tok == "--name" and i + 1 < len(rest):
+                        cname = rest[i + 1]
+                        break
+                    if tok.startswith("--name="):
+                        cname = tok.split("=", 1)[1]
+                        break
+                if cname:
+                    return (toks[0], cname, gargs)
+            elif sub == "stop" and base in ("docker", "podman") and rest:
+                return (toks[0], rest[-1], gargs)
+            return None
+
+        def inspect_unit(uname):
+            info = {
+                "load": "not-found",
+                "active": "inactive",
+                "fragment": "",
+                "dropins": [],
+                "unit_runtime": "",
+                "unit_name": "",
+                "unit_args": [],
+                "dropin_ctx_overrides": [],
+            }
+            if not uname:
+                return info
+            uproc = subprocess.run(
+                [
+                    "systemctl", "show",
+                    "-p", "LoadState", "-p", "ActiveState",
+                    "-p", "FragmentPath", "-p", "DropInPaths",
+                    uname,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if uproc.returncode != 0:
+                sys.exit(
+                    f"Refusing to deploy {product}: could not inspect systemd unit {uname}: "
+                    f"{uproc.stderr.strip()}"
+                )
+            for line in uproc.stdout.splitlines():
+                if line.startswith("LoadState="):
+                    info["load"] = line.split("=", 1)[1].strip()
+                elif line.startswith("ActiveState="):
+                    info["active"] = line.split("=", 1)[1].strip()
+                elif line.startswith("FragmentPath="):
+                    info["fragment"] = line.split("=", 1)[1].strip()
+                elif line.startswith("DropInPaths="):
+                    raw = line.split("=", 1)[1].strip()
+                    info["dropins"] = [p for p in raw.split() if p]
+            # Also check standard drop-in directory on disk in case systemd has not reloaded yet.
+            ddir = f"/etc/systemd/system/{uname}.d"
+            if os.path.isdir(ddir):
+                for entry in sorted(os.listdir(ddir)):
+                    if entry.endswith(".conf"):
+                        full = os.path.join(ddir, entry)
+                        if full not in info["dropins"]:
+                            info["dropins"].append(full)
+
+            unit_file = info["fragment"] or f"/etc/systemd/system/{uname}"
+            exec_starts = []
+            exec_stops = []
+            for idx_src, path in enumerate(([unit_file] if os.path.isfile(unit_file) else []) + info["dropins"]):
+                is_dropin = idx_src > 0 or (not os.path.isfile(unit_file))
+                try:
+                    txt = open(path, "r", encoding="utf-8", errors="replace").read()
+                except OSError as exc:
+                    sys.exit(f"Refusing to deploy {product}: could not read systemd file {path}: {exc}")
+                joined = re.sub(r"\\\n\s*", " ", txt)
+                for line in joined.splitlines():
+                    s = line.strip()
+                    if s.startswith("ExecStart="):
+                        val = s.split("=", 1)[1].strip()
+                        if not val:
+                            exec_starts = []
+                        else:
+                            exec_starts.append(val)
+                        if is_dropin:
+                            info["dropin_ctx_overrides"].append(f"{path}: ExecStart")
+                    elif s.startswith("ExecStartPre=") and is_dropin:
+                        info["dropin_ctx_overrides"].append(f"{path}: ExecStartPre")
+                    elif s.startswith("ExecStop="):
+                        val = s.split("=", 1)[1].strip()
+                        if not val:
+                            exec_stops = []
+                        else:
+                            exec_stops.append(val)
+                        if is_dropin:
+                            info["dropin_ctx_overrides"].append(f"{path}: ExecStop")
+                    elif s.startswith("Environment=") and is_dropin:
+                        raw_env = s.split("=", 1)[1].strip()
+                        try:
+                            assigns = shlex.split(raw_env)
+                        except ValueError:
+                            assigns = raw_env.split()
+                        for a in assigns:
+                            if "=" in a and CTX_ENV_RE.match(a.split("=", 1)[0]):
+                                info["dropin_ctx_overrides"].append(f"{path}: Environment {a.split('=', 1)[0]}")
+                    elif s.startswith("EnvironmentFile=") and is_dropin:
+                        raw_ef = s.split("=", 1)[1].strip().lstrip("-")
+                        if not raw_ef:
+                            continue
+                        if "%" in raw_ef:
+                            info["dropin_ctx_overrides"].append(f"{path}: EnvironmentFile {raw_ef}")
+                        elif os.path.lexists(raw_ef):
+                            try:
+                                ctx_vars = parse_env_file_ctx(raw_ef)
+                            except OSError as exc:
+                                sys.exit(f"Refusing to deploy {product}: could not read {raw_ef}: {exc}")
+                            for k in sorted(ctx_vars):
+                                info["dropin_ctx_overrides"].append(f"{path} ({raw_ef}): {k}")
+            for cmd in reversed(exec_starts):
+                parsed = parse_exec_container(cmd)
+                if parsed:
+                    info["unit_runtime"], info["unit_name"], info["unit_args"] = parsed
+                    break
+            if not info["unit_runtime"]:
+                for cmd in reversed(exec_stops):
+                    parsed = parse_exec_container(cmd)
+                    if parsed:
+                        info["unit_runtime"], info["unit_name"], info["unit_args"] = parsed
+                        break
+            return info
+
         with open(rec_path, "r", encoding="utf-8") as fh:
             rec = json.load(fh)
         has_groups = isinstance(rec.get("groups"), list)
@@ -34,10 +231,13 @@
         bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
         containers = rec.get("containers") if isinstance(rec.get("containers"), dict) else {}
         has_modern = isinstance(rec.get("dataDirs"), dict) or isinstance(rec.get("dataDirBindings"), dict)
+        edge_pending = isinstance(bindings.get("edge"), dict) and bindings["edge"].get("status") == "pending"
+        nexus_pending = isinstance(bindings.get("nexus"), dict) and bindings["nexus"].get("status") == "pending"
 
-        # Already recorded as owned by this stack -> normal redeploy/upgrade.
+        # Already recorded as owned by this stack -> normal redeploy/upgrade of product files,
+        # UNLESS a legacy pending binding makes ownership ambiguous (Round 60 Sol F3).
         if product == "edge":
-            already_owned = (
+            already_owned = (not edge_pending) and (
                 bool(rec_groups & {"ferrum_edge", "ferrum_cp", "ferrum_dp"})
                 or ("edge" in data_dirs)
                 or ("edge" in bindings and isinstance(bindings["edge"], dict)
@@ -48,7 +248,7 @@
         elif product == "foundry":
             already_owned = ("ferrum_foundry" in rec_groups) or ("foundry" in containers) or (not has_groups)
         elif product == "nexus":
-            already_owned = (
+            already_owned = (not nexus_pending) and (
                 ("ferrum_nexus" in rec_groups)
                 or ("nexus" in data_dirs)
                 or ("nexus" in bindings and isinstance(bindings["nexus"], dict)
@@ -58,48 +258,69 @@
             )
         else:
             already_owned = False
-        if already_owned:
-            print("OK")
-            sys.exit(0)
+
+        uinfo = inspect_unit(unit_name)
+
+        # Refuse systemd drop-ins that override container runtime commands/context on deploy
+        # so the deployed unit always targets the verified host default runtime (Round 60 Sol F1).
+        if container_backed and uinfo["dropin_ctx_overrides"]:
+            sys.exit(
+                f"Refusing to deploy {product}: systemd drop-in overrides container runtime "
+                f"context or Exec directives ({', '.join(uinfo['dropin_ctx_overrides'][:10])}); "
+                f"remove the drop-in before deploying so collision and stop guards match the unit."
+            )
 
         found = []
-        for path in files:
-            if path and os.path.lexists(path):
-                found.append(path)
-        if unit_name:
-            uproc = subprocess.run(
-                ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit_name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if uproc.returncode != 0:
-                sys.exit(
-                    f"Refusing to deploy {product}: could not inspect systemd unit {unit_name}: "
-                    f"{uproc.stderr.strip()}"
-                )
-            load_state = "not-found"
-            active_state = "inactive"
-            for line in uproc.stdout.splitlines():
-                if line.startswith("LoadState="):
-                    load_state = line.split("=", 1)[1].strip()
-                elif line.startswith("ActiveState="):
-                    active_state = line.split("=", 1)[1].strip()
-            if load_state != "not-found" or active_state not in ("inactive", "failed", ""):
-                found.append(f"{unit_name} ({active_state}, {load_state})")
+        if not already_owned:
+            for path in files:
+                if path and os.path.lexists(path):
+                    found.append(path)
+            if unit_name and (uinfo["load"] != "not-found" or uinfo["active"] not in ("inactive", "failed", "")):
+                found.append(f"{unit_name} ({uinfo['active']}, {uinfo['load']})")
+            for dp in uinfo["dropins"]:
+                found.append(dp)
 
-        if container_backed and container_name:
+        # Determine whether the desired (runtime_bin, container_name) matches a container Bastion
+        # already owns for this product. Switching runtime (Docker <-> Podman) or container name
+        # on an already-owned product MUST still verify that the new container name is unused
+        # before the unit runs `rm -f` (Round 60 Sol F6).
+        same_owned_container = False
+        if already_owned and container_backed and container_name:
+            cinfo = containers.get(product)
+            if isinstance(cinfo, dict) and cinfo.get("runtime") and cinfo.get("name"):
+                same_owned_container = (
+                    cinfo.get("runtime") == runtime_bin
+                    and cinfo.get("name") == container_name
+                    and not cinfo.get("args")
+                    and not cinfo.get("env")
+                )
+            elif (
+                uinfo["unit_runtime"] not in ("", "unparseable")
+                and uinfo["unit_runtime"] == runtime_bin
+                and uinfo["unit_name"] == container_name
+                and not uinfo["unit_args"]
+            ):
+                same_owned_container = True
+
+        if container_backed and container_name and not same_owned_container:
             if not runtime_bin or not os.path.isfile(runtime_bin) or not os.access(runtime_bin, os.X_OK):
                 sys.exit(
                     f"Refusing to deploy {product}: container runtime {runtime_bin!r} is missing or not executable"
                 )
             cproc = subprocess.run(
                 [runtime_bin, "container", "inspect", container_name],
+                env=CLEAN_ENV,
                 capture_output=True,
                 text=True,
                 check=False,
             )
             if cproc.returncode == 0:
+                if already_owned:
+                    sys.exit(
+                        f"Refusing to deploy {product}: container {container_name!r} already exists "
+                        f"in {runtime_bin} and does not match the previously owned container identity "
+                        f"for {product}. Remove the container or re-run once with -e bastion_adopt_host=true."
+                    )
                 found.append(f"container {container_name} ({os.path.basename(runtime_bin)})")
             else:
                 err_txt = (cproc.stderr or cproc.stdout or "").strip()
@@ -111,7 +332,7 @@
 
         if found:
             sys.exit(
-                f"Refusing to deploy {product}: {product} is not recorded in {rec_path}, "
+                f"Refusing to deploy {product}: {product} is not recorded as finalized in {rec_path}, "
                 f"but unmanaged {product} artifact(s) already exist: {', '.join(found[:10])}. "
                 f"Re-run once with -e bastion_adopt_host=true if this stack should adopt them."
             )

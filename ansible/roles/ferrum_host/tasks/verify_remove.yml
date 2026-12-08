@@ -76,22 +76,28 @@
          if (ferrum_host_remove_record.containers is defined and ferrum_host_remove_record.containers is mapping)
          else {} }}
     ferrum_host_recorded_needs_edge: >-
-      {{ ((ferrum_host_recorded_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
-         or ('edge' in ferrum_host_rec_containers_map)
-         or ('edge' in ferrum_host_rec_dirs_map)
-         or (('edge' in ferrum_host_rec_bind_map)
-             and ((ferrum_host_rec_bind_map['edge'].get('status') if (ferrum_host_rec_bind_map['edge'] is mapping) else '')
-                  not in ['pending', 'absent', 'deleted'])) }}
+      {{ (not (('edge' in ferrum_host_rec_bind_map)
+               and (ferrum_host_rec_bind_map['edge'] is mapping)
+               and (ferrum_host_rec_bind_map['edge'].get('status') == 'pending')))
+         and (((ferrum_host_recorded_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+              or ('edge' in ferrum_host_rec_containers_map)
+              or ('edge' in ferrum_host_rec_dirs_map)
+              or (('edge' in ferrum_host_rec_bind_map)
+                  and ((ferrum_host_rec_bind_map['edge'].get('status') if (ferrum_host_rec_bind_map['edge'] is mapping) else '')
+                       not in ['pending', 'absent', 'deleted']))) }}
     ferrum_host_recorded_needs_foundry: >-
       {{ ('ferrum_foundry' in ferrum_host_recorded_groups)
          or ('foundry' in ferrum_host_rec_containers_map) }}
     ferrum_host_recorded_needs_nexus: >-
-      {{ ('ferrum_nexus' in ferrum_host_recorded_groups)
-         or ('nexus' in ferrum_host_rec_containers_map)
-         or ('nexus' in ferrum_host_rec_dirs_map)
-         or (('nexus' in ferrum_host_rec_bind_map)
-             and ((ferrum_host_rec_bind_map['nexus'].get('status') if (ferrum_host_rec_bind_map['nexus'] is mapping) else '')
-                  not in ['pending', 'absent', 'deleted'])) }}
+      {{ (not (('nexus' in ferrum_host_rec_bind_map)
+               and (ferrum_host_rec_bind_map['nexus'] is mapping)
+               and (ferrum_host_rec_bind_map['nexus'].get('status') == 'pending')))
+         and (('ferrum_nexus' in ferrum_host_recorded_groups)
+              or ('nexus' in ferrum_host_rec_containers_map)
+              or ('nexus' in ferrum_host_rec_dirs_map)
+              or (('nexus' in ferrum_host_rec_bind_map)
+                  and ((ferrum_host_rec_bind_map['nexus'].get('status') if (ferrum_host_rec_bind_map['nexus'] is mapping) else '')
+                       not in ['pending', 'absent', 'deleted']))) }}
     ferrum_host_recorded_products: >-
       {{ (['edge'] if ferrum_host_recorded_needs_edge else [])
          + (['foundry'] if ferrum_host_recorded_needs_foundry else [])
@@ -147,6 +153,35 @@
       {{ m }}
   when: ferrum_host_remove_record_stat.stat.exists
 
+- name: Check for existing unit or config files alongside unfinalized pending bindings
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop: >-
+    {{ ([{'product': 'edge', 'path': ferrum_host_edge_unit_path},
+         {'product': 'edge', 'path': '/usr/lib/systemd/system/ferrum-edge.service'},
+         {'product': 'edge', 'path': '/lib/systemd/system/ferrum-edge.service'},
+         {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-edge.env'},
+         {'product': 'edge', 'path': (ferrum_edge_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-edge.secrets.env'}]
+        if ((ferrum_host_remove_recorded_bindings.get('edge', {}) is mapping)
+            and (ferrum_host_remove_recorded_bindings.get('edge', {}).get('status') == 'pending')) else [])
+       + ([{'product': 'nexus', 'path': ferrum_host_nexus_unit_path},
+           {'product': 'nexus', 'path': '/usr/lib/systemd/system/ferrum-nexus.service'},
+           {'product': 'nexus', 'path': '/lib/systemd/system/ferrum-nexus.service'},
+           {'product': 'nexus', 'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-nexus.env'},
+           {'product': 'nexus', 'path': (ferrum_nexus_config_dir | default(ferrum_host_config_dir) | regex_replace('/+$', '')) ~ '/ferrum-nexus.secrets.env'}]
+          if ((ferrum_host_remove_recorded_bindings.get('nexus', {}) is mapping)
+              and (ferrum_host_remove_recorded_bindings.get('nexus', {}).get('status') == 'pending')) else []) }}
+  register: ferrum_host_remove_pending_artifacts
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - ((ferrum_host_remove_recorded_bindings.get('edge', {}) is mapping)
+       and (ferrum_host_remove_recorded_bindings.get('edge', {}).get('status') == 'pending'))
+      or ((ferrum_host_remove_recorded_bindings.get('nexus', {}) is mapping)
+          and (ferrum_host_remove_recorded_bindings.get('nexus', {}).get('status') == 'pending'))
+
 - name: Evaluate removal data-directory provenance across Era-1, Era-2, Era-3, and Era-4 records
   ansible.builtin.set_fact:
     ferrum_host_remove_eval: >-
@@ -199,14 +234,16 @@
       {%- set nexus_b_status = (ferrum_host_remove_recorded_bindings['nexus'].get('status', '')
             if ('nexus' in ferrum_host_remove_recorded_bindings and ferrum_host_remove_recorded_bindings['nexus'] is mapping)
             else '') -%}
-      {%- set edge_recorded_auth = ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
-            or ('edge' in rec_containers)
-            or (('edge' in ferrum_host_remove_recorded_data_dirs) and (edge_b_status not in ['pending', 'absent', 'deleted']))
-            or (('edge' in ferrum_host_remove_recorded_bindings) and (edge_b_status not in ['pending', 'absent', 'deleted'])) -%}
-      {%- set nexus_recorded_auth = ('ferrum_nexus' in rec_groups)
-            or ('nexus' in rec_containers)
-            or (('nexus' in ferrum_host_remove_recorded_data_dirs) and (nexus_b_status not in ['pending', 'absent', 'deleted']))
-            or (('nexus' in ferrum_host_remove_recorded_bindings) and (nexus_b_status not in ['pending', 'absent', 'deleted'])) -%}
+      {%- set edge_recorded_auth = (edge_b_status != 'pending')
+            and (((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+                 or ('edge' in rec_containers)
+                 or (('edge' in ferrum_host_remove_recorded_data_dirs) and (edge_b_status not in ['pending', 'absent', 'deleted']))
+                 or (('edge' in ferrum_host_remove_recorded_bindings) and (edge_b_status not in ['pending', 'absent', 'deleted']))) -%}
+      {%- set nexus_recorded_auth = (nexus_b_status != 'pending')
+            and (('ferrum_nexus' in rec_groups)
+                 or ('nexus' in rec_containers)
+                 or (('nexus' in ferrum_host_remove_recorded_data_dirs) and (nexus_b_status not in ['pending', 'absent', 'deleted']))
+                 or (('nexus' in ferrum_host_remove_recorded_bindings) and (nexus_b_status not in ['pending', 'absent', 'deleted']))) -%}
       {%- set edge_recorded = edge_recorded_auth
             or ('edge' in ferrum_host_remove_recorded_data_dirs)
             or ('edge' in ferrum_host_remove_recorded_bindings) -%}
@@ -394,10 +431,19 @@
             ~ '(re-run site.yml with bastion_adopt_host=true after verifying the volume)') -%}
       {%- endif -%}
       {%- elif rec_status in ['pending', 'absent', 'deleted'] or ((ferrum_host_remove_has_data_dirs | bool) and (not is_era3)) -%}
+      {%- set pending_found = (ferrum_host_remove_pending_artifacts.results | default([])
+            | selectattr('item.product', 'equalto', p)
+            | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+            | map(attribute='item.path') | list) if (rec_status == 'pending') else [] -%}
       {%- if cur.exists -%}
       {%- set _ = errs.append(
             p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is '
             ~ (rec_status | default('missing', true)) ~ ' without finalized identity') -%}
+      {%- elif rec_status == 'pending' and ((unit_real | length > 0) or (pending_found | length > 0)) -%}
+      {%- set _ = errs.append(
+            p ~ ': unfinalized pending binding has existing ' ~ p ~ ' artifact(s) ('
+            ~ ((pending_found + ([unit_real] if (unit_real | length > 0) else [])) | join(', '))
+            ~ '); ownership is ambiguous, verify or adopt before removing') -%}
       {%- endif -%}
       {%- else -%}
       {# Era-3 (path-only dataDirs) or Era-4 (pre-dataDirs legacy record): require unit or marker provenance. #}

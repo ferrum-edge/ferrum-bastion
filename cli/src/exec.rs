@@ -681,6 +681,11 @@ pub struct Executor<'a> {
     /// `ferrum_nexus`) verified during preflight that must remain populated when `site.yml`
     /// runs and emit `BASTION_PRODUCT_COMPLETE` markers before the target can succeed.
     pub required_vm_groups: BTreeMap<String, Vec<String>>,
+    /// Per selected Ansible VM target, the exact preflight-approved `ferrum_nexus` host set
+    /// (empty when that target is not authorized to deploy Nexus). Verified again on live
+    /// inventory resolution before `identify.yml`/`site.yml` and passed as
+    /// `bastion_allowed_nexus_hosts` so a dynamic inventory change cannot add Nexus writers.
+    pub allowed_vm_nexus_hosts: BTreeMap<String, Vec<String>>,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -1347,17 +1352,31 @@ impl<'a> Executor<'a> {
     /// inventory (`ansible-inventory --list`). Set `allow_empty` only during `destroy` when every
     /// recorded host is explicitly retired. When `tc.dir/ansible.cfg` does not exist yet (for
     /// example during pre-render validation), probes in a temporary scratch directory using the
+    /// Resolve eligible Ferrum hosts and per-group host sets from an external Ansible inventory
+    /// (`tc.dir/ansible.cfg` when present, otherwise a fresh scratch directory carrying the
+    /// candidate embedded `ansible/ansible.cfg`).
+    pub fn resolve_external_vm_group_members(
+        &self,
+        tc: &TargetCtx,
+        allow_empty: bool,
+    ) -> Result<(BTreeSet<String>, InventoryGroupMembers)> {
+        if tc.dir.join("ansible.cfg").is_file() {
+            self.resolve_external_vm_group_members_in(tc, &tc.dir, allow_empty)
+        } else {
+            self.resolve_external_vm_group_members_scratch(tc, allow_empty)
+        }
+    }
+
+    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
+    /// inventory inside `tc.dir` (when `ansible.cfg` is already rendered there) or a fresh
     /// candidate embedded `ansible/ansible.cfg` without modifying `.bastion/deployed`.
     pub fn resolve_external_vm_hosts_with_groups(
         &self,
         tc: &TargetCtx,
         allow_empty: bool,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-        if tc.dir.join("ansible.cfg").is_file() {
-            self.resolve_external_vm_hosts_with_groups_in(tc, &tc.dir, allow_empty)
-        } else {
-            self.resolve_external_vm_hosts_with_groups_scratch(tc, allow_empty)
-        }
+        let (resolved, members) = self.resolve_external_vm_group_members(tc, allow_empty)?;
+        Ok((resolved, members.into_keys().collect()))
     }
 
     /// Resolve eligible Ferrum hosts and per-group host sets from an external Ansible inventory
@@ -1418,14 +1437,14 @@ impl<'a> Executor<'a> {
         Ok((resolved, members.into_keys().collect()))
     }
 
-    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
-    /// inventory using `workdir` and `workdir/ansible.cfg`.
-    pub fn resolve_external_vm_hosts_with_groups_in(
+    /// Resolve eligible Ferrum hosts and per-group host sets from an external Ansible inventory
+    /// using `workdir` and `workdir/ansible.cfg`.
+    pub fn resolve_external_vm_group_members_in(
         &self,
         tc: &TargetCtx,
         workdir: &Path,
         allow_empty: bool,
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    ) -> Result<(BTreeSet<String>, InventoryGroupMembers)> {
         let inv_spec = tc.ansible_inventory_in(self.ctx, workdir);
         let inv_out = self.probe(&inv_spec)?;
         if inv_out.timed_out || !inv_out.success() {
@@ -1437,14 +1456,27 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
-        let (resolved, groups) = parse_ansible_inventory_groups(&inv_out.stdout)?;
+        let (resolved, members) = parse_ansible_inventory_group_members(&inv_out.stdout)?;
         if resolved.is_empty() && !allow_empty {
             return Err(BastionError::failure(
                 "BST-6015",
                 "external VM inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus)",
             ));
         }
-        Ok((resolved, groups))
+        Ok((resolved, members))
+    }
+
+    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
+    /// inventory using `workdir` and `workdir/ansible.cfg`.
+    pub fn resolve_external_vm_hosts_with_groups_in(
+        &self,
+        tc: &TargetCtx,
+        workdir: &Path,
+        allow_empty: bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let (resolved, members) =
+            self.resolve_external_vm_group_members_in(tc, workdir, allow_empty)?;
+        Ok((resolved, members.into_keys().collect()))
     }
 
     /// Resolve eligible Ferrum hosts (and whether `ferrum_nexus` has any host) from an external
@@ -1788,9 +1820,13 @@ impl<'a> Executor<'a> {
                     .get(&tc.target.name)
                     .cloned()
                     .unwrap_or_default();
+                let allowed_nexus_hosts: Option<Vec<String>> =
+                    self.allowed_vm_nexus_hosts.get(&tc.target.name).cloned();
                 let allowed_hosts: BTreeSet<String> = if is_external {
-                    let (resolved, resolved_groups) =
-                        self.resolve_external_vm_hosts_with_groups(tc, false)?;
+                    let (resolved, resolved_members) =
+                        self.resolve_external_vm_group_members(tc, false)?;
+                    let resolved_groups: BTreeSet<String> =
+                        resolved_members.keys().cloned().collect();
                     for req_g in &required_groups {
                         if !resolved_groups.contains(req_g) {
                             return Err(BastionError::failure(
@@ -1803,6 +1839,27 @@ impl<'a> Executor<'a> {
                             .with_hint(format!(
                                 "ensure the external Ansible inventory keeps at least one host in `{req_g}` for this rollout"
                             )));
+                        }
+                    }
+                    if let Some(approved) = &allowed_nexus_hosts {
+                        let live_nexus: Vec<String> = resolved_members
+                            .get("ferrum_nexus")
+                            .map(|s| s.iter().cloned().collect())
+                            .unwrap_or_default();
+                        let mut sorted_approved = approved.clone();
+                        sorted_approved.sort();
+                        sorted_approved.dedup();
+                        if live_nexus != sorted_approved {
+                            return Err(BastionError::failure(
+                                "BST-3076",
+                                format!(
+                                    "external VM target {} changed `ferrum_nexus` membership after preflight (live: [{}], approved: [{}]); refusing to start an unapproved Nexus writer",
+                                    tc.target.name,
+                                    live_nexus.join(", "),
+                                    sorted_approved.join(", ")
+                                ),
+                            )
+                            .with_hint("keep `ferrum_nexus` membership stable and at most one host across preflight and rollout"));
                         }
                     }
                     if let Some(mut rec) = crate::state::DeploymentRecord::load(
@@ -1871,6 +1928,9 @@ impl<'a> Executor<'a> {
                     }
                     if !required_groups.is_empty() {
                         m.insert("bastion_required_groups".into(), json!(required_groups));
+                    }
+                    if let Some(approved_nexus) = &allowed_nexus_hosts {
+                        m.insert("bastion_allowed_nexus_hosts".into(), json!(approved_nexus));
                     }
                     Value::Object(m)
                 };

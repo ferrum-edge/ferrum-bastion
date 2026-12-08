@@ -29267,7 +29267,7 @@ spec:
   "command": "deploy",
   "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "recordedAt": "2026-12-08T00:00:00Z",
-  "identity": {"kubernetes": {"context": "ctx-a", "namespace": "ferrum-a"}},
+  "identity": {"context": "ctx-a", "namespace": "ferrum-a"},
   "kubernetes": {
     "helmReleases": [{"name": "ferrum-nexus", "namespace": "ferrum-a", "product": "nexus"}],
     "nexusStorages": ["referenced"]
@@ -29292,5 +29292,469 @@ spec:
         !r3.lines().iter().any(|c| c.contains("helm")),
         "must not invoke helm when live sibling Nexus blocks deploy: {:?}",
         r3.lines()
+    );
+}
+
+#[test]
+fn round60_bst3076_pending_sibling_dynamic_vm_dp_sqlite_and_destroy() {
+    let f = Fixture::new("local-compose");
+    std::fs::write(f.dir.join("resources.yaml"), "routes: []\n").unwrap();
+    let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. Sol F7: Two independent Kubernetes targets with `engine: sqlite, ownership: referenced`
+    // use target-local PVCs and must NOT trigger BST-3076.
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxr60
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-sqlite
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-sqlite:
+      engine: sqlite
+      ownership: referenced
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: k8s-a
+          type: kubernetes
+          kubernetes:
+            context: ctx-a
+            namespace: ferrum-a
+        - name: k8s-b
+          type: kubernetes
+          kubernetes:
+            context: ctx-b
+            namespace: ferrum-b
+"#
+        ),
+    )
+    .unwrap();
+    let (vcode, vout, verr) = f.run(&FakeRunner::new(), &["validate", "--env", "staging"]);
+    assert_eq!(
+        vcode, 0,
+        "independent SQLite targets must not trigger BST-3076: out={vout} err={verr}"
+    );
+
+    // 2. Sol F8: A stack with two Kubernetes targets sharing a referenced PostgreSQL database
+    // fails `validate`/`deploy` with BST-3076, while confirmed targeted `destroy` succeeds so the
+    // operator can tear down the duplicate writer.
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxr60
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{env: NEXUS_DB_URL}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: k8s-a
+          type: kubernetes
+          kubernetes:
+            context: ctx-a
+            namespace: ferrum-a
+        - name: k8s-b
+          type: kubernetes
+          kubernetes:
+            context: ctx-b
+            namespace: ferrum-b
+"#
+        ),
+    )
+    .unwrap();
+    let (vcode2, vout2, verr2) = f.run(&FakeRunner::new(), &["validate", "--env", "staging"]);
+    assert_ne!(vcode2, 0, "two K8s targets on referenced PG must fail");
+    assert!(
+        vout2.contains("BST-3076") || verr2.contains("BST-3076"),
+        "expected BST-3076: out={vout2} err={verr2}"
+    );
+    let dep_dir = f.state().join("deployments").join("nxr60").join("staging");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::write(
+        dep_dir.join("k8s-a.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxr60",
+  "environment": "staging",
+  "target": "k8s-a",
+  "runId": "run-prev",
+  "command": "deploy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-08T00:00:00Z",
+  "identity": {"context": "ctx-a", "namespace": "ferrum-a"},
+  "kubernetes": {
+    "clusterUid": "uid-ctx-a",
+    "helmReleases": [{"name": "ferrum-nexus", "namespace": "ferrum-a", "product": "nexus"}],
+    "nexusStorages": ["referenced"]
+  }
+}"#,
+    )
+    .unwrap();
+    let rd = k8s_fake();
+    rd.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-a");
+    let (dcode, dout, derr) = f.run(
+        &rd,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "k8s-a",
+            "--confirm",
+            "staging",
+            "-o",
+            "json",
+        ],
+    );
+    assert!(
+        !dout.contains("BST-3076") && !derr.contains("BST-3076"),
+        "destroy must not be blocked by BST-3076 (code={dcode}): out={dout} err={derr}"
+    );
+    assert_eq!(
+        dcode, 0,
+        "targeted destroy of duplicate writer must succeed: out={dout} err={derr}"
+    );
+
+    // 3. Sol F4: Pending failed first rollout (`appNeverDeployed: true` + `pendingRun`) and failed
+    // redeploy after keep-data teardown (`dataKeptBy` + `pendingRun`) must both block deploying
+    // a replacement target against the same referenced PostgreSQL database.
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxr60
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{env: NEXUS_DB_URL}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: k8s-b
+          type: kubernetes
+          kubernetes:
+            context: ctx-b
+            namespace: ferrum-b
+"#
+        ),
+    )
+    .unwrap();
+    let (le, _, lerr) = f.run(&FakeRunner::new(), &["lock"]);
+    assert_eq!(le, 0, "lock failed: {lerr}");
+
+    // Case 3a: First rollout failed after installing ferrum-nexus (`appNeverDeployed: true` + `pendingRun`).
+    std::fs::write(
+        dep_dir.join("k8s-a.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxr60",
+  "environment": "staging",
+  "target": "k8s-a",
+  "runId": "run-fail-1",
+  "command": "deploy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-08T00:00:00Z",
+  "identity": {"context": "ctx-a", "namespace": "ferrum-a"},
+  "appNeverDeployed": true,
+  "pendingRun": "run-fail-1",
+  "kubernetes": {
+    "helmReleases": [{"name": "ferrum-nexus", "namespace": "ferrum-a", "product": "nexus"}],
+    "nexusStoragePending": true
+  }
+}"#,
+    )
+    .unwrap();
+    let r_fail1 = FakeRunner::new();
+    r_fail1.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    let (c3a, o3a, e3a) = f.run(&r_fail1, &["deploy", "--env", "staging", "-o", "json"]);
+    assert_ne!(
+        c3a, 0,
+        "pending failed first rollout must block replacement"
+    );
+    assert!(
+        o3a.contains("BST-3076") || e3a.contains("BST-3076"),
+        "expected BST-3076 on pending failed first rollout: out={o3a} err={e3a}"
+    );
+
+    // Case 3b: Failed redeploy after keep-data destroy (`dataKeptBy` + `pendingRun`).
+    std::fs::write(
+        dep_dir.join("k8s-a.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxr60",
+  "environment": "staging",
+  "target": "k8s-a",
+  "runId": "run-keep-1",
+  "command": "destroy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-08T00:00:00Z",
+  "identity": {"context": "ctx-a", "namespace": "ferrum-a"},
+  "dataKeptBy": "run-keep-1",
+  "pendingRun": "run-redeploy-fail",
+  "kubernetes": {
+    "helmReleases": [{"name": "ferrum-nexus", "namespace": "ferrum-a", "product": "nexus"}],
+    "nexusStorages": ["referenced"]
+  }
+}"#,
+    )
+    .unwrap();
+    let r_fail2 = FakeRunner::new();
+    r_fail2.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    let (c3b, o3b, e3b) = f.run(&r_fail2, &["deploy", "--env", "staging", "-o", "json"]);
+    assert_ne!(c3b, 0, "pending failed redeploy after keep-data must block");
+    assert!(
+        o3b.contains("BST-3076") || e3b.contains("BST-3076"),
+        "expected BST-3076 on pending failed redeploy: out={o3b} err={e3b}"
+    );
+    let _ = std::fs::remove_file(dep_dir.join("k8s-a.json"));
+
+    // 4. Sol F5: Data-plane VM target with `ferrum_nexus` is refused (both inline and external),
+    // and dynamic external inventory changes adding a second host to `ferrum_nexus` between
+    // preflight and execution are refused before `site.yml` runs (and approved hosts are passed
+    // as `bastion_allowed_nexus_hosts`).
+    let ext_inv = f.dir.join("ext-r60-inv.ini");
+    std::fs::write(&ext_inv, "[ferrum_edge]\nvm1\nvm2\n[ferrum_nexus]\nvm1\n").unwrap();
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxr60
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: cp-dp
+      database: edge-pg
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    edge-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{env: EDGE_DB_URL}}
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{env: NEXUS_DB_URL}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeCpDpJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: vm-dp
+          type: vm
+          role: data-plane
+          vm:
+            inventoryFile: {}
+        - name: vm-cp
+          type: vm
+          role: control-plane
+          vm:
+            hosts:
+              - {{name: cp1, address: 10.0.0.10, user: ubuntu, groups: [ferrum_cp, ferrum_nexus]}}
+"#,
+            ext_inv.display()
+        ),
+    )
+    .unwrap();
+    let (le4, _, lerr4) = f.run(&FakeRunner::new(), &["lock"]);
+    assert_eq!(le4, 0, "lock failed: {lerr4}");
+    let r_dp = FakeRunner::new();
+    r_dp.ok(
+        &["ansible-inventory", "--list"],
+        r#"{"ferrum_dp":{"hosts":["dp1"]},"ferrum_nexus":{"hosts":["dp1"]}}"#,
+    );
+    let (c4a, o4a, e4a) = f.run(
+        &r_dp,
+        &[
+            "deploy", "--env", "staging", "--target", "vm-dp", "-o", "json",
+        ],
+    );
+    assert_ne!(c4a, 0, "dp external VM with ferrum_nexus must fail");
+    assert!(
+        o4a.contains("BST-3076") || e4a.contains("BST-3076"),
+        "expected BST-3076 on dp external VM with ferrum_nexus: out={o4a} err={e4a}"
+    );
+
+    // Dynamic inventory drift between preflight and execution on CP external VM:
+    let db_url_file = f.dir.join("nexus-db-url.txt");
+    std::fs::write(
+        &db_url_file,
+        "postgres://nexus:pw@db.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxr60
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{file: {}}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: vm-ext
+          type: vm
+          vm:
+            inventoryFile: {}
+"#,
+            db_url_file.display(),
+            ext_inv.display()
+        ),
+    )
+    .unwrap();
+    let (le5, _, lerr5) = f.run(&FakeRunner::new(), &["lock"]);
+    assert_eq!(le5, 0, "lock failed: {lerr5}");
+    let r_dyn = FakeRunner::new();
+    let inv_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inv_calls_c = std::sync::Arc::clone(&inv_calls);
+    r_dyn.on_fn(&["ansible-inventory", "--list"], move |_| {
+        let n = inv_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            // Preflight sees only vm1 in ferrum_nexus:
+            CommandOutput::ok(
+                r#"{"ferrum_edge":{"hosts":["vm1","vm2"]},"ferrum_nexus":{"hosts":["vm1"]}}"#,
+            )
+        } else {
+            // Execution-time re-resolution sees vm2 ALSO added to ferrum_nexus:
+            CommandOutput::ok(
+                r#"{"ferrum_edge":{"hosts":["vm1","vm2"]},"ferrum_nexus":{"hosts":["vm1","vm2"]}}"#,
+            )
+        }
+    });
+    let (c4b, o4b, e4b) = f.run(&r_dyn, &["deploy", "--env", "staging", "-o", "json"]);
+    assert_ne!(
+        c4b, 0,
+        "dynamic inventory adding second ferrum_nexus host must fail"
+    );
+    assert!(
+        o4b.contains("BST-3076") || e4b.contains("BST-3076"),
+        "expected BST-3076 on dynamic ferrum_nexus drift: out={o4b} err={e4b}"
+    );
+    assert!(
+        !r_dyn.lines().iter().any(|c| c.contains("site.yml")),
+        "must not invoke site.yml after ferrum_nexus drift: {:?}",
+        r_dyn.lines()
     );
 }

@@ -4,10 +4,15 @@
       - ferrum_foundry_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
       - ferrum_foundry_auth_mode == 'trusted-proxy' or ferrum_foundry_allow_insecure_static_auth
       - ferrum_foundry_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - >-
+        ferrum_foundry_env.keys()
+        | select('match', '^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$')
+        | list | length == 0
       - ferrum_foundry_env.keys() | intersect(ferrum_foundry_reserved_env + (ferrum_foundry_secret_env_names.keys() | list)) | length == 0
     fail_msg: >-
       ferrum_foundry_image must be repo@sha256:<64 hex>; static auth is evaluation-only and needs
-      ferrum_foundry_allow_insecure_static_auth=true; ferrum_foundry_env may not set role-owned or secret names.
+      ferrum_foundry_allow_insecure_static_auth=true; ferrum_foundry_env may not set role-owned,
+      secret, or container-runtime context names (DOCKER_*, CONTAINER_*, CONTAINERS_*, PODMAN_*, HOME, PATH, XDG_*, TMPDIR).
     quiet: true
 
 - name: Find required secrets missing from the controller environment

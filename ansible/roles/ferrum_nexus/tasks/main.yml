@@ -5,11 +5,15 @@
       - ferrum_nexus_public_url is match('^https?://[^/?#@]+/?$')
       - (groups['ferrum_nexus'] | default([inventory_hostname])) | length == 1
       - ferrum_nexus_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - >-
+        ferrum_nexus_env.keys()
+        | select('match', '^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$')
+        | list | length == 0
       - ferrum_nexus_env.keys() | intersect(ferrum_nexus_reserved_env + (ferrum_nexus_secret_env_names.keys() | list)) | length == 0
     fail_msg: >-
       ferrum_nexus_image must be repo@sha256:<64 hex> (scripts/build-nexus-image.sh), ferrum_nexus_public_url an
       origin, exactly one host may be in ferrum_nexus (one active writer), and ferrum_nexus_env may not set
-      role-owned or secret names.
+      role-owned, secret, or container-runtime context names (DOCKER_*, CONTAINER_*, CONTAINERS_*, PODMAN_*, HOME, PATH, XDG_*, TMPDIR).
     quiet: true
 
 - name: Find required secrets missing from the controller environment

@@ -563,6 +563,26 @@ PY
 rm -rf "$fx/var-lib-ferrum-nexus"
 remove_check pending-without-group-no-auth runs -e bastion_remove_data=true -e '{"ferrum_host_groups": ["ferrum_edge", "ferrum_nexus"]}'
 grep -q 'auth=edge"' "$work/remove-check-pending-without-group-no-auth.log" || die "pending binding without group must not authorize nexus removal"
+# Round-60 Sol F3: a legacy 2066138-era record with BOTH ferrum_nexus in groups AND status=pending
+# must NOT authorize Nexus removal, and MUST refuse when an independent Nexus unit/env exists.
+record_file it
+python3 - "$fx_real" <<'PY'
+import json, os, sys
+p = os.path.join(sys.argv[1], "etc-ferrum", "bastion.json")
+n = os.path.join(sys.argv[1], "var-lib-ferrum-nexus")
+r = json.load(open(p))
+r["groups"] = ["ferrum_edge", "ferrum_nexus"]
+r["dataDirs"].pop("nexus", None)
+r["dataDirBindings"]["nexus"] = {"configured": n, "realpath": n, "id": None, "status": "pending"}
+open(p, "w").write(json.dumps(r, indent=2) + "\n")
+PY
+rm -rf "$fx/var-lib-ferrum-nexus"
+remove_check pending-with-group-clean-no-auth runs -e bastion_remove_data=true -e '{"ferrum_host_groups": ["ferrum_edge", "ferrum_nexus"]}'
+grep -q 'auth=edge"' "$work/remove-check-pending-with-group-clean-no-auth.log" || die "legacy group+pending binding must not authorize nexus removal"
+printf '[Service]\nExecStart=/usr/bin/docker run --volume /srv/nexus:/app/data img\n' >"$fx/ferrum-nexus.service"
+printf 'NEXUS_SECRET_KEY=independent\n' >"$fx/etc-ferrum/ferrum-nexus.env"
+remove_check pending-with-group-and-unit-refused refuse-data-dir -e '{"ferrum_host_groups": ["ferrum_edge", "ferrum_nexus"]}' -e "ferrum_host_nexus_unit_path=$fx/ferrum-nexus.service"
+rm -f "$fx/ferrum-nexus.service" "$fx/etc-ferrum/ferrum-nexus.env"
 # Round-58 Sol F3: modern record with groups: [] must NOT fall back to authorizing Foundry.
 printf '{"dataDirBindings": {}, "dataDirs": {}, "environment": "ansible", "groups": [], "ownership": "managed", "stack": "it"}\n' \
   >"$fx/etc-ferrum/bastion.json"
@@ -677,7 +697,7 @@ rm -f "$fx/etc-ferrum/.bastion-deleting-edge.json.tmp" "$fx/var-lib-ferrum/.bast
 printf '{"partial":\n' >"$fx/etc-ferrum/.bastion-deleting-edge.json.tmp"
 remove_check recordless-deleting-tmp-without-kept-refused refuse -e bastion_remove_data=true
 rm -rf "$fx/etc-ferrum" "$fx/var-lib-ferrum"
-record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs/.bastion-id bindings (stale dev tolerated; Era-2 dev/ino verified strictly without cross-device unit fallback and offline Era-2 dir refused; another stack's, target's, changed dataDirs, redirected parent symlink, replaced directory, appeared dir on absent/pending binding, pending binding without group excluded from auth, absent dir on finalized bound binding vs status=deleted/deleting retry with backing parent_dev/parent_ino verification, empty-binding restored-file refusal vs journaled stage_file resume, two-product Era-4 binding resume, per-product authorization excluding unrecorded groups and modern groups:[], binding-level group coverage, symlinked legacy unit or configured path with/without id-bearing marker, Era-3 path-only without provenance or with stale marker dev/ino, or legacy record without provenance handled); without a record, only data whose every directory carries a descriptor-verified marker or deletion-in-progress receipt (and recoverable regular .tmp only beside verified kept proof) of this stack/target (refusing symlinked markers/.tmp, offline parent receipts, identity-less markers under symlinked parents, dev/ino mismatches, and omitted product groups), with nothing else installed; nothing to do without bastion_remove_data or once nothing is left (70 scenarios on the controller)" \
+record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs/.bastion-id bindings (stale dev tolerated; Era-2 dev/ino verified strictly without cross-device unit fallback and offline Era-2 dir refused; another stack's, target's, changed dataDirs, redirected parent symlink, replaced directory, appeared dir on absent/pending binding, legacy group+pending ambiguity refusal and non-auth exclusion, absent dir on finalized bound binding vs status=deleted/deleting retry with backing parent_dev/parent_ino verification, empty-binding restored-file refusal vs journaled stage_file resume, two-product Era-4 binding resume, per-product authorization excluding unrecorded groups and modern groups:[], binding-level group coverage, symlinked legacy unit or configured path with/without id-bearing marker, Era-3 path-only without provenance or with stale marker dev/ino, or legacy record without provenance handled); without a record, only data whose every directory carries a descriptor-verified marker or deletion-in-progress receipt (and recoverable regular .tmp only beside verified kept proof) of this stack/target (refusing symlinked markers/.tmp, offline parent receipts, identity-less markers under symlinked parents, dev/ino mismatches, and omitted product groups), with nothing else installed; nothing to do without bastion_remove_data or once nothing is left (72 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
@@ -1364,6 +1384,8 @@ assert "ferrum_foundry" not in r.get("groups", []), r
 # runtime/daemon error fails closed) before recording ferrum_foundry.
 in_target python3 -c '
 import os
+if os.path.lexists("/usr/bin/podman"):
+    os.unlink("/usr/bin/podman")
 open("/usr/bin/podman", "w").write("#!/usr/bin/python3\nimport sys\nprint(\"[{\\\"Name\\\":\\\"ferrum-foundry\\\"}]\")\nsys.exit(0)\n")
 os.chmod("/usr/bin/podman", 0o755)
 '
@@ -1386,7 +1408,48 @@ import json
 r = json.load(open("/etc/ferrum/bastion.json"))
 assert "ferrum_foundry" not in r.get("groups", []), r
 ' || die "refused Podman Foundry deploy recorded ferrum_foundry in bastion.json!"
-record "site.yml refuses unmanaged Foundry files/Podman containers/inspect errors and never records ferrum_foundry on failed deploy" pass "1.0"
+# Round-60 Sol F1 & F6: Foundry refuses DOCKER_HOST in ferrum_foundry_env, refuses systemd drop-in
+# runtime-context overrides, and STILL probes Podman for unrelated container collisions when an
+# already-owned Docker Foundry deployment switches to Podman.
+in_target ln -sf /usr/bin/true /usr/bin/podman
+(cd "$bundle" && BASTION_SECRET_FOUNDRY_TRUSTED_PROXY=test-proxy-secret BASTION_SECRET_FOUNDRY_BFF_TOKEN=test-bff-token \
+  ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml \
+    -e '{"ferrum_foundry_env": {"DOCKER_HOST": "unix:///run/other-docker.sock"}}') >"$work/site-foundry-docker-host-env.log" 2>&1 \
+  && die "site.yml did not refuse DOCKER_HOST in ferrum_foundry_env"
+grep -q 'container-runtime context' "$work/site-foundry-docker-host-env.log" || { tail -30 "$work/site-foundry-docker-host-env.log" >&2; die "expected runtime-context env refusal"; }
+in_target sh -c 'mkdir -p /etc/systemd/system/ferrum-foundry.service.d && printf "[Service]\nEnvironment=DOCKER_HOST=unix:///run/other.sock\n" > /etc/systemd/system/ferrum-foundry.service.d/ctx.conf && systemctl daemon-reload'
+(cd "$bundle" && BASTION_SECRET_FOUNDRY_TRUSTED_PROXY=test-proxy-secret BASTION_SECRET_FOUNDRY_BFF_TOKEN=test-bff-token \
+  ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-dropin-ctx.log" 2>&1 \
+  && die "site.yml did not refuse systemd drop-in overriding DOCKER_HOST"
+grep -q 'systemd drop-in overrides container runtime' "$work/site-foundry-dropin-ctx.log" || { tail -30 "$work/site-foundry-dropin-ctx.log" >&2; die "expected drop-in runtime context refusal"; }
+in_target sh -c 'rm -rf /etc/systemd/system/ferrum-foundry.service.d && systemctl daemon-reload'
+# Round-60 Sol F6: already-owned Docker Foundry switching to Podman must refuse existing Podman container.
+in_target python3 -c '
+import json, os
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["groups"] = sorted(set(r.get("groups", [])) | {"ferrum_foundry"})
+r["containers"] = {"foundry": {"runtime": "/usr/bin/docker", "name": "ferrum-foundry"}}
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+if os.path.lexists("/usr/bin/podman"):
+    os.unlink("/usr/bin/podman")
+open("/usr/bin/podman", "w").write("#!/usr/bin/python3\nimport sys\nprint(\"[{\\\"Name\\\":\\\"ferrum-foundry\\\"}]\")\nsys.exit(0)\n")
+os.chmod("/usr/bin/podman", 0o755)
+'
+(cd "$bundle" && BASTION_SECRET_FOUNDRY_TRUSTED_PROXY=test-proxy-secret BASTION_SECRET_FOUNDRY_BFF_TOKEN=test-bff-token \
+  ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-runtime-switch-collision.log" 2>&1 \
+  && die "site.yml allowed owned Docker Foundry switching to Podman to clobber existing Podman container"
+grep -q 'does not match the previously owned container identity' "$work/site-foundry-runtime-switch-collision.log" || { tail -30 "$work/site-foundry-runtime-switch-collision.log" >&2; die "expected runtime-switch container collision refusal"; }
+in_target rm -f /usr/bin/podman
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["groups"] = [g for g in r.get("groups", []) if g != "ferrum_foundry"]
+r.pop("containers", None)
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+record "site.yml refuses unmanaged Foundry files/Podman containers/inspect errors, runtime-context overrides, and runtime-switch collisions without recording ferrum_foundry" pass "1.0"
 # Round-59 Sol F3 & Opus F1: adding unrecorded ferrum_nexus to a managed Edge host refuses unmanaged
 # Nexus artifacts, and a failed Nexus secret check never adds ferrum_nexus or pending nexus dataDir.
 cat >"$work/edge-plus-nexus-inv.yml" <<EOF
@@ -1428,7 +1491,39 @@ assert "ferrum_nexus" not in r.get("groups", []), r
 assert "nexus" not in r.get("dataDirs", {}), r
 assert "nexus" not in r.get("dataDirBindings", {}), r
 ' || die "failed Nexus deploy recorded ferrum_nexus or pending nexus binding in bastion.json!"
-record "site.yml refuses unmanaged Nexus on managed host and never records ferrum_nexus/pending binding on failed deploy" pass "1.0"
+# Round-60 Sol F3 & F5: legacy 2066138-era group+pending record with independent Nexus unit/env
+# is refused by BOTH site.yml and remove.yml without touching ferrum-nexus.env; site.yml also
+# refuses bastion_allowed_nexus_hosts mismatches before touching the host.
+in_target sh -c 'printf "[Service]\nExecStart=/usr/bin/docker run --volume /srv/nexus:/app/data img\n" > /etc/systemd/system/ferrum-nexus.service && printf "NEXUS_SECRET_KEY=keep-independent\n" > /etc/ferrum/ferrum-nexus.env && systemctl daemon-reload'
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["groups"] = sorted(set(r.get("groups", [])) | {"ferrum_nexus"})
+r.setdefault("dataDirBindings", {})["nexus"] = {"configured": "/var/lib/ferrum-nexus", "realpath": "/var/lib/ferrum-nexus", "id": None, "status": "pending"}
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-nexus-inv.yml" playbooks/site.yml) >"$work/site-legacy-pending-nexus.log" 2>&1 \
+  && die "site.yml trusted legacy ferrum_nexus+pending record over independent Nexus"
+grep -q 'unmanaged artifact' "$work/site-legacy-pending-nexus.log" || { tail -30 "$work/site-legacy-pending-nexus.log" >&2; die "expected unmanaged artifact refusal for legacy pending nexus"; }
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-nexus-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) >"$work/remove-legacy-pending-nexus.log" 2>&1 \
+  && die "remove.yml removed independent Nexus under legacy ferrum_nexus+pending record"
+grep -q 'unfinalized pending binding' "$work/remove-legacy-pending-nexus.log" || { tail -30 "$work/remove-legacy-pending-nexus.log" >&2; die "expected unfinalized pending refusal on remove.yml"; }
+in_target grep -q 'NEXUS_SECRET_KEY=keep-independent' /etc/ferrum/ferrum-nexus.env || die "remove.yml damaged independent ferrum-nexus.env"
+in_target sh -c 'rm -f /etc/systemd/system/ferrum-nexus.service /etc/ferrum/ferrum-nexus.env && systemctl daemon-reload'
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["groups"] = [g for g in r.get("groups", []) if g != "ferrum_nexus"]
+r.get("dataDirBindings", {}).pop("nexus", None)
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-nexus-inv.yml" playbooks/site.yml -e '{"bastion_allowed_nexus_hosts": []}') \
+  >"$work/site-disallowed-nexus-host.log" 2>&1 \
+  && die "site.yml did not refuse ferrum_nexus host outside bastion_allowed_nexus_hosts"
+grep -q 'bastion_allowed_nexus_hosts' "$work/site-disallowed-nexus-host.log" || { tail -30 "$work/site-disallowed-nexus-host.log" >&2; die "expected bastion_allowed_nexus_hosts refusal"; }
+record "site.yml refuses unmanaged/legacy-pending Nexus and bastion_allowed_nexus_hosts mismatches without recording ferrum_nexus/pending binding" pass "1.0"
 # Round-59 Sol F2: container-backed unit removal must fail closed when container runtime is
 # unreachable (e.g., Docker live restore) or reports container still running, keeping files/record.
 in_target sh -c 'cat >/usr/local/bin/fake-docker <<"SH"
@@ -1473,6 +1568,45 @@ chmod +x /usr/local/bin/fake-docker'
   && die "remove.yml succeeded despite container still running!"
 grep -q 'is still running' "$work/remove-container-still-running.log" || { tail -30 "$work/remove-container-still-running.log" >&2; die "expected still-running container refusal"; }
 in_target test -f /etc/ferrum/ferrum-foundry.env || die "remove.yml deleted env file while container still running"
+# Round-60 Sol F2: unit with dedicated DOCKER_HOST in EnvironmentFile/drop-in must be inspected
+# against THAT DOCKER_HOST (not the healthy default socket) and persist that context in bastion.json.
+in_target python3 -c '
+import os
+open("/usr/local/bin/fake-docker", "w").write(
+    "#!/usr/bin/python3\nimport os, sys\n"
+    "if os.environ.get(\"DOCKER_HOST\") == \"unix:///run/dedicated-live-restore.sock\":\n"
+    "    sys.stderr.write(\"Cannot connect to the Docker daemon at unix:///run/dedicated-live-restore.sock\\n\")\n"
+    "    sys.exit(1)\n"
+    "sys.stderr.write(\"Error: No such container: ferrum-foundry\\n\")\n"
+    "sys.exit(1)\n"
+)
+os.chmod("/usr/local/bin/fake-docker", 0o755)
+'
+in_target sh -c 'cat >/etc/systemd/system/ferrum-foundry.service <<"UNIT"
+[Unit]
+Description=Fake Foundry with dedicated DOCKER_HOST
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/ferrum/ferrum-foundry.env
+ExecStart=/usr/local/bin/fake-docker run --rm --name ferrum-foundry img
+ExecStop=/usr/local/bin/fake-docker stop --time 5 ferrum-foundry
+UNIT
+systemctl daemon-reload
+printf "DOCKER_HOST=unix:///run/dedicated-live-restore.sock\n" > /etc/ferrum/ferrum-foundry.env'
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
+  >"$work/remove-container-dedicated-host-down.log" 2>&1 \
+  && die "remove.yml inspected default socket instead of unit DOCKER_HOST!"
+grep -q 'dedicated-live-restore.sock' "$work/remove-container-dedicated-host-down.log" || { tail -30 "$work/remove-container-dedicated-host-down.log" >&2; die "expected dedicated DOCKER_HOST refusal"; }
+in_target python3 -c '
+import json
+r = json.load(open("/etc/ferrum/bastion.json"))
+assert r.get("containers", {}).get("foundry", {}).get("env", {}).get("DOCKER_HOST") == "unix:///run/dedicated-live-restore.sock", r
+' || die "stop_and_disable_unit.yml did not persist unit DOCKER_HOST into bastion.json for retries"
+in_target sh -c 'rm -f /etc/systemd/system/ferrum-foundry.service && systemctl daemon-reload'
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
+  >"$work/remove-container-dedicated-host-retry.log" 2>&1 \
+  && die "remove.yml retry after unit removal dropped persisted DOCKER_HOST context!"
+grep -q 'dedicated-live-restore.sock' "$work/remove-container-dedicated-host-retry.log" || { tail -30 "$work/remove-container-dedicated-host-retry.log" >&2; die "expected persisted DOCKER_HOST refusal on retry"; }
 in_target sh -c 'rm -f /etc/systemd/system/ferrum-foundry.service /etc/ferrum/ferrum-foundry.env /usr/local/bin/fake-docker && systemctl daemon-reload'
 in_target python3 -c '
 import json
@@ -1482,7 +1616,7 @@ r["groups"] = [g for g in r.get("groups", []) if g != "ferrum_foundry"]
 r.pop("containers", None)
 open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
 '
-record "remove.yml fails closed when container runtime is unreachable or reports container running (keeps unit/env/record)" pass "1.0"
+record "remove.yml fails closed on unreachable/running container and dedicated unit DOCKER_HOST (persisted across retries)" pass "1.0"
 # Round-58 Sol F8: RefuseManualStop=yes drop-in must cause remove.yml to fail BEFORE removing files,
 # data, or bastion.json, and removal proceeds cleanly once the drop-in is removed.
 in_target sh -c 'mkdir -p /etc/systemd/system/ferrum-edge.service.d && printf "[Unit]\nRefuseManualStop=yes\n" > /etc/systemd/system/ferrum-edge.service.d/refuse-stop.conf && systemctl daemon-reload'

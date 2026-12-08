@@ -12,6 +12,21 @@ use crate::model::{
 use crate::secretplan::{self, used_secrets};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Return the Nexus database name when Nexus is enabled against a shared external
+/// (`ownership: referenced`) non-SQLite database. SQLite is target-local storage (each Compose,
+/// Kubernetes, or VM target owns its own local file or PVC) even when declared with
+/// `ownership: referenced`.
+pub fn nexus_referenced_shared_db(eff: &Effective) -> Option<&str> {
+    if !eff.nexus_enabled() {
+        return None;
+    }
+    let db = eff.products.nexus.database.as_deref()?;
+    eff.databases
+        .get(db)
+        .filter(|d| d.ownership == Ownership::Referenced && d.engine != DbEngine::Sqlite)
+        .map(|_| db)
+}
+
 /// Environment variable names Bastion itself sets on Edge (chart first-class values plus
 /// variables rendered from dedicated stack fields). `edge.env` may not set them.
 pub const RESERVED_EDGE_ENV: &[&str] = &[
@@ -1154,12 +1169,12 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             );
         }
         // Nexus allows strictly one active writer against a database (catalog/products/nexus.yaml).
-        // Refuse inline VM targets with >1 `ferrum_nexus` host, and refuse environments whose
-        // referenced (`ownership: referenced`) Nexus database would be written to by >1 eligible
+        // Refuse inline VM targets with `ferrum_nexus` on a data-plane (`!runs_cp()`) target or
+        // with >1 `ferrum_nexus` host, and refuse environments whose shared external
+        // (`ownership: referenced`, non-SQLite) Nexus database would be written to by >1 eligible
         // target across any combination of Compose, Kubernetes, and inline VM targets.
         for t in &eff.env.targets {
             if t.kind == TargetType::Vm
-                && t.runs_cp()
                 && !crate::render::vm::blueprint_installed(t)
                 && let Some(vm) = t.vm.as_ref()
                 && vm.inventory_file.is_none()
@@ -1174,7 +1189,21 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     })
                     .map(|h| h.name.as_str())
                     .collect();
-                if nexus_hosts.len() > 1 {
+                if !t.runs_cp() && !nexus_hosts.is_empty() {
+                    push(
+                        Diagnostic::error(
+                            "BST-3076",
+                            Category::Compatibility,
+                            format!(
+                                "Nexus cannot run on data-plane VM target '{}', but its inline inventory places host(s) in `ferrum_nexus` ({})",
+                                t.name,
+                                nexus_hosts.join(", ")
+                            ),
+                        )
+                        .path(pp)
+                        .hint("remove `ferrum_nexus` from data-plane VM hosts or change target role"),
+                    );
+                } else if nexus_hosts.len() > 1 {
                     push(
                         Diagnostic::error(
                             "BST-3076",
@@ -1192,10 +1221,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 }
             }
         }
-        if let Some(db) = nexus.database.as_deref()
-            && let Some(d) = eff.databases.get(db)
-            && d.ownership == Ownership::Referenced
-        {
+        if let Some(db) = nexus_referenced_shared_db(eff) {
             let definite_nexus_targets: Vec<&str> = eff
                 .env
                 .targets

@@ -35,6 +35,25 @@
         quiet: true
       loop: "{{ bastion_required_groups | default([]) }}"
 
+    - name: Assert ferrum_nexus membership matches bastion_allowed_nexus_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', [])
+                 | intersect(bastion_allowed_hosts | default(groups.get('ferrum_nexus', [])))
+                 | sort)
+                == (bastion_allowed_nexus_hosts | sort))
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', []) | difference(bastion_allowed_nexus_hosts) | length) == 0)
+        fail_msg: >-
+          Inventory group 'ferrum_nexus' ({{ groups.get('ferrum_nexus', []) | sort | join(', ') | default('(none)', true) }})
+          does not match preflight-approved bastion_allowed_nexus_hosts
+          ({{ (bastion_allowed_nexus_hosts | default([])) | sort | join(', ') | default('(none)', true) }});
+          refusing to mutate hosts or start an unapproved Nexus writer.
+        quiet: true
+
 - name: Prepare Ferrum hosts
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
   any_errors_fatal: true
@@ -51,6 +70,25 @@
           refusing to mutate hosts or treat a skipped product as succeeded.
         quiet: true
       loop: "{{ bastion_required_groups | default([]) }}"
+
+    - name: Assert ferrum_nexus membership matches bastion_allowed_nexus_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', [])
+                 | intersect(bastion_allowed_hosts | default(groups.get('ferrum_nexus', [])))
+                 | sort)
+                == (bastion_allowed_nexus_hosts | sort))
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', []) | difference(bastion_allowed_nexus_hosts) | length) == 0)
+        fail_msg: >-
+          Inventory group 'ferrum_nexus' ({{ groups.get('ferrum_nexus', []) | sort | join(', ') | default('(none)', true) }})
+          does not match preflight-approved bastion_allowed_nexus_hosts
+          ({{ (bastion_allowed_nexus_hosts | default([])) | sort | join(', ') | default('(none)', true) }});
+          refusing to mutate hosts or start an unapproved Nexus writer.
+        quiet: true
 
     - name: Require host to be in bastion_allowed_hosts when constrained
       ansible.builtin.assert:
@@ -123,6 +161,20 @@
 
 - name: Deploy Ferrum Nexus
   hosts: ferrum_nexus
+  pre_tasks:
+    - name: Require Nexus host to match bastion_allowed_nexus_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_nexus_hosts is not defined or (inventory_hostname in bastion_allowed_nexus_hosts)
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((ansible_play_hosts_all | sort) == (bastion_allowed_nexus_hosts | sort))
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' (play hosts: {{ ansible_play_hosts_all | sort | join(', ') }})
+          does not match preflight-approved bastion_allowed_nexus_hosts
+          ({{ (bastion_allowed_nexus_hosts | default([])) | sort | join(', ') | default('(none)', true) }});
+          refusing to deploy Nexus.
+        quiet: true
   roles:
     - role: ferrum_nexus
   post_tasks:

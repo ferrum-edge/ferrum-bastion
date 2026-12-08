@@ -175,21 +175,23 @@
       {%- set rec_c = ferrum_host_recorded_containers_existing | default({}) -%}
       {%- set has_g = ferrum_host_has_recorded_groups_existing | default(false) | bool -%}
       {%- set has_m = ferrum_host_has_modern_record_existing | default(false) | bool -%}
+      {%- set edge_pending = ('edge' in rec_b) and (rec_b['edge'] is mapping) and (rec_b['edge'].get('status') == 'pending') -%}
+      {%- set nexus_pending = ('nexus' in rec_b) and (rec_b['nexus'] is mapping) and (rec_b['nexus'].get('status') == 'pending') -%}
       {%- set out = [] -%}
       {%- if has_g or has_m -%}
       {%- set edge_want = (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0 -%}
-      {%- set edge_owned = ((rec_g | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+      {%- set edge_owned = (not edge_pending) and (((rec_g | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
             or ('edge' in rec_d) or ('edge' in rec_c)
             or (('edge' in rec_b) and (rec_b['edge'] is mapping)
-                and (rec_b['edge'].get('status') not in ['pending', 'absent', 'deleted'])) -%}
+                and (rec_b['edge'].get('status') not in ['pending', 'absent', 'deleted']))) -%}
       {%- if edge_want and (not edge_owned) -%}{%- set _ = out.append('edge') -%}{%- endif -%}
       {%- set foundry_want = 'ferrum_foundry' in ferrum_host_groups -%}
       {%- set foundry_owned = ('ferrum_foundry' in rec_g) or ('foundry' in rec_c) or (not has_g) -%}
       {%- if foundry_want and (not foundry_owned) -%}{%- set _ = out.append('foundry') -%}{%- endif -%}
       {%- set nexus_want = 'ferrum_nexus' in ferrum_host_groups -%}
-      {%- set nexus_owned = ('ferrum_nexus' in rec_g) or ('nexus' in rec_d) or ('nexus' in rec_c)
+      {%- set nexus_owned = (not nexus_pending) and (('ferrum_nexus' in rec_g) or ('nexus' in rec_d) or ('nexus' in rec_c)
             or (('nexus' in rec_b) and (rec_b['nexus'] is mapping)
-                and (rec_b['nexus'].get('status') not in ['pending', 'absent', 'deleted'])) -%}
+                and (rec_b['nexus'].get('status') not in ['pending', 'absent', 'deleted']))) -%}
       {%- if nexus_want and (not nexus_owned) -%}{%- set _ = out.append('nexus') -%}{%- endif -%}
       {%- endif -%}
       {{ out }}

@@ -514,6 +514,12 @@ pub struct DeploymentRecord {
     /// even if `DOCKER_HOST` or the active Docker context changes (BST-5307).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose_daemon_id: Option<String>,
+    /// True when an application deploy/apply attempt on this target included Nexus (set before
+    /// the first step and cleared on clean keep-data destroy or a succeeding deploy without
+    /// Nexus), so BST-3076's single-writer guard still counts a failed pending Compose/VM/K8s
+    /// rollout that may have started Nexus before failing health verification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nexus_attempted: bool,
 }
 
 /// What the deployments of a Kubernetes target installed since the record began. A deployment
@@ -813,6 +819,7 @@ impl DeploymentRecord {
             infra_only: false,
             app_never_deployed: false,
             compose_daemon_id: None,
+            nexus_attempted: false,
         }
     }
 
