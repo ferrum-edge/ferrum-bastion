@@ -265,7 +265,12 @@ jobs:
         with:
           name: cloud-qualification-${{ needs.authorize.outputs.label }}
           path: |
-            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/prepare.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/plan.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/provision.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/deploy.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/verify.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/destroy.json
             tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.md
             tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.txt
             tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.tsv

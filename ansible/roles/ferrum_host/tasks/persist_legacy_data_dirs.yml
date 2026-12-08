@@ -1,7 +1,7 @@
-# Persist verified legacy dataDirs and dataDirBindings (including explicit 'absent' status for
-# checked active products with no directory/unit, and minting .bastion-id inside proven existing
-# legacy directories) into bastion.json BEFORE playbooks/remove.yml deletes systemd units, so an
-# interruption after unit removal still leaves full path provenance for retry.
+# Persist verified legacy (Era-2 dev/ino, Era-3 path-only, or Era-4 pre-dataDirs) bindings into
+# bastion.json BEFORE playbooks/remove.yml deletes systemd units (minting .bastion-id inside proven
+# existing directories and recording explicit 'absent' status for checked-absent products), so an
+# interruption after unit removal still leaves finalized .bastion-id bindings for retry.
 - name: Persist verified legacy data-directory bindings in bastion.json before removing units
   ansible.builtin.command:
     argv:
@@ -17,16 +17,17 @@
         with open(rec_path, "r", encoding="utf-8") as fh:
             rec = json.load(fh)
         changed = False
-        final_bindings = {}
-        data_dirs = {}
+        final_bindings = dict(rec.get("dataDirBindings")) if isinstance(rec.get("dataDirBindings"), dict) else {}
+        data_dirs = dict(rec.get("dataDirs")) if isinstance(rec.get("dataDirs"), dict) else {}
         for p, b in sorted(bindings.items()):
             if not isinstance(b, dict):
                 continue
             status = b.get("status", "bound")
             real = b.get("realpath", "")
             cfg = b.get("configured", real)
-            if status == "absent":
-                final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
+            if status in ("absent", "pending"):
+                final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": status}
+                data_dirs.pop(p, None)
                 continue
             if not real:
                 continue
@@ -70,6 +71,7 @@
                 data_dirs[p] = real
             else:
                 final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
+                data_dirs.pop(p, None)
         if rec.get("dataDirs") != data_dirs or rec.get("dataDirBindings") != final_bindings:
             rec["dataDirs"] = data_dirs
             rec["dataDirBindings"] = final_bindings
@@ -89,7 +91,7 @@
   when:
     - not ansible_check_mode
     - ferrum_host_remove_record_stat.stat.exists | default(false)
-    - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+    - ferrum_host_needs_legacy_persist | default(false) | bool
 
 - name: Refresh verified bindings after persisting legacy directory identities
   ansible.builtin.slurp:
@@ -98,7 +100,7 @@
   when:
     - not ansible_check_mode
     - ferrum_host_remove_record_stat.stat.exists | default(false)
-    - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+    - ferrum_host_needs_legacy_persist | default(false) | bool
 
 - name: Update in-memory verified bindings with newly minted legacy directory ids
   ansible.builtin.set_fact:
@@ -117,4 +119,4 @@
   when:
     - not ansible_check_mode
     - ferrum_host_remove_record_stat.stat.exists | default(false)
-    - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+    - ferrum_host_needs_legacy_persist | default(false) | bool

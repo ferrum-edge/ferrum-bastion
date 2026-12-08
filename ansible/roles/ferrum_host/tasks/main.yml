@@ -123,29 +123,13 @@
     - (ferrum_host_configured_data_dirs | length) > 0
     - item.key in ferrum_host_configured_data_dirs
 
-- name: Build host-resolved data directory maps for configured products only
+- name: Save resolved configured product directory metadata
   ansible.builtin.set_fact:
-    ferrum_host_configured_real_data_dirs: >-
+    ferrum_host_deploy_resolved: >-
       {%- set out = {} -%}
       {%- for k in (ferrum_host_configured_data_dirs | default({})).keys() -%}
-      {%- set v = (ferrum_host_resolved_paths | default({})).get(k, {}) -%}
-      {%- if v.get('realpath') -%}
-      {%- set _ = out.update({k: v.realpath}) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {{ out }}
-    ferrum_host_configured_data_dir_bindings: >-
-      {%- set out = {} -%}
-      {%- for k in (ferrum_host_configured_data_dirs | default({})).keys() -%}
-      {%- set v = (ferrum_host_resolved_paths | default({})).get(k, {}) -%}
-      {%- if v.get('realpath') -%}
-      {%- set has_id = (v.get('exists', false)) and (v.get('id') is not none) -%}
-      {%- set _ = out.update({k: {
-            'configured': v.configured,
-            'realpath': v.realpath,
-            'id': (v.id if has_id else none),
-            'status': ('bound' if has_id else 'pending'),
-          }}) -%}
+      {%- if k in (ferrum_host_resolved_paths | default({})) -%}
+      {%- set _ = out.update({k: ferrum_host_resolved_paths[k]}) -%}
       {%- endif -%}
       {%- endfor -%}
       {{ out }}
@@ -176,32 +160,88 @@
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
-    - not (ferrum_host_has_recorded_data_dirs_existing | default(false) | bool)
+    - (ferrum_host_configured_data_dirs | length) > 0
 
-- name: Identify newly configured or replaced data directories not yet owned in bastion.json
+- name: Resolve installed legacy systemd unit paths for redeploy verification
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve: >-
+      {%- set m = {} -%}
+      {%- if (ferrum_host_legacy_edge_unit_dir | default('') | length) > 0 -%}
+      {%- set _ = m.update({'edge_unit': ferrum_host_legacy_edge_unit_dir}) -%}
+      {%- endif -%}
+      {%- if (ferrum_host_legacy_nexus_unit_dir | default('') | length) > 0 -%}
+      {%- set _ = m.update({'nexus_unit': ferrum_host_legacy_nexus_unit_dir}) -%}
+      {%- endif -%}
+      {{ m }}
+  when:
+    - ferrum_host_record_stat.stat.exists
+    - not (ferrum_host_adopt | bool)
+    - (ferrum_host_configured_data_dirs | length) > 0
+
+- name: Build host-resolved data directory maps without trusting unverified live tokens
+  ansible.builtin.set_fact:
+    ferrum_host_configured_real_data_dirs: >-
+      {%- set out = {} -%}
+      {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
+      {%- if cur.get('realpath') -%}
+      {%- set _ = out.update({k: cur.realpath}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    ferrum_host_configured_data_dir_bindings: >-
+      {%- set out = {} -%}
+      {%- set existing_bindings = (ferrum_host_recorded_data_dir_bindings_existing | default({}))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
+      {%- set unit_meta = (ferrum_host_resolved_paths | default({}))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
+      {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
+      {%- if cur.get('realpath') -%}
+      {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
+      {%- set prev_real = prev_b.get('realpath', '') -%}
+      {%- set prev_id = prev_b.get('id') -%}
+      {%- set prev_status = prev_b.get('status') -%}
+      {%- set is_era2 = (not prev_id) and (prev_status not in ['pending', 'absent'])
+                        and (prev_b.get('dev') is not none) and (prev_b.get('ino') is not none) -%}
+      {%- set um = unit_meta.get(k ~ '_unit', {}) -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
+      {%- if prev_id and (prev_real == cur.realpath) and ((not cur.exists) or (cur.id == prev_id)) -%}
+      {%- set _ = out.update({k: {'configured': cur.configured, 'realpath': cur.realpath, 'id': prev_id, 'status': 'bound'}}) -%}
+      {%- elif is_era2 and (prev_real == cur.realpath) and ((not cur.exists)
+               or ((cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')))
+               or ((cur.ino == prev_b.get('ino')) and unit_ok)) -%}
+      {%- set _ = out.update({k: prev_b}) -%}
+      {%- else -%}
+      {%- set _ = out.update({k: {'configured': cur.configured, 'realpath': cur.realpath, 'id': none, 'status': 'pending'}}) -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Identify newly configured, pending, or replaced data directories not yet owned in bastion.json
   ansible.builtin.set_fact:
     ferrum_host_unrecorded_new_data_dirs: >-
       {%- set out = [] -%}
       {%- set existing_dirs = ferrum_host_recorded_data_dirs_existing | default({}) -%}
       {%- set existing_bindings = ferrum_host_recorded_data_dir_bindings_existing | default({}) -%}
-      {%- set legacy_known = [] -%}
-      {%- if not (ferrum_host_has_recorded_data_dirs_existing | default(false) | bool) -%}
-      {%- if (ferrum_host_legacy_edge_unit_dir | default('') | length) > 0 -%}
-      {%- set _ = legacy_known.append(ferrum_host_legacy_edge_unit_dir) -%}
-      {%- endif -%}
-      {%- if (ferrum_host_legacy_nexus_unit_dir | default('') | length) > 0 -%}
-      {%- set _ = legacy_known.append(ferrum_host_legacy_nexus_unit_dir) -%}
-      {%- endif -%}
-      {%- endif -%}
-      {%- for k, b in (ferrum_host_configured_data_dir_bindings | default({})).items() -%}
-      {%- set cur = (ferrum_host_resolved_paths | default({})).get(k, {}) -%}
+      {%- set unit_meta = ferrum_host_resolved_paths | default({}) -%}
+      {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
       {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
       {%- set prev_real = prev_b.get('realpath', existing_dirs.get(k, '')) -%}
       {%- set prev_id = prev_b.get('id') -%}
-      {%- set same_real = (prev_real == b.realpath) or ((not cur.get('has_symlink_component', false)) and (b.realpath in legacy_known)) -%}
-      {%- set id_match = (prev_id is none) or (not cur.get('exists', false)) or (cur.get('id') == prev_id) -%}
-      {%- if (not same_real) or (not id_match) -%}
-      {%- set _ = out.append(b.realpath) -%}
+      {%- set prev_status = prev_b.get('status') -%}
+      {%- set um = unit_meta.get(k ~ '_unit', {}) -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
+      {%- set era1_ok = prev_id and (prev_real == cur.realpath) and ((not cur.exists) or (cur.id == prev_id)) -%}
+      {%- set is_era2 = (not prev_id) and (prev_status not in ['pending', 'absent'])
+                        and (prev_b.get('dev') is not none) and (prev_b.get('ino') is not none) -%}
+      {%- set era2_ok = is_era2 and (prev_real == cur.realpath) and ((not cur.exists)
+                        or ((cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')))
+                        or ((cur.ino == prev_b.get('ino')) and unit_ok)) -%}
+      {%- set legacy_unit_ok = (not prev_id) and (prev_status not in ['pending', 'absent']) and (not is_era2)
+                               and ((not prev_real) or (prev_real == cur.realpath)) and unit_ok -%}
+      {%- if cur.exists and (not (era1_ok or era2_ok or legacy_unit_ok)) -%}
+      {%- set _ = out.append(cur.realpath) -%}
       {%- endif -%}
       {%- endfor -%}
       {{ out | unique | list }}
@@ -215,17 +255,6 @@
     file_type: any
     hidden: true
   register: ferrum_host_new_data_dir_entries
-  when:
-    - ferrum_host_record_stat.stat.exists
-    - not (ferrum_host_adopt | bool)
-    - (ferrum_host_unrecorded_new_data_dirs | default([])) | length > 0
-
-- name: Read kept-data markers in newly configured data directories
-  ansible.builtin.slurp:
-    src: "{{ item }}/{{ ferrum_host_kept_marker }}"
-  loop: "{{ ferrum_host_unrecorded_new_data_dirs | default([]) }}"
-  register: ferrum_host_new_data_dir_markers
-  failed_when: false
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
@@ -245,17 +274,24 @@
   vars:
     ferrum_host_new_kept_dirs: >-
       {%- set kept = [] -%}
-      {%- for r in (ferrum_host_new_data_dir_markers.results | default([])) if r.content is defined -%}
-      {%- set m = r.content | b64decode | from_json -%}
-      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
+      {%- for p, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
+      {%- set m = cur.get('kept_marker') -%}
+      {%- set norm_dir = cur.get('realpath', '') -%}
+      {%- set cur_id = cur.get('id') -%}
+      {%- if (norm_dir in (ferrum_host_unrecorded_new_data_dirs | default([])))
+             and (m is mapping)
+             and (m.managedBy | default('')) == 'ferrum-bastion'
              and (m.stack | default('')) == bastion_stack
              and (m.environment | default('')) == bastion_environment
              and ((m.target | default('')) == ferrum_host_target
                   or ((ferrum_host_target | length > 0)
                       and ((m.target | default('')) | length == 0)
                       and ((ferrum_host_adopt_legacy_target | bool)
-                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))) -%}
-      {%- set _ = kept.append(r.item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '')) -%}
+                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
+             and ((m.realpath is not defined) or (m.realpath == norm_dir))
+             and (((cur_id is none) and ((m.id is not defined) or (m.id is none)))
+                  or ((cur_id is not none) and ((m.id | default('')) == cur_id))) -%}
+      {%- set _ = kept.append(norm_dir) -%}
       {%- endif -%}
       {%- endfor -%}
       {{ kept }}
@@ -339,11 +375,3 @@
     owner: root
     group: root
     mode: "0644"
-
-# The record now covers the data a previous removal kept for products this run configured; leave
-# kept-data markers intact for any products this deployment did not bind.
-- name: Remove markers of data kept by an earlier removal
-  ansible.builtin.file:
-    path: "{{ item }}/{{ ferrum_host_kept_marker }}"
-    state: absent
-  loop: "{{ (ferrum_host_configured_real_data_dirs | default({})).values() | unique | list }}"

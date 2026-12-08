@@ -1,14 +1,16 @@
 # Ownership check of playbooks/remove.yml (read-only). A host with an ownership record
 # (bastion.json) is removed only when the record names this stack, environment and target
 # (verify.yml), its recorded Ferrum groups are covered by the current inventory, and every product
-# data directory configured for removal resolves on the host to the canonical realpath and
-# .bastion-id identity recorded during deployment (bastion.json.dataDirs / dataDirBindings).
-# Pending/absent bindings are permitted only while the directory remains absent; if a directory
-# appeared without a finalized identity, removal refuses before any mutation.
-# For older records without dataDirs, path provenance is required from the installed systemd unit
-# (with no symlinked path components) or a verified kept-data marker (.bastion-kept.json), and
-# playbooks/remove.yml persists those verified bindings (including explicit absent status) into
-# bastion.json before deleting any systemd unit so retries succeed.
+# data directory configured for removal is verified by:
+#   - Era-1 finalized binding (realpath + .bastion-id token),
+#   - Era-2 prior {dev, ino} binding (matching realpath + dev/ino, or matching ino + non-symlinked
+#     unit/identity-bearing marker corroboration),
+#   - Era-3 path-only dataDirs or Era-4 legacy record (non-symlinked unit provenance matching
+#     realpath, or verified kept-data marker; symlinked unit paths require an identity-bearing
+#     kept-data marker carrying both matching realpath and non-empty .bastion-id).
+# Pending/absent/missing bindings are permitted only while the directory remains absent.
+# Any verified Era-2/Era-3/Era-4 bindings (plus explicit absent entries) are persisted as finalized
+# Era-1 bindings by persist_legacy_data_dirs.yml BEFORE systemd units are deleted so retries succeed.
 - name: Look for the ownership record
   ansible.builtin.stat:
     path: "{{ ferrum_host_config_dir }}/bastion.json"
@@ -53,7 +55,7 @@
       nexus: "{{ ferrum_host_remove_nexus_dir }}"
   when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Classify recorded data directories and bindings in bastion.json
+- name: Save resolved candidate removal directories and parse record maps
   ansible.builtin.set_fact:
     ferrum_host_remove_resolved: "{{ ferrum_host_resolved_paths }}"
     ferrum_host_remove_has_data_dirs: >-
@@ -76,105 +78,11 @@
     ferrum_host_remove_has_nexus_group: "{{ 'ferrum_nexus' in ferrum_host_groups }}"
   when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Check configured removal paths against recorded realpath and directory identity
-  ansible.builtin.set_fact:
-    ferrum_host_remove_binding_errors: >-
-      {%- set errs = [] -%}
-      {%- set products = [] -%}
-      {%- if (ferrum_host_remove_has_edge_group | bool)
-             or ('edge' in ferrum_host_remove_recorded_data_dirs)
-             or ('edge' in ferrum_host_remove_recorded_bindings) -%}
-      {%- set _ = products.append('edge') -%}
-      {%- endif -%}
-      {%- if (ferrum_host_remove_has_nexus_group | bool)
-             or ('nexus' in ferrum_host_remove_recorded_data_dirs)
-             or ('nexus' in ferrum_host_remove_recorded_bindings) -%}
-      {%- set _ = products.append('nexus') -%}
-      {%- endif -%}
-      {%- for p in products -%}
-      {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- set rec_b = ferrum_host_remove_recorded_bindings.get(p, {}) -%}
-      {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs.get(p, '')) -%}
-      {%- set rec_id = rec_b.get('id') -%}
-      {%- set rec_status = rec_b.get('status',
-            'bound' if rec_id else (
-              'pending' if (p in ferrum_host_remove_recorded_bindings) else (
-                'legacy_dirs_only' if rec_real else 'missing'
-              )
-            )) -%}
-      {%- if cur.islink or cur.id_invalid -%}
-      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
-      {%- elif rec_status in ['pending', 'absent', 'missing'] -%}
-      {%- if cur.exists -%}
-      {%- set _ = errs.append(p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status ~ ' without finalized identity') -%}
-      {%- endif -%}
-      {%- elif cur.realpath != rec_real -%}
-      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
-      {%- elif rec_id and cur.exists and (cur.id != rec_id) -%}
-      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded ' ~ ferrum_host_dir_id_file) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {{ errs }}
-    ferrum_host_remove_modern_bindings: >-
-      {%- set out = {} -%}
-      {%- for p in ['edge', 'nexus'] -%}
-      {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- set rec_b = ferrum_host_remove_recorded_bindings.get(p, {}) -%}
-      {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs.get(p, '')) -%}
-      {%- set rec_id = rec_b.get('id') -%}
-      {%- set rec_status = rec_b.get('status',
-            'bound' if rec_id else (
-              'pending' if (p in ferrum_host_remove_recorded_bindings) else (
-                'legacy_dirs_only' if rec_real else 'missing'
-              )
-            )) -%}
-      {%- if rec_status in ['bound', 'legacy_dirs_only'] and rec_real -%}
-      {%- set _ = out.update({p: {
-            'configured': cur.configured,
-            'realpath': rec_real,
-            'id': rec_id,
-            'status': rec_status,
-          }}) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {{ out }}
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - ferrum_host_remove_has_data_dirs | bool
-
-- name: Require removal data paths to match recorded bastion.json dataDirs and bindings
-  ansible.builtin.assert:
-    that:
-      - (ferrum_host_remove_binding_errors | default([])) | length == 0
-    fail_msg: >-
-      Refusing removal on {{ inventory_hostname }}: configured data directory path(s) do not match
-      the canonical dataDirs/dataDirBindings recorded in {{ ferrum_host_config_dir }}/bastion.json
-      ({{ ferrum_host_remove_binding_errors | join('; ') }}). Restore the deployed data path(s)
-      before running remove.yml so an unowned directory is never deleted or marked.
-    quiet: true
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - ferrum_host_remove_has_data_dirs | bool
-
-- name: Allow removal using verified recorded dataDirs from bastion.json
-  ansible.builtin.set_fact:
-    ferrum_host_remove_runs: true
-    ferrum_host_verified_data_dir_bindings: "{{ ferrum_host_remove_modern_bindings }}"
-    ferrum_host_removable_data_dirs: "{{ ferrum_host_remove_modern_bindings.values() | map(attribute='realpath') | unique | list }}"
-    ferrum_host_kept_marker_dirs: "{{ ferrum_host_remove_modern_bindings.values() | map(attribute='realpath') | unique | list }}"
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - ferrum_host_remove_has_data_dirs | bool
-
-# Legacy bastion.json (written before dataDirs was recorded): require path provenance from the
-# installed systemd unit (without symlinked components) or a verified kept-data marker.
-- name: Inspect installed systemd units for legacy data-directory provenance
+- name: Inspect installed systemd units for legacy or migration data-directory provenance
   ansible.builtin.include_tasks: legacy_data_provenance.yml
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - not (ferrum_host_remove_has_data_dirs | bool)
+  when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Resolve legacy systemd unit data directories on the host
+- name: Resolve installed systemd unit data directories on the host
   ansible.builtin.include_tasks: resolve_paths.yml
   vars:
     ferrum_host_paths_to_resolve: >-
@@ -186,175 +94,139 @@
       {%- set _ = m.update({'nexus_unit': ferrum_host_legacy_nexus_unit_dir}) -%}
       {%- endif -%}
       {{ m }}
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - not (ferrum_host_remove_has_data_dirs | bool)
+  when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Read kept-data markers on a legacy recorded host
-  ansible.builtin.slurp:
-    src: "{{ item.path }}/{{ ferrum_host_kept_marker }}"
-  loop:
-    - { product: edge, path: "{{ ferrum_host_remove_resolved['edge'].realpath }}" }
-    - { product: nexus, path: "{{ ferrum_host_remove_resolved['nexus'].realpath }}" }
-  register: ferrum_host_legacy_dir_markers
-  failed_when: false
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - not (ferrum_host_remove_has_data_dirs | bool)
-
-- name: Verify legacy data-directory provenance before removal
+- name: Evaluate removal data-directory provenance across Era-1, Era-2, Era-3, and Era-4 records
   ansible.builtin.set_fact:
-    ferrum_host_legacy_verified_bindings: >-
-      {%- set out = {} -%}
-      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set unit_meta = {
-            'edge': ferrum_host_resolved_paths.get('edge_unit', {}),
-            'nexus': ferrum_host_resolved_paths.get('nexus_unit', {}),
-          } -%}
-      {%- set marker_ok = {} -%}
-      {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
-      {%- set m = r.content | b64decode | from_json -%}
-      {%- set cur = ferrum_host_remove_resolved[r.item.product] -%}
-      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
-             and (m.stack | default('')) == bastion_stack
-             and (m.environment | default('')) == bastion_environment
-             and ((m.target | default('')) == ferrum_host_target
-                  or ((ferrum_host_target | length > 0)
-                      and ((m.target | default('')) | length == 0)
-                      and ((ferrum_host_adopt_legacy_target | bool)
-                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
-             and ((m.realpath is not defined) or (m.realpath == cur.realpath))
-             and ((m.id is not defined) or (m.id is none) or (m.id == cur.id)) -%}
-      {%- set _ = marker_ok.update({r.item.product: true}) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {%- for p, active in [('edge', edge_active), ('nexus', nexus_active)] if active -%}
-      {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- set um = unit_meta[p] -%}
-      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
-      {%- if (not cur.islink) and (not cur.id_invalid) and (unit_ok or marker_ok.get(p, false)) -%}
-      {%- set _ = out.update({p: {
-            'configured': cur.configured,
-            'realpath': cur.realpath,
-            'id': cur.id,
-            'status': ('bound' if cur.id else 'legacy_proven'),
-          }}) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {{ out }}
-    ferrum_host_legacy_persist_bindings: >-
-      {%- set out = {} -%}
-      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set unit_meta = {
-            'edge': ferrum_host_resolved_paths.get('edge_unit', {}),
-            'nexus': ferrum_host_resolved_paths.get('nexus_unit', {}),
-          } -%}
-      {%- set marker_ok = {} -%}
-      {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
-      {%- set m = r.content | b64decode | from_json -%}
-      {%- set cur = ferrum_host_remove_resolved[r.item.product] -%}
-      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
-             and (m.stack | default('')) == bastion_stack
-             and (m.environment | default('')) == bastion_environment
-             and ((m.target | default('')) == ferrum_host_target
-                  or ((ferrum_host_target | length > 0)
-                      and ((m.target | default('')) | length == 0)
-                      and ((ferrum_host_adopt_legacy_target | bool)
-                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
-             and ((m.realpath is not defined) or (m.realpath == cur.realpath))
-             and ((m.id is not defined) or (m.id is none) or (m.id == cur.id)) -%}
-      {%- set _ = marker_ok.update({r.item.product: true}) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {%- for p, active in [('edge', edge_active), ('nexus', nexus_active)] if active -%}
-      {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- set um = unit_meta[p] -%}
-      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
-      {%- if (not cur.islink) and (not cur.id_invalid) and (unit_ok or marker_ok.get(p, false)) -%}
-      {%- set _ = out.update({p: {
-            'configured': cur.configured,
-            'realpath': cur.realpath,
-            'id': cur.id,
-            'status': ('bound' if cur.id else 'legacy_proven'),
-          }}) -%}
-      {%- elif (not cur.exists) and (not um.get('realpath', '')) -%}
-      {%- set _ = out.update({p: {
-            'configured': cur.configured,
-            'realpath': cur.realpath,
-            'id': none,
-            'status': 'absent',
-          }}) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {{ out }}
-    ferrum_host_legacy_unproven_errors: >-
+    ferrum_host_remove_eval: >-
       {%- set errs = [] -%}
-      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
-      {%- set unit_meta = {
-            'edge': ferrum_host_resolved_paths.get('edge_unit', {}),
-            'nexus': ferrum_host_resolved_paths.get('nexus_unit', {}),
-          } -%}
-      {%- set marker_ok = {} -%}
-      {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
-      {%- set m = r.content | b64decode | from_json -%}
-      {%- set cur = ferrum_host_remove_resolved[r.item.product] -%}
-      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
+      {%- set verified = {} -%}
+      {%- set persist = {} -%}
+      {%- set unit_meta = ferrum_host_resolved_paths | default({}) -%}
+      {%- set marker_legacy_ok = {} -%}
+      {%- set marker_id_ok = {} -%}
+      {%- for p in ['edge', 'nexus'] -%}
+      {%- set cur = ferrum_host_remove_resolved[p] -%}
+      {%- set m = cur.get('kept_marker') -%}
+      {%- if m is mapping
+             and (m.managedBy | default('')) == 'ferrum-bastion'
              and (m.stack | default('')) == bastion_stack
              and (m.environment | default('')) == bastion_environment
              and ((m.target | default('')) == ferrum_host_target
                   or ((ferrum_host_target | length > 0)
                       and ((m.target | default('')) | length == 0)
                       and ((ferrum_host_adopt_legacy_target | bool)
-                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
-             and ((m.realpath is not defined) or (m.realpath == cur.realpath))
-             and ((m.id is not defined) or (m.id is none) or (m.id == cur.id)) -%}
-      {%- set _ = marker_ok.update({r.item.product: true}) -%}
+                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))) -%}
+      {%- if ((m.realpath is not defined) or (m.realpath == cur.realpath))
+             and (((cur.id is none) and ((m.id is not defined) or (m.id is none)))
+                  or ((cur.id is not none) and ((m.id | default('')) == cur.id))) -%}
+      {%- set _ = marker_legacy_ok.update({p: true}) -%}
+      {%- endif -%}
+      {%- if (m.realpath is defined) and (m.realpath == cur.realpath)
+             and (m.id is defined) and (m.id is string) and (m.id is match('^[0-9a-f]{32}$'))
+             and (cur.id == m.id) -%}
+      {%- set _ = marker_id_ok.update({p: true}) -%}
+      {%- endif -%}
       {%- endif -%}
       {%- endfor -%}
-      {%- for p, active in [('edge', edge_active), ('nexus', nexus_active)] if active -%}
+      {%- set products = [] -%}
+      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool)
+            or ('edge' in ferrum_host_remove_recorded_data_dirs)
+            or ('edge' in ferrum_host_remove_recorded_bindings)
+            or ((not (ferrum_host_remove_has_data_dirs | bool)) and ((ferrum_host_groups | length) == 0)) -%}
+      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool)
+            or ('nexus' in ferrum_host_remove_recorded_data_dirs)
+            or ('nexus' in ferrum_host_remove_recorded_bindings)
+            or ((not (ferrum_host_remove_has_data_dirs | bool)) and ((ferrum_host_groups | length) == 0)) -%}
+      {%- if edge_active -%}{%- set _ = products.append('edge') -%}{%- endif -%}
+      {%- if nexus_active -%}{%- set _ = products.append('nexus') -%}{%- endif -%}
+      {%- for p in products -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
-      {%- set um = unit_meta[p] -%}
+      {%- set um = unit_meta.get(p ~ '_unit', {}) -%}
       {%- set unit_real = um.get('realpath', '') -%}
+      {%- set unit_has_symlink = um.get('has_symlink_component', false) -%}
+      {%- set unit_ok = (unit_real == cur.realpath) and (not unit_has_symlink) -%}
+      {%- set rec_b = ferrum_host_remove_recorded_bindings.get(p, {}) if (ferrum_host_remove_recorded_bindings is mapping) else {} -%}
+      {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs.get(p, '')) -%}
+      {%- set rec_id = rec_b.get('id') -%}
+      {%- set rec_status = rec_b.get('status') -%}
+      {%- set is_era2 = (not rec_id) and (rec_status not in ['pending', 'absent'])
+                        and (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none) -%}
+      {%- set is_era3 = (ferrum_host_remove_has_data_dirs | bool) and (not rec_id) and (not is_era2)
+                        and (rec_status not in ['pending', 'absent']) and (rec_real | length > 0) -%}
+      {%- set is_era4 = not (ferrum_host_remove_has_data_dirs | bool) -%}
       {%- if cur.islink or cur.id_invalid -%}
       {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
-      {%- elif (unit_real | length) > 0 and um.get('has_symlink_component', false) and (not marker_ok.get(p, false)) -%}
+      {%- elif rec_id -%}
+      {%- if cur.realpath != rec_real -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif cur.exists and (cur.id != rec_id) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded ' ~ ferrum_host_dir_id_file) -%}
+      {%- else -%}
+      {%- set _ = verified.update({p: {'configured': cur.configured, 'realpath': rec_real, 'id': rec_id, 'status': 'bound'}}) -%}
+      {%- endif -%}
+      {%- elif is_era2 -%}
+      {%- set era2_ok = (cur.realpath == rec_real) and ((not cur.exists)
+                        or ((cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')))
+                        or ((cur.ino == rec_b.get('ino')) and (unit_ok or marker_id_ok.get(p, false)))) -%}
+      {%- if not era2_ok -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified') -%}
+      {%- else -%}
+      {%- set entry = {'configured': cur.configured, 'realpath': rec_real, 'id': cur.id, 'status': ('bound' if cur.id else 'legacy_proven')} -%}
+      {%- set _ = verified.update({p: entry}) -%}
+      {%- set _ = persist.update({p: entry}) -%}
+      {%- endif -%}
+      {%- elif rec_status in ['pending', 'absent'] or ((ferrum_host_remove_has_data_dirs | bool) and (not is_era3)) -%}
+      {%- if cur.exists -%}
+      {%- set _ = errs.append(
+            p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is '
+            ~ (rec_status | default('missing', true)) ~ ' without finalized identity') -%}
+      {%- endif -%}
+      {%- else -%}
+      {# Era-3 (path-only dataDirs) or Era-4 (pre-dataDirs legacy record): require unit or marker provenance. #}
+      {%- if is_era3 and (cur.realpath != rec_real) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif (unit_real | length) > 0 and unit_has_symlink and (not marker_id_ok.get(p, false)) -%}
       {%- set _ = errs.append(p ~ ': installed unit path ' ~ um.get('configured', '') ~ ' contains a symlink component without an identity-bearing marker') -%}
       {%- elif (unit_real | length) > 0 and unit_real != cur.realpath -%}
       {%- set _ = errs.append(p ~ ': installed unit uses ' ~ unit_real ~ ', configured resolves to ' ~ cur.realpath) -%}
-      {%- elif (unit_real | length) == 0 and (not marker_ok.get(p, false)) and cur.exists -%}
-      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' has no unit or kept-data provenance') -%}
+      {%- elif (not unit_ok) and (not (marker_id_ok.get(p, false) if unit_has_symlink else marker_legacy_ok.get(p, false))) -%}
+      {%- if cur.exists -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' has no verified unit or kept-data provenance') -%}
+      {%- else -%}
+      {%- set _ = persist.update({p: {'configured': cur.configured, 'realpath': cur.realpath, 'id': none, 'status': 'absent'}}) -%}
+      {%- endif -%}
+      {%- else -%}
+      {%- set entry = {'configured': cur.configured, 'realpath': cur.realpath, 'id': cur.id, 'status': ('bound' if cur.id else 'legacy_proven')} -%}
+      {%- set _ = verified.update({p: entry}) -%}
+      {%- set _ = persist.update({p: entry}) -%}
+      {%- endif -%}
       {%- endif -%}
       {%- endfor -%}
-      {{ errs }}
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - not (ferrum_host_remove_has_data_dirs | bool)
+      {{ {'errors': errs, 'verified': verified, 'persist': persist, 'needs_persist': ((persist | length) > 0)} }}
+  when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Refuse legacy removal without verified data-directory provenance
+- name: Refuse removal when data-directory ownership or provenance fails
   ansible.builtin.assert:
     that:
-      - (ferrum_host_legacy_unproven_errors | default([])) | length == 0
+      - (ferrum_host_remove_eval.errors | default([])) | length == 0
     fail_msg: >-
-      Refusing removal on {{ inventory_hostname }}: legacy {{ ferrum_host_config_dir }}/bastion.json
-      has no dataDirs and path provenance failed ({{ ferrum_host_legacy_unproven_errors | join('; ') }}).
-      Restore the original data path(s) or re-run site.yml to record dataDirs before running remove.yml.
+      Refusing removal on {{ inventory_hostname }}: data directory ownership/provenance check
+      failed against {{ ferrum_host_config_dir }}/bastion.json
+      ({{ ferrum_host_remove_eval.errors | join('; ') }}). Restore the deployed data path(s) or
+      re-run site.yml before running remove.yml.
     quiet: true
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - not (ferrum_host_remove_has_data_dirs | bool)
+  when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Allow legacy removal using proven data directories only
+- name: Allow removal using verified data-directory bindings
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: true
-    ferrum_host_verified_data_dir_bindings: "{{ ferrum_host_legacy_verified_bindings | default({}) }}"
-    ferrum_host_removable_data_dirs: "{{ (ferrum_host_legacy_verified_bindings | default({})).values() | map(attribute='realpath') | unique | list }}"
-    ferrum_host_kept_marker_dirs: "{{ (ferrum_host_legacy_verified_bindings | default({})).values() | map(attribute='realpath') | unique | list }}"
-  when:
-    - ferrum_host_remove_record_stat.stat.exists
-    - not (ferrum_host_remove_has_data_dirs | bool)
+    ferrum_host_needs_legacy_persist: "{{ ferrum_host_remove_eval.needs_persist | default(false) | bool }}"
+    ferrum_host_legacy_persist_bindings: "{{ ferrum_host_remove_eval.persist | default({}) }}"
+    ferrum_host_verified_data_dir_bindings: "{{ ferrum_host_remove_eval.verified | default({}) }}"
+    ferrum_host_removable_data_dirs: "{{ (ferrum_host_remove_eval.verified | default({})).values() | map(attribute='realpath') | unique | list }}"
+    ferrum_host_kept_marker_dirs: "{{ (ferrum_host_remove_eval.verified | default({})).values() | map(attribute='realpath') | unique | list }}"
+  when: ferrum_host_remove_record_stat.stat.exists
 
 - name: Check a host without an ownership record
   ansible.builtin.include_tasks: verify_kept.yml

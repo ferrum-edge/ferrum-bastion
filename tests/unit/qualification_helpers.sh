@@ -466,6 +466,41 @@ else
   fi
 fi
 
+# Round-55 Sol F8: wrapper forwards SIGINT (recording firstIntAt in the shared monotonic ledger),
+# then wrapper is SIGKILLed during grace -> recovery teardown must NOT send a second SIGINT.
+rm -f "$block_marker" "$sig_log"
+PATH="$stub_bin:$PATH" STUB_AWS_STATE=present \
+  QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+  QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+  QUAL_WORK="$work_dir" QUAL_BASTION="$late_bastion" \
+  "$run" provision >"$tmpdir/fwd-prov.out" 2>&1 &
+fwd_outer=$!
+for _ in $(seq 1 80); do [ -f "$block_marker" ] && break; sleep 0.1; done
+if [ ! -f "$block_marker" ]; then
+  echo "FAIL: supervised-cancel provision stub did not start" >&2
+  fail=1
+else
+  fwd_wrapper=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
+  fwd_pgid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pgid",""))' "$work_dir/.qual.lock")
+  kill -INT "$fwd_wrapper" 2>/dev/null || true
+  for _ in $(seq 1 30); do [ -s "$sig_log" ] && break; sleep 0.1; done
+  kill -9 "$fwd_outer" "$fwd_wrapper" 2>/dev/null || true
+  wait "$fwd_outer" 2>/dev/null || true
+  PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=2 QUAL_TEARDOWN_TERM_GRACE=10 \
+    QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+    QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+    "$run" teardown >"$out_err" 2>&1 || true
+  got_sigs=$(tr '\n' ',' <"$sig_log" 2>/dev/null || true)
+  kill -9 -- "-$fwd_pgid" 2>/dev/null || true
+  sleep 0.2
+  if [ "$got_sigs" = "SIGINT," ]; then
+    echo "ok: teardown: shares monotonic signal ledger with supervised wrapper forwarding"
+  else
+    echo "FAIL: supervised cancel + orphan recovery sent unexpected signals: '$got_sigs'" >&2
+    fail=1
+  fi
+fi
+
 # Sol F2: omitted QUAL_MODE defaults to recovery (requiring QUAL_EXPECTED_PREPARE_JSON), and
 # misspelled QUAL_MODE is rejected immediately — even when remote state exists.
 : >"$td_log"
@@ -628,6 +663,42 @@ elif grep -q '^tofu ' "$td_log"; then
   fail=1
 else
   echo "ok: teardown: missing rendered backend.tf fails without auditing caller cwd"
+fi
+
+# Round-55 Sol F9: when tofu show fails after tofu state pull succeeds, raw state files must NEVER
+# be left inside $WORK where workflow evidence upload could capture them.
+cat >"$stub_bin/tofu" <<SH
+#!/usr/bin/env bash
+echo "tofu \$* [WS=\${TF_WORKSPACE:-} DATA=\${TF_DATA_DIR:-} CLI=\${TF_CLI_ARGS:-}\${TF_CLI_ARGS_init:-}]" >>"$td_log"
+if [ "\${TF_WORKSPACE:-}" != "default" ] || [ -n "\${TF_DATA_DIR:-}" ] || [ -n "\${TF_CLI_ARGS:-}" ] || [ -n "\${TF_CLI_ARGS_init:-}" ]; then
+  echo "FAIL: unsanitized TF_* env reached tofu" >&2
+  exit 98
+fi
+if printf '%s\n' "\$@" | grep -q '^pull$'; then
+  echo '{"version":4,"lineage":"abc","serial":2,"resources":[{"type":"aws_instance"}]}'
+  exit 0
+fi
+if printf '%s\n' "\$@" | grep -q '^show$'; then
+  if [ "\${STUB_TOFU_SHOW_FAIL:-0}" = 1 ]; then
+    echo "simulated tofu show error" >&2
+    exit 1
+  fi
+  echo '{"values":{"root_module":{"resources":[]}}}'
+  exit 0
+fi
+exit 0
+SH
+chmod +x "$stub_bin/tofu"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present STUB_TOFU_SHOW_FAIL=1 QUAL_MODE=qualify QUAL_PROVIDER=aws \
+   QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: teardown should fail when tofu show fails" >&2
+  fail=1
+elif [ -e "$work_dir/state-pull.json" ] || [ -e "$work_dir/state-after-destroy.json" ]; then
+  echo "FAIL: raw OpenTofu state JSON was written into \$WORK!" >&2
+  fail=1
+else
+  echo "ok: teardown: failed audit never leaves raw state JSON in work directory"
 fi
 
 # Round-51/52 Sol F3: backend-native credential precedence:

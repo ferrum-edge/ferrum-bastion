@@ -197,10 +197,10 @@ term_grace = float(raw_grace) if raw_grace else 70.0
 sig_lock_path = lock_path + ".signal.lock"
 sig_state_path = lock_path + ".signal.state"
 
-def coordinate_orphan_signal(holder, pgid):
-    # Serialize signal delivery across concurrent/repeated recovery processes so two contenders
-    # never send duplicate SIGINTs (which Bastion treats as an immediate SIGKILL of OpenTofu).
-    worker_key = f"{holder.get('label')}:{holder.get('operation')}:{pgid}:{holder.get('wrapperPid')}"
+def coordinate_signal(worker_key, pgid, explicit_signum=None):
+    # Serialize signal delivery across supervised wrapper forwarding AND concurrent/repeated
+    # recovery contenders using system-wide monotonic time, so at most one initial interrupt and
+    # one post-grace escalation ever reach Bastion/OpenTofu for a given worker identity.
     sfd = os.open(sig_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(sfd, fcntl.LOCK_EX)
@@ -213,9 +213,9 @@ def coordinate_orphan_signal(holder, pgid):
             state = {}
         if state.get("workerKey") != worker_key:
             state = {"workerKey": worker_key, "firstIntAt": None, "termSentAt": None}
-        now_wall = time.time()
-        if state.get("firstIntAt") is None:
-            state["firstIntAt"] = now_wall
+        now_mono = time.monotonic()
+
+        def write_state():
             tmp = sig_state_path + ".tmp"
             tfd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
             with os.fdopen(tfd, "w", encoding="utf-8") as fh:
@@ -223,19 +223,18 @@ def coordinate_orphan_signal(holder, pgid):
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, sig_state_path)
+
+        if state.get("firstIntAt") is None:
+            state["firstIntAt"] = now_mono
+            write_state()
+            sig_to_send = explicit_signum if explicit_signum is not None else signal.SIGINT
             try:
-                os.killpg(pgid, signal.SIGINT)
+                os.killpg(pgid, sig_to_send)
             except (ProcessLookupError, PermissionError):
                 pass
-        elif state.get("termSentAt") is None and (now_wall - float(state["firstIntAt"])) >= term_grace:
-            state["termSentAt"] = now_wall
-            tmp = sig_state_path + ".tmp"
-            tfd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            with os.fdopen(tfd, "w", encoding="utf-8") as fh:
-                json.dump(state, fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, sig_state_path)
+        elif state.get("termSentAt") is None and (now_mono - float(state["firstIntAt"])) >= term_grace:
+            state["termSentAt"] = now_mono
+            write_state()
             try:
                 os.killpg(pgid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
@@ -263,7 +262,8 @@ while True:
             and orphaned
         )
         if can_interrupt:
-            coordinate_orphan_signal(holder, pgid)
+            wkey = f"{holder.get('label')}:{holder.get('operation')}:{pgid}:{holder.get('wrapperPid')}"
+            coordinate_signal(wkey, pgid)
         if now >= deadline:
             sys.exit(
                 f"[cloud-qualification] FAIL: another cloud-qualification operation holds "
@@ -279,6 +279,8 @@ except FileNotFoundError:
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 proc = subprocess.Popen([prog, subcmd], pass_fds=(fd,), start_new_session=True)
+my_wrapper_pid = os.getpid()
+my_worker_key = f"{label}:{subcmd}:{proc.pid}:{my_wrapper_pid}"
 os.ftruncate(fd, 0)
 os.lseek(fd, 0, os.SEEK_SET)
 os.write(
@@ -290,7 +292,7 @@ os.write(
                 "label": label,
                 "pid": proc.pid,
                 "pgid": proc.pid,
-                "wrapperPid": os.getpid(),
+                "wrapperPid": my_wrapper_pid,
                 "callerPid": caller_pid,
             }
         )
@@ -299,10 +301,7 @@ os.write(
 )
 
 def forward(signum, _frame):
-    try:
-        os.killpg(proc.pid, signum)
-    except ProcessLookupError:
-        pass
+    coordinate_signal(my_worker_key, proc.pid, explicit_signum=signum)
 
 signal.signal(signal.SIGINT, forward)
 signal.signal(signal.SIGTERM, forward)
@@ -951,18 +950,22 @@ PY
   [ -n "$backend_tf" ] && [ -f "$backend_tf" ] || die "rendered blueprint backend.tf not found under $WORK/state-check"
   wd=$(dirname "$backend_tf")
   [ -d "$wd" ] || die "rendered blueprint directory not found under $WORK/state-check"
-  tofu_clean -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 || die "tofu init for the state check failed (see state-init.log)"
-  tofu_clean -chdir="$wd" state pull >"$WORK/state-pull.json" 2>"$WORK/state-pull.err" \
-    || die "tofu state pull failed for the state check (see state-pull.err)"
-  tofu_clean -chdir="$wd" show -json >"$WORK/state-after-destroy.json" 2>"$WORK/state-show.err" \
-    || die "tofu show failed for the state check (see state-show.err)"
-  status=$(state_status "$WORK/state-pull.json" "$WORK/state-after-destroy.json") || die "cannot classify state status for the state check"
+  # Keep raw OpenTofu state JSON in a private temporary directory OUTSIDE $WORK so a failed
+  # audit can never leak raw resource attributes into the uploaded workflow evidence artifact.
+  local state_tmp
+  state_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bastion-qual-state.XXXXXX")
+  chmod 0700 "$state_tmp"
+  tofu_clean -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 || { rm -rf "$state_tmp"; die "tofu init for the state check failed (see state-init.log)"; }
+  tofu_clean -chdir="$wd" state pull >"$state_tmp/state-pull.json" 2>"$WORK/state-pull.err" \
+    || { rm -rf "$state_tmp"; die "tofu state pull failed for the state check (see state-pull.err)"; }
+  tofu_clean -chdir="$wd" show -json >"$state_tmp/state-after-destroy.json" 2>"$WORK/state-show.err" \
+    || { rm -rf "$state_tmp"; die "tofu show failed for the state check (see state-show.err)"; }
+  status=$(state_status "$state_tmp/state-pull.json" "$state_tmp/state-after-destroy.json") || { rm -rf "$state_tmp"; die "cannot classify state status for the state check"; }
   left=""
   if [ "$status" = non-empty ]; then
-    left=$(state_addresses "$WORK/state-after-destroy.json") || die "cannot read the state document for the state check"
+    left=$(state_addresses "$state_tmp/state-after-destroy.json") || { rm -rf "$state_tmp"; die "cannot read the state document for the state check"; }
   fi
-  # The state documents can hold resource attributes; keep only the addresses.
-  rm -f "$WORK/state-pull.json" "$WORK/state-after-destroy.json"
+  rm -rf "$state_tmp"
   if [ "$status" = non-empty ] || [ -n "$left" ]; then
     printf '%s\n' "$left" >"$WORK/state-left.txt"
     printf 'state-empty\t1\t0\n' >>"$STEPS"

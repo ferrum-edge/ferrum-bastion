@@ -211,7 +211,7 @@ remove_check() { # remove_check <name> <refuse-record|refuse|runs|nothing> [ansi
   case "$expect" in
     refuse-record) [[ $rc -ne 0 ]] && grep -qE 'expected it/ansible target=[^ ]+ \(managed\)' "$log" ;;
     refuse-groups) [[ $rc -ne 0 ]] && grep -q 'omitted product role(s) would remain live' "$log" ;;
-    refuse-data-dir) [[ $rc -ne 0 ]] && grep -qE 'do not match the canonical dataDirs|has no dataDirs and path provenance failed' "$log" ;;
+    refuse-data-dir) [[ $rc -ne 0 ]] && grep -q 'data directory ownership/provenance check failed' "$log" ;;
     refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing to remove anything' "$log" ;;
     runs) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=yes' "$log" ;;
     nothing) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=no' "$log" ;;
@@ -227,15 +227,33 @@ marker_in() { # marker_in <dir> <stack> <environment> [managedBy] [target]
       "$3" "${4:-ferrum-bastion}" "$2" >"$fx/$1/.bastion-kept.json"
   fi
 }
-record_file() { # record_file <stack> [target]: the ownership record site.yml writes
-  local fx_real dirs
+record_file() { # record_file <stack> [target]: the ownership record site.yml writes (Era-1 bindings)
+  local fx_real edge_id nexus_id
+  mkdir -p "$fx/var-lib-ferrum" "$fx/var-lib-ferrum-nexus"
   fx_real=$(cd "$fx" && pwd -P)
-  dirs=$(printf '{"edge": "%s/var-lib-ferrum", "nexus": "%s/var-lib-ferrum-nexus"}' "$fx_real" "$fx_real")
-  if [[ -n "${2:-}" ]]; then
-    printf '{"dataDirs": %s, "environment": "ansible", "ownership": "managed", "stack": "%s", "target": "%s"}\n' "$dirs" "$1" "$2" >"$fx/etc-ferrum/bastion.json"
-  else
-    printf '{"dataDirs": %s, "environment": "ansible", "ownership": "managed", "stack": "%s"}\n' "$dirs" "$1" >"$fx/etc-ferrum/bastion.json"
-  fi
+  edge_id="11111111111111111111111111111111"
+  nexus_id="22222222222222222222222222222222"
+  printf '%s\n' "$edge_id" >"$fx/var-lib-ferrum/.bastion-id"
+  printf '%s\n' "$nexus_id" >"$fx/var-lib-ferrum-nexus/.bastion-id"
+  python3 - "$fx_real" "$1" "${2:-}" "$edge_id" "$nexus_id" <<'PY'
+import json, os, sys
+fx_real, stack, target, edge_id, nexus_id = sys.argv[1:6]
+edge_real = os.path.join(fx_real, "var-lib-ferrum")
+nexus_real = os.path.join(fx_real, "var-lib-ferrum-nexus")
+rec = {
+    "environment": "ansible",
+    "ownership": "managed",
+    "stack": stack,
+    "dataDirs": {"edge": edge_real, "nexus": nexus_real},
+    "dataDirBindings": {
+        "edge": {"configured": edge_real, "realpath": edge_real, "id": edge_id, "status": "bound"},
+        "nexus": {"configured": nexus_real, "realpath": nexus_real, "id": nexus_id, "status": "bound"},
+    },
+}
+if target:
+    rec["target"] = target
+open(os.path.join(fx_real, "etc-ferrum", "bastion.json"), "w").write(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+PY
 }
 reset_fixture
 record_file it
@@ -315,10 +333,53 @@ mkdir -p "$fx/etc-systemd" "$fx/var-lib-ferrum-nexus"
 printf '[Service]\nWorkingDirectory=%s/var-lib-ferrum\n' "$fx_real" >"$fx/etc-systemd/ferrum-edge.service"
 printf '[Service]\nExecStart=/usr/bin/docker run --volume %s/current/nexus:/app/data img\n' "$fx_real" >"$fx/etc-systemd/ferrum-nexus.service"
 remove_check legacy-symlinked-unit-refused refuse-data-dir -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx_real/current/nexus"
+# Round-55 Sol F1: an identity-less kept marker (no id/realpath) must NOT satisfy the symlinked-unit exception;
+# only a marker carrying matching realpath AND valid 32-hex id == .bastion-id does.
+printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "ansible", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "it"}\n' \
+  >"$fx/tree-a/nexus/.bastion-kept.json"
+remove_check legacy-symlinked-unit-idless-marker-refused refuse-data-dir -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx_real/current/nexus"
+printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "ansible", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "it", "realpath": "%s/tree-a/nexus", "id": "%s"}\n' \
+  "$fx_real" "$nexus_id" >"$fx/tree-a/nexus/.bastion-kept.json"
+remove_check legacy-symlinked-unit-id-marker-runs runs -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx_real/current/nexus"
+rm -f "$fx/tree-a/nexus/.bastion-kept.json"
 printf '[Service]\nExecStart=/usr/bin/docker run --volume %s/var-lib-ferrum-nexus:/app/data img\n' "$fx_real" >"$fx/etc-systemd/ferrum-nexus.service"
 remove_check legacy-unit-provenance runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-legacy-unit-provenance.log" || die "legacy unit provenance did not authorize recorded dirs"
 remove_check legacy-unit-mismatch refuse-data-dir -e bastion_remove_data=true -e "ferrum_edge_state_dir=$fx/shared-data"
+# Round-55 Sol F2: Era-3 path-only dataDirs (no dataDirBindings) is unverified without unit/marker provenance.
+printf '{"dataDirs": {"edge": "%s/var-lib-ferrum", "nexus": "%s/var-lib-ferrum-nexus"}, "environment": "ansible", "ownership": "managed", "stack": "it"}\n' \
+  "$fx_real" "$fx_real" >"$fx/etc-ferrum/bastion.json"
+remove_check era3-path-only-unit-runs runs -e bastion_remove_data=true
+rm -rf "$fx/etc-systemd"
+remove_check era3-path-only-no-provenance-refused refuse-data-dir -e bastion_remove_data=true
+# Round-55 Sol F6: Era-2 {dev, ino} binding authorizes when live (dev, ino) matches and refuses on mismatch.
+python3 - "$fx_real" <<'PY'
+import json, os, sys
+fx_real = sys.argv[1]
+edge_real = os.path.join(fx_real, "var-lib-ferrum")
+nexus_real = os.path.join(fx_real, "var-lib-ferrum-nexus")
+es, ns = os.stat(edge_real), os.stat(nexus_real)
+rec = {
+    "environment": "ansible",
+    "ownership": "managed",
+    "stack": "it",
+    "dataDirs": {"edge": edge_real, "nexus": nexus_real},
+    "dataDirBindings": {
+        "edge": {"configured": edge_real, "realpath": edge_real, "dev": es.st_dev, "ino": es.st_ino},
+        "nexus": {"configured": nexus_real, "realpath": nexus_real, "dev": ns.st_dev, "ino": ns.st_ino},
+    },
+}
+open(os.path.join(fx_real, "etc-ferrum", "bastion.json"), "w").write(json.dumps(rec, indent=2) + "\n")
+PY
+remove_check era2-dev-ino-match-runs runs -e bastion_remove_data=true
+python3 - "$fx_real" <<'PY'
+import json, os, sys
+p = os.path.join(sys.argv[1], "etc-ferrum", "bastion.json")
+rec = json.load(open(p))
+rec["dataDirBindings"]["edge"]["ino"] += 1
+open(p, "w").write(json.dumps(rec, indent=2) + "\n")
+PY
+remove_check era2-dev-ino-mismatch-refused refuse-data-dir -e bastion_remove_data=true
 rm -rf "$fx/etc-systemd" "$fx/shared-data" "$fx/var-lib-ferrum-nexus" "$fx/tree-a" "$fx/tree-b" "$fx/current"
 record_file it
 remove_check recorded-legacy-other-host refuse-record -e bastion_remove_data=true -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["other-host"]}'
@@ -363,7 +424,7 @@ rm -rf "$fx/usr-local-bin"
 remove_check kept-beside-a-unit refuse -e bastion_remove_data=true -e "$(unit ferrum-edge.service running enabled)"
 rm -rf "$fx/var-lib-ferrum"
 remove_check nothing-left nothing -e bastion_remove_data=true
-record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs/.bastion-id bindings (stale dev tolerated; another stack's, target's, changed dataDirs, redirected parent symlink, replaced directory, appeared dir on absent/pending binding, symlinked legacy unit, or legacy record without provenance refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed; nothing to do without bastion_remove_data or once nothing is left (31 scenarios on the controller)" \
+record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs/.bastion-id bindings (stale dev tolerated; Era-2 dev/ino verified; another stack's, target's, changed dataDirs, redirected parent symlink, replaced directory, appeared dir on absent/pending binding, symlinked legacy unit with/without id-bearing marker, Era-3 path-only without provenance, or legacy record without provenance handled); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed; nothing to do without bastion_remove_data or once nothing is left (37 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
@@ -606,6 +667,51 @@ open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
 '
 record "site.yml and remove.yml refuse a host recorded for another target in the same stack/environment" pass "$play_seconds"
 
+# 2d. Round-55 Opus F1/Sol F3 & Sol F6:
+# - A pending binding in bastion.json meeting a directory with a foreign .bastion-id must be refused
+#   BEFORE bastion.json is promoted to status=bound or product roles run.
+# - An Era-2 {dev, ino} binding (without .bastion-id) migrates cleanly to .bastion-id on site.yml.
+saved_rec=$(in_target cat /etc/ferrum/bastion.json)
+saved_id=$(in_target cat /var/lib/ferrum/.bastion-id)
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["dataDirBindings"]["edge"] = {"configured": "/var/lib/ferrum", "realpath": "/var/lib/ferrum", "id": None, "status": "pending"}
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+in_target sh -c 'echo deadbeefdeadbeefdeadbeefdeadbeef > /var/lib/ferrum/.bastion-id'
+play site-pending-foreign-id fail site.yml
+in_target python3 -c '
+import json
+b = json.load(open("/etc/ferrum/bastion.json"))["dataDirBindings"]["edge"]
+assert b.get("status") == "pending" and b.get("id") is None, b
+' || die "site.yml promoted a foreign .bastion-id from pending to bound!"
+record "site.yml refuses foreign .bastion-id on pending binding without promoting to bound" pass "$play_seconds"
+
+in_target rm -f /var/lib/ferrum/.bastion-id
+in_target python3 -c '
+import json, os
+p = "/etc/ferrum/bastion.json"
+st = os.stat("/var/lib/ferrum")
+r = json.load(open(p))
+r["dataDirBindings"]["edge"] = {"configured": "/var/lib/ferrum", "realpath": "/var/lib/ferrum", "dev": st.st_dev, "ino": st.st_ino}
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+play site-era2-migrate 0 site.yml
+in_target python3 -c '
+import json, re
+b = json.load(open("/etc/ferrum/bastion.json"))["dataDirBindings"]["edge"]
+assert b.get("status") == "bound" and re.fullmatch(r"[0-9a-f]{32}", b.get("id", "")), b
+assert "dev" not in b and "ino" not in b, b
+assert open("/var/lib/ferrum/.bastion-id").read().strip() == b["id"]
+' || die "Era-2 {dev, ino} binding did not migrate cleanly to .bastion-id"
+play site-era2-idem 0 site.yml
+[[ "$play_changed" == "0" ]] || die "post-Era-2 migration site.yml changed=$play_changed"
+record "site.yml migrates verified Era-2 {dev, ino} binding cleanly to .bastion-id (then changed=0)" pass "$play_seconds"
+# Restore clean saved record/id? No — migrated binding is live and valid (changed=0 already proved)!
+: "$saved_rec" "$saved_id"
+
 # 3. Verify and drift (no changes).
 play verify-1 0 verify.yml
 [[ "$play_changed" == "0" ]] || die "verify.yml changed=$play_changed"
@@ -657,6 +763,41 @@ in_target python3 -c 'import json, sys; assert json.load(open("/etc/ferrum/basti
 in_target sh -c "printf '%s\n' '$saved_edge_id' > /var/lib/ferrum/.bastion-id"
 record "upgrade.yml refuses mismatched .bastion-id before touching host (established binding intact)" pass "$play_seconds"
 
+# Round-55 Sol F5: upgrade.yml must also refuse an existing unowned directory for a newly added product
+# in Play 1 BEFORE any product role can chown/chmod it.
+in_target sh -c 'mkdir -p /var/lib/unowned-nexus && chmod 0700 /var/lib/unowned-nexus && touch /var/lib/unowned-nexus/foreign.db'
+cat >"$work/inventory-add-nexus.yml" <<EOF
+all:
+  children:
+    ferrum_edge:
+      hosts:
+        it-edge:
+          ansible_connection: community.docker.docker
+          ansible_host: $container
+          ansible_python_interpreter: /usr/bin/python3
+      children:
+        ferrum_cp:
+        ferrum_dp:
+    ferrum_foundry:
+    ferrum_nexus:
+      hosts:
+        it-edge:
+          ansible_connection: community.docker.docker
+          ansible_host: $container
+          ansible_python_interpreter: /usr/bin/python3
+EOF
+rc=0
+(cd "$bundle" && ansible-playbook -i "$work/inventory-add-nexus.yml" playbooks/upgrade.yml \
+  -e "ferrum_edge_config_src=$work/resources.valid.yaml" \
+  -e "ferrum_nexus_data_dir=/var/lib/unowned-nexus") >"$work/upgrade-unowned-new-product.log" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] || die "upgrade.yml succeeded despite existing unowned directory for newly added product!"
+grep -q 'data directory ownership check failed' "$work/upgrade-unowned-new-product.log" \
+  || { tail -30 "$work/upgrade-unowned-new-product.log" >&2; die "upgrade.yml did not refuse unowned new-product directory in preflight"; }
+[[ "$(in_target stat -c '%a %U %G' /var/lib/unowned-nexus)" == "700 root root" ]] \
+  || die "upgrade.yml modified ownership/mode of unowned new-product directory!"
+in_target rm -rf /var/lib/unowned-nexus
+record "upgrade.yml refuses existing unowned directory for newly added product before any chown/chmod" pass "1.0"
+
 play upgrade-1 0 upgrade.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
 [[ "$play_changed" == "0" ]] || die "upgrade.yml at the same version changed=$play_changed"
 record "upgrade.yml (serial, health gate, same version)" "pass (changed=0)" "$play_seconds"
@@ -698,17 +839,30 @@ in_target test ! -e /etc/ferrum/bastion.json || die "site.yml recorded an unreco
 record "site.yml refuses a host without a record that holds an unrecorded Ferrum install (changed=0, no record written)" \
   pass "$play_seconds"
 
-# 7c. Data kept by this stack's own removal is taken back without bastion_adopt_host; then remove
-# again (data kept) so step 8 starts from the same host state.
-in_target rm -rf /etc/ferrum
+# 7c. Data kept by this stack's own removal (including an older identity-less kept marker without
+# id/realpath/.bastion-id, Round-55 Sol F7) is taken back without bastion_adopt_host; marker is
+# consumed only after bastion.json is updated to status=bound. Then remove again (data kept) so
+# step 8 starts from the same host state.
+in_target rm -rf /etc/ferrum /var/lib/ferrum/.bastion-id
+in_target python3 -c '
+import json
+p = "/var/lib/ferrum/.bastion-kept.json"
+m = json.load(open(p))
+m.pop("id", None)
+m.pop("realpath", None)
+open(p, "w").write(json.dumps(m, indent=2, sort_keys=True) + "\n")
+'
 play site-kept 0 site.yml
 in_target test ! -e /var/lib/ferrum/.bastion-kept.json || die "site.yml left the kept-data marker"
 in_target python3 -c '
-import json
+import json, re
 r = json.load(open("/etc/ferrum/bastion.json"))
 assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
-' || die "site.yml did not record the host after taking back its kept data"
-record "site.yml takes back data kept by this stack's removal (marker removed, host recorded)" "pass (changed=$play_changed)" "$play_seconds"
+b = r.get("dataDirBindings", {}).get("edge", {})
+assert b.get("status") == "bound" and re.fullmatch(r"[0-9a-f]{32}", b.get("id", "")), b
+assert open("/var/lib/ferrum/.bastion-id").read().strip() == b["id"]
+' || die "site.yml did not record bound .bastion-id after taking back older kept data"
+record "site.yml takes back older kept data (mints .bastion-id, records bound, then removes kept marker)" "pass (changed=$play_changed)" "$play_seconds"
 # If writing a kept-data marker fails on a legacy host (bastion.json without dataDirs),
 # remove.yml persists verified legacy dataDirs/dataDirBindings BEFORE deleting ferrum-edge.service
 # and keeps bastion.json on the host so retrying after the unit is already gone still succeeds (Sol F3).
@@ -794,6 +948,14 @@ play remove-3 0 remove.yml -e bastion_remove_confirm=ansible
 [[ "$play_changed" == "0" ]] || die "a removal without bastion_remove_data changed=$play_changed on a host with only kept data"
 in_target test -f /var/lib/ferrum/.bastion-kept.json || die "a removal without bastion_remove_data touched the kept data"
 record "remove.yml again without bastion_remove_data on a host with only kept data (changed=0)" pass "$play_seconds"
+# Round-55 Sol F4: data deletion must refuse nested mount points / bind mounts without deleting
+# anything inside the mounted external directory!
+in_target sh -c 'mkdir -p /tmp/bastion-ext-backup /var/lib/ferrum/nested-mount && printf "SAFE-EXTERNAL\n" > /tmp/bastion-ext-backup/keep.txt && mount --bind /tmp/bastion-ext-backup /var/lib/ferrum/nested-mount'
+play remove-data-nested-mount fail remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
+grep -q 'nested mount' "$work/remove-data-nested-mount.log" || die "remove.yml did not refuse nested bind mount inside data dir"
+[[ "$(in_target cat /tmp/bastion-ext-backup/keep.txt)" == "SAFE-EXTERNAL" ]] || die "remove.yml deleted/corrupted external bind-mounted data!"
+in_target sh -c 'umount /var/lib/ferrum/nested-mount && rmdir /var/lib/ferrum/nested-mount && rm -rf /tmp/bastion-ext-backup'
+record "remove.yml -e bastion_remove_data=true refuses nested bind mount (external data untouched)" pass "$play_seconds"
 play remove-data 0 remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
 in_target test ! -e /var/lib/ferrum || die "remove.yml -e bastion_remove_data=true left the kept data"
 in_target id ferrum >/dev/null 2>&1 && die "remove.yml -e bastion_remove_data=true left the ferrum user"

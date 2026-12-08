@@ -1,7 +1,8 @@
 # Read-only data-directory ownership preflight for playbooks/upgrade.yml (runs in Play 1 with
 # any_errors_fatal: true after verify.yml and BEFORE any product role touches the host).
-# Refuses changed paths, symlink redirects, or replaced directories whose .bastion-id does not
-# match bastion.json so an upgrade can never claim or chmod an unowned directory.
+# Refuses changed paths, symlink redirects, replaced directories, or existing unowned directories
+# (including for newly added products or legacy/pending/absent bindings) before any product role
+# can chown/chmod the path. Safely admits verified Era-2 {dev, ino} bindings for migration.
 - name: Compute configured per-product data directories for upgrade preflight
   ansible.builtin.set_fact:
     ferrum_host_upgrade_configured_dirs: >-
@@ -34,47 +35,109 @@
     ferrum_host_paths_to_resolve: "{{ ferrum_host_upgrade_configured_dirs }}"
   when: (ferrum_host_upgrade_configured_dirs | length) > 0
 
+- name: Save resolved configured product directories for upgrade preflight
+  ansible.builtin.set_fact:
+    ferrum_host_upgrade_resolved: "{{ ferrum_host_resolved_paths }}"
+  when: (ferrum_host_upgrade_configured_dirs | length) > 0
+
 - name: Inspect installed systemd units for legacy upgrade data-directory provenance
   ansible.builtin.include_tasks: legacy_data_provenance.yml
+  when: (ferrum_host_upgrade_configured_dirs | length) > 0
+
+- name: Resolve installed legacy systemd unit paths for upgrade preflight
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve: >-
+      {%- set m = {} -%}
+      {%- if (ferrum_host_legacy_edge_unit_dir | default('') | length) > 0 -%}
+      {%- set _ = m.update({'edge_unit': ferrum_host_legacy_edge_unit_dir}) -%}
+      {%- endif -%}
+      {%- if (ferrum_host_legacy_nexus_unit_dir | default('') | length) > 0 -%}
+      {%- set _ = m.update({'nexus_unit': ferrum_host_legacy_nexus_unit_dir}) -%}
+      {%- endif -%}
+      {{ m }}
+  when: (ferrum_host_upgrade_configured_dirs | length) > 0
+
+- name: Inspect existing upgrade product directories for unowned contents
+  ansible.builtin.find:
+    paths: "{{ (ferrum_host_upgrade_resolved | default({})).values() | selectattr('exists') | map(attribute='realpath') | unique | list }}"
+    file_type: any
+    hidden: true
+  register: ferrum_host_upgrade_dir_entries
   when:
     - (ferrum_host_upgrade_configured_dirs | length) > 0
-    - ('dataDirs' not in ferrum_host_upgrade_record) and ('dataDirBindings' not in ferrum_host_upgrade_record)
+    - ((ferrum_host_upgrade_resolved | default({})).values() | selectattr('exists') | list | length) > 0
 
-- name: Check upgrade data directories against recorded bindings
+- name: Check upgrade data directories against recorded bindings and provenance
   ansible.builtin.set_fact:
     ferrum_host_upgrade_binding_errors: >-
       {%- set errs = [] -%}
       {%- set rec_dirs = ferrum_host_upgrade_record.dataDirs | default({}) -%}
       {%- set rec_bindings = ferrum_host_upgrade_record.dataDirBindings | default({}) -%}
-      {%- set has_modern = ('dataDirs' in ferrum_host_upgrade_record) or ('dataDirBindings' in ferrum_host_upgrade_record) -%}
+      {%- set unit_meta = ferrum_host_resolved_paths | default({}) -%}
+      {%- set marker_ok = {} -%}
+      {%- for p, cur in (ferrum_host_upgrade_resolved | default({})).items() -%}
+      {%- set m = cur.get('kept_marker') -%}
+      {%- if m is mapping
+             and (m.managedBy | default('')) == 'ferrum-bastion'
+             and (m.stack | default('')) == bastion_stack
+             and (m.environment | default('')) == bastion_environment
+             and ((m.target | default('')) == ferrum_host_target
+                  or ((ferrum_host_target | length > 0)
+                      and ((m.target | default('')) | length == 0)
+                      and ((ferrum_host_adopt_legacy_target | bool)
+                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
+             and ((m.realpath is not defined) or (m.realpath == cur.realpath))
+             and (((cur.id is none) and ((m.id is not defined) or (m.id is none)))
+                  or ((cur.id is not none) and ((m.id | default('')) == cur.id))) -%}
+      {%- set _ = marker_ok.update({p: true}) -%}
+      {%- endif -%}
+      {%- endfor -%}
       {%- for p in ferrum_host_upgrade_configured_dirs.keys() -%}
-      {%- set cur = ferrum_host_resolved_paths[p] -%}
+      {%- set cur = ferrum_host_upgrade_resolved[p] -%}
+      {%- set um = unit_meta.get(p ~ '_unit', {}) -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
+      {%- set rec_b = rec_bindings.get(p, {}) if (rec_bindings is mapping) else {} -%}
+      {%- set rec_real = rec_b.get('realpath', rec_dirs.get(p, '') if (rec_dirs is mapping) else '') -%}
+      {%- set rec_id = rec_b.get('id') -%}
+      {%- set rec_status = rec_b.get('status') -%}
+      {%- set is_era2 = (not rec_id) and (rec_status not in ['pending', 'absent'])
+                        and (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none) -%}
+      {%- set dir_nonempty = ((ferrum_host_upgrade_dir_entries.files | default([]) | map(attribute='path')
+            | select('match', '^' ~ (cur.realpath | regex_escape) ~ '/[^/]+$') | list | length) > 0) -%}
       {%- if cur.islink or cur.id_invalid -%}
       {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
       {%- elif (p == 'edge') and ((ferrum_edge_install_method | default('binary')) == 'binary') and (cur.realpath != '/var/lib/ferrum') -%}
       {%- set _ = errs.append('edge: binary install resolved away from /var/lib/ferrum (' ~ cur.realpath ~ ')') -%}
-      {%- elif has_modern -%}
-      {%- set rec_b = rec_bindings.get(p, {}) if (rec_bindings is mapping) else {} -%}
-      {%- set rec_real = rec_b.get('realpath', rec_dirs.get(p, '') if (rec_dirs is mapping) else '') -%}
-      {%- set rec_id = rec_b.get('id') -%}
-      {%- set rec_status = rec_b.get('status', 'bound' if rec_id else ('pending' if (p in rec_bindings) else 'legacy_dirs_only')) -%}
-      {%- if rec_id -%}
+      {%- elif rec_id -%}
       {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
       {%- elif cur.exists and (cur.id != rec_id) -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded binding') -%}
       {%- endif -%}
-      {%- elif rec_status in ['pending', 'absent'] -%}
-      {%- if cur.exists -%}
-      {%- set _ = errs.append(p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status) -%}
-      {%- endif -%}
-      {%- elif rec_real and (cur.realpath != rec_real) -%}
+      {%- elif is_era2 -%}
+      {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif cur.exists and not (((cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')))
+               or ((cur.ino == rec_b.get('ino')) and (unit_ok or marker_ok.get(p, false)))) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified') -%}
+      {%- endif -%}
+      {%- elif rec_status in ['pending', 'absent'] -%}
+      {%- if cur.exists and (dir_nonempty or (cur.id is not none)) and (not marker_ok.get(p, false)) -%}
+      {%- set _ = errs.append(p ~ ': unowned directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status) -%}
+      {%- endif -%}
+      {%- elif rec_real -%}
+      {%- if cur.realpath != rec_real -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif cur.exists and (not (unit_ok or marker_ok.get(p, false))) -%}
+      {%- set _ = errs.append(p ~ ': path-only dataDirs entry ' ~ cur.realpath ~ ' lacks verified unit or kept-data provenance') -%}
       {%- endif -%}
       {%- else -%}
-      {%- set unit_dir = (ferrum_host_legacy_edge_unit_dir | default('')) if p == 'edge' else (ferrum_host_legacy_nexus_unit_dir | default('')) -%}
-      {%- if (unit_dir | length) > 0 and (cur.has_symlink_component or (unit_dir != cur.realpath)) -%}
-      {%- set _ = errs.append(p ~ ': legacy unit path ' ~ unit_dir ~ ' does not cleanly match ' ~ cur.realpath) -%}
+      {%- if cur.exists and (not (unit_ok or marker_ok.get(p, false)))
+             and (dir_nonempty or (cur.id is not none)
+                  or (not ('dataDirs' in ferrum_host_upgrade_record
+                           or 'dataDirBindings' in ferrum_host_upgrade_record))) -%}
+      {%- set _ = errs.append(p ~ ': existing directory ' ~ cur.realpath ~ ' has no established binding or unit/kept-data provenance') -%}
       {%- endif -%}
       {%- endif -%}
       {%- endfor -%}

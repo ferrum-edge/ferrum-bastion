@@ -61,7 +61,7 @@
             'configured': cur.configured,
             'realpath': cur.realpath,
             'id': cur.id,
-            'status': 'bound',
+            'status': ('bound' if cur.id else 'kept_legacy'),
           }}) -%}
       {%- endif -%}
       {%- endfor -%}

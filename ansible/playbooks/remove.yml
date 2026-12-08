@@ -78,7 +78,7 @@
       when:
         - ferrum_host_remove_runs | default(false) | bool
         - ferrum_host_remove_record_stat.stat.exists | default(false)
-        - not (ferrum_host_remove_has_data_dirs | default(true) | bool)
+        - ferrum_host_needs_legacy_persist | default(false) | bool
 
 - name: Remove Ferrum Nexus
   hosts: ferrum_nexus

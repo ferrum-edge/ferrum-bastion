@@ -1,6 +1,6 @@
-# Re-verify a product data directory's host-resolved realpath and .bastion-id identity (and
-# same-run dir_fd stat identity) immediately before removing it. Refuses pending/absent bindings
-# when a directory exists, symlink redirects, or replaced directories.
+# Re-verify a product data directory's host-resolved realpath and .bastion-id identity, refuse
+# any nested mounts or bind mounts inside the directory tree, and delete strictly within a single
+# filesystem via dir_fd + O_NOFOLLOW (never calling shutil.rmtree across mount points).
 # Inputs: ferrum_host_remove_product ('edge'|'nexus'), ferrum_host_remove_configured_dir.
 - name: Verify and remove owned product data directory
   ansible.builtin.command:
@@ -8,7 +8,7 @@
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, re, shutil, stat, sys
+        import json, os, re, stat, sys
         product, configured, id_name = sys.argv[1], sys.argv[2], sys.argv[3]
         bindings = json.loads(sys.argv[4])
         removable = set(json.loads(sys.argv[5]))
@@ -36,11 +36,50 @@
         if not os.path.exists(expected_real):
             print("UNCHANGED")
             sys.exit(0)
+
+        def nested_mountpoints(root_real):
+            found = []
+            prefix = root_real.rstrip("/") + "/"
+            if os.path.isfile("/proc/self/mountinfo"):
+                with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) < 5:
+                            continue
+                        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+                        mp_real = os.path.realpath(mp)
+                        if mp_real.startswith(prefix):
+                            found.append(mp_real)
+            return sorted(set(found))
+
+        mounts = nested_mountpoints(expected_real)
+        if mounts:
+            sys.exit(
+                f"Refusing to remove {product} data directory {expected_real}: contains nested "
+                f"mount/bind-mount point(s) {', '.join(mounts[:5])}; unmount them first"
+            )
+
         dfd = os.open(expected_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fst = os.fstat(dfd)
+            root_dev = fst.st_dev
             exp_id = binding.get("id")
-            if exp_id:
+            if binding.get("status") == "kept_legacy":
+                try:
+                    kst = os.lstat(sys.argv[6], dir_fd=dfd)
+                except FileNotFoundError:
+                    sys.exit(
+                        f"Refusing to remove kept {product} directory {expected_real}: missing {sys.argv[6]}"
+                    )
+                if not stat.S_ISREG(kst.st_mode):
+                    sys.exit(
+                        f"Refusing to remove kept {product} directory {expected_real}: non-regular {sys.argv[6]}"
+                    )
+            else:
+                if not exp_id:
+                    sys.exit(
+                        f"Refusing to remove {product} data directory {expected_real}: missing finalized {id_name} binding"
+                    )
                 try:
                     ist = os.lstat(id_name, dir_fd=dfd)
                 except FileNotFoundError:
@@ -58,18 +97,77 @@
                         f"Refusing to remove {product} data directory {expected_real}: {id_name} mismatch "
                         f"(got {live_id!r}, expected {exp_id!r})"
                     )
+
+            # Pass 1: read-only descriptor walk to refuse any cross-device mount boundary BEFORE deleting anything.
+            def scan_dir(cur_fd, cur_path):
+                for entry in os.listdir(cur_fd):
+                    est = os.lstat(entry, dir_fd=cur_fd)
+                    if stat.S_ISDIR(est.st_mode):
+                        if est.st_dev != root_dev:
+                            sys.exit(
+                                f"Refusing to remove {product} data directory {expected_real}: "
+                                f"nested mount at {cur_path}/{entry} crosses filesystem boundary"
+                            )
+                        cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                        try:
+                            cst = os.fstat(cfd)
+                            if cst.st_dev != root_dev:
+                                sys.exit(
+                                    f"Refusing to remove {product} data directory {expected_real}: "
+                                    f"nested mount at {cur_path}/{entry} crosses filesystem boundary"
+                                )
+                            scan_dir(cfd, f"{cur_path}/{entry}")
+                        finally:
+                            os.close(cfd)
+
+            scan_dir(dfd, expected_real)
+
+            # Re-check mountinfo right before mutation.
+            mounts = nested_mountpoints(expected_real)
+            if mounts:
+                sys.exit(
+                    f"Refusing to remove {product} data directory {expected_real}: nested mount "
+                    f"appeared ({', '.join(mounts[:5])})"
+                )
+
+            # Pass 2: descriptor-confined bottom-up deletion (never follows symlinks or crosses st_dev).
+            def wipe_dir(cur_fd, cur_path):
+                for entry in os.listdir(cur_fd):
+                    est = os.lstat(entry, dir_fd=cur_fd)
+                    if stat.S_ISDIR(est.st_mode):
+                        if est.st_dev != root_dev:
+                            sys.exit(
+                                f"Refusing to cross mount boundary at {cur_path}/{entry}"
+                            )
+                        cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                        try:
+                            cst = os.fstat(cfd)
+                            if cst.st_dev != root_dev:
+                                sys.exit(
+                                    f"Refusing to cross mount boundary at {cur_path}/{entry}"
+                                )
+                            wipe_dir(cfd, f"{cur_path}/{entry}")
+                        finally:
+                            os.close(cfd)
+                        os.rmdir(entry, dir_fd=cur_fd)
+                    else:
+                        os.unlink(entry, dir_fd=cur_fd)
+
+            wipe_dir(dfd, expected_real)
         finally:
             os.close(dfd)
+
         lst = os.lstat(expected_real)
         if lst.st_dev != fst.st_dev or lst.st_ino != fst.st_ino:
             sys.exit(f"Refusing to remove {product} data directory {expected_real}: changed during check")
-        shutil.rmtree(expected_real)
+        os.rmdir(expected_real)
         print("CHANGED")
       - "{{ ferrum_host_remove_product }}"
       - "{{ ferrum_host_remove_configured_dir }}"
       - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
       - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
       - "{{ ferrum_host_removable_data_dirs | default([]) | to_json }}"
+      - "{{ ferrum_host_kept_marker | default('.bastion-kept.json') }}"
   register: ferrum_host_remove_dir_result
   changed_when: ferrum_host_remove_dir_result.stdout | trim == 'CHANGED'
   when:
