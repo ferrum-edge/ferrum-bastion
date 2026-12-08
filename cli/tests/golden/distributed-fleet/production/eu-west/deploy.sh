@@ -105,8 +105,10 @@ run_with_timeout() {
   return "$rc"
 }
 run_under_lease() {
-  local attempt_start now remaining renew_budget pid rc=0 last_renew
+  local attempt_start op_limit op_deadline now remaining renew_budget pid rc=0 last_renew
   attempt_start=$(date +%s)
+  op_limit=$((HELM_TIMEOUT_SECS + LEASE_CALL_TIMEOUT * 2 + 60))
+  op_deadline=$((attempt_start + op_limit))
   renew_budget=$((LEASE_DURATION_SECONDS / 4))
   [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
   [ "$renew_budget" -ge 2 ] || renew_budget=2
@@ -122,6 +124,11 @@ run_under_lease() {
   ACTIVE_CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
+    if [ "$now" -ge "$op_deadline" ]; then
+      kill_child_tree "$pid"
+      ACTIVE_CHILD_PID=''
+      refuse "mutation exceeded ${op_limit}s operation deadline under Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+    fi
     remaining=$((LEASE_EXPIRES_AT - now))
     if [ "$remaining" -le 60 ]; then
       kill_child_tree "$pid"
@@ -196,7 +203,7 @@ acquire_lease() {
   err=$(cat "$LEASE_TMP_FILE")
   rm -f "$LEASE_TMP_FILE"
   LEASE_TMP_FILE=''
-  if grep -qv 'AlreadyExists' <<<"$err"; then
+  if ! grep -q 'AlreadyExists' <<<"$err"; then
     LEASE_HELD=1
     refuse "$err"
   fi
@@ -243,6 +250,9 @@ acquire_lease() {
       err=$(cat "$LEASE_TMP_FILE")
       rm -f "$LEASE_TMP_FILE"
       LEASE_TMP_FILE=''
+      if ! grep -q 'Conflict' <<<"$err"; then
+        LEASE_HELD=1
+      fi
       refuse "Lease $NAMESPACE/$LEASE_NAME expired takeover failed (another run may have taken it; BST-5002): $err"
     fi
   fi
@@ -268,10 +278,11 @@ BASTION_RENEW_EOF
   fi
 }
 _release_lease_api() {
-  local got rv holder path
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
+  local got rv labels holder path
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}") || return 0
   [ -n "$got" ] || return 0
-  IFS='|' read -r rv holder <<<"$got"
+  IFS='|' read -r rv labels holder <<<"$got"
+  [ "$labels" = "$OWNER" ] || return 0
   [ "$holder" = "$LEASE_HOLDER" ] || return 0
   path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
   kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true

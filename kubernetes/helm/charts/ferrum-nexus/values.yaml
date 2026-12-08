@@ -66,6 +66,10 @@ persistence:
 # key the variable stays unset, which ferrum-nexus@v1.0.0 server/src/config/index.ts:643 allows).
 # Bastion name: ferrum-nexus-credentials
 existingSecret: ""
+# Optional separate Secret holding `secret-key` (NEXUS_SECRET_KEY); defaults to `existingSecret`
+# when empty. Used by Bastion's ESO path to pin Nexus to a Bastion-owned immutable Secret named by
+# the verified key fingerprint while keeping `existingSecret` rotatable (e.g. admin-jwt-secret).
+secretKeySecret: ""
 
 smtp:
   host: ""

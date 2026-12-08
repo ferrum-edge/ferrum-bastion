@@ -99,8 +99,10 @@ run_with_timeout() {
   return "$rc"
 }
 run_under_lease() {
-  local attempt_start now remaining renew_budget pid rc=0 last_renew
+  local attempt_start op_limit op_deadline now remaining renew_budget pid rc=0 last_renew
   attempt_start=$(date +%s)
+  op_limit=$((HELM_TIMEOUT_SECS + LEASE_CALL_TIMEOUT * 2 + 60))
+  op_deadline=$((attempt_start + op_limit))
   renew_budget=$((LEASE_DURATION_SECONDS / 4))
   [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
   [ "$renew_budget" -ge 2 ] || renew_budget=2
@@ -116,6 +118,11 @@ run_under_lease() {
   ACTIVE_CHILD_PID=$pid
   while kill -0 "$pid" 2>/dev/null; do
     now=$(date +%s)
+    if [ "$now" -ge "$op_deadline" ]; then
+      kill_child_tree "$pid"
+      ACTIVE_CHILD_PID=''
+      refuse "mutation exceeded ${op_limit}s operation deadline under Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+    fi
     remaining=$((LEASE_EXPIRES_AT - now))
     if [ "$remaining" -le 60 ]; then
       kill_child_tree "$pid"
@@ -190,7 +197,7 @@ acquire_lease() {
   err=$(cat "$LEASE_TMP_FILE")
   rm -f "$LEASE_TMP_FILE"
   LEASE_TMP_FILE=''
-  if grep -qv 'AlreadyExists' <<<"$err"; then
+  if ! grep -q 'AlreadyExists' <<<"$err"; then
     LEASE_HELD=1
     refuse "$err"
   fi
@@ -237,6 +244,9 @@ acquire_lease() {
       err=$(cat "$LEASE_TMP_FILE")
       rm -f "$LEASE_TMP_FILE"
       LEASE_TMP_FILE=''
+      if ! grep -q 'Conflict' <<<"$err"; then
+        LEASE_HELD=1
+      fi
       refuse "Lease $NAMESPACE/$LEASE_NAME expired takeover failed (another run may have taken it; BST-5002): $err"
     fi
   fi
@@ -262,10 +272,11 @@ BASTION_RENEW_EOF
   fi
 }
 _release_lease_api() {
-  local got rv holder path
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
+  local got rv labels holder path
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}") || return 0
   [ -n "$got" ] || return 0
-  IFS='|' read -r rv holder <<<"$got"
+  IFS='|' read -r rv labels holder <<<"$got"
+  [ "$labels" = "$OWNER" ] || return 0
   [ "$holder" = "$LEASE_HOLDER" ] || return 0
   path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
   kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
@@ -449,18 +460,81 @@ check_nexus_key_chars() {
     refuse "python3, perl, or iconv is required to verify NEXUS_SECRET_KEY UTF-8 character length (BST-6112)"
   fi
 }
+KUBECTL_OUT=''
+_kubectl_to_file() {
+  local out_file=$1; shift
+  kubectl "$@" >"$out_file"
+}
+kubectl_bounded_get() {
+  local limit=$1 what=$2; shift 2
+  local rc=0
+  LEASE_TMP_FILE=$(mktemp)
+  run_with_timeout "$limit" _kubectl_to_file "$LEASE_TMP_FILE" "$@" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "timed out reading $what after ${limit}s while holding Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "failed reading $what while holding Lease $NAMESPACE/$LEASE_NAME (BST-6113)"
+  fi
+  KUBECTL_OUT=$(cat "$LEASE_TMP_FILE")
+  rm -f "$LEASE_TMP_FILE"
+  LEASE_TMP_FILE=''
+}
+PROBE_FP=''
+_probe_secret_key_fp() {
+  local sec=$1 require_eso=$2 out_fp_file=$3 owners b64 fp
+  if [ "$require_eso" = "1" ]; then
+    owners=$(kubectl -n "$NAMESPACE" get secret "$sec" --ignore-not-found -o 'jsonpath={.metadata.ownerReferences[?(@.kind=="ExternalSecret")].name}') || return 2
+    if [[ " $owners " != *" ferrum-nexus-credentials "* ]]; then
+      return 3
+    fi
+  fi
+  b64=$(kubectl -n "$NAMESPACE" get secret "$sec" --ignore-not-found -o 'jsonpath={.data.secret-key}') || return 2
+  b64=${b64//[[:space:]]/}
+  [ -n "$b64" ] || return 3
+  if ! [[ "$b64" =~ ^[A-Za-z0-9+/=]+$ ]] || ! printf '%s' "$b64" | base64 -d 2>/dev/null | check_nexus_key_chars; then
+    return 4
+  fi
+  fp="sha256:$(printf '%s' "$b64" | base64 -d 2>/dev/null | sha256_stdin)"
+  printf '%s' "$fp" >"$out_fp_file"
+}
+probe_secret_key_fp() {
+  local limit=$1 sec=$2 require_eso=$3 rc=0
+  PROBE_FP=''
+  LEASE_TMP_FILE=$(mktemp)
+  run_with_timeout "$limit" _probe_secret_key_fp "$sec" "$require_eso" "$LEASE_TMP_FILE" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    PROBE_FP=$(cat "$LEASE_TMP_FILE")
+  fi
+  rm -f "$LEASE_TMP_FILE"
+  LEASE_TMP_FILE=''
+  return "$rc"
+}
 NEXUS_SECRET_NAME=ferrum-nexus-credentials
-# Read-only non-ESO key verification run inside `run_under_lease` immediately before and after
-# `helm upgrade --install ferrum-nexus`.
+# Bounded read-only non-ESO key verification run inside `run_under_lease` immediately before
+# and after `helm upgrade --install ferrum-nexus` (zero secret files on disk).
 check_nexus_key_current() {
-  local b64 actual_fp cm_meta cm_fp='' marker_meta marker_labels='' marker_fp=''
-  b64=$(kubectl -n "$NAMESPACE" get secret "$NEXUS_SECRET_NAME" --ignore-not-found -o 'jsonpath={.data.secret-key}')
-  [ -n "$b64" ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112)"
-  if ! printf '%s' "$b64" | base64 -d | check_nexus_key_chars; then
+  local actual_fp cm_meta cm_fp='' marker_meta marker_labels='' marker_fp='' rc=0
+  probe_secret_key_fp "$LEASE_CALL_TIMEOUT" "$NEXUS_SECRET_NAME" 0 || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    refuse "timed out reading Secret $NAMESPACE/$NEXUS_SECRET_NAME after ${LEASE_CALL_TIMEOUT}s while holding Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+  fi
+  if [ "$rc" -eq 3 ]; then
+    refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112)"
+  fi
+  if [ "$rc" -eq 4 ]; then
     refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)"
   fi
-  actual_fp="sha256:$(printf '%s' "$b64" | base64 -d | sha256_stdin)"
-  marker_meta=$(kubectl -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|{.metadata.resourceVersion}|$LABELS|{.data.fingerprint}|{.data.storage}")
+  if [ "$rc" -ne 0 ]; then
+    refuse "failed reading Secret $NAMESPACE/$NEXUS_SECRET_NAME while holding Lease $NAMESPACE/$LEASE_NAME (BST-6113)"
+  fi
+  actual_fp=$PROBE_FP
+  kubectl_bounded_get "$LEASE_CALL_TIMEOUT" "ConfigMap $NAMESPACE/ferrum-nexus-key-marker" -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|{.metadata.resourceVersion}|$LABELS|{.data.fingerprint}|{.data.storage}"
+  marker_meta=$KUBECTL_OUT
   if [ -n "$marker_meta" ]; then
     IFS='|' read -r _ _ marker_labels marker_fp _ <<<"$marker_meta"
     if [ "$marker_labels" != "$OWNER" ]; then
@@ -471,7 +545,8 @@ check_nexus_key_current() {
       refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match fingerprint recorded on ConfigMap $NAMESPACE/ferrum-nexus-key-marker (BST-6113)"
     fi
   fi
-  cm_meta=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.data.nexusEsoFingerprint}|{.data.nexusStorage}')
+  kubectl_bounded_get "$LEASE_CALL_TIMEOUT" "ConfigMap $NAMESPACE/$TARGET_BINDING_CM" -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.data.nexusEsoFingerprint}|{.data.nexusStorage}'
+  cm_meta=$KUBECTL_OUT
   if [ -n "$cm_meta" ]; then
     IFS='|' read -r _ cm_fp _ <<<"$cm_meta"
     if [ -n "$cm_fp" ]; then
@@ -489,14 +564,23 @@ check_nexus_key_current() {
 # (ConfigMap/ferrum-nexus-key-marker) or retained nexusEsoFingerprint (BST-6113), and promote
 # durable storage provenance under the Lease before any Helm upgrade.
 verify_nexus_key_against_binding() {
-  local b64 actual_fp cm_meta cm_rv='' cm_fp='' cm_st='' eff_cm_st merged_cm_st marker_meta marker_rv='' marker_labels='' marker_fp='' marker_st='' eff_marker_st merged_marker_st patch
-  b64=$(kubectl -n "$NAMESPACE" get secret "$NEXUS_SECRET_NAME" --ignore-not-found -o 'jsonpath={.data.secret-key}')
-  [ -n "$b64" ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112): create the Secrets listed in README.md before running deploy.sh"
-  if ! printf '%s' "$b64" | base64 -d | check_nexus_key_chars; then
+  local actual_fp cm_meta cm_rv='' cm_fp='' cm_st='' eff_cm_st merged_cm_st marker_meta marker_rv='' marker_labels='' marker_fp='' marker_st='' eff_marker_st merged_marker_st patch rc=0
+  probe_secret_key_fp "$LEASE_CALL_TIMEOUT" "$NEXUS_SECRET_NAME" 0 || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    refuse "timed out reading Secret $NAMESPACE/$NEXUS_SECRET_NAME after ${LEASE_CALL_TIMEOUT}s while holding Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+  fi
+  if [ "$rc" -eq 3 ]; then
+    refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112): create the Secrets listed in README.md before running deploy.sh"
+  fi
+  if [ "$rc" -eq 4 ]; then
     refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)"
   fi
-  actual_fp="sha256:$(printf '%s' "$b64" | base64 -d | sha256_stdin)"
-  marker_meta=$(kubectl -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|{.metadata.resourceVersion}|$LABELS|{.data.fingerprint}|{.data.storage}")
+  if [ "$rc" -ne 0 ]; then
+    refuse "failed reading Secret $NAMESPACE/$NEXUS_SECRET_NAME while holding Lease $NAMESPACE/$LEASE_NAME (BST-6113)"
+  fi
+  actual_fp=$PROBE_FP
+  kubectl_bounded_get "$LEASE_CALL_TIMEOUT" "ConfigMap $NAMESPACE/ferrum-nexus-key-marker" -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|{.metadata.resourceVersion}|$LABELS|{.data.fingerprint}|{.data.storage}"
+  marker_meta=$KUBECTL_OUT
   if [ -n "$marker_meta" ]; then
     IFS='|' read -r _ marker_rv marker_labels marker_fp marker_st <<<"$marker_meta"
     if [ "$marker_labels" != "$OWNER" ]; then
@@ -507,7 +591,8 @@ verify_nexus_key_against_binding() {
       refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match fingerprint recorded on ConfigMap $NAMESPACE/ferrum-nexus-key-marker (BST-6113)"
     fi
   fi
-  cm_meta=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.data.nexusEsoFingerprint}|{.data.nexusStorage}')
+  kubectl_bounded_get "$LEASE_CALL_TIMEOUT" "ConfigMap $NAMESPACE/$TARGET_BINDING_CM" -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.data.nexusEsoFingerprint}|{.data.nexusStorage}'
+  cm_meta=$KUBECTL_OUT
   if [ -n "$cm_meta" ]; then
     IFS='|' read -r cm_rv cm_fp cm_st <<<"$cm_meta"
     if [ -n "$cm_fp" ]; then

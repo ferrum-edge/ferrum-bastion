@@ -135,6 +135,11 @@
       "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$",
       "maxLength": 253
     },
+    "secretKeySecret": {
+      "type": "string",
+      "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$",
+      "maxLength": 253
+    },
     "smtp": {
       "type": "object",
       "additionalProperties": false,

@@ -1187,7 +1187,10 @@ fn cmd_deploy(
         let baseline_target = p.state.baseline_dir(&stack, &env).join(&tc.target.name);
         if !baseline_target.is_dir() && tc.dir.join(render::MANIFEST_FILE).is_file() {
             let prev = state::DeploymentRecord::load(&p.state, &stack, &env, &tc.target.name)?;
-            if prev.as_ref().is_none_or(|r| !never_deployed(r)) {
+            if prev
+                .as_ref()
+                .is_none_or(|r| !never_deployed(r) && r.pending_run.is_none())
+            {
                 snapshot_render_baseline(&tc.dir, &baseline_target)?;
             }
         }
@@ -2947,11 +2950,25 @@ fn cmd_diff(s: &Session) -> Result<Report> {
         let dir = if baseline_target.is_dir() {
             baseline_target
         } else {
-            let prior_never_deployed =
-                state::DeploymentRecord::load(&p.state, ctx.stack(), ctx.env(), &t.name)?
-                    .is_some_and(|r| never_deployed(&r));
-            if prior_never_deployed {
+            let prev = state::DeploymentRecord::load(&p.state, ctx.stack(), ctx.env(), &t.name)?;
+            if prev.as_ref().is_some_and(never_deployed) {
                 baseline_target
+            } else if let Some(pending) = prev.as_ref().and_then(|r| r.pending_run.as_deref()) {
+                changed_any = true;
+                human.push_str(&format!(
+                    "{}: baseline unavailable (last attempt '{}' did not succeed before baseline tracking was established; run deploy to establish a baseline)\n",
+                    t.name, pending
+                ));
+                items.push(json!({
+                    "target": t.name,
+                    "deployed": true,
+                    "baselineUnavailable": true,
+                    "added": [],
+                    "changed": [],
+                    "removed": [],
+                    "diff": ""
+                }));
+                continue;
             } else {
                 deployed.join(&t.name)
             }
@@ -6559,9 +6576,11 @@ fn destroy_kubernetes_locked(
             match captured {
                 Ok((selected_sec, fp)) => {
                     // Associate ESO provenance ONLY when the selected deployed Secret is actually
-                    // `ferrum-nexus-credentials` owned by our ExternalSecret (never attach ESO
+                    // `ferrum-nexus-credentials` owned by our ExternalSecret, or a Bastion-owned
+                    // immutable pinned ESO Secret `ferrum-nexus-key-*` paired with an owned
+                    // ExternalSecret or recorded cluster ESO provenance (never attach ESO
                     // provenance to an Adopted Secret).
-                    let selected_is_eso = selected_sec == "ferrum-nexus-credentials"
+                    let selected_is_eso = (selected_sec == "ferrum-nexus-credentials"
                         && (nexus_creds_eso_owned
                             || matches!(
                                 ex.secret_owned_by_external_secret(
@@ -6570,6 +6589,12 @@ fn destroy_kubernetes_locked(
                                     "ferrum-nexus-credentials",
                                 ),
                                 Ok(true)
+                            )))
+                        || (selected_sec.starts_with(exec::NEXUS_PINNED_SECRET_PREFIX)
+                            && (pre_uninstall_owned_nexus_es || cm_eso_meta.fingerprint.is_some())
+                            && matches!(
+                                ex.live_owner(tc, "secret", &selected_sec),
+                                Ok(exec::LiveOwner::Ours)
                             ));
                     let eso_ref_to_save = if selected_is_eso {
                         pre_uninstall_live_eso_ref
@@ -6941,6 +6966,21 @@ fn destroy_kubernetes_locked(
     {
         objects.push(("secret", "ferrum-nexus-credentials".to_string()));
     }
+    if nexus_was_deployed || nexus_es_obj.is_some() || cm_eso_meta.fingerprint.is_some() {
+        match ex.list_owned_nexus_pinned_secrets(tc) {
+            Ok(pinned_secs) => {
+                for sec in pinned_secs {
+                    if !objects.iter().any(|(k, n)| *k == "secret" && n == &sec) {
+                        objects.push(("secret", sec));
+                    }
+                }
+            }
+            Err(e) => {
+                a.act(name, "list pinned Nexus key Secrets".into(), Err(e));
+                a.keep(name, "secret ferrum-nexus-key-* (listing failed)".into());
+            }
+        }
+    }
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
@@ -7023,8 +7063,10 @@ fn destroy_kubernetes_locked(
         if kind == "secret" && unreadable_pg_url_secrets.contains(&obj) {
             continue;
         }
-        let is_kept_nexus =
-            kind == "secret" && obj == "ferrum-nexus-credentials" && keep_nexus_creds;
+        let is_kept_nexus = kind == "secret"
+            && (obj == "ferrum-nexus-credentials"
+                || obj.starts_with(exec::NEXUS_PINNED_SECRET_PREFIX))
+            && keep_nexus_creds;
         let is_kept_pg =
             kind == "secret" && obj == "ferrum-postgres-credentials" && keep_postgres_data;
         let is_kept_pg_url = kind == "secret" && kept_pg_url_secrets.contains(&obj);

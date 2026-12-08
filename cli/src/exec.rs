@@ -122,6 +122,22 @@ fn strip_ansi(s: &str) -> String {
 /// whether a missing generated key was previously deployed (BST-6113) vs newly introduced.
 pub const MANAGED_KEYS_ANNOTATION: &str = "bastion.ferrumedge.com/managed-keys";
 
+/// Name prefix for Bastion-owned immutable Secrets pinning a verified ESO `NEXUS_SECRET_KEY`.
+pub const NEXUS_PINNED_SECRET_PREFIX: &str = "ferrum-nexus-key-";
+
+/// Deterministic DNS-1123 Secret name for an immutable pinned `NEXUS_SECRET_KEY` matching
+/// `fingerprint` (`"sha256:<hex>"`).
+pub fn nexus_pinned_key_secret_name(fingerprint: &str) -> Option<String> {
+    let hex = fingerprint.strip_prefix("sha256:")?;
+    if hex.len() < 12 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!(
+        "{NEXUS_PINNED_SECRET_PREFIX}{}",
+        hex[..12].to_ascii_lowercase()
+    ))
+}
+
 /// Non-secret annotation on owned `ferrum-nexus-credentials` recording whether the deployed
 /// `secret-key` came from Bastion generation (`"generated"`) or an external reference
 /// (`"external"`), so an undeployed external key reference in the stack never overrides a
@@ -1488,14 +1504,17 @@ impl<'a> Executor<'a> {
                     BastionError::failure("BST-6010", format!("unknown release {name}"))
                 })?;
                 self.check_release_owner(tc, l, name)?;
+                let mut helm_sets: Vec<String> = Vec::new();
                 if rel.product == "nexus" {
                     // For EVERY ESO-backed Nexus deploy (both first-time installs and rebuilds
                     // against surviving data), wait briefly for External Secrets Operator to
                     // materialize an ESO-owned `ferrum-nexus-credentials/secret-key` (validating
                     // `>= 32` chars and matching any retained `external_nexus_key_fingerprint`)
-                    // BEFORE installing/upgrading `ferrum-nexus`. That guarantees a typo'd or
-                    // unsynced remoteKey fails before any `ferrum-nexus` Helm release or
-                    // Deployment is ever created.
+                    // BEFORE installing/upgrading `ferrum-nexus`. Then stage the verified key into
+                    // a Bastion-owned `immutable: true` Secret (`ferrum-nexus-key-<fp12>`) and pin
+                    // `NEXUS_SECRET_KEY` to it via `--set secretKeySecret=...` so ESO refreshes of
+                    // `ferrum-nexus-credentials` keep rotating `admin-jwt-secret` / `smtp-password`
+                    // without ever injecting an unverified `NEXUS_SECRET_KEY` into Nexus pods.
                     if let Some(eso_ref) = nexus_eso_ref(self.ctx.eff) {
                         let rec_fp = crate::state::DeploymentRecord::load(
                             self.ctx.state,
@@ -1550,7 +1569,7 @@ impl<'a> Executor<'a> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .contains(&tc.target.name);
-                        let verified_fp = self.verify_eso_synced_nexus_key(
+                        let (verified_fp, verified_key) = self.verify_eso_synced_nexus_key(
                             tc,
                             &l.namespace,
                             expected_fp.as_deref(),
@@ -1595,7 +1614,7 @@ impl<'a> Executor<'a> {
                         )? && let Some(k) = rec.kubernetes.as_mut()
                         {
                             if k.external_nexus_key_fingerprint.is_none() {
-                                k.external_nexus_key_fingerprint = Some(verified_fp);
+                                k.external_nexus_key_fingerprint = Some(verified_fp.clone());
                             }
                             if k.external_nexus_eso_ref.is_none() {
                                 k.external_nexus_eso_ref =
@@ -1603,6 +1622,13 @@ impl<'a> Executor<'a> {
                             }
                             rec.save(self.ctx.state)?;
                         }
+                        let pinned = self.ensure_immutable_nexus_eso_key_secret(
+                            tc,
+                            &l.namespace,
+                            &verified_fp,
+                            &verified_key,
+                        )?;
+                        helm_sets.push(format!("secretKeySecret={pinned}"));
                     }
                     if let Some(st) = nexus_storage_mode(self.ctx.eff, l) {
                         self.record_nexus_storage_durable(
@@ -1624,7 +1650,7 @@ impl<'a> Executor<'a> {
                 } else {
                     false
                 };
-                self.run(&tc.helm_upgrade(rel))?;
+                self.run(&tc.helm_upgrade_with_sets(rel, &helm_sets))?;
                 if rel.product == "nexus"
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
@@ -5543,6 +5569,18 @@ impl<'a> Executor<'a> {
         secret_name: &str,
         probe_timeout: Duration,
     ) -> Result<Option<String>> {
+        Ok(self
+            .read_k8s_nexus_secret_key_value_and_fp_bounded(tc, ns, secret_name, probe_timeout)?
+            .map(|(_, fp)| fp))
+    }
+
+    fn read_k8s_nexus_secret_key_value_and_fp_bounded(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        secret_name: &str,
+        probe_timeout: Duration,
+    ) -> Result<Option<(SecretValue, String)>> {
         let spec = tc
             .kubectl(&[
                 "get",
@@ -5595,10 +5633,154 @@ impl<'a> Executor<'a> {
             &format!("Secret {ns}/{secret_name}/secret-key"),
             sv.expose(),
         )?;
-        Ok(Some(format!(
+        let fp = format!("sha256:{}", crate::util::sha256_hex(sv.expose().as_bytes()));
+        Ok(Some((sv, fp)))
+    }
+
+    /// Stage the verified ESO `NEXUS_SECRET_KEY` into a Bastion-owned `immutable: true` Secret
+    /// named `ferrum-nexus-key-<fp12>`, verifying ownership, immutability, and exact fingerprint.
+    fn ensure_immutable_nexus_eso_key_secret(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        expected_fp: &str,
+        secret_val: &SecretValue,
+    ) -> Result<String> {
+        let pinned = nexus_pinned_key_secret_name(expected_fp).ok_or_else(|| {
+            BastionError::failure(
+                "BST-6113",
+                "verified Nexus key fingerprint is malformed; refusing to stage immutable Secret",
+            )
+        })?;
+        let actual_fp = format!(
             "sha256:{}",
-            crate::util::sha256_hex(sv.expose().as_bytes())
-        )))
+            crate::util::sha256_hex(secret_val.expose().as_bytes())
+        );
+        if actual_fp != expected_fp {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to stage immutable Secret {ns}/{pinned}: key bytes do not match verified fingerprint"
+                ),
+            ));
+        }
+        match self.live_owner(tc, "secret", &pinned)? {
+            LiveOwner::Foreign(d) => {
+                return Err(BastionError::failure(
+                    "BST-5304",
+                    format!(
+                        "Secret {ns}/{pinned} exists and was not created by Bastion for this stack environment ({d}); refusing to proceed"
+                    ),
+                ));
+            }
+            LiveOwner::Ours => {}
+            LiveOwner::Absent => {
+                let b64 = base64::engine::general_purpose::STANDARD
+                    .encode(secret_val.expose().as_bytes());
+                let doc = json!({
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "type": "Opaque",
+                    "immutable": true,
+                    "metadata": {
+                        "name": pinned,
+                        "namespace": ns,
+                        "labels": crate::render::k8s_labels(self.ctx.eff),
+                    },
+                    "data": {
+                        "secret-key": b64,
+                    },
+                });
+                let bytes = serde_json::to_vec(&doc)
+                    .map_err(|e| BastionError::failure("BST-6010", e.to_string()))?;
+                let spec = tc.kubectl(&["create", "-f", "-"]).stdin(bytes).sensitive();
+                let out = self.probe(&spec)?;
+                if out.timed_out || (!out.success() && !out.stderr.contains("AlreadyExists")) {
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "could not create immutable Nexus key Secret {ns}/{pinned}: {}",
+                            self.redactor.redact(out.stderr.trim())
+                        ),
+                    ));
+                }
+            }
+        }
+        match self.live_owner(tc, "secret", &pinned)? {
+            LiveOwner::Ours => {}
+            LiveOwner::Foreign(d) => {
+                return Err(BastionError::failure(
+                    "BST-5304",
+                    format!(
+                        "Secret {ns}/{pinned} exists and was not created by Bastion for this stack environment ({d}); refusing to proceed"
+                    ),
+                ));
+            }
+            LiveOwner::Absent => {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "immutable Nexus key Secret {ns}/{pinned} was not found after creation"
+                    ),
+                ));
+            }
+        }
+        let imm_spec = tc.kubectl(&["get", "secret", &pinned, "-o", "jsonpath={.immutable}"]);
+        let imm_out = self.probe(&imm_spec)?;
+        if imm_out.timed_out || !imm_out.success() || imm_out.stdout.trim() != "true" {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "Secret {ns}/{pinned} is not marked immutable=true; refusing to pin NEXUS_SECRET_KEY to a mutable Secret"
+                ),
+            ));
+        }
+        if self
+            .read_k8s_nexus_secret_key_fp(tc, ns, &pinned)?
+            .as_deref()
+            != Some(expected_fp)
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "immutable Secret {ns}/{pinned}/secret-key does not match the verified Nexus master encryption key fingerprint"
+                ),
+            ));
+        }
+        Ok(pinned)
+    }
+
+    /// List Bastion-owned immutable pinned Nexus key Secrets (`ferrum-nexus-key-*`) in the target
+    /// namespace. Fails closed if `kubectl get secret` fails.
+    pub fn list_owned_nexus_pinned_secrets(&self, tc: &TargetCtx) -> Result<Vec<String>> {
+        let spec = tc.kubectl(&[
+            "get",
+            "secret",
+            "-l",
+            &tc.owner_selector,
+            "-o",
+            "jsonpath={range .items[*]}{.metadata.name}{\"\\n\"}{end}",
+        ]);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(BastionError::failure(
+                "BST-6010",
+                format!(
+                    "could not list Bastion-owned pinned Nexus key Secrets: {}",
+                    self.redactor.redact(out.stderr.trim())
+                ),
+            ));
+        }
+        let mut names: Vec<String> = out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|n| n.starts_with(NEXUS_PINNED_SECRET_PREFIX))
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     /// Return `(EsoKeyRef, ever_synced)` for an owned `ExternalSecret/ferrum-nexus-credentials` in
@@ -5714,7 +5896,7 @@ impl<'a> Executor<'a> {
         ns: &str,
         expected_fp: Option<&str>,
         retry_stale_invalid: bool,
-    ) -> Result<String> {
+    ) -> Result<(String, SecretValue)> {
         const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(60);
         const MAX_POLL_STEP: Duration = Duration::from_secs(2);
         const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5799,13 +5981,13 @@ impl<'a> Executor<'a> {
             let after_owner_elapsed = elapsed_now(simulated_elapsed);
             if is_eso && after_owner_elapsed < budget {
                 let key_timeout = MAX_PROBE_TIMEOUT.min(budget.saturating_sub(after_owner_elapsed));
-                match self.read_k8s_nexus_secret_key_fp_bounded(
+                match self.read_k8s_nexus_secret_key_value_and_fp_bounded(
                     tc,
                     ns,
                     "ferrum-nexus-credentials",
                     key_timeout,
                 ) {
-                    Ok(Some(actual_fp)) => {
+                    Ok(Some((secret_val, actual_fp))) => {
                         if elapsed_now(simulated_elapsed) > budget {
                             return Err(deadline_err(last_invalid_err));
                         }
@@ -5823,7 +6005,7 @@ impl<'a> Executor<'a> {
                                 "restore the original NEXUS_SECRET_KEY value in the remote secret store (matching the surviving Nexus database) and re-run deploy",
                             ));
                         }
-                        return Ok(actual_fp);
+                        return Ok((actual_fp, secret_val));
                     }
                     Ok(None) => {}
                     Err(e) if e.code == "BST-6112" && retry_stale_invalid => {
@@ -5903,10 +6085,16 @@ impl<'a> Executor<'a> {
                 ),
             )
         })?;
-        Ok(v.get("existingSecret")
+        Ok(v.get("secretKeySecret")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                v.get("existingSecret")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .map(str::to_string))
     }
 
@@ -5991,24 +6179,42 @@ impl<'a> Executor<'a> {
         } else {
             None
         };
-        if !bound
-            && let Some(live_sec) = live_dep_secret.as_deref()
-            && (live_sec != "ferrum-nexus-credentials"
-                || (live_creds_exists && !live_creds_is_eso)
-                || (!live_creds_exists
-                    && !matches!(
-                        (&live_eso_info, &desired_eso_ref),
-                        (Some((live_ref, true)), Some(desired)) if live_ref == desired
-                    )))
-        {
-            bound = true;
-        }
         let cm_meta = if !bound {
             self.target_binding_eso_metadata(tc)?
         } else {
             TargetBindingEsoMeta::default()
         };
         let (cm_eso_fp, cm_eso_ref) = (cm_meta.fingerprint, cm_meta.eso_ref);
+        if !bound && let Some(live_sec) = live_dep_secret.as_deref() {
+            let live_dep_is_pinned_eso = if live_sec.starts_with(NEXUS_PINNED_SECRET_PREFIX)
+                && (cm_eso_fp
+                    .as_deref()
+                    .and_then(nexus_pinned_key_secret_name)
+                    .as_deref()
+                    == Some(live_sec)
+                    || prev_k8s
+                        .as_ref()
+                        .and_then(|p| p.external_nexus_key_fingerprint.as_deref())
+                        .and_then(nexus_pinned_key_secret_name)
+                        .as_deref()
+                        == Some(live_sec))
+            {
+                matches!(self.live_owner(tc, "secret", live_sec)?, LiveOwner::Ours)
+            } else {
+                false
+            };
+            if (live_sec != "ferrum-nexus-credentials" && !live_dep_is_pinned_eso)
+                || (live_creds_exists && !live_creds_is_eso)
+                || (!live_creds_exists
+                    && !live_dep_is_pinned_eso
+                    && !matches!(
+                        (&live_eso_info, &desired_eso_ref),
+                        (Some((live_ref, true)), Some(desired)) if live_ref == desired
+                    ))
+            {
+                bound = true;
+            }
+        }
         if !bound && (cm_eso_fp.is_some() || cm_eso_ref.is_some()) {
             let cm_matches = desired_eso_ref
                 .as_ref()

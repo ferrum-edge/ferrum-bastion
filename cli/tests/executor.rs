@@ -270,6 +270,8 @@ struct Cluster {
     secret_managed_keys: BTreeMap<String, String>,
     /// Stored metadata annotations for Kubernetes Secrets (`secret_name -> key -> value`).
     secret_annotations: BTreeMap<String, BTreeMap<String, String>>,
+    /// Names of Kubernetes Secrets created with `immutable: true`.
+    secret_immutable: std::collections::BTreeSet<String>,
     /// Stored `.data` map for Kubernetes ConfigMaps (keyed by ConfigMap name).
     cm_data: BTreeMap<String, Value>,
     /// Optional explicit `.metadata.uid` override for PVCs (`pvc_name -> uid`).
@@ -444,6 +446,9 @@ fn create_from_stdin(c: &Shared, spec: &CommandSpec) -> CommandOutput {
     }
     if kind == "secret" && v.get("data").is_some_and(Value::is_object) {
         c.secret_data.insert(name.clone(), v["data"].clone());
+        if v.get("immutable").and_then(Value::as_bool) == Some(true) {
+            c.secret_immutable.insert(name.clone());
+        }
         if let Some(anns) = v["metadata"]["annotations"].as_object() {
             let entry = c.secret_annotations.entry(name.clone()).or_default();
             for (k, val) in anns {
@@ -566,6 +571,28 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                     && labels.contains("\"bastion.ferrumedge.com/ownership\":\"managed\"")
                 {
                     names.push(format!("{kind}/{n}"));
+                }
+            }
+            return CommandOutput::ok(&names.join("\n"));
+        }
+        if kind == "secret" && name == "-l" {
+            let selector = after(&argv, "-l", 1);
+            let require_owned = selector.contains("bastion.ferrumedge.com/ownership=managed");
+            let req_ctx = after(&argv, "--context", 1).to_string();
+            let req_ns = after(&argv, "--namespace", 1).to_string();
+            let scope = (req_ctx, req_ns.clone());
+            let mut names: Vec<String> = Vec::new();
+            for ((k, n), labels) in &c.objects {
+                let in_scope = req_ns.is_empty()
+                    || c.object_namespaces
+                        .get(&(k.clone(), n.clone()))
+                        .is_none_or(|scopes| scopes.contains(&scope));
+                if k == "secret"
+                    && in_scope
+                    && (!require_owned
+                        || labels.contains("\"bastion.ferrumedge.com/ownership\":\"managed\""))
+                {
+                    names.push(n.clone());
                 }
             }
             return CommandOutput::ok(&names.join("\n"));
@@ -702,6 +729,12 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             };
             let keys = c.secret_managed_keys.get(name).cloned().unwrap_or_default();
             CommandOutput::ok(&format!("{data}\t{keys}"))
+        } else if kind == "secret" && argv.iter().any(|a| a == "jsonpath={.immutable}") {
+            CommandOutput::ok(if c.secret_immutable.contains(name) {
+                "true"
+            } else {
+                ""
+            })
         } else if kind == "secret" && argv.iter().any(|a| a == "jsonpath={.data}") {
             CommandOutput::ok(
                 &c.secret_data
@@ -1005,6 +1038,9 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             let scope = (ctx, ns.clone());
             if k == "secret" && v.get("data").is_some_and(Value::is_object) {
                 c.secret_data.insert(name.to_string(), v["data"].clone());
+                if v.get("immutable").and_then(Value::as_bool) == Some(true) {
+                    c.secret_immutable.insert(name.to_string());
+                }
                 if let Some(anns) = v["metadata"]["annotations"].as_object() {
                     let entry = c.secret_annotations.entry(name.to_string()).or_default();
                     for (ak, val) in anns {
@@ -1118,6 +1154,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 if fully_removed {
                     if base == "secret" {
                         c.secret_data.remove(name);
+                        c.secret_immutable.remove(name);
                     } else if base == "configmap" {
                         c.cm_data.remove(name);
                     } else if base == "externalsecret" {
@@ -16095,6 +16132,9 @@ fn pg_to_referenced_switch_records_storage_before_updating_nexus_db_secret() {
             let k = kind.to_ascii_lowercase();
             if k == "secret" && v.get("data").is_some_and(Value::is_object) {
                 c.secret_data.insert(name.to_string(), v["data"].clone());
+                if v.get("immutable").and_then(Value::as_bool) == Some(true) {
+                    c.secret_immutable.insert(name.to_string());
+                }
             } else if k == "configmap" && v.get("data").is_some_and(Value::is_object) {
                 c.cm_data.insert(name.to_string(), v["data"].clone());
             } else if k == "externalsecret" {
@@ -24646,6 +24686,19 @@ if [[ "$*" == *" get secret ferrum-nexus-credentials "* ]]; then
   fi
   exit 0
 fi
+if [[ "$*" == *" get secret ferrum-nexus-key-"* ]]; then
+  pin_name=$(printf '%s' "$*" | sed -n 's/.*get secret \(ferrum-nexus-key-[^ ]*\).*/\1/p')
+  if [ -f "{log}.pinned.$pin_name" ]; then
+    if [[ "$*" == *"{{.data.secret-key}}"* ]]; then
+      cat "{log}.pinned.$pin_name"
+    elif [[ "$*" == *"metadata.name"* ]]; then
+      printf '%s|shop/staging/managed|true' "$pin_name"
+    elif [[ "$*" == *"immutable"* ]]; then
+      printf 'shop/staging/managed|true'
+    fi
+  fi
+  exit 0
+fi
 if [[ "$*" == *" get deployment ferrum-nexus "* ]]; then
   if [ "${{STUB_LIVE_ADOPTED_DEP:-0}}" = "1" ]; then
     printf 'ferrum-nexus|portal-credentials'
@@ -24667,6 +24720,10 @@ if [[ "$*" == *" create -f -"* ]]; then
   if [[ "$body" == *'"kind":"Lease"'* ]]; then
     holder=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
     printf '1|shop/staging/managed|%s|2026-12-08T00:00:00Z' "$holder" > "{log}.lease"
+  elif [[ "$body" == *'"kind":"Secret"'* ]]; then
+    pin_name=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    pin_b64=$(printf '%s' "$body" | sed -n 's/.*"secret-key":"\([^"]*\)".*/\1/p')
+    [ -n "$pin_name" ] && printf '%s' "$pin_b64" > "{log}.pinned.$pin_name"
   fi
   exit 0
 fi
@@ -25140,6 +25197,19 @@ if [[ "$*" == *" get externalsecret.external-secrets.io ferrum-nexus-credentials
   fi
   exit 0
 fi
+if [[ "$*" == *" get secret ferrum-nexus-key-"* ]]; then
+  pin_name=$(printf '%s' "$*" | sed -n 's/.*get secret \(ferrum-nexus-key-[^ ]*\).*/\1/p')
+  if [ -f "{log}.pinned.$pin_name" ]; then
+    if [[ "$*" == *"{{.data.secret-key}}"* ]]; then
+      cat "{log}.pinned.$pin_name"
+    elif [[ "$*" == *"metadata.name"* ]]; then
+      printf '%s|shop/staging/managed|true' "$pin_name"
+    elif [[ "$*" == *"immutable"* ]]; then
+      printf 'shop/staging/managed|true'
+    fi
+  fi
+  exit 0
+fi
 if [[ "$*" == *" get deployment ferrum-nexus "* ]]; then
   if [ "${{STUB_LIVE_DEP:-0}}" = "1" ]; then
     printf 'ferrum-nexus|ferrum-nexus-credentials'
@@ -25167,6 +25237,10 @@ if [[ "$*" == *" create -f -"* ]]; then
   if [[ "$body" == *'"kind":"Lease"'* ]]; then
     holder=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
     printf '1|shop/staging/managed|%s|2026-12-08T00:00:00Z' "$holder" > "{log}.lease"
+  elif [[ "$body" == *'"kind":"Secret"'* ]]; then
+    pin_name=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    pin_b64=$(printf '%s' "$body" | sed -n 's/.*"secret-key":"\([^"]*\)".*/\1/p')
+    [ -n "$pin_name" ] && printf '%s' "$pin_b64" > "{log}.pinned.$pin_name"
   fi
   exit 0
 fi
@@ -25604,7 +25678,7 @@ if [[ "$*" == *" get lease "* ]]; then
   if [[ "$*" == *"acquireTime"* ]]; then
     echo "1|shop/staging/managed|${{HOLDER_OVERRIDE:-$(cat "$LOG.holder" 2>/dev/null || echo h)}}|2026-12-08T00:00:00Z"
   else
-    echo "1|$(cat "$LOG.holder" 2>/dev/null || echo h)"
+    echo "1|shop/staging/managed|$(cat "$LOG.holder" 2>/dev/null || echo h)"
   fi
   exit 0
 fi
@@ -25881,8 +25955,14 @@ LOG={log}
 echo "kubectl $*" >>"$LOG"
 if [[ "$*" == *" create -f -"* ]]; then
   body=$(cat)
-  h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
-  [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  if [[ "$body" == *'"kind":"Secret"'* ]]; then
+    pin_name=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    pin_b64=$(printf '%s' "$body" | sed -n 's/.*"secret-key":"\([^"]*\)".*/\1/p')
+    [ -n "$pin_name" ] && printf '%s' "$pin_b64" >"$LOG.pinned.$pin_name"
+  else
+    h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
+    [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  fi
   exit 0
 fi
 if [[ "$*" == *" create -f "* ]]; then
@@ -25892,7 +25972,7 @@ if [[ "$*" == *" get lease "* ]]; then
   if [[ "$*" == *"acquireTime"* ]]; then
     echo "1|shop/staging/managed|$(cat "$LOG.holder" 2>/dev/null || echo h)|2026-12-08T00:00:00Z"
   else
-    echo "1|$(cat "$LOG.holder" 2>/dev/null || echo h)"
+    echo "1|shop/staging/managed|$(cat "$LOG.holder" 2>/dev/null || echo h)"
   fi
   exit 0
 fi
@@ -25952,6 +26032,19 @@ if [[ "$*" == *" get secret ferrum-nexus-credentials "* ]]; then
       echo "{key_b_b64}"
     else
       echo "{key_a_b64}"
+    fi
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get secret ferrum-nexus-key-"* ]]; then
+  pin_name=$(printf '%s' "$*" | sed -n 's/.*get secret \(ferrum-nexus-key-[^ ]*\).*/\1/p')
+  if [ -f "$LOG.pinned.$pin_name" ]; then
+    if [[ "$*" == *"data.secret-key"* ]]; then
+      cat "$LOG.pinned.$pin_name"
+    elif [[ "$*" == *"metadata.name"* ]]; then
+      echo "$pin_name|shop/staging/managed|true"
+    elif [[ "$*" == *"immutable"* ]]; then
+      echo "shop/staging/managed|true"
     fi
   fi
   exit 0
@@ -26392,15 +26485,18 @@ fn round43_standalone_pg_pvc_guard_eso_refresh_zero_upgrade_recheck_expired_leas
     let deploy_eso = target_dir.join("deploy.sh");
     let es_yaml =
         std::fs::read_to_string(target_dir.join("manifests/external-secrets.yaml")).unwrap();
-    // Sol F3: `ferrum-nexus-credentials` uses refreshInterval: "0" while other ExternalSecrets keep "1h".
+    // Round-44 Opus F1 / Sol F2: `ferrum-nexus-credentials` keeps refreshInterval: 1h so
+    // `admin-jwt-secret`, `bootstrap-token`, and `smtp-password` continue rotating while
+    // `NEXUS_SECRET_KEY` is pinned via a Bastion-owned immutable `ferrum-nexus-key-<fp12>` Secret.
     let nexus_es_doc = es_yaml
         .split("\n---")
         .find(|d| d.contains("name: ferrum-nexus-credentials"))
         .unwrap_or_else(|| panic!("missing ferrum-nexus-credentials ExternalSecret:\n{es_yaml}"));
     assert!(
-        nexus_es_doc.contains("refreshInterval: '0'")
-            || nexus_es_doc.contains("refreshInterval: \"0\""),
-        "ferrum-nexus-credentials must set refreshInterval to 0:\n{nexus_es_doc}"
+        nexus_es_doc.contains("refreshInterval: 1h")
+            || nexus_es_doc.contains("refreshInterval: \"1h\"")
+            || nexus_es_doc.contains("refreshInterval: '1h'"),
+        "ferrum-nexus-credentials must keep refreshInterval: 1h:\n{nexus_es_doc}"
     );
     let eso_script = std::fs::read_to_string(&deploy_eso).unwrap();
     let eso_ref_json = eso_script
@@ -26425,14 +26521,26 @@ if [ "${{HANG_CREATE_LEASE:-0}}" = "1" ] && [[ "$*" == *" create -f -"* ]]; then
   sleep 60
 fi
 if [ "${{EXPIRED_LEASE:-0}}" = "1" ] && [[ "$*" == *" create -f -"* ]]; then
-  cat >/dev/null
+  body=$(cat)
+  if [[ "$body" == *'"kind":"Secret"'* ]]; then
+    pin_name=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    pin_b64=$(printf '%s' "$body" | sed -n 's/.*"secret-key":"\([^"]*\)".*/\1/p')
+    [ -n "$pin_name" ] && printf '%s' "$pin_b64" >"$LOG.pinned.$pin_name"
+    exit 0
+  fi
   echo 'Error from server (AlreadyExists): leases.coordination.k8s.io "bastion.shop.staging" already exists' >&2
   exit 1
 fi
 if [[ "$*" == *" create -f -"* ]]; then
   body=$(cat)
-  h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
-  [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  if [[ "$body" == *'"kind":"Secret"'* ]]; then
+    pin_name=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    pin_b64=$(printf '%s' "$body" | sed -n 's/.*"secret-key":"\([^"]*\)".*/\1/p')
+    [ -n "$pin_name" ] && printf '%s' "$pin_b64" >"$LOG.pinned.$pin_name"
+  else
+    h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
+    [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  fi
   exit 0
 fi
 if [[ "$*" == *" create -f "* ]]; then
@@ -26447,7 +26555,7 @@ if [[ "$*" == *" get lease "* ]]; then
     fi
     echo "18|shop/staging/managed|$(cat "$LOG.holder" 2>/dev/null || echo h)|2026-12-08T00:00:00Z"
   else
-    echo "18|$(cat "$LOG.holder" 2>/dev/null || echo h)"
+    echo "18|shop/staging/managed|$(cat "$LOG.holder" 2>/dev/null || echo h)"
   fi
   exit 0
 fi
@@ -26512,6 +26620,19 @@ if [[ "$*" == *" get secret ferrum-nexus-credentials "* ]]; then
       echo "{key_b_b64}"
     else
       echo "{key_a_b64}"
+    fi
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get secret ferrum-nexus-key-"* ]]; then
+  pin_name=$(printf '%s' "$*" | sed -n 's/.*get secret \(ferrum-nexus-key-[^ ]*\).*/\1/p')
+  if [ -f "$LOG.pinned.$pin_name" ]; then
+    if [[ "$*" == *"data.secret-key"* ]]; then
+      cat "$LOG.pinned.$pin_name"
+    elif [[ "$*" == *"metadata.name"* ]]; then
+      echo "$pin_name|shop/staging/managed|true"
+    elif [[ "$*" == *"immutable"* ]]; then
+      echo "shop/staging/managed|true"
     fi
   fi
   exit 0
@@ -26793,5 +26914,669 @@ fn round43_failed_execution_time_vm_preflight_preserves_diff_baseline() {
     assert!(
         unified.contains("private") && unified.contains("public"),
         "diff must show old public -> new private setting:\n{unified}"
+    );
+}
+
+/// Round-44 Opus F1 / Sol F1 / Sol F2:
+/// - `ExternalSecret/ferrum-nexus-credentials` keeps `refreshInterval: 1h` so `admin-jwt-secret`,
+///   `bootstrap-token`, and `smtp-password` keep rotating normally;
+/// - CLI ESO deploy stages the verified `NEXUS_SECRET_KEY` into a Bastion-owned `immutable: true`
+///   Secret `ferrum-nexus-key-<fp12>` and passes `--set secretKeySecret=ferrum-nexus-key-<fp12>`
+///   to `helm upgrade --install ferrum-nexus`;
+/// - mutable or foreign `ferrum-nexus-key-<fp12>` is refused;
+/// - data-keeping `destroy` preserves `ferrum-nexus-key-<fp12>`, while `destroy --delete-data`
+///   deletes it cleanly along with the namespace.
+#[test]
+fn round44_eso_pinned_immutable_key_refresh_1h_and_cli_cleanup() {
+    use base64::Engine as _;
+
+    let f = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          nexus:
+            engine: sqlite
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f, "    - name: staging\n", eso_override);
+    f.lock();
+
+    let key_a = "round44-cli-eso-pinned-key-32-chars!";
+    let key_a_b64 = base64::engine::general_purpose::STANDARD.encode(key_a);
+    let key_a_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(key_a.as_bytes())
+    );
+    let pinned_name = ferrum_bastion::exec::nexus_pinned_key_secret_name(&key_a_fp).unwrap();
+
+    let cluster = Shared::default();
+    {
+        let mut c = cluster.lock().unwrap();
+        c.eso_auto_sync.insert(
+            "ferrum-nexus-credentials".into(),
+            json!({
+                "secret-key": key_a_b64,
+                "admin-jwt-secret": base64::engine::general_purpose::STANDARD.encode("jwt-secret-32-chars-minimum-value"),
+                "bootstrap-token": base64::engine::general_purpose::STANDARD.encode("bootstrap-token-value-1234567890"),
+            }),
+        );
+        c.eso_auto_sync.insert(
+            "ferrum-edge-credentials".into(),
+            json!({
+                "admin-jwt-secret": base64::engine::general_purpose::STANDARD.encode("jwt-secret-32-chars-minimum-value"),
+            }),
+        );
+    }
+
+    // 1) Initial CLI ESO deploy succeeds, keeps refreshInterval=1h, stages immutable pinned Secret,
+    //    and passes `--set secretKeySecret=ferrum-nexus-key-<fp12>` to Helm.
+    let fk1 = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fk1, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let nexus_es = cluster
+        .lock()
+        .unwrap()
+        .externalsecret_specs
+        .get("ferrum-nexus-credentials")
+        .cloned()
+        .expect("ExternalSecret/ferrum-nexus-credentials applied");
+    assert_eq!(
+        nexus_es["spec"]["refreshInterval"].as_str(),
+        Some("1h"),
+        "ferrum-nexus-credentials must keep refreshInterval=1h: {nexus_es:#}"
+    );
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            c.objects
+                .contains_key(&("secret".into(), pinned_name.clone())),
+            "immutable pinned Secret {pinned_name} must be created"
+        );
+        assert!(
+            c.secret_immutable.contains(&pinned_name),
+            "pinned Secret {pinned_name} must have immutable=true"
+        );
+    }
+    let helm_nexus_call = fk1
+        .calls()
+        .into_iter()
+        .find(|c| {
+            c.program == "helm"
+                && c.argv().iter().any(|a| a == "upgrade")
+                && c.argv().iter().any(|a| a == "ferrum-nexus")
+        })
+        .expect("helm upgrade ferrum-nexus called");
+    assert!(
+        helm_nexus_call
+            .argv()
+            .windows(2)
+            .any(|w| w[0] == "--set" && w[1] == format!("secretKeySecret={pinned_name}")),
+        "helm upgrade ferrum-nexus must pass --set secretKeySecret={pinned_name}: {:?}",
+        helm_nexus_call.argv()
+    );
+
+    // 2) A mutable pinned Secret of the same name is refused (BST-6113).
+    {
+        cluster
+            .lock()
+            .unwrap()
+            .secret_immutable
+            .remove(&pinned_name);
+    }
+    let fk2 = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fk2, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0);
+    assert!(
+        doc.to_string().contains("BST-6113"),
+        "mutable pinned Secret must be refused: {doc:#}"
+    );
+    {
+        cluster
+            .lock()
+            .unwrap()
+            .secret_immutable
+            .insert(pinned_name.clone());
+    }
+
+    // 3) Data-keeping destroy preserves `ferrum-nexus-key-<fp12>`.
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .insert(("deployment".into(), "ferrum-nexus".into()), OWNED.into());
+        c.deployment_secret_refs
+            .insert("ferrum-nexus".into(), vec![pinned_name.clone()]);
+    }
+    let fk3 = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fk3,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), pinned_name.clone())),
+        "data-keeping destroy must preserve pinned Secret {pinned_name}: {doc:#}"
+    );
+
+    // 4) Redeploy against surviving data succeeds and recognizes the pinned Secret, then
+    //    `destroy --delete-data` removes `ferrum-nexus-key-<fp12>` and the namespace cleanly.
+    let fk4 = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fk4, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let fk5 = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fk5,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    {
+        let c = cluster.lock().unwrap();
+        assert!(
+            !c.objects
+                .contains_key(&("secret".into(), pinned_name.clone())),
+            "destroy --delete-data must delete pinned Secret {pinned_name}: {doc:#}"
+        );
+        assert!(
+            !c.objects
+                .contains_key(&("namespace".into(), "ferrum".into())),
+            "destroy --delete-data must remove the namespace cleanly: {doc:#}"
+        );
+    }
+}
+
+/// Round-44 Sol F1 / F3 / F5 / F6 (standalone `deploy.sh`):
+/// - Sol F1: standalone ESO `deploy.sh` stages `immutable: true` `ferrum-nexus-key-<fp12>` via
+///   an in-memory pipe and passes `--set secretKeySecret=ferrum-nexus-key-<fp12>` to Helm.
+/// - Sol F3: no temp file under `TMPDIR` ever holds plaintext or base64 of `NEXUS_SECRET_KEY`.
+/// - Sol F5: a non-124 expired-Lease `replace` transport error sets `LEASE_HELD=1` and runs
+///   bounded owner+holder-checked `_release_lease_api` (deleting ONLY when both owner and holder
+///   match).
+/// - Sol F6: a hung `kubectl` read inside `check_nexus_eso_secret_current` or non-ESO
+///   `check_nexus_key_current` aborts fast with `BST-5002` instead of renewing the Lease forever.
+#[test]
+fn round44_standalone_immutable_pin_zero_disk_secret_takeover_error_and_bounded_check() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+
+    let key_a = "round44-standalone-secret-key-32-chars!";
+    let key_a_b64 = base64::engine::general_purpose::STANDARD.encode(key_a);
+    let key_a_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(key_a.as_bytes())
+    );
+    let pinned_name = ferrum_bastion::exec::nexus_pinned_key_secret_name(&key_a_fp).unwrap();
+
+    let f_eso = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f_eso, "    - name: staging\n", eso_override);
+    f_eso.lock();
+
+    let out_eso = tempfile::tempdir().unwrap();
+    let (code, doc) = f_eso.json(
+        &FakeRunner::new(),
+        &[
+            "render",
+            "--env",
+            "staging",
+            "--out",
+            &out_eso.path().display().to_string(),
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let deploy_eso =
+        std::path::PathBuf::from(doc["targets"][0]["dir"].as_str().unwrap()).join("deploy.sh");
+    let eso_script = std::fs::read_to_string(&deploy_eso).unwrap();
+    let eso_ref_json = eso_script
+        .lines()
+        .find_map(|l| l.strip_prefix("NEXUS_ESO_REF="))
+        .unwrap()
+        .trim_matches('\'')
+        .to_string();
+
+    let bin = tempfile::tempdir().unwrap();
+    let log_file = bin.path().join("calls.log");
+    let spy_tmp = tempfile::tempdir().unwrap();
+    let kubectl_bin = bin.path().join("kubectl");
+    let helm_bin = bin.path().join("helm");
+    std::fs::write(
+        &kubectl_bin,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+LOG={log}
+echo "kubectl $*" >>"$LOG"
+if [ -n "${{SCAN_TMPDIR:-}}" ] && [ -d "$SCAN_TMPDIR" ]; then
+  if grep -rFq -- '{key_a}' "$SCAN_TMPDIR" 2>/dev/null || grep -rFq -- '{key_a_b64}' "$SCAN_TMPDIR" 2>/dev/null; then
+    echo "DISK_LEAK_DETECTED" >>"$LOG"
+  fi
+fi
+if [ "${{EXPIRED_TAKEOVER_ERR:-0}}" = "1" ] && [[ "$*" == *" create -f -"* ]]; then
+  cat >/dev/null
+  echo 'Error from server (AlreadyExists): leases.coordination.k8s.io "bastion.shop.staging" already exists' >&2
+  exit 1
+fi
+if [ "${{EXPIRED_TAKEOVER_ERR:-0}}" = "1" ] && [[ "$*" == *" replace -f -"* ]]; then
+  body=$(cat)
+  h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
+  [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  echo 'Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded)' >&2
+  exit 1
+fi
+if [[ "$*" == *" create -f -"* ]]; then
+  body=$(cat)
+  if [[ "$body" == *'"kind":"Secret"'* ]]; then
+    echo "PIN_BODY=$body" >>"$LOG"
+    pin_name=$(printf '%s' "$body" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+    pin_b64=$(printf '%s' "$body" | sed -n 's/.*"secret-key":"\([^"]*\)".*/\1/p')
+    [ -n "$pin_name" ] && printf '%s' "$pin_b64" >"$LOG.pinned.$pin_name"
+  else
+    h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
+    [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  fi
+  exit 0
+fi
+if [[ "$*" == *" create -f "* ]]; then
+  exit 0
+fi
+if [[ "$*" == *" get lease "* ]]; then
+  if [[ "$*" == *"leaseDurationSeconds"* ]]; then
+    echo "17|shop/staging/managed|dead-holder|2020-01-01T00:00:00.000000Z|60"
+  elif [[ "$*" == *"acquireTime"* ]]; then
+    echo "18|shop/staging/managed|$(cat "$LOG.holder" 2>/dev/null || echo h)|2026-12-08T00:00:00Z"
+  else
+    echo "18|${{RELEASE_OWNER_OVERRIDE:-shop/staging/managed}}|${{RELEASE_HOLDER_OVERRIDE:-$(cat "$LOG.holder" 2>/dev/null || echo h)}}"
+  fi
+  exit 0
+fi
+if [[ "$*" == *" replace -f -"* ]]; then
+  body=$(cat)
+  h=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
+  [ -n "$h" ] && printf '%s' "$h" >"$LOG.holder"
+  exit 0
+fi
+if [[ "$*" == *" delete --raw "* ]]; then
+  cat >/dev/null
+  echo "LEASE_DELETED" >>"$LOG"
+  exit 0
+fi
+if [[ "$*" == *" get externalsecret.external-secrets.io "* ]]; then
+  if [[ "$*" == *"secretStoreRef.kind"* ]]; then
+    echo "ClusterSecretStore"
+  elif [[ "$*" == *"secretStoreRef.name"* ]]; then
+    echo "vault"
+  elif [[ "$*" == *"remoteRef.key"* ]]; then
+    echo "staging/nexus-key"
+  elif [[ "$*" == *"remoteRef.property"* ]] || [[ "$*" == *"sourceRef.storeRef"* ]]; then
+    true
+  elif [[ "$*" == *"metadata.name"* ]]; then
+    echo "ferrum-nexus-credentials|shop/staging/managed"
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get configmap ferrum-bastion-target "* ]]; then
+  if [[ "$*" == *"data.target"* ]]; then
+    echo "ferrum-bastion-target|shop/staging/managed|eu-west"
+  elif [[ "$*" == *"metadata.resourceVersion"* ]]; then
+    echo "12"
+  elif [[ "$*" == *"data.nexusEsoFingerprint"* ]]; then
+    echo "{fp}"
+  elif [[ "$*" == *"data.nexusEsoRef"* ]]; then
+    printf '%s\n' '{eso_ref}'
+  elif [[ "$*" == *"data.nexusStorage"* ]]; then
+    echo "managed-postgres"
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get secret ferrum-nexus-key-"* ]]; then
+  pin_name=$(printf '%s' "$*" | sed -n 's/.*get secret \(ferrum-nexus-key-[^ ]*\).*/\1/p')
+  if [ -f "$LOG.pinned.$pin_name" ]; then
+    if [[ "$*" == *"data.secret-key"* ]]; then
+      cat "$LOG.pinned.$pin_name"
+    elif [[ "$*" == *"metadata.name"* ]]; then
+      echo "$pin_name|shop/staging/managed|true"
+    elif [[ "$*" == *"immutable"* ]]; then
+      echo "shop/staging/managed|true"
+    fi
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get secret ferrum-nexus-credentials "* ]]; then
+  if [ "${{HANG_POST_HELM_SECRET:-0}}" = "1" ] && [ -f "$LOG.nexus_helm_done" ] && [[ "$*" == *"data.secret-key"* ]]; then
+    sleep 60
+  fi
+  if [[ "$*" == *"ownerReferences"* ]] && [[ "$*" == *"nexus-key-source"* ]]; then
+    echo "ferrum-nexus-credentials|ferrum-nexus-credentials|"
+  elif [[ "$*" == *"ownerReferences"* ]] && [[ "$*" == *"metadata.name"* ]]; then
+    echo "ferrum-nexus-credentials|shop/staging/managed|ferrum-nexus-credentials|"
+  elif [[ "$*" == *"ownerReferences"* ]]; then
+    echo "ferrum-nexus-credentials"
+  elif [[ "$*" == *"data.secret-key"* ]]; then
+    echo "{key_a_b64}"
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get namespace "* ]]; then
+  if [[ "$*" == *"resourceVersion"* ]]; then
+    echo "1|shop/staging/managed"
+  elif [[ "$*" == *"metadata.name"* ]]; then
+    echo "ferrum|shop/staging/managed"
+  else
+    echo "shop/staging/managed"
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            log = log_file.display(),
+            fp = key_a_fp,
+            eso_ref = eso_ref_json,
+            key_a = key_a,
+            key_a_b64 = key_a_b64,
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &helm_bin,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+LOG={log}
+echo "helm $*" >>"$LOG"
+if [[ "$*" == *"upgrade --install"* ]] && [[ "$*" == *"ferrum-nexus"* ]]; then
+  touch "$LOG.nexus_helm_done"
+fi
+exit 0
+"#,
+            log = log_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&kubectl_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&helm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", bin.path().display());
+
+    // 1) Sol F1 + Sol F3: standalone ESO deploy pins immutable Secret and never writes secret/b64 to TMPDIR.
+    std::fs::write(&log_file, "").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&deploy_eso)
+        .env("PATH", &test_path)
+        .env("TMPDIR", spy_tmp.path())
+        .env("SCAN_TMPDIR", spy_tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "standalone ESO deploy must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log.contains("DISK_LEAK_DETECTED"),
+        "secret bytes or base64 leaked into TMPDIR:\n{log}"
+    );
+    assert!(
+        log.contains(r#""immutable":true"#) && log.contains(&format!(r#""name":"{pinned_name}""#)),
+        "standalone ESO deploy must create immutable pinned Secret {pinned_name}:\n{log}"
+    );
+    assert!(
+        log.contains(&format!("--set secretKeySecret={pinned_name}")),
+        "helm upgrade ferrum-nexus must pass --set secretKeySecret={pinned_name}:\n{log}"
+    );
+
+    // 2) Sol F5: non-124 expired-Lease replace transport error runs bounded owner+holder-checked cleanup.
+    let _ = std::fs::remove_file(format!("{}.holder", log_file.display()));
+    std::fs::write(&log_file, "").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&deploy_eso)
+        .env("PATH", &test_path)
+        .env("EXPIRED_TAKEOVER_ERR", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log.contains("LEASE_DELETED"),
+        "uncertain expired-Lease takeover transport error must release Lease when owner+holder match:\n{log}"
+    );
+
+    // Foreign owner labels during cleanup must NOT delete the Lease.
+    let _ = std::fs::remove_file(format!("{}.holder", log_file.display()));
+    std::fs::write(&log_file, "").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&deploy_eso)
+        .env("PATH", &test_path)
+        .env("EXPIRED_TAKEOVER_ERR", "1")
+        .env("RELEASE_OWNER_OVERRIDE", "other/prod/managed")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log.contains("LEASE_DELETED"),
+        "cleanup must NOT delete a Lease with foreign ownership labels:\n{log}"
+    );
+
+    // 3) Sol F6: hung post-Helm Secret read inside check_nexus_eso_secret_current aborts fast with BST-5002.
+    let _ = std::fs::remove_file(format!("{}.nexus_helm_done", log_file.display()));
+    let _ = std::fs::remove_file(format!("{}.pinned.{pinned_name}", log_file.display()));
+    std::fs::write(&log_file, "").unwrap();
+    let start = std::time::Instant::now();
+    let out = std::process::Command::new("bash")
+        .arg(&deploy_eso)
+        .env("PATH", &test_path)
+        .env("KUBECTL_TIMEOUT", "1s")
+        .env("HANG_POST_HELM_SECRET", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("BST-5002"),
+        "hung post-Helm check_nexus_eso_secret_current must fail fast with BST-5002: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "hung post-Helm Secret read must not renew Lease indefinitely, took {:?}",
+        start.elapsed()
+    );
+}
+
+/// Round-44 Sol F4: when upgrading from a legacy state directory (no `baseline/` dir) where a
+/// previously succeeded deployment (`run_id: Some("run-a")`) was followed by an incomplete attempt
+/// (`pending_run: Some("run-b")`) that overwrote `deployed/`, `diff` MUST report
+/// `baselineUnavailable: true` and `hasChanges: true` (never `"no changes"`), a subsequent
+/// rejected deploy MUST NOT snapshot the untrustworthy `deployed/` into `baseline/`, and a later
+/// succeeded deploy establishes `baseline/` cleanly.
+#[test]
+fn round44_legacy_pending_run_does_not_corrupt_diff_baseline() {
+    let vm = Fixture::new("vm-gateway");
+    let sec_file = vm.dir.join("sec.txt");
+    std::fs::write(&sec_file, "round44-vm-secret-32-characters-ok").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sec_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    edit_stack(
+        &vm,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        products:\n          foundry:\n            enabled: true\n        secrets:\n          foundryBffToken: {{file: {}}}\n          foundryTrustedProxy: {{file: {}}}\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n",
+            sec_file.display(),
+            sec_file.display(),
+            sec_file.display(),
+            sec_file.display(),
+            sec_file.display(),
+        ),
+    );
+    let stack_path = vm.stack();
+    let raw = std::fs::read_to_string(&stack_path).unwrap();
+    let updated = raw
+        .replace(
+            "hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n              - {name: gw-2, address: 10.20.0.12, user: ubuntu}",
+            "inventoryFile: external-inv.yml",
+        )
+        .split("    - name: production\n")
+        .next()
+        .unwrap()
+        .to_string();
+    std::fs::write(&stack_path, updated).unwrap();
+    vm.lock();
+
+    let full_inv = json!({
+        "ferrum_edge": {"hosts": ["gw-1"]},
+        "ferrum_foundry": {"hosts": ["gw-1"]},
+        "_meta": {"hostvars": {}}
+    })
+    .to_string();
+    let fk_ok = FakeRunner::new();
+    fk_ok.ok(&["ansible-inventory"], &full_inv);
+    fk_ok.on_fn(&["ansible-playbook"], |spec| {
+        let argv = spec.argv();
+        let pb = argv
+            .iter()
+            .find_map(|a| {
+                a.strip_prefix("playbooks/")
+                    .and_then(|s| s.strip_suffix(".yml"))
+            })
+            .unwrap_or("site");
+        let mut out = ansible_output(pb, &["gw-1"]);
+        if pb == "site" {
+            out = format!(
+                "msg: BASTION_PRODUCT_COMPLETE playbook=site product=ferrum_foundry host=gw-1\n{out}"
+            );
+        }
+        CommandOutput::ok(&out)
+    });
+    let (code, doc) = vm.json(&fk_ok, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // Edit config to B and fail at execution-time BST-3075 so deployed/ holds B and pending_run is set.
+    edit_stack(&vm, "backendAllowIps: public", "backendAllowIps: private");
+    vm.lock();
+    let fk_fail = FakeRunner::new();
+    let inv_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inv_calls_c = inv_calls.clone();
+    let full_inv_1 = full_inv.clone();
+    fk_fail.on_fn(&["ansible-inventory"], move |_| {
+        let n = inv_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            CommandOutput::ok(&full_inv_1)
+        } else {
+            CommandOutput::ok(
+                &json!({"ferrum_edge": {"hosts": ["gw-1"]}, "_meta": {"hostvars": {}}}).to_string(),
+            )
+        }
+    });
+    let (code, doc) = vm.json(&fk_fail, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0);
+    assert!(doc.to_string().contains("BST-3075"), "{doc:#}");
+
+    // Simulate legacy pre-baseline CLI upgrade by removing `baseline/` while leaving `deployed/`
+    // (holding unexecuted B) and the DeploymentRecord (holding run_id=A, pending_run=Some(B)).
+    let baseline_dir = vm.state().join("baseline");
+    if baseline_dir.exists() {
+        std::fs::remove_dir_all(&baseline_dir).unwrap();
+    }
+
+    // 1) `diff` must NOT falsely report "no changes" against untrustworthy `deployed/`.
+    let (code, doc) = vm.json(&FakeRunner::new(), &["diff", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        doc["hasChanges"], true,
+        "diff with legacy pending_run must report hasChanges=true: {doc:#}"
+    );
+    assert_eq!(
+        doc["targets"][0]["baselineUnavailable"], true,
+        "diff with legacy pending_run must report baselineUnavailable=true: {doc:#}"
+    );
+
+    // 2) Another rejected retry must NOT snapshot untrustworthy `deployed/` into `baseline/`.
+    let fk_fail2 = FakeRunner::new();
+    let inv_calls2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inv_calls2_c = inv_calls2.clone();
+    fk_fail2.on_fn(&["ansible-inventory"], move |_| {
+        let n = inv_calls2_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            CommandOutput::ok(&full_inv)
+        } else {
+            CommandOutput::ok(
+                &json!({"ferrum_edge": {"hosts": ["gw-1"]}, "_meta": {"hostvars": {}}}).to_string(),
+            )
+        }
+    });
+    let (code, doc) = vm.json(&fk_fail2, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0);
+    assert!(doc.to_string().contains("BST-3075"), "{doc:#}");
+    assert!(
+        !baseline_dir.join("shop/staging/edge").exists(),
+        "rejected retry must NOT copy untrustworthy legacy deployed/ into baseline/"
+    );
+
+    let (code, doc) = vm.json(&FakeRunner::new(), &["diff", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["hasChanges"], true, "{doc:#}");
+    assert_eq!(doc["targets"][0]["baselineUnavailable"], true, "{doc:#}");
+
+    // 3) A succeeding deploy establishes `baseline/` and clears `baselineUnavailable`.
+    let (code, doc) = vm.json(&fk_ok, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = vm.json(&FakeRunner::new(), &["diff", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["hasChanges"], false, "{doc:#}");
+    assert!(
+        doc["targets"][0].get("baselineUnavailable").is_none(),
+        "succeeded deploy must establish baseline: {doc:#}"
     );
 }

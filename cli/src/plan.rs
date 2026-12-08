@@ -157,6 +157,14 @@ impl TargetCtx {
     }
 
     pub fn helm_upgrade(&self, rel: &kubernetes::Release) -> CommandSpec {
+        self.helm_upgrade_with_sets(rel, &[])
+    }
+
+    pub fn helm_upgrade_with_sets(
+        &self,
+        rel: &kubernetes::Release,
+        sets: &[String],
+    ) -> CommandSpec {
         let l = self.layout.as_ref();
         let mut argv = vec![
             "upgrade".to_string(),
@@ -174,6 +182,12 @@ impl TargetCtx {
         argv.extend([
             "--values".to_string(),
             self.dir.join(&rel.values).display().to_string(),
+        ]);
+        for s in sets {
+            argv.push("--set".into());
+            argv.push(s.clone());
+        }
+        argv.extend([
             "--labels".into(),
             self.owner_selector.clone(),
             "--wait".into(),

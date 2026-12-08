@@ -65,14 +65,19 @@ check() {  # check <case> <expected> <actual> <text>
 shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 foreign_cid=""
+created_net_id=""
+created_stub_cids=()
 cleanup() {
   for n in it-a it-b it-g it-h it-j it-l1 it-l2; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
   if [ -n "$foreign_cid" ]; then
     docker rm -f "$foreign_cid" >/dev/null 2>&1 || true
   fi
-  docker rm -f bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
-    bastion-mig-it-kong9000 >/dev/null 2>&1 || true
-  docker network rm "$NET" >/dev/null 2>&1 || true
+  for cid in "${created_stub_cids[@]+"${created_stub_cids[@]}"}"; do
+    [ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true
+  done
+  if [ -n "$created_net_id" ]; then
+    docker network rm "$created_net_id" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -91,12 +96,12 @@ PYTHON_YAML="${PYTHON_YAML:-${PYTHON_JSONSCHEMA:-python3}}"
 "$PYTHON_YAML" -I -c 'import yaml' || { echo "run.sh: set PYTHON_YAML to a Python with PyYAML" >&2; exit 2; }
 
 # --- simulated backends at the addresses the NGINX example names -----------------------------------
-docker network create --driver bridge --subnet 10.0.0.0/24 --label com.ferrumedge.bastion.purpose=integration-test "$NET" >/dev/null
+created_net_id="$(docker network create --driver bridge --subnet 10.0.0.0/24 --label com.ferrumedge.bastion.purpose=integration-test "$NET")"
 stub() {  # stub <name> <ip-or-empty> <aliases (space separated) or empty> <port>
-  local args=(--network "$NET") a
+  local args=(--network "$NET") a cid
   [ -n "$2" ] && args+=(--ip "$2")
   for a in $3; do args+=(--network-alias "$a"); done
-  docker run -d --name "$1" "${args[@]}" --read-only --cap-drop ALL --security-opt no-new-privileges --user 65532:65532 \
+  cid="$(docker run -d --name "$1" "${args[@]}" --read-only --cap-drop ALL --security-opt no-new-privileges --user 65532:65532 \
     -e "NAME=$1" -e "PORT=$4" "$STUB_IMAGE" python -I -c '
 import http.server, json, os
 class H(http.server.BaseHTTPRequestHandler):
@@ -105,7 +110,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
-http.server.ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), H).serve_forever()' >/dev/null
+http.server.ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), H).serve_forever()')"
+  created_stub_cids+=("$cid")
 }
 stub bastion-mig-it-app1 10.0.0.11 "" 8080
 stub bastion-mig-it-app2 10.0.0.12 "" 8080
