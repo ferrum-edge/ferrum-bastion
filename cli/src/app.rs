@@ -224,12 +224,14 @@ impl Session<'_> {
 }
 
 /// True iff this state directory holds application deployment evidence matching `t`'s current
-/// destination (excluding pure `infra_only` records from `provision`, verifying matching
-/// application identity, and accepting a `pendingRun` record ONLY when its `RunRecord` succeeded
-/// on at least one mutating step past `check-ownership`).
+/// destination (excluding pure `infra_only` records from `provision` and preserving that exclusion
+/// across failed application attempts via `app_never_deployed`, verifying matching application
+/// identity, and accepting a pending/uncompleted application attempt ONLY when its `RunRecord`
+/// succeeded on an explicit application mutation step).
 fn has_prior_app_state(state: &StateDir, eff: &Effective, t: &Target, dir: &Path) -> Result<bool> {
     let current_app_id = application_identity(&render::identity(eff, t));
-    if current_app_id.as_object().is_none_or(|m| m.is_empty()) {
+    let allow_empty_app_id = t.kind == TargetType::Vm && !render::vm::blueprint_installed(t);
+    if !allow_empty_app_id && current_app_id.as_object().is_none_or(|m| m.is_empty()) {
         return Ok(false);
     }
     let prev = state::DeploymentRecord::load(state, eff.stack(), &eff.env.name, &t.name)?;
@@ -242,12 +244,16 @@ fn has_prior_app_state(state: &StateDir, eff: &Effective, t: &Target, dir: &Path
             if rec_app_id != current_app_id {
                 return Ok(false);
             }
-            if !never_deployed(r) {
+            if allow_empty_app_id && r.vm_hosts.is_empty() {
+                return Ok(false);
+            }
+            if !never_deployed(r) && !r.app_never_deployed {
                 return Ok(true);
             }
             // A genuine legacy first deployment that mutated the cluster/host before failing
-            // later (e.g. during verify) has at least one succeeded non-preflight step in its
-            // pending RunRecord; a failed preflight (`check-ownership` only) has none.
+            // later (e.g. during verify) has at least one succeeded application mutation step in
+            // its pending RunRecord; a failed preflight (`check-ownership`) or infrastructure
+            // provisioning step (`init`/`plan`/`apply`) never qualifies.
             let Some(run_id) = r.pending_run.as_deref() else {
                 return Ok(false);
             };
@@ -257,7 +263,7 @@ fn has_prior_app_state(state: &StateDir, eff: &Effective, t: &Target, dir: &Path
             Ok(run.steps.iter().any(|s| {
                 s.target == t.name
                     && s.status == state::StepStatus::Succeeded
-                    && s.action != "check-ownership"
+                    && is_app_mutation_step(&s.id, &s.action)
             }))
         }
         None => {
@@ -270,6 +276,26 @@ fn has_prior_app_state(state: &StateDir, eff: &Effective, t: &Target, dir: &Path
             }
         }
     }
+}
+
+/// Explicit allowlist of application mutation steps in a `RunRecord` (never read-only
+/// `check-ownership`/`verify-secrets`/`resolve-secrets` and never OpenTofu infrastructure steps).
+fn is_app_mutation_step(id: &str, action: &str) -> bool {
+    let suffix = id.rsplit_once('/').map_or(id, |(_, s)| s);
+    matches!(
+        (suffix, action),
+        ("namespace", "apply")
+            | ("lease", "lock")
+            | ("secrets", "create-secrets")
+            | ("manifests", "apply")
+            | ("config", "apply")
+            | (
+                "database" | "edge" | "edge-cp" | "edge-dp" | "foundry" | "nexus",
+                "deploy"
+            )
+            | ("compose", "up")
+            | ("deploy", "deploy")
+    )
 }
 
 /// Logs each command line, then delegates.
@@ -1054,6 +1080,7 @@ fn cmd_deploy(
         force_unlock: flags.force_unlock,
         allow_load_test: flags.allow_load_test,
         accept_vm_host_ids: flags.accept_vm_host_id.iter().cloned().collect(),
+        remapped_nexus_eso: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         log: s.log,
     };
     let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
@@ -1403,6 +1430,10 @@ fn record_attempts(
             .as_ref()
             .is_some_and(|r| r.compose_postgres_created);
         let compose_daemon_id = previous.as_ref().and_then(|r| r.compose_daemon_id.clone());
+        let prior_app_completed = previous.as_ref().is_some_and(|prev| {
+            !never_deployed(prev) && !prev.infra_only && !prev.app_never_deployed
+        });
+        let app_never_deployed = !prior_app_completed;
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
@@ -1413,6 +1444,7 @@ fn record_attempts(
                 nexus_storages,
                 compose_postgres_created,
                 infra_only,
+                app_never_deployed,
                 compose_daemon_id,
                 ..prev
             },
@@ -1425,6 +1457,7 @@ fn record_attempts(
                 r.nexus_storages = nexus_storages;
                 r.compose_postgres_created = compose_postgres_created;
                 r.infra_only = infra_only;
+                r.app_never_deployed = app_never_deployed;
                 r.compose_daemon_id = compose_daemon_id;
                 r
             }
@@ -1783,7 +1816,11 @@ fn record_deployments(
         } else {
             false
         };
+        let prior_app_completed = previous.as_ref().is_some_and(|prev| {
+            !never_deployed(prev) && !prev.infra_only && !prev.app_never_deployed
+        });
         record.infra_only = infra_only;
+        record.app_never_deployed = mode == Mode::Provision && !prior_app_completed;
         // A provision deploys no application: data a destroy kept is still only kept data.
         if mode == Mode::Provision {
             record.data_kept_by = previous.and_then(|r| r.data_kept_by);
@@ -2415,6 +2452,7 @@ fn executor<'a>(
         force_unlock: false,
         allow_load_test,
         accept_vm_host_ids: std::collections::BTreeSet::new(),
+        remapped_nexus_eso: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         log: s.log,
     }
 }
@@ -4641,6 +4679,12 @@ pub fn destroy_targets(
                                             json!(expected.iter().collect::<Vec<_>>()),
                                         );
                                     }
+                                    if tc.had_prior_state {
+                                        guard_map.insert(
+                                            "bastion_adopt_legacy_target".into(),
+                                            json!(true),
+                                        );
+                                    }
                                     let guard_val = Value::Object(guard_map.clone());
                                     let target_rendered_here =
                                         rendered_here.iter().any(|n| n == &t.name);
@@ -6033,6 +6077,24 @@ fn destroy_kubernetes_locked(
                     } else {
                         None
                     };
+                    if selected_is_eso
+                        && let Err(e) = ex.persist_target_binding_eso_metadata(
+                            tc,
+                            &l.namespace,
+                            &fp,
+                            eso_ref_to_save.as_ref(),
+                        )
+                    {
+                        a.act(
+                            name,
+                            format!(
+                                "persist ESO Nexus key fingerprint on configmap {}: nothing was removed",
+                                render::kubernetes::TARGET_BINDING_CM
+                            ),
+                            Err(e),
+                        );
+                        return false;
+                    }
                     if let Err(e) = backfill_k8s_external_nexus_binding(
                         ex,
                         run,
@@ -6329,23 +6391,31 @@ fn destroy_kubernetes_locked(
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
+    let keep_eso_ref_binding = nexus_uses_referenced_db && !nexus_needs_key_protection;
     let delete_target_binding = delete_data
         && pvc_delete_ok
         && !nexus_pvc_survives
         && !postgres_pvc_survives
         && !keep_nexus_creds
+        && !keep_eso_ref_binding
         && !keep_postgres_data
         && kept_pg_url_secrets.is_empty();
     if delete_target_binding {
         // Delete the namespace target-binding ConfigMap ONLY on full `--delete-data` teardown
-        // with no surviving PVCs or credentials (keep it on data-keeping destroys and
-        // surviving-data teardowns so another target cannot hijack the retained namespace).
+        // with no surviving PVCs, referenced external DB ESO provenance, or credentials (keep it
+        // on data-keeping destroys and surviving-data teardowns so another target cannot hijack
+        // the retained namespace and fresh CI runners retain `nexusEsoFingerprint`).
         objects.push((
             "configmap",
             render::kubernetes::TARGET_BINDING_CM.to_string(),
         ));
     } else if delete_data && (nexus_pvc_survives || postgres_pvc_survives || !pvc_delete_ok) {
         a.keep(
+            name,
+            format!("configmap {}", render::kubernetes::TARGET_BINDING_CM),
+        );
+    } else if delete_data && keep_eso_ref_binding {
+        a.keep_namespace_only(
             name,
             format!("configmap {}", render::kubernetes::TARGET_BINDING_CM),
         );

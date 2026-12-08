@@ -19,17 +19,23 @@
   register: ferrum_host_record_existing
   when: ferrum_host_record_stat.stat.exists
 
-- name: Refuse a host owned by another stack or environment
+- name: Refuse a host owned by another stack, environment, or target
   ansible.builtin.assert:
     that:
       - ferrum_host_record.ownership | default('') == 'managed'
       - ferrum_host_record.stack | default('') == bastion_stack
       - ferrum_host_record.environment | default('') == bastion_environment
+      - >-
+        (ferrum_host_target | length == 0)
+        or (ferrum_host_record.target | default('') == ferrum_host_target)
+        or ((ferrum_host_record.target | default('') | length == 0) and (ferrum_host_adopt_legacy_target | bool))
     fail_msg: >-
       {{ ferrum_host_config_dir }}/bastion.json on {{ inventory_hostname }} records
       {{ ferrum_host_record.stack | default('?') }}/{{ ferrum_host_record.environment | default('?') }}
-      ({{ ferrum_host_record.ownership | default('?') }}), not {{ bastion_stack }}/{{ bastion_environment }} (managed).
-      Refusing to take the host over; if this stack should own it, re-run once with -e bastion_adopt_host=true.
+      target={{ ferrum_host_record.target | default('(untargeted)', true) }}
+      ({{ ferrum_host_record.ownership | default('?') }}), not
+      {{ bastion_stack }}/{{ bastion_environment }} target={{ ferrum_host_target | default('(any)', true) }} (managed).
+      Refusing to take the host over; if this stack/target should own it, re-run once with -e bastion_adopt_host=true.
     quiet: true
   vars:
     ferrum_host_record: "{{ ferrum_host_record_existing.content | b64decode | from_json }}"

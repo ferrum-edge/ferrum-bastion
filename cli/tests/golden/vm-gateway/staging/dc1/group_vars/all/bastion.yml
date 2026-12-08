@@ -4,6 +4,7 @@ bastion_environment: staging
 bastion_environment_protected: false
 bastion_lock_digest: <LOCK_DIGEST>
 bastion_stack: edge-gw
+bastion_target: dc1
 ferrum_edge_binary_sha256:
   aarch64: cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28
   x86_64: 42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6

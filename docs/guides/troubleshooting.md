@@ -672,23 +672,38 @@ proven. Grant `get` on `kube-system` to the deploying identity so distinct clust
 
 To prevent two independent checkouts or state directories from overwriting or destroying each
 other's workloads in the same Kubernetes namespace, Bastion (and the rendered standalone `deploy.sh`
-script) persists a Bastion-labelled ConfigMap `ferrum-bastion-target` (`data.target: <target-name>`)
-in the target namespace under the deployment Lease, and keeps it across data-keeping destroys until
-a full `--delete-data` teardown removes all data and credentials. Both the CLI (`deploy`, `apply`,
-`destroy`) and rendered standalone `deploy.sh`/`uninstall.sh` refuse before any mutation if
+script) coordinates on the stack environment's deployment Lease (`bastion.<stack>.<env>`) and
+persists a Bastion-labelled ConfigMap `ferrum-bastion-target` (`data.target: <target-name>`, plus
+non-secret `nexusEsoFingerprint` / `nexusEsoRef` for ESO-backed Nexus deployments) in the target
+namespace, keeping it across data-keeping destroys until a full `--delete-data` teardown removes
+all data, referenced-DB provenance, and credentials. Both the CLI (`deploy`, `apply`, `destroy`)
+and rendered standalone `deploy.sh`/`uninstall.sh` refuse before any mutation if
 `ferrum-bastion-target` carries another target name, lacks Bastion ownership labels (BST-5304), or
-is absent while owned resources already exist without prior local state for that target.
+is absent while owned resources already exist without prior local application state for that target.
 
 Recovery:
-- **Moving from an older pre-binding `deploy.sh` or GitOps apply to CI / CLI:** inspect the
-  namespace to confirm it belongs to this target, then create `ConfigMap/ferrum-bastion-target`
-  carrying this stack environment's ownership labels (`bastion.ferrumedge.com/stack`,
+- **Moving from an older pre-binding Bastion CLI or standalone `deploy.sh` Helm install to CI / CLI:**
+  this recovery applies only when the namespace already holds Bastion-labelled Helm releases
+  installed by an earlier `ferrum-bastion` build or standalone `deploy.sh`. Inspect the namespace
+  to confirm it belongs to this target, then create `ConfigMap/ferrum-bastion-target` carrying this
+  stack environment's ownership labels (`bastion.ferrumedge.com/stack`,
   `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership=managed`) and
   `data.target=<target>` (or re-run the rendered `deploy.sh` once with
   `BASTION_ADOPT_TARGET_BINDING=1`).
-- **Intentional target rename:** confirm no other target still uses the namespace, then update
-  `ConfigMap/<ns>/ferrum-bastion-target` `data.target` to the new target name before running
-  `deploy` or `destroy`.
+- **Moving from Argo CD / GitOps to the CLI:** creating `ferrum-bastion-target` alone does **not**
+  adopt Argo-managed workloads, because Argo CD renders Helm charts with `helm template` and leaves
+  no Helm release records (so `helm upgrade --install` conflicts with existing Deployments and
+  Services). Either continue managing workloads through GitOps, or perform a deliberate cutover:
+  detach or delete the `ApplicationSet` (with `preserveResourcesOnDeletion: true` keeping live
+  resources intact), protect persistent PVCs and Secrets, delete the non-Helm workload objects, and
+  install with `ferrum-bastion deploy`.
+- **Intentional target rename:** updating `ConfigMap/<ns>/ferrum-bastion-target` alone leaves the
+  old target's local deployment record (`<state>/deployments/<stack>/<env>/<old>.json`) in place,
+  which still triggers `BST-5210` on same-namespace sibling checks. Either destroy the old target
+  first and redeploy under the new name, or (for an intentional in-place rename with preserved
+  workloads) verify no other target uses the namespace and migrate **both**
+  `ConfigMap/<ns>/ferrum-bastion-target` (`data.target`) and the local state files
+  (`<state>/deployments/<stack>/<env>/<old>.json` and `<state>/deployed/<stack>/<env>/<old>`).
 - **Two distinct targets:** give each target its own namespace, or destroy the existing target first
   with `--delete-data`.
 

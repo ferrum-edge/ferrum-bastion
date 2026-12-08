@@ -484,6 +484,12 @@ pub struct DeploymentRecord {
     /// managed infrastructure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub infra_only: bool,
+    /// True while this record came only from infrastructure `provision` with no completed
+    /// application deployment (`deploy` / `apply`). Preserved across failed application attempts
+    /// so a refused `deploy` retry cannot promote provision-only state into prior application
+    /// ownership (BST-5210 / BST-5307).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_never_deployed: bool,
     /// Docker daemon ID (`docker info --format '{{.ID}}'`) that created a Compose target's
     /// project, used to verify legacy untargeted Compose objects belong to the same Docker daemon
     /// even if `DOCKER_HOST` or the active Docker context changes (BST-5307).
@@ -774,6 +780,7 @@ impl DeploymentRecord {
             data_kept_by: None,
             pending_run: None,
             infra_only: false,
+            app_never_deployed: false,
             compose_daemon_id: None,
         }
     }

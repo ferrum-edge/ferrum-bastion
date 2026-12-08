@@ -3,12 +3,16 @@
 # Everything below is a role default documented here.
 
 # Ownership record (/etc/ferrum/bastion.json, render contract section 7).
+ferrum_host_target: "{{ bastion_target | default('') }}"
 ferrum_host_lock_digest: "{{ bastion_lock_digest | default('') }}"
 ferrum_host_config_dir: /etc/ferrum
-# A host whose record names another stack or environment (or is not `managed`) is refused before
-# anything changes. -e bastion_adopt_host=true takes it over for this run (the record is rewritten,
-# and from then on only this stack's remove.yml acts on it). Meant for one deliberate run, not group_vars.
+# A host whose record names another stack, environment, or target (or is not `managed`) is refused
+# before anything changes. -e bastion_adopt_host=true takes it over for this run (the record is
+# rewritten, and from then on only this stack's remove.yml acts on it). Meant for one deliberate
+# run, not group_vars. -e bastion_adopt_legacy_target=true allows migrating a pre-target-binding
+# record (same stack and environment, empty target) once prior ownership is verified.
 ferrum_host_adopt: "{{ bastion_adopt_host | default(false) | bool }}"
+ferrum_host_adopt_legacy_target: "{{ bastion_adopt_legacy_target | default(false) | bool }}"
 
 # A host WITHOUT an ownership record must not already hold a Ferrum install that Bastion did not
 # make: recording it as managed would let a later remove.yml (bastion_remove_data=true) delete its

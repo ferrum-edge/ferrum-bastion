@@ -164,6 +164,19 @@ fn standalone_k8s_deploy_script_strips_helm_overrides() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake_deploy_tool = r#"#!/bin/sh
 { printf 'call %s %s\n' "$(basename "$0")" "$*"; env | grep '^HELM_' || true; } >> "@LOG@"
+case "$(basename "$0") $*" in
+  *"create -f -"*)
+    body=$(cat)
+    case "$body" in
+      *"ferrum-bastion-target"*) printf '1' > "@LOG@.bound" ;;
+    esac
+    ;;
+  *"get configmap ferrum-bastion-target"*)
+    if [ -f "@LOG@.bound" ]; then
+      printf 'ferrum-bastion-target|shop/staging/managed|eu-west\n'
+    fi
+    ;;
+esac
 exit 0
 "#;
     for name in ["helm", "kubectl"] {

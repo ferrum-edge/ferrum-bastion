@@ -23,21 +23,58 @@ helm() { command helm --kube-context "$CONTEXT" "$@"; }
 apply() { kubectl apply --server-side --field-manager=ferrum-bastion --force-conflicts "$@"; }
 
 # Objects of the same name are never taken over (as `ferrum-bastion deploy` refuses them,
-# BST-5210 and BST-5302 to BST-5306): each must be absent or carry this stack environment's
-# ownership labels, and ConfigMap ferrum-bastion-target binds the namespace to this target.
-# Absent objects are created (`kubectl create`, never replacing one), checked again, and only
-# then updated with apply; every release is checked again right before its upgrade.
+# BST-5002, BST-5210, and BST-5302 to BST-5308): this script coordinates on the stack
+# environment's deployment Lease, binds the namespace via ConfigMap ferrum-bastion-target, and
+# verifies ownership before every mutation.
 OWNER=shop/production/managed
 TARGET_NAME=eu-west
 TARGET_BINDING_CM=ferrum-bastion-target
+LEASE_NAME=bastion.shop.production
+LEASE_HOLDER="standalone-${TARGET_NAME}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+LEASE_HELD=0
 RELEASE_LABELS=bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop
 LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
 refuse() { echo "$*" >&2; exit 1; }
-# check_target_binding [adopt_check]: refuse a namespace bound to another target (BST-5210)
-# or a foreign ferrum-bastion-target ConfigMap (BST-5304). With adopt_check, also refuse an
-# unbound legacy namespace holding owned releases or PVCs unless BASTION_ADOPT_TARGET_BINDING=1.
+acquire_lease() {
+  local now err got labels holder renew
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  if err=$(kubectl create -f - 2>&1 >/dev/null <<BASTION_LEASE_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":600,"acquireTime":"$now","renewTime":"$now"}}
+BASTION_LEASE_EOF
+  ); then
+    LEASE_HELD=1
+    return 0
+  fi
+  if grep -qv 'AlreadyExists' <<<"$err"; then
+    refuse "$err"
+  fi
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}")
+  IFS='|' read -r _ labels holder renew <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/production (BST-5308): nothing was changed"
+  fi
+  refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish, or run ferrum-bastion deploy --force-unlock if it crashed"
+}
+release_lease() {
+  [ "$LEASE_HELD" = "1" ] || return 0
+  LEASE_HELD=0
+  local got rv holder path
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
+  [ -n "$got" ] || return 0
+  IFS='|' read -r rv holder <<<"$got"
+  [ "$holder" = "$LEASE_HOLDER" ] || return 0
+  path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
+  kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
+{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
+BASTION_REL_EOF
+}
+trap release_lease EXIT
+# check_target_binding [adopt|present]: refuse a namespace bound to another target (BST-5210)
+# or a foreign ferrum-bastion-target ConfigMap (BST-5304). With adopt, fail closed on an unbound
+# legacy namespace holding any owned release, ConfigMap, Secret, or PVC unless
+# BASTION_ADOPT_TARGET_BINDING=1. With present, require the binding ConfigMap to exist.
 check_target_binding() {
-  local adopt_check=${1:-} got labels bound existing_rel existing_pvc
+  local mode=${1:-} got labels bound existing_rel existing_obj
   got=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.target}")
   if [ -n "$got" ]; then
     IFS='|' read -r _ labels bound <<<"$got"
@@ -49,10 +86,13 @@ check_target_binding() {
     fi
     return 0
   fi
-  if [ -n "$adopt_check" ] && [ "${BASTION_ADOPT_TARGET_BINDING:-0}" != "1" ]; then
+  if [ "$mode" = "present" ]; then
+    refuse "ConfigMap $NAMESPACE/$TARGET_BINDING_CM was not created or could not be read back (BST-5210)"
+  fi
+  if [ "$mode" = "adopt" ] && [ "${BASTION_ADOPT_TARGET_BINDING:-0}" != "1" ]; then
     existing_rel=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --selector "$RELEASE_LABELS" -q)
-    existing_pvc=$(kubectl -n "$NAMESPACE" get pvc -l "$RELEASE_LABELS" -o name 2>/dev/null || true)
-    if [ -n "$existing_rel" ] || [ -n "$existing_pvc" ]; then
+    existing_obj=$(kubectl -n "$NAMESPACE" get configmap,secret,pvc -l "$RELEASE_LABELS" -o name)
+    if [ -n "$existing_rel" ] || [ -n "$existing_obj" ]; then
       refuse "namespace $NAMESPACE holds legacy untargeted Bastion resources for shop/production without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1, or deploy to another namespace"
     fi
   fi
@@ -138,11 +178,13 @@ check_release ferrum-nexus '^(ferrum-nexus)$'
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-nexus-db ferrum-nexus-db
 
-# Establish target binding for this namespace (matching `ferrum-bastion deploy`, BST-5210).
+# Acquire the deployment Lease and establish target binding (matching `ferrum-bastion deploy`, BST-5002/5210).
+acquire_lease
+check_target_binding adopt
 create_absent_stdin <<'BASTION_TARGET_EOF'
 {"apiVersion":"v1","data":{"target":"eu-west"},"kind":"ConfigMap","metadata":{"labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"},"name":"ferrum-bastion-target","namespace":"ferrum"}}
 BASTION_TARGET_EOF
-check_target_binding
+check_target_binding present
 create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-nexus-db ferrum-nexus-db present

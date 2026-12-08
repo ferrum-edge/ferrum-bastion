@@ -295,6 +295,9 @@ struct Cluster {
     helm_history: BTreeMap<String, String>,
     /// Per-(kube context, namespace) `ConfigMap/ferrum-bastion-target` bindings: `(labels, target)`.
     target_bindings: BTreeMap<(String, String), (String, String)>,
+    /// Optional extra `.data` map stored on `ConfigMap/ferrum-bastion-target` (`nexusEsoFingerprint`,
+    /// `nexusEsoRef`, etc.) keyed by `(context, namespace)`.
+    target_binding_data: BTreeMap<(String, String), Value>,
     /// `(context, namespace)` scopes where `(kind, name)` was created/applied via kubectl; absent
     /// entries act as scope-agnostic (for tests that seed `objects` directly via `object()`).
     object_namespaces: BTreeMap<(String, String), std::collections::BTreeSet<(String, String)>>,
@@ -502,7 +505,8 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         if kind == "configmap" && name == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM {
             let ctx = after(&argv, "--context", 1).to_string();
             let ns = after(&argv, "--namespace", 1).to_string();
-            let Some((labels, target)) = c.target_bindings.get(&(ctx, ns)).cloned() else {
+            let Some((labels, target)) = c.target_bindings.get(&(ctx.clone(), ns.clone())).cloned()
+            else {
                 if argv.iter().any(|a| a == "--ignore-not-found") {
                     return CommandOutput::ok("");
                 }
@@ -513,6 +517,21 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             };
             if argv.iter().any(|a| a == "jsonpath={.data.target}") {
                 return CommandOutput::ok(&target);
+            }
+            if argv
+                .iter()
+                .any(|a| a == "jsonpath={.data.nexusEsoFingerprint}\t{.data.nexusEsoRef}")
+            {
+                let d = c.target_binding_data.get(&(ctx, ns));
+                let fp = d
+                    .and_then(|v| v.get("nexusEsoFingerprint"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let er = d
+                    .and_then(|v| v.get("nexusEsoRef"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                return CommandOutput::ok(&format!("{fp}\t{er}"));
             }
             return CommandOutput::ok(&format!("{name}\t{labels}"));
         }
@@ -947,8 +966,13 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 let ctx = after(&argv, "--context", 1).to_string();
                 let ns = after(&argv, "--namespace", 1).to_string();
                 let target = v["data"]["target"].as_str().unwrap_or("").to_string();
-                c.target_bindings
-                    .insert((ctx, ns), (v["metadata"]["labels"].to_string(), target));
+                c.target_bindings.insert(
+                    (ctx.clone(), ns.clone()),
+                    (v["metadata"]["labels"].to_string(), target),
+                );
+                if v.get("data").is_some_and(Value::is_object) {
+                    c.target_binding_data.insert((ctx, ns), v["data"].clone());
+                }
                 return CommandOutput::ok("applied");
             }
             let ctx = after(&argv, "--context", 1).to_string();
@@ -1030,7 +1054,8 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         for name in argv.iter().skip(i + 2).filter(|a| !a.starts_with('-')) {
             if kind == "namespace" {
                 let ctx = after(&argv, "--context", 1).to_string();
-                c.target_bindings.remove(&(ctx, name.to_string()));
+                c.target_bindings.remove(&(ctx.clone(), name.to_string()));
+                c.target_binding_data.remove(&(ctx, name.to_string()));
                 c.objects.clear();
                 c.object_namespaces.clear();
                 c.owners.clear();
@@ -1043,7 +1068,8 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             {
                 let ctx = after(&argv, "--context", 1).to_string();
                 let ns = after(&argv, "--namespace", 1).to_string();
-                c.target_bindings.remove(&(ctx, ns));
+                c.target_bindings.remove(&(ctx.clone(), ns.clone()));
+                c.target_binding_data.remove(&(ctx, ns));
             } else {
                 let base = kind.split('.').next().unwrap_or(&kind).to_string();
                 let req_ctx = after(&argv, "--context", 1).to_string();
@@ -5292,6 +5318,20 @@ case "${args[0]}" in
     if [ -f "$f" ]; then printf '%s' "$(cat "$f")"; fi
     ;;
   create)
+    if [ "${args[2]:-}" = "-" ]; then
+      body=$(cat)
+      if [[ "$body" == *'"kind":"ConfigMap"'* && "$body" == *'"ferrum-bastion-target"'* ]]; then
+        f="$FAKE_STATE/objects/configmap/ferrum-bastion-target"
+        if [ -f "$f" ]; then
+          echo 'Error from server (AlreadyExists): configmaps "ferrum-bastion-target" already exists' >&2
+          exit 1
+        fi
+        mkdir -p "$(dirname "$f")"
+        tgt=$(printf '%s' "$body" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+        printf 'ferrum-bastion-target|shop/staging/managed|%s' "${tgt:-eu-west}" >"$f"
+      fi
+      exit 0
+    fi
     list="$FAKE_STATE/on-create/$(basename "${args[2]}")"
     status=0
     if [ -f "$list" ]; then
@@ -21368,14 +21408,31 @@ fn round36_rendered_k8s_deploy_and_uninstall_scripts_enforce_target_binding() {
             r#"#!/usr/bin/env bash
 echo "kubectl $*" >> "{log}"
 if [[ "$*" == *" get configmap ferrum-bastion-target "* ]]; then
+  if [ -f "{log}.bound" ]; then
+    cat "{log}.bound"
+    exit 0
+  fi
   if [ "${{STUB_BINDING:-absent}}" != "absent" ]; then
     printf 'ferrum-bastion-target|%s|%s\n' "${{STUB_LABELS:-shop/staging/managed}}" "$STUB_BINDING"
   fi
   exit 0
 fi
+if [[ "$*" == *" get lease "* ]]; then
+  if [ "${{STUB_LEASE_HELD:-0}}" = "1" ]; then
+    printf '9|shop/staging/managed|other-run|2026-12-08T00:00:00Z\n'
+  fi
+  exit 0
+fi
 if [[ "$*" == *" create -f -"* ]]; then
-  cat >> "{log}"
-  echo "" >> "{log}"
+  body=$(cat)
+  printf '%s\n' "$body" >> "{log}"
+  if [[ "$body" == *'"kind":"Lease"'* ]] && [ "${{STUB_LEASE_HELD:-0}}" = "1" ]; then
+    echo 'Error from server (AlreadyExists): leases "bastion.shop.staging" already exists' >&2
+    exit 1
+  fi
+  if [[ "$body" == *'"ferrum-bastion-target"'* ]]; then
+    printf 'ferrum-bastion-target|shop/staging/managed|eu-west\n' > "{log}.bound"
+  fi
   exit 0
 fi
 exit 0
@@ -21454,7 +21511,34 @@ exit 0
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 3) Fresh namespace: deploy.sh creates `ferrum-bastion-target` with `data.target = eu-west`.
+    // 3) Held Lease: both deploy.sh and uninstall.sh refuse with BST-5002 before mutating helm.
+    for script in [&deploy_sh, &uninstall_sh] {
+        let _ = std::fs::remove_file(format!("{}.bound", log_file.display()));
+        std::fs::write(&log_file, "").unwrap();
+        let out = std::process::Command::new("bash")
+            .arg(script)
+            .env("PATH", &path_env)
+            .env("STUB_BINDING", "eu-west")
+            .env("STUB_LEASE_HELD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{} must refuse held Lease",
+            script.display()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("BST-5002"), "{stderr}");
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            !log.contains("helm upgrade") && !log.contains("helm uninstall"),
+            "{} mutated helm while Lease was held: {log}",
+            script.display()
+        );
+    }
+
+    // 4) Fresh namespace: deploy.sh acquires Lease and creates `ferrum-bastion-target` (`eu-west`).
+    let _ = std::fs::remove_file(format!("{}.bound", log_file.display()));
     std::fs::write(&log_file, "").unwrap();
     let out = std::process::Command::new("bash")
         .arg(&deploy_sh)
@@ -21717,5 +21801,460 @@ fn round36_eso_persists_fp_pre_helm_recovers_invalid_first_key_and_honors_rollou
     assert!(
         !find(&fk2.calls(), &["kubectl", "replace", "-f", "-"]).is_empty(),
         "extended ESO polling must renew the coordination Lease"
+    );
+}
+
+/// Round-37 Sol F1: Two successive refused `deploy` attempts after a succeeded `provision`
+/// (and a failed `apply` whose OpenTofu infrastructure steps succeeded before `preflight`) MUST
+/// remain blocked by `BST-5210` instead of promoting provision-only state into namespace ownership.
+#[test]
+fn round37_two_refused_deploys_after_provision_and_failed_apply_stay_blocked() {
+    let cluster = Shared::default();
+    {
+        let mut c = cluster.lock().unwrap();
+        c.objects
+            .insert(("namespace".into(), "ferrum".into()), OWNED.into());
+        c.objects
+            .insert(("pvc".into(), "data-ferrum-nexus-0".into()), OWNED.into());
+    }
+    let f_green = k8s_fixture();
+    edit_stack(
+        &f_green,
+        "        - name: eu-west\n",
+        "        - name: green\n",
+    );
+    edit_stack(
+        &f_green,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        products:\n          foundry:\n            enabled: false\n          nexus:\n            enabled: false\n",
+    );
+    f_green.lock();
+
+    // Seed a completed `infra_only` provision record (as produced by `ferrum-bastion provision`).
+    let st_green = ferrum_bastion::state::StateDir::new(f_green.state());
+    let mut infra_run = ferrum_bastion::state::RunRecord::new(
+        "20261208T000000Z-prov1",
+        "provision",
+        "shop",
+        "staging",
+        "sha256:0000",
+    );
+    infra_run.status = "succeeded".into();
+    infra_run.targets = vec!["green".into()];
+    let mut infra_rec = ferrum_bastion::state::DeploymentRecord::new(
+        &infra_run,
+        "green",
+        json!({"infrastructure": {"provider": "aws", "blueprint": "aws-rds-postgres"}}),
+    );
+    infra_rec.infra_only = true;
+    infra_rec.app_never_deployed = true;
+    infra_rec.save(&st_green).unwrap();
+
+    // First deploy MUST fail BST-5210, AND second deploy retry MUST ALSO fail BST-5210!
+    for attempt in 1..=2 {
+        let (code, doc) = f_green.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+        assert_eq!(
+            code, 5,
+            "deploy attempt #{attempt} after provision must fail BST-5210: {doc:#}"
+        );
+        assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    }
+
+    // Also verify a pending `apply` run whose OpenTofu infrastructure steps (`init`/`plan`/`apply`)
+    // succeeded before `green/preflight` failed MUST NOT qualify as prior application state.
+    let mut apply_run = ferrum_bastion::state::RunRecord::new(
+        "20261208T000100Z-apply1",
+        "apply",
+        "shop",
+        "staging",
+        "sha256:0000",
+    );
+    apply_run.status = "failed".into();
+    apply_run.targets = vec!["green".into()];
+    apply_run.steps = vec![
+        ferrum_bastion::state::StepRecord {
+            id: "green/infra-init".into(),
+            target: "green".into(),
+            action: "init".into(),
+            status: ferrum_bastion::state::StepStatus::Succeeded,
+            attempts: 1,
+            started_at: Some("2026-12-08T00:01:00Z".into()),
+            finished_at: Some("2026-12-08T00:01:01Z".into()),
+            message: Some("tofu init ok".into()),
+            code: None,
+            exit: None,
+            identity: None,
+        },
+        ferrum_bastion::state::StepRecord {
+            id: "green/infra-apply".into(),
+            target: "green".into(),
+            action: "apply".into(),
+            status: ferrum_bastion::state::StepStatus::Succeeded,
+            attempts: 1,
+            started_at: Some("2026-12-08T00:01:01Z".into()),
+            finished_at: Some("2026-12-08T00:01:02Z".into()),
+            message: Some("tofu apply ok".into()),
+            code: None,
+            exit: None,
+            identity: None,
+        },
+        ferrum_bastion::state::StepRecord {
+            id: "green/preflight".into(),
+            target: "green".into(),
+            action: "check-ownership".into(),
+            status: ferrum_bastion::state::StepStatus::Failed,
+            attempts: 1,
+            started_at: Some("2026-12-08T00:01:02Z".into()),
+            finished_at: Some("2026-12-08T00:01:03Z".into()),
+            message: Some("BST-5210".into()),
+            code: Some("BST-5210".into()),
+            exit: None,
+            identity: None,
+        },
+    ];
+    apply_run.save(&st_green).unwrap();
+    let mut rec =
+        ferrum_bastion::state::DeploymentRecord::load(&st_green, "shop", "staging", "green")
+            .unwrap()
+            .unwrap();
+    rec.pending_run = Some("20261208T000100Z-apply1".into());
+    rec.app_never_deployed = true;
+    rec.save(&st_green).unwrap();
+
+    let (code, doc) = f_green.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 5,
+        "failed apply with succeeded infra steps must NOT authorize adopting legacy namespace: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+}
+
+/// Round-37 Sol F2 & F4:
+/// - Concurrent create collision on `ConfigMap/ferrum-bastion-target` where another target won
+///   with matching stack/env labels is caught by the post-create re-read (`BST-5210`).
+/// - Cluster-side `nexusEsoFingerprint` on `ConfigMap/ferrum-bastion-target` lets a FRESH CI
+///   runner (empty state dir) detect silent remote-store drift (key A -> key B) before `helm
+///   upgrade`, and refuses upgrading an established legacy ESO release lacking `nexusEsoFingerprint`.
+#[test]
+fn round37_cli_concurrent_target_binding_collision_and_fresh_ci_eso_drift_guard() {
+    // Part 1 (Sol F2): Concurrent create collision on `ferrum-bastion-target`.
+    let f_race = k8s_fixture();
+    let c_race = Shared::default();
+    let fk_race = k8s_fake_on(&c_race);
+    let c_race_cl = c_race.clone();
+    fk_race.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
+        let v = stdin_json(spec);
+        if v["kind"] == "ConfigMap"
+            && v["metadata"]["name"] == ferrum_bastion::render::kubernetes::TARGET_BINDING_CM
+        {
+            // Simulate a concurrent standalone writer creating `ferrum-bastion-target` for `blue`
+            // with the same stack/env labels right before our `kubectl create` lands!
+            c_race_cl.lock().unwrap().target_bindings.insert(
+                ("staging-eu-west".into(), "ferrum".into()),
+                (OWNED.into(), "blue".into()),
+            );
+            return CommandOutput::failed(
+                1,
+                "Error from server (AlreadyExists): configmaps \"ferrum-bastion-target\" already exists",
+            );
+        }
+        create_from_stdin(&c_race_cl, spec)
+    });
+    let (code, doc) = f_race.json(&fk_race, &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 5,
+        "concurrent create collision winning for target blue must fail BST-5210: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+    assert!(
+        find(&fk_race.calls(), &["helm", "upgrade"]).is_empty(),
+        "no helm upgrade may run after target-binding collision"
+    );
+
+    // Part 2 (Sol F4): Runner 1 deploys ESO Nexus with key A (persisting `nexusEsoFingerprint`
+    // onto `ConfigMap/ferrum-bastion-target`). Provider rotates remote secret to key B. Fresh CI
+    // Runner 2 (empty state dir!) attempts deploy -> MUST fail BST-6113 BEFORE `helm upgrade`!
+    let f_eso = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-db}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-db}
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f_eso, "    - name: staging\n", eso_override);
+    f_eso.lock();
+
+    let c_eso = Shared::default();
+    object(&c_eso, "secret", "existing-admin-tls", "{}");
+    let key_a_b64 =
+        base64::engine::general_purpose::STANDARD.encode("round37-fresh-ci-key-A-32-chars-min!");
+    c_eso.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_a_b64}),
+    );
+    let (code, doc) = f_eso.json(&k8s_fake_on(&c_eso), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "Runner 1 ESO deploy must succeed: {doc:#}");
+
+    // Remote store silently mutates key A -> key B.
+    let key_b_b64 =
+        base64::engine::general_purpose::STANDARD.encode("round37-fresh-ci-key-B-drifted-32ch!");
+    c_eso.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_b_b64.clone()}),
+    );
+    c_eso.lock().unwrap().secret_data.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_b_b64}),
+    );
+    let fresh_state = tempfile::tempdir().unwrap();
+    let fk_fresh = k8s_fake_on(&c_eso);
+    let (code, stdout, stderr) = common::run_args(
+        &fk_fresh,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f_eso.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "fresh CI runner must refuse drifted ESO key B via ConfigMap/ferrum-bastion-target: {stdout}\n{stderr}"
+    );
+    assert!(stdout.contains("BST-6113"), "{stdout}");
+    assert!(
+        find(
+            &fk_fresh.calls(),
+            &["helm", "upgrade", "--install", "ferrum-nexus"]
+        )
+        .is_empty(),
+        "helm upgrade ferrum-nexus must not run on fresh CI runner after ESO drift"
+    );
+
+    // Also verify fresh CI runner refuses upgrading an established legacy ESO release when
+    // `nexusEsoFingerprint` is missing from `ConfigMap/ferrum-bastion-target`.
+    c_eso
+        .lock()
+        .unwrap()
+        .target_binding_data
+        .remove(&("staging-eu-west".into(), "ferrum".into()));
+    let fk_legacy = k8s_fake_on(&c_eso);
+    fk_legacy.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    let fresh_state2 = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = common::run_args(
+        &fk_legacy,
+        &[
+            "ferrum-bastion".into(),
+            "--stack".into(),
+            f_eso.stack().display().to_string(),
+            "--state-dir".into(),
+            fresh_state2.path().display().to_string(),
+            "--non-interactive".into(),
+            "deploy".into(),
+            "--env".into(),
+            "staging".into(),
+            "-o".into(),
+            "json".into(),
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "fresh CI runner must refuse established legacy ESO release lacking nexusEsoFingerprint: {stdout}\n{stderr}"
+    );
+    assert!(stdout.contains("BST-6113"), "{stdout}");
+}
+
+/// Round-37 Sol F7 & F3:
+/// - F7: On a permitted first-attempt ESO remap, a stale short key lingering in
+///   `ferrum-nexus-credentials` for the first 5 polls does not immediately fail `BST-6112`;
+///   Bastion deletes the stale Secret before applying the patched ExternalSecret and waits within
+///   the rollout budget until ESO reconciles the valid key.
+/// - F3: Rendered VM `group_vars/all/bastion.yml` records `bastion_target`, and `site.yml` passes
+///   `bastion_adopt_legacy_target: true` ONLY when the state directory has prior app state.
+#[test]
+fn round37_eso_remap_waits_past_stale_invalid_secret_and_vm_target_binding() {
+    // Part 1 (Sol F7): Stale invalid Secret lingers for first 5 polls after remap.
+    let f = k8s_fixture();
+    let eso_override = "    - name: staging
+      rollout:
+        healthTimeoutSeconds: 120
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-db}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-db}
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key-bad}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f, "    - name: staging\n", eso_override);
+    f.lock();
+
+    let c = Shared::default();
+    object(&c, "secret", "existing-admin-tls", "{}");
+    c.lock()
+        .unwrap()
+        .helm_history
+        .insert("ferrum-nexus".into(), "[]".into());
+    let short_b64 = base64::engine::general_purpose::STANDARD.encode("too-short");
+    c.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": short_b64.clone()}),
+    );
+    let (code, doc) = f.json(&k8s_fake_on(&c), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6112"), "{doc:#}");
+
+    // Operator corrects remoteKey. Simulate ESO leaving the stale short key visible for the first
+    // 5 polls before reconciling the valid key on poll 6.
+    edit_stack(&f, "staging/nexus-key-bad", "staging/nexus-key-good");
+    f.lock();
+    let fk = k8s_fake_on(&c);
+    let valid_b64 =
+        base64::engine::general_purpose::STANDARD.encode("round37-remapped-valid-key-32-chars!");
+    let key_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let key_reads_cl = key_reads.clone();
+    let short_cl = short_b64.clone();
+    fk.on_fn(
+        &[
+            "kubectl",
+            "get",
+            "secret",
+            "ferrum-nexus-credentials",
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.data.secret-key}",
+        ],
+        move |_spec| {
+            let n = key_reads_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Call 0 is inside `verify_external_secret_nexus_handoff` (sees stale short key),
+            // calls 1..=5 simulate stale key lingering in ESO wait, call 6+ returns valid key!
+            if n <= 5 {
+                CommandOutput::ok(&short_cl)
+            } else {
+                CommandOutput::ok(&valid_b64)
+            }
+        },
+    );
+    let (code, doc) = f.json(&fk, &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "permitted first-attempt ESO remap must wait past stale short key until ESO reconciles: {doc:#}"
+    );
+    assert!(
+        key_reads.load(std::sync::atomic::Ordering::SeqCst) >= 6,
+        "must have polled past stale invalid key"
+    );
+
+    // Part 2 (Sol F3): Rendered VM target writes `bastion_target` to `group_vars/all/bastion.yml`,
+    // and `site.yml` omits `bastion_adopt_legacy_target` on first deploy while setting it after
+    // prior app state exists.
+    let vm = Fixture::new("vm-gateway");
+    let edge_file = vm.dir.join("r37-edge.txt");
+    std::fs::write(&edge_file, "round37-vm-edge-secret-32-chars00\n").unwrap();
+    edit_stack(
+        &vm,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        secrets:\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n",
+            edge_file.display(),
+            edge_file.display(),
+            edge_file.display()
+        ),
+    );
+    vm.lock();
+    let fk_vm1 = vm_fake();
+    let (code, doc) = vm.json(&fk_vm1, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let gv = std::fs::read_to_string(
+        vm.state()
+            .join("deployed/edge-gw/staging/dc1/group_vars/all/bastion.yml"),
+    )
+    .unwrap();
+    assert!(
+        gv.contains("bastion_target: dc1"),
+        "rendered VM group_vars must include bastion_target: {gv}"
+    );
+    let vm1_calls = fk_vm1.calls();
+    let site1 = find(&vm1_calls, &["ansible-playbook", "playbooks/site.yml"]);
+    assert!(
+        !site1[0]
+            .argv()
+            .join(" ")
+            .contains("bastion_adopt_legacy_target"),
+        "first VM deploy without prior app state must not pass bastion_adopt_legacy_target"
+    );
+    let fk_vm2 = vm_fake();
+    let (code, doc) = vm.json(&fk_vm2, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let vm2_calls = fk_vm2.calls();
+    let site2 = find(&vm2_calls, &["ansible-playbook", "playbooks/site.yml"]);
+    assert!(
+        site2[0]
+            .argv()
+            .join(" ")
+            .contains("\"bastion_adopt_legacy_target\":true"),
+        "redeploy with prior app state must pass bastion_adopt_legacy_target: {:?}",
+        site2[0].argv()
     );
 }

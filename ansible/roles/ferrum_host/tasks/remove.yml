@@ -35,6 +35,7 @@
       managedBy: ferrum-bastion
       stack: "{{ bastion_stack }}"
       environment: "{{ bastion_environment }}"
+      target: "{{ ferrum_host_target }}"
   when:
     - not (bastion_remove_data | default(false) | bool)
     - item.stat is defined

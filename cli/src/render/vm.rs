@@ -317,6 +317,7 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
     let mut v = json!({
         "bastion_stack": eff.stack(),
         "bastion_environment": eff.env.name,
+        "bastion_target": t.name,
         "bastion_lock_digest": ctx.lock.digest(),
         "bastion_environment_protected": eff.protected(),
         "ferrum_edge_version": ctx.product_version("edge").unwrap_or_default(),

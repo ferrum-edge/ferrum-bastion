@@ -23,14 +23,51 @@ helm() { command helm --kube-context "$CONTEXT" "$@"; }
 OWNER=global-edge/production/managed
 TARGET_NAME=ap-south
 TARGET_BINDING_CM=ferrum-bastion-target
+LEASE_NAME=bastion.global-edge.production
+LEASE_HOLDER="standalone-${TARGET_NAME}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+LEASE_HELD=0
 RELEASE_LABELS=bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge
 LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
 refuse() { echo "error: $*" >&2; exit 1; }
+acquire_lease() {
+  local now err got labels holder renew
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  if err=$(kubectl create -f - 2>&1 >/dev/null <<BASTION_LEASE_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":600,"acquireTime":"$now","renewTime":"$now"}}
+BASTION_LEASE_EOF
+  ); then
+    LEASE_HELD=1
+    return 0
+  fi
+  if grep -qv 'AlreadyExists' <<<"$err"; then
+    refuse "$err"
+  fi
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}")
+  IFS='|' read -r _ labels holder renew <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for global-edge/production (BST-5308): nothing was removed"
+  fi
+  refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish"
+}
+release_lease() {
+  [ "$LEASE_HELD" = "1" ] || return 0
+  LEASE_HELD=0
+  local got rv holder path
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
+  [ -n "$got" ] || return 0
+  IFS='|' read -r rv holder <<<"$got"
+  [ "$holder" = "$LEASE_HOLDER" ] || return 0
+  path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
+  kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
+{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
+BASTION_REL_EOF
+}
+trap release_lease EXIT
 # check_target_binding: refuse to uninstall workloads in a namespace bound to another target
 # (BST-5210) or carrying a foreign ferrum-bastion-target ConfigMap (BST-5304). An unbound legacy
-# namespace with owned releases requires BASTION_ADOPT_TARGET_BINDING=1 after verifying ownership.
+# namespace with owned resources requires BASTION_ADOPT_TARGET_BINDING=1 after verifying ownership.
 check_target_binding() {
-  local got labels bound existing_rel
+  local got labels bound existing_rel existing_obj
   got=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.target}")
   if [ -n "$got" ]; then
     IFS='|' read -r _ labels bound <<<"$got"
@@ -44,8 +81,9 @@ check_target_binding() {
   fi
   if [ "${BASTION_ADOPT_TARGET_BINDING:-0}" != "1" ]; then
     existing_rel=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --selector "$RELEASE_LABELS" -q)
-    if [ -n "$existing_rel" ]; then
-      refuse "namespace $NAMESPACE holds legacy untargeted Bastion releases for global-edge/production without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1"
+    existing_obj=$(kubectl -n "$NAMESPACE" get configmap,secret,pvc -l "$RELEASE_LABELS" -o name)
+    if [ -n "$existing_rel" ] || [ -n "$existing_obj" ]; then
+      refuse "namespace $NAMESPACE holds legacy untargeted Bastion resources for global-edge/production without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1"
     fi
   fi
 }
@@ -65,6 +103,7 @@ check_release() {
 }
 
 # Before anything is removed.
+acquire_lease
 check_target_binding
 check_release ferrum-dp '^(ferrum-dp)$'
 check_release ferrum-cp '^(ferrum-cp)$'

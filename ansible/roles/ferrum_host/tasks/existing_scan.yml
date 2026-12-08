@@ -54,6 +54,10 @@
     - (item.content | b64decode | from_json).managedBy | default('') == 'ferrum-bastion'
     - (item.content | b64decode | from_json).stack | default('') == bastion_stack
     - (item.content | b64decode | from_json).environment | default('') == bastion_environment
+    - >-
+      (ferrum_host_target | length == 0)
+      or ((item.content | b64decode | from_json).target | default('') == ferrum_host_target)
+      or (((item.content | b64decode | from_json).target | default('') | length == 0) and (ferrum_host_adopt_legacy_target | bool))
 
 - name: Collect what belongs to an installation Bastion did not record
   ansible.builtin.set_fact:
