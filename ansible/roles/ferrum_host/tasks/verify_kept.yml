@@ -20,7 +20,7 @@
   ansible.builtin.set_fact:
     ferrum_host_remove_data_present: >-
       {{ ferrum_host_remove_data_stats.results | selectattr('stat.exists')
-         | map(attribute='item') | map('regex_replace', '/+$', '') | list }}
+         | map(attribute='item') | map('regex_replace', '/+', '/') | map('regex_replace', '(?<=.)/$', '') | list }}
 
 - name: Refuse data that this stack's removal did not keep
   ansible.builtin.assert:
@@ -47,6 +47,7 @@
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: "{{ (bastion_remove_data | default(false) | bool) and ferrum_host_remove_data_present | length > 0 }}"
     ferrum_host_removable_data_dirs: "{{ ferrum_host_remove_data_present }}"
+    ferrum_host_kept_marker_dirs: "{{ ferrum_host_remove_data_present }}"
 
 - name: Report a host with nothing to remove
   ansible.builtin.debug:

@@ -180,8 +180,12 @@ if [ "\${1:-}" = render ]; then
     [ "\$1" = "--out" ] && { out="\$2"; shift 2; continue; }
     shift
   done
-  mkdir -p "\$out/infrastructure/blueprints/aws-vm-fleet"
-  : >"\$out/infrastructure/blueprints/aws-vm-fleet/backend.tf"
+  if [ "\${STUB_SKIP_BACKEND_TF:-0}" != 1 ]; then
+    mkdir -p "\$out/infrastructure/blueprints/aws-vm-fleet"
+    : >"\$out/infrastructure/blueprints/aws-vm-fleet/backend.tf"
+  else
+    mkdir -p "\$out"
+  fi
 fi
 echo '{"status":"succeeded"}'
 exit 0
@@ -283,6 +287,100 @@ else
     fi
   else
     echo "FAIL: teardown failed to recover from orphaned provision child: $(cat "$out_err")" >&2
+    fail=1
+  fi
+fi
+
+# Round-52 Sol F2: detached launcher exits normally while run.sh + wrapper remain alive;
+# teardown must NOT treat an exited launcher as an orphaned worker.
+rm -f "$block_marker"
+: >"$td_log"
+bash -c '
+  PATH="'"$stub_bin"':$PATH" STUB_AWS_STATE=present STUB_BLOCK_MARKER="'"$block_marker"'" \
+    QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+    QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+    QUAL_WORK="'"$work_dir"'" QUAL_BASTION="'"$td_bastion"'" \
+    "'"$run"'" provision >"'"$tmpdir"'/prov-detached.out" 2>&1 </dev/null &
+'
+for _ in $(seq 1 80); do [ -f "$block_marker" ] && break; sleep 0.1; done
+if [ ! -f "$block_marker" ]; then
+  echo "FAIL: detached provision stub did not start" >&2
+  fail=1
+else
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=1 QUAL_MODE=qualify \
+     QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+     QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+     "$run" teardown >"$out_err" 2>&1; then
+    echo "FAIL: teardown must not interrupt a detached live provision whose launcher exited" >&2
+    fail=1
+  elif grep -q 'bastion-interrupted' "$td_log"; then
+    echo "FAIL: teardown signaled live provision after its launcher exited!" >&2
+    fail=1
+  else
+    echo "ok: teardown: does not signal live provision when only its launcher exited"
+  fi
+  # Also test late-orphaning grace period: stub ignores SIGINT (logs it) and exits on SIGTERM.
+  # Kill wrapper late in a 3s wait with QUAL_TEARDOWN_TERM_GRACE=5 -> must send SIGINT, NOT SIGTERM!
+  det_wrapper=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
+  det_caller=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("callerPid",""))' "$work_dir/.qual.lock")
+  kill -TERM "$det_wrapper" 2>/dev/null || true
+  for _ in $(seq 1 50); do kill -0 "$det_wrapper" 2>/dev/null || break; sleep 0.1; done
+  kill -9 "$det_caller" "$det_wrapper" 2>/dev/null || true
+fi
+
+# Late-orphaning escalation grace test: SIGTERM must be measured from first SIGINT, not teardown start.
+sig_log="$tmpdir/late-orphan-sigs.log"
+late_bastion="$tmpdir/late-bastion"
+cat >"$late_bastion" <<PY
+#!/usr/bin/env python3
+import signal, sys, time
+if len(sys.argv) > 1 and sys.argv[1] == "provision":
+    def on_int(_s, _f):
+        with open("$sig_log", "a") as fh:
+            fh.write("SIGINT\n")
+    def on_term(_s, _f):
+        with open("$sig_log", "a") as fh:
+            fh.write("SIGTERM\n")
+        sys.exit(143)
+    signal.signal(signal.SIGINT, on_int)
+    signal.signal(signal.SIGTERM, on_term)
+    open("$block_marker", "w").close()
+    while True:
+        time.sleep(0.1)
+print('{"status":"succeeded"}')
+PY
+chmod +x "$late_bastion"
+rm -f "$block_marker" "$sig_log"
+PATH="$stub_bin:$PATH" STUB_AWS_STATE=present \
+  QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+  QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+  QUAL_WORK="$work_dir" QUAL_BASTION="$late_bastion" \
+  "$run" provision >"$tmpdir/late-prov.out" 2>&1 &
+late_outer=$!
+for _ in $(seq 1 80); do [ -f "$block_marker" ] && break; sleep 0.1; done
+if [ ! -f "$block_marker" ]; then
+  echo "FAIL: late-orphan provision stub did not start" >&2
+  fail=1
+else
+  late_wrapper=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
+  late_pgid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pgid",""))' "$work_dir/.qual.lock")
+  # Start teardown with wait=3s and grace=5s; kill wrapper after 2s so first SIGINT lands at t=2s.
+  PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=3 QUAL_TEARDOWN_TERM_GRACE=5 \
+    QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+    QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+    "$run" teardown >"$out_err" 2>&1 &
+  td_pid=$!
+  sleep 1.8
+  kill -9 "$late_outer" "$late_wrapper" 2>/dev/null || true
+  wait "$late_outer" 2>/dev/null || true
+  wait "$td_pid" 2>/dev/null || true
+  got_sigs=$(tr '\n' ',' <"$sig_log" 2>/dev/null || true)
+  kill -9 -- "-$late_pgid" 2>/dev/null || true
+  sleep 0.2
+  if [ "$got_sigs" = "SIGINT," ]; then
+    echo "ok: teardown: measures SIGTERM escalation grace from first SIGINT, not teardown start"
+  else
+    echo "FAIL: late-orphaned worker expected only SIGINT before grace elapsed, got: '$got_sigs'" >&2
     fail=1
   fi
 fi
@@ -405,8 +503,56 @@ else
   fail=1
 fi
 
-# Round-51 Sol F3: backend-native credential precedence (GOOGLE_BACKEND_CREDENTIALS before ambient ADC,
-# and ARM_OIDC_TOKEN_FILE_PATH / AZURE_FEDERATED_TOKEN_FILE before az CLI).
+# Round-52 Opus F2 / Sol F5: tofu_clean must succeed with NO TF_* variables set, including under /bin/bash (Bash 3.2 on macOS).
+: >"$td_log"
+if env -u TF_WORKSPACE -u TF_DATA_DIR -u TF_CLI_ARGS \
+   PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   /bin/bash "$run" teardown >"$out_err" 2>&1; then
+  echo "ok: teardown: tofu_clean works with no TF_* overrides under /bin/bash"
+else
+  echo "FAIL: teardown under /bin/bash with no TF_* vars failed: $(cat "$out_err")" >&2
+  fail=1
+fi
+
+# Round-52 Sol F4: relative QUAL_WORK must resolve to an absolute path and never fall back to '.' when backend.tf is absent.
+rel_parent="$tmpdir/rel-caller"
+mkdir -p "$rel_parent"
+rel_parent_real=$(cd "$rel_parent" && pwd -P)
+: >"$rel_parent/backend.tf"
+cp -R "$work_dir" "$rel_parent/rel-work"
+: >"$rel_parent/rel-work/provision-complete.ok"
+: >"$td_log"
+if (cd "$rel_parent" && PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qualify QUAL_PROVIDER=aws \
+   QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="./rel-work" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1); then
+  if grep -q "tofu -chdir=$rel_parent_real/rel-work/state-check/infrastructure/blueprints/aws-vm-fleet init" "$td_log"; then
+    echo "ok: teardown: relative QUAL_WORK resolves to absolute path for render and tofu audit"
+  else
+    echo "FAIL: relative QUAL_WORK ran tofu in wrong directory: $(cat "$td_log")" >&2
+    fail=1
+  fi
+else
+  echo "FAIL: teardown with relative QUAL_WORK failed: $(cat "$out_err")" >&2
+  fail=1
+fi
+: >"$td_log"
+if (cd "$rel_parent" && PATH="$stub_bin:$PATH" STUB_AWS_STATE=present STUB_SKIP_BACKEND_TF=1 QUAL_MODE=qualify QUAL_PROVIDER=aws \
+   QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="./rel-work" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1); then
+  echo "FAIL: teardown must fail when rendered backend.tf is absent instead of auditing '.'" >&2
+  fail=1
+elif grep -q '^tofu ' "$td_log"; then
+  echo "FAIL: teardown invoked tofu when rendered backend.tf was absent: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: teardown: missing rendered backend.tf fails without auditing caller cwd"
+fi
+
+# Round-51/52 Sol F3: backend-native credential precedence:
+#   GCS: GOOGLE_OAUTH_ACCESS_TOKEN -> GOOGLE_BACKEND_CREDENTIALS -> GOOGLE_CREDENTIALS -> ADC -> gcloud
+#        (honoring GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT)
+#   Azure: ARM_OIDC_TOKEN -> ARM_OIDC_TOKEN_FILE_PATH -> AZURE_FEDERATED_TOKEN_FILE -> ARM_OIDC_TOKEN_FILE -> GitHub OIDC -> az
 gcp_prep="$tmpdir/gcp-prepare.json"
 cat >"$gcp_prep" <<'JSON'
 {
@@ -438,6 +584,42 @@ chmod +x "$stub_bin/gcloud"
 got_gcs=$(PATH="$stub_bin:$PATH" GOOGLE_BACKEND_CREDENTIALS="$gcp_cred_file" GOOGLE_APPLICATION_CREDENTIALS=/nonexistent/ambient.json \
   "$run" remote-state-exists "$gcp_prep" 2>"$out_err" || true)
 expect "remote-state-exists: GOOGLE_BACKEND_CREDENTIALS takes precedence over ambient ADC" "present" "$got_gcs"
+
+# Round-52 Sol F3: GOOGLE_OAUTH_ACCESS_TOKEN takes precedence over GOOGLE_BACKEND_CREDENTIALS (OpenTofu 1.13.11 order),
+# and GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT triggers IAM impersonation (or --impersonate-service-account on gcloud).
+: >"$gcloud_log"
+if PATH="$stub_bin:$PATH" HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1" \
+   GOOGLE_OAUTH_ACCESS_TOKEN="fresh-token" GOOGLE_BACKEND_CREDENTIALS="/nonexistent/stale.json" \
+   "$run" remote-state-exists "$gcp_prep" >"$out_err" 2>&1; then
+  echo "FAIL: token lookup with closed loopback proxy should not succeed" >&2
+  fail=1
+elif [ -s "$gcloud_log" ] || grep -q 'GOOGLE_BACKEND_CREDENTIALS' "$out_err" || ! grep -q 'GCS object lookup failed' "$out_err"; then
+  echo "FAIL: GOOGLE_OAUTH_ACCESS_TOKEN did not take precedence over GOOGLE_BACKEND_CREDENTIALS: $(cat "$out_err")" >&2
+  fail=1
+else
+  echo "ok: remote-state-exists: GOOGLE_OAUTH_ACCESS_TOKEN takes precedence over GOOGLE_BACKEND_CREDENTIALS"
+fi
+if PATH="$stub_bin:$PATH" HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1" \
+   GOOGLE_OAUTH_ACCESS_TOKEN="fresh-token" GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT="tf-state@proj.iam.gserviceaccount.com" \
+   "$run" remote-state-exists "$gcp_prep" >"$out_err" 2>&1; then
+  echo "FAIL: impersonated token lookup with closed loopback proxy should not succeed" >&2
+  fail=1
+elif ! grep -q 'IAM impersonation for tf-state@proj.iam.gserviceaccount.com failed' "$out_err"; then
+  echo "FAIL: GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT was not applied on token lookup: $(cat "$out_err")" >&2
+  fail=1
+else
+  echo "ok: remote-state-exists: applies GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT on token lookup"
+fi
+: >"$gcloud_log"
+got_gcs_imp=$(PATH="$stub_bin:$PATH" GOOGLE_BACKEND_CREDENTIALS="$gcp_cred_file" \
+  GOOGLE_BACKEND_IMPERSONATE_SERVICE_ACCOUNT="tf-state@proj.iam.gserviceaccount.com" \
+  "$run" remote-state-exists "$gcp_prep" 2>"$out_err" || true)
+if [ "$got_gcs_imp" = "present" ] && grep -q -- '--impersonate-service-account=tf-state@proj.iam.gserviceaccount.com' "$gcloud_log"; then
+  echo "ok: remote-state-exists: passes --impersonate-service-account to gcloud fallback"
+else
+  echo "FAIL: gcloud fallback did not pass --impersonate-service-account: got='$got_gcs_imp' log=$(cat "$gcloud_log") err=$(cat "$out_err")" >&2
+  fail=1
+fi
 
 az_prep="$tmpdir/az-prepare.json"
 cat >"$az_prep" <<'JSON'

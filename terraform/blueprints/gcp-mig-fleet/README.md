@@ -90,7 +90,9 @@ are missing.
   Edge binds the HTTPS port only with a certificate and key (upstream
   `docs/configuration.md:12-13`). Without them the plan fails; set `enable_https_listener = false`
   for an HTTP-only fleet.
-- Firewall rules target the fleet service account, not network tags:
+- Firewall rules target the fleet network tag `<name_prefix>-edge` (rather than
+  `target_service_accounts`, so reusing a shared `service_account_email` does not widen ingress
+  or apply the admin/SSH deny rule to unrelated VMs):
   - proxy TCP on the enabled listener ports from `proxy_ingress_cidrs` (required);
   - UDP 443 only with `enable_http3`;
   - Google health-check ranges to the health-checked port only (`http_port`, or `https_port`
@@ -98,7 +100,9 @@ are missing.
   - admin ports from `admin_ingress_cidrs`, and SSH from IAP (35.235.240.0/20) only with
     `enable_iap_ssh`.
   An explicit deny for admin ports and SSH (priority 1000) overrides brownfield rules such as
-  `default-allow-internal` (65534).
+  `default-allow-internal` (65534). Because any principal with `compute.instances.setTags` in the
+  project can attach `<name_prefix>-edge` to another VM, restrict `compute.instances.setTags` to
+  trusted automation and use a dedicated fleet service account when isolating workloads.
 - Edge listens on 80/443 directly. The passthrough load balancer does not translate ports, and
   HTTP/3 `Alt-Svc` advertises `FERRUM_PROXY_HTTPS_PORT`. A sysctl lowers
   `ip_unprivileged_port_start` to 80 host-wide.

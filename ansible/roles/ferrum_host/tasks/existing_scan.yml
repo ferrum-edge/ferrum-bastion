@@ -45,7 +45,7 @@
 
 - name: Note data directories this stack's own removal kept
   ansible.builtin.set_fact:
-    ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [item.item | regex_replace('/+$', '')] }}"
+    ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [item.item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '')] }}"
   loop: "{{ ferrum_host_kept_markers.results }}"
   loop_control:
     label: "{{ item.item }}"

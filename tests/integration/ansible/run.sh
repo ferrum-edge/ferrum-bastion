@@ -211,6 +211,7 @@ remove_check() { # remove_check <name> <refuse-record|refuse|runs|nothing> [ansi
   case "$expect" in
     refuse-record) [[ $rc -ne 0 ]] && grep -qE 'expected it/ansible target=[^ ]+ \(managed\)' "$log" ;;
     refuse-groups) [[ $rc -ne 0 ]] && grep -q 'omitted product role(s) would remain live' "$log" ;;
+    refuse-data-dir) [[ $rc -ne 0 ]] && grep -qE 'do not match the canonical dataDirs|has no dataDirs and path provenance failed' "$log" ;;
     refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing to remove anything' "$log" ;;
     runs) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=yes' "$log" ;;
     nothing) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=no' "$log" ;;
@@ -227,16 +228,34 @@ marker_in() { # marker_in <dir> <stack> <environment> [managedBy] [target]
   fi
 }
 record_file() { # record_file <stack> [target]: the ownership record site.yml writes
+  local dirs
+  dirs=$(printf '{"edge": "%s/var-lib-ferrum", "nexus": "%s/var-lib-ferrum-nexus"}' "$fx" "$fx")
   if [[ -n "${2:-}" ]]; then
-    printf '{"environment": "ansible", "ownership": "managed", "stack": "%s", "target": "%s"}\n' "$1" "$2" >"$fx/etc-ferrum/bastion.json"
+    printf '{"dataDirs": %s, "environment": "ansible", "ownership": "managed", "stack": "%s", "target": "%s"}\n' "$dirs" "$1" "$2" >"$fx/etc-ferrum/bastion.json"
   else
-    printf '{"environment": "ansible", "ownership": "managed", "stack": "%s"}\n' "$1" >"$fx/etc-ferrum/bastion.json"
+    printf '{"dataDirs": %s, "environment": "ansible", "ownership": "managed", "stack": "%s"}\n' "$dirs" "$1" >"$fx/etc-ferrum/bastion.json"
   fi
 }
 reset_fixture
 record_file it
 remove_check recorded runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-recorded.log" || die "a recorded host may not delete both data directories"
+# Changed inventory data paths must be refused before any mutation (both delete-data and keep-data).
+mkdir -p "$fx/shared-data"
+remove_check recorded-changed-edge-dir refuse-data-dir -e bastion_remove_data=true -e "ferrum_edge_state_dir=$fx/shared-data"
+remove_check recorded-changed-edge-dir-keep refuse-data-dir -e bastion_remove_data=false -e "ferrum_edge_state_dir=$fx/shared-data"
+remove_check recorded-changed-nexus-dir refuse-data-dir -e bastion_remove_data=true -e "ferrum_nexus_data_dir=$fx/shared-data"
+# Legacy bastion.json (no dataDirs): requires installed unit or verified marker provenance.
+printf '{"environment": "ansible", "ownership": "managed", "stack": "it"}\n' >"$fx/etc-ferrum/bastion.json"
+remove_check legacy-no-provenance refuse-data-dir -e bastion_remove_data=true
+mkdir -p "$fx/etc-systemd" "$fx/var-lib-ferrum-nexus"
+printf '[Service]\nWorkingDirectory=%s/var-lib-ferrum\n' "$fx" >"$fx/etc-systemd/ferrum-edge.service"
+printf '[Service]\nExecStart=/usr/bin/docker run --volume %s/var-lib-ferrum-nexus:/app/data img\n' "$fx" >"$fx/etc-systemd/ferrum-nexus.service"
+remove_check legacy-unit-provenance runs -e bastion_remove_data=true
+grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-legacy-unit-provenance.log" || die "legacy unit provenance did not authorize recorded dirs"
+remove_check legacy-unit-mismatch refuse-data-dir -e bastion_remove_data=true -e "ferrum_edge_state_dir=$fx/shared-data"
+rm -rf "$fx/etc-systemd" "$fx/shared-data" "$fx/var-lib-ferrum-nexus"
+record_file it
 remove_check recorded-legacy-other-host refuse-record -e bastion_remove_data=true -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["other-host"]}'
 remove_check recorded-legacy-same-host runs -e bastion_remove_data=true -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["localhost"]}'
 record_file it vm-a
@@ -279,7 +298,7 @@ rm -rf "$fx/usr-local-bin"
 remove_check kept-beside-a-unit refuse -e bastion_remove_data=true -e "$(unit ferrum-edge.service running enabled)"
 rm -rf "$fx/var-lib-ferrum"
 remove_check nothing-left nothing -e bastion_remove_data=true
-record "ferrum_host's removal check: a recorded host of this stack/target (another stack's or target's refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (19 scenarios on the controller)" \
+record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs (another stack's, target's, changed dataDirs, or legacy record without unit/marker provenance refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (25 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
@@ -452,6 +471,7 @@ in_target python3 -c '
 import json
 r = json.load(open("/etc/ferrum/bastion.json"))
 assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
+assert r.get("dataDirs") == {"edge": "/var/lib/ferrum"}, r
 ' || die "/etc/ferrum/bastion.json"
 [[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "unexpected route before the resources change"
 record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, env files 0640 root:ferrum)" \
@@ -557,11 +577,18 @@ play upgrade-1 0 upgrade.yml -e "ferrum_edge_config_src=$work/resources.valid.ya
 [[ "$play_changed" == "0" ]] || die "upgrade.yml at the same version changed=$play_changed"
 record "upgrade.yml (serial, health gate, same version)" "pass (changed=0)" "$play_seconds"
 
-# 7. Removal: refused without confirmation, then removes what Bastion installed (data kept).
+# 7. Removal: refused without confirmation or with changed dataDirs, then removes what Bastion installed (data kept).
 play remove-refuse fail remove.yml
 grep -q 'PLAY \[Remove Ferrum' "$work/remove-refuse.log" && die "remove.yml without confirmation went on to remove"
 in_target test -f /usr/local/bin/ferrum-edge || die "remove.yml without confirmation removed files"
 record "remove.yml without confirmation refuses" pass "$play_seconds"
+in_target sh -c 'mkdir -p /var/lib/unowned-shared && touch /var/lib/unowned-shared/keep.txt'
+play remove-changed-datadir fail remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true -e ferrum_edge_state_dir=/var/lib/unowned-shared
+grep -q 'PLAY \[Remove Ferrum' "$work/remove-changed-datadir.log" && die "remove.yml with changed ferrum_edge_state_dir went on to remove"
+in_target test -f /var/lib/unowned-shared/keep.txt || die "remove.yml deleted an unowned directory when ferrum_edge_state_dir changed"
+in_target test -f /usr/local/bin/ferrum-edge || die "remove.yml mutated host despite mismatched dataDirs"
+in_target rm -rf /var/lib/unowned-shared
+record "remove.yml refuses changed ferrum_edge_state_dir before any mutation (unowned directory untouched)" pass "$play_seconds"
 play remove-1 0 remove.yml -e bastion_remove_confirm=ansible
 for path in /usr/local/bin/ferrum-edge /etc/systemd/system/ferrum-edge.service /etc/ferrum \
   /etc/sysctl.d/90-ferrum-bastion.conf /etc/security/limits.d/90-ferrum-bastion.conf /var/cache/ferrum-bastion; do

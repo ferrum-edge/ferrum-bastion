@@ -14,7 +14,7 @@
 - name: Find the data directories this removal keeps
   ansible.builtin.stat:
     path: "{{ item }}"
-  loop: "{{ ferrum_host_data_dirs }}"
+  loop: "{{ ferrum_host_kept_marker_dirs | default([]) }}"
   register: ferrum_host_data_dir_stats
   when: not (bastion_remove_data | default(false) | bool)
 

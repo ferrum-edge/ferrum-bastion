@@ -76,12 +76,17 @@ backend.
   `gateway_endpoints` entry; a disabled one gets port `0`. The HTTPS listener needs frontend TLS
   settings (`FERRUM_FRONTEND_TLS_CERT_*`/`KEY_*` in `edge_env` or `edge_secrets`; not checked in
   dp mode), and `enable_http3` needs the HTTPS listener.
-- Firewall rules target the fleet **service account**:
+- Firewall rules target the fleet **network tag** `<name_prefix>-edge` (rather than
+  `target_service_accounts`, so reusing a shared `service_account_email` does not affect unrelated
+  VMs):
   - the enabled proxy ports from `proxy_ingress_cidrs` (required), and UDP only with `enable_http3`;
   - the health-check ranges to the health-checked port only (HTTP, or HTTPS when HTTP is off);
   - admin ports from explicit CIDRs (prefixes shorter than `/8` IPv4 or `/32` IPv6, including
     `/0`, rejected), and SSH only from IAP when enabled;
   - an explicit deny of admin ports and SSH (priority 1000), which beats `default-allow-*` rules.
+  Because any principal with `compute.instances.setTags` in the project can add `<name_prefix>-edge`
+  to another VM and bring it into these rules, restrict `compute.instances.setTags` (or isolate
+  projects/VPC firewall policies) accordingly.
 - Updates create a new instance template, and the MIG replaces instances proactively (surge
   equal to the zone count, zero unavailable).
 - The optional Cloud DNS record (`terraform/modules/gcp/dns`, in an **existing** managed zone) is

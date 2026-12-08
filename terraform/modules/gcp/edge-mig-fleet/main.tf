@@ -461,7 +461,8 @@ resource "google_compute_forwarding_rule" "udp" {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Firewall (targets the fleet service account, not network tags)
+# Firewall (targets the fleet network tag "${var.name_prefix}-edge" rather than
+# target_service_accounts so reusing a shared service account does not affect unrelated VMs)
 # ---------------------------------------------------------------------------------------------
 
 # Exists only with an enabled listener (a firewall rule needs an allow block, and a tcp allow

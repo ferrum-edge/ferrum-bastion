@@ -31,9 +31,13 @@ ferrum_host_adopt_legacy_target_hosts: "{{ bastion_adopt_legacy_target_hosts | d
 #   * a container named in ferrum_host_container_names (when docker is installed).
 # The defaults follow the product roles' own defaults and group_vars overrides (the product roles
 # are not loaded when this check runs, so their variables apply only when set in the inventory).
+ferrum_host_edge_data_dir: "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
+ferrum_host_nexus_data_dir: "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
 ferrum_host_data_dirs:
-  - "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
-  - "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
+  - "{{ ferrum_host_edge_data_dir }}"
+  - "{{ ferrum_host_nexus_data_dir }}"
+ferrum_host_edge_unit_path: /etc/systemd/system/ferrum-edge.service
+ferrum_host_nexus_unit_path: /etc/systemd/system/ferrum-nexus.service
 ferrum_host_product_config_dirs:
   - "{{ ferrum_edge_config_dir | default('/etc/ferrum') }}"
   - "{{ ferrum_foundry_config_dir | default('/etc/ferrum') }}"

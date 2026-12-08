@@ -1,11 +1,15 @@
 # Ownership check of playbooks/remove.yml (read-only). A host with an ownership record
-# (bastion.json) is removed only when the record names this stack and environment (verify.yml,
-# the same check as upgrade.yml), and every data directory may then go with
-# bastion_remove_data=true. A removal that kept data (bastion_remove_data=false) deleted the record
-# and marked each kept data directory with ferrum_host_kept_marker: on a host without a record,
-# verify_kept.yml lets removal go on only through those markers. Sets ferrum_host_remove_runs
-# (whether the removal plays act on the host) and ferrum_host_removable_data_dirs (the data
-# directories the product roles may delete).
+# (bastion.json) is removed only when the record names this stack, environment and target
+# (verify.yml), its recorded Ferrum groups are covered by the current inventory, and every product
+# data directory configured for removal matches the canonical path recorded during deployment
+# (bastion.json.dataDirs). For older records without dataDirs, path provenance is required from the
+# installed systemd unit (ferrum-edge.service / ferrum-nexus.service) or a verified kept-data
+# marker (.bastion-kept.json) before deleting or marking data. A removal that kept data
+# (bastion_remove_data=false) deleted the record and marked each kept data directory with
+# ferrum_host_kept_marker: on a host without a record, verify_kept.yml lets removal go on only
+# through those markers. Sets ferrum_host_remove_runs (whether the removal plays act on the host),
+# ferrum_host_removable_data_dirs (the verified data directories the product roles may delete), and
+# ferrum_host_kept_marker_dirs (the verified data directories remove.yml marks when keeping data).
 - name: Look for the ownership record
   ansible.builtin.stat:
     path: "{{ ferrum_host_config_dir }}/bastion.json"
@@ -14,6 +18,13 @@
 
 - name: Require the ownership record of this stack and environment
   ansible.builtin.include_tasks: verify.yml
+  when: ferrum_host_remove_record_stat.stat.exists
+
+- name: Parse the ownership record for group and data-directory checks
+  ansible.builtin.set_fact:
+    ferrum_host_remove_record: "{{ ferrum_host_record_raw.content | b64decode | from_json }}"
+    ferrum_host_remove_edge_dir: "{{ ferrum_host_edge_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
+    ferrum_host_remove_nexus_dir: "{{ ferrum_host_nexus_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
   when: ferrum_host_remove_record_stat.stat.exists
 
 - name: Require current inventory groups to cover every recorded Ferrum product
@@ -32,14 +43,179 @@
       is deleted; restore the host to its recorded Ferrum group(s) and re-run remove.yml.
     quiet: true
   vars:
-    ferrum_host_recorded_groups: "{{ (ferrum_host_record_raw.content | b64decode | from_json).groups | default([]) }}"
+    ferrum_host_recorded_groups: "{{ ferrum_host_remove_record.groups | default([]) }}"
   when: ferrum_host_remove_record_stat.stat.exists
 
-- name: Allow the removal of a host recorded for this stack and environment
+- name: Classify recorded data directories in bastion.json
+  ansible.builtin.set_fact:
+    ferrum_host_remove_has_data_dirs: >-
+      {{ ('dataDirs' in ferrum_host_remove_record) and (ferrum_host_remove_record.dataDirs is mapping) }}
+    ferrum_host_remove_recorded_data_dirs: >-
+      {%- set raw = ferrum_host_remove_record.dataDirs | default({}) -%}
+      {%- set out = {} -%}
+      {%- if raw is mapping -%}
+      {%- for k, v in raw.items() if v is string and (v | length > 0) -%}
+      {%- set _ = out.update({k: (v | regex_replace('/+', '/') | regex_replace('(?<=.)/$', ''))}) -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {{ out }}
+    ferrum_host_remove_has_edge_group: >-
+      {{ (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0 }}
+    ferrum_host_remove_has_nexus_group: "{{ 'ferrum_nexus' in ferrum_host_groups }}"
+  when: ferrum_host_remove_record_stat.stat.exists
+
+- name: Require removal data paths to match recorded bastion.json dataDirs
+  ansible.builtin.assert:
+    that:
+      - >-
+        (not (ferrum_host_remove_has_edge_group | bool) and ('edge' not in ferrum_host_remove_recorded_data_dirs))
+        or (('edge' in ferrum_host_remove_recorded_data_dirs)
+            and (ferrum_host_remove_edge_dir == ferrum_host_remove_recorded_data_dirs['edge']))
+      - >-
+        (not (ferrum_host_remove_has_nexus_group | bool) and ('nexus' not in ferrum_host_remove_recorded_data_dirs))
+        or (('nexus' in ferrum_host_remove_recorded_data_dirs)
+            and (ferrum_host_remove_nexus_dir == ferrum_host_remove_recorded_data_dirs['nexus']))
+    fail_msg: >-
+      Refusing removal on {{ inventory_hostname }}: configured data directory path(s)
+      (edge={{ ferrum_host_remove_edge_dir }}, nexus={{ ferrum_host_remove_nexus_dir }}) do not
+      match the canonical dataDirs recorded in {{ ferrum_host_config_dir }}/bastion.json
+      ({{ ferrum_host_remove_recorded_data_dirs }}). Restore the deployed data path(s) before
+      running remove.yml so an unowned directory is never deleted or marked.
+    quiet: true
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - ferrum_host_remove_has_data_dirs | bool
+
+- name: Allow removal using recorded dataDirs from bastion.json
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: true
-    ferrum_host_removable_data_dirs: "{{ ferrum_host_data_dirs | map('regex_replace', '/+$', '') | list }}"
-  when: ferrum_host_remove_record_stat.stat.exists
+    ferrum_host_removable_data_dirs: "{{ ferrum_host_remove_recorded_data_dirs.values() | unique | list }}"
+    ferrum_host_kept_marker_dirs: "{{ ferrum_host_remove_recorded_data_dirs.values() | unique | list }}"
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - ferrum_host_remove_has_data_dirs | bool
+
+# Legacy bastion.json (written before dataDirs was recorded): require path provenance from the
+# installed systemd unit or a verified kept-data marker before deleting or marking any directory.
+- name: Inspect installed systemd units for legacy data-directory provenance
+  ansible.builtin.include_tasks: legacy_data_provenance.yml
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - not (ferrum_host_remove_has_data_dirs | bool)
+
+- name: Stat candidate data directories on a legacy recorded host
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+    get_checksum: false
+  loop:
+    - { product: edge, path: "{{ ferrum_host_remove_edge_dir }}" }
+    - { product: nexus, path: "{{ ferrum_host_remove_nexus_dir }}" }
+  register: ferrum_host_legacy_dir_stats
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - not (ferrum_host_remove_has_data_dirs | bool)
+
+- name: Read kept-data markers on a legacy recorded host
+  ansible.builtin.slurp:
+    src: "{{ item.path }}/{{ ferrum_host_kept_marker }}"
+  loop:
+    - { product: edge, path: "{{ ferrum_host_remove_edge_dir }}" }
+    - { product: nexus, path: "{{ ferrum_host_remove_nexus_dir }}" }
+  register: ferrum_host_legacy_dir_markers
+  failed_when: false
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - not (ferrum_host_remove_has_data_dirs | bool)
+
+- name: Verify legacy data-directory provenance before removal
+  ansible.builtin.set_fact:
+    ferrum_host_legacy_proven_data_dirs: >-
+      {%- set proven = [] -%}
+      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
+      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
+      {%- set marker_ok = {} -%}
+      {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
+      {%- set m = r.content | b64decode | from_json -%}
+      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
+             and (m.stack | default('')) == bastion_stack
+             and (m.environment | default('')) == bastion_environment
+             and ((m.target | default('')) == ferrum_host_target
+                  or ((ferrum_host_target | length > 0)
+                      and ((m.target | default('')) | length == 0)
+                      and ((ferrum_host_adopt_legacy_target | bool)
+                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))) -%}
+      {%- set _ = marker_ok.update({r.item.product: true}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if edge_active and ((ferrum_host_legacy_edge_unit_dir | default('')) == ferrum_host_remove_edge_dir or marker_ok.get('edge', false)) -%}
+      {%- set _ = proven.append(ferrum_host_remove_edge_dir) -%}
+      {%- endif -%}
+      {%- if nexus_active and ((ferrum_host_legacy_nexus_unit_dir | default('')) == ferrum_host_remove_nexus_dir or marker_ok.get('nexus', false)) -%}
+      {%- set _ = proven.append(ferrum_host_remove_nexus_dir) -%}
+      {%- endif -%}
+      {{ proven | unique | list }}
+    ferrum_host_legacy_unproven_errors: >-
+      {%- set errs = [] -%}
+      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool) or ((ferrum_host_groups | length) == 0) -%}
+      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool) or ((ferrum_host_groups | length) == 0) -%}
+      {%- set dir_exists = {} -%}
+      {%- for s in (ferrum_host_legacy_dir_stats.results | default([])) -%}
+      {%- set _ = dir_exists.update({s.item.product: (s.stat.exists | default(false))}) -%}
+      {%- endfor -%}
+      {%- set marker_ok = {} -%}
+      {%- for r in (ferrum_host_legacy_dir_markers.results | default([])) if r.content is defined -%}
+      {%- set m = r.content | b64decode | from_json -%}
+      {%- if (m.managedBy | default('')) == 'ferrum-bastion'
+             and (m.stack | default('')) == bastion_stack
+             and (m.environment | default('')) == bastion_environment
+             and ((m.target | default('')) == ferrum_host_target
+                  or ((ferrum_host_target | length > 0)
+                      and ((m.target | default('')) | length == 0)
+                      and ((ferrum_host_adopt_legacy_target | bool)
+                           or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))) -%}
+      {%- set _ = marker_ok.update({r.item.product: true}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if edge_active -%}
+      {%- if (ferrum_host_legacy_edge_unit_dir | default('') | length) > 0 and ferrum_host_legacy_edge_unit_dir != ferrum_host_remove_edge_dir -%}
+      {%- set _ = errs.append('edge: installed unit uses ' ~ ferrum_host_legacy_edge_unit_dir ~ ', configured ' ~ ferrum_host_remove_edge_dir) -%}
+      {%- elif (ferrum_host_legacy_edge_unit_dir | default('') | length) == 0 and (not marker_ok.get('edge', false)) and dir_exists.get('edge', false) -%}
+      {%- set _ = errs.append('edge: ' ~ ferrum_host_remove_edge_dir ~ ' has no unit or kept-data provenance') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- if nexus_active -%}
+      {%- if (ferrum_host_legacy_nexus_unit_dir | default('') | length) > 0 and ferrum_host_legacy_nexus_unit_dir != ferrum_host_remove_nexus_dir -%}
+      {%- set _ = errs.append('nexus: installed unit uses ' ~ ferrum_host_legacy_nexus_unit_dir ~ ', configured ' ~ ferrum_host_remove_nexus_dir) -%}
+      {%- elif (ferrum_host_legacy_nexus_unit_dir | default('') | length) == 0 and (not marker_ok.get('nexus', false)) and dir_exists.get('nexus', false) -%}
+      {%- set _ = errs.append('nexus: ' ~ ferrum_host_remove_nexus_dir ~ ' has no unit or kept-data provenance') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {{ errs }}
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - not (ferrum_host_remove_has_data_dirs | bool)
+
+- name: Refuse legacy removal without verified data-directory provenance
+  ansible.builtin.assert:
+    that:
+      - (ferrum_host_legacy_unproven_errors | default([])) | length == 0
+    fail_msg: >-
+      Refusing removal on {{ inventory_hostname }}: legacy {{ ferrum_host_config_dir }}/bastion.json
+      has no dataDirs and path provenance failed ({{ ferrum_host_legacy_unproven_errors | join('; ') }}).
+      Restore the original data path(s) or re-run site.yml to record dataDirs before running remove.yml.
+    quiet: true
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - not (ferrum_host_remove_has_data_dirs | bool)
+
+- name: Allow legacy removal using proven data directories only
+  ansible.builtin.set_fact:
+    ferrum_host_remove_runs: true
+    ferrum_host_removable_data_dirs: "{{ ferrum_host_legacy_proven_data_dirs | default([]) }}"
+    ferrum_host_kept_marker_dirs: "{{ ferrum_host_legacy_proven_data_dirs | default([]) }}"
+  when:
+    - ferrum_host_remove_record_stat.stat.exists
+    - not (ferrum_host_remove_has_data_dirs | bool)
 
 - name: Check a host without an ownership record
   ansible.builtin.include_tasks: verify_kept.yml

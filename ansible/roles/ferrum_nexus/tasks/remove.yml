@@ -123,4 +123,4 @@
     state: absent
   when:
     - bastion_remove_data | default(false) | bool
-    - ferrum_nexus_data_dir | regex_replace('/+$', '') in ferrum_host_removable_data_dirs | default([])
+    - ferrum_nexus_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') in ferrum_host_removable_data_dirs | default([])

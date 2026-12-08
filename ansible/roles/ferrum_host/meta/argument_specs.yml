@@ -21,6 +21,12 @@ argument_specs:
           Take over a host whose /etc/ferrum/bastion.json records another stack, environment or a
           non-managed ownership, or a host without a record that already holds a Ferrum installation
           (from -e bastion_adopt_host=true; default false: such hosts are refused).
+      ferrum_host_edge_data_dir:
+        type: path
+        description: Canonicalized Edge state directory (defaults to ferrum_edge_state_dir or /var/lib/ferrum).
+      ferrum_host_nexus_data_dir:
+        type: path
+        description: Canonicalized Nexus data directory (defaults to ferrum_nexus_data_dir or /var/lib/ferrum-nexus).
       ferrum_host_data_dirs:
         type: list
         elements: path
@@ -28,6 +34,12 @@ argument_specs:
           Product data directories. On a host without a record, entries here are an existing
           installation unless this stack's removal kept them (ferrum_host_kept_marker); remove.yml
           writes that marker into the ones it keeps.
+      ferrum_host_edge_unit_path:
+        type: path
+        description: Path to the installed ferrum-edge.service unit used for legacy data-directory provenance.
+      ferrum_host_nexus_unit_path:
+        type: path
+        description: Path to the installed ferrum-nexus.service unit used for legacy data-directory provenance.
       ferrum_host_product_config_dirs:
         type: list
         elements: path
