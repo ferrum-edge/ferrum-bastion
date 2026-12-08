@@ -24,8 +24,8 @@ A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --c
 as evidence of a working deployment anywhere in this document.
 
 Every `partial` status below rests on results files under `tests/` and on the dated record
-[qualification/2026-12-08-local-58.md](qualification/2026-12-08-local-58.md) (commit `6101a14`
-live Ansible systemd-container integration 45/45, full 405/405 Rust CLI tests, and static/unit/
+[qualification/2026-12-08-local-59.md](qualification/2026-12-08-local-59.md) (commit `bc5c545`
+live Ansible systemd-container integration 49/49, full 405/405 Rust CLI tests, and static/unit/
 security/lint checks, with unchanged GCP Terraform offline suite from `e5b1bf6` in
 [qualification/2026-12-08-local-52.md](qualification/2026-12-08-local-52.md), unchanged live CLI kind,
 CLI Compose, and migration runs from `611136f` in
