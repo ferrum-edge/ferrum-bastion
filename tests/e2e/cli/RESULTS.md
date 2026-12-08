@@ -5,12 +5,12 @@ Every step runs the `ferrum-bastion` binary; nothing is applied with docker comp
 
 | Field | Value |
 |---|---|
-| Date (UTC) | 2026-12-08T08:02:02Z |
+| Date (UTC) | 2026-12-08T08:29:08Z |
 | Overall | PASS |
 | Host | Darwin 27.2.0 arm64; Docker server linux/arm64 |
 | Docker | 29.5.2 |
 | ferrum-bastion | ferrum-bastion 0.1.0 |
-| Bastion commit | 8329edf128b4 |
+| Bastion commit | 611136fa3ad0 |
 | Stack A suite / lock digest | 2026.12.0 / `sha256:f9d3041f9a25cddc654e9a4f04907ed919c2812a25b2c5eaac61435c278101c2` |
 | Anvil | not used |
 
