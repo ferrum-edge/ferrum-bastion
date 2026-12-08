@@ -73,7 +73,7 @@ cleanup() {
     if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
       [ -s "$work/$n/05-evaluation/container.id" ] ||
       [ -s "$work/$n/05-evaluation/network.id" ] ||
-      [ -d "$work/$n/05-evaluation/state" ]
+      { [ -f "$work/$n/05-evaluation/deploy-path.txt" ] && grep -qx bastion "$work/$n/05-evaluation/deploy-path.txt" && [ -d "$work/$n/05-evaluation/.bastion/deployments" ]; }
     }; then
       "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true
     fi

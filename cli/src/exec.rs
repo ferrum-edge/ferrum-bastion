@@ -5643,23 +5643,22 @@ impl<'a> Executor<'a> {
         Ok(Some((sv, fp)))
     }
 
-    /// When upgrading an existing ESO-backed `Deployment/ferrum-nexus` that still reads
-    /// `NEXUS_SECRET_KEY` directly from mutable `ferrum-nexus-credentials`, verify the live key
-    /// against established provenance, stage the Bastion-owned `immutable: true` Secret
-    /// `ferrum-nexus-key-<fp12>`, and roll `ferrum-nexus` onto that pin BEFORE applying
-    /// `ExternalSecret/ferrum-nexus-credentials` with `refreshInterval: 1h`. That guarantees ESO
-    /// cannot overwrite the last cluster copy of key A before pinning completes.
+    /// Before applying `ExternalSecret/ferrum-nexus-credentials` with `refreshInterval: 1h`,
+    /// preserve any surviving ESO-owned `ferrum-nexus-credentials/secret-key` matching established
+    /// provenance into the Bastion-owned `immutable: true` Secret `ferrum-nexus-key-<fp12>` (even
+    /// when `Deployment/ferrum-nexus` is currently absent), and when a live `Deployment/ferrum-nexus`
+    /// still reads `NEXUS_SECRET_KEY` directly from mutable `ferrum-nexus-credentials`, roll it
+    /// onto that pin via `helm upgrade --reuse-values --set secretKeySecret=...` first. That
+    /// guarantees ESO cannot overwrite the last cluster copy of key A before pinning completes.
     fn transition_legacy_eso_nexus_to_immutable_pin(
         &self,
         tc: &TargetCtx,
         lay: &kubernetes::Layout,
         eso_ref: &crate::state::EsoKeyRef,
     ) -> Result<()> {
-        if self
-            .owned_nexus_deployment_secret_key_secret(tc)?
-            .as_deref()
-            != Some("ferrum-nexus-credentials")
-        {
+        let live_dep_sec = self.owned_nexus_deployment_secret_key_secret(tc)?;
+        let dep_uses_mutable = live_dep_sec.as_deref() == Some("ferrum-nexus-credentials");
+        if !dep_uses_mutable && live_dep_sec.is_some() {
             return Ok(());
         }
         let ns = lay.namespace.as_str();
@@ -5687,6 +5686,55 @@ impl<'a> Executor<'a> {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        if !dep_uses_mutable {
+            // Deployment is absent: preserve any surviving live ESO key matching established
+            // provenance into an absent immutable pin before enabling refreshInterval=1h.
+            let Some(exp_fp) = expected_fp else {
+                return Ok(());
+            };
+            let Some(pinned) = nexus_pinned_key_secret_name(&exp_fp) else {
+                return Ok(());
+            };
+            match self.live_owner(tc, "secret", &pinned)? {
+                LiveOwner::Ours => return Ok(()),
+                LiveOwner::Foreign(d) => {
+                    return Err(BastionError::failure(
+                        "BST-5304",
+                        format!(
+                            "Secret {ns}/{pinned} exists and was not created by Bastion for this stack environment ({d}); refusing to proceed"
+                        ),
+                    ));
+                }
+                LiveOwner::Absent => {}
+            }
+            if !self.secret_owned_by_external_secret(
+                tc,
+                "ferrum-nexus-credentials",
+                "ferrum-nexus-credentials",
+            )? {
+                return Ok(());
+            }
+            let Some((verified_key, actual_fp)) = self
+                .read_k8s_nexus_secret_key_value_and_fp_bounded(
+                    tc,
+                    ns,
+                    "ferrum-nexus-credentials",
+                    Duration::from_secs(30).min(tc.timeout),
+                )?
+            else {
+                return Ok(());
+            };
+            // Only preserve the live ESO key when it actually matches established provenance:
+            // if a prior failed rebuild left a stale mismatched key in `ferrum-nexus-credentials`
+            // while Deployment/ferrum-nexus is absent, let ExternalSecret apply pull the repaired
+            // key from the remote store; `verify_nexus_eso_secret` still enforces `exp_fp` before
+            // any Helm upgrade.
+            if actual_fp == exp_fp {
+                let _ =
+                    self.ensure_immutable_nexus_eso_key_secret(tc, ns, &actual_fp, &verified_key)?;
+            }
+            return Ok(());
+        }
         if expected_fp.is_none() && !tc.had_prior_state {
             return Err(BastionError::failure(
                 "BST-6113",

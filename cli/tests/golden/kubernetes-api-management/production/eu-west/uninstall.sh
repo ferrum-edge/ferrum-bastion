@@ -211,27 +211,26 @@ acquire_lease() {
   now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
   now_epoch=$(date +%s)
   LEASE_TMP_FILE=$(mktemp)
+  LEASE_HELD=1
   run_with_timeout "$LEASE_CALL_TIMEOUT" _create_lease_api "$now" "$LEASE_TMP_FILE" || rc=$?
   if [ "$rc" -eq 0 ]; then
     rm -f "$LEASE_TMP_FILE"
     LEASE_TMP_FILE=''
-    LEASE_HELD=1
     LEASE_EXPIRES_AT=$((now_epoch + LEASE_DURATION_SECONDS))
     return 0
   fi
   if [ "$rc" -eq 124 ]; then
     rm -f "$LEASE_TMP_FILE"
     LEASE_TMP_FILE=''
-    LEASE_HELD=1
     refuse "timed out acquiring Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
   fi
   err=$(cat "$LEASE_TMP_FILE")
   rm -f "$LEASE_TMP_FILE"
   LEASE_TMP_FILE=''
   if ! grep -q 'AlreadyExists' <<<"$err"; then
-    LEASE_HELD=1
     refuse "$err"
   fi
+  LEASE_HELD=0
   LEASE_TMP_FILE=$(mktemp)
   rc=0
   run_with_timeout "$LEASE_CALL_TIMEOUT" _inspect_lease_api "$LEASE_TMP_FILE" || rc=$?
@@ -258,25 +257,24 @@ acquire_lease() {
       now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
       LEASE_TMP_FILE=$(mktemp)
       rc=0
+      LEASE_HELD=1
       run_with_timeout "$LEASE_CALL_TIMEOUT" _takeover_lease_api "$rv" "$now" "$LEASE_TMP_FILE" || rc=$?
       if [ "$rc" -eq 0 ]; then
         rm -f "$LEASE_TMP_FILE"
         LEASE_TMP_FILE=''
-        LEASE_HELD=1
         LEASE_EXPIRES_AT=$((now_epoch + LEASE_DURATION_SECONDS))
         return 0
       fi
       if [ "$rc" -eq 124 ]; then
         rm -f "$LEASE_TMP_FILE"
         LEASE_TMP_FILE=''
-        LEASE_HELD=1
         refuse "timed out taking over expired Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
       fi
       err=$(cat "$LEASE_TMP_FILE")
       rm -f "$LEASE_TMP_FILE"
       LEASE_TMP_FILE=''
-      if ! grep -q 'Conflict' <<<"$err"; then
-        LEASE_HELD=1
+      if grep -q 'Conflict' <<<"$err"; then
+        LEASE_HELD=0
       fi
       refuse "Lease $NAMESPACE/$LEASE_NAME expired takeover failed (another run may have taken it; BST-5002): $err"
     fi

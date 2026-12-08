@@ -2070,6 +2070,19 @@ fn legacy_deployed_baseline_verified(
             return false;
         };
         let has_infra = files_map.keys().any(|k| k.starts_with("infrastructure/"));
+        let has_app = files_map.keys().any(|k| {
+            k != render::MANIFEST_FILE && k != "README.md" && !k.starts_with("infrastructure/")
+        });
+        // A scoped run (`deploy` or `provision`) only authenticates its own scope: if the target's
+        // legacy `deployed/` directory also holds files from the other scope (for example unverified
+        // `infrastructure/` candidates left by a failed `provision`), refuse to certify the mixed
+        // directory as a whole baseline.
+        if rt == target_name
+            && ((scope == render::RenderScope::App && has_infra)
+                || (scope == render::RenderScope::Infra && has_app))
+        {
+            return false;
+        }
         let mut entries: Vec<(&str, &str)> = Vec::new();
         for (path, val) in files_map {
             if path == render::MANIFEST_FILE {

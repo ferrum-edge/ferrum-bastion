@@ -97,10 +97,12 @@ jobs:
           QUAL_RUN_LABEL="$label" tests/qualification/cloud/run.sh authorize
           {
             echo "label=$label"
-            # The first AWS session covers prepare (10), deploy (ttl) and probe (20), plus margin;
-            # teardown gets a session of its own.
-            echo "session_seconds=$(( (QUAL_TTL_MINUTES + 45) * 60 ))"
-            echo "job_timeout=$(( QUAL_TTL_MINUTES + 145 ))"
+            # The first AWS session covers prepare (10), provision (ttl), probe (20) and deploy/verify
+            # (20), plus margin; teardown gets a fresh session of its own. Job timeout sums every step
+            # (setup 45 + prepare 10 + provision ttl + probe 20 + deploy 20 + teardown creds 5 +
+            # teardown 45 + record 5 + upload 5 = ttl + 155) plus 15 minutes of runner overhead.
+            echo "session_seconds=$(( (QUAL_TTL_MINUTES + 65) * 60 ))"
+            echo "job_timeout=$(( QUAL_TTL_MINUTES + 170 ))"
           } >>"$GITHUB_OUTPUT"
 
   qualify:

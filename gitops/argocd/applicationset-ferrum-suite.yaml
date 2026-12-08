@@ -39,8 +39,10 @@ spec:
         generators:
           - list:
               elements:
-                - {environment: staging, revision: main, server: "https://staging.k8s.example.com", namespace: ferrum}
-                - {environment: prod, revision: main, server: "https://prod.k8s.example.com", namespace: ferrum}
+                # Set `autoSync: true` explicitly only for non-protected environments; protected
+                # environments (prod, production, etc.) and newly added entries default to manual sync.
+                - {environment: staging, autoSync: true, revision: main, server: "https://staging.k8s.example.com", namespace: ferrum}
+                - {environment: prod, autoSync: false, revision: main, server: "https://prod.k8s.example.com", namespace: ferrum}
           - list:
               elements:
                 - {release: ferrum-edge, chart: helm/vendor/ferrum-gateway}
@@ -69,10 +71,11 @@ spec:
         syncOptions:
           - CreateNamespace=false
           - ServerSideApply=true
-  # Automated sync only outside production. Production Applications are synced manually so that a
-  # merge never rolls out to a protected environment without an operator choosing when.
+  # Automated sync only when a destination explicitly sets `autoSync: true`. Production (whether
+  # named `prod`, `production`, or anything else) and any newly added destination stay manual by
+  # default so a merge never rolls out to a protected environment without an operator choosing when.
   templatePatch: |
-    {{- if ne .environment "prod" }}
+    {{- if and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true") }}
     spec:
       syncPolicy:
         automated:
@@ -95,9 +98,9 @@ spec:
   generators:
     - list:
         elements:
-          # Same destinations as ferrum-suite above.
-          - {environment: staging, server: "https://staging.k8s.example.com", namespace: ferrum}
-          - {environment: prod, server: "https://prod.k8s.example.com", namespace: ferrum}
+          # Same destinations as ferrum-suite above (automated sync requires explicit `autoSync: true`).
+          - {environment: staging, autoSync: true, server: "https://staging.k8s.example.com", namespace: ferrum}
+          - {environment: prod, autoSync: false, server: "https://prod.k8s.example.com", namespace: ferrum}
   template:
     metadata:
       name: 'ferrum-manifests-{{.environment}}'
@@ -112,10 +115,10 @@ spec:
       destination:
         server: '{{.server}}'
         namespace: '{{.namespace}}'
-  # As above: automated sync only outside production (NetworkPolicies and ExternalSecrets change
-  # what production admits). Never prune the Namespace or retained Secrets automatically.
+  # As above: automated sync only when a destination explicitly sets `autoSync: true`. Never prune
+  # the Namespace or retained Secrets automatically.
   templatePatch: |
-    {{- if ne .environment "prod" }}
+    {{- if and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true") }}
     spec:
       syncPolicy:
         automated:

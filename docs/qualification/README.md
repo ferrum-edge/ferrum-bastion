@@ -107,12 +107,13 @@ provider can be called more than `partial`.
   - AWS: one `t4g.small`, one NAT gateway, one internet-facing NLB.
   - Azure: one `Standard_B2s`, a NAT gateway, one public load balancer, a resource group created for the run.
   - Google Cloud: one `e2-small`, Cloud NAT, one passthrough network load balancer.
-- The workflow enforces per-step time budgets (not cloud-provider auto-termination): the deploy
+- The workflow enforces per-step time budgets (not cloud-provider auto-termination): the provision
   phase has a step timeout of `ttl_minutes`, and every other step of the job has its own timeout,
-  setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5, prepare 10, probe 20
-  minutes). The job timeout, `ttl_minutes + 145`, is the sum of all step timeouts (teardown, record
-  and upload included) plus a margin, so teardown always gets its full 45-minute budget, however
-  long the earlier steps took.
+  setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5, prepare 10, probe 20,
+  deploy/verify 20 minutes). The job timeout, `ttl_minutes + 170`, is the sum of all step timeouts
+  (teardown credentials 5, teardown 45, record 5 and upload 5 included: `ttl_minutes + 155`) plus 15
+  minutes of runner overhead, so teardown always gets its full 45-minute budget, however long the
+  earlier steps took.
 - Teardown runs with fresh credentials. On AWS it assumes the role again for a one-hour session
   right before teardown, so an expired deploy session cannot stop the cleanup. Google Cloud
   (workload identity federation) and Azure (`ARM_USE_OIDC`) obtain new tokens from the job's OIDC
@@ -128,8 +129,8 @@ provider can be called more than `partial`.
 - Set a budget alarm on the qualification account, subscription or project. Bastion cannot do this
   for you.
 
-When teardown succeeds within its budget, resources run for up to `ttl_minutes + 65` minutes
-(deploy, then up to 20 minutes of probing and 45 minutes of teardown). **If teardown fails or times
+When teardown succeeds within its budget, resources run for up to `ttl_minutes + 85` minutes
+(provision, then up to 20 minutes of probing, 20 minutes of deploy/verify and 45 minutes of teardown). **If teardown fails or times
 out (for example due to a remote state lock, quota/API outage, or runner crash), billable resources
 can remain after the workflow ends and charges continue until deletion succeeds.** Follow
 [Recovering from a run that did not tear down](#recovering-from-a-run-that-did-not-tear-down)

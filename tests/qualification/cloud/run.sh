@@ -157,7 +157,7 @@ PY
 }
 
 cmd_provision() {
-  check_inputs
+  cmd_authorize
   [ -f "$WORK/ferrum-stack.yaml" ] || die "run prepare first"
   step plan bastion plan --env "$ENV_NAME" -o json >"$WORK/plan.json"
   step provision bastion provision --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/provision.json"
