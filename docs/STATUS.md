@@ -24,7 +24,7 @@ A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --c
 as evidence of a working deployment anywhere in this document.
 
 Every `partial` status below rests on results files under `tests/` and on the dated record
-[qualification/2026-12-08-local-36.md](qualification/2026-12-08-local-36.md) (commit `d654afa`, with
+[qualification/2026-12-08-local-37.md](qualification/2026-12-08-local-37.md) (commit `9007f01`, with
 unchanged standalone Compose bundle run from `b0ebb7b` in
 [qualification/2026-12-08-local-35.md](qualification/2026-12-08-local-35.md), unchanged Ansible
 integration run from `426d7ae` in
