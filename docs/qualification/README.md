@@ -86,19 +86,27 @@ request or schedule. The only way to start one is the manually dispatched
    an expiry label. It then runs `ferrum-bastion validate` and `lock`, writes `prepare.json`
    (binding the authorized provider, region, TTL, label, stack/lock digests and exact remote state
    backend locator), and uploads `cloud-qualification-<label>-prepare` before provisioning starts.
-4. `provision`: `ferrum-bastion plan` and `provision --yes` (tofu init, plan, apply).
+4. `provision`: checks read-only state-backend lookup credentials first (matching OpenTofu's
+   AWS/Azure OIDC/GCP ADC credentials so teardown cannot later fail on missing lookup auth), then
+   runs `ferrum-bastion plan` and `provision --yes` (tofu init, plan, apply).
 5. `probe`: an HTTP request through the load balancer must get a complete answer from Edge within 15
    minutes (giving cloud-init and load balancer health checks time to settle). A 404 is expected,
    because the qualification resources document has no routes.
 6. `deploy`: `ferrum-bastion deploy` and `verify` against the ready fleet.
 7. `teardown` (always, also after failure, timeout or cancellation):
-   first performs a read-only provider check (`aws s3api head-object`, `az storage blob exists` /
-   Azure Storage `HEAD`, or `gcloud storage objects describe`) to confirm the remote state object
-   exists before invoking OpenTofu (failing closed as **unverified** if the state object is absent,
-   so a misconfigured backend cannot initialize a fresh empty state and falsely report clean), then
-   runs `ferrum-bastion destroy --env qual --confirm qual --delete-data`, a fresh render, `tofu init`
-   against the same remote state, and a check via `tofu state pull` and `tofu show -json` that the
-   existing remote state holds no managed resource.
+   first performs a read-only provider check (`aws s3api head-object`, Azure Storage `HEAD` via
+   `ARM_OIDC_TOKEN`/`ARM_OIDC_TOKEN_FILE`/GitHub OIDC or `az storage blob exists`, or GCS JSON API
+   via `GOOGLE_OAUTH_ACCESS_TOKEN`/ADC or `gcloud storage objects describe`) to confirm the remote
+   state object exists before invoking OpenTofu (failing closed as **unverified** if the state
+   object is absent, so a misconfigured backend cannot initialize a fresh empty state and falsely
+   report clean), then runs `ferrum-bastion destroy --env qual --confirm qual --delete-data`, a
+   fresh render, `tofu init` against the same remote state, and a check via `tofu state pull` and
+   `tofu show -json` that the existing remote state holds no managed resource. When provisioning did
+   not finish cleanly on the same runner (an interrupted/failed apply or a separate `mode: teardown`
+   recovery runner), teardown destroys all tracked state and still exits non-zero as **unverified**
+   for pre-state resources that a cloud provider may have created before OpenTofu recorded them in
+   state (such as GCP regional external address `<prefix>-edge`, which is labeled in a second API
+   call after reservation).
 8. `record`: a Markdown record with the commit, versions, lock digest, per-step exit codes and
    timings, and the probe result. It is uploaded with the redacted CLI JSON output as a workflow
    artifact (30 days). Copy it into this directory as `<date>-<provider>.md` in the pull request
@@ -206,11 +214,17 @@ does not match the original run (outside GitHub Actions, pass
 `QUAL_EXPECTED_PREPARE_JSON=/path/to/prepare.json` explicitly when running `QUAL_MODE=teardown`).
 Before running `ferrum-bastion destroy` or `tofu init`, teardown verifies via a read-only provider
 object lookup that the exact remote state object exists; if it is absent, teardown exits non-zero as
-**unverified** rather than initializing an empty state and reporting clean. Check the original
-backend and the provider's console for resources labelled `bastion-qualification=bq-<run id>`.
-Destroy runs from the new runner's empty state directory because the blueprint's state is remote:
-the owner check of the destroy plan (BST-5204, BST-5205) confirms that state belongs to the run's
-stack and environment before anything is destroyed.
+**unverified** rather than initializing an empty state and reporting clean. After destroying all
+tracked state on a recovery runner (or after an interrupted/failed provision), teardown also exits
+non-zero as **unverified** for pre-state resources until you confirm in the provider's console that
+nothing remains under label `bastion-qualification=bq-<run id>` or the deterministic names (GCP
+regional external address `<prefix>-edge` and `<prefix>-*` where `<prefix>` is `<run_label>-qual`
+truncated to 24 characters without trailing `-`, Azure resource group `<run_label>`, and AWS
+`<run_label>-qual-*`). Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
+required; set `QUAL_MODE=qualify` only for in-run teardown). Destroy runs from the new runner's
+empty state directory because the blueprint's state is remote: the owner check of the destroy plan
+(BST-5204, BST-5205) confirms that state belongs to the run's stack and environment before anything
+is destroyed.
 
 ### Running it outside GitHub Actions
 

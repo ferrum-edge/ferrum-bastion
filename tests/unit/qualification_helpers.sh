@@ -128,52 +128,18 @@ elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
 else
   echo "ok: provision: rejects region mismatch against prepare.json before calling bastion"
 fi
-# Round-49 Opus F2 / Sol F2: live OS flock lock blocks overlapping provision, and SIGKILLing the
-# lock holder releases the kernel lock automatically so teardown is NEVER blocked by a stale lock.
-lock_ready="$tmpdir/lock-ready"
-python3 -I - "$work_dir/.qual.lock" "$lock_ready" <<'PY' &
-import fcntl, os, sys, time
-fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(fd, fcntl.LOCK_EX)
-os.ftruncate(fd, 0)
-os.write(fd, f"{os.getpid()}\n".encode())
-open(sys.argv[2], "w").write("locked\n")
-time.sleep(60)
-PY
-lock_pid=$!
-for _ in $(seq 1 50); do [ -f "$lock_ready" ] && break; sleep 0.1; done
-if QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
-   QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
-   QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
-   "$run" provision >"$out_err" 2>&1; then
-  echo "FAIL: provision must fail while live process holds .qual.lock" >&2
-  fail=1
-elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
-  echo "FAIL: provision invoked bastion despite active .qual.lock" >&2
-  fail=1
-else
-  echo "ok: provision: refuses overlapping operation while live process holds OS flock"
-fi
-kill -9 "$lock_pid" 2>/dev/null || true
-wait "$lock_pid" 2>/dev/null || true
-# Teardown after SIGKILL of lock holder must NOT be blocked by the leftover .qual.lock file.
-if QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
-   QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
-   "$run" teardown >"$out_err" 2>&1; then
-  echo "ok: teardown: acquires OS flock cleanly after SIGKILLed lock holder"
-else
-  echo "FAIL: teardown was blocked after SIGKILLed lock holder: $(cat "$out_err")" >&2
-  fail=1
-fi
-
-# Round-49 Opus F1 / Sol F1: recovery teardown must require expected prepare.json, verify backend
-# match, and run read-only provider state lookup BEFORE invoking bastion destroy or tofu.
+# Round-50 Opus F1 / Sol F1 + Sol F2 + Sol F3 + Sol F4:
+# Setup stubs for aws, tofu, and bastion (including a blocking provision stub that catches SIGINT).
 stub_bin="$tmpdir/bin"
 mkdir -p "$stub_bin"
 td_log="$tmpdir/td.log"
 cat >"$stub_bin/aws" <<SH
 #!/usr/bin/env bash
 echo "aws \$*" >>"$td_log"
+if [ "\${STUB_AWS_STATE:-absent}" = error ]; then
+  echo "An error occurred (403) when calling the HeadObject operation: Forbidden" >&2
+  exit 254
+fi
 if [ "\${STUB_AWS_STATE:-absent}" = present ]; then
   echo '{"ContentLength": 128}'
   exit 0
@@ -199,6 +165,11 @@ td_bastion="$tmpdir/td-bastion"
 cat >"$td_bastion" <<SH
 #!/usr/bin/env bash
 echo "bastion \$*" >>"$td_log"
+if [ "\${1:-}" = provision ] && [ -n "\${STUB_BLOCK_MARKER:-}" ]; then
+  trap 'echo "bastion-interrupted" >>"$td_log"; exit 130' INT TERM
+  touch "\$STUB_BLOCK_MARKER"
+  while true; do sleep 0.2; done
+fi
 if [ "\${1:-}" = render ]; then
   out=""
   while [ \$# -gt 0 ]; do
@@ -215,9 +186,107 @@ chmod +x "$stub_bin/aws" "$stub_bin/tofu" "$td_bastion"
 cp "$work_dir/prepare.json" "$tmpdir/expected-match.json"
 sed 's/qual-bucket-a/qual-bucket-orig/' "$work_dir/prepare.json" >"$tmpdir/expected-diff.json"
 
+# Sol F4: provision must fail BEFORE invoking bastion plan/provision when state-backend lookup auth fails.
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=error QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+   QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+   QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" provision >"$out_err" 2>&1; then
+  echo "FAIL: provision must fail when state-backend lookup auth fails" >&2
+  fail=1
+elif grep -q '^bastion ' "$td_log"; then
+  echo "FAIL: provision called bastion despite failed state-backend auth check: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: provision: verifies state-backend lookup credentials before calling bastion"
+fi
+
+# Opus F1 / Sol F1: launch real `run.sh provision` blocked inside bastion, SIGKILL ONLY the outer
+# wrapper PID (simulating runner root-shell death or wrapper kill), verify:
+# 1) concurrent `provision` is STILL refused because the surviving child holds the inherited flock fd;
+# 2) `teardown` sends SIGINT to the surviving child's process group, waits for it to exit cleanly,
+#    acquires the lock, and runs destroy!
+block_marker="$tmpdir/prov-blocked"
+rm -f "$block_marker"
+: >"$td_log"
+PATH="$stub_bin:$PATH" STUB_AWS_STATE=present STUB_BLOCK_MARKER="$block_marker" \
+  QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+  QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+  QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+  "$run" provision >"$tmpdir/prov-bg.out" 2>&1 &
+outer_pid=$!
+for _ in $(seq 1 80); do [ -f "$block_marker" ] && break; sleep 0.1; done
+if [ ! -f "$block_marker" ]; then
+  echo "FAIL: blocked provision stub did not start" >&2
+  fail=1
+else
+  wrapper_pid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
+  kill -9 "$outer_pid" "$wrapper_pid" 2>/dev/null || true
+  wait "$outer_pid" 2>/dev/null || true
+  # Surviving bastion child MUST still hold the inherited flock fd, blocking concurrent provision!
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+     QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+     QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+     QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
+     "$run" provision >"$out_err" 2>&1; then
+    echo "FAIL: concurrent provision must stay blocked while surviving child holds inherited flock fd" >&2
+    fail=1
+  elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
+    echo "FAIL: concurrent provision invoked bastion while surviving child was alive" >&2
+    fail=1
+  else
+    echo "ok: provision: inherited flock stays held after wrapper SIGKILL while child runs"
+  fi
+  # Teardown interrupts the surviving child's process group, waits for exit, acquires lock, and runs destroy!
+  : >"$work_dir/provision-complete.ok"
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=10 QUAL_MODE=qualify \
+     QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+     QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+     "$run" teardown >"$out_err" 2>&1; then
+    if grep -q 'bastion-interrupted' "$td_log" && grep -q '^bastion destroy ' "$td_log"; then
+      echo "ok: teardown: interrupts orphaned child group, acquires inherited flock, and runs destroy"
+    else
+      echo "FAIL: teardown did not interrupt child and run destroy: $(cat "$td_log")" >&2
+      fail=1
+    fi
+  else
+    echo "FAIL: teardown failed to recover from orphaned provision child: $(cat "$out_err")" >&2
+    fail=1
+  fi
+fi
+
+# Sol F2: omitted QUAL_MODE defaults to recovery (requiring QUAL_EXPECTED_PREPARE_JSON), and
+# misspelled QUAL_MODE is rejected immediately — even when remote state exists.
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: teardown with omitted QUAL_MODE must default to recovery and require QUAL_EXPECTED_PREPARE_JSON" >&2
+  fail=1
+elif [ -s "$td_log" ]; then
+  echo "FAIL: teardown with omitted QUAL_MODE invoked external tools: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: teardown: omitted QUAL_MODE defaults to recovery and requires QUAL_EXPECTED_PREPARE_JSON"
+fi
+
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qulify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: teardown must reject misspelled QUAL_MODE" >&2
+  fail=1
+elif [ -s "$td_log" ]; then
+  echo "FAIL: teardown with misspelled QUAL_MODE invoked external tools: $(cat "$td_log")" >&2
+  fail=1
+else
+  echo "ok: teardown: rejects misspelled QUAL_MODE before calling external tools"
+fi
+
 # 1) mode=teardown without QUAL_EXPECTED_PREPARE_JSON must fail closed before touching aws/bastion/tofu.
 : >"$td_log"
-if PATH="$stub_bin:$PATH" QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
    QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
    "$run" teardown >"$out_err" 2>&1; then
   echo "FAIL: mode=teardown must require QUAL_EXPECTED_PREPARE_JSON" >&2
@@ -231,7 +300,7 @@ fi
 
 # 2) mode=teardown with mismatched backend bucket must fail BEFORE aws/bastion/tofu.
 : >"$td_log"
-if PATH="$stub_bin:$PATH" QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
    QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
    QUAL_EXPECTED_PREPARE_JSON="$tmpdir/expected-diff.json" \
    "$run" teardown >"$out_err" 2>&1; then
@@ -259,15 +328,47 @@ else
   echo "ok: teardown: absent remote state fails UNVERIFIED before calling bastion destroy or tofu"
 fi
 
-# 4) Present remote state object + verified empty state after destroy succeeds.
+# 4) Sol F3: recovery teardown (mode=teardown) destroys tracked state, verifies state-empty, and
+#    still reports UNVERIFIED for pre-state resources with deterministic console names.
 : >"$td_log"
 if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
    QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
    QUAL_EXPECTED_PREPARE_JSON="$tmpdir/expected-match.json" \
    "$run" teardown >"$out_err" 2>&1; then
-  echo "ok: teardown: verified present state + clean destroy succeeds"
+  echo "FAIL: recovery teardown must report UNVERIFIED for pre-state resources" >&2
+  fail=1
+elif grep -q '^bastion destroy ' "$td_log" && grep -q 'bq-12345-qual-edge' "$out_err"; then
+  echo "ok: teardown: recovery destroys tracked state and reports UNVERIFIED with deterministic names"
 else
-  echo "FAIL: teardown failed with present state and empty post-destroy state: $(cat "$out_err")" >&2
+  echo "FAIL: recovery teardown unexpected output: $(cat "$out_err") / $(cat "$td_log")" >&2
+  fail=1
+fi
+
+# 5) Sol F3: interrupted/failed provision (QUAL_MODE=qualify without provision-complete.ok) destroys
+#    tracked state and reports UNVERIFIED; completed provision (with provision-complete.ok) exits 0.
+rm -f "$work_dir/provision-complete.ok"
+: >"$work_dir/plan.json"
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "FAIL: qualify teardown after incomplete provision must report UNVERIFIED" >&2
+  fail=1
+elif grep -q '^bastion destroy ' "$td_log" && grep -q 'UNVERIFIED for pre-state resources' "$out_err"; then
+  echo "ok: teardown: incomplete provision destroys tracked state and reports UNVERIFIED"
+else
+  echo "FAIL: incomplete provision teardown unexpected output: $(cat "$out_err")" >&2
+  fail=1
+fi
+
+: >"$work_dir/provision-complete.ok"
+: >"$td_log"
+if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
+   QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   "$run" teardown >"$out_err" 2>&1; then
+  echo "ok: teardown: completed provision + verified empty state exits 0"
+else
+  echo "FAIL: teardown after completed provision should succeed: $(cat "$out_err")" >&2
   fail=1
 fi
 

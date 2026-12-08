@@ -9,7 +9,9 @@
 # Usage: run.sh authorize | prepare | provision | probe | deploy | teardown | record
 #        run.sh endpoints <outputs.json> | state-addresses <tofu show -json file>   (offline helpers)
 #
-# Environment (all non-secret identifiers; credentials come from the ambient OIDC session):
+# Environment (all non-secret identifiers; credentials come from the ambient OIDC/ADC session):
+#   QUAL_MODE            qualify | teardown (teardown defaults to recovery mode requiring
+#                        QUAL_EXPECTED_PREPARE_JSON unless QUAL_MODE=qualify is set explicitly)
 #   QUAL_PROVIDER        aws | azure | gcp
 #   QUAL_REGION          cloud region (for example eu-west-1, westeurope, europe-west1)
 #   QUAL_TTL_MINUTES     30 | 60 | 90 | 120
@@ -17,9 +19,10 @@
 #   QUAL_RUN_LABEL       unique run label, [a-z0-9-], at most 20 characters (for example bq-<run id>)
 #   QUAL_WORK            work directory (default tests/qualification/cloud/.work/<label>)
 #   QUAL_BASTION         ferrum-bastion binary (default: on PATH)
+#   QUAL_EXPECTED_PREPARE_JSON  path to original run's prepare.json (required for recovery teardown)
 #   aws:   QUAL_STATE_BUCKET, QUAL_STATE_REGION
 #   azure: QUAL_STATE_RESOURCE_GROUP, QUAL_STATE_ACCOUNT, QUAL_STATE_CONTAINER (ARM_* for OIDC)
-#   gcp:   QUAL_STATE_BUCKET, QUAL_PROJECT_ID
+#   gcp:   QUAL_STATE_BUCKET, QUAL_PROJECT_ID (ADC / GOOGLE_OAUTH_ACCESS_TOKEN or gcloud auth)
 #   QUAL_CLIENT_CIDR     proxy ingress CIDR (default: this machine's public IPv4 address /32,
 #                        from https://checkip.amazonaws.com)
 set -euo pipefail
@@ -39,6 +42,7 @@ log() { printf '[cloud-qualification] %s\n' "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
 
 check_inputs() {
+  case "${QUAL_MODE:-}" in ""|qualify|teardown) ;; *) die "QUAL_MODE must be qualify or teardown (got '${QUAL_MODE}')" ;; esac
   case "$PROVIDER" in aws|azure|gcp) ;; *) die "QUAL_PROVIDER must be aws, azure or gcp" ;; esac
   [[ "$REGION" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || die "QUAL_REGION is not a region name"
   case "$TTL" in 30|60|90|120) ;; *) die "QUAL_TTL_MINUTES must be 30, 60, 90 or 120" ;; esac
@@ -120,20 +124,41 @@ PY
 }
 
 # Serialize prepare, provision, deploy and teardown on the same $WORK directory using an OS-managed
-# advisory lock (`fcntl.flock`) on a persistent lock file. Because the kernel releases the lock
-# automatically on process death (including SIGKILL from a step timeout or cancellation), a killed
-# provision/deploy step can never leave a stale lock blocking the always-run teardown step.
+# advisory lock (`fcntl.flock`) on a persistent lock file whose descriptor is inherited by the
+# worker process group (`pass_fds=(fd,)`, `start_new_session=True`).
+# - Even if the outer wrapper is killed while the worker/Bastion/OpenTofu is still running, the
+#   inherited descriptor keeps the advisory lock held until the actual worker exits (preventing
+#   concurrent prepare/provision/destroy races).
+# - Catchable termination signals are forwarded to the worker's process group and awaited.
+# - When `interrupt_on_busy=1` (used by teardown), if the lock is still held by an orphaned step
+#   from a timed-out/cancelled runner step, teardown sends SIGINT (and later SIGTERM) to the
+#   recorded process group and waits for the worker to finish cleanly before taking the lock.
 with_work_lock() {
-  local wait_secs=$1 subcmd=$2
+  local wait_secs=$1 interrupt_on_busy=$2 subcmd=$3
   check_inputs
   mkdir -p "$WORK"
   chmod 0700 "$WORK"
   local lock_file="$WORK/.qual.lock"
-  _QUAL_LOCKED=1 python3 -I - "$lock_file" "$wait_secs" "$0" "$subcmd" <<'PY'
-import errno, fcntl, os, subprocess, sys, time
-lock_path, wait_secs, prog, subcmd = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+  _QUAL_LOCKED=1 python3 -I - "$lock_file" "$wait_secs" "$interrupt_on_busy" "$0" "$subcmd" <<'PY'
+import errno, fcntl, json, os, signal, subprocess, sys, time
+
+lock_path, wait_secs, interrupt_on_busy, prog, subcmd = (
+    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+)
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-deadline = time.monotonic() + wait_secs
+os.set_inheritable(fd, True)
+
+def read_holder():
+    try:
+        raw = open(lock_path, "r", encoding="utf-8").read().strip()
+        return json.loads(raw) if raw.startswith("{") else {"pid": raw or "unknown"}
+    except Exception:
+        return {}
+
+start = time.monotonic()
+deadline = start + wait_secs
+sent_int = False
+sent_term = False
 while True:
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -141,27 +166,55 @@ while True:
     except OSError as e:
         if e.errno not in (errno.EACCES, errno.EAGAIN):
             raise
-        if time.monotonic() >= deadline:
-            try:
-                holder = open(lock_path).read().strip() or "unknown"
-            except Exception:
-                holder = "unknown"
+        holder = read_holder()
+        pgid = holder.get("pgid")
+        now = time.monotonic()
+        if interrupt_on_busy and isinstance(pgid, int) and pgid > 0:
+            if not sent_int:
+                try:
+                    os.killpg(pgid, signal.SIGINT)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                sent_int = True
+            elif not sent_term and wait_secs >= 10 and (now - start) >= int(wait_secs * 0.8):
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                sent_term = True
+        if now >= deadline:
             sys.exit(
                 f"[cloud-qualification] FAIL: another cloud-qualification operation holds "
-                f"{lock_path} (pid {holder})"
+                f"{lock_path} ({holder or 'unknown'})"
             )
         time.sleep(0.2)
+
+proc = subprocess.Popen([prog, subcmd], pass_fds=(fd,), start_new_session=True)
 os.ftruncate(fd, 0)
 os.lseek(fd, 0, os.SEEK_SET)
-os.write(fd, f"{os.getpid()}\n".encode())
-proc = subprocess.run([prog, subcmd])
-sys.exit(proc.returncode)
+os.write(
+    fd,
+    (json.dumps({"pid": proc.pid, "pgid": proc.pid, "wrapperPid": os.getpid()}) + "\n").encode(),
+)
+
+def forward(signum, _frame):
+    try:
+        os.killpg(proc.pid, signum)
+    except ProcessLookupError:
+        pass
+
+signal.signal(signal.SIGINT, forward)
+signal.signal(signal.SIGTERM, forward)
+rc = proc.wait()
+sys.exit(rc)
 PY
 }
 
 # check_remote_state_exists PREPARE_JSON: read-only provider lookup verifying that the remote state
 # object actually exists BEFORE invoking `bastion destroy` or `tofu init`/`tofu state pull` (which
 # can initialize a new empty remote state on Azure/GCS/S3 when pointed at a missing key).
+# Uses the same ambient credentials as the OpenTofu backend (AWS_* / STS, GCP ADC / access token /
+# gcloud, Azure ARM_OIDC_TOKEN / ARM_OIDC_TOKEN_FILE / GitHub OIDC / az login).
 # Prints `present` or `absent`; exits non-zero on transport/auth/config errors.
 check_remote_state_exists() {
   python3 -I - "$1" <<'PY'
@@ -173,14 +226,17 @@ backend = meta.get("backend") or {}
 btype = backend.get("type", "")
 cfg = backend.get("config") or {}
 
+def run_cmd(argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit(f"[cloud-qualification] FAIL: required CLI not found on PATH: {argv[0]}")
+
 if btype == "s3":
     bucket, key, region = cfg.get("bucket", ""), cfg.get("key", ""), cfg.get("region", "")
     if not (bucket and key and region):
         sys.exit("[cloud-qualification] FAIL: incomplete S3 backend locator in prepare.json")
-    proc = subprocess.run(
-        ["aws", "s3api", "head-object", "--bucket", bucket, "--key", key, "--region", region],
-        capture_output=True, text=True,
-    )
+    proc = run_cmd(["aws", "s3api", "head-object", "--bucket", bucket, "--key", key, "--region", region])
     if proc.returncode == 0:
         print("present")
         sys.exit(0)
@@ -195,11 +251,31 @@ if btype == "gcs":
     bucket, prefix = cfg.get("bucket", ""), cfg.get("prefix", "").rstrip("/")
     if not (bucket and prefix):
         sys.exit("[cloud-qualification] FAIL: incomplete GCS backend locator in prepare.json")
-    obj_uri = f"gs://{bucket}/{prefix}/default.tfstate"
-    proc = subprocess.run(
-        ["gcloud", "storage", "objects", "describe", obj_uri, "--format=value(name)"],
-        capture_output=True, text=True,
-    )
+    obj_name = f"{prefix}/default.tfstate"
+    token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN", "").strip()
+    if not token:
+        adc = run_cmd(["gcloud", "auth", "application-default", "print-access-token"])
+        if adc.returncode == 0 and adc.stdout.strip():
+            token = adc.stdout.strip()
+    if token:
+        url = (
+            f"https://storage.googleapis.com/storage/v1/b/"
+            f"{urllib.parse.quote(bucket, safe='')}/o/{urllib.parse.quote(obj_name, safe='')}"
+        )
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status == 200:
+                    print("present")
+                    sys.exit(0)
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                print("absent")
+                sys.exit(0)
+            sys.exit(f"[cloud-qualification] FAIL: GCS object lookup failed with HTTP {he.code}")
+        sys.exit("[cloud-qualification] FAIL: unexpected GCS object lookup response")
+    obj_uri = f"gs://{bucket}/{obj_name}"
+    proc = run_cmd(["gcloud", "storage", "objects", "describe", obj_uri, "--format=value(name)"])
     if proc.returncode == 0 and proc.stdout.strip():
         print("present")
         sys.exit(0)
@@ -216,12 +292,18 @@ if btype == "azurerm":
     key = cfg.get("key", "")
     if not (account and container and key):
         sys.exit("[cloud-qualification] FAIL: incomplete azurerm backend locator in prepare.json")
-    # Prefer GitHub Actions OIDC federated token exchange when ARM_USE_OIDC=true (no az login needed).
-    oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-    oidc_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     client_id = os.environ.get("ARM_CLIENT_ID", "")
     tenant_id = os.environ.get("ARM_TENANT_ID", "")
-    if os.environ.get("ARM_USE_OIDC") == "true" and oidc_url and oidc_tok and client_id and tenant_id:
+    assertion = os.environ.get("ARM_OIDC_TOKEN", "").strip()
+    token_file = os.environ.get("ARM_OIDC_TOKEN_FILE", "").strip()
+    if not assertion and token_file:
+        try:
+            assertion = open(token_file, "r", encoding="utf-8").read().strip()
+        except Exception as e:
+            sys.exit(f"[cloud-qualification] FAIL: cannot read ARM_OIDC_TOKEN_FILE {token_file}: {e}")
+    oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    oidc_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if not assertion and os.environ.get("ARM_USE_OIDC") == "true" and oidc_url and oidc_tok:
         sep = "&" if "?" in oidc_url else "?"
         req1 = urllib.request.Request(
             f"{oidc_url}{sep}audience=api://AzureADTokenExchange",
@@ -229,6 +311,7 @@ if btype == "azurerm":
         )
         with urllib.request.urlopen(req1, timeout=15) as r1:
             assertion = json.loads(r1.read().decode())["value"]
+    if assertion and client_id and tenant_id:
         body = urllib.parse.urlencode({
             "grant_type": "client_credentials",
             "client_id": client_id,
@@ -260,14 +343,11 @@ if btype == "azurerm":
                 sys.exit(0)
             sys.exit(f"[cloud-qualification] FAIL: Azure blob HEAD failed with HTTP {he.code}")
         sys.exit("[cloud-qualification] FAIL: unexpected Azure blob HEAD response")
-    proc = subprocess.run(
-        [
-            "az", "storage", "blob", "exists", "--auth-mode", "login",
-            "--account-name", account, "--container-name", container,
-            "--name", key, "--output", "tsv",
-        ],
-        capture_output=True, text=True,
-    )
+    proc = run_cmd([
+        "az", "storage", "blob", "exists", "--auth-mode", "login",
+        "--account-name", account, "--container-name", container,
+        "--name", key, "--output", "tsv",
+    ])
     if proc.returncode == 0:
         val = proc.stdout.strip().lower()
         if val == "true":
@@ -449,8 +529,18 @@ PY
 cmd_provision() {
   cmd_authorize
   verify_prepare_binding
+  # Verify state-backend lookup credentials BEFORE creating any billable resources so teardown's
+  # read-only precheck cannot fail later due to missing CLI/ADC/OIDC credentials.
+  local pre_access
+  pre_access=$(check_remote_state_exists "$WORK/prepare.json") \
+    || die "state-backend lookup credentials failed before provisioning; fix backend authentication before creating billable resources"
+  log "state-backend lookup verified before provision (current state: $pre_access)"
+  rm -f "$WORK/provision-complete.ok"
   step plan bastion plan --env "$ENV_NAME" -o json >"$WORK/plan.json"
   step provision bastion provision --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/provision.json"
+  if python3 -I -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("status") == "succeeded" else 1)' "$WORK/provision.json" 2>/dev/null; then
+    : >"$WORK/provision-complete.ok"
+  fi
 }
 
 cmd_deploy() {
@@ -496,14 +586,15 @@ cmd_probe() {
 # prepare or deploy failed half way.
 cmd_teardown() {
   check_inputs
-  if [ "${QUAL_MODE:-}" = qualify ] && [ ! -f "$WORK/plan.json" ] && [ ! -f "$WORK/provision.json" ] && [ ! -d "$WORK/.bastion/deployments" ]; then
+  local eff_mode="${QUAL_MODE:-teardown}"
+  if [ "$eff_mode" = qualify ] && [ ! -f "$WORK/plan.json" ] && [ ! -f "$WORK/provision.json" ] && [ ! -d "$WORK/.bastion/deployments" ]; then
     log "teardown skipped: provision did not start in this run"
     return 0
   fi
   verify_prepare_binding
-  if [ "${QUAL_MODE:-}" = teardown ]; then
+  if [ "$eff_mode" != qualify ]; then
     [ -n "${QUAL_EXPECTED_PREPARE_JSON:-}" ] && [ -f "$QUAL_EXPECTED_PREPARE_JSON" ] \
-      || die "mode=teardown requires QUAL_EXPECTED_PREPARE_JSON pointing to the original run's prepare.json artifact so the remote backend locator is verified before teardown"
+      || die "recovery teardown (QUAL_MODE=${QUAL_MODE:-<unset>}) requires QUAL_EXPECTED_PREPARE_JSON pointing to the original run's prepare.json artifact so the remote backend locator is verified before teardown (set QUAL_MODE=qualify only for in-run teardown)"
   fi
   if [ -n "${QUAL_EXPECTED_PREPARE_JSON:-}" ]; then
     python3 -I - "$QUAL_EXPECTED_PREPARE_JSON" "$WORK/prepare.json" <<'PY'
@@ -566,7 +657,20 @@ PY
   fi
   printf 'state-empty\t0\t0\n' >>"$STEPS"
   [ "$rc" = 0 ] || die "ferrum-bastion destroy exited $rc; verify no billable resources remain and re-run cloud-qualification with mode=teardown and run_label=$LABEL if needed (see docs/qualification/README.md)"
-  log "teardown complete: verified empty remote state with no managed resources left"
+  if [ "$eff_mode" = qualify ] && [ -f "$WORK/provision-complete.ok" ]; then
+    log "teardown complete: verified empty remote state with no managed resources left"
+    return 0
+  fi
+  # When provisioning did not complete cleanly on this runner (failed/interrupted apply or a
+  # separate recovery runner), a cloud provider may have created a resource (such as GCP regional
+  # external address `${gcp_prefix}-edge`, which is labeled in a second request after reservation)
+  # before OpenTofu recorded it in state. Tracked state is empty, but report cleanup as unverified
+  # until checked in the cloud console.
+  local gcp_prefix="${LABEL}-qual"
+  gcp_prefix="${gcp_prefix:0:24}"
+  gcp_prefix="${gcp_prefix%-}"
+  printf 'provider-audit\t2\t0\n' >>"$STEPS"
+  die "teardown UNVERIFIED for pre-state resources (tracked OpenTofu state is empty, but provisioning completion is unknown on this runner): verify in the cloud console that no resources remain for label bastion-qualification=$LABEL or deterministic names (GCP address ${gcp_prefix}-edge and ${gcp_prefix}-*, Azure resource group $LABEL, AWS ${LABEL}-qual-*)"
 }
 
 # record: a dated qualification record (docs/qualification/README.md) from what this run wrote.
@@ -597,11 +701,11 @@ cmd_record() {
 
 case "${1:-}" in
   authorize) cmd_authorize ;;
-  prepare) with_work_lock 0 _prepare ;;
-  provision) with_work_lock 0 _provision ;;
-  deploy) with_work_lock 0 _deploy ;;
+  prepare) with_work_lock 0 0 _prepare ;;
+  provision) with_work_lock 0 0 _provision ;;
+  deploy) with_work_lock 0 0 _deploy ;;
   probe) cmd_probe ;;
-  teardown) with_work_lock 15 _teardown ;;
+  teardown) with_work_lock "${QUAL_TEARDOWN_LOCK_WAIT:-90}" 1 _teardown ;;
   record) cmd_record ;;
   _prepare) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_prepare ;;
   _provision) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_provision ;;
