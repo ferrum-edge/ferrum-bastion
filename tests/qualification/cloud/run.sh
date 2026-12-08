@@ -153,19 +153,76 @@ open(dst, "w").write(text)
 PY
   step validate bastion validate
   step lock bastion lock
+  write_prepare_binding
   log "prepared $WORK/ferrum-stack.yaml (ingress $cidr, expires $expires)"
+}
+
+file_sha256() {
+  python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+write_prepare_binding() {
+  local stack_sha lock_sha
+  stack_sha=$(file_sha256 "$WORK/ferrum-stack.yaml")
+  lock_sha=$(file_sha256 "$WORK/ferrum-stack.lock")
+  python3 -I - "$WORK/prepare.json" "$PROVIDER" "$REGION" "$TTL" "$LABEL" "$stack_sha" "$lock_sha" <<'PY'
+import json, sys
+dst, provider, region, ttl, label, stack_sha, lock_sha = sys.argv[1:8]
+with open(dst, "w") as f:
+    json.dump({
+        "provider": provider,
+        "region": region,
+        "ttl": ttl,
+        "label": label,
+        "stackSha256": stack_sha,
+        "lockSha256": lock_sha,
+    }, f, indent=2, sort_keys=True)
+    f.write("\n")
+PY
+}
+
+verify_prepare_binding() {
+  [ -f "$WORK/ferrum-stack.yaml" ] || die "run prepare first"
+  [ -f "$WORK/ferrum-stack.lock" ] || die "prepared lockfile missing; run prepare first"
+  [ -f "$WORK/prepare.json" ] || die "prepared run binding ($WORK/prepare.json) missing; run prepare first"
+  local stack_sha lock_sha
+  stack_sha=$(file_sha256 "$WORK/ferrum-stack.yaml")
+  lock_sha=$(file_sha256 "$WORK/ferrum-stack.lock")
+  python3 -I - "$WORK/prepare.json" "$PROVIDER" "$REGION" "$TTL" "$LABEL" "$stack_sha" "$lock_sha" <<'PY'
+import json, sys
+src, provider, region, ttl, label, stack_sha, lock_sha = sys.argv[1:8]
+try:
+    meta = json.load(open(src))
+except Exception as e:
+    sys.exit(f"[cloud-qualification] FAIL: cannot read {src}: {e}")
+expected = {
+    "provider": provider,
+    "region": region,
+    "ttl": ttl,
+    "label": label,
+    "stackSha256": stack_sha,
+    "lockSha256": lock_sha,
+}
+for k, want in expected.items():
+    got = meta.get(k)
+    if got != want:
+        sys.exit(
+            f"[cloud-qualification] FAIL: prepared stack in {src} does not match authorized run "
+            f"({k}: prepared={got!r}, authorized={want!r}); re-run prepare"
+        )
+PY
 }
 
 cmd_provision() {
   cmd_authorize
-  [ -f "$WORK/ferrum-stack.yaml" ] || die "run prepare first"
+  verify_prepare_binding
   step plan bastion plan --env "$ENV_NAME" -o json >"$WORK/plan.json"
   step provision bastion provision --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/provision.json"
 }
 
 cmd_deploy() {
   check_inputs
-  [ -f "$WORK/ferrum-stack.yaml" ] || die "run prepare first"
+  verify_prepare_binding
   step deploy bastion deploy --env "$ENV_NAME" --yes --non-interactive --timeout 1800 -o json >"$WORK/deploy.json"
   step verify bastion verify --env "$ENV_NAME" --non-interactive -o json >"$WORK/verify.json"
 }

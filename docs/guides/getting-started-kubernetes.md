@@ -330,7 +330,9 @@ Examples:
 - [`gitops/argocd`](../../gitops/argocd/): an `AppProject`, an `Application` for `ferrum-edge`,
   and `ApplicationSet`s for the three releases and for the plain manifests. **Production is synced
   manually**: the production Application has no `automated` block, and both ApplicationSets enable
-  automated sync only for environments other than `prod`. The manifests ApplicationSet never
+  automated sync only for environments that explicitly set `autoSync: true` (`prod` sets
+  `autoSync: false`, and newly added destinations stay manual by default). The manifests
+  ApplicationSet never
   prunes, and both ApplicationSets set `spec.syncPolicy.preserveResourcesOnDeletion: true` so
   removing an environment or deleting an ApplicationSet never cascade-deletes a live namespace,
   PVCs, or Secrets. To tear down Argo-managed workloads deliberately, detach or delete the
@@ -363,6 +365,23 @@ Before you use them:
   `admin.tls.mode: generated` nothing but `deploy` creates `ferrum-edge-admin-tls`; in a
   GitOps-only flow use `admin.tls.mode: existing` with `kubernetesSecret`, or `cert-manager` with an
   `issuerRef` (rendered as a cert-manager Certificate; not exercised in recorded runs).
+- **Pin `NEXUS_SECRET_KEY` to an immutable Secret before syncing Nexus through GitOps.** Argo CD and
+  Flux apply the rendered Helm values directly and do not run the pre-Helm pinning step that
+  `ferrum-bastion deploy` and `deploy.sh` perform. Because the rendered
+  `ExternalSecret/ferrum-nexus-credentials` refreshes hourly so `admin-jwt-secret`,
+  `bootstrap-token` and `smtp-password` rotate, letting Nexus fall back to `existingSecret` would
+  allow an accidental remote change to overwrite `NEXUS_SECRET_KEY` and break decryption on the next
+  pod restart. Before the first GitOps sync (or before handing off an existing Nexus installation):
+  1. Verify your existing 32+ UTF-8 character Nexus master key's SHA-256 fingerprint (for an existing
+     installation, confirm it matches the live Nexus Secret / `ferrum-nexus-key-marker` or
+     `ferrum-bastion-target`'s `nexusEsoFingerprint`) and create a separately provisioned
+     `immutable: true` Kubernetes `Secret` (for example `ferrum-nexus-key-<first-12-hex-of-sha256>`)
+     containing only `secret-key`, never managed by an `ExternalSecret`.
+  2. Set `secretKeySecret` to that immutable Secret's name in your GitOps values override
+     (`nexusSecretKeySecret` in `gitops/argocd/applicationset-ferrum-suite.yaml` or
+     `spec.values.secretKeySecret` in `gitops/flux/helmreleases.yaml`). ESO continues refreshing the
+     other keys in `ferrum-nexus-credentials` while Nexus always reads `NEXUS_SECRET_KEY` from the
+     immutable pin.
 - Gateway resources (proxies, consumers, upstreams, plugin configs) belong to GitForgeOps or to
   you, never to Argo CD, Flux or Bastion (ADR-0005).
 - No Argo CD or Flux sync has been exercised by a test in this repository.

@@ -154,8 +154,10 @@ Use a dedicated sandbox account, subscription or project with nothing else in it
 3. Configure OIDC trust for GitHub Actions. Restrict it to this repository **and** the
    `cloud-qualification` environment (subject `repo:<org>/<repo>:environment:cloud-qualification`).
    - AWS: an IAM role trusted by the `token.actions.githubusercontent.com` OIDC provider. Set its
-     maximum session duration to at least 3 hours. The workflow asks for `ttl + 45` minutes for
-     prepare, deploy and probe, then for a separate one-hour session for teardown.
+     maximum session duration to at least 185 minutes (for example 4 hours / 14,400 seconds) so the
+     maximum 120-minute TTL is supported. The workflow asks for `ttl_minutes + 65` minutes for
+     prepare, provision, probe and deploy/verify (or 1 hour in `mode: teardown`), then for a
+     separate one-hour session for teardown.
    - Azure: an app registration or user-assigned identity with a federated credential. Give it
      rights on the sandbox subscription and `Storage Blob Data Contributor` on the state container.
    - Google Cloud: a workload identity pool and provider with an attribute condition on the repository

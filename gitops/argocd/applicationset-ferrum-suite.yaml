@@ -41,8 +41,22 @@ spec:
               elements:
                 # Set `autoSync: true` explicitly only for non-protected environments; protected
                 # environments (prod, production, etc.) and newly added entries default to manual sync.
-                - {environment: staging, autoSync: true, revision: main, server: "https://staging.k8s.example.com", namespace: ferrum}
-                - {environment: prod, autoSync: false, revision: main, server: "https://prod.k8s.example.com", namespace: ferrum}
+                # Set `nexusSecretKeySecret` to a separately provisioned `immutable: true` Secret
+                # holding ONLY `secret-key` (never managed by ExternalSecrets) so hourly ESO refreshes
+                # of `ferrum-nexus-credentials` rotate JWT/bootstrap/SMTP credentials without ever
+                # changing Nexus's encryption master key. Replace the placeholder before first sync.
+                - environment: staging
+                  autoSync: true
+                  revision: main
+                  server: "https://staging.k8s.example.com"
+                  namespace: ferrum
+                  nexusSecretKeySecret: ferrum-nexus-key-replace-me
+                - environment: prod
+                  autoSync: false
+                  revision: main
+                  server: "https://prod.k8s.example.com"
+                  namespace: ferrum
+                  nexusSecretKeySecret: ferrum-nexus-key-replace-me
           - list:
               elements:
                 - {release: ferrum-edge, chart: helm/vendor/ferrum-gateway}
@@ -71,16 +85,27 @@ spec:
         syncOptions:
           - CreateNamespace=false
           - ServerSideApply=true
-  # Automated sync only when a destination explicitly sets `autoSync: true`. Production (whether
-  # named `prod`, `production`, or anything else) and any newly added destination stay manual by
-  # default so a merge never rolls out to a protected environment without an operator choosing when.
+  # Pin `ferrum-nexus` `NEXUS_SECRET_KEY` to the separately provisioned immutable Secret above
+  # (never falling back to ESO-refreshed `ferrum-nexus-credentials`), and enable automated sync
+  # only when a destination explicitly sets `autoSync: true`. Production (whether named `prod`,
+  # `production`, or anything else) and any newly added destination stay manual by default so a
+  # merge never rolls out to a protected environment without an operator choosing when.
   templatePatch: |
-    {{- if and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true") }}
+    {{- if or (eq .release "ferrum-nexus") (and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true")) }}
     spec:
+      {{- if eq .release "ferrum-nexus" }}
+      source:
+        helm:
+          parameters:
+            - name: secretKeySecret
+              value: '{{.nexusSecretKeySecret}}'
+      {{- end }}
+      {{- if and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true") }}
       syncPolicy:
         automated:
           prune: true
           selfHeal: true
+      {{- end }}
     {{- end }}
 ---
 apiVersion: argoproj.io/v1alpha1

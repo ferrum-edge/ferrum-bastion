@@ -5658,9 +5658,6 @@ impl<'a> Executor<'a> {
     ) -> Result<()> {
         let live_dep_sec = self.owned_nexus_deployment_secret_key_secret(tc)?;
         let dep_uses_mutable = live_dep_sec.as_deref() == Some("ferrum-nexus-credentials");
-        if !dep_uses_mutable && live_dep_sec.is_some() {
-            return Ok(());
-        }
         let ns = lay.namespace.as_str();
         let rec_fp = crate::state::DeploymentRecord::load(
             self.ctx.state,
@@ -5687,8 +5684,10 @@ impl<'a> Executor<'a> {
             (None, None) => None,
         };
         if !dep_uses_mutable {
-            // Deployment is absent: preserve any surviving live ESO key matching established
-            // provenance into an absent immutable pin before enabling refreshInterval=1h.
+            // Deployment is absent or already references a pinned Secret: before enabling
+            // refreshInterval=1h on ExternalSecret/ferrum-nexus-credentials, verify any existing
+            // pin's ownership, immutability and full fingerprint, and when the pin is absent
+            // preserve any surviving live ESO key matching established provenance.
             let Some(exp_fp) = expected_fp else {
                 return Ok(());
             };
@@ -5696,7 +5695,36 @@ impl<'a> Executor<'a> {
                 return Ok(());
             };
             match self.live_owner(tc, "secret", &pinned)? {
-                LiveOwner::Ours => return Ok(()),
+                LiveOwner::Ours => {
+                    let imm_spec =
+                        tc.kubectl(&["get", "secret", &pinned, "-o", "jsonpath={.immutable}"]);
+                    let imm_out = self.probe(&imm_spec)?;
+                    if imm_out.timed_out || !imm_out.success() || imm_out.stdout.trim() != "true" {
+                        return Err(BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "Secret {ns}/{pinned} is not marked immutable=true; refusing to apply ExternalSecret/ferrum-nexus-credentials before pinning is valid"
+                            ),
+                        ));
+                    }
+                    let pin_fp = self
+                        .read_k8s_nexus_secret_key_value_and_fp_bounded(
+                            tc,
+                            ns,
+                            &pinned,
+                            Duration::from_secs(30).min(tc.timeout),
+                        )?
+                        .map(|(_, fp)| fp);
+                    if pin_fp.as_deref() != Some(exp_fp.as_str()) {
+                        return Err(BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "immutable Secret {ns}/{pinned}/secret-key does not match the established Nexus master encryption key fingerprint; refusing to apply ExternalSecret/ferrum-nexus-credentials"
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
                 LiveOwner::Foreign(d) => {
                     return Err(BastionError::failure(
                         "BST-5304",
@@ -5725,10 +5753,9 @@ impl<'a> Executor<'a> {
                 return Ok(());
             };
             // Only preserve the live ESO key when it actually matches established provenance:
-            // if a prior failed rebuild left a stale mismatched key in `ferrum-nexus-credentials`
-            // while Deployment/ferrum-nexus is absent, let ExternalSecret apply pull the repaired
-            // key from the remote store; `verify_nexus_eso_secret` still enforces `exp_fp` before
-            // any Helm upgrade.
+            // if a prior failed rebuild left a stale mismatched key in `ferrum-nexus-credentials`,
+            // let ExternalSecret apply pull any repaired key from the remote store;
+            // `verify_nexus_eso_secret` still enforces `exp_fp` before any Helm upgrade.
             if actual_fp == exp_fp {
                 let _ =
                     self.ensure_immutable_nexus_eso_key_secret(tc, ns, &actual_fp, &verified_key)?;

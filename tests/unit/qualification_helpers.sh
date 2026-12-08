@@ -69,4 +69,57 @@ expect "state-addresses: managed resources, child modules included" \
 echo '{"format_version": "1.0"}' >"$tmpdir/empty-state.json"
 expect "state-addresses: empty state" "" "$("$run" state-addresses "$tmpdir/empty-state.json")"
 
+# Round-47 Sol F3: `provision` must refuse a saved stack prepared for a different authorized
+# region/provider/TTL/label or edited after `prepare`, before invoking ferrum-bastion.
+stub_bastion="$tmpdir/stub-bastion"
+cat >"$stub_bastion" <<'SH'
+#!/usr/bin/env bash
+echo "BASTION_SHOULD_NOT_RUN $*" >&2
+exit 99
+SH
+chmod +x "$stub_bastion"
+work_dir="$tmpdir/work"
+mkdir -p "$work_dir"
+printf 'apiVersion: bastion.ferrumedge.com/v1alpha1\n' >"$work_dir/ferrum-stack.yaml"
+printf '{"lock": 1}\n' >"$work_dir/ferrum-stack.lock"
+stack_sha=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$work_dir/ferrum-stack.yaml")
+lock_sha=$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$work_dir/ferrum-stack.lock")
+cat >"$work_dir/prepare.json" <<JSON
+{
+  "label": "bq-12345",
+  "lockSha256": "$lock_sha",
+  "provider": "aws",
+  "region": "eu-west-1",
+  "stackSha256": "$stack_sha",
+  "ttl": "60"
+}
+JSON
+out_err="$tmpdir/prov.err"
+if QUAL_PROVIDER=aws QUAL_REGION=eu-west-2 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+   QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-2 for 60 minutes" \
+   QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
+   "$run" provision >"$out_err" 2>&1; then
+  echo "FAIL: provision must reject region mismatch against prepare.json" >&2
+  fail=1
+elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
+  echo "FAIL: provision invoked bastion despite region mismatch" >&2
+  fail=1
+else
+  echo "ok: provision: rejects region mismatch against prepare.json before calling bastion"
+fi
+# Also refuse when stack file was modified after prepare.json was written.
+printf '# tampered\n' >>"$work_dir/ferrum-stack.yaml"
+if QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+   QUAL_AUTHORIZATION="I authorize billable aws resources in eu-west-1 for 60 minutes" \
+   QUAL_WORK="$work_dir" QUAL_BASTION="$stub_bastion" \
+   "$run" provision >"$out_err" 2>&1; then
+  echo "FAIL: provision must reject stack digest mismatch against prepare.json" >&2
+  fail=1
+elif grep -q 'BASTION_SHOULD_NOT_RUN' "$out_err"; then
+  echo "FAIL: provision invoked bastion despite stack digest mismatch" >&2
+  fail=1
+else
+  echo "ok: provision: rejects stack digest mismatch against prepare.json before calling bastion"
+fi
+
 exit "$fail"

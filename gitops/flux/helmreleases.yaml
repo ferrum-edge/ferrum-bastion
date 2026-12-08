@@ -92,6 +92,13 @@ spec:
       valuesFiles:
         - ./rendered/acme/prod/kubernetes/helm/charts/ferrum-nexus/values.yaml
         - ./rendered/acme/prod/kubernetes/values/ferrum-nexus.yaml
+  # Pin NEXUS_SECRET_KEY to a separately provisioned `immutable: true` Secret (key: `secret-key`,
+  # never managed by ExternalSecrets) so hourly ExternalSecret refreshes of
+  # `ferrum-nexus-credentials` rotate JWT/bootstrap/SMTP credentials without ever changing Nexus's
+  # encryption master key. Replace with the verified immutable Secret name (for example
+  # `ferrum-nexus-key-<first-12-hex-of-sha256>`) before the first sync.
+  values:
+    secretKeySecret: ferrum-nexus-key-replace-me
   install:
     remediation:
       retries: 3
