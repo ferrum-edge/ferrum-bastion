@@ -18,10 +18,11 @@
         adopt_legacy_target = sys.argv[10].lower() == "true"
         adopt_legacy_hosts = json.loads(sys.argv[11])
         inv_host = sys.argv[12]
+        rec_path = sys.argv[13]
 
         binding = bindings.get(product)
         norm_cfg = os.path.normpath(configured)
-        if not isinstance(binding, dict) or binding.get("status") in ("pending", "absent"):
+        if not isinstance(binding, dict) or binding.get("status") in ("pending", "absent", "deleted"):
             if os.path.exists(os.path.realpath(norm_cfg)):
                 sys.exit(
                     f"Refusing to remove {product} directory at {norm_cfg}: binding is not finalized"
@@ -41,8 +42,10 @@
                 f"{actual_real}, expected {expected_real}"
             )
         if not os.path.exists(expected_real):
-            print("UNCHANGED")
-            sys.exit(0)
+            sys.exit(
+                f"Refusing to report deletion of {product} data directory {expected_real}: "
+                f"directory is absent on host (remount the volume before running remove.yml)"
+            )
 
         def fd_mnt_id(fd):
             fdinfo = f"/proc/self/fdinfo/{fd}"
@@ -261,8 +264,14 @@
 
             # Pass 2: descriptor-confined bottom-up deletion checking BOTH st_dev AND per-fd mnt_id
             # on every opened child directory so even a same-filesystem bind mount added mid-wipe is refused.
-            def wipe_dir(cur_fd, cur_path):
+            # Retain root proof files (.bastion-id and .bastion-kept.json) until the entire subtree
+            # has been wiped cleanly so any mid-wipe interruption remains retryable.
+            proof_files = {id_name, kept_name}
+
+            def wipe_dir(cur_fd, cur_path, is_root=False):
                 for entry in os.listdir(cur_fd):
+                    if is_root and entry in proof_files:
+                        continue
                     est = os.lstat(entry, dir_fd=cur_fd)
                     if stat.S_ISDIR(est.st_mode):
                         if est.st_dev != root_dev:
@@ -270,14 +279,20 @@
                         cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
                         try:
                             assert_same_mount(cfd, f"{cur_path}/{entry}")
-                            wipe_dir(cfd, f"{cur_path}/{entry}")
+                            wipe_dir(cfd, f"{cur_path}/{entry}", is_root=False)
                         finally:
                             os.close(cfd)
                         os.rmdir(entry, dir_fd=cur_fd)
                     else:
                         os.unlink(entry, dir_fd=cur_fd)
 
-            wipe_dir(dfd, expected_real)
+            wipe_dir(dfd, expected_real, is_root=True)
+            # Only after all data entries are gone, remove the root proof files right before rmdir.
+            for pf in (kept_name, id_name):
+                try:
+                    os.unlink(pf, dir_fd=dfd)
+                except FileNotFoundError:
+                    pass
         finally:
             os.close(dfd)
 
@@ -285,6 +300,35 @@
         if lst.st_dev != fst.st_dev or lst.st_ino != fst.st_ino:
             sys.exit(f"Refusing to remove {product} data directory {expected_real}: changed during check")
         os.rmdir(expected_real)
+        # Journal verified deletion in bastion.json if the host record still exists so a retry
+        # after a later step failure does not misclassify the deleted directory as an offline disk.
+        if rec_path and os.path.isfile(rec_path):
+            with open(rec_path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            data_dirs = rec.get("dataDirs") if isinstance(rec.get("dataDirs"), dict) else {}
+            rec_bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
+            data_dirs.pop(product, None)
+            rec_bindings[product] = {
+                "configured": norm_cfg,
+                "realpath": expected_real,
+                "id": None,
+                "status": "deleted",
+            }
+            rec["dataDirs"] = data_dirs
+            rec["dataDirBindings"] = rec_bindings
+            tmp_rec = rec_path + ".tmp"
+            with open(tmp_rec, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_rec, 0o644)
+            os.replace(tmp_rec, rec_path)
+            rdfd = os.open(os.path.dirname(rec_path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(rdfd)
+            finally:
+                os.close(rdfd)
         print("CHANGED")
       - "{{ ferrum_host_remove_product }}"
       - "{{ ferrum_host_remove_configured_dir }}"
@@ -298,6 +342,7 @@
       - "{{ (ferrum_host_adopt_legacy_target | default(bastion_adopt_legacy_target | default(false)) | bool) | string }}"
       - "{{ (ferrum_host_adopt_legacy_target_hosts | default(bastion_adopt_legacy_target_hosts | default([]))) | to_json }}"
       - "{{ inventory_hostname }}"
+      - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
   register: ferrum_host_remove_dir_result
   changed_when: ferrum_host_remove_dir_result.stdout | trim == 'CHANGED'
   when:

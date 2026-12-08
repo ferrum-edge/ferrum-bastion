@@ -139,13 +139,18 @@ pub fn execute(
         if halted {
             break;
         }
-        if wave > 0 && !opts.pause_between_waves.is_zero() {
-            (exec.log)(&format!(
-                "pausing {}s before wave {}",
-                opts.pause_between_waves.as_secs(),
-                wave + 1
-            ));
-            std::thread::sleep(opts.pause_between_waves);
+        if wave > 0 {
+            if !opts.pause_between_waves.is_zero() {
+                (exec.log)(&format!(
+                    "pausing {}s before wave {}",
+                    opts.pause_between_waves.as_secs(),
+                    wave + 1
+                ));
+            }
+            if exec.runner.poll_sleep(opts.pause_between_waves) {
+                (exec.log)("interrupted during pause between waves; halting rollout");
+                break;
+            }
         }
         let mut wave_failed = false;
         for chunk in targets.chunks(opts.max_parallel.max(1)) {

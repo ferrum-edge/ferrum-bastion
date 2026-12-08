@@ -681,6 +681,8 @@ type FakeRule = (Vec<String>, FakeResponse);
 pub struct FakeRunner {
     calls: Arc<Mutex<Vec<CommandSpec>>>,
     rules: Arc<Mutex<Vec<FakeRule>>>,
+    poll_sleeps: Arc<Mutex<Vec<Duration>>>,
+    interrupt_poll_sleep: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeRunner {
@@ -728,6 +730,19 @@ impl FakeRunner {
     pub fn lines(&self) -> Vec<String> {
         self.calls().iter().map(CommandSpec::display).collect()
     }
+
+    pub fn set_poll_sleep_interrupted(&self, interrupted: bool) -> &Self {
+        self.interrupt_poll_sleep
+            .store(interrupted, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    pub fn poll_sleeps(&self) -> Vec<Duration> {
+        self.poll_sleeps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 fn contains_in_order(argv: &[String], tokens: &[String]) -> bool {
@@ -759,8 +774,13 @@ impl Runner for FakeRunner {
         }
     }
 
-    fn poll_sleep(&self, _dur: Duration) -> bool {
-        false
+    fn poll_sleep(&self, dur: Duration) -> bool {
+        self.poll_sleeps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dur);
+        self.interrupt_poll_sleep
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn simulated_clock(&self) -> bool {

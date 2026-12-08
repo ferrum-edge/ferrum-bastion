@@ -153,19 +153,30 @@
                         elif (live_id is None and kept_id is None) or (live_id is not None and kept_id == live_id):
                             kept_ok = True
 
-            def save_record(status_val, token_val):
+            def save_record(status_val, token_val, extra_fields=None):
                 new_b = {
                     "configured": norm_cfg,
                     "realpath": real,
                     "id": token_val,
                     "status": status_val,
                 }
-                if data_dirs.get(product) == real and bindings.get(product) == new_b:
+                if extra_fields:
+                    new_b.update(extra_fields)
+                groups = list(rec.get("groups")) if isinstance(rec.get("groups"), list) else []
+                new_groups = list(groups)
+                if product == "nexus" and "ferrum_nexus" not in new_groups:
+                    new_groups.append("ferrum_nexus")
+                elif product == "edge" and not (set(new_groups) & {"ferrum_edge", "ferrum_cp", "ferrum_dp"}):
+                    new_groups.append("ferrum_edge")
+                new_groups = sorted(set(new_groups))
+                if data_dirs.get(product) == real and bindings.get(product) == new_b and groups == new_groups:
                     return False
                 data_dirs[product] = real
                 bindings[product] = new_b
                 rec["dataDirs"] = data_dirs
                 rec["dataDirBindings"] = bindings
+                if new_groups:
+                    rec["groups"] = new_groups
                 tmp_path = rec_path + ".tmp"
                 with open(tmp_path, "w", encoding="utf-8") as fh:
                     json.dump(rec, fh, indent=2, sort_keys=True)
@@ -174,6 +185,11 @@
                     os.fsync(fh.fileno())
                 os.chmod(tmp_path, 0o644)
                 os.replace(tmp_path, rec_path)
+                rdfd = os.open(os.path.dirname(rec_path), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(rdfd)
+                finally:
+                    os.close(rdfd)
                 return True
 
             def install_token(token_val):
@@ -186,6 +202,7 @@
                         tf.flush()
                         os.fsync(tf.fileno())
                     os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    os.fsync(dfd)
                 except Exception:
                     try:
                         os.unlink(tmp_id, dir_fd=dfd)
@@ -196,6 +213,7 @@
             # Verify Era-1, in-progress binding, or Era-2 established bindings unless adopting.
             era2_verified = False
             resuming_binding = False
+            resuming_via = ""
             if prev_id and not adopt:
                 if prev_real != real:
                     sys.exit(
@@ -203,6 +221,7 @@
                         f"re-run with bastion_adopt_host=true to adopt a new directory"
                     )
                 if prev_status == "binding":
+                    resuming_via = prev_b.get("via", "")
                     if live_id is not None and live_id != prev_id:
                         sys.exit(
                             f"Refusing to resume {product} binding at {real}: live {id_name}={live_id!r} "
@@ -231,11 +250,23 @@
             if prev_id and not adopt:
                 final_id = prev_id
                 if resuming_binding and live_id is None:
-                    entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
-                    if entries and not kept_ok:
+                    # Before token installation, revalidate BOTH exact (dev, ino) AND recorded provenance.
+                    if prev_dev is None or prev_ino is None or int(fst.st_dev) != int(prev_dev) or int(fst.st_ino) != int(prev_ino):
                         sys.exit(
-                            f"Refusing to complete in-progress {product} binding at {real}: "
-                            f"non-empty directory lacks kept-data proof"
+                            f"Refusing to resume in-progress {product} binding at {real}: "
+                            f"directory dev/ino does not match verified binding target"
+                        )
+                    entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
+                    via_ok = (
+                        (resuming_via in ("era2", "adopt", "legacy_persist"))
+                        or (resuming_via == "kept" and kept_ok)
+                        or (resuming_via == "legacy_unit" and unit_proven_non_symlink())
+                        or (resuming_via == "empty" and not entries)
+                    )
+                    if not via_ok:
+                        sys.exit(
+                            f"Refusing to resume in-progress {product} binding at {real}: "
+                            f"provenance '{resuming_via}' no longer holds"
                         )
                     install_token(final_id)
                     changed = True
@@ -254,16 +285,31 @@
                     is_legacy_product
                     and unit_proven_non_symlink()
                     and (not prev_real or prev_real == real)
-                    and prev_status not in ("pending", "absent")
+                    and prev_status not in ("pending", "absent", "deleted")
                 )
-                if entries and not (adopt or kept_ok or era2_verified or legacy_unit_ok):
+                if adopt:
+                    via = "adopt"
+                elif kept_ok:
+                    via = "kept"
+                elif era2_verified:
+                    via = "era2"
+                elif legacy_unit_ok:
+                    via = "legacy_unit"
+                elif not entries:
+                    via = "empty"
+                else:
                     sys.exit(
                         f"Refusing to bind non-empty unowned {product} directory {real}: {entries[:5]}"
                     )
                 final_id = secrets.token_hex(16)
-                # Crash-safe 4-step protocol: persist in-progress binding BEFORE installing .bastion-id,
-                # then promote to bound, and only then unlink .bastion-kept.json.
-                if save_record("binding", final_id):
+                # Crash-safe 4-step protocol: persist in-progress binding with verified (dev, ino, via)
+                # BEFORE installing .bastion-id, then promote to bound (dropping dev/ino/via), and only
+                # then unlink .bastion-kept.json.
+                if save_record(
+                    "binding",
+                    final_id,
+                    extra_fields={"dev": int(fst.st_dev), "ino": int(fst.st_ino), "via": via},
+                ):
                     changed = True
                 install_token(final_id)
                 changed = True
@@ -272,8 +318,11 @@
                 changed = True
 
             # Only AFTER bastion.json is atomically updated to status=bound, consume the kept-data marker.
-            if kept_present and stat.S_ISREG(kst.st_mode) and (kept_ok or adopt or resuming_binding or (prev_id == final_id and live_id == final_id)):
+            if kept_present and stat.S_ISREG(kst.st_mode) and (
+                kept_ok or adopt or resuming_binding or (prev_id == final_id and live_id == final_id)
+            ):
                 os.unlink(kept_name, dir_fd=dfd)
+                os.fsync(dfd)
                 changed = True
 
             print("CHANGED" if changed else "UNCHANGED")

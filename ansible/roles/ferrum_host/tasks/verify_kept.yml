@@ -71,6 +71,15 @@
 - name: Allow the removal of data this stack's removal kept
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: "{{ (bastion_remove_data | default(false) | bool) and ferrum_host_remove_data_present | length > 0 }}"
+    ferrum_host_authorized_remove_products: >-
+      {%- set prods = [] -%}
+      {%- for p in ['edge', 'nexus'] -%}
+      {%- set cur = ferrum_host_resolved_paths[p] -%}
+      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
+      {%- set _ = prods.append(p) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ prods }}
     ferrum_host_verified_data_dir_bindings: >-
       {%- set out = {} -%}
       {%- for p in ['edge', 'nexus'] -%}

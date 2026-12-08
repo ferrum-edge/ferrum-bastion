@@ -28951,3 +28951,92 @@ exit 0
         "standalone deploy.sh must stage key A into deleted pin even when Deployment already references pin"
     );
 }
+
+#[test]
+fn rollout_pause_between_waves_exits_promptly_on_interrupt() {
+    let f = Fixture::new("local-compose");
+    std::fs::write(
+        f.dir.join("ferrum-stack.yaml"),
+        r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: pause-int
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: local
+  products:
+    edge:
+      enabled: true
+      mode: file
+    foundry:
+      enabled: false
+  environments:
+    - name: dev
+      rollout:
+        pauseBetweenWavesSeconds: 1800
+        waves:
+          - [wave-a]
+          - [wave-b]
+      targets:
+        - name: wave-a
+          type: compose
+          compose:
+            projectName: pause-a
+            bindAddress: 127.0.0.1
+            ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000}
+        - name: wave-b
+          type: compose
+          compose:
+            projectName: pause-b
+            bindAddress: 127.0.0.1
+            ports: {proxyHttp: 8001, proxyHttps: 8444, admin: 9001}
+"#,
+    )
+    .unwrap();
+    let r = FakeRunner::new();
+    r.ok(
+        &["docker", "compose", "version"],
+        "Docker Compose version v2.30.0",
+    )
+    .ok(&["docker", "info"], "daemon-pause-1")
+    .ok(&["docker", "ps"], "")
+    .ok(&["docker", "network", "ls"], "")
+    .ok(&["docker", "volume", "ls"], "")
+    .ok(&["docker", "compose", "ps"], COMPOSE_PS)
+    .set_poll_sleep_interrupted(true);
+
+    let (lock_exit, _lock_out, lock_err) = f.run(&r, &["lock"]);
+    assert_eq!(lock_exit, 0, "lock failed: {lock_err}");
+
+    let (exit, out, err) = f.run(&r, &["deploy", "--env", "dev", "-o", "json"]);
+    assert_eq!(
+        exit, 4,
+        "expected partial exit after wave 0 interrupted during pause: out={out} err={err}"
+    );
+    assert!(
+        r.poll_sleeps()
+            .contains(&std::time::Duration::from_secs(1800)),
+        "expected poll_sleep(30m), got {:?}",
+        r.poll_sleeps()
+    );
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["status"], "partial");
+    let steps = doc["steps"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|s| s["target"] == "wave-a" && s["status"] == "succeeded")
+    );
+    assert!(
+        steps
+            .iter()
+            .all(|s| s["target"] != "wave-b" || s["status"] == "pending")
+    );
+    // Environment lock must have been released so a follow-up deploy/status is not blocked by BST-5001.
+    let (_exit2, _out2, err2) = f.run(&r, &["status", "--env", "dev", "-o", "json"]);
+    assert!(
+        !err2.contains("BST-5001"),
+        "environment lock remained held: {err2}"
+    );
+}

@@ -37,3 +37,4 @@
         msg: >-
           remove-check: runs={{ 'yes' if ferrum_host_remove_runs | bool else 'no' }}
           dirs={{ ferrum_host_removable_data_dirs | map('basename') | join(',') }}
+          auth={{ ferrum_host_authorized_remove_products | default([]) | join(',') }}

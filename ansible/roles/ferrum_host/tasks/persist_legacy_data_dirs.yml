@@ -19,6 +19,26 @@
         changed = False
         final_bindings = dict(rec.get("dataDirBindings")) if isinstance(rec.get("dataDirBindings"), dict) else {}
         data_dirs = dict(rec.get("dataDirs")) if isinstance(rec.get("dataDirs"), dict) else {}
+
+        def write_record():
+            rec["dataDirs"] = data_dirs
+            rec["dataDirBindings"] = final_bindings
+            tmp_path = rec_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o644)
+            os.replace(tmp_path, rec_path)
+            rdfd = os.open(os.path.dirname(rec_path), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(rdfd)
+            finally:
+                os.close(rdfd)
+
+        # Phase 1: Validate every product BEFORE mutating any directory or bastion.json.
+        plan = []
         for p, b in sorted(bindings.items()):
             if not isinstance(b, dict):
                 continue
@@ -29,13 +49,12 @@
             exp_dev = b.get("expected_dev")
             exp_ino = b.get("expected_ino")
             exp_id = b.get("expected_id")
-            if status in ("absent", "pending") or exp_exists is False:
+            if status in ("absent", "pending", "deleted") or exp_exists is False:
                 if cfg and os.path.exists(os.path.realpath(os.path.normpath(cfg))):
                     sys.exit(
                         f"Refusing to persist {p} absence at {cfg}: directory appeared since preflight"
                     )
-                final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
-                data_dirs.pop(p, None)
+                plan.append((p, "absent", cfg, real, None, None, None, None))
                 continue
             if not real or real == "/":
                 continue
@@ -71,13 +90,47 @@
                             f"Refusing to persist legacy {p} binding at {real}: live {id_name}={live_id!r} "
                             f"does not match preflight {exp_id!r}"
                         )
-                    dir_id = exp_id
+                    plan.append((p, "existing_id", cfg, real, exp_id, int(fst.st_dev), int(fst.st_ino), b.get("via")))
                 else:
                     if live_id is not None:
                         sys.exit(
                             f"Refusing to persist legacy {p} binding at {real}: unexpected {id_name} appeared since preflight"
                         )
-                    dir_id = secrets.token_hex(16)
+                    intended_id = b.get("id") if (isinstance(b.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", b.get("id"))) else secrets.token_hex(16)
+                    plan.append((p, "mint_id", cfg, real, intended_id, int(fst.st_dev), int(fst.st_ino), b.get("via") or "legacy_persist"))
+            finally:
+                os.close(dfd)
+
+        # Phase 2: Persist each product atomically (in-progress binding -> .bastion-id -> bound).
+        for p, mode, cfg, real, dir_id, exp_dev, exp_ino, via in plan:
+            if mode == "absent":
+                new_b = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
+                if final_bindings.get(p) != new_b or p in data_dirs:
+                    final_bindings[p] = new_b
+                    data_dirs.pop(p, None)
+                    write_record()
+                    changed = True
+                continue
+            if mode == "mint_id":
+                # Persist per-product in-progress binding BEFORE installing .bastion-id so any
+                # interruption leaves a reconcilable journal entry rather than an unrecorded token.
+                final_bindings[p] = {
+                    "configured": cfg,
+                    "realpath": real,
+                    "id": dir_id,
+                    "status": "binding",
+                    "dev": exp_dev,
+                    "ino": exp_ino,
+                    "via": via,
+                }
+                data_dirs[p] = real
+                write_record()
+                changed = True
+                dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    fst = os.fstat(dfd)
+                    if int(fst.st_dev) != exp_dev or int(fst.st_ino) != exp_ino:
+                        sys.exit(f"Refusing to install {id_name} in {real}: directory changed before write")
                     tmp_id = f"{id_name}.tmp.{os.getpid()}"
                     tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
                     try:
@@ -87,27 +140,21 @@
                             tf.flush()
                             os.fsync(tf.fileno())
                         os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                        os.fsync(dfd)
                     except Exception:
                         try:
                             os.unlink(tmp_id, dir_fd=dfd)
                         except OSError:
                             pass
                         raise
-                    changed = True
-            finally:
-                os.close(dfd)
-            final_bindings[p] = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
-            data_dirs[p] = real
-        if rec.get("dataDirs") != data_dirs or rec.get("dataDirBindings") != final_bindings:
-            rec["dataDirs"] = data_dirs
-            rec["dataDirBindings"] = final_bindings
-            tmp_path = rec_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump(rec, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-            os.chmod(tmp_path, 0o644)
-            os.replace(tmp_path, rec_path)
-            changed = True
+                finally:
+                    os.close(dfd)
+            new_b = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
+            if final_bindings.get(p) != new_b or data_dirs.get(p) != real:
+                final_bindings[p] = new_b
+                data_dirs[p] = real
+                write_record()
+                changed = True
         print("CHANGED" if changed else "UNCHANGED")
       - "{{ ferrum_host_config_dir }}/bastion.json"
       - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"

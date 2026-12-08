@@ -16,6 +16,18 @@
       {{ dirs }}
     ferrum_host_upgrade_record: "{{ ferrum_host_record_raw.content | b64decode | from_json }}"
 
+- name: Refuse adding unrecorded Ferrum Foundry via upgrade.yml
+  ansible.builtin.assert:
+    that:
+      - >-
+        ('ferrum_foundry' not in ferrum_host_groups)
+        or ((ferrum_host_upgrade_record.groups | default([])) | length == 0)
+        or ('ferrum_foundry' in (ferrum_host_upgrade_record.groups | default([])))
+    fail_msg: >-
+      Refusing upgrade on {{ inventory_hostname }}: ferrum_foundry is not recorded in
+      {{ ferrum_host_config_dir }}/bastion.json groups. Run site.yml to deploy Foundry first.
+    quiet: true
+
 - name: Require configured upgrade data directories to be canonical non-root absolute paths
   ansible.builtin.assert:
     that:
@@ -162,6 +174,21 @@
       {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is root, a symlink, or has an invalid ' ~ ferrum_host_dir_id_file) -%}
       {%- elif (p == 'edge') and ((ferrum_edge_install_method | default('binary')) == 'binary') and (cur.realpath != '/var/lib/ferrum') -%}
       {%- set _ = errs.append('edge: binary install resolved away from /var/lib/ferrum (' ~ cur.realpath ~ ')') -%}
+      {%- elif rec_id and (rec_status == 'binding') -%}
+      {%- set via = rec_b.get('via', '') -%}
+      {%- set b_dev_ino_ok = (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none)
+            and (cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')) -%}
+      {%- set b_via_ok = (via in ['era2', 'adopt', 'legacy_persist'])
+            or ((via == 'kept') and marker_ok.get(p, false))
+            or ((via == 'legacy_unit') and unit_ok)
+            or ((via == 'empty') and (not dir_nonempty)) -%}
+      {%- if cur.realpath != rec_real -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif not cur.exists -%}
+      {%- set _ = errs.append(p ~ ': in-progress binding directory ' ~ rec_real ~ ' is absent on host') -%}
+      {%- elif (cur.id != rec_id) and not ((cur.id is none) and b_dev_ino_ok and b_via_ok) -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' in-progress binding identity or provenance does not match') -%}
+      {%- endif -%}
       {%- elif rec_id -%}
       {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
@@ -174,7 +201,7 @@
       {%- elif (not cur.exists) or not (((cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino'))) or marker_id_ok.get(p, false)) -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified') -%}
       {%- endif -%}
-      {%- elif rec_status in ['pending', 'absent'] -%}
+      {%- elif rec_status in ['pending', 'absent', 'deleted'] -%}
       {%- if cur.exists and (dir_nonempty or (cur.id is not none)) and (not marker_ok.get(p, false)) -%}
       {%- set _ = errs.append(p ~ ': unowned directory exists at ' ~ cur.realpath ~ ' while binding is ' ~ rec_status) -%}
       {%- endif -%}

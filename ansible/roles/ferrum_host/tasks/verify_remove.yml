@@ -48,19 +48,45 @@
   ansible.builtin.assert:
     that:
       - >-
-        ((ferrum_host_recorded_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length == 0)
-         or (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0))
+        (not ferrum_host_recorded_needs_edge)
+        or (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0)
       - "'ferrum_foundry' not in ferrum_host_recorded_groups or 'ferrum_foundry' in ferrum_host_groups"
-      - "'ferrum_nexus' not in ferrum_host_recorded_groups or 'ferrum_nexus' in ferrum_host_groups"
+      - "(not ferrum_host_recorded_needs_nexus) or ('ferrum_nexus' in ferrum_host_groups)"
     fail_msg: >-
       {{ ferrum_host_config_dir }}/bastion.json on {{ inventory_hostname }} records Ferrum
-      group(s) {{ ferrum_host_recorded_groups | join(', ') }}, but the current inventory places
-      this host only in {{ (ferrum_host_groups | default([])) | join(', ') | default('(none)', true) }}.
+      group(s) {{ ferrum_host_recorded_groups | join(', ') | default('(none)', true) }} and data
+      directory product(s) {{ ferrum_host_recorded_products | join(', ') | default('(none)', true) }},
+      but the current inventory places this host only in
+      {{ (ferrum_host_groups | default([])) | join(', ') | default('(none)', true) }}.
       Refusing removal because omitted product role(s) would remain live while the ownership record
       is deleted; restore the host to its recorded Ferrum group(s) and re-run remove.yml.
     quiet: true
   vars:
     ferrum_host_recorded_groups: "{{ ferrum_host_remove_record.groups | default([]) }}"
+    ferrum_host_rec_dirs_map: >-
+      {{ ferrum_host_remove_record.dataDirs
+         if (ferrum_host_remove_record.dataDirs is defined and ferrum_host_remove_record.dataDirs is mapping)
+         else {} }}
+    ferrum_host_rec_bind_map: >-
+      {{ ferrum_host_remove_record.dataDirBindings
+         if (ferrum_host_remove_record.dataDirBindings is defined and ferrum_host_remove_record.dataDirBindings is mapping)
+         else {} }}
+    ferrum_host_recorded_needs_edge: >-
+      {{ ((ferrum_host_recorded_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+         or ('edge' in ferrum_host_rec_dirs_map)
+         or (('edge' in ferrum_host_rec_bind_map)
+             and ((ferrum_host_rec_bind_map['edge'].get('status') if (ferrum_host_rec_bind_map['edge'] is mapping) else '')
+                  not in ['absent', 'deleted'])) }}
+    ferrum_host_recorded_needs_nexus: >-
+      {{ ('ferrum_nexus' in ferrum_host_recorded_groups)
+         or ('nexus' in ferrum_host_rec_dirs_map)
+         or (('nexus' in ferrum_host_rec_bind_map)
+             and ((ferrum_host_rec_bind_map['nexus'].get('status') if (ferrum_host_rec_bind_map['nexus'] is mapping) else '')
+                  not in ['absent', 'deleted'])) }}
+    ferrum_host_recorded_products: >-
+      {{ (['edge'] if ferrum_host_recorded_needs_edge else [])
+         + (['foundry'] if ('ferrum_foundry' in ferrum_host_recorded_groups) else [])
+         + (['nexus'] if ferrum_host_recorded_needs_nexus else []) }}
   when: ferrum_host_remove_record_stat.stat.exists
 
 - name: Resolve candidate removal data directories on the host
@@ -133,12 +159,17 @@
                       and ((m.target | default('')) | length == 0)
                       and ((ferrum_host_adopt_legacy_target | bool)
                            or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))) -%}
-      {%- if ((m.realpath is not defined) or (m.realpath == cur.realpath))
+      {%- set marker_dev_ino_ok = (((m.dev is not defined) and (m.ino is not defined))
+            or ((m.dev is defined) and (m.ino is defined) and (m.dev == cur.dev) and (m.ino == cur.ino))) -%}
+      {%- if marker_dev_ino_ok
+             and (not (cur.has_symlink_component | default(false)))
+             and ((m.realpath is not defined) or (m.realpath == cur.realpath))
              and (((cur.id is none) and ((m.id is not defined) or (m.id is none)))
                   or ((cur.id is not none) and ((m.id | default('')) == cur.id))) -%}
       {%- set _ = marker_legacy_ok.update({p: true}) -%}
       {%- endif -%}
-      {%- if (m.realpath is defined) and (m.realpath == cur.realpath)
+      {%- if marker_dev_ino_ok
+             and (m.realpath is defined) and (m.realpath == cur.realpath)
              and (m.id is defined) and (m.id is string) and (m.id is match('^[0-9a-f]{32}$'))
              and (cur.id == m.id) -%}
       {%- set _ = marker_id_ok.update({p: true}) -%}
@@ -146,16 +177,24 @@
       {%- endif -%}
       {%- endfor -%}
       {%- set products = [] -%}
-      {%- set edge_active = (ferrum_host_remove_has_edge_group | bool)
+      {%- set rec_groups = ferrum_host_remove_record.groups | default([]) -%}
+      {%- set has_rec_groups = (rec_groups | length) > 0 -%}
+      {%- set edge_recorded = ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
             or ('edge' in ferrum_host_remove_recorded_data_dirs)
-            or ('edge' in ferrum_host_remove_recorded_bindings)
-            or ((not (ferrum_host_remove_has_data_dirs | bool)) and ((ferrum_host_groups | length) == 0)) -%}
-      {%- set nexus_active = (ferrum_host_remove_has_nexus_group | bool)
+            or ('edge' in ferrum_host_remove_recorded_bindings) -%}
+      {%- set nexus_recorded = ('ferrum_nexus' in rec_groups)
             or ('nexus' in ferrum_host_remove_recorded_data_dirs)
-            or ('nexus' in ferrum_host_remove_recorded_bindings)
-            or ((not (ferrum_host_remove_has_data_dirs | bool)) and ((ferrum_host_groups | length) == 0)) -%}
-      {%- if edge_active -%}{%- set _ = products.append('edge') -%}{%- endif -%}
-      {%- if nexus_active -%}{%- set _ = products.append('nexus') -%}{%- endif -%}
+            or ('nexus' in ferrum_host_remove_recorded_bindings) -%}
+      {%- set edge_active = edge_recorded or ((not has_rec_groups) and (ferrum_host_remove_has_edge_group | bool))
+            or ((not (ferrum_host_remove_has_data_dirs | bool)) and (not has_rec_groups) and ((ferrum_host_groups | length) == 0)) -%}
+      {%- set nexus_active = nexus_recorded or ((not has_rec_groups) and (ferrum_host_remove_has_nexus_group | bool))
+            or ((not (ferrum_host_remove_has_data_dirs | bool)) and (not has_rec_groups) and ((ferrum_host_groups | length) == 0)) -%}
+      {%- set auth_products = [] -%}
+      {%- if edge_active -%}{%- set _ = products.append('edge') -%}{%- set _ = auth_products.append('edge') -%}{%- endif -%}
+      {%- if ('ferrum_foundry' in rec_groups) or ((not has_rec_groups) and ('ferrum_foundry' in ferrum_host_groups)) -%}
+      {%- set _ = auth_products.append('foundry') -%}
+      {%- endif -%}
+      {%- if nexus_active -%}{%- set _ = products.append('nexus') -%}{%- set _ = auth_products.append('nexus') -%}{%- endif -%}
       {%- for p in products -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
       {%- set um = unit_meta.get(p ~ '_unit', {}) -%}
@@ -166,22 +205,66 @@
       {%- set rec_real = rec_b.get('realpath', ferrum_host_remove_recorded_data_dirs.get(p, '')) -%}
       {%- set rec_id = rec_b.get('id') -%}
       {%- set rec_status = rec_b.get('status') -%}
-      {%- set is_era2 = (not rec_id) and (rec_status not in ['pending', 'absent'])
+      {%- set is_era2 = (not rec_id) and (rec_status not in ['pending', 'absent', 'deleted', 'binding'])
                         and (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none) -%}
       {%- set is_era3 = (ferrum_host_remove_has_data_dirs | bool) and (not rec_id) and (not is_era2)
-                        and (rec_status not in ['pending', 'absent']) and (rec_real | length > 0) -%}
+                        and (rec_status not in ['pending', 'absent', 'deleted', 'binding']) and (rec_real | length > 0) -%}
       {%- set is_era4 = not (ferrum_host_remove_has_data_dirs | bool) -%}
       {%- if cur.islink or cur.id_invalid or (cur.realpath == '/') or (not (cur.realpath is match('^/'))) -%}
       {%- set _ = errs.append(
             p ~ ': configured path ' ~ cur.configured
             ~ ' is root, a symlink, or has an invalid ' ~ ferrum_host_dir_id_file) -%}
+      {%- elif rec_id and (rec_status == 'binding') -%}
+      {%- set via = rec_b.get('via', '') -%}
+      {%- set b_dev_ino_ok = (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none)
+            and (cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')) -%}
+      {%- set b_via_ok = (via in ['era2', 'adopt', 'legacy_persist'])
+            or ((via == 'kept') and (marker_id_ok.get(p, false) if (cur.has_symlink_component | default(false)) else marker_legacy_ok.get(p, false)))
+            or ((via == 'legacy_unit') and unit_ok)
+            or (via == 'empty') -%}
+      {%- if cur.realpath != rec_real -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif not cur.exists -%}
+      {%- set _ = errs.append(p ~ ': in-progress binding directory ' ~ rec_real ~ ' is absent on host') -%}
+      {%- elif cur.id == rec_id -%}
+      {%- set entry = {
+            'configured': cur.configured,
+            'realpath': rec_real,
+            'id': rec_id,
+            'expected_exists': true,
+            'expected_dev': cur.dev,
+            'expected_ino': cur.ino,
+            'expected_id': rec_id,
+            'status': 'bound',
+          } -%}
+      {%- set _ = verified.update({p: entry}) -%}
+      {%- set _ = persist.update({p: entry}) -%}
+      {%- elif (cur.id is none) and b_dev_ino_ok and b_via_ok -%}
+      {%- set entry = {
+            'configured': cur.configured,
+            'realpath': rec_real,
+            'id': rec_id,
+            'expected_exists': true,
+            'expected_dev': cur.dev,
+            'expected_ino': cur.ino,
+            'expected_id': none,
+            'via': via,
+            'status': 'binding',
+          } -%}
+      {%- set _ = verified.update({p: entry}) -%}
+      {%- set _ = persist.update({p: entry}) -%}
+      {%- else -%}
+      {%- set _ = errs.append(p ~ ': in-progress binding at ' ~ rec_real ~ ' could not be verified (re-run site.yml first)') -%}
+      {%- endif -%}
       {%- elif rec_id -%}
       {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
-      {%- elif cur.exists and (cur.id != rec_id) -%}
+      {%- elif not cur.exists -%}
+      {%- set _ = errs.append(
+            p ~ ': recorded data directory ' ~ rec_real
+            ~ ' is absent on host (remount the volume before running remove.yml)') -%}
+      {%- elif cur.id != rec_id -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded ' ~ ferrum_host_dir_id_file) -%}
-      {%- elif (rec_status == 'binding') and (not cur.exists) -%}
-      {%- set _ = errs.append(p ~ ': binding is in progress without finalized directory at ' ~ cur.realpath) -%}
       {%- else -%}
       {%- set _ = verified.update({p: {'configured': cur.configured, 'realpath': rec_real, 'id': rec_id, 'status': 'bound'}}) -%}
       {%- endif -%}
@@ -205,6 +288,7 @@
             'expected_dev': cur.dev,
             'expected_ino': cur.ino,
             'expected_id': cur.id,
+            'via': 'era2',
             'status': ('bound' if cur.id else 'legacy_proven'),
           } -%}
       {%- set _ = verified.update({p: entry}) -%}
@@ -214,7 +298,7 @@
             p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified '
             ~ '(re-run site.yml with bastion_adopt_host=true after verifying the volume)') -%}
       {%- endif -%}
-      {%- elif rec_status in ['pending', 'absent'] or ((ferrum_host_remove_has_data_dirs | bool) and (not is_era3)) -%}
+      {%- elif rec_status in ['pending', 'absent', 'deleted'] or ((ferrum_host_remove_has_data_dirs | bool) and (not is_era3)) -%}
       {%- if cur.exists -%}
       {%- set _ = errs.append(
             p ~ ': directory exists at ' ~ cur.realpath ~ ' while binding is '
@@ -222,13 +306,14 @@
       {%- endif -%}
       {%- else -%}
       {# Era-3 (path-only dataDirs) or Era-4 (pre-dataDirs legacy record): require unit or marker provenance. #}
+      {%- set require_strong_marker = unit_has_symlink or (cur.has_symlink_component | default(false)) -%}
       {%- if is_era3 and (cur.realpath != rec_real) -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
       {%- elif (unit_real | length) > 0 and unit_has_symlink and (not marker_id_ok.get(p, false)) -%}
       {%- set _ = errs.append(p ~ ': installed unit path ' ~ um.get('configured', '') ~ ' contains a symlink component without an identity-bearing marker') -%}
       {%- elif (unit_real | length) > 0 and unit_real != cur.realpath -%}
       {%- set _ = errs.append(p ~ ': installed unit uses ' ~ unit_real ~ ', configured resolves to ' ~ cur.realpath) -%}
-      {%- elif (not unit_ok) and (not (marker_id_ok.get(p, false) if unit_has_symlink else marker_legacy_ok.get(p, false))) -%}
+      {%- elif (not unit_ok) and (not (marker_id_ok.get(p, false) if require_strong_marker else marker_legacy_ok.get(p, false))) -%}
       {%- if cur.exists -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' has no verified unit or kept-data provenance') -%}
       {%- else -%}
@@ -257,6 +342,7 @@
             'expected_dev': cur.dev,
             'expected_ino': cur.ino,
             'expected_id': cur.id,
+            'via': ('legacy_unit' if unit_ok else 'kept'),
             'status': ('bound' if cur.id else 'legacy_proven'),
           } -%}
       {%- set _ = verified.update({p: entry}) -%}
@@ -264,7 +350,7 @@
       {%- endif -%}
       {%- endif -%}
       {%- endfor -%}
-      {{ {'errors': errs, 'verified': verified, 'persist': persist, 'needs_persist': ((persist | length) > 0)} }}
+      {{ {'errors': errs, 'verified': verified, 'persist': persist, 'needs_persist': ((persist | length) > 0), 'auth_products': auth_products} }}
   when: ferrum_host_remove_record_stat.stat.exists
 
 - name: Refuse removal when data-directory ownership or provenance fails
@@ -282,6 +368,7 @@
 - name: Allow removal using verified data-directory bindings
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: true
+    ferrum_host_authorized_remove_products: "{{ ferrum_host_remove_eval.auth_products | default([]) }}"
     ferrum_host_needs_legacy_persist: "{{ ferrum_host_remove_eval.needs_persist | default(false) | bool }}"
     ferrum_host_legacy_persist_bindings: "{{ ferrum_host_remove_eval.persist | default({}) }}"
     ferrum_host_verified_data_dir_bindings: "{{ ferrum_host_remove_eval.verified | default({}) }}"

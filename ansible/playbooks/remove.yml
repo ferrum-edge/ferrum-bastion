@@ -87,7 +87,9 @@
       ansible.builtin.include_role:
         name: ferrum_nexus
         tasks_from: remove.yml
-      when: ferrum_host_remove_runs | default(false) | bool
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'nexus' in (ferrum_host_authorized_remove_products | default([]))"
 
 - name: Remove Ferrum Foundry
   hosts: ferrum_foundry
@@ -96,7 +98,9 @@
       ansible.builtin.include_role:
         name: ferrum_foundry
         tasks_from: remove.yml
-      when: ferrum_host_remove_runs | default(false) | bool
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'foundry' in (ferrum_host_authorized_remove_products | default([]))"
 
 # Data planes before control planes.
 - name: Remove Ferrum Edge gateways and data planes
@@ -106,7 +110,9 @@
       ansible.builtin.include_role:
         name: ferrum_edge
         tasks_from: remove.yml
-      when: ferrum_host_remove_runs | default(false) | bool
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'edge' in (ferrum_host_authorized_remove_products | default([]))"
 
 - name: Remove Ferrum Edge control planes
   hosts: ferrum_cp
@@ -115,7 +121,9 @@
       ansible.builtin.include_role:
         name: ferrum_edge
         tasks_from: remove.yml
-      when: ferrum_host_remove_runs | default(false) | bool
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'edge' in (ferrum_host_authorized_remove_products | default([]))"
 
 - name: Remove host preparation and the ownership record
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus

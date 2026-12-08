@@ -30,7 +30,7 @@
             status = b.get("status", "bound")
             expected_real = b.get("realpath")
             configured = b.get("configured") or expected_real or ""
-            if status in ("pending", "absent"):
+            if status in ("pending", "absent", "deleted"):
                 if configured and os.path.exists(os.path.realpath(os.path.normpath(configured))):
                     sys.exit(
                         f"Refusing to mark {product} directory at {configured}: binding is {status}"
@@ -48,7 +48,10 @@
                     f"{actual_real}, expected {expected_real}"
                 )
             if not os.path.exists(expected_real):
-                continue
+                sys.exit(
+                    f"Refusing to delete bastion.json before marking {product} directory "
+                    f"{expected_real}: directory is absent on host (remount the volume first)"
+                )
             dfd = os.open(expected_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 fst = os.fstat(dfd)
@@ -119,6 +122,7 @@
                         tf.flush()
                         os.fsync(tf.fileno())
                     os.replace(tmp_name, marker_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    os.fsync(dfd)
                 except Exception:
                     try:
                         os.unlink(tmp_name, dir_fd=dfd)
