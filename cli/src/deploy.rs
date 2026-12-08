@@ -299,6 +299,14 @@ fn run_target(
             lease_held = true;
         }
         let mut run = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if exec
+            .remapped_nexus_eso
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
+        {
+            run.remapped_nexus_eso_targets.insert(name.to_string());
+        }
         if let Some(r) = run.step_mut(&s.id) {
             r.finished_at = Some(Utc::now().rfc3339());
             match &res {

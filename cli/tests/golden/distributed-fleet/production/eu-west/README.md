@@ -36,5 +36,5 @@ Create Secrets with `kubectl create` or `kubectl apply --server-side`, never cli
 Remove (PersistentVolumeClaims are kept):
 
 ```sh
-./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults
+BASTION_CONFIRM=production BASTION_ALLOW_PROTECTED=1 ./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults
 ```

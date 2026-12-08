@@ -58,7 +58,8 @@
       ((item.content | b64decode | from_json).target | default('') == ferrum_host_target)
       or ((ferrum_host_target | length > 0)
           and ((item.content | b64decode | from_json).target | default('') | length == 0)
-          and (ferrum_host_adopt_legacy_target | bool))
+          and ((ferrum_host_adopt_legacy_target | bool)
+               or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))
 
 - name: Collect what belongs to an installation Bastion did not record
   ansible.builtin.set_fact:

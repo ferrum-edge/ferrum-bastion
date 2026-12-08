@@ -697,13 +697,19 @@ Recovery:
   detach or delete the `ApplicationSet` (with `preserveResourcesOnDeletion: true` keeping live
   resources intact), protect persistent PVCs and Secrets, delete the non-Helm workload objects, and
   install with `ferrum-bastion deploy`.
-- **Intentional target rename:** updating `ConfigMap/<ns>/ferrum-bastion-target` alone leaves the
-  old target's local deployment record (`<state>/deployments/<stack>/<env>/<old>.json`) in place,
-  which still triggers `BST-5210` on same-namespace sibling checks. Either destroy the old target
-  first and redeploy under the new name, or (for an intentional in-place rename with preserved
-  workloads) verify no other target uses the namespace and migrate **both**
-  `ConfigMap/<ns>/ferrum-bastion-target` (`data.target`) and the local state files
-  (`<state>/deployments/<stack>/<env>/<old>.json` and `<state>/deployed/<stack>/<env>/<old>`).
+- **Intentional target rename:** a regular `destroy` (without `--delete-data`) retains both
+  `<state>/deployments/<stack>/<env>/<old>.json` and `ConfigMap/<ns>/ferrum-bastion-target`, so
+  redeploying under a new target name still triggers `BST-5210`. Either remove the old target
+  completely first with `ferrum-bastion destroy --env <env> --target <old> --confirm <env> --delete-data`
+  (when no retained PVCs or referenced Nexus database keep the binding) and redeploy under the new
+  name, or — for an intentional in-place rename with preserved workloads or retained data — verify
+  no other target uses the namespace and migrate all three together:
+  1. Update `ConfigMap/<ns>/ferrum-bastion-target` `.data.target` from `<old>` to `<new>`.
+  2. Rename `<state>/deployments/<stack>/<env>/<old>.json` to `<new>.json` **and** update the
+     embedded `"target"` JSON field inside that file to `"<new>"` (otherwise the next deploy writes
+     back to `<old>.json` and trips sibling checks again).
+  3. Rename `<state>/deployed/<stack>/<env>/<old>` to `<state>/deployed/<stack>/<env>/<new>` (if
+     present), then re-run `ferrum-bastion deploy` so rendered metadata matches `<new>`.
 - **Two distinct targets:** give each target its own namespace, or destroy the existing target first
   with `--delete-data`.
 

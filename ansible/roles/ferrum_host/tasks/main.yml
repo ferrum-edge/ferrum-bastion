@@ -29,7 +29,8 @@
         (ferrum_host_record.target | default('') == ferrum_host_target)
         or ((ferrum_host_target | length > 0)
             and (ferrum_host_record.target | default('') | length == 0)
-            and (ferrum_host_adopt_legacy_target | bool))
+            and ((ferrum_host_adopt_legacy_target | bool)
+                 or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))
     fail_msg: >-
       {{ ferrum_host_config_dir }}/bastion.json on {{ inventory_hostname }} records
       {{ ferrum_host_record.stack | default('?') }}/{{ ferrum_host_record.environment | default('?') }}

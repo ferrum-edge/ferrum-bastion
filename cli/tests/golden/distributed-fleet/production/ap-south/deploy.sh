@@ -38,14 +38,37 @@ TARGET_BINDING_CM=ferrum-bastion-target
 LEASE_NAME=bastion.global-edge.production
 LEASE_HOLDER="standalone-${TARGET_NAME}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 LEASE_HELD=0
+RELEASE_COUNT=2
 RELEASE_LABELS=bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge
 LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
 refuse() { echo "$*" >&2; exit 1; }
+parse_duration_secs() {
+  local raw=$1 rem=$1 total=0 num unit
+  while [ -n "$rem" ]; do
+    if [[ "$rem" =~ ^([0-9]+)(h|m|s)(.*)$ ]]; then
+      num=${BASH_REMATCH[1]}
+      unit=${BASH_REMATCH[2]}
+      rem=${BASH_REMATCH[3]}
+      case "$unit" in
+        h) total=$((total + num * 3600)) ;;
+        m) total=$((total + num * 60)) ;;
+        s) total=$((total + num)) ;;
+      esac
+    else
+      refuse "invalid HELM_TIMEOUT '$raw': expected Go duration such as 10m, 300s, or 1h30m"
+    fi
+  done
+  [ "$total" -gt 0 ] || refuse "invalid HELM_TIMEOUT '$raw': duration must be positive"
+  printf '%s\n' "$total"
+}
+HELM_TIMEOUT_SECS=$(parse_duration_secs "$HELM_TIMEOUT")
+LEASE_DURATION_SECONDS=$(( HELM_TIMEOUT_SECS * (RELEASE_COUNT + 2) ))
+[ "$LEASE_DURATION_SECONDS" -ge 600 ] || LEASE_DURATION_SECONDS=600
 acquire_lease() {
   local now err got labels holder renew
   now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
   if err=$(kubectl create -f - 2>&1 >/dev/null <<BASTION_LEASE_EOF
-{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":600,"acquireTime":"$now","renewTime":"$now"}}
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
 BASTION_LEASE_EOF
   ); then
     LEASE_HELD=1
@@ -61,6 +84,25 @@ BASTION_LEASE_EOF
   fi
   refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish, or run ferrum-bastion deploy --force-unlock if it crashed"
 }
+renew_lease() {
+  local now got rv labels holder acq err
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.acquireTime}")
+  [ -n "$got" ] || refuse "Lease $NAMESPACE/$LEASE_NAME lost (it no longer exists; BST-5002): stopping before the next change"
+  IFS='|' read -r rv labels holder acq <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for global-edge/production (BST-5308): stopping before the next change"
+  fi
+  if [ "$holder" != "$LEASE_HOLDER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost (now held by '${holder:-unknown}'; BST-5002): stopping before the next change"
+  fi
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  if ! err=$(kubectl replace -f - 2>&1 >/dev/null <<BASTION_RENEW_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"${acq:-$now}","renewTime":"$now"}}
+BASTION_RENEW_EOF
+  ); then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost during renewal (BST-5002): $err"
+  fi
+}
 release_lease() {
   [ "$LEASE_HELD" = "1" ] || return 0
   LEASE_HELD=0
@@ -75,12 +117,28 @@ release_lease() {
 BASTION_REL_EOF
 }
 trap release_lease EXIT
+list_legacy_crd() {
+  local kind=$1 out err_file err_msg rc=0
+  err_file=$(mktemp)
+  out=$(kubectl -n "$NAMESPACE" get "$kind" -l "$RELEASE_LABELS" -o name 2>"$err_file") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if grep -qiE "the server doesn't have a resource type|no matches for kind|could not find the requested resource" "$err_file"; then
+      rm -f "$err_file"
+      return 0
+    fi
+    err_msg=$(cat "$err_file")
+    rm -f "$err_file"
+    refuse "could not inspect legacy $kind objects in namespace $NAMESPACE (BST-5304): $err_msg"
+  fi
+  rm -f "$err_file"
+  printf '%s' "$out"
+}
 # check_target_binding [adopt|present]: refuse a namespace bound to another target (BST-5210)
 # or a foreign ferrum-bastion-target ConfigMap (BST-5304). With adopt, fail closed on an unbound
-# legacy namespace holding any owned release, ConfigMap, Secret, or PVC unless
-# BASTION_ADOPT_TARGET_BINDING=1. With present, require the binding ConfigMap to exist.
+# legacy namespace holding any owned release, ConfigMap, Secret, PVC, ExternalSecret, or
+# Certificate unless BASTION_ADOPT_TARGET_BINDING=1. With present, require the binding ConfigMap to exist.
 check_target_binding() {
-  local mode=${1:-} got labels bound existing_rel existing_obj
+  local mode=${1:-} got labels bound existing_rel existing_obj existing_es existing_cert
   got=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.target}")
   if [ -n "$got" ]; then
     IFS='|' read -r _ labels bound <<<"$got"
@@ -98,7 +156,9 @@ check_target_binding() {
   if [ "$mode" = "adopt" ] && [ "${BASTION_ADOPT_TARGET_BINDING:-0}" != "1" ]; then
     existing_rel=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --selector "$RELEASE_LABELS" -q)
     existing_obj=$(kubectl -n "$NAMESPACE" get configmap,secret,pvc -l "$RELEASE_LABELS" -o name)
-    if [ -n "$existing_rel" ] || [ -n "$existing_obj" ]; then
+    existing_es=$(list_legacy_crd externalsecret.external-secrets.io)
+    existing_cert=$(list_legacy_crd certificate.cert-manager.io)
+    if [ -n "$existing_rel" ] || [ -n "$existing_obj" ] || [ -n "$existing_es" ] || [ -n "$existing_cert" ]; then
       refuse "namespace $NAMESPACE holds legacy untargeted Bastion resources for global-edge/production without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1, or deploy to another namespace"
     fi
   fi
@@ -176,6 +236,25 @@ create_absent() {
     fi
   fi
 }
+# Create an absent namespace with `kubectl create` (never `--force-conflicts` on an
+# unverified namespace) and re-check labels on AlreadyExists to prevent concurrent takeover.
+ensure_namespace() {
+  local got err
+  got=$(kubectl get namespace "$NAMESPACE" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS")
+  if [ -z "$got" ]; then
+    if err=$(kubectl create -f 'manifests/namespace.yaml' 2>&1 >/dev/null); then
+      return 0
+    fi
+    if grep -qv 'AlreadyExists' <<<"$err"; then
+      refuse "$err"
+    fi
+    got=$(kubectl get namespace "$NAMESPACE" -o "jsonpath={.metadata.name}|$LABELS")
+  fi
+  if [ "${got#*|}" != "$OWNER" ]; then
+    refuse "namespace $NAMESPACE exists and was not created for global-edge/production (BST-5304); set kubernetes.createNamespace: false"
+  fi
+  apply -f 'manifests/namespace.yaml'
+}
 # Before anything is changed.
 check_target_binding adopt
 check_release ferrum-cp '^(ferrum-cp)$'
@@ -183,7 +262,7 @@ check_release ferrum-dp '^(ferrum-dp)$'
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
 
-apply -f manifests/namespace.yaml
+ensure_namespace
 # Acquire the deployment Lease and establish target binding (matching `ferrum-bastion deploy`, BST-5002/5210).
 acquire_lease
 check_target_binding adopt
@@ -191,11 +270,14 @@ create_absent_stdin <<'BASTION_TARGET_EOF'
 {"apiVersion":"v1","data":{"target":"ap-south"},"kind":"ConfigMap","metadata":{"labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"},"name":"ferrum-bastion-target","namespace":"ferrum-edge"}}
 BASTION_TARGET_EOF
 check_target_binding present
+renew_lease
 create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
 apply -f manifests/external-secrets.yaml
+renew_lease
 check_release ferrum-cp '^(ferrum-cp)$'
 helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
+renew_lease
 check_release ferrum-dp '^(ferrum-dp)$'
 helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"

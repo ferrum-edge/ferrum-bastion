@@ -334,6 +334,10 @@ pub struct RunRecord {
     /// file-mode resources document): `--resume` requires the current inputs to match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_digest: Option<String>,
+    /// Targets whose first-attempt ESO Nexus remote mapping was authorized for correction during
+    /// this run, so `--resume` preserves stale invalid-Secret tolerance until ESO reconciles.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub remapped_nexus_eso_targets: BTreeSet<String>,
 }
 
 impl RunRecord {
@@ -352,6 +356,7 @@ impl RunRecord {
             steps: Vec::new(),
             targets: Vec::new(),
             render_digest: None,
+            remapped_nexus_eso_targets: BTreeSet::new(),
         }
     }
 

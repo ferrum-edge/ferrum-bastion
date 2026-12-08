@@ -524,6 +524,33 @@ pub fn parse_secret_origin(
     })
 }
 
+/// Non-secret cluster-side ESO Nexus key provenance persisted on `ConfigMap/ferrum-bastion-target`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetBindingEsoMeta {
+    pub fingerprint: Option<String>,
+    pub eso_ref: Option<crate::state::EsoKeyRef>,
+    pub nexus_storage: Option<String>,
+}
+
+fn merge_target_binding_nexus_storage(
+    existing: Option<&str>,
+    incoming: Option<&str>,
+) -> Option<String> {
+    let rank = |s: &str| match s {
+        "referenced" => 4,
+        "unknown-legacy" => 3,
+        "managed-postgres" => 2,
+        "sqlite" => 1,
+        _ => 0,
+    };
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(if rank(a) >= rank(b) { a } else { b }.to_string()),
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    }
+}
+
 pub struct Executor<'a> {
     pub ctx: &'a Context<'a>,
     pub runner: &'a dyn Runner,
@@ -1328,7 +1355,8 @@ impl<'a> Executor<'a> {
                         )?
                         .and_then(|r| r.kubernetes)
                         .and_then(|k| k.external_nexus_key_fingerprint);
-                        let (cm_fp, _) = self.target_binding_eso_metadata(tc)?;
+                        let cm_meta = self.target_binding_eso_metadata(tc)?;
+                        let cm_fp = cm_meta.fingerprint;
                         let expected_fp = match (rec_fp, cm_fp) {
                             (Some(a), Some(b)) if a != b => {
                                 return Err(BastionError::failure(
@@ -1388,6 +1416,7 @@ impl<'a> Executor<'a> {
                             &l.namespace,
                             &verified_fp,
                             Some(&eso_ref),
+                            nexus_storage_mode(self.ctx.eff, l),
                         )?;
                         if let Some(mut rec) = crate::state::DeploymentRecord::load(
                             self.ctx.state,
@@ -1499,6 +1528,20 @@ impl<'a> Executor<'a> {
                 // 2. Run read-only `playbooks/identify.yml` first to verify and durably record
                 //    every host's non-empty machine identity (`vmHostIds`) BEFORE `site.yml`
                 //    mutates any host.
+                let pre_run_rec = crate::state::DeploymentRecord::load(
+                    self.ctx.state,
+                    self.ctx.stack(),
+                    self.ctx.env(),
+                    &tc.target.name,
+                )?;
+                let pre_run_hosts: BTreeSet<String> = pre_run_rec
+                    .as_ref()
+                    .map(|r| r.vm_hosts.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut expected_host_ids = pre_run_rec
+                    .as_ref()
+                    .map(|r| r.vm_host_ids.clone())
+                    .unwrap_or_default();
                 let is_external = tc
                     .target
                     .vm
@@ -1531,19 +1574,31 @@ impl<'a> Executor<'a> {
                 };
                 let limit = is_external
                     .then(|| allowed_hosts.iter().cloned().collect::<Vec<_>>().join(","));
-                let mut expected_host_ids = crate::state::DeploymentRecord::load(
-                    self.ctx.state,
-                    self.ctx.stack(),
-                    self.ctx.env(),
-                    &tc.target.name,
-                )?
-                .map(|r| r.vm_host_ids)
-                .unwrap_or_default();
                 let accept_list: Vec<String> = self.accept_vm_host_ids.iter().cloned().collect();
                 let mut identify_expected_ids = expected_host_ids.clone();
                 for h in &self.accept_vm_host_ids {
                     identify_expected_ids.remove(h);
                 }
+                // Authorize legacy untargeted host adoption ONLY per host that was ALREADY
+                // bound to this target in its pre-run DeploymentRecord (`vmHosts`) with a
+                // recorded non-empty machine identity (`vmHostIds`) and is NOT being replaced
+                // via `--accept-vm-host-id`. Both `identify.yml` and `site.yml` verify
+                // `bastion_expected_host_ids` before `ferrum_host` evaluates `bastion.json`,
+                // so a newly discovered host from another legacy target can never be adopted.
+                let legacy_adopt_hosts: Vec<String> = if tc.had_prior_state {
+                    allowed_hosts
+                        .iter()
+                        .filter(|h| {
+                            pre_run_hosts.contains(*h)
+                                && identify_expected_ids
+                                    .get(*h)
+                                    .is_some_and(|id| !id.is_empty())
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let build_guard_vars = |ids: &BTreeMap<String, String>| -> Value {
                     let mut m = serde_json::Map::new();
                     if !allowed_hosts.is_empty() {
@@ -1555,8 +1610,11 @@ impl<'a> Executor<'a> {
                     if !ids.is_empty() {
                         m.insert("bastion_expected_host_ids".into(), json!(ids));
                     }
-                    if tc.had_prior_state {
-                        m.insert("bastion_adopt_legacy_target".into(), json!(true));
+                    if !legacy_adopt_hosts.is_empty() {
+                        m.insert(
+                            "bastion_adopt_legacy_target_hosts".into(),
+                            json!(legacy_adopt_hosts),
+                        );
                     }
                     Value::Object(m)
                 };
@@ -2637,15 +2695,17 @@ impl<'a> Executor<'a> {
     /// labels onto the produced Secret. Returns `Ok(false)` without querying the ExternalSecret
     /// CRD when the Secret has no matching `ExternalSecret` owner reference.
     /// Bounded single-attempt variant of [`Self::secret_owned_by_external_secret`] that caps each
-    /// kubectl read to `probe_timeout` without internal retries so ESO polling loops never overrun
-    /// their rollout deadline or delay Lease renewals.
-    fn secret_owned_by_external_secret_bounded(
+    /// Bounded single-attempt variant of `secret_owned_by_external_secret` that recomputes the
+    /// remaining timeout before EACH kubectl read from a shared rollout deadline without internal
+    /// retries so ESO polling loops never overrun their rollout budget or delay Lease renewals.
+    fn secret_owned_by_external_secret_until(
         &self,
         tc: &TargetCtx,
         secret_name: &str,
         es_name: &str,
-        probe_timeout: Duration,
+        next_timeout: &dyn Fn() -> Result<Duration>,
     ) -> Result<bool> {
+        let t1 = next_timeout()?;
         let spec = tc
             .kubectl(&[
                 "get",
@@ -2655,7 +2715,7 @@ impl<'a> Executor<'a> {
                 "-o",
                 PRODUCED_SECRET_FIELDS,
             ])
-            .timeout(probe_timeout);
+            .timeout(t1);
         let out = self.probe(&spec)?;
         if out.timed_out || !out.success() {
             return Err(BastionError::failure(
@@ -2683,6 +2743,7 @@ impl<'a> Executor<'a> {
         if !f[2].split_whitespace().any(|n| n == es_name) {
             return Ok(false);
         }
+        let t2 = next_timeout()?;
         let es_spec = tc
             .kubectl(&[
                 "get",
@@ -2692,7 +2753,7 @@ impl<'a> Executor<'a> {
                 "-o",
                 "jsonpath={.metadata.name}\t{.metadata.labels}",
             ])
-            .timeout(probe_timeout);
+            .timeout(t2);
         let es_out = self.probe(&es_spec)?;
         if es_out.timed_out || !es_out.success() {
             return Err(BastionError::failure(
@@ -3114,15 +3175,13 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Read cluster-side ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`) stored on
-    /// owned `ConfigMap/ferrum-bastion-target` so fresh CI runners without a local
-    /// `DeploymentRecord` still detect silent remote-store drift and remapping.
-    pub fn target_binding_eso_metadata(
-        &self,
-        tc: &TargetCtx,
-    ) -> Result<(Option<String>, Option<crate::state::EsoKeyRef>)> {
+    /// Read cluster-side ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`,
+    /// `nexusStorage`) stored on owned `ConfigMap/ferrum-bastion-target` so fresh CI runners
+    /// without a local `DeploymentRecord` still detect silent remote-store drift, key-source
+    /// switches, and surviving referenced-database provenance across Edge-only teardowns.
+    pub fn target_binding_eso_metadata(&self, tc: &TargetCtx) -> Result<TargetBindingEsoMeta> {
         if self.live_owner(tc, "configmap", kubernetes::TARGET_BINDING_CM)? != LiveOwner::Ours {
-            return Ok((None, None));
+            return Ok(TargetBindingEsoMeta::default());
         }
         let spec = tc.kubectl(&[
             "get",
@@ -3130,15 +3189,15 @@ impl<'a> Executor<'a> {
             kubernetes::TARGET_BINDING_CM,
             "--ignore-not-found",
             "-o",
-            "jsonpath={.data.nexusEsoFingerprint}\t{.data.nexusEsoRef}",
+            "jsonpath={.data.nexusEsoFingerprint}\t{.data.nexusEsoRef}\t{.data.nexusStorage}",
         ]);
         let out = self.run_read(&spec)?;
         let raw = out.stdout.trim_end_matches(['\n', '\r']);
         if raw.is_empty() {
-            return Ok((None, None));
+            return Ok(TargetBindingEsoMeta::default());
         }
-        let mut parts = raw.splitn(2, '\t');
-        let fp = parts
+        let mut parts = raw.splitn(3, '\t');
+        let fingerprint = parts
             .next()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -3158,18 +3217,29 @@ impl<'a> Executor<'a> {
             },
             None => None,
         };
-        Ok((fp, eso_ref))
+        let nexus_storage = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok(TargetBindingEsoMeta {
+            fingerprint,
+            eso_ref,
+            nexus_storage,
+        })
     }
 
-    /// Persist verified non-secret ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`)
-    /// onto owned `ConfigMap/ferrum-bastion-target` (verifying ownership and `data.target` match
-    /// first) so fresh CI runners retain cluster-side drift protection.
+    /// Persist verified non-secret ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`,
+    /// `nexusStorage`) onto owned `ConfigMap/ferrum-bastion-target` (verifying ownership,
+    /// `data.target` match, and agreement with any already-recorded fingerprint/ref first) so fresh
+    /// CI runners retain cluster-side drift protection across rollouts and teardowns.
     pub fn persist_target_binding_eso_metadata(
         &self,
         tc: &TargetCtx,
         ns: &str,
         fp: &str,
         eso_ref: Option<&crate::state::EsoKeyRef>,
+        nexus_storage: Option<&str>,
     ) -> Result<()> {
         if self.live_owner(tc, "configmap", kubernetes::TARGET_BINDING_CM)? != LiveOwner::Ours {
             return Ok(());
@@ -3197,16 +3267,47 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
-        let (existing_fp, existing_ref) = self.target_binding_eso_metadata(tc)?;
-        let fp_to_write = existing_fp.as_deref().unwrap_or(fp);
+        let existing = self.target_binding_eso_metadata(tc)?;
+        if let Some(existing_fp) = existing.fingerprint.as_deref()
+            && existing_fp != fp
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "ConfigMap {ns}/{} already records a different nexusEsoFingerprint for target {}; refusing to overwrite or diverge cluster ESO key provenance",
+                    kubernetes::TARGET_BINDING_CM,
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "restore the original NEXUS_SECRET_KEY in the remote secret store before redeploying or destroying",
+            ));
+        }
+        if let (Some(existing_ref), Some(new_ref)) = (existing.eso_ref.as_ref(), eso_ref)
+            && existing_ref != new_ref
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "ConfigMap {ns}/{} already records a different nexusEsoRef for target {}; refusing to overwrite cluster ESO mapping provenance",
+                    kubernetes::TARGET_BINDING_CM,
+                    tc.target.name
+                ),
+            ));
+        }
+        let merged_storage =
+            merge_target_binding_nexus_storage(existing.nexus_storage.as_deref(), nexus_storage);
         let mut data = serde_json::Map::new();
         data.insert("target".into(), json!(tc.target.name));
-        data.insert("nexusEsoFingerprint".into(), json!(fp_to_write));
-        if let Some(r) = eso_ref.or(existing_ref.as_ref()) {
+        data.insert("nexusEsoFingerprint".into(), json!(fp));
+        if let Some(r) = eso_ref.or(existing.eso_ref.as_ref()) {
             let encoded = serde_json::to_string(r).map_err(|e| {
                 BastionError::failure("BST-6010", format!("serialize nexusEsoRef: {e}"))
             })?;
             data.insert("nexusEsoRef".into(), json!(encoded));
+        }
+        if let Some(st) = merged_storage {
+            data.insert("nexusStorage".into(), json!(st));
         }
         let doc = json!({
             "apiVersion": "v1",
@@ -3684,6 +3785,85 @@ impl<'a> Executor<'a> {
         Err(self.command_failed(&spec, &out))
     }
 
+    fn read_lease_bounded(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Option<LeaseState>> {
+        let spec = tc
+            .kubectl(&["get", "lease", name, "--ignore-not-found", "-o", "json"])
+            .timeout(timeout);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Err(self.command_failed(&spec, &out));
+        }
+        if out.stdout.trim().is_empty() {
+            return Ok(None);
+        }
+        parse_lease(&out.stdout).map(Some).ok_or_else(|| {
+            BastionError::failure(
+                "BST-5003",
+                format!(
+                    "Lease {ns}/{name} could not be read (not a Lease with metadata.resourceVersion); it is not treated as free"
+                ),
+            )
+            .with_hint("inspect it with kubectl; delete it by hand only if no deployment is running")
+        })
+    }
+
+    /// Bounded single-attempt Lease renewal used inside rollout polling loops so neither the read
+    /// nor the replace can trigger internal retries or exceed the shared rollout deadline.
+    fn k8s_renew_lease_until(
+        &self,
+        tc: &TargetCtx,
+        next_timeout: &dyn Fn() -> Result<Duration>,
+    ) -> Result<()> {
+        let lay = self.layout(tc)?;
+        let ns = lay.namespace.as_str();
+        let name = self.lease_name();
+        let lost = |why: &str| {
+            BastionError::failure(
+                "BST-5002",
+                format!(
+                    "Lease {ns}/{name} lost: {why}; run {} stopped before its next change",
+                    self.run_id
+                ),
+            )
+            .with_hint("another run took this stack environment's Lease (after it expired, or with --force-unlock) and may be changing the cluster: check that run before deploying or destroying again")
+        };
+        let t1 = next_timeout()?;
+        let l = match self.read_lease_bounded(tc, ns, &name, t1)? {
+            None => return Err(lost("it no longer exists")),
+            Some(l) if !self.owns_lease(&l) => return Err(self.foreign_lease(ns, &name, &l)),
+            Some(l) if l.holder != self.run_id => {
+                return Err(lost(&format!(
+                    "it is held by {}",
+                    if l.holder.is_empty() {
+                        "no run".to_string()
+                    } else {
+                        format!("run {}", l.holder)
+                    }
+                )));
+            }
+            Some(l) => l,
+        };
+        let t2 = next_timeout()?;
+        let spec = tc
+            .kubectl(&["replace", "-f", "-"])
+            .stdin(self.lease_doc(ns, &name, Self::lease_secs(tc, lay), Some(&l)))
+            .timeout(t2);
+        let out = self.probe(&spec)?;
+        if out.success() {
+            return Ok(());
+        }
+        if is_conflict(&out.stderr) || is_not_found(&out.stderr) {
+            return Err(lost("it changed concurrently"));
+        }
+        Err(self.command_failed(&spec, &out))
+    }
+
     /// Release the Lease: deleted only when a fresh read shows this run still holds it, and only
     /// at the resourceVersion of that read (a DELETE with a precondition), so a run that took the
     /// Lease over between the read and the delete keeps it (Conflict: left in place). A Lease
@@ -4094,10 +4274,12 @@ impl<'a> Executor<'a> {
         // target's recorded fingerprint (from `ferrum-nexus-key-marker` or this target's own
         // `DeploymentRecord.kubernetes.secretFingerprints`); key names alone are never sufficient.
         let mut cached_marker_fp: Option<Option<String>> = None;
+        let mut cached_cm_eso_fp: Option<Option<String>> = None;
         // Before accepting a live recovered generated `nexusSecretKey` (e.g. from a Secret-only
         // restore that preserved ownership labels but restored the wrong key), verify it against
-        // any existing target-bound fingerprint in `ferrum-nexus-key-marker` or `DeploymentRecord`
-        // so redeploy never silently overwrites either recovery fingerprint with a mismatched key.
+        // any existing target-bound fingerprint in `ferrum-nexus-key-marker`, `ferrum-bastion-target`,
+        // or `DeploymentRecord` so redeploy never silently overwrites any recovery fingerprint with
+        // a mismatched key.
         if let Some((live_val, live_loc)) = found.get(secretplan::NEXUS_SECRET_KEY) {
             let live_fp = format!(
                 "sha256:{}",
@@ -4105,6 +4287,8 @@ impl<'a> Executor<'a> {
             );
             let marker_fp = self.nexus_key_marker_fingerprint(tc, ns)?;
             cached_marker_fp = Some(marker_fp);
+            let cm_fp = self.target_binding_eso_metadata(tc)?.fingerprint;
+            cached_cm_eso_fp = Some(cm_fp);
             if let Some(exp) = cached_marker_fp.as_ref().and_then(|o| o.as_deref())
                 && exp != live_fp
             {
@@ -4118,6 +4302,21 @@ impl<'a> Executor<'a> {
                 )
                 .with_hint(
                     "restore the ferrum-nexus-credentials Secret matching the Nexus database, or delete the mismatched Secret to recover from the state directory that deployed this target",
+                ));
+            }
+            if let Some(exp) = cached_cm_eso_fp.as_ref().and_then(|o| o.as_deref())
+                && exp != live_fp
+            {
+                return Err(BastionError::failure(
+                    "BST-6113",
+                    format!(
+                        "owned Secret {live_loc} holds a nexusSecretKey that does not match nexusEsoFingerprint recorded in ConfigMap {ns}/{} for target {}; refusing to accept the mismatched Secret",
+                        kubernetes::TARGET_BINDING_CM,
+                        tc.target.name
+                    ),
+                )
+                .with_hint(
+                    "restore the ferrum-nexus-credentials Secret matching the Nexus database, or supply the original nexusSecretKey value",
                 ));
             }
             if let Some(exp) = recorded_fps.get(secretplan::NEXUS_SECRET_KEY)
@@ -4167,8 +4366,19 @@ impl<'a> Executor<'a> {
                                     cached_marker_fp.as_ref().and_then(|o| o.as_deref())
                                 }
                             };
+                            let cm_fp = match &cached_cm_eso_fp {
+                                Some(fp) => fp.as_deref(),
+                                None => {
+                                    let fp = self.target_binding_eso_metadata(tc)?.fingerprint;
+                                    cached_cm_eso_fp = Some(fp);
+                                    cached_cm_eso_fp.as_ref().and_then(|o| o.as_deref())
+                                }
+                            };
                             let mut fps = Vec::new();
                             if let Some(fp) = marker_fp {
+                                fps.push(fp);
+                            }
+                            if let Some(fp) = cm_fp {
                                 fps.push(fp);
                             }
                             if let Some(fp) = recorded_fps.get(gen_name).map(String::as_str) {
@@ -4257,6 +4467,9 @@ impl<'a> Executor<'a> {
         lay: &kubernetes::Layout,
         known_pg_without_nexus_pvc_uid: Option<&str>,
     ) -> Result<bool> {
+        if self.target_binding_eso_metadata(tc)?.fingerprint.is_some() {
+            return Ok(true);
+        }
         match self.live_owner(tc, "configmap", kubernetes::NEXUS_KEY_MARKER_CM) {
             Ok(LiveOwner::Ours) => return Ok(true),
             Ok(LiveOwner::Foreign(d)) => {
@@ -4702,6 +4915,22 @@ impl<'a> Executor<'a> {
                 "supply the existing nexusSecretKey value when migrating to an external source; rotating nexusSecretKey breaks decryption of existing Nexus settings",
             ));
         }
+        let cm_eso_fp = self.target_binding_eso_metadata(tc)?.fingerprint;
+        if let Some(exp) = cm_eso_fp.as_deref()
+            && exp != incoming_fp
+        {
+            return Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to overwrite Secret {ns}/ferrum-nexus-credentials: externally sourced nexusSecretKey does not match nexusEsoFingerprint recorded in ConfigMap {ns}/{} for target {}",
+                    kubernetes::TARGET_BINDING_CM,
+                    tc.target.name
+                ),
+            )
+            .with_hint(
+                "supply the existing nexusSecretKey value when migrating away from External Secrets Operator; rotating nexusSecretKey breaks decryption of existing Nexus settings",
+            ));
+        }
         let prev_k8s = crate::state::DeploymentRecord::load(
             self.ctx.state,
             self.ctx.stack(),
@@ -4879,6 +5108,9 @@ impl<'a> Executor<'a> {
     ) -> Result<String> {
         let mut expected_fps: Vec<String> = Vec::new();
         if let Some(fp) = self.nexus_key_marker_fingerprint(tc, ns)? {
+            expected_fps.push(fp);
+        }
+        if let Some(fp) = self.target_binding_eso_metadata(tc)?.fingerprint {
             expected_fps.push(fp);
         }
         let prev_k8s = crate::state::DeploymentRecord::load(
@@ -5231,35 +5463,71 @@ impl<'a> Executor<'a> {
                 started.elapsed()
             }
         };
+        let deadline_err = |inv: Option<BastionError>| -> BastionError {
+            if let Some(e) = inv {
+                return e;
+            }
+            BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key within {}s",
+                    tc.target.name,
+                    budget.as_secs()
+                ),
+            )
+            .with_hint(
+                "check ExternalSecret ferrum-nexus-credentials status so ESO syncs a valid NEXUS_SECRET_KEY (>= 32 characters), then re-run deploy",
+            )
+        };
         loop {
             let cur_elapsed = elapsed_now(simulated_elapsed);
             if cur_elapsed >= budget {
-                if let Some(inv) = last_invalid_err {
-                    return Err(inv);
+                return Err(deadline_err(last_invalid_err));
+            }
+            let sim_snapshot = simulated_elapsed;
+            let next_timeout = || -> Result<Duration> {
+                let rem = budget.saturating_sub(elapsed_now(sim_snapshot));
+                if rem.is_zero() {
+                    return Err(BastionError::failure(
+                        "BST-6113",
+                        format!(
+                            "refusing to deploy ferrum-nexus on target {}: ESO Secret verification exceeded the {}s rollout budget",
+                            tc.target.name,
+                            budget.as_secs()
+                        ),
+                    ));
                 }
-                return Err(BastionError::failure(
-                    "BST-6113",
-                    format!(
-                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key within {}s",
-                        tc.target.name,
-                        budget.as_secs()
-                    ),
-                )
-                .with_hint(
-                    "check ExternalSecret ferrum-nexus-credentials status so ESO syncs a valid NEXUS_SECRET_KEY (>= 32 characters), then re-run deploy",
-                ));
-            }
+                Ok(MAX_PROBE_TIMEOUT.min(rem))
+            };
             if cur_elapsed.saturating_sub(last_renew_elapsed) >= LEASE_RENEW_INTERVAL {
-                self.k8s_renew_lease(tc)?;
+                if let Err(e) = self.k8s_renew_lease_until(tc, &next_timeout) {
+                    if e.code == "BST-6113"
+                        && let Some(inv) = last_invalid_err
+                    {
+                        return Err(inv);
+                    }
+                    return Err(e);
+                }
                 last_renew_elapsed = elapsed_now(simulated_elapsed);
+                if last_renew_elapsed >= budget {
+                    return Err(deadline_err(last_invalid_err));
+                }
             }
-            let probe_timeout = MAX_PROBE_TIMEOUT.min(budget.saturating_sub(cur_elapsed));
-            let is_eso = self.secret_owned_by_external_secret_bounded(
+            let is_eso = match self.secret_owned_by_external_secret_until(
                 tc,
                 "ferrum-nexus-credentials",
                 "ferrum-nexus-credentials",
-                probe_timeout,
-            )?;
+                &next_timeout,
+            ) {
+                Ok(v) => v,
+                Err(e) if e.code == "BST-6113" => {
+                    if let Some(inv) = last_invalid_err {
+                        return Err(inv);
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             let after_owner_elapsed = elapsed_now(simulated_elapsed);
             if is_eso && after_owner_elapsed < budget {
                 let key_timeout = MAX_PROBE_TIMEOUT.min(budget.saturating_sub(after_owner_elapsed));
@@ -5271,14 +5539,7 @@ impl<'a> Executor<'a> {
                 ) {
                     Ok(Some(actual_fp)) => {
                         if elapsed_now(simulated_elapsed) > budget {
-                            return Err(BastionError::failure(
-                                "BST-6113",
-                                format!(
-                                    "refusing to deploy ferrum-nexus on target {}: ESO Secret verification exceeded the {}s rollout budget",
-                                    tc.target.name,
-                                    budget.as_secs()
-                                ),
-                            ));
+                            return Err(deadline_err(last_invalid_err));
                         }
                         if let Some(exp) = expected_fp
                             && actual_fp != exp
@@ -5305,20 +5566,7 @@ impl<'a> Executor<'a> {
             }
             let now_elapsed = elapsed_now(simulated_elapsed);
             if now_elapsed >= budget {
-                if let Some(inv) = last_invalid_err {
-                    return Err(inv);
-                }
-                return Err(BastionError::failure(
-                    "BST-6113",
-                    format!(
-                        "refusing to deploy ferrum-nexus on target {}: External Secrets Operator has not materialized an owned Secret {ns}/ferrum-nexus-credentials with a verifiable secret-key within {}s",
-                        tc.target.name,
-                        budget.as_secs()
-                    ),
-                )
-                .with_hint(
-                    "check ExternalSecret ferrum-nexus-credentials status so ESO syncs a valid NEXUS_SECRET_KEY (>= 32 characters), then re-run deploy",
-                ));
+                return Err(deadline_err(last_invalid_err));
             }
             let remaining = budget.saturating_sub(now_elapsed);
             let wait = poll_step.min(remaining);
@@ -5333,9 +5581,33 @@ impl<'a> Executor<'a> {
             simulated_elapsed += wait;
             poll_step = (poll_step * 2).min(MAX_POLL_STEP);
             let post_sleep_elapsed = elapsed_now(simulated_elapsed);
-            if post_sleep_elapsed.saturating_sub(last_renew_elapsed) >= LEASE_RENEW_INTERVAL {
-                self.k8s_renew_lease(tc)?;
-                last_renew_elapsed = post_sleep_elapsed;
+            if post_sleep_elapsed < budget
+                && post_sleep_elapsed.saturating_sub(last_renew_elapsed) >= LEASE_RENEW_INTERVAL
+            {
+                let post_sim = simulated_elapsed;
+                let post_next_timeout = || -> Result<Duration> {
+                    let rem = budget.saturating_sub(elapsed_now(post_sim));
+                    if rem.is_zero() {
+                        return Err(BastionError::failure(
+                            "BST-6113",
+                            format!(
+                                "refusing to deploy ferrum-nexus on target {}: ESO Secret verification exceeded the {}s rollout budget",
+                                tc.target.name,
+                                budget.as_secs()
+                            ),
+                        ));
+                    }
+                    Ok(MAX_PROBE_TIMEOUT.min(rem))
+                };
+                if let Err(e) = self.k8s_renew_lease_until(tc, &post_next_timeout) {
+                    if e.code == "BST-6113"
+                        && let Some(inv) = last_invalid_err
+                    {
+                        return Err(inv);
+                    }
+                    return Err(e);
+                }
+                last_renew_elapsed = elapsed_now(simulated_elapsed);
             }
         }
     }
@@ -5458,11 +5730,12 @@ impl<'a> Executor<'a> {
         {
             bound = true;
         }
-        let (cm_eso_fp, cm_eso_ref) = if !bound {
+        let cm_meta = if !bound {
             self.target_binding_eso_metadata(tc)?
         } else {
-            (None, None)
+            TargetBindingEsoMeta::default()
         };
+        let (cm_eso_fp, cm_eso_ref) = (cm_meta.fingerprint, cm_meta.eso_ref);
         if !bound && (cm_eso_fp.is_some() || cm_eso_ref.is_some()) {
             let cm_matches = desired_eso_ref
                 .as_ref()

@@ -170,6 +170,8 @@ kept_marker it ansible
 existing kept-by-this-stack pass
 existing kept-legacy-targeted-refuse refuse -e bastion_target=vm-a
 existing kept-legacy-targeted-adopt pass -e bastion_target=vm-a -e bastion_adopt_legacy_target=true
+existing kept-legacy-host-allowlist-refuse refuse -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["other-host"]}'
+existing kept-legacy-host-allowlist-pass pass -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["localhost"]}'
 kept_marker it ansible vm-a
 existing kept-same-target pass -e bastion_target=vm-a
 existing kept-other-target refuse -e bastion_target=vm-b
@@ -193,7 +195,7 @@ grep -qF "ferrum-edge.service (stopped, enabled)" "$work/existing-stopped-unit.l
 existing disabled-unit refuse -e "$(unit ferrum-nexus.service inactive disabled)"
 existing running-unit refuse -e "$(unit ferrum-edge.service running not-found)"
 existing absent-unit pass -e "$(unit ferrum-edge.service inactive not-found)"
-record "ferrum_host on a host without a record: refuses existing config (also in a custom ferrum_edge_config_dir), data (also another stack's or target's kept data), the binary, and a running or installed unit; takes back its own kept data, adopts with bastion_adopt_host=true (17 scenarios on the controller)" \
+record "ferrum_host on a host without a record: refuses existing config (also in a custom ferrum_edge_config_dir), data (also another stack's or target's kept data), the binary, and a running or installed unit; takes back its own kept data, adopts with bastion_adopt_host=true (19 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_host's removal check (remove.yml), on the controller against fixtures: a recorded host of
@@ -235,6 +237,8 @@ reset_fixture
 record_file it
 remove_check recorded runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-recorded.log" || die "a recorded host may not delete both data directories"
+remove_check recorded-legacy-other-host refuse-record -e bastion_remove_data=true -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["other-host"]}'
+remove_check recorded-legacy-same-host runs -e bastion_remove_data=true -e bastion_target=vm-a -e '{"bastion_adopt_legacy_target_hosts": ["localhost"]}'
 record_file it vm-a
 remove_check recorded-other-target refuse-record -e bastion_remove_data=true -e bastion_target=vm-b
 remove_check recorded-targeted-untargeted refuse-record -e bastion_remove_data=true
@@ -275,7 +279,7 @@ rm -rf "$fx/usr-local-bin"
 remove_check kept-beside-a-unit refuse -e bastion_remove_data=true -e "$(unit ferrum-edge.service running enabled)"
 rm -rf "$fx/var-lib-ferrum"
 remove_check nothing-left nothing -e bastion_remove_data=true
-record "ferrum_host's removal check: a recorded host of this stack/target (another stack's or target's refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (17 scenarios on the controller)" \
+record "ferrum_host's removal check: a recorded host of this stack/target (another stack's or target's refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (19 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external

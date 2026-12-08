@@ -13,6 +13,7 @@ ferrum_host_config_dir: /etc/ferrum
 # record (same stack and environment, empty target) once prior ownership is verified.
 ferrum_host_adopt: "{{ bastion_adopt_host | default(false) | bool }}"
 ferrum_host_adopt_legacy_target: "{{ bastion_adopt_legacy_target | default(false) | bool }}"
+ferrum_host_adopt_legacy_target_hosts: "{{ bastion_adopt_legacy_target_hosts | default([]) }}"
 
 # A host WITHOUT an ownership record must not already hold a Ferrum install that Bastion did not
 # make: recording it as managed would let a later remove.yml (bastion_remove_data=true) delete its

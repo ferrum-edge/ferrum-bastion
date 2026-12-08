@@ -52,5 +52,5 @@ selecting the release's pods (for example `app.kubernetes.io/instance: ferrum-ne
 Remove (PersistentVolumeClaims are kept):
 
 ```sh
-./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults
+BASTION_CONFIRM=staging ./uninstall.sh   # KUBE_CONTEXT and HELM_TIMEOUT may override the defaults
 ```

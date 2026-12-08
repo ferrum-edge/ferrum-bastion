@@ -1080,7 +1080,7 @@ fn cmd_deploy(
         force_unlock: flags.force_unlock,
         allow_load_test: flags.allow_load_test,
         accept_vm_host_ids: flags.accept_vm_host_id.iter().cloned().collect(),
-        remapped_nexus_eso: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        remapped_nexus_eso: std::sync::Mutex::new(run.remapped_nexus_eso_targets.clone()),
         log: s.log,
     };
     let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
@@ -4679,10 +4679,28 @@ pub fn destroy_targets(
                                             json!(expected.iter().collect::<Vec<_>>()),
                                         );
                                     }
-                                    if tc.had_prior_state {
+                                    let pre_run_vm_hosts: std::collections::BTreeSet<&str> = rec
+                                        .as_ref()
+                                        .map(|r| r.vm_hosts.iter().map(String::as_str).collect())
+                                        .unwrap_or_default();
+                                    let legacy_adopt_hosts: Vec<String> = if tc.had_prior_state {
+                                        expected
+                                            .iter()
+                                            .filter(|h| {
+                                                pre_run_vm_hosts.contains(h.as_str())
+                                                    && guard_ids
+                                                        .get(*h)
+                                                        .is_some_and(|id| !id.is_empty())
+                                            })
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if !legacy_adopt_hosts.is_empty() {
                                         guard_map.insert(
-                                            "bastion_adopt_legacy_target".into(),
-                                            json!(true),
+                                            "bastion_adopt_legacy_target_hosts".into(),
+                                            json!(legacy_adopt_hosts),
                                         );
                                     }
                                     let guard_val = Value::Object(guard_map.clone());
@@ -5915,17 +5933,45 @@ fn destroy_kubernetes_locked(
         nexus_marker_owned = true;
         marker_storage_persisted = true;
     }
+    // Read cluster-side ESO Nexus key provenance (`nexusEsoFingerprint`, `nexusEsoRef`,
+    // `nexusStorage`) on `ConfigMap/ferrum-bastion-target` BEFORE any teardown mutations so we
+    // fail closed on conflicts and preserve surviving referenced-DB provenance even on a later
+    // Edge-only teardown.
+    let mut cm_eso_meta = match ex.target_binding_eso_metadata(tc) {
+        Ok(m) => m,
+        Err(e) => {
+            a.act(
+                name,
+                format!(
+                    "read ESO provenance from configmap {}: nothing was removed",
+                    render::kubernetes::TARGET_BINDING_CM
+                ),
+                Err(e),
+            );
+            return false;
+        }
+    };
     // For non-generated Kubernetes Nexus installations (ExternalSecret or legacy all-Adopted
     // deployments lacking a recorded `externalNexusKeyFingerprint`), capture and durably persist
     // the live `NEXUS_SECRET_KEY` fingerprint under the Lease BEFORE `helm uninstall` or
     // `destroy_rendered_objects` removes `Deployment/ferrum-nexus`, `ExternalSecret`, and its
     // materialized Secret. Fail closed (`BST-6113`) when an established installation whose data
-    // survives teardown has no trustworthy key evidence.
-    let k8s_ext_fp_recorded =
+    // survives teardown has no trustworthy key evidence or disagrees with cluster provenance.
+    let (local_ext_fp, local_eso_ref) =
         match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name) {
-            Ok(r) => r
-                .and_then(|r| r.kubernetes)
-                .is_some_and(|k| k.external_nexus_key_fingerprint.is_some()),
+            Ok(r) => {
+                let k = r.and_then(|r| r.kubernetes);
+                let fp = k
+                    .as_ref()
+                    .and_then(|k| k.external_nexus_key_fingerprint.clone());
+                let eso = k
+                    .as_ref()
+                    .and_then(|k| match k.external_nexus_eso_ref.as_ref() {
+                        Some(state::StoredEsoKeyRef::Structured(s)) => Some(s.clone()),
+                        _ => None,
+                    });
+                (fp, eso)
+            }
             Err(e) => {
                 a.act(
                     name,
@@ -5936,9 +5982,68 @@ fn destroy_kubernetes_locked(
                 return false;
             }
         };
+    if let (Some(loc_fp), Some(cm_fp)) =
+        (local_ext_fp.as_deref(), cm_eso_meta.fingerprint.as_deref())
+        && loc_fp != cm_fp
+    {
+        a.act(
+            name,
+            "verify external Nexus key provenance before teardown: nothing was removed".into(),
+            Err(BastionError::failure(
+                "BST-6113",
+                format!(
+                    "refusing to destroy target {name}: local DeploymentRecord and ConfigMap {}/{} record conflicting ESO Nexus key fingerprints",
+                    l.namespace,
+                    render::kubernetes::TARGET_BINDING_CM
+                ),
+            )
+            .with_hint(
+                "reconcile which NEXUS_SECRET_KEY matches the Nexus database before destroying",
+            )),
+        );
+        return false;
+    }
+    let k8s_ext_fp_recorded = local_ext_fp.is_some();
     let nexus_es_obj = rm.objects.iter().find(|o| {
         o.kind == "ExternalSecret" && o.produces.as_deref() == Some("ferrum-nexus-credentials")
     });
+    // If local state already recorded an ESO Nexus fingerprint/ref while the cluster binding
+    // lacked it (or lacked `nexusStorage`), backfill the cluster binding before teardown so fresh
+    // CI runners keep durable provenance (including across later Edge-only teardowns).
+    if let Some(loc_fp) = local_ext_fp.as_deref()
+        && (local_eso_ref.is_some() || nexus_es_obj.is_some() || cm_eso_meta.fingerprint.is_some())
+        && (cm_eso_meta.fingerprint.is_none() || cm_eso_meta.nexus_storage.is_none())
+    {
+        if !renew_lease(a, tc) {
+            return false;
+        }
+        if let Err(e) = ex.persist_target_binding_eso_metadata(
+            tc,
+            &l.namespace,
+            loc_fp,
+            local_eso_ref.as_ref(),
+            marker_backfill_storage,
+        ) {
+            a.act(
+                name,
+                format!(
+                    "backfill ESO provenance on configmap {}: nothing was removed",
+                    render::kubernetes::TARGET_BINDING_CM
+                ),
+                Err(e),
+            );
+            return false;
+        }
+        cm_eso_meta.fingerprint = Some(loc_fp.to_string());
+        if cm_eso_meta.eso_ref.is_none() {
+            cm_eso_meta.eso_ref = local_eso_ref.clone();
+        }
+        if let Some(st) = marker_backfill_storage
+            && cm_eso_meta.nexus_storage.is_none()
+        {
+            cm_eso_meta.nexus_storage = Some(st.to_string());
+        }
+    }
     let may_have_ext_nexus = !k8s_ext_fp_recorded
         && !nexus_deployed_generated_key
         && !nexus_marker_owned
@@ -6073,27 +6178,81 @@ fn destroy_kubernetes_locked(
                                 Ok(true)
                             ));
                     let eso_ref_to_save = if selected_is_eso {
-                        pre_uninstall_live_eso_ref.clone()
+                        pre_uninstall_live_eso_ref
+                            .clone()
+                            .or_else(|| cm_eso_meta.eso_ref.clone())
                     } else {
                         None
                     };
+                    if let Some(cluster_fp) = cm_eso_meta.fingerprint.as_deref()
+                        && cluster_fp != fp
+                    {
+                        a.act(
+                            name,
+                            "verify live external Nexus key against cluster provenance: nothing was removed".into(),
+                            Err(BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "refusing to destroy target {name}: live Secret {}/{selected_sec} holds a NEXUS_SECRET_KEY that disagrees with nexusEsoFingerprint recorded on ConfigMap {}/{}",
+                                    l.namespace,
+                                    l.namespace,
+                                    render::kubernetes::TARGET_BINDING_CM
+                                ),
+                            )
+                            .with_hint(
+                                "restore the original NEXUS_SECRET_KEY in the remote secret store before destroying so local and cluster provenance stay consistent",
+                            )),
+                        );
+                        return false;
+                    }
                     if selected_is_eso
-                        && let Err(e) = ex.persist_target_binding_eso_metadata(
+                        && let (Some(cluster_ref), Some(live_ref)) = (
+                            cm_eso_meta.eso_ref.as_ref(),
+                            pre_uninstall_live_eso_ref.as_ref(),
+                        )
+                        && cluster_ref != live_ref
+                    {
+                        a.act(
+                            name,
+                            "verify live ExternalSecret mapping against cluster provenance: nothing was removed".into(),
+                            Err(BastionError::failure(
+                                "BST-6113",
+                                format!(
+                                    "refusing to destroy target {name}: live ExternalSecret ferrum-nexus-credentials mapping disagrees with nexusEsoRef recorded on ConfigMap {}/{}",
+                                    l.namespace,
+                                    render::kubernetes::TARGET_BINDING_CM
+                                ),
+                            )),
+                        );
+                        return false;
+                    }
+                    if selected_is_eso {
+                        if let Err(e) = ex.persist_target_binding_eso_metadata(
                             tc,
                             &l.namespace,
                             &fp,
                             eso_ref_to_save.as_ref(),
-                        )
-                    {
-                        a.act(
-                            name,
-                            format!(
-                                "persist ESO Nexus key fingerprint on configmap {}: nothing was removed",
-                                render::kubernetes::TARGET_BINDING_CM
-                            ),
-                            Err(e),
-                        );
-                        return false;
+                            marker_backfill_storage,
+                        ) {
+                            a.act(
+                                name,
+                                format!(
+                                    "persist ESO Nexus key fingerprint on configmap {}: nothing was removed",
+                                    render::kubernetes::TARGET_BINDING_CM
+                                ),
+                                Err(e),
+                            );
+                            return false;
+                        }
+                        cm_eso_meta.fingerprint = Some(fp.clone());
+                        if cm_eso_meta.eso_ref.is_none() {
+                            cm_eso_meta.eso_ref = eso_ref_to_save.clone();
+                        }
+                        if let Some(st) = marker_backfill_storage
+                            && cm_eso_meta.nexus_storage.is_none()
+                        {
+                            cm_eso_meta.nexus_storage = Some(st.to_string());
+                        }
                     }
                     if let Err(e) = backfill_k8s_external_nexus_binding(
                         ex,
@@ -6391,7 +6550,13 @@ fn destroy_kubernetes_locked(
     if rm.config_map {
         objects.push(("configmap", render::kubernetes::CONFIG_MAP.to_string()));
     }
-    let keep_eso_ref_binding = nexus_uses_referenced_db && !nexus_needs_key_protection;
+    let cm_retains_eso_ref_db = cm_eso_meta.fingerprint.is_some()
+        && matches!(
+            cm_eso_meta.nexus_storage.as_deref(),
+            None | Some("referenced") | Some("unknown-legacy")
+        );
+    let keep_eso_ref_binding =
+        (nexus_uses_referenced_db && !nexus_needs_key_protection) || cm_retains_eso_ref_db;
     let delete_target_binding = delete_data
         && pvc_delete_ok
         && !nexus_pvc_survives

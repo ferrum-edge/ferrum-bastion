@@ -21,19 +21,50 @@ kubectl() { command kubectl --context "$CONTEXT" "$@"; }
 helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
 OWNER=shop/staging/managed
+ENV_NAME=staging
+PROTECTED=false
 TARGET_NAME=eu-west
 TARGET_BINDING_CM=ferrum-bastion-target
 LEASE_NAME=bastion.shop.staging
 LEASE_HOLDER="standalone-${TARGET_NAME}-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 LEASE_HELD=0
+RELEASE_COUNT=4
 RELEASE_LABELS=bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop
 LABELS='{.metadata.labels.bastion\.ferrumedge\.com/stack}/{.metadata.labels.bastion\.ferrumedge\.com/environment}/{.metadata.labels.bastion\.ferrumedge\.com/ownership}'
 refuse() { echo "error: $*" >&2; exit 1; }
+if [ "${BASTION_CONFIRM:-}" != "$ENV_NAME" ]; then
+  refuse "Refusing to uninstall shop/staging: set BASTION_CONFIRM=$ENV_NAME (and BASTION_ALLOW_PROTECTED=1 for a protected environment)"
+fi
+if [ "$PROTECTED" = "true" ] && [ "${BASTION_ALLOW_PROTECTED:-0}" != "1" ]; then
+  refuse "Refusing to uninstall protected environment shop/staging: set BASTION_ALLOW_PROTECTED=1 in addition to BASTION_CONFIRM=$ENV_NAME"
+fi
+parse_duration_secs() {
+  local raw=$1 rem=$1 total=0 num unit
+  while [ -n "$rem" ]; do
+    if [[ "$rem" =~ ^([0-9]+)(h|m|s)(.*)$ ]]; then
+      num=${BASH_REMATCH[1]}
+      unit=${BASH_REMATCH[2]}
+      rem=${BASH_REMATCH[3]}
+      case "$unit" in
+        h) total=$((total + num * 3600)) ;;
+        m) total=$((total + num * 60)) ;;
+        s) total=$((total + num)) ;;
+      esac
+    else
+      refuse "invalid HELM_TIMEOUT '$raw': expected Go duration such as 10m, 300s, or 1h30m"
+    fi
+  done
+  [ "$total" -gt 0 ] || refuse "invalid HELM_TIMEOUT '$raw': duration must be positive"
+  printf '%s\n' "$total"
+}
+HELM_TIMEOUT_SECS=$(parse_duration_secs "$HELM_TIMEOUT")
+LEASE_DURATION_SECONDS=$(( HELM_TIMEOUT_SECS * (RELEASE_COUNT + 2) ))
+[ "$LEASE_DURATION_SECONDS" -ge 600 ] || LEASE_DURATION_SECONDS=600
 acquire_lease() {
   local now err got labels holder renew
   now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
   if err=$(kubectl create -f - 2>&1 >/dev/null <<BASTION_LEASE_EOF
-{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":600,"acquireTime":"$now","renewTime":"$now"}}
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
 BASTION_LEASE_EOF
   ); then
     LEASE_HELD=1
@@ -49,6 +80,25 @@ BASTION_LEASE_EOF
   fi
   refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish"
 }
+renew_lease() {
+  local now got rv labels holder acq err
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.acquireTime}")
+  [ -n "$got" ] || refuse "Lease $NAMESPACE/$LEASE_NAME lost (it no longer exists; BST-5002): stopping before the next removal"
+  IFS='|' read -r rv labels holder acq <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/staging (BST-5308): stopping before the next removal"
+  fi
+  if [ "$holder" != "$LEASE_HOLDER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost (now held by '${holder:-unknown}'; BST-5002): stopping before the next removal"
+  fi
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  if ! err=$(kubectl replace -f - 2>&1 >/dev/null <<BASTION_RENEW_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"${acq:-$now}","renewTime":"$now"}}
+BASTION_RENEW_EOF
+  ); then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost during renewal (BST-5002): $err"
+  fi
+}
 release_lease() {
   [ "$LEASE_HELD" = "1" ] || return 0
   LEASE_HELD=0
@@ -63,11 +113,27 @@ release_lease() {
 BASTION_REL_EOF
 }
 trap release_lease EXIT
+list_legacy_crd() {
+  local kind=$1 out err_file err_msg rc=0
+  err_file=$(mktemp)
+  out=$(kubectl -n "$NAMESPACE" get "$kind" -l "$RELEASE_LABELS" -o name 2>"$err_file") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if grep -qiE "the server doesn't have a resource type|no matches for kind|could not find the requested resource" "$err_file"; then
+      rm -f "$err_file"
+      return 0
+    fi
+    err_msg=$(cat "$err_file")
+    rm -f "$err_file"
+    refuse "could not inspect legacy $kind objects in namespace $NAMESPACE (BST-5304): $err_msg"
+  fi
+  rm -f "$err_file"
+  printf '%s' "$out"
+}
 # check_target_binding: refuse to uninstall workloads in a namespace bound to another target
 # (BST-5210) or carrying a foreign ferrum-bastion-target ConfigMap (BST-5304). An unbound legacy
 # namespace with owned resources requires BASTION_ADOPT_TARGET_BINDING=1 after verifying ownership.
 check_target_binding() {
-  local got labels bound existing_rel existing_obj
+  local got labels bound existing_rel existing_obj existing_es existing_cert
   got=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.target}")
   if [ -n "$got" ]; then
     IFS='|' read -r _ labels bound <<<"$got"
@@ -82,7 +148,9 @@ check_target_binding() {
   if [ "${BASTION_ADOPT_TARGET_BINDING:-0}" != "1" ]; then
     existing_rel=$(helm list --namespace "$NAMESPACE" --deployed --failed --pending --uninstalling --uninstalled --selector "$RELEASE_LABELS" -q)
     existing_obj=$(kubectl -n "$NAMESPACE" get configmap,secret,pvc -l "$RELEASE_LABELS" -o name)
-    if [ -n "$existing_rel" ] || [ -n "$existing_obj" ]; then
+    existing_es=$(list_legacy_crd externalsecret.external-secrets.io)
+    existing_cert=$(list_legacy_crd certificate.cert-manager.io)
+    if [ -n "$existing_rel" ] || [ -n "$existing_obj" ] || [ -n "$existing_es" ] || [ -n "$existing_cert" ]; then
       refuse "namespace $NAMESPACE holds legacy untargeted Bastion resources for shop/staging without ConfigMap $TARGET_BINDING_CM (BST-5210): verify namespace ownership and re-run with BASTION_ADOPT_TARGET_BINDING=1"
     fi
   fi
@@ -110,7 +178,11 @@ check_release ferrum-foundry '^(ferrum-foundry)$'
 check_release ferrum-edge '^(ferrum-edge)$'
 check_release ferrum-postgres '^(ferrum-postgres)$'
 
+renew_lease
 helm uninstall ferrum-nexus --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
+renew_lease
 helm uninstall ferrum-foundry --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
+renew_lease
 helm uninstall ferrum-edge --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
+renew_lease
 helm uninstall ferrum-postgres --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
