@@ -22,14 +22,7 @@
   loop: "{{ ferrum_host_install_files }}"
   register: ferrum_host_existing_files
 
-- name: Read markers of data kept by an earlier removal
-  ansible.builtin.slurp:
-    src: "{{ item }}/{{ ferrum_host_kept_marker }}"
-  loop: "{{ ferrum_host_data_dirs }}"
-  register: ferrum_host_kept_markers
-  failed_when: false
-
-- name: Resolve data directories for kept-data marker identity checks
+- name: Resolve data directories and kept-data markers via O_NOFOLLOW
   ansible.builtin.include_tasks: resolve_paths.yml
   vars:
     ferrum_host_paths_to_resolve: >-
@@ -57,15 +50,13 @@
 - name: Note data directories this stack's own removal kept
   ansible.builtin.set_fact:
     ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [ferrum_host_kept_key] }}"
-  loop: "{{ ferrum_host_kept_markers.results }}"
-  loop_control:
-    label: "{{ item.item }}"
+  loop: "{{ ferrum_host_data_dirs }}"
   vars:
-    ferrum_host_kept_key: "{{ item.item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
+    ferrum_host_kept_key: "{{ item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
     ferrum_host_kept_meta: "{{ ferrum_host_resolved_paths.get(ferrum_host_kept_key, {}) }}"
-    ferrum_host_kept_doc: "{{ (item.content | b64decode | from_json) if (item.content is defined) else {} }}"
+    ferrum_host_kept_doc: "{{ ferrum_host_kept_meta.get('kept_marker') if (ferrum_host_kept_meta.get('kept_marker') is mapping) else {} }}"
   when:
-    - item.content is defined
+    - ferrum_host_kept_meta.get('kept_marker') is mapping
     - not (ferrum_host_kept_meta.islink | default(false) | bool)
     - not (ferrum_host_kept_meta.id_invalid | default(false) | bool)
     - ferrum_host_kept_doc.managedBy | default('') == 'ferrum-bastion'
@@ -78,12 +69,30 @@
           and ((ferrum_host_adopt_legacy_target | bool)
                or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))
     - >-
+      (not (ferrum_host_kept_meta.has_symlink_component | default(false) | bool))
+      or ((ferrum_host_kept_doc.realpath is defined)
+          and (ferrum_host_kept_doc.realpath == (ferrum_host_kept_meta.realpath | default('')))
+          and (ferrum_host_kept_doc.id is defined)
+          and (ferrum_host_kept_doc.id is string)
+          and (ferrum_host_kept_doc.id is match('^[0-9a-f]{32}$'))
+          and (ferrum_host_kept_doc.id == (ferrum_host_kept_meta.id | default(''))))
+    - >-
       (ferrum_host_kept_doc.realpath is not defined)
       or (ferrum_host_kept_doc.realpath == (ferrum_host_kept_meta.realpath | default('')))
     - >-
-      (ferrum_host_kept_doc.id is not defined)
-      or (ferrum_host_kept_doc.id is none)
-      or (ferrum_host_kept_doc.id == (ferrum_host_kept_meta.id | default('')))
+      (((ferrum_host_kept_meta.id | default(none)) is none)
+       and ((ferrum_host_kept_doc.id is not defined) or (ferrum_host_kept_doc.id is none)))
+      or (((ferrum_host_kept_meta.id | default(none)) is not none)
+          and (ferrum_host_kept_doc.id is defined)
+          and (ferrum_host_kept_doc.id is string)
+          and (ferrum_host_kept_doc.id is match('^[0-9a-f]{32}$'))
+          and (ferrum_host_kept_doc.id == ferrum_host_kept_meta.id))
+    - >-
+      (ferrum_host_kept_doc.dev is not defined and ferrum_host_kept_doc.ino is not defined)
+      or ((ferrum_host_kept_doc.dev is defined)
+          and (ferrum_host_kept_doc.ino is defined)
+          and (ferrum_host_kept_doc.dev == ferrum_host_kept_meta.dev)
+          and (ferrum_host_kept_doc.ino == ferrum_host_kept_meta.ino))
 
 - name: Collect what belongs to an installation Bastion did not record
   ansible.builtin.set_fact:

@@ -58,6 +58,11 @@
             fst = os.fstat(dfd)
             with open(rec_path, "r", encoding="utf-8") as fh:
                 rec = json.load(fh)
+            has_modern_record = (
+                ("dataDirs" in rec and isinstance(rec.get("dataDirs"), dict))
+                or ("dataDirBindings" in rec and isinstance(rec.get("dataDirBindings"), dict))
+            )
+            rec_groups = rec.get("groups") if isinstance(rec.get("groups"), list) else []
             data_dirs = rec.get("dataDirs") if isinstance(rec.get("dataDirs"), dict) else {}
             bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
             prev_b = bindings.get(product) if isinstance(bindings.get(product), dict) else {}
@@ -68,10 +73,16 @@
             prev_ino = prev_b.get("ino")
             is_era2_dev_ino = (
                 (not prev_id)
-                and (prev_status not in ("pending", "absent"))
+                and (prev_status not in ("pending", "absent", "binding"))
                 and (prev_dev is not None)
                 and (prev_ino is not None)
             )
+            era4_covers_p = (not has_modern_record) and (
+                (len(rec_groups) == 0)
+                or (product == "edge" and bool(set(rec_groups) & {"ferrum_edge", "ferrum_cp", "ferrum_dp"}))
+                or (product == "nexus" and "ferrum_nexus" in rec_groups)
+            )
+            is_legacy_product = era4_covers_p or (product in data_dirs and product not in bindings)
 
             # Read existing .bastion-id safely via dir_fd + O_NOFOLLOW.
             live_id = None
@@ -91,7 +102,9 @@
             # Check whether this directory carries a valid kept-data marker for this stack/env/target.
             kept_ok = False
             kept_id = None
+            kept_id_strong = False
             kept_present = False
+            has_symlink_parent = (norm_cfg != real)
             try:
                 kst = os.lstat(kept_name, dir_fd=dfd)
             except FileNotFoundError:
@@ -104,6 +117,8 @@
                         kdoc = json.loads(os.fdopen(kfd, "r", encoding="utf-8").read())
                     except Exception:
                         kdoc = {}
+                    if not isinstance(kdoc, dict):
+                        kdoc = {}
                     target_ok = (
                         (kdoc.get("target", "") == target)
                         or (
@@ -112,26 +127,89 @@
                             and (adopt_legacy_target or inv_host in adopt_legacy_hosts)
                         )
                     )
+                    dev_ino_ok = (
+                        ("dev" not in kdoc and "ino" not in kdoc)
+                        or (kdoc.get("dev") == int(fst.st_dev) and kdoc.get("ino") == int(fst.st_ino))
+                    )
                     if (
                         kdoc.get("managedBy") == "ferrum-bastion"
                         and kdoc.get("stack") == stack
                         and kdoc.get("environment") == env
                         and target_ok
+                        and dev_ino_ok
                         and (kdoc.get("realpath") in (None, real))
                     ):
                         kept_id = kdoc.get("id")
-                        if (live_id is None and kept_id is None) or (live_id is not None and kept_id == live_id):
+                        strong_id = (
+                            isinstance(kept_id, str)
+                            and bool(re.fullmatch(r"[0-9a-f]{32}", kept_id))
+                            and kdoc.get("realpath") == real
+                            and kept_id == live_id
+                        )
+                        if strong_id:
+                            kept_id_strong = True
+                        if has_symlink_parent:
+                            kept_ok = strong_id
+                        elif (live_id is None and kept_id is None) or (live_id is not None and kept_id == live_id):
                             kept_ok = True
 
-            # Verify Era-1 or Era-2 established bindings unless explicitly adopting.
+            def save_record(status_val, token_val):
+                new_b = {
+                    "configured": norm_cfg,
+                    "realpath": real,
+                    "id": token_val,
+                    "status": status_val,
+                }
+                if data_dirs.get(product) == real and bindings.get(product) == new_b:
+                    return False
+                data_dirs[product] = real
+                bindings[product] = new_b
+                rec["dataDirs"] = data_dirs
+                rec["dataDirBindings"] = bindings
+                tmp_path = rec_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    json.dump(rec, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp_path, 0o644)
+                os.replace(tmp_path, rec_path)
+                return True
+
+            def install_token(token_val):
+                tmp_id = f"{id_name}.tmp.{os.getpid()}"
+                tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+                try:
+                    os.fchmod(tfd, 0o640)
+                    with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                        tf.write(token_val + "\n")
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_id, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+
+            # Verify Era-1, in-progress binding, or Era-2 established bindings unless adopting.
             era2_verified = False
+            resuming_binding = False
             if prev_id and not adopt:
                 if prev_real != real:
                     sys.exit(
                         f"Refusing to replace established {product} binding {prev_real} with {real}; "
                         f"re-run with bastion_adopt_host=true to adopt a new directory"
                     )
-                if live_id != prev_id:
+                if prev_status == "binding":
+                    if live_id is not None and live_id != prev_id:
+                        sys.exit(
+                            f"Refusing to resume {product} binding at {real}: live {id_name}={live_id!r} "
+                            f"does not match in-progress {prev_id!r}"
+                        )
+                    resuming_binding = True
+                elif live_id != prev_id:
                     sys.exit(
                         f"Refusing to overwrite {product} binding at {real}: live {id_name}={live_id!r} "
                         f"does not match recorded {prev_id!r}"
@@ -141,19 +219,26 @@
                     sys.exit(
                         f"Refusing to replace established {product} binding {prev_real} with {real}"
                     )
-                if int(fst.st_dev) == int(prev_dev) and int(fst.st_ino) == int(prev_ino):
-                    era2_verified = True
-                elif int(fst.st_ino) == int(prev_ino) and (unit_proven_non_symlink() or kept_ok):
+                if (int(fst.st_dev) == int(prev_dev) and int(fst.st_ino) == int(prev_ino)) or kept_id_strong:
                     era2_verified = True
                 else:
                     sys.exit(
                         f"Refusing to migrate {product} binding at {real}: previous dev/ino "
-                        f"identity could not be verified"
+                        f"identity could not be verified (re-run with bastion_adopt_host=true after verifying volume)"
                     )
 
             changed = False
             if prev_id and not adopt:
                 final_id = prev_id
+                if resuming_binding and live_id is None:
+                    entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
+                    if entries and not kept_ok:
+                        sys.exit(
+                            f"Refusing to complete in-progress {product} binding at {real}: "
+                            f"non-empty directory lacks kept-data proof"
+                        )
+                    install_token(final_id)
+                    changed = True
             elif live_id is not None:
                 # Only reuse an existing .bastion-id if adopting, corroborated by kept marker,
                 # or migrating a verified Era-2 dev/ino binding.
@@ -165,50 +250,29 @@
                     )
             else:
                 entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
-                legacy_unit_ok = unit_proven_non_symlink() and (not prev_real or prev_real == real) and prev_status not in ("pending", "absent")
+                legacy_unit_ok = (
+                    is_legacy_product
+                    and unit_proven_non_symlink()
+                    and (not prev_real or prev_real == real)
+                    and prev_status not in ("pending", "absent")
+                )
                 if entries and not (adopt or kept_ok or era2_verified or legacy_unit_ok):
                     sys.exit(
                         f"Refusing to bind non-empty unowned {product} directory {real}: {entries[:5]}"
                     )
                 final_id = secrets.token_hex(16)
-                tmp_id = f"{id_name}.tmp.{os.getpid()}"
-                tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
-                try:
-                    os.fchmod(tfd, 0o640)
-                    with os.fdopen(tfd, "w", encoding="utf-8") as tf:
-                        tf.write(final_id + "\n")
-                        tf.flush()
-                        os.fsync(tf.fileno())
-                    os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
-                except Exception:
-                    try:
-                        os.unlink(tmp_id, dir_fd=dfd)
-                    except OSError:
-                        pass
-                    raise
+                # Crash-safe 4-step protocol: persist in-progress binding BEFORE installing .bastion-id,
+                # then promote to bound, and only then unlink .bastion-kept.json.
+                if save_record("binding", final_id):
+                    changed = True
+                install_token(final_id)
                 changed = True
 
-            new_binding = {
-                "configured": norm_cfg,
-                "realpath": real,
-                "id": final_id,
-                "status": "bound",
-            }
-            if data_dirs.get(product) != real or bindings.get(product) != new_binding:
-                data_dirs[product] = real
-                bindings[product] = new_binding
-                rec["dataDirs"] = data_dirs
-                rec["dataDirBindings"] = bindings
-                tmp_path = rec_path + ".tmp"
-                with open(tmp_path, "w", encoding="utf-8") as fh:
-                    json.dump(rec, fh, indent=2, sort_keys=True)
-                    fh.write("\n")
-                os.chmod(tmp_path, 0o644)
-                os.replace(tmp_path, rec_path)
+            if save_record("bound", final_id):
                 changed = True
 
             # Only AFTER bastion.json is atomically updated to status=bound, consume the kept-data marker.
-            if kept_present and (kept_ok or adopt):
+            if kept_present and stat.S_ISREG(kst.st_mode) and (kept_ok or adopt or resuming_binding or (prev_id == final_id and live_id == final_id)):
                 os.unlink(kept_name, dir_fd=dfd)
                 changed = True
 

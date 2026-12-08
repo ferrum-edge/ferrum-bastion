@@ -49,6 +49,25 @@
       Refusing to remove anything.
     quiet: true
 
+- name: Refuse recordless data deletion when a kept product is omitted from the inventory
+  ansible.builtin.assert:
+    that:
+      - >-
+        (not (ferrum_host_resolved_paths['edge'].exists and (ferrum_host_resolved_paths['edge'].configured in ferrum_host_kept_dirs)))
+        or ((ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+      - >-
+        (not (ferrum_host_resolved_paths['nexus'].exists and (ferrum_host_resolved_paths['nexus'].configured in ferrum_host_kept_dirs)))
+        or ('ferrum_nexus' in ferrum_host_groups)
+    fail_msg: >-
+      {{ inventory_hostname }} holds kept Ferrum data directories whose product group(s) are omitted
+      from this host's current inventory groups ({{ (ferrum_host_groups | default([])) | join(', ') | default('(none)', true) }}).
+      Refusing removal because omitted product role(s) would skip deleting their kept data while
+      reporting completion; restore the host to its Ferrum product group(s) and re-run remove.yml.
+    quiet: true
+  when:
+    - bastion_remove_data | default(false) | bool
+    - ferrum_host_remove_data_present | length > 0
+
 - name: Allow the removal of data this stack's removal kept
   ansible.builtin.set_fact:
     ferrum_host_remove_runs: "{{ (bastion_remove_data | default(false) | bool) and ferrum_host_remove_data_present | length > 0 }}"
@@ -61,7 +80,9 @@
             'configured': cur.configured,
             'realpath': cur.realpath,
             'id': cur.id,
-            'status': ('bound' if cur.id else 'kept_legacy'),
+            'expected_dev': cur.dev,
+            'expected_ino': cur.ino,
+            'status': ('kept_bound' if cur.id else 'kept_legacy'),
           }}) -%}
       {%- endif -%}
       {%- endfor -%}

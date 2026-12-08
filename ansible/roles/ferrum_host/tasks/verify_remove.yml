@@ -28,6 +28,22 @@
     ferrum_host_remove_nexus_dir: "{{ ferrum_host_nexus_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
   when: ferrum_host_remove_record_stat.stat.exists
 
+- name: Require configured removal data directories to be canonical non-root absolute paths
+  ansible.builtin.assert:
+    that:
+      - item.value is match('^/')
+      - item.value != '/'
+      - item.value is not search('(^|/)\\.\\.?(/|$)')
+    fail_msg: >-
+      Refusing removal on {{ inventory_hostname }}: data directory ownership/provenance check
+      failed (configured {{ item.key }} path '{{ item.value }}' must be a canonical non-root
+      absolute path).
+    quiet: true
+  loop:
+    - { key: edge, value: "{{ ferrum_host_remove_edge_dir }}" }
+    - { key: nexus, value: "{{ ferrum_host_remove_nexus_dir }}" }
+  when: ferrum_host_remove_record_stat.stat.exists
+
 - name: Require current inventory groups to cover every recorded Ferrum product
   ansible.builtin.assert:
     that:
@@ -155,26 +171,48 @@
       {%- set is_era3 = (ferrum_host_remove_has_data_dirs | bool) and (not rec_id) and (not is_era2)
                         and (rec_status not in ['pending', 'absent']) and (rec_real | length > 0) -%}
       {%- set is_era4 = not (ferrum_host_remove_has_data_dirs | bool) -%}
-      {%- if cur.islink or cur.id_invalid -%}
-      {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is a symlink or has an invalid ' ~ ferrum_host_dir_id_file) -%}
+      {%- if cur.islink or cur.id_invalid or (cur.realpath == '/') or (not (cur.realpath is match('^/'))) -%}
+      {%- set _ = errs.append(
+            p ~ ': configured path ' ~ cur.configured
+            ~ ' is root, a symlink, or has an invalid ' ~ ferrum_host_dir_id_file) -%}
       {%- elif rec_id -%}
       {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
       {%- elif cur.exists and (cur.id != rec_id) -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' directory identity does not match recorded ' ~ ferrum_host_dir_id_file) -%}
+      {%- elif (rec_status == 'binding') and (not cur.exists) -%}
+      {%- set _ = errs.append(p ~ ': binding is in progress without finalized directory at ' ~ cur.realpath) -%}
       {%- else -%}
       {%- set _ = verified.update({p: {'configured': cur.configured, 'realpath': rec_real, 'id': rec_id, 'status': 'bound'}}) -%}
       {%- endif -%}
       {%- elif is_era2 -%}
-      {%- set era2_ok = (cur.realpath == rec_real) and ((not cur.exists)
-                        or ((cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')))
-                        or ((cur.ino == rec_b.get('ino')) and (unit_ok or marker_id_ok.get(p, false)))) -%}
-      {%- if not era2_ok -%}
-      {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified') -%}
-      {%- else -%}
-      {%- set entry = {'configured': cur.configured, 'realpath': rec_real, 'id': cur.id, 'status': ('bound' if cur.id else 'legacy_proven')} -%}
+      {%- if cur.realpath != rec_real -%}
+      {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
+      {%- elif not cur.exists -%}
+      {%- set _ = persist.update({p: {
+            'configured': cur.configured,
+            'realpath': rec_real,
+            'id': none,
+            'expected_exists': false,
+            'status': 'absent',
+          }}) -%}
+      {%- elif ((cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino'))) or marker_id_ok.get(p, false) -%}
+      {%- set entry = {
+            'configured': cur.configured,
+            'realpath': rec_real,
+            'id': cur.id,
+            'expected_exists': true,
+            'expected_dev': cur.dev,
+            'expected_ino': cur.ino,
+            'expected_id': cur.id,
+            'status': ('bound' if cur.id else 'legacy_proven'),
+          } -%}
       {%- set _ = verified.update({p: entry}) -%}
       {%- set _ = persist.update({p: entry}) -%}
+      {%- else -%}
+      {%- set _ = errs.append(
+            p ~ ': ' ~ cur.realpath ~ ' previous dev/ino binding could not be verified '
+            ~ '(re-run site.yml with bastion_adopt_host=true after verifying the volume)') -%}
       {%- endif -%}
       {%- elif rec_status in ['pending', 'absent'] or ((ferrum_host_remove_has_data_dirs | bool) and (not is_era3)) -%}
       {%- if cur.exists -%}
@@ -194,10 +232,33 @@
       {%- if cur.exists -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.realpath ~ ' has no verified unit or kept-data provenance') -%}
       {%- else -%}
-      {%- set _ = persist.update({p: {'configured': cur.configured, 'realpath': cur.realpath, 'id': none, 'status': 'absent'}}) -%}
+      {%- set _ = persist.update({p: {
+            'configured': cur.configured,
+            'realpath': cur.realpath,
+            'id': none,
+            'expected_exists': false,
+            'status': 'absent',
+          }}) -%}
       {%- endif -%}
+      {%- elif not cur.exists -%}
+      {%- set _ = persist.update({p: {
+            'configured': cur.configured,
+            'realpath': cur.realpath,
+            'id': none,
+            'expected_exists': false,
+            'status': 'absent',
+          }}) -%}
       {%- else -%}
-      {%- set entry = {'configured': cur.configured, 'realpath': cur.realpath, 'id': cur.id, 'status': ('bound' if cur.id else 'legacy_proven')} -%}
+      {%- set entry = {
+            'configured': cur.configured,
+            'realpath': cur.realpath,
+            'id': cur.id,
+            'expected_exists': true,
+            'expected_dev': cur.dev,
+            'expected_ino': cur.ino,
+            'expected_id': cur.id,
+            'status': ('bound' if cur.id else 'legacy_proven'),
+          } -%}
       {%- set _ = verified.update({p: entry}) -%}
       {%- set _ = persist.update({p: entry}) -%}
       {%- endif -%}

@@ -160,12 +160,15 @@ with_work_lock() {
   mkdir -p "$WORK"
   chmod 0700 "$WORK"
   local lock_file="$WORK/.qual.lock"
-  _QUAL_LOCKED=1 python3 -I - "$lock_file" "$wait_secs" "$interrupt_on_busy" "$0" "$subcmd" "$LABEL" "$$" <<'PY'
+  # Replace the outer Bash process with the Python lock supervisor so the caller's PID IS
+  # wrapperPid: SIGINT/SIGTERM sent to the launched run.sh PID enters coordinate_signal()
+  # directly, and SIGKILL immediately marks wrapperPid dead for orphan recovery.
+  _QUAL_LOCKED=1 exec python3 -I -c '
 import errno, fcntl, json, os, signal, subprocess, sys, time
 
-lock_path, wait_secs, interrupt_on_busy, prog, subcmd, label, caller_pid = (
+lock_path, wait_secs, interrupt_on_busy, prog, subcmd, label = (
     sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5],
-    sys.argv[6], int(sys.argv[7]),
+    sys.argv[6],
 )
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 os.set_inheritable(fd, True)
@@ -191,8 +194,8 @@ def pid_dead(p):
 start = time.monotonic()
 deadline = start + wait_secs
 raw_grace = os.environ.get("QUAL_TEARDOWN_TERM_GRACE", "").strip()
-# Default 70s = Bastion's 60s INTERRUPT_GRACE (cli/src/runner.rs) + 10s shutdown margin so a
-# second signal never cuts short OpenTofu's state-persistence window after the first SIGINT.
+# Default 70s = Bastion'\''s 60s INTERRUPT_GRACE (cli/src/runner.rs) + 10s shutdown margin so a
+# second signal never cuts short OpenTofu'\''s state-persistence window after the first SIGINT.
 term_grace = float(raw_grace) if raw_grace else 70.0
 sig_lock_path = lock_path + ".signal.lock"
 sig_state_path = lock_path + ".signal.state"
@@ -262,12 +265,12 @@ while True:
             and orphaned
         )
         if can_interrupt:
-            wkey = f"{holder.get('label')}:{holder.get('operation')}:{pgid}:{holder.get('wrapperPid')}"
+            wkey = f"{holder.get('\''label'\'')}:{holder.get('\''operation'\'')}:{pgid}:{holder.get('\''wrapperPid'\'')}"
             coordinate_signal(wkey, pgid)
         if now >= deadline:
             sys.exit(
                 f"[cloud-qualification] FAIL: another cloud-qualification operation holds "
-                f"{lock_path} ({holder or 'unknown'})"
+                f"{lock_path} ({holder or '\''unknown'\''})"
             )
         time.sleep(0.2)
 
@@ -293,7 +296,6 @@ os.write(
                 "pid": proc.pid,
                 "pgid": proc.pid,
                 "wrapperPid": my_wrapper_pid,
-                "callerPid": caller_pid,
             }
         )
         + "\n"
@@ -307,7 +309,7 @@ signal.signal(signal.SIGINT, forward)
 signal.signal(signal.SIGTERM, forward)
 rc = proc.wait()
 sys.exit(rc)
-PY
+' "$lock_file" "$wait_secs" "$interrupt_on_busy" "$0" "$subcmd" "$LABEL"
 }
 
 # Run OpenTofu audit commands with the exact same workspace/CLI-arg sanitization Bastion's runner
@@ -950,22 +952,55 @@ PY
   [ -n "$backend_tf" ] && [ -f "$backend_tf" ] || die "rendered blueprint backend.tf not found under $WORK/state-check"
   wd=$(dirname "$backend_tf")
   [ -d "$wd" ] || die "rendered blueprint directory not found under $WORK/state-check"
-  # Keep raw OpenTofu state JSON in a private temporary directory OUTSIDE $WORK so a failed
-  # audit can never leak raw resource attributes into the uploaded workflow evidence artifact.
-  local state_tmp
-  state_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bastion-qual-state.XXXXXX")
-  chmod 0700 "$state_tmp"
-  tofu_clean -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 || { rm -rf "$state_tmp"; die "tofu init for the state check failed (see state-init.log)"; }
-  tofu_clean -chdir="$wd" state pull >"$state_tmp/state-pull.json" 2>"$WORK/state-pull.err" \
-    || { rm -rf "$state_tmp"; die "tofu state pull failed for the state check (see state-pull.err)"; }
-  tofu_clean -chdir="$wd" show -json >"$state_tmp/state-after-destroy.json" 2>"$WORK/state-show.err" \
-    || { rm -rf "$state_tmp"; die "tofu show failed for the state check (see state-show.err)"; }
-  status=$(state_status "$state_tmp/state-pull.json" "$state_tmp/state-after-destroy.json") || { rm -rf "$state_tmp"; die "cannot classify state status for the state check"; }
-  left=""
-  if [ "$status" = non-empty ]; then
-    left=$(state_addresses "$state_tmp/state-after-destroy.json") || { rm -rf "$state_tmp"; die "cannot read the state document for the state check"; }
-  fi
-  rm -rf "$state_tmp"
+  # Keep raw OpenTofu state JSON in a private temporary directory OUTSIDE $WORK, scoped to a
+  # subshell whose EXIT/INT/TERM traps are armed immediately so even mid-audit cancellation never
+  # leaves raw resource attributes on disk.
+  local audit_out="$WORK/.state-audit-result"
+  rm -f "$audit_out"
+  (
+    state_tmp=""
+    child_pid=""
+    # shellcheck disable=SC2329 # invoked via EXIT/INT/TERM traps below
+    cleanup_state_tmp() {
+      if [ -n "${child_pid:-}" ]; then
+        kill -TERM "$child_pid" 2>/dev/null || true
+        wait "$child_pid" 2>/dev/null || true
+      fi
+      [ -n "${state_tmp:-}" ] && rm -rf -- "$state_tmp"
+    }
+    trap cleanup_state_tmp EXIT
+    trap 'cleanup_state_tmp; exit 130' INT
+    trap 'cleanup_state_tmp; exit 143' TERM
+    state_tmp=$(mktemp -d "${TMPDIR:-/tmp}/bastion-qual-state.XXXXXX")
+    chmod 0700 "$state_tmp"
+
+    run_audit_cmd() {
+      "$@" &
+      child_pid=$!
+      local cmd_rc=0
+      wait "$child_pid" || cmd_rc=$?
+      child_pid=""
+      return "$cmd_rc"
+    }
+
+    run_audit_cmd tofu_clean -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 \
+      || die "tofu init for the state check failed (see state-init.log)"
+    run_audit_cmd tofu_clean -chdir="$wd" state pull >"$state_tmp/state-pull.json" 2>"$WORK/state-pull.err" \
+      || die "tofu state pull failed for the state check (see state-pull.err)"
+    run_audit_cmd tofu_clean -chdir="$wd" show -json >"$state_tmp/state-after-destroy.json" 2>"$WORK/state-show.err" \
+      || die "tofu show failed for the state check (see state-show.err)"
+    st=$(state_status "$state_tmp/state-pull.json" "$state_tmp/state-after-destroy.json") \
+      || die "cannot classify state status for the state check"
+    lf=""
+    if [ "$st" = non-empty ]; then
+      lf=$(state_addresses "$state_tmp/state-after-destroy.json") \
+        || die "cannot read the state document for the state check"
+    fi
+    printf '%s\n%s' "$st" "$lf" >"$audit_out"
+  )
+  status=$(sed -n '1p' "$audit_out")
+  left=$(sed -n '2,$p' "$audit_out")
+  rm -f "$audit_out"
   if [ "$status" = non-empty ] || [ -n "$left" ]; then
     printf '%s\n' "$left" >"$WORK/state-left.txt"
     printf 'state-empty\t1\t0\n' >>"$STEPS"

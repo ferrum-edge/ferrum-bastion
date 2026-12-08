@@ -25,53 +25,79 @@
             status = b.get("status", "bound")
             real = b.get("realpath", "")
             cfg = b.get("configured", real)
-            if status in ("absent", "pending"):
-                final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": status}
-                data_dirs.pop(p, None)
-                continue
-            if not real:
-                continue
-            dir_id = b.get("id")
-            if os.path.exists(real):
-                dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    try:
-                        ist = os.lstat(id_name, dir_fd=dfd)
-                    except FileNotFoundError:
-                        ist = None
-                    if ist is not None:
-                        if not stat.S_ISREG(ist.st_mode):
-                            sys.exit(f"Refusing non-regular {id_name} inside legacy {real}")
-                        ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-                        tok = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
-                        if not re.fullmatch(r"[0-9a-f]{32}", tok):
-                            sys.exit(f"Malformed {id_name} inside legacy {real}")
-                        dir_id = tok
-                    else:
-                        dir_id = secrets.token_hex(16)
-                        tmp_id = f"{id_name}.tmp.{os.getpid()}"
-                        tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
-                        try:
-                            os.fchmod(tfd, 0o640)
-                            with os.fdopen(tfd, "w", encoding="utf-8") as tf:
-                                tf.write(dir_id + "\n")
-                                tf.flush()
-                                os.fsync(tf.fileno())
-                            os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
-                        except Exception:
-                            try:
-                                os.unlink(tmp_id, dir_fd=dfd)
-                            except OSError:
-                                pass
-                            raise
-                        changed = True
-                finally:
-                    os.close(dfd)
-                final_bindings[p] = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
-                data_dirs[p] = real
-            else:
+            exp_exists = b.get("expected_exists")
+            exp_dev = b.get("expected_dev")
+            exp_ino = b.get("expected_ino")
+            exp_id = b.get("expected_id")
+            if status in ("absent", "pending") or exp_exists is False:
+                if cfg and os.path.exists(os.path.realpath(os.path.normpath(cfg))):
+                    sys.exit(
+                        f"Refusing to persist {p} absence at {cfg}: directory appeared since preflight"
+                    )
                 final_bindings[p] = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
                 data_dirs.pop(p, None)
+                continue
+            if not real or real == "/":
+                continue
+            if os.path.islink(os.path.normpath(cfg)) or os.path.realpath(os.path.normpath(cfg)) != real:
+                sys.exit(f"Refusing to persist legacy {p} binding: {cfg} no longer resolves to {real}")
+            if not os.path.exists(real):
+                sys.exit(f"Refusing to persist legacy {p} binding at {real}: directory vanished since preflight")
+            dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fst = os.fstat(dfd)
+                if exp_dev is None or exp_ino is None:
+                    sys.exit(f"Refusing to persist legacy {p} binding at {real}: missing preflight dev/ino")
+                if int(fst.st_dev) != int(exp_dev) or int(fst.st_ino) != int(exp_ino):
+                    sys.exit(
+                        f"Refusing to persist legacy {p} binding at {real}: directory identity changed since preflight"
+                    )
+                try:
+                    ist = os.lstat(id_name, dir_fd=dfd)
+                except FileNotFoundError:
+                    ist = None
+                live_id = None
+                if ist is not None:
+                    if not stat.S_ISREG(ist.st_mode):
+                        sys.exit(f"Refusing non-regular {id_name} inside legacy {real}")
+                    ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    tok = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                    if not re.fullmatch(r"[0-9a-f]{32}", tok):
+                        sys.exit(f"Malformed {id_name} inside legacy {real}")
+                    live_id = tok
+                if exp_id is not None:
+                    if live_id != exp_id:
+                        sys.exit(
+                            f"Refusing to persist legacy {p} binding at {real}: live {id_name}={live_id!r} "
+                            f"does not match preflight {exp_id!r}"
+                        )
+                    dir_id = exp_id
+                else:
+                    if live_id is not None:
+                        sys.exit(
+                            f"Refusing to persist legacy {p} binding at {real}: unexpected {id_name} appeared since preflight"
+                        )
+                    dir_id = secrets.token_hex(16)
+                    tmp_id = f"{id_name}.tmp.{os.getpid()}"
+                    tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+                    try:
+                        os.fchmod(tfd, 0o640)
+                        with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                            tf.write(dir_id + "\n")
+                            tf.flush()
+                            os.fsync(tf.fileno())
+                        os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_id, dir_fd=dfd)
+                        except OSError:
+                            pass
+                        raise
+                    changed = True
+            finally:
+                os.close(dfd)
+            final_bindings[p] = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
+            data_dirs[p] = real
         if rec.get("dataDirs") != data_dirs or rec.get("dataDirBindings") != final_bindings:
             rec["dataDirs"] = data_dirs
             rec["dataDirBindings"] = final_bindings

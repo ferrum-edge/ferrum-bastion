@@ -466,8 +466,10 @@ else
   fi
 fi
 
-# Round-55 Sol F8: wrapper forwards SIGINT (recording firstIntAt in the shared monotonic ledger),
-# then wrapper is SIGKILLed during grace -> recovery teardown must NOT send a second SIGINT.
+# Round-55/56 Sol F8/F7: outer run.sh PID execs into Python supervisor (fwd_outer == wrapperPid),
+# so SIGINT sent to the launched run.sh PID enters coordinate_signal() directly (recording
+# firstIntAt in the shared monotonic ledger); after SIGKILL of outer PID during grace, recovery
+# teardown must NOT send a second SIGINT.
 rm -f "$block_marker" "$sig_log"
 PATH="$stub_bin:$PATH" STUB_AWS_STATE=present \
   QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
@@ -482,9 +484,9 @@ if [ ! -f "$block_marker" ]; then
 else
   fwd_wrapper=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
   fwd_pgid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("pgid",""))' "$work_dir/.qual.lock")
-  kill -INT "$fwd_wrapper" 2>/dev/null || true
+  kill -INT "$fwd_outer" 2>/dev/null || true
   for _ in $(seq 1 30); do [ -s "$sig_log" ] && break; sleep 0.1; done
-  kill -9 "$fwd_outer" "$fwd_wrapper" 2>/dev/null || true
+  kill -9 "$fwd_outer" 2>/dev/null || true
   wait "$fwd_outer" 2>/dev/null || true
   PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=2 QUAL_TEARDOWN_TERM_GRACE=10 \
     QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
@@ -493,10 +495,10 @@ else
   got_sigs=$(tr '\n' ',' <"$sig_log" 2>/dev/null || true)
   kill -9 -- "-$fwd_pgid" 2>/dev/null || true
   sleep 0.2
-  if [ "$got_sigs" = "SIGINT," ]; then
-    echo "ok: teardown: shares monotonic signal ledger with supervised wrapper forwarding"
+  if [ "$fwd_outer" = "$fwd_wrapper" ] && [ "$got_sigs" = "SIGINT," ]; then
+    echo "ok: teardown: outer run.sh PID shares monotonic signal ledger with recovery"
   else
-    echo "FAIL: supervised cancel + orphan recovery sent unexpected signals: '$got_sigs'" >&2
+    echo "FAIL: outer-PID supervised cancel + orphan recovery failed: outer='$fwd_outer' wrapper='$fwd_wrapper' sigs='$got_sigs'" >&2
     fail=1
   fi
 fi
@@ -679,6 +681,11 @@ if printf '%s\n' "\$@" | grep -q '^pull$'; then
   exit 0
 fi
 if printf '%s\n' "\$@" | grep -q '^show$'; then
+  if [ "\${STUB_TOFU_SHOW_SLEEP:-0}" = 1 ]; then
+    : >"\${STUB_TOFU_SHOW_MARKER}"
+    sleep 30
+    exit 0
+  fi
   if [ "\${STUB_TOFU_SHOW_FAIL:-0}" = 1 ]; then
     echo "simulated tofu show error" >&2
     exit 1
@@ -699,6 +706,32 @@ elif [ -e "$work_dir/state-pull.json" ] || [ -e "$work_dir/state-after-destroy.j
   fail=1
 else
   echo "ok: teardown: failed audit never leaves raw state JSON in work directory"
+fi
+# Round-56 Sol F8: SIGTERM cancellation while tofu show is running must remove the private temp dir.
+audit_tmp="$tmpdir/audit-tmp"
+show_marker="$tmpdir/tofu-show-started"
+mkdir -p "$audit_tmp"
+rm -f "$show_marker"
+TMPDIR="$audit_tmp" PATH="$stub_bin:$PATH" STUB_AWS_STATE=present STUB_TOFU_SHOW_SLEEP=1 \
+  STUB_TOFU_SHOW_MARKER="$show_marker" QUAL_MODE=qualify QUAL_PROVIDER=aws \
+  QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+  "$run" teardown >"$out_err" 2>&1 &
+cancel_td=$!
+for _ in $(seq 1 80); do [ -f "$show_marker" ] && break; sleep 0.1; done
+if [ ! -f "$show_marker" ]; then
+  kill -9 "$cancel_td" 2>/dev/null || true
+  echo "FAIL: tofu show sleep stub did not start" >&2
+  fail=1
+else
+  kill -TERM "$cancel_td" 2>/dev/null || true
+  wait "$cancel_td" 2>/dev/null || true
+  leftover=$(find "$audit_tmp" -maxdepth 1 -name 'bastion-qual-state.*' 2>/dev/null || true)
+  if [ -z "$leftover" ]; then
+    echo "ok: teardown: canceling audit via SIGTERM cleans private raw-state temp directory"
+  else
+    echo "FAIL: private raw-state temp directory leaked after SIGTERM: $leftover" >&2
+    fail=1
+  fi
 fi
 
 # Round-51/52 Sol F3: backend-native credential precedence:

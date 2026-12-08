@@ -136,9 +136,13 @@
 
 - name: Collect previously recorded data directories on an already managed host
   ansible.builtin.set_fact:
-    ferrum_host_has_recorded_data_dirs_existing: >-
-      {{ ('dataDirs' in (ferrum_host_record_existing.content | b64decode | from_json))
-         and ((ferrum_host_record_existing.content | b64decode | from_json).dataDirs is mapping) }}
+    ferrum_host_has_modern_record_existing: >-
+      {{ (('dataDirs' in (ferrum_host_record_existing.content | b64decode | from_json))
+          and ((ferrum_host_record_existing.content | b64decode | from_json).dataDirs is mapping))
+         or (('dataDirBindings' in (ferrum_host_record_existing.content | b64decode | from_json))
+             and ((ferrum_host_record_existing.content | b64decode | from_json).dataDirBindings is mapping)) }}
+    ferrum_host_recorded_groups_existing: >-
+      {{ (ferrum_host_record_existing.content | b64decode | from_json).groups | default([]) }}
     ferrum_host_recorded_data_dirs_existing: >-
       {%- set raw = (ferrum_host_record_existing.content | b64decode | from_json).dataDirs | default({}) -%}
       {%- set out = {} -%}
@@ -179,6 +183,55 @@
     - not (ferrum_host_adopt | bool)
     - (ferrum_host_configured_data_dirs | length) > 0
 
+- name: Refuse redeploy when an established data-directory binding is missing or mismatched
+  ansible.builtin.assert:
+    that:
+      - (ferrum_host_established_binding_errors | default([])) | length == 0
+    fail_msg: >-
+      Refusing redeploy on {{ inventory_hostname }}: established data directory binding check
+      failed against {{ ferrum_host_config_dir }}/bastion.json
+      ({{ ferrum_host_established_binding_errors | join('; ') }}). Restore or remount the data
+      directory, or re-run once with -e bastion_adopt_host=true to adopt a replacement directory.
+    quiet: true
+  vars:
+    ferrum_host_established_binding_errors: >-
+      {%- set errs = [] -%}
+      {%- set existing_bindings = ferrum_host_recorded_data_dir_bindings_existing | default({}) -%}
+      {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
+      {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
+      {%- set prev_real = prev_b.get('realpath', '') -%}
+      {%- set prev_id = prev_b.get('id') -%}
+      {%- set prev_status = prev_b.get('status') -%}
+      {%- set is_era2 = (not prev_id) and (prev_status not in ['pending', 'absent'])
+                        and (prev_b.get('dev') is not none) and (prev_b.get('ino') is not none) -%}
+      {%- if prev_id and (prev_status != 'binding') -%}
+      {%- if prev_real != cur.realpath -%}
+      {%- set _ = errs.append(k ~ ': configured path ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ prev_real) -%}
+      {%- elif not cur.exists -%}
+      {%- set _ = errs.append(k ~ ': recorded data directory ' ~ prev_real ~ ' is absent on host') -%}
+      {%- elif cur.id != prev_id -%}
+      {%- set _ = errs.append(k ~ ': ' ~ prev_real ~ ' is missing or has mismatched ' ~ ferrum_host_dir_id_file) -%}
+      {%- endif -%}
+      {%- elif prev_id and (prev_status == 'binding') -%}
+      {%- if prev_real != cur.realpath -%}
+      {%- set _ = errs.append(k ~ ': in-progress binding path ' ~ cur.realpath ~ ' does not match recorded ' ~ prev_real) -%}
+      {%- elif (not cur.exists) or ((cur.id is not none) and (cur.id != prev_id)) -%}
+      {%- set _ = errs.append(k ~ ': in-progress binding at ' ~ prev_real ~ ' has absent dir or foreign ' ~ ferrum_host_dir_id_file) -%}
+      {%- endif -%}
+      {%- elif is_era2 -%}
+      {%- if prev_real != cur.realpath -%}
+      {%- set _ = errs.append(k ~ ': configured path ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ prev_real) -%}
+      {%- elif (not cur.exists) or (cur.dev != prev_b.get('dev')) or (cur.ino != prev_b.get('ino')) -%}
+      {%- set _ = errs.append(k ~ ': ' ~ prev_real ~ ' previous dev/ino binding no longer matches live directory') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ errs }}
+  when:
+    - ferrum_host_record_stat.stat.exists
+    - not (ferrum_host_adopt | bool)
+    - (ferrum_host_configured_data_dirs | length) > 0
+
 - name: Build host-resolved data directory maps without trusting unverified live tokens
   ansible.builtin.set_fact:
     ferrum_host_configured_real_data_dirs: >-
@@ -191,26 +244,41 @@
       {{ out }}
     ferrum_host_configured_data_dir_bindings: >-
       {%- set out = {} -%}
+      {%- set existing_dirs = (ferrum_host_recorded_data_dirs_existing | default({}))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
       {%- set existing_bindings = (ferrum_host_recorded_data_dir_bindings_existing | default({}))
             if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
+      {%- set has_modern = (ferrum_host_has_modern_record_existing | default(false) | bool)
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else true -%}
+      {%- set rec_groups = (ferrum_host_recorded_groups_existing | default([]))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else [] -%}
       {%- set unit_meta = (ferrum_host_resolved_paths | default({}))
             if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
       {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
       {%- if cur.get('realpath') -%}
       {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
-      {%- set prev_real = prev_b.get('realpath', '') -%}
+      {%- set prev_real = prev_b.get('realpath', existing_dirs.get(k, '')) -%}
       {%- set prev_id = prev_b.get('id') -%}
       {%- set prev_status = prev_b.get('status') -%}
       {%- set is_era2 = (not prev_id) and (prev_status not in ['pending', 'absent'])
                         and (prev_b.get('dev') is not none) and (prev_b.get('ino') is not none) -%}
+      {%- set era4_covers_k = (not has_modern)
+            and ((rec_groups | length == 0)
+                 or ((k == 'edge') and ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0))
+                 or ((k == 'nexus') and ('ferrum_nexus' in rec_groups))) -%}
+      {%- set is_legacy_product = era4_covers_k
+            or ((existing_dirs is mapping) and (k in existing_dirs) and (not ((existing_bindings is mapping) and (k in existing_bindings)))) -%}
       {%- set um = unit_meta.get(k ~ '_unit', {}) -%}
       {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
-      {%- if prev_id and (prev_real == cur.realpath) and ((not cur.exists) or (cur.id == prev_id)) -%}
+      {%- set legacy_unit_ok = is_legacy_product and unit_ok and ((not prev_real) or (prev_real == cur.realpath)) and (cur.id is none) -%}
+      {%- if prev_id and (prev_status != 'binding') and (prev_real == cur.realpath) and cur.exists and (cur.id == prev_id) -%}
       {%- set _ = out.update({k: {'configured': cur.configured, 'realpath': cur.realpath, 'id': prev_id, 'status': 'bound'}}) -%}
-      {%- elif is_era2 and (prev_real == cur.realpath) and ((not cur.exists)
-               or ((cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')))
-               or ((cur.ino == prev_b.get('ino')) and unit_ok)) -%}
+      {%- elif prev_id and (prev_status == 'binding') and (prev_real == cur.realpath) and cur.exists and ((cur.id is none) or (cur.id == prev_id)) -%}
+      {%- set _ = out.update({k: {'configured': cur.configured, 'realpath': cur.realpath, 'id': prev_id, 'status': 'binding'}}) -%}
+      {%- elif is_era2 and (prev_real == cur.realpath) and cur.exists and (cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')) -%}
       {%- set _ = out.update({k: prev_b}) -%}
+      {%- elif legacy_unit_ok -%}
+      {# Preserve Era-3/Era-4 legacy product without overwriting to pending so product role finalizes it cleanly. #}
       {%- else -%}
       {%- set _ = out.update({k: {'configured': cur.configured, 'realpath': cur.realpath, 'id': none, 'status': 'pending'}}) -%}
       {%- endif -%}
@@ -224,6 +292,8 @@
       {%- set out = [] -%}
       {%- set existing_dirs = ferrum_host_recorded_data_dirs_existing | default({}) -%}
       {%- set existing_bindings = ferrum_host_recorded_data_dir_bindings_existing | default({}) -%}
+      {%- set has_modern = ferrum_host_has_modern_record_existing | default(false) | bool -%}
+      {%- set rec_groups = ferrum_host_recorded_groups_existing | default([]) -%}
       {%- set unit_meta = ferrum_host_resolved_paths | default({}) -%}
       {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
       {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
@@ -232,15 +302,20 @@
       {%- set prev_status = prev_b.get('status') -%}
       {%- set um = unit_meta.get(k ~ '_unit', {}) -%}
       {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
-      {%- set era1_ok = prev_id and (prev_real == cur.realpath) and ((not cur.exists) or (cur.id == prev_id)) -%}
+      {%- set era1_ok = prev_id and (prev_status != 'binding') and (prev_real == cur.realpath) and cur.exists and (cur.id == prev_id) -%}
+      {%- set binding_resume_ok = prev_id and (prev_status == 'binding') and (prev_real == cur.realpath) and cur.exists and (cur.id == prev_id) -%}
       {%- set is_era2 = (not prev_id) and (prev_status not in ['pending', 'absent'])
                         and (prev_b.get('dev') is not none) and (prev_b.get('ino') is not none) -%}
-      {%- set era2_ok = is_era2 and (prev_real == cur.realpath) and ((not cur.exists)
-                        or ((cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')))
-                        or ((cur.ino == prev_b.get('ino')) and unit_ok)) -%}
-      {%- set legacy_unit_ok = (not prev_id) and (prev_status not in ['pending', 'absent']) and (not is_era2)
-                               and ((not prev_real) or (prev_real == cur.realpath)) and unit_ok -%}
-      {%- if cur.exists and (not (era1_ok or era2_ok or legacy_unit_ok)) -%}
+      {%- set era2_ok = is_era2 and (prev_real == cur.realpath) and cur.exists
+                        and (cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')) -%}
+      {%- set era4_covers_k = (not has_modern)
+            and ((rec_groups | length == 0)
+                 or ((k == 'edge') and ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0))
+                 or ((k == 'nexus') and ('ferrum_nexus' in rec_groups))) -%}
+      {%- set is_legacy_product = era4_covers_k
+            or ((existing_dirs is mapping) and (k in existing_dirs) and (not ((existing_bindings is mapping) and (k in existing_bindings)))) -%}
+      {%- set legacy_unit_ok = is_legacy_product and unit_ok and ((not prev_real) or (prev_real == cur.realpath)) and (cur.id is none) -%}
+      {%- if cur.exists and (not (era1_ok or binding_resume_ok or era2_ok or legacy_unit_ok)) -%}
       {%- set _ = out.append(cur.realpath) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -289,8 +364,14 @@
                       and ((ferrum_host_adopt_legacy_target | bool)
                            or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([]))))))
              and ((m.realpath is not defined) or (m.realpath == norm_dir))
+             and ((not (cur.has_symlink_component | default(false)))
+                  or ((m.realpath is defined) and (m.realpath == norm_dir)
+                      and (m.id is defined) and (m.id is string) and (m.id is match('^[0-9a-f]{32}$'))
+                      and (cur_id == m.id)))
              and (((cur_id is none) and ((m.id is not defined) or (m.id is none)))
-                  or ((cur_id is not none) and ((m.id | default('')) == cur_id))) -%}
+                  or ((cur_id is not none) and ((m.id | default('')) == cur_id)))
+             and (((m.dev is not defined) and (m.ino is not defined))
+                  or ((m.dev is defined) and (m.ino is defined) and (m.dev == cur.dev) and (m.ino == cur.ino))) -%}
       {%- set _ = kept.append(norm_dir) -%}
       {%- endif -%}
       {%- endfor -%}
