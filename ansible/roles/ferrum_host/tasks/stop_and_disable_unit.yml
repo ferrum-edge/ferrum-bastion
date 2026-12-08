@@ -1,0 +1,59 @@
+# Fail-closed stop and disable of a Ferrum systemd unit before deleting its files or data.
+# Allows an already-absent and inactive unit on retry, surfaces real systemd stop/disable errors
+# (e.g., RefuseManualStop=yes drop-ins), and verifies the service is inactive before continuing.
+# Input: ferrum_host_unit_name (e.g., 'ferrum-edge.service').
+- name: Inspect systemd unit state before stopping
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - LoadState
+      - -p
+      - ActiveState
+      - "{{ ferrum_host_unit_name }}"
+  register: ferrum_host_unit_before
+  changed_when: false
+  check_mode: false
+
+- name: Parse systemd unit state before stopping
+  ansible.builtin.set_fact:
+    ferrum_host_unit_load_state: >-
+      {{ (ferrum_host_unit_before.stdout_lines | select('match', '^LoadState=')
+          | first | default('LoadState=not-found')).split('=', 1)[1] | trim }}
+    ferrum_host_unit_active_state: >-
+      {{ (ferrum_host_unit_before.stdout_lines | select('match', '^ActiveState=')
+          | first | default('ActiveState=inactive')).split('=', 1)[1] | trim }}
+
+- name: Stop and disable Ferrum unit when installed or running
+  ansible.builtin.systemd_service:
+    name: "{{ ferrum_host_unit_name }}"
+    state: stopped
+    enabled: "{{ false if (ferrum_host_unit_load_state != 'not-found') else omit }}"
+  when: >-
+    (ferrum_host_unit_load_state != 'not-found')
+    or (ferrum_host_unit_active_state not in ['inactive', 'failed'])
+
+- name: Verify Ferrum unit is stopped before removing files or data
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - ActiveState
+      - --value
+      - "{{ ferrum_host_unit_name }}"
+  register: ferrum_host_unit_after
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Refuse removal when Ferrum unit failed to stop
+  ansible.builtin.assert:
+    that:
+      - (ferrum_host_unit_after.stdout | trim) in ['inactive', 'failed']
+    fail_msg: >-
+      Refusing to delete files or data for {{ ferrum_host_unit_name }} on {{ inventory_hostname }}:
+      unit ActiveState is '{{ ferrum_host_unit_after.stdout | trim }}' (expected inactive or failed).
+    quiet: true
+  when: not ansible_check_mode

@@ -37,6 +37,19 @@
             finally:
                 os.close(rdfd)
 
+        stage_re = re.compile(r"^" + re.escape(id_name) + r"\.tmp\.[0-9a-f]{16}$")
+
+        def verify_empty_for_stage(dfd, real, allowed_stage):
+            for entry in os.listdir(dfd):
+                if allowed_stage and entry == allowed_stage:
+                    est = os.lstat(entry, dir_fd=dfd)
+                    if stat.S_ISREG(est.st_mode):
+                        continue
+                sys.exit(
+                    f"Refusing to install {id_name} for empty binding at {real}: "
+                    f"unexpected entry {entry!r} present"
+                )
+
         # Phase 1: Validate every product BEFORE mutating any directory or bastion.json.
         plan = []
         for p, b in sorted(bindings.items()):
@@ -54,7 +67,8 @@
                     sys.exit(
                         f"Refusing to persist {p} absence at {cfg}: directory appeared since preflight"
                     )
-                plan.append((p, "absent", cfg, real, None, None, None, None))
+                target_status = "deleted" if status == "deleted" else "absent"
+                plan.append((p, target_status, cfg, real, None, None, None, None, None))
                 continue
             if not real or real == "/":
                 continue
@@ -90,31 +104,52 @@
                             f"Refusing to persist legacy {p} binding at {real}: live {id_name}={live_id!r} "
                             f"does not match preflight {exp_id!r}"
                         )
-                    plan.append((p, "existing_id", cfg, real, exp_id, int(fst.st_dev), int(fst.st_ino), b.get("via")))
+                    plan.append((p, "existing_id", cfg, real, exp_id, int(fst.st_dev), int(fst.st_ino), b.get("via"), None))
                 else:
                     if live_id is not None:
                         sys.exit(
                             f"Refusing to persist legacy {p} binding at {real}: unexpected {id_name} appeared since preflight"
                         )
-                    intended_id = b.get("id") if (isinstance(b.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", b.get("id"))) else secrets.token_hex(16)
-                    plan.append((p, "mint_id", cfg, real, intended_id, int(fst.st_dev), int(fst.st_ino), b.get("via") or "legacy_persist"))
+                    via = b.get("via") or "legacy_persist"
+                    raw_stage = b.get("stage_file")
+                    valid_prev_stage = raw_stage if (isinstance(raw_stage, str) and stage_re.fullmatch(raw_stage)) else None
+                    if valid_prev_stage:
+                        try:
+                            sst = os.lstat(valid_prev_stage, dir_fd=dfd)
+                        except FileNotFoundError:
+                            sst = None
+                        if sst is not None and not stat.S_ISREG(sst.st_mode):
+                            sys.exit(f"Refusing non-regular staging file {valid_prev_stage} inside {real}")
+                    if via == "empty":
+                        verify_empty_for_stage(dfd, real, valid_prev_stage)
+                    stage_file = valid_prev_stage or f"{id_name}.tmp.{secrets.token_hex(8)}"
+                    intended_id = (
+                        b.get("id")
+                        if (isinstance(b.get("id"), str) and re.fullmatch(r"[0-9a-f]{32}", b.get("id")))
+                        else secrets.token_hex(16)
+                    )
+                    plan.append((p, "mint_id", cfg, real, intended_id, int(fst.st_dev), int(fst.st_ino), via, stage_file))
             finally:
                 os.close(dfd)
 
-        # Phase 2: Persist each product atomically (in-progress binding -> .bastion-id -> bound).
-        for p, mode, cfg, real, dir_id, exp_dev, exp_ino, via in plan:
-            if mode == "absent":
-                new_b = {"configured": cfg, "realpath": real, "id": None, "status": "absent"}
+        # Phase 2a: Atomically journal ALL products in plan in ONE bastion.json write BEFORE
+        # installing any .bastion-id token, so an Era-4 record never strands a sibling product on crash.
+        initial_dirty = False
+        for p, mode, cfg, real, dir_id, exp_dev, exp_ino, via, stage_file in plan:
+            if mode in ("absent", "deleted"):
+                new_b = {"configured": cfg, "realpath": real, "id": None, "status": mode}
                 if final_bindings.get(p) != new_b or p in data_dirs:
                     final_bindings[p] = new_b
                     data_dirs.pop(p, None)
-                    write_record()
-                    changed = True
-                continue
-            if mode == "mint_id":
-                # Persist per-product in-progress binding BEFORE installing .bastion-id so any
-                # interruption leaves a reconcilable journal entry rather than an unrecorded token.
-                final_bindings[p] = {
+                    initial_dirty = True
+            elif mode == "existing_id":
+                new_b = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
+                if final_bindings.get(p) != new_b or data_dirs.get(p) != real:
+                    final_bindings[p] = new_b
+                    data_dirs[p] = real
+                    initial_dirty = True
+            elif mode == "mint_id":
+                new_b = {
                     "configured": cfg,
                     "realpath": real,
                     "id": dir_id,
@@ -122,33 +157,52 @@
                     "dev": exp_dev,
                     "ino": exp_ino,
                     "via": via,
+                    "stage_file": stage_file,
                 }
-                data_dirs[p] = real
-                write_record()
-                changed = True
-                dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                if final_bindings.get(p) != new_b or data_dirs.get(p) != real:
+                    final_bindings[p] = new_b
+                    data_dirs[p] = real
+                    initial_dirty = True
+        if initial_dirty:
+            write_record()
+            changed = True
+
+        # Phase 2b: Install .bastion-id and promote each mint_id product from binding -> bound.
+        for p, mode, cfg, real, dir_id, exp_dev, exp_ino, via, stage_file in plan:
+            if mode != "mint_id":
+                continue
+            dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fst = os.fstat(dfd)
+                if int(fst.st_dev) != exp_dev or int(fst.st_ino) != exp_ino:
+                    sys.exit(f"Refusing to install {id_name} in {real}: directory changed before write")
+                if via == "empty":
+                    verify_empty_for_stage(dfd, real, stage_file)
                 try:
-                    fst = os.fstat(dfd)
-                    if int(fst.st_dev) != exp_dev or int(fst.st_ino) != exp_ino:
-                        sys.exit(f"Refusing to install {id_name} in {real}: directory changed before write")
-                    tmp_id = f"{id_name}.tmp.{os.getpid()}"
-                    tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+                    sst = os.lstat(stage_file, dir_fd=dfd)
+                except FileNotFoundError:
+                    sst = None
+                if sst is not None:
+                    if not stat.S_ISREG(sst.st_mode):
+                        sys.exit(f"Refusing non-regular staging file {stage_file} inside {real}")
+                    os.unlink(stage_file, dir_fd=dfd)
+                tfd = os.open(stage_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+                try:
+                    os.fchmod(tfd, 0o640)
+                    with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                        tf.write(dir_id + "\n")
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(stage_file, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    os.fsync(dfd)
+                except Exception:
                     try:
-                        os.fchmod(tfd, 0o640)
-                        with os.fdopen(tfd, "w", encoding="utf-8") as tf:
-                            tf.write(dir_id + "\n")
-                            tf.flush()
-                            os.fsync(tf.fileno())
-                        os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
-                        os.fsync(dfd)
-                    except Exception:
-                        try:
-                            os.unlink(tmp_id, dir_fd=dfd)
-                        except OSError:
-                            pass
-                        raise
-                finally:
-                    os.close(dfd)
+                        os.unlink(stage_file, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                os.close(dfd)
             new_b = {"configured": cfg, "realpath": real, "id": dir_id, "status": "bound"}
             if final_bindings.get(p) != new_b or data_dirs.get(p) != real:
                 final_bindings[p] = new_b
@@ -182,6 +236,16 @@
       {%- for k, v in ((ferrum_host_post_persist_record.content | b64decode | from_json).dataDirBindings | default({})).items() -%}
       {%- if v is mapping and v.get('status') == 'bound' and v.get('realpath') -%}
       {%- set _ = out.update({k: v}) -%}
+      {%- elif v is mapping and v.get('status') == 'deleting' and v.get('realpath') -%}
+      {%- set _ = out.update({k: {
+            'configured': v.get('configured', v.get('realpath')),
+            'realpath': v.get('realpath'),
+            'id': none,
+            'expected_exists': true,
+            'expected_dev': v.get('dev'),
+            'expected_ino': v.get('ino'),
+            'status': 'deleting',
+          }}) -%}
       {%- endif -%}
       {%- endfor -%}
       {{ out }}

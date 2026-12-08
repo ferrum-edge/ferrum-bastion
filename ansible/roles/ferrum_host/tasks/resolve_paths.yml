@@ -29,6 +29,8 @@
             dir_id = None
             id_invalid = False
             kept_marker = None
+            entries = []
+            entry_count = 0
             if exists:
                 st = os.lstat(real)
                 isdir = stat.S_ISDIR(st.st_mode)
@@ -37,6 +39,14 @@
                 if isdir:
                     dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                     try:
+                        names = sorted(os.listdir(dfd))
+                        entry_count = len(names)
+                        for ename in names[:20]:
+                            try:
+                                est = os.lstat(ename, dir_fd=dfd)
+                                entries.append({"name": ename, "isreg": stat.S_ISREG(est.st_mode)})
+                            except FileNotFoundError:
+                                pass
                         try:
                             ist = os.lstat(id_name, dir_fd=dfd)
                         except FileNotFoundError:
@@ -81,6 +91,8 @@
                 "id": dir_id,
                 "id_invalid": id_invalid,
                 "kept_marker": kept_marker,
+                "entries": entries,
+                "entry_count": entry_count,
             }
         print(json.dumps(out, sort_keys=True))
       - "{{ ferrum_host_paths_to_resolve | to_json }}"

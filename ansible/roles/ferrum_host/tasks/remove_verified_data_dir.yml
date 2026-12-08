@@ -30,6 +30,7 @@
             print("SKIP")
             sys.exit(0)
         expected_real = binding.get("realpath")
+        bstatus = binding.get("status")
         if not expected_real or expected_real == "/" or expected_real not in removable:
             print("SKIP")
             sys.exit(0)
@@ -41,7 +42,114 @@
                 f"Refusing to remove {product} data directory: {norm_cfg} now resolves to "
                 f"{actual_real}, expected {expected_real}"
             )
+
+        config_dir = os.path.dirname(rec_path) if rec_path else "/etc/ferrum"
+        receipt_path = os.path.join(config_dir, f".bastion-deleting-{product}.json")
+
+        def fsync_dir(dir_path):
+            dd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dd)
+            finally:
+                os.close(dd)
+
+        def write_json_atomic(path, payload, mode=0o644):
+            tmp_path = path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, path)
+            fsync_dir(os.path.dirname(path))
+
+        def write_record_status(new_binding, pop_data_dir=False):
+            if not rec_path or not os.path.isfile(rec_path):
+                sys.exit(f"Refusing to update missing ownership record {rec_path}")
+            with open(rec_path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            data_dirs = rec.get("dataDirs") if isinstance(rec.get("dataDirs"), dict) else {}
+            rec_bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
+            if pop_data_dir:
+                data_dirs.pop(product, None)
+            else:
+                data_dirs[product] = expected_real
+            rec_bindings[product] = new_binding
+            rec["dataDirs"] = data_dirs
+            rec["dataDirBindings"] = rec_bindings
+            write_json_atomic(rec_path, rec, 0o644)
+
+        def verify_deleting_receipt(expected_dev=None, expected_ino=None):
+            try:
+                rst = os.lstat(receipt_path)
+            except FileNotFoundError:
+                sys.exit(f"Refusing to resume recordless {product} deletion: missing receipt {receipt_path}")
+            if not stat.S_ISREG(rst.st_mode):
+                sys.exit(f"Refusing non-regular deletion receipt {receipt_path}")
+            rfd = os.open(receipt_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                rdoc = json.loads(os.fdopen(rfd, "r", encoding="utf-8").read())
+            except Exception:
+                sys.exit(f"Refusing unreadable deletion receipt {receipt_path}")
+            if not isinstance(rdoc, dict):
+                sys.exit(f"Refusing invalid deletion receipt {receipt_path}")
+            r_target_ok = (
+                (rdoc.get("target", "") == target)
+                or (
+                    bool(target)
+                    and not rdoc.get("target", "")
+                    and (adopt_legacy_target or inv_host in adopt_legacy_hosts)
+                )
+            )
+            if not (
+                rdoc.get("managedBy") == "ferrum-bastion"
+                and rdoc.get("kind") == "DeletingData"
+                and rdoc.get("stack") == stack
+                and rdoc.get("environment") == env
+                and r_target_ok
+                and rdoc.get("product") == product
+                and rdoc.get("realpath") == expected_real
+            ):
+                sys.exit(f"Refusing deletion receipt {receipt_path}: ownership or path mismatch")
+            if expected_dev is not None and expected_ino is not None:
+                if rdoc.get("dev") != int(expected_dev) or rdoc.get("ino") != int(expected_ino):
+                    sys.exit(f"Refusing deletion receipt {receipt_path}: dev/ino mismatch")
+
+        def remove_receipt():
+            try:
+                os.unlink(receipt_path)
+            except FileNotFoundError:
+                pass
+            if os.path.isdir(config_dir):
+                fsync_dir(config_dir)
+
+        if bstatus == "deleting_receipt_absent":
+            if os.path.exists(expected_real):
+                sys.exit(f"Refusing to clear {product} deletion receipt: {expected_real} reappeared")
+            verify_deleting_receipt()
+            remove_receipt()
+            print("CHANGED")
+            sys.exit(0)
+
         if not os.path.exists(expected_real):
+            if bstatus == "deleting":
+                write_record_status(
+                    {
+                        "configured": norm_cfg,
+                        "realpath": expected_real,
+                        "id": None,
+                        "status": "deleted",
+                    },
+                    pop_data_dir=True,
+                )
+                print("CHANGED")
+                sys.exit(0)
+            if bstatus == "deleting_receipt":
+                verify_deleting_receipt()
+                remove_receipt()
+                print("CHANGED")
+                sys.exit(0)
             sys.exit(
                 f"Refusing to report deletion of {product} data directory {expected_real}: "
                 f"directory is absent on host (remount the volume before running remove.yml)"
@@ -95,6 +203,12 @@
         finally:
             os.close(pfd)
 
+        recorded_mode = bool(rec_path and os.path.isfile(rec_path)) and bstatus not in (
+            "kept_bound",
+            "kept_legacy",
+            "deleting_receipt",
+        )
+
         dfd = os.open(expected_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fst = os.fstat(dfd)
@@ -122,7 +236,6 @@
                     )
 
             exp_id = binding.get("id")
-            bstatus = binding.get("status")
             has_symlink_parent = (norm_cfg != expected_real)
 
             def read_live_id():
@@ -142,157 +255,211 @@
                     )
                 return tok
 
-            if bstatus in ("kept_bound", "kept_legacy"):
-                try:
-                    kst = os.lstat(kept_name, dir_fd=dfd)
-                except FileNotFoundError:
-                    sys.exit(
-                        f"Refusing to remove kept {product} directory {expected_real}: missing {kept_name}"
-                    )
-                if not stat.S_ISREG(kst.st_mode):
-                    sys.exit(
-                        f"Refusing to remove kept {product} directory {expected_real}: non-regular {kept_name}"
-                    )
-                kfd = os.open(kept_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-                try:
-                    kdoc = json.loads(os.fdopen(kfd, "r", encoding="utf-8").read())
-                except Exception:
-                    sys.exit(
-                        f"Refusing to remove kept {product} directory {expected_real}: unreadable {kept_name}"
-                    )
-                if not isinstance(kdoc, dict):
-                    sys.exit(
-                        f"Refusing to remove kept {product} directory {expected_real}: invalid {kept_name}"
-                    )
-                target_ok = (
-                    (kdoc.get("target", "") == target)
-                    or (
-                        bool(target)
-                        and not kdoc.get("target", "")
-                        and (adopt_legacy_target or inv_host in adopt_legacy_hosts)
-                    )
-                )
-                if not (
-                    kdoc.get("managedBy") == "ferrum-bastion"
-                    and kdoc.get("stack") == stack
-                    and kdoc.get("environment") == env
-                    and target_ok
-                ):
-                    sys.exit(
-                        f"Refusing to remove kept {product} directory {expected_real}: {kept_name} ownership mismatch"
-                    )
-                if kdoc.get("realpath") is not None and kdoc.get("realpath") != expected_real:
-                    sys.exit(
-                        f"Refusing to remove kept {product} directory {expected_real}: {kept_name} realpath mismatch"
-                    )
-                if "dev" in kdoc or "ino" in kdoc:
-                    if kdoc.get("dev") != int(fst.st_dev) or kdoc.get("ino") != int(fst.st_ino):
+            if bstatus in ("deleting", "deleting_receipt"):
+                if exp_dev is None or exp_ino is None:
+                    sys.exit(f"Refusing to resume {product} deletion at {expected_real}: missing expected dev/ino")
+                if bstatus == "deleting_receipt":
+                    verify_deleting_receipt(fst.st_dev, fst.st_ino)
+                for entry in os.listdir(dfd):
+                    if entry not in (id_name, kept_name):
                         sys.exit(
-                            f"Refusing to remove kept {product} directory {expected_real}: {kept_name} dev/ino mismatch"
+                            f"Refusing to finish interrupted {product} deletion at {expected_real}: "
+                            f"unexpected entry {entry!r} present"
                         )
-                live_id = read_live_id()
-                if bstatus == "kept_bound":
-                    if (
-                        not exp_id
-                        or live_id != exp_id
-                        or kdoc.get("id") != exp_id
-                        or (has_symlink_parent and kdoc.get("realpath") != expected_real)
-                    ):
+                    est = os.lstat(entry, dir_fd=dfd)
+                    if not stat.S_ISREG(est.st_mode):
                         sys.exit(
-                            f"Refusing to remove kept {product} directory {expected_real}: "
-                            f"{id_name}/{kept_name} identity mismatch"
-                        )
-                else:
-                    if has_symlink_parent or live_id is not None or kdoc.get("id") is not None:
-                        sys.exit(
-                            f"Refusing to remove kept legacy {product} directory {expected_real}: "
-                            f"unexpected symlink parent or {id_name} present"
+                            f"Refusing to finish interrupted {product} deletion at {expected_real}: "
+                            f"non-regular entry {entry!r}"
                         )
             else:
-                if not exp_id:
-                    sys.exit(
-                        f"Refusing to remove {product} data directory {expected_real}: missing finalized {id_name} binding"
-                    )
-                live_id = read_live_id()
-                if live_id != exp_id:
-                    sys.exit(
-                        f"Refusing to remove {product} data directory {expected_real}: {id_name} mismatch "
-                        f"(got {live_id!r}, expected {exp_id!r})"
-                    )
-
-            def assert_same_mount(cfd, child_path):
-                cst = os.fstat(cfd)
-                if cst.st_dev != root_dev:
-                    sys.exit(
-                        f"Refusing to remove {product} data directory {expected_real}: "
-                        f"nested mount at {child_path} crosses filesystem boundary"
-                    )
-                if root_mnt_id is not None:
-                    cmnt = fd_mnt_id(cfd)
-                    if cmnt != root_mnt_id:
+                if bstatus in ("kept_bound", "kept_legacy"):
+                    try:
+                        kst = os.lstat(kept_name, dir_fd=dfd)
+                    except FileNotFoundError:
                         sys.exit(
-                            f"Refusing to remove {product} data directory {expected_real}: "
-                            f"nested bind mount at {child_path} (mount ID {cmnt} != {root_mnt_id})"
+                            f"Refusing to remove kept {product} directory {expected_real}: missing {kept_name}"
+                        )
+                    if not stat.S_ISREG(kst.st_mode):
+                        sys.exit(
+                            f"Refusing to remove kept {product} directory {expected_real}: non-regular {kept_name}"
+                        )
+                    kfd = os.open(kept_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    try:
+                        kdoc = json.loads(os.fdopen(kfd, "r", encoding="utf-8").read())
+                    except Exception:
+                        sys.exit(
+                            f"Refusing to remove kept {product} directory {expected_real}: unreadable {kept_name}"
+                        )
+                    if not isinstance(kdoc, dict):
+                        sys.exit(
+                            f"Refusing to remove kept {product} directory {expected_real}: invalid {kept_name}"
+                        )
+                    target_ok = (
+                        (kdoc.get("target", "") == target)
+                        or (
+                            bool(target)
+                            and not kdoc.get("target", "")
+                            and (adopt_legacy_target or inv_host in adopt_legacy_hosts)
+                        )
+                    )
+                    if not (
+                        kdoc.get("managedBy") == "ferrum-bastion"
+                        and kdoc.get("stack") == stack
+                        and kdoc.get("environment") == env
+                        and target_ok
+                    ):
+                        sys.exit(
+                            f"Refusing to remove kept {product} directory {expected_real}: {kept_name} ownership mismatch"
+                        )
+                    if kdoc.get("realpath") is not None and kdoc.get("realpath") != expected_real:
+                        sys.exit(
+                            f"Refusing to remove kept {product} directory {expected_real}: {kept_name} realpath mismatch"
+                        )
+                    if "dev" in kdoc or "ino" in kdoc:
+                        if kdoc.get("dev") != int(fst.st_dev) or kdoc.get("ino") != int(fst.st_ino):
+                            sys.exit(
+                                f"Refusing to remove kept {product} directory {expected_real}: {kept_name} dev/ino mismatch"
+                            )
+                    live_id = read_live_id()
+                    if bstatus == "kept_bound":
+                        if (
+                            not exp_id
+                            or live_id != exp_id
+                            or kdoc.get("id") != exp_id
+                            or (has_symlink_parent and kdoc.get("realpath") != expected_real)
+                        ):
+                            sys.exit(
+                                f"Refusing to remove kept {product} directory {expected_real}: "
+                                f"{id_name}/{kept_name} identity mismatch"
+                            )
+                    else:
+                        if has_symlink_parent or live_id is not None or kdoc.get("id") is not None:
+                            sys.exit(
+                                f"Refusing to remove kept legacy {product} directory {expected_real}: "
+                                f"unexpected symlink parent or {id_name} present"
+                            )
+                else:
+                    if not exp_id:
+                        sys.exit(
+                            f"Refusing to remove {product} data directory {expected_real}: missing finalized {id_name} binding"
+                        )
+                    live_id = read_live_id()
+                    if live_id != exp_id:
+                        sys.exit(
+                            f"Refusing to remove {product} data directory {expected_real}: {id_name} mismatch "
+                            f"(got {live_id!r}, expected {exp_id!r})"
                         )
 
-            # Pass 1: read-only descriptor walk to refuse any cross-device or bind-mount boundary BEFORE deleting anything.
-            def scan_dir(cur_fd, cur_path):
-                for entry in os.listdir(cur_fd):
-                    est = os.lstat(entry, dir_fd=cur_fd)
-                    if stat.S_ISDIR(est.st_mode):
-                        if est.st_dev != root_dev:
+                def assert_same_mount(cfd, child_path):
+                    cst = os.fstat(cfd)
+                    if cst.st_dev != root_dev:
+                        sys.exit(
+                            f"Refusing to remove {product} data directory {expected_real}: "
+                            f"nested mount at {child_path} crosses filesystem boundary"
+                        )
+                    if root_mnt_id is not None:
+                        cmnt = fd_mnt_id(cfd)
+                        if cmnt != root_mnt_id:
                             sys.exit(
                                 f"Refusing to remove {product} data directory {expected_real}: "
-                                f"nested mount at {cur_path}/{entry} crosses filesystem boundary"
+                                f"nested bind mount at {child_path} (mount ID {cmnt} != {root_mnt_id})"
                             )
-                        cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-                        try:
-                            assert_same_mount(cfd, f"{cur_path}/{entry}")
-                            scan_dir(cfd, f"{cur_path}/{entry}")
-                        finally:
-                            os.close(cfd)
 
-            scan_dir(dfd, expected_real)
+                # Pass 1: read-only descriptor walk to refuse any cross-device or bind-mount boundary BEFORE deleting anything.
+                def scan_dir(cur_fd, cur_path):
+                    for entry in os.listdir(cur_fd):
+                        est = os.lstat(entry, dir_fd=cur_fd)
+                        if stat.S_ISDIR(est.st_mode):
+                            if est.st_dev != root_dev:
+                                sys.exit(
+                                    f"Refusing to remove {product} data directory {expected_real}: "
+                                    f"nested mount at {cur_path}/{entry} crosses filesystem boundary"
+                                )
+                            cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                            try:
+                                assert_same_mount(cfd, f"{cur_path}/{entry}")
+                                scan_dir(cfd, f"{cur_path}/{entry}")
+                            finally:
+                                os.close(cfd)
 
-            # Re-check mountinfo right before mutation.
-            root_is_mount, mounts = mountinfo_check(expected_real)
-            if root_is_mount or mounts:
-                sys.exit(
-                    f"Refusing to remove {product} data directory {expected_real}: mount "
-                    f"appeared ({', '.join(mounts[:5]) or expected_real})"
-                )
+                scan_dir(dfd, expected_real)
 
-            # Pass 2: descriptor-confined bottom-up deletion checking BOTH st_dev AND per-fd mnt_id
-            # on every opened child directory so even a same-filesystem bind mount added mid-wipe is refused.
-            # Retain root proof files (.bastion-id and .bastion-kept.json) until the entire subtree
-            # has been wiped cleanly so any mid-wipe interruption remains retryable.
-            proof_files = {id_name, kept_name}
+                # Re-check mountinfo right before mutation.
+                root_is_mount, mounts = mountinfo_check(expected_real)
+                if root_is_mount or mounts:
+                    sys.exit(
+                        f"Refusing to remove {product} data directory {expected_real}: mount "
+                        f"appeared ({', '.join(mounts[:5]) or expected_real})"
+                    )
 
-            def wipe_dir(cur_fd, cur_path, is_root=False):
-                for entry in os.listdir(cur_fd):
-                    if is_root and entry in proof_files:
-                        continue
-                    est = os.lstat(entry, dir_fd=cur_fd)
-                    if stat.S_ISDIR(est.st_mode):
-                        if est.st_dev != root_dev:
-                            sys.exit(f"Refusing to cross mount boundary at {cur_path}/{entry}")
-                        cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
-                        try:
-                            assert_same_mount(cfd, f"{cur_path}/{entry}")
-                            wipe_dir(cfd, f"{cur_path}/{entry}", is_root=False)
-                        finally:
-                            os.close(cfd)
-                        os.rmdir(entry, dir_fd=cur_fd)
-                    else:
-                        os.unlink(entry, dir_fd=cur_fd)
+                # Pass 2: descriptor-confined bottom-up deletion checking BOTH st_dev AND per-fd mnt_id
+                # on every opened child directory so even a same-filesystem bind mount added mid-wipe is refused.
+                # Retain root proof files (.bastion-id and .bastion-kept.json) until the entire subtree
+                # has been wiped cleanly AND a durable deleting state is synced outside the directory.
+                proof_files = {id_name, kept_name}
 
-            wipe_dir(dfd, expected_real, is_root=True)
-            # Only after all data entries are gone, remove the root proof files right before rmdir.
+                def wipe_dir(cur_fd, cur_path, is_root=False):
+                    for entry in os.listdir(cur_fd):
+                        if is_root and entry in proof_files:
+                            continue
+                        est = os.lstat(entry, dir_fd=cur_fd)
+                        if stat.S_ISDIR(est.st_mode):
+                            if est.st_dev != root_dev:
+                                sys.exit(f"Refusing to cross mount boundary at {cur_path}/{entry}")
+                            cfd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                            try:
+                                assert_same_mount(cfd, f"{cur_path}/{entry}")
+                                wipe_dir(cfd, f"{cur_path}/{entry}", is_root=False)
+                            finally:
+                                os.close(cfd)
+                            os.rmdir(entry, dir_fd=cur_fd)
+                        else:
+                            os.unlink(entry, dir_fd=cur_fd)
+
+                wipe_dir(dfd, expected_real, is_root=True)
+
+                # Durably record deletion-in-progress outside the directory BEFORE unlinking its
+                # final proof files, so disk-full or crash before/after rmdir remains retryable.
+                if recorded_mode:
+                    write_record_status(
+                        {
+                            "configured": norm_cfg,
+                            "realpath": expected_real,
+                            "id": None,
+                            "status": "deleting",
+                            "dev": int(fst.st_dev),
+                            "ino": int(fst.st_ino),
+                        },
+                        pop_data_dir=False,
+                    )
+                else:
+                    os.makedirs(config_dir, mode=0o755, exist_ok=True)
+                    write_json_atomic(
+                        receipt_path,
+                        {
+                            "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+                            "kind": "DeletingData",
+                            "managedBy": "ferrum-bastion",
+                            "stack": stack,
+                            "environment": env,
+                            "target": target,
+                            "product": product,
+                            "configured": norm_cfg,
+                            "realpath": expected_real,
+                            "dev": int(fst.st_dev),
+                            "ino": int(fst.st_ino),
+                        },
+                        0o644,
+                    )
+
+            # Only after durable deletion-in-progress state is synced, unlink root proof files.
             for pf in (kept_name, id_name):
                 try:
                     os.unlink(pf, dir_fd=dfd)
                 except FileNotFoundError:
                     pass
+            os.fsync(dfd)
         finally:
             os.close(dfd)
 
@@ -300,35 +467,21 @@
         if lst.st_dev != fst.st_dev or lst.st_ino != fst.st_ino:
             sys.exit(f"Refusing to remove {product} data directory {expected_real}: changed during check")
         os.rmdir(expected_real)
-        # Journal verified deletion in bastion.json if the host record still exists so a retry
-        # after a later step failure does not misclassify the deleted directory as an offline disk.
-        if rec_path and os.path.isfile(rec_path):
-            with open(rec_path, "r", encoding="utf-8") as fh:
-                rec = json.load(fh)
-            data_dirs = rec.get("dataDirs") if isinstance(rec.get("dataDirs"), dict) else {}
-            rec_bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
-            data_dirs.pop(product, None)
-            rec_bindings[product] = {
-                "configured": norm_cfg,
-                "realpath": expected_real,
-                "id": None,
-                "status": "deleted",
-            }
-            rec["dataDirs"] = data_dirs
-            rec["dataDirBindings"] = rec_bindings
-            tmp_rec = rec_path + ".tmp"
-            with open(tmp_rec, "w", encoding="utf-8") as fh:
-                json.dump(rec, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_rec, 0o644)
-            os.replace(tmp_rec, rec_path)
-            rdfd = os.open(os.path.dirname(rec_path), os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(rdfd)
-            finally:
-                os.close(rdfd)
+        fsync_dir(parent_dir)
+
+        # Finalize the durable receipt after rmdir + parent fsync succeed.
+        if recorded_mode:
+            write_record_status(
+                {
+                    "configured": norm_cfg,
+                    "realpath": expected_real,
+                    "id": None,
+                    "status": "deleted",
+                },
+                pop_data_dir=True,
+            )
+        else:
+            remove_receipt()
         print("CHANGED")
       - "{{ ferrum_host_remove_product }}"
       - "{{ ferrum_host_remove_configured_dir }}"

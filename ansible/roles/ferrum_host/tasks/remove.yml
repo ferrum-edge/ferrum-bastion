@@ -30,7 +30,7 @@
             status = b.get("status", "bound")
             expected_real = b.get("realpath")
             configured = b.get("configured") or expected_real or ""
-            if status in ("pending", "absent", "deleted"):
+            if status in ("pending", "absent", "deleted", "deleting"):
                 if configured and os.path.exists(os.path.realpath(os.path.normpath(configured))):
                     sys.exit(
                         f"Refusing to mark {product} directory at {configured}: binding is {status}"

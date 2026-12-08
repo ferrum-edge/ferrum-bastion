@@ -68,6 +68,13 @@
   changed_when: true
   notify: Restart ferrum-foundry
 
+- name: Record ferrum_foundry ownership in bastion.json before writing Foundry files
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_product_group.yml
+  vars:
+    ferrum_host_record_group: ferrum_foundry
+
 - name: Write non-secret settings
   ansible.builtin.template:
     src: ferrum-foundry.env.j2

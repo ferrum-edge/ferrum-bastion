@@ -1,10 +1,10 @@
 # Removal of what this role created (playbooks/remove.yml checks ownership and confirmation first).
 - name: Stop and disable ferrum-edge
-  ansible.builtin.systemd_service:
-    name: ferrum-edge.service
-    state: stopped
-    enabled: false
-  failed_when: false
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: stop_and_disable_unit.yml
+  vars:
+    ferrum_host_unit_name: ferrum-edge.service
 
 - name: Remove ferrum-edge files
   ansible.builtin.file:

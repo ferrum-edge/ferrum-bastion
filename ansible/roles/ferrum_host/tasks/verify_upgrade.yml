@@ -21,7 +21,7 @@
     that:
       - >-
         ('ferrum_foundry' not in ferrum_host_groups)
-        or ((ferrum_host_upgrade_record.groups | default([])) | length == 0)
+        or ('groups' not in ferrum_host_upgrade_record)
         or ('ferrum_foundry' in (ferrum_host_upgrade_record.groups | default([])))
     fail_msg: >-
       Refusing upgrade on {{ inventory_hostname }}: ferrum_foundry is not recorded in
@@ -118,6 +118,9 @@
       {%- set errs = [] -%}
       {%- set rec_dirs = ferrum_host_upgrade_record.dataDirs | default({}) -%}
       {%- set rec_bindings = ferrum_host_upgrade_record.dataDirBindings | default({}) -%}
+      {%- set has_rec_groups = ('groups' in ferrum_host_upgrade_record)
+            and (ferrum_host_upgrade_record.groups is sequence)
+            and (ferrum_host_upgrade_record.groups is not string) -%}
       {%- set rec_groups = ferrum_host_upgrade_record.groups | default([]) -%}
       {%- set has_modern_record = (('dataDirs' in ferrum_host_upgrade_record) and (rec_dirs is mapping))
             or (('dataDirBindings' in ferrum_host_upgrade_record) and (rec_bindings is mapping)) -%}
@@ -155,15 +158,17 @@
       {%- for p in ferrum_host_upgrade_configured_dirs.keys() -%}
       {%- set cur = ferrum_host_upgrade_resolved[p] -%}
       {%- set um = unit_meta.get(p ~ '_unit', {}) -%}
-      {%- set unit_ok = (um.get('realpath', '') == cur.realpath) and (not um.get('has_symlink_component', false)) -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath)
+            and (not um.get('has_symlink_component', false))
+            and (not (cur.has_symlink_component | default(false))) -%}
       {%- set rec_b = rec_bindings.get(p, {}) if (rec_bindings is mapping) else {} -%}
       {%- set rec_real = rec_b.get('realpath', rec_dirs.get(p, '') if (rec_dirs is mapping) else '') -%}
       {%- set rec_id = rec_b.get('id') -%}
       {%- set rec_status = rec_b.get('status') -%}
-      {%- set is_era2 = (not rec_id) and (rec_status not in ['pending', 'absent'])
+      {%- set is_era2 = (not rec_id) and (rec_status not in ['pending', 'absent', 'deleted', 'binding', 'deleting'])
                         and (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none) -%}
       {%- set era4_covers_p = (not has_modern_record)
-            and ((rec_groups | length == 0)
+            and ((not has_rec_groups)
                  or ((p == 'edge') and ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0))
                  or ((p == 'nexus') and ('ferrum_nexus' in rec_groups))) -%}
       {%- set is_legacy_product = era4_covers_p
@@ -174,14 +179,26 @@
       {%- set _ = errs.append(p ~ ': configured path ' ~ cur.configured ~ ' is root, a symlink, or has an invalid ' ~ ferrum_host_dir_id_file) -%}
       {%- elif (p == 'edge') and ((ferrum_edge_install_method | default('binary')) == 'binary') and (cur.realpath != '/var/lib/ferrum') -%}
       {%- set _ = errs.append('edge: binary install resolved away from /var/lib/ferrum (' ~ cur.realpath ~ ')') -%}
+      {%- elif rec_status == 'deleting' -%}
+      {%- set _ = errs.append(
+            p ~ ': interrupted data deletion in progress at ' ~ rec_real
+            ~ ' (finish remove.yml -e bastion_remove_data=true first)') -%}
       {%- elif rec_id and (rec_status == 'binding') -%}
       {%- set via = rec_b.get('via', '') -%}
+      {%- set raw_stage = rec_b.get('stage_file', '') -%}
+      {%- set stage_pat = '^' ~ (ferrum_host_dir_id_file | regex_escape) ~ '\\.tmp\\.[0-9a-f]{16}$' -%}
+      {%- set valid_stage = raw_stage if (raw_stage is string and (raw_stage is match(stage_pat))) else '' -%}
+      {%- set cur_entries = cur.get('entries', []) -%}
+      {%- set cur_ecount = cur.get('entry_count', 0) | int -%}
+      {%- set b_empty_ok = (cur_ecount == 0)
+            or ((cur_ecount == 1) and (valid_stage | length > 0) and ((cur_entries | length) == 1)
+                and (cur_entries[0].name == valid_stage) and (cur_entries[0].isreg | default(false) | bool)) -%}
       {%- set b_dev_ino_ok = (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none)
             and (cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')) -%}
       {%- set b_via_ok = (via in ['era2', 'adopt', 'legacy_persist'])
             or ((via == 'kept') and marker_ok.get(p, false))
             or ((via == 'legacy_unit') and unit_ok)
-            or ((via == 'empty') and (not dir_nonempty)) -%}
+            or ((via == 'empty') and b_empty_ok) -%}
       {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
       {%- elif not cur.exists -%}

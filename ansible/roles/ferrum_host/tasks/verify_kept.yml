@@ -15,6 +15,125 @@
       edge: "{{ ferrum_host_edge_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
       nexus: "{{ ferrum_host_nexus_data_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
 
+- name: Inspect recordless deletion-in-progress receipts via O_NOFOLLOW
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, stat, sys
+        config_dir = os.path.normpath(sys.argv[1])
+        resolved = json.loads(sys.argv[2])
+        id_name, kept_name = sys.argv[3], sys.argv[4]
+        stack, env, target = sys.argv[5], sys.argv[6], sys.argv[7]
+        adopt_legacy_target = sys.argv[8].lower() == "true"
+        adopt_legacy_hosts = json.loads(sys.argv[9])
+        inv_host = sys.argv[10]
+        remove_data = sys.argv[11].lower() == "true"
+        out = {}
+        if remove_data and os.path.isdir(config_dir):
+            for p in ("edge", "nexus"):
+                cur = resolved.get(p)
+                if not isinstance(cur, dict):
+                    continue
+                rpath = os.path.join(config_dir, f".bastion-deleting-{p}.json")
+                try:
+                    rst = os.lstat(rpath)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(rst.st_mode):
+                    continue
+                try:
+                    rfd = os.open(rpath, os.O_RDONLY | os.O_NOFOLLOW)
+                    rdoc = json.loads(os.fdopen(rfd, "r", encoding="utf-8").read())
+                except Exception:
+                    continue
+                if not isinstance(rdoc, dict):
+                    continue
+                t_ok = (
+                    (rdoc.get("target", "") == target)
+                    or (
+                        bool(target)
+                        and not rdoc.get("target", "")
+                        and (adopt_legacy_target or inv_host in adopt_legacy_hosts)
+                    )
+                )
+                if not (
+                    rdoc.get("managedBy") == "ferrum-bastion"
+                    and rdoc.get("kind") == "DeletingData"
+                    and rdoc.get("stack") == stack
+                    and rdoc.get("environment") == env
+                    and t_ok
+                    and rdoc.get("product") == p
+                    and rdoc.get("realpath") == cur.get("realpath")
+                    and isinstance(rdoc.get("dev"), int)
+                    and isinstance(rdoc.get("ino"), int)
+                ):
+                    continue
+                if not cur.get("exists"):
+                    out[p] = {
+                        "configured": cur["configured"],
+                        "realpath": cur["realpath"],
+                        "id": None,
+                        "status": "deleting_receipt_absent",
+                        "receipt_path": rpath,
+                    }
+                elif (
+                    cur.get("isdir")
+                    and not cur.get("islink")
+                    and cur.get("dev") == rdoc.get("dev")
+                    and cur.get("ino") == rdoc.get("ino")
+                ):
+                    entries = cur.get("entries") or []
+                    ecount = int(cur.get("entry_count") or 0)
+                    proof = {id_name, kept_name}
+                    if ecount == len(entries) and all(
+                        e.get("name") in proof and bool(e.get("isreg")) for e in entries
+                    ):
+                        out[p] = {
+                            "configured": cur["configured"],
+                            "realpath": cur["realpath"],
+                            "id": None,
+                            "expected_dev": cur["dev"],
+                            "expected_ino": cur["ino"],
+                            "status": "deleting_receipt",
+                            "receipt_path": rpath,
+                        }
+        print(json.dumps(out, sort_keys=True))
+      - "{{ ferrum_host_config_dir }}"
+      - "{{ ferrum_host_resolved_paths | to_json }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
+      - "{{ ferrum_host_kept_marker | default('.bastion-kept.json') }}"
+      - "{{ bastion_stack }}"
+      - "{{ bastion_environment }}"
+      - "{{ ferrum_host_target }}"
+      - "{{ (ferrum_host_adopt_legacy_target | bool) | string }}"
+      - "{{ (ferrum_host_adopt_legacy_target_hosts | default([])) | to_json }}"
+      - "{{ inventory_hostname }}"
+      - "{{ (bastion_remove_data | default(false) | bool) | string }}"
+  register: ferrum_host_deleting_receipts_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Parse validated recordless deletion-in-progress receipts
+  ansible.builtin.set_fact:
+    ferrum_host_deleting_receipts: "{{ ferrum_host_deleting_receipts_cmd.stdout | from_json }}"
+
+- name: Compute validated recordless deletion directories and filtered host findings
+  ansible.builtin.set_fact:
+    ferrum_host_valid_deleting_dirs: >-
+      {{ ferrum_host_deleting_receipts.values()
+         | selectattr('status', 'equalto', 'deleting_receipt')
+         | map(attribute='configured') | list }}
+    ferrum_host_effective_found: >-
+      {%- set rpaths = ferrum_host_deleting_receipts.values() | map(attribute='receipt_path') | list -%}
+      {%- set ddirs = ferrum_host_deleting_receipts.values()
+            | selectattr('status', 'equalto', 'deleting_receipt')
+            | map(attribute='configured') | list -%}
+      {%- set dregex = ('^(' ~ (ddirs | map('regex_escape') | join('|')) ~ ')/[^/]+$')
+            if (ddirs | length > 0) else '^$' -%}
+      {{ ferrum_host_found | reject('in', rpaths) | reject('search', dregex) | list }}
+
 - name: Look for the data directories
   ansible.builtin.stat:
     path: "{{ item }}"
@@ -31,21 +150,26 @@
 - name: Refuse data that this stack's removal did not keep
   ansible.builtin.assert:
     that:
-      - ferrum_host_remove_data_present | reject('in', ferrum_host_kept_dirs) | list | length == 0
+      - >-
+        ferrum_host_remove_data_present
+        | reject('in', ferrum_host_kept_dirs + (ferrum_host_valid_deleting_dirs | default([])))
+        | list | length == 0
     fail_msg: >-
       {{ inventory_hostname }} has no {{ ferrum_host_config_dir }}/bastion.json, and these data directories carry no
       {{ ferrum_host_kept_marker }} of {{ bastion_stack }}/{{ bastion_environment }}:
-      {{ ferrum_host_remove_data_present | reject('in', ferrum_host_kept_dirs) | join(', ') }}.
+      {{ ferrum_host_remove_data_present
+         | reject('in', ferrum_host_kept_dirs + (ferrum_host_valid_deleting_dirs | default([])))
+         | join(', ') }}.
       Refusing to remove anything: they are not data this stack's removal kept.
     quiet: true
 
 - name: Refuse a Ferrum installation Bastion did not record
   ansible.builtin.assert:
     that:
-      - ferrum_host_found | length == 0
+      - ferrum_host_effective_found | length == 0
     fail_msg: >-
       {{ inventory_hostname }} has no {{ ferrum_host_config_dir }}/bastion.json but holds a Ferrum installation that
-      Bastion did not record: {{ ferrum_host_found[:10] | join(', ') }}{{ ' …' if ferrum_host_found | length > 10 else '' }}.
+      Bastion did not record: {{ ferrum_host_effective_found[:10] | join(', ') }}{{ ' …' if ferrum_host_effective_found | length > 10 else '' }}.
       Refusing to remove anything.
     quiet: true
 
@@ -53,10 +177,12 @@
   ansible.builtin.assert:
     that:
       - >-
-        (not (ferrum_host_resolved_paths['edge'].exists and (ferrum_host_resolved_paths['edge'].configured in ferrum_host_kept_dirs)))
+        (not ((ferrum_host_resolved_paths['edge'].exists and (ferrum_host_resolved_paths['edge'].configured in ferrum_host_kept_dirs))
+              or ('edge' in (ferrum_host_deleting_receipts | default({})))))
         or ((ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
       - >-
-        (not (ferrum_host_resolved_paths['nexus'].exists and (ferrum_host_resolved_paths['nexus'].configured in ferrum_host_kept_dirs)))
+        (not ((ferrum_host_resolved_paths['nexus'].exists and (ferrum_host_resolved_paths['nexus'].configured in ferrum_host_kept_dirs))
+              or ('nexus' in (ferrum_host_deleting_receipts | default({})))))
         or ('ferrum_nexus' in ferrum_host_groups)
     fail_msg: >-
       {{ inventory_hostname }} holds kept Ferrum data directories whose product group(s) are omitted
@@ -66,16 +192,20 @@
     quiet: true
   when:
     - bastion_remove_data | default(false) | bool
-    - ferrum_host_remove_data_present | length > 0
+    - (ferrum_host_remove_data_present | length > 0) or ((ferrum_host_deleting_receipts | default({})) | length > 0)
 
 - name: Allow the removal of data this stack's removal kept
   ansible.builtin.set_fact:
-    ferrum_host_remove_runs: "{{ (bastion_remove_data | default(false) | bool) and ferrum_host_remove_data_present | length > 0 }}"
+    ferrum_host_remove_runs: >-
+      {{ (bastion_remove_data | default(false) | bool)
+         and ((ferrum_host_remove_data_present | length > 0)
+              or ((ferrum_host_deleting_receipts | default({})) | length > 0)) }}
     ferrum_host_authorized_remove_products: >-
       {%- set prods = [] -%}
       {%- for p in ['edge', 'nexus'] -%}
       {%- set cur = ferrum_host_resolved_paths[p] -%}
-      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
+      {%- if (cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid))
+             or (p in (ferrum_host_deleting_receipts | default({}))) -%}
       {%- set _ = prods.append(p) -%}
       {%- endif -%}
       {%- endfor -%}
@@ -84,7 +214,9 @@
       {%- set out = {} -%}
       {%- for p in ['edge', 'nexus'] -%}
       {%- set cur = ferrum_host_resolved_paths[p] -%}
-      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
+      {%- if p in (ferrum_host_deleting_receipts | default({})) -%}
+      {%- set _ = out.update({p: ferrum_host_deleting_receipts[p]}) -%}
+      {%- elif cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
       {%- set _ = out.update({p: {
             'configured': cur.configured,
             'realpath': cur.realpath,
@@ -100,7 +232,9 @@
       {%- set dirs = [] -%}
       {%- for p in ['edge', 'nexus'] -%}
       {%- set cur = ferrum_host_resolved_paths[p] -%}
-      {%- if cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
+      {%- if p in (ferrum_host_deleting_receipts | default({})) -%}
+      {%- set _ = dirs.append(ferrum_host_deleting_receipts[p].realpath) -%}
+      {%- elif cur.exists and (cur.configured in ferrum_host_kept_dirs) and (not cur.islink) and (not cur.id_invalid) -%}
       {%- set _ = dirs.append(cur.realpath) -%}
       {%- endif -%}
       {%- endfor -%}

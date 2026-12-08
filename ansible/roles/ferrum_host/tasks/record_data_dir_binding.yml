@@ -51,7 +51,7 @@
                 return False
             unorm = os.path.normpath(u)
             ureal = os.path.realpath(unorm)
-            return (unorm == ureal) and (ureal == real)
+            return (norm_cfg == real) and (unorm == ureal) and (ureal == real)
 
         dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -73,12 +73,12 @@
             prev_ino = prev_b.get("ino")
             is_era2_dev_ino = (
                 (not prev_id)
-                and (prev_status not in ("pending", "absent", "binding"))
+                and (prev_status not in ("pending", "absent", "deleted", "binding", "deleting"))
                 and (prev_dev is not None)
                 and (prev_ino is not None)
             )
             era4_covers_p = (not has_modern_record) and (
-                (len(rec_groups) == 0)
+                ("groups" not in rec)
                 or (product == "edge" and bool(set(rec_groups) & {"ferrum_edge", "ferrum_cp", "ferrum_dp"}))
                 or (product == "nexus" and "ferrum_nexus" in rec_groups)
             )
@@ -192,20 +192,39 @@
                     os.close(rdfd)
                 return True
 
-            def install_token(token_val):
-                tmp_id = f"{id_name}.tmp.{os.getpid()}"
-                tfd = os.open(tmp_id, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
+            stage_re = re.compile(r"^" + re.escape(id_name) + r"\.tmp\.[0-9a-f]{16}$")
+
+            def list_non_stage_entries(allowed_stage=None):
+                foreign = []
+                for e in os.listdir(dfd):
+                    if allowed_stage and e == allowed_stage:
+                        est = os.lstat(e, dir_fd=dfd)
+                        if stat.S_ISREG(est.st_mode):
+                            continue
+                    foreign.append(e)
+                return foreign
+
+            def install_token(token_val, stage_name):
+                try:
+                    sst = os.lstat(stage_name, dir_fd=dfd)
+                except FileNotFoundError:
+                    sst = None
+                if sst is not None:
+                    if not stat.S_ISREG(sst.st_mode):
+                        sys.exit(f"Refusing non-regular staging file {stage_name} inside {real}")
+                    os.unlink(stage_name, dir_fd=dfd)
+                tfd = os.open(stage_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640, dir_fd=dfd)
                 try:
                     os.fchmod(tfd, 0o640)
                     with os.fdopen(tfd, "w", encoding="utf-8") as tf:
                         tf.write(token_val + "\n")
                         tf.flush()
                         os.fsync(tf.fileno())
-                    os.replace(tmp_id, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    os.replace(stage_name, id_name, src_dir_fd=dfd, dst_dir_fd=dfd)
                     os.fsync(dfd)
                 except Exception:
                     try:
-                        os.unlink(tmp_id, dir_fd=dfd)
+                        os.unlink(stage_name, dir_fd=dfd)
                     except OSError:
                         pass
                     raise
@@ -214,6 +233,11 @@
             era2_verified = False
             resuming_binding = False
             resuming_via = ""
+            if prev_status == "deleting" and not adopt:
+                sys.exit(
+                    f"Refusing to bind {product} directory {real}: interrupted data deletion in progress "
+                    f"(finish remove.yml -e bastion_remove_data=true first)"
+                )
             if prev_id and not adopt:
                 if prev_real != real:
                     sys.exit(
@@ -256,7 +280,9 @@
                             f"Refusing to resume in-progress {product} binding at {real}: "
                             f"directory dev/ino does not match verified binding target"
                         )
-                    entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
+                    raw_stage = prev_b.get("stage_file")
+                    valid_stage = raw_stage if (isinstance(raw_stage, str) and stage_re.fullmatch(raw_stage)) else None
+                    entries = list_non_stage_entries(valid_stage)
                     via_ok = (
                         (resuming_via in ("era2", "adopt", "legacy_persist"))
                         or (resuming_via == "kept" and kept_ok)
@@ -268,7 +294,20 @@
                             f"Refusing to resume in-progress {product} binding at {real}: "
                             f"provenance '{resuming_via}' no longer holds"
                         )
-                    install_token(final_id)
+                    stage_name = valid_stage
+                    if not stage_name:
+                        stage_name = f"{id_name}.tmp.{secrets.token_hex(8)}"
+                        save_record(
+                            "binding",
+                            final_id,
+                            extra_fields={
+                                "dev": int(fst.st_dev),
+                                "ino": int(fst.st_ino),
+                                "via": resuming_via,
+                                "stage_file": stage_name,
+                            },
+                        )
+                    install_token(final_id, stage_name)
                     changed = True
             elif live_id is not None:
                 # Only reuse an existing .bastion-id if adopting, corroborated by kept marker,
@@ -280,12 +319,12 @@
                         f"Refusing to bind {product} directory {real}: already contains foreign {id_name}"
                     )
             else:
-                entries = [e for e in os.listdir(dfd) if e not in (kept_name, ".bastion-nexus-key.sha256")]
+                entries = list_non_stage_entries(None)
                 legacy_unit_ok = (
                     is_legacy_product
                     and unit_proven_non_symlink()
                     and (not prev_real or prev_real == real)
-                    and prev_status not in ("pending", "absent", "deleted")
+                    and prev_status not in ("pending", "absent", "deleted", "deleting")
                 )
                 if adopt:
                     via = "adopt"
@@ -302,16 +341,22 @@
                         f"Refusing to bind non-empty unowned {product} directory {real}: {entries[:5]}"
                     )
                 final_id = secrets.token_hex(16)
-                # Crash-safe 4-step protocol: persist in-progress binding with verified (dev, ino, via)
-                # BEFORE installing .bastion-id, then promote to bound (dropping dev/ino/via), and only
-                # then unlink .bastion-kept.json.
+                stage_name = f"{id_name}.tmp.{secrets.token_hex(8)}"
+                # Crash-safe 4-step protocol: persist in-progress binding with verified
+                # (dev, ino, via, stage_file) BEFORE installing .bastion-id, then promote to bound
+                # (dropping dev/ino/via/stage_file), and only then unlink .bastion-kept.json.
                 if save_record(
                     "binding",
                     final_id,
-                    extra_fields={"dev": int(fst.st_dev), "ino": int(fst.st_ino), "via": via},
+                    extra_fields={
+                        "dev": int(fst.st_dev),
+                        "ino": int(fst.st_ino),
+                        "via": via,
+                        "stage_file": stage_name,
+                    },
                 ):
                     changed = True
-                install_token(final_id)
+                install_token(final_id, stage_name)
                 changed = True
 
             if save_record("bound", final_id):

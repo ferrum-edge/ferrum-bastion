@@ -1,0 +1,42 @@
+# Atomically record a Ferrum product group in bastion.json ONLY AFTER the product role has passed
+# its input/secret/runtime preconditions and is ready to install, so a failed redeploy never grants
+# removal authority over a product Bastion never touched.
+# Input: ferrum_host_record_group (e.g., 'ferrum_foundry').
+- name: Record managed product group in bastion.json
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, sys
+        rec_path, group_name = sys.argv[1], sys.argv[2]
+        if not os.path.isfile(rec_path):
+            print("UNCHANGED")
+            sys.exit(0)
+        with open(rec_path, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        groups = list(rec.get("groups")) if isinstance(rec.get("groups"), list) else []
+        if group_name in groups:
+            print("UNCHANGED")
+            sys.exit(0)
+        groups.append(group_name)
+        rec["groups"] = sorted(set(groups))
+        tmp_path = rec_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, rec_path)
+        rdfd = os.open(os.path.dirname(rec_path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(rdfd)
+        finally:
+            os.close(rdfd)
+        print("CHANGED")
+      - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+      - "{{ ferrum_host_record_group }}"
+  register: ferrum_host_record_group_result
+  changed_when: ferrum_host_record_group_result.stdout | trim == 'CHANGED'
+  when: not ansible_check_mode
