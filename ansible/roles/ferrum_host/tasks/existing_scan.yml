@@ -43,6 +43,13 @@
   failed_when: false
   check_mode: false
 
+- name: List containers (when podman is installed)
+  ansible.builtin.command: podman ps --all --format "{{ '{{' }}.Names{{ '}}' }}"
+  register: ferrum_host_existing_podman_containers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: Start with no kept data directories
   ansible.builtin.set_fact:
     ferrum_host_kept_dirs: []
@@ -103,7 +110,8 @@
              | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
              | map(attribute='item') | list)
           + ferrum_host_existing_units
-          + (ferrum_host_existing_containers.stdout_lines | default([])
+          + (((ferrum_host_existing_containers.stdout_lines | default([]))
+              + (ferrum_host_existing_podman_containers.stdout_lines | default([])))
              | select('in', ferrum_host_container_names) | map('regex_replace', '^', 'container ') | list))
          | unique | list }}
   vars:

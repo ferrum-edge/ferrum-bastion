@@ -22,6 +22,16 @@
             islink = os.path.islink(norm_cfg)
             real = os.path.realpath(norm_cfg)
             has_symlink_component = (norm_cfg != real)
+            parent_real = os.path.dirname(real)
+            parent_exists = False
+            parent_dev = None
+            parent_ino = None
+            if parent_real and os.path.exists(parent_real):
+                pst = os.lstat(parent_real)
+                if stat.S_ISDIR(pst.st_mode):
+                    parent_exists = True
+                    parent_dev = int(pst.st_dev)
+                    parent_ino = int(pst.st_ino)
             exists = os.path.exists(real)
             isdir = False
             dev = None
@@ -83,6 +93,9 @@
                 "configured": norm_cfg,
                 "realpath": real,
                 "has_symlink_component": has_symlink_component,
+                "parent_exists": parent_exists,
+                "parent_dev": parent_dev,
+                "parent_ino": parent_ino,
                 "exists": exists,
                 "isdir": isdir,
                 "islink": islink,

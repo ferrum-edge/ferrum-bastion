@@ -1,7 +1,11 @@
-# Atomically record a Ferrum product group in bastion.json ONLY AFTER the product role has passed
-# its input/secret/runtime preconditions and is ready to install, so a failed redeploy never grants
-# removal authority over a product Bastion never touched.
-# Input: ferrum_host_record_group (e.g., 'ferrum_foundry').
+# Atomically record Ferrum product group(s) (and optional container runtime/name identity) in
+# bastion.json ONLY AFTER the product role has passed its input/secret/runtime/unmanaged-artifact
+# checks and is ready to install, so a failed redeploy never grants removal authority over a
+# product Bastion never touched.
+# Inputs:
+#   ferrum_host_record_group: single group name (e.g., 'ferrum_foundry')
+#   ferrum_host_record_groups: optional list of group names (overrides single group if non-empty)
+#   ferrum_host_record_container: optional dict {product, runtime, name}
 - name: Record managed product group in bastion.json
   ansible.builtin.command:
     argv:
@@ -9,18 +13,29 @@
       - -c
       - |
         import json, os, sys
-        rec_path, group_name = sys.argv[1], sys.argv[2]
+        rec_path = sys.argv[1]
+        add_groups = json.loads(sys.argv[2])
+        container_info = json.loads(sys.argv[3])
         if not os.path.isfile(rec_path):
             print("UNCHANGED")
             sys.exit(0)
         with open(rec_path, "r", encoding="utf-8") as fh:
             rec = json.load(fh)
-        groups = list(rec.get("groups")) if isinstance(rec.get("groups"), list) else []
-        if group_name in groups:
+        old_groups = list(rec.get("groups")) if isinstance(rec.get("groups"), list) else []
+        new_groups = sorted(set(old_groups) | {g for g in add_groups if isinstance(g, str) and g.startswith("ferrum_")})
+        old_containers = dict(rec.get("containers")) if isinstance(rec.get("containers"), dict) else {}
+        new_containers = dict(old_containers)
+        if isinstance(container_info, dict) and container_info.get("product") and container_info.get("runtime") and container_info.get("name"):
+            new_containers[container_info["product"]] = {
+                "runtime": container_info["runtime"],
+                "name": container_info["name"],
+            }
+        if old_groups == new_groups and old_containers == new_containers:
             print("UNCHANGED")
             sys.exit(0)
-        groups.append(group_name)
-        rec["groups"] = sorted(set(groups))
+        rec["groups"] = new_groups
+        if new_containers:
+            rec["containers"] = new_containers
         tmp_path = rec_path + ".tmp"
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(rec, fh, indent=2, sort_keys=True)
@@ -36,7 +51,10 @@
             os.close(rdfd)
         print("CHANGED")
       - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
-      - "{{ ferrum_host_record_group }}"
+      - >-
+        {{ (ferrum_host_record_groups if ((ferrum_host_record_groups | default([]) | length) > 0)
+            else ([ferrum_host_record_group] if (ferrum_host_record_group | default('') | length > 0) else [])) | to_json }}
+      - "{{ (ferrum_host_record_container | default({})) | to_json }}"
   register: ferrum_host_record_group_result
   changed_when: ferrum_host_record_group_result.stdout | trim == 'CHANGED'
   when: not ansible_check_mode

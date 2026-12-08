@@ -39,6 +39,21 @@
     fail_msg: "{{ ferrum_foundry_runtime_bin }} not found; apply ferrum_container_runtime first."
     quiet: true
 
+- name: Refuse deploying unrecorded Foundry when unmanaged Foundry artifacts or containers exist
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: check_unmanaged_product.yml
+  vars:
+    ferrum_host_check_product: foundry
+    ferrum_host_check_unit: ferrum-foundry.service
+    ferrum_host_check_files:
+      - /etc/systemd/system/ferrum-foundry.service
+      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
+      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+    ferrum_host_check_container_backed: true
+    ferrum_host_check_runtime_bin: "{{ ferrum_foundry_runtime_bin }}"
+    ferrum_host_check_container_name: "{{ ferrum_foundry_container_name }}"
+
 - name: Create the ferrum group
   ansible.builtin.group:
     name: "{{ ferrum_foundry_group }}"
@@ -74,6 +89,10 @@
     tasks_from: record_product_group.yml
   vars:
     ferrum_host_record_group: ferrum_foundry
+    ferrum_host_record_container:
+      product: foundry
+      runtime: "{{ ferrum_foundry_runtime_bin }}"
+      name: "{{ ferrum_foundry_container_name }}"
 
 - name: Write non-secret settings
   ansible.builtin.template:

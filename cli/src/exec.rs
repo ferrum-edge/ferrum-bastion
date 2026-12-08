@@ -163,9 +163,11 @@ pub const NEXUS_MARKER_META_FIELDS: &str = r#"jsonpath={.data.fingerprint}{"\t"}
 /// `children` groups. Refuses hostnames containing Ansible host-pattern metacharacters so
 /// `--limit` can safely target the exact resolved host set.
 /// Parse `ansible-inventory --list` JSON and return `(all_ferrum_hosts, non_empty_ferrum_groups)`.
-pub fn parse_ansible_inventory_groups(
+pub type InventoryGroupMembers = BTreeMap<String, BTreeSet<String>>;
+
+pub fn parse_ansible_inventory_group_members(
     stdout: &str,
-) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+) -> Result<(BTreeSet<String>, InventoryGroupMembers)> {
     const FERRUM_GROUPS: &[&str] = &[
         "ferrum_edge",
         "ferrum_cp",
@@ -206,14 +208,14 @@ pub fn parse_ansible_inventory_groups(
         }
     }
     let mut hosts = BTreeSet::new();
-    let mut present_groups = BTreeSet::new();
+    let mut group_members = BTreeMap::new();
     for g in FERRUM_GROUPS {
         let mut g_seen = BTreeSet::new();
         let mut g_hosts = BTreeSet::new();
         collect(&root, g, &mut g_seen, &mut g_hosts);
         if !g_hosts.is_empty() {
-            present_groups.insert((*g).to_string());
-            hosts.extend(g_hosts);
+            hosts.extend(g_hosts.iter().cloned());
+            group_members.insert((*g).to_string(), g_hosts);
         }
     }
     for h in &hosts {
@@ -234,7 +236,14 @@ pub fn parse_ansible_inventory_groups(
             ));
         }
     }
-    Ok((hosts, present_groups))
+    Ok((hosts, group_members))
+}
+
+pub fn parse_ansible_inventory_groups(
+    stdout: &str,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let (hosts, members) = parse_ansible_inventory_group_members(stdout)?;
+    Ok((hosts, members.into_keys().collect()))
 }
 
 /// Parse `ansible-inventory --list` JSON and return `(all_ferrum_hosts, has_nexus_hosts)`.
@@ -1351,14 +1360,14 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
-    /// inventory inside a fresh scratch directory carrying the candidate embedded `ansible.cfg`
-    /// so `.bastion/deployed` is never read or modified during preflight.
-    pub fn resolve_external_vm_hosts_with_groups_scratch(
+    /// Resolve eligible Ferrum hosts and per-group host sets from an external Ansible inventory
+    /// inside a fresh scratch directory carrying the candidate embedded `ansible.cfg` so
+    /// `.bastion/deployed` is never read or modified during preflight.
+    pub fn resolve_external_vm_group_members_scratch(
         &self,
         tc: &TargetCtx,
         allow_empty: bool,
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    ) -> Result<(BTreeSet<String>, InventoryGroupMembers)> {
         struct ScratchGuard(PathBuf);
         impl Drop for ScratchGuard {
             fn drop(&mut self) {
@@ -1375,7 +1384,38 @@ impl<'a> Executor<'a> {
             .map(|f| f.contents)
             .unwrap_or(b"[defaults]\nhost_key_checking = true\n");
         let _ = runtime_file(&dir, "ansible.cfg", cfg, 0o600)?;
-        self.resolve_external_vm_hosts_with_groups_in(tc, &dir, allow_empty)
+        let inv_spec = tc.ansible_inventory_in(self.ctx, &dir);
+        let inv_out = self.probe(&inv_spec)?;
+        if inv_out.timed_out || !inv_out.success() {
+            return Err(BastionError::failure(
+                "BST-6015",
+                format!(
+                    "ansible-inventory --list failed ({}): refusing to proceed without resolving external inventory coverage",
+                    self.redactor.redact(inv_out.stderr.trim())
+                ),
+            ));
+        }
+        let (resolved, members) = parse_ansible_inventory_group_members(&inv_out.stdout)?;
+        if resolved.is_empty() && !allow_empty {
+            return Err(BastionError::failure(
+                "BST-6015",
+                "external VM inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp, ferrum_dp, ferrum_foundry, ferrum_nexus)",
+            ));
+        }
+        Ok((resolved, members))
+    }
+
+    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
+    /// inventory inside a fresh scratch directory carrying the candidate embedded `ansible.cfg`
+    /// so `.bastion/deployed` is never read or modified during preflight.
+    pub fn resolve_external_vm_hosts_with_groups_scratch(
+        &self,
+        tc: &TargetCtx,
+        allow_empty: bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let (resolved, members) =
+            self.resolve_external_vm_group_members_scratch(tc, allow_empty)?;
+        Ok((resolved, members.into_keys().collect()))
     }
 
     /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible

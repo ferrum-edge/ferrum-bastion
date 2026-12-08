@@ -55,14 +55,30 @@
 
         def write_json_atomic(path, payload, mode=0o644):
             tmp_path = path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_path, mode)
-            os.replace(tmp_path, path)
-            fsync_dir(os.path.dirname(path))
+            try:
+                tst = os.lstat(tmp_path)
+            except FileNotFoundError:
+                tst = None
+            if tst is not None:
+                if not stat.S_ISREG(tst.st_mode):
+                    sys.exit(f"Refusing non-regular staging file {tmp_path}")
+                os.unlink(tmp_path)
+            tfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+            try:
+                os.fchmod(tfd, mode)
+                with os.fdopen(tfd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2, sort_keys=True)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, path)
+                fsync_dir(os.path.dirname(path))
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
         def write_record_status(new_binding, pop_data_dir=False):
             if not rec_path or not os.path.isfile(rec_path):
@@ -80,7 +96,7 @@
             rec["dataDirBindings"] = rec_bindings
             write_json_atomic(rec_path, rec, 0o644)
 
-        def verify_deleting_receipt(expected_dev=None, expected_ino=None):
+        def verify_deleting_receipt(expected_dev=None, expected_ino=None, expected_parent_dev=None, expected_parent_ino=None):
             try:
                 rst = os.lstat(receipt_path)
             except FileNotFoundError:
@@ -110,30 +126,77 @@
                 and r_target_ok
                 and rdoc.get("product") == product
                 and rdoc.get("realpath") == expected_real
+                and isinstance(rdoc.get("parent_dev"), int)
+                and isinstance(rdoc.get("parent_ino"), int)
             ):
                 sys.exit(f"Refusing deletion receipt {receipt_path}: ownership or path mismatch")
             if expected_dev is not None and expected_ino is not None:
                 if rdoc.get("dev") != int(expected_dev) or rdoc.get("ino") != int(expected_ino):
                     sys.exit(f"Refusing deletion receipt {receipt_path}: dev/ino mismatch")
+            if expected_parent_dev is not None and expected_parent_ino is not None:
+                if (
+                    rdoc.get("parent_dev") != int(expected_parent_dev)
+                    or rdoc.get("parent_ino") != int(expected_parent_ino)
+                ):
+                    sys.exit(f"Refusing deletion receipt {receipt_path}: backing parent directory mismatch")
+            return rdoc
+
+        def verify_and_fsync_parent(exp_pdev, exp_pino):
+            if exp_pdev is None or exp_pino is None:
+                sys.exit(
+                    f"Refusing to finalize absent {product} deletion at {expected_real}: "
+                    f"missing recorded backing parent directory identity"
+                )
+            pdir = os.path.dirname(expected_real)
+            if not pdir or not os.path.isdir(pdir):
+                sys.exit(
+                    f"Refusing to finalize absent {product} deletion at {expected_real}: "
+                    f"backing parent directory {pdir!r} is absent"
+                )
+            pfd_check = os.open(pdir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                pst = os.fstat(pfd_check)
+                if int(pst.st_dev) != int(exp_pdev) or int(pst.st_ino) != int(exp_pino):
+                    sys.exit(
+                        f"Refusing to finalize absent {product} deletion at {expected_real}: "
+                        f"backing parent directory identity mismatch (remount volume first)"
+                    )
+                os.fsync(pfd_check)
+            finally:
+                os.close(pfd_check)
 
         def remove_receipt():
-            try:
-                os.unlink(receipt_path)
-            except FileNotFoundError:
-                pass
+            for pth in (receipt_path, receipt_path + ".tmp"):
+                try:
+                    st = os.lstat(pth)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    try:
+                        os.unlink(pth)
+                    except FileNotFoundError:
+                        pass
             if os.path.isdir(config_dir):
                 fsync_dir(config_dir)
 
         if bstatus == "deleting_receipt_absent":
             if os.path.exists(expected_real):
                 sys.exit(f"Refusing to clear {product} deletion receipt: {expected_real} reappeared")
-            verify_deleting_receipt()
+            rdoc = verify_deleting_receipt(
+                expected_parent_dev=binding.get("expected_parent_dev"),
+                expected_parent_ino=binding.get("expected_parent_ino"),
+            )
+            verify_and_fsync_parent(rdoc.get("parent_dev"), rdoc.get("parent_ino"))
             remove_receipt()
             print("CHANGED")
             sys.exit(0)
 
         if not os.path.exists(expected_real):
             if bstatus == "deleting":
+                verify_and_fsync_parent(
+                    binding.get("expected_parent_dev"),
+                    binding.get("expected_parent_ino"),
+                )
                 write_record_status(
                     {
                         "configured": norm_cfg,
@@ -146,7 +209,11 @@
                 print("CHANGED")
                 sys.exit(0)
             if bstatus == "deleting_receipt":
-                verify_deleting_receipt()
+                rdoc = verify_deleting_receipt(
+                    expected_parent_dev=binding.get("expected_parent_dev"),
+                    expected_parent_ino=binding.get("expected_parent_ino"),
+                )
+                verify_and_fsync_parent(rdoc.get("parent_dev"), rdoc.get("parent_ino"))
                 remove_receipt()
                 print("CHANGED")
                 sys.exit(0)
@@ -199,6 +266,9 @@
         parent_dir = os.path.dirname(expected_real)
         pfd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY)
         try:
+            pst = os.fstat(pfd)
+            parent_dev = int(pst.st_dev)
+            parent_ino = int(pst.st_ino)
             parent_mnt_id = fd_mnt_id(pfd)
         finally:
             os.close(pfd)
@@ -420,7 +490,8 @@
                 wipe_dir(dfd, expected_real, is_root=True)
 
                 # Durably record deletion-in-progress outside the directory BEFORE unlinking its
-                # final proof files, so disk-full or crash before/after rmdir remains retryable.
+                # final proof files, including backing parent directory identity (parent_dev,
+                # parent_ino) so an offline volume can never be mistaken for a completed deletion.
                 if recorded_mode:
                     write_record_status(
                         {
@@ -430,6 +501,8 @@
                             "status": "deleting",
                             "dev": int(fst.st_dev),
                             "ino": int(fst.st_ino),
+                            "parent_dev": parent_dev,
+                            "parent_ino": parent_ino,
                         },
                         pop_data_dir=False,
                     )
@@ -449,6 +522,8 @@
                             "realpath": expected_real,
                             "dev": int(fst.st_dev),
                             "ino": int(fst.st_ino),
+                            "parent_dev": parent_dev,
+                            "parent_ino": parent_ino,
                         },
                         0o644,
                     )

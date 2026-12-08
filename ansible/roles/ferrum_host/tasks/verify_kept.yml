@@ -30,12 +30,30 @@
         adopt_legacy_hosts = json.loads(sys.argv[9])
         inv_host = sys.argv[10]
         remove_data = sys.argv[11].lower() == "true"
+        kept_dirs = set(json.loads(sys.argv[12]))
         out = {}
+        stale_tmps = []
         if remove_data and os.path.isdir(config_dir):
             for p in ("edge", "nexus"):
                 cur = resolved.get(p)
                 if not isinstance(cur, dict):
                     continue
+                # Recoverable receipt staging file (.tmp) BEFORE atomic rename: allow ONLY
+                # an exact regular file when the product's kept-data proof is still verified.
+                tmp_rpath = os.path.join(config_dir, f".bastion-deleting-{p}.json.tmp")
+                if (
+                    cur.get("exists")
+                    and cur.get("configured") in kept_dirs
+                    and not cur.get("islink")
+                    and not cur.get("id_invalid")
+                ):
+                    try:
+                        tst = os.lstat(tmp_rpath)
+                    except FileNotFoundError:
+                        tst = None
+                    if tst is not None and stat.S_ISREG(tst.st_mode):
+                        stale_tmps.append(tmp_rpath)
+
                 rpath = os.path.join(config_dir, f".bastion-deleting-{p}.json")
                 try:
                     rst = os.lstat(rpath)
@@ -68,16 +86,25 @@
                     and rdoc.get("realpath") == cur.get("realpath")
                     and isinstance(rdoc.get("dev"), int)
                     and isinstance(rdoc.get("ino"), int)
+                    and isinstance(rdoc.get("parent_dev"), int)
+                    and isinstance(rdoc.get("parent_ino"), int)
                 ):
                     continue
                 if not cur.get("exists"):
-                    out[p] = {
-                        "configured": cur["configured"],
-                        "realpath": cur["realpath"],
-                        "id": None,
-                        "status": "deleting_receipt_absent",
-                        "receipt_path": rpath,
-                    }
+                    if (
+                        cur.get("parent_exists")
+                        and cur.get("parent_dev") == rdoc.get("parent_dev")
+                        and cur.get("parent_ino") == rdoc.get("parent_ino")
+                    ):
+                        out[p] = {
+                            "configured": cur["configured"],
+                            "realpath": cur["realpath"],
+                            "id": None,
+                            "expected_parent_dev": rdoc.get("parent_dev"),
+                            "expected_parent_ino": rdoc.get("parent_ino"),
+                            "status": "deleting_receipt_absent",
+                            "receipt_path": rpath,
+                        }
                 elif (
                     cur.get("isdir")
                     and not cur.get("islink")
@@ -96,10 +123,12 @@
                             "id": None,
                             "expected_dev": cur["dev"],
                             "expected_ino": cur["ino"],
+                            "expected_parent_dev": rdoc.get("parent_dev"),
+                            "expected_parent_ino": rdoc.get("parent_ino"),
                             "status": "deleting_receipt",
                             "receipt_path": rpath,
                         }
-        print(json.dumps(out, sort_keys=True))
+        print(json.dumps({"receipts": out, "stale_tmps": sorted(set(stale_tmps))}, sort_keys=True))
       - "{{ ferrum_host_config_dir }}"
       - "{{ ferrum_host_resolved_paths | to_json }}"
       - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
@@ -111,13 +140,15 @@
       - "{{ (ferrum_host_adopt_legacy_target_hosts | default([])) | to_json }}"
       - "{{ inventory_hostname }}"
       - "{{ (bastion_remove_data | default(false) | bool) | string }}"
+      - "{{ ferrum_host_kept_dirs | to_json }}"
   register: ferrum_host_deleting_receipts_cmd
   changed_when: false
   check_mode: false
 
 - name: Parse validated recordless deletion-in-progress receipts
   ansible.builtin.set_fact:
-    ferrum_host_deleting_receipts: "{{ ferrum_host_deleting_receipts_cmd.stdout | from_json }}"
+    ferrum_host_deleting_receipts: "{{ (ferrum_host_deleting_receipts_cmd.stdout | from_json).receipts }}"
+    ferrum_host_deleting_stale_tmps: "{{ (ferrum_host_deleting_receipts_cmd.stdout | from_json).stale_tmps }}"
 
 - name: Compute validated recordless deletion directories and filtered host findings
   ansible.builtin.set_fact:
@@ -126,7 +157,8 @@
          | selectattr('status', 'equalto', 'deleting_receipt')
          | map(attribute='configured') | list }}
     ferrum_host_effective_found: >-
-      {%- set rpaths = ferrum_host_deleting_receipts.values() | map(attribute='receipt_path') | list -%}
+      {%- set rpaths = (ferrum_host_deleting_receipts.values() | map(attribute='receipt_path') | list)
+            + (ferrum_host_deleting_stale_tmps | default([])) -%}
       {%- set ddirs = ferrum_host_deleting_receipts.values()
             | selectattr('status', 'equalto', 'deleting_receipt')
             | map(attribute='configured') | list -%}

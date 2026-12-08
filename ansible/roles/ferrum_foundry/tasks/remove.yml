@@ -4,6 +4,10 @@
     tasks_from: stop_and_disable_unit.yml
   vars:
     ferrum_host_unit_name: ferrum-foundry.service
+    ferrum_host_unit_product: foundry
+    ferrum_host_container_backed: true
+    ferrum_host_container_runtime_bin: "{{ ferrum_foundry_runtime_bin }}"
+    ferrum_host_container_name: "{{ ferrum_foundry_container_name }}"
 
 - name: Remove ferrum-foundry files
   ansible.builtin.file:

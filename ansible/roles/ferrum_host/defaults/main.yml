@@ -54,6 +54,7 @@ ferrum_host_install_files:
   - /etc/systemd/system/ferrum-nexus.service
 ferrum_host_unit_names: [ferrum-edge.service, ferrum-foundry.service, ferrum-nexus.service]
 ferrum_host_container_names:
+  - "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
   - "{{ ferrum_foundry_container_name | default('ferrum-foundry') }}"
   - "{{ ferrum_nexus_container_name | default('ferrum-nexus') }}"
 ferrum_host_kept_marker: .bastion-kept.json

@@ -10,4 +10,8 @@
   'groups': (ferrum_host_effective_groups | default(ferrum_host_groups)),
   'dataDirs': (ferrum_host_effective_data_dirs | default({})),
   'dataDirBindings': (ferrum_host_effective_data_dir_bindings | default({})),
-} | to_nice_json(indent=2, sort_keys=true) }}
+} | combine(
+  {'containers': ferrum_host_effective_containers}
+  if ((ferrum_host_effective_containers | default({}) | length) > 0)
+  else {}
+) | to_nice_json(indent=2, sort_keys=true) }}

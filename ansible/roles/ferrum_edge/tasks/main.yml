@@ -41,6 +41,24 @@
       environment, or a native reference in ferrum_edge_secret_refs.
     quiet: true
 
+- name: Refuse deploying unrecorded Edge when unmanaged Edge artifacts or containers exist
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: check_unmanaged_product.yml
+  vars:
+    ferrum_host_check_product: edge
+    ferrum_host_check_unit: ferrum-edge.service
+    ferrum_host_check_files:
+      - /etc/systemd/system/ferrum-edge.service
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+      - "{{ ferrum_edge_resources_path }}"
+      - "{{ ferrum_edge_binary_path }}"
+      - "{{ ferrum_edge_download_dir }}"
+    ferrum_host_check_container_backed: "{{ ferrum_edge_install_method == 'container' }}"
+    ferrum_host_check_runtime_bin: "{{ ferrum_edge_runtime_bin | default('/usr/bin/docker') }}"
+    ferrum_host_check_container_name: "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
+
 - name: Create the ferrum group
   ansible.builtin.group:
     name: "{{ ferrum_edge_group }}"
@@ -80,6 +98,11 @@
   vars:
     ferrum_host_binding_product: edge
     ferrum_host_binding_configured_dir: "{{ ferrum_edge_state_dir }}"
+    ferrum_host_binding_groups: "{{ (group_names | default([])) | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) }}"
+    ferrum_host_binding_container: >-
+      {{ {'runtime': (ferrum_edge_runtime_bin | default('/usr/bin/docker')),
+          'name': (ferrum_edge_container_name | default('ferrum-edge'))}
+         if (ferrum_edge_install_method == 'container') else {} }}
 
 - name: Install from the release binary
   ansible.builtin.include_tasks: binary.yml

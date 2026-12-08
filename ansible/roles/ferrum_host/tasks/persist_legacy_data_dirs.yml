@@ -244,6 +244,8 @@
             'expected_exists': true,
             'expected_dev': v.get('dev'),
             'expected_ino': v.get('ino'),
+            'expected_parent_dev': v.get('parent_dev'),
+            'expected_parent_ino': v.get('parent_ino'),
             'status': 'deleting',
           }}) -%}
       {%- endif -%}

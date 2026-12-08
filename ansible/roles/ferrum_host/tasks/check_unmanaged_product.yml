@@ -1,0 +1,128 @@
+# Fail-closed check for unmanaged product artifacts (files, systemd unit, and exact runtime
+# container) BEFORE a product role records ownership in bastion.json or creates/overwrites any
+# product files or containers.
+# Runs after runtime preparation (`ferrum_container_runtime`) so Docker/Podman is ready, and
+# distinguishes a confirmed absent container ("no such container/object") from runtime/daemon
+# errors (which fail closed).
+# Inputs:
+#   ferrum_host_check_product: 'edge' | 'foundry' | 'nexus'
+#   ferrum_host_check_files: list of paths to check for existence
+#   ferrum_host_check_unit: systemd unit name (e.g., 'ferrum-foundry.service')
+#   ferrum_host_check_container_backed: bool
+#   ferrum_host_check_runtime_bin: runtime binary path (e.g., '/usr/bin/docker' or '/usr/bin/podman')
+#   ferrum_host_check_container_name: container name (e.g., 'ferrum-foundry')
+- name: Refuse deploying an unrecorded product when unmanaged artifacts or containers exist
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, re, subprocess, sys
+        rec_path, product, unit_name = sys.argv[1], sys.argv[2], sys.argv[3]
+        files = json.loads(sys.argv[4])
+        container_backed = sys.argv[5].lower() == "true"
+        runtime_bin, container_name = sys.argv[6], sys.argv[7]
+        adopt = sys.argv[8].lower() == "true"
+        if adopt or not os.path.isfile(rec_path):
+            print("OK")
+            sys.exit(0)
+        with open(rec_path, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+        has_groups = isinstance(rec.get("groups"), list)
+        rec_groups = set(rec.get("groups")) if has_groups else set()
+        data_dirs = rec.get("dataDirs") if isinstance(rec.get("dataDirs"), dict) else {}
+        bindings = rec.get("dataDirBindings") if isinstance(rec.get("dataDirBindings"), dict) else {}
+        containers = rec.get("containers") if isinstance(rec.get("containers"), dict) else {}
+        has_modern = isinstance(rec.get("dataDirs"), dict) or isinstance(rec.get("dataDirBindings"), dict)
+
+        # Already recorded as owned by this stack -> normal redeploy/upgrade.
+        if product == "edge":
+            already_owned = (
+                bool(rec_groups & {"ferrum_edge", "ferrum_cp", "ferrum_dp"})
+                or ("edge" in data_dirs)
+                or ("edge" in bindings and isinstance(bindings["edge"], dict)
+                    and bindings["edge"].get("status") not in ("pending", "absent", "deleted"))
+                or ("edge" in containers)
+                or (not has_groups and not has_modern)
+            )
+        elif product == "foundry":
+            already_owned = ("ferrum_foundry" in rec_groups) or ("foundry" in containers) or (not has_groups)
+        elif product == "nexus":
+            already_owned = (
+                ("ferrum_nexus" in rec_groups)
+                or ("nexus" in data_dirs)
+                or ("nexus" in bindings and isinstance(bindings["nexus"], dict)
+                    and bindings["nexus"].get("status") not in ("pending", "absent", "deleted"))
+                or ("nexus" in containers)
+                or (not has_groups and not has_modern)
+            )
+        else:
+            already_owned = False
+        if already_owned:
+            print("OK")
+            sys.exit(0)
+
+        found = []
+        for path in files:
+            if path and os.path.lexists(path):
+                found.append(path)
+        if unit_name:
+            uproc = subprocess.run(
+                ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if uproc.returncode != 0:
+                sys.exit(
+                    f"Refusing to deploy {product}: could not inspect systemd unit {unit_name}: "
+                    f"{uproc.stderr.strip()}"
+                )
+            load_state = "not-found"
+            active_state = "inactive"
+            for line in uproc.stdout.splitlines():
+                if line.startswith("LoadState="):
+                    load_state = line.split("=", 1)[1].strip()
+                elif line.startswith("ActiveState="):
+                    active_state = line.split("=", 1)[1].strip()
+            if load_state != "not-found" or active_state not in ("inactive", "failed", ""):
+                found.append(f"{unit_name} ({active_state}, {load_state})")
+
+        if container_backed and container_name:
+            if not runtime_bin or not os.path.isfile(runtime_bin) or not os.access(runtime_bin, os.X_OK):
+                sys.exit(
+                    f"Refusing to deploy {product}: container runtime {runtime_bin!r} is missing or not executable"
+                )
+            cproc = subprocess.run(
+                [runtime_bin, "container", "inspect", container_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cproc.returncode == 0:
+                found.append(f"container {container_name} ({os.path.basename(runtime_bin)})")
+            else:
+                err_txt = (cproc.stderr or cproc.stdout or "").strip()
+                if not re.search(r"no such (container|object)", err_txt, re.IGNORECASE):
+                    sys.exit(
+                        f"Refusing to deploy {product}: could not verify whether container "
+                        f"{container_name!r} exists in {runtime_bin}: {err_txt or f'exit {cproc.returncode}'}"
+                    )
+
+        if found:
+            sys.exit(
+                f"Refusing to deploy {product}: {product} is not recorded in {rec_path}, "
+                f"but unmanaged {product} artifact(s) already exist: {', '.join(found[:10])}. "
+                f"Re-run once with -e bastion_adopt_host=true if this stack should adopt them."
+            )
+        print("OK")
+      - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+      - "{{ ferrum_host_check_product }}"
+      - "{{ ferrum_host_check_unit | default('') }}"
+      - "{{ (ferrum_host_check_files | default([])) | to_json }}"
+      - "{{ (ferrum_host_check_container_backed | default(false) | bool) | string }}"
+      - "{{ ferrum_host_check_runtime_bin | default('') }}"
+      - "{{ ferrum_host_check_container_name | default('') }}"
+      - "{{ (ferrum_host_adopt | default(bastion_adopt_host | default(false)) | bool) | string }}"
+  changed_when: false
+  check_mode: false

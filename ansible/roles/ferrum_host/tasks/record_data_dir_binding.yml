@@ -20,6 +20,8 @@
         adopt_legacy_hosts = json.loads(sys.argv[11])
         inv_host = sys.argv[12]
         unit_path = sys.argv[13]
+        add_groups = json.loads(sys.argv[14])
+        container_info = json.loads(sys.argv[15])
         if not os.path.isfile(rec_path):
             print("UNCHANGED")
             sys.exit(0)
@@ -164,12 +166,28 @@
                     new_b.update(extra_fields)
                 groups = list(rec.get("groups")) if isinstance(rec.get("groups"), list) else []
                 new_groups = list(groups)
-                if product == "nexus" and "ferrum_nexus" not in new_groups:
+                if isinstance(add_groups, list) and add_groups:
+                    for g in add_groups:
+                        if isinstance(g, str) and g.startswith("ferrum_") and g not in new_groups:
+                            new_groups.append(g)
+                elif product == "nexus" and "ferrum_nexus" not in new_groups:
                     new_groups.append("ferrum_nexus")
                 elif product == "edge" and not (set(new_groups) & {"ferrum_edge", "ferrum_cp", "ferrum_dp"}):
                     new_groups.append("ferrum_edge")
                 new_groups = sorted(set(new_groups))
-                if data_dirs.get(product) == real and bindings.get(product) == new_b and groups == new_groups:
+                old_containers = dict(rec.get("containers")) if isinstance(rec.get("containers"), dict) else {}
+                new_containers = dict(old_containers)
+                if isinstance(container_info, dict) and container_info.get("runtime") and container_info.get("name"):
+                    new_containers[product] = {
+                        "runtime": container_info["runtime"],
+                        "name": container_info["name"],
+                    }
+                if (
+                    data_dirs.get(product) == real
+                    and bindings.get(product) == new_b
+                    and groups == new_groups
+                    and old_containers == new_containers
+                ):
                     return False
                 data_dirs[product] = real
                 bindings[product] = new_b
@@ -177,6 +195,8 @@
                 rec["dataDirBindings"] = bindings
                 if new_groups:
                     rec["groups"] = new_groups
+                if new_containers:
+                    rec["containers"] = new_containers
                 tmp_path = rec_path + ".tmp"
                 with open(tmp_path, "w", encoding="utf-8") as fh:
                     json.dump(rec, fh, indent=2, sort_keys=True)
@@ -389,6 +409,8 @@
         {{ ferrum_host_edge_unit_path | default('/etc/systemd/system/ferrum-edge.service')
            if ferrum_host_binding_product == 'edge'
            else ferrum_host_nexus_unit_path | default('/etc/systemd/system/ferrum-nexus.service') }}
+      - "{{ (ferrum_host_binding_groups | default([])) | to_json }}"
+      - "{{ (ferrum_host_binding_container | default({})) | to_json }}"
   register: ferrum_host_record_binding_result
   changed_when: ferrum_host_record_binding_result.stdout | trim == 'CHANGED'
   when: not ansible_check_mode

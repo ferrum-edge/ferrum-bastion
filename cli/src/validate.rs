@@ -1153,6 +1153,90 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                 .hint("add a Compose, Kubernetes, or Ansible VM host in `ferrum_nexus` (or an external inventory defining `ferrum_nexus`), or set products.nexus.enabled: false"),
             );
         }
+        // Nexus allows strictly one active writer against a database (catalog/products/nexus.yaml).
+        // Refuse inline VM targets with >1 `ferrum_nexus` host, and refuse environments whose
+        // referenced (`ownership: referenced`) Nexus database would be written to by >1 eligible
+        // target across any combination of Compose, Kubernetes, and inline VM targets.
+        for t in &eff.env.targets {
+            if t.kind == TargetType::Vm
+                && t.runs_cp()
+                && !crate::render::vm::blueprint_installed(t)
+                && let Some(vm) = t.vm.as_ref()
+                && vm.inventory_file.is_none()
+            {
+                let nexus_hosts: Vec<&str> = vm
+                    .hosts
+                    .iter()
+                    .filter(|h| {
+                        crate::render::vm::host_groups(eff, t, &h.groups)
+                            .iter()
+                            .any(|g| g == "ferrum_nexus")
+                    })
+                    .map(|h| h.name.as_str())
+                    .collect();
+                if nexus_hosts.len() > 1 {
+                    push(
+                        Diagnostic::error(
+                            "BST-3076",
+                            Category::Compatibility,
+                            format!(
+                                "Nexus allows only one active writer, but VM target '{}' places {} hosts in `ferrum_nexus` ({})",
+                                t.name,
+                                nexus_hosts.len(),
+                                nexus_hosts.join(", ")
+                            ),
+                        )
+                        .path(pp)
+                        .hint("assign exactly one host to `ferrum_nexus`"),
+                    );
+                }
+            }
+        }
+        if let Some(db) = nexus.database.as_deref()
+            && let Some(d) = eff.databases.get(db)
+            && d.ownership == Ownership::Referenced
+        {
+            let definite_nexus_targets: Vec<&str> = eff
+                .env
+                .targets
+                .iter()
+                .filter(|t| {
+                    if !t.runs_cp() {
+                        return false;
+                    }
+                    match t.kind {
+                        TargetType::Compose | TargetType::Kubernetes => true,
+                        TargetType::Vm => {
+                            !crate::render::vm::blueprint_installed(t)
+                                && t.vm.as_ref().is_some_and(|v| {
+                                    v.inventory_file.is_none()
+                                        && v.hosts.iter().any(|h| {
+                                            crate::render::vm::host_groups(eff, t, &h.groups)
+                                                .iter()
+                                                .any(|g| g == "ferrum_nexus")
+                                        })
+                                })
+                        }
+                    }
+                })
+                .map(|t| t.name.as_str())
+                .collect();
+            if definite_nexus_targets.len() > 1 {
+                push(
+                    Diagnostic::error(
+                        "BST-3076",
+                        Category::Compatibility,
+                        format!(
+                            "Nexus allows only one active writer against referenced database '{db}', but environment '{}' would deploy Nexus on multiple targets ({})",
+                            eff.env.name,
+                            definite_nexus_targets.join(", ")
+                        ),
+                    )
+                    .path(pp)
+                    .hint("keep Nexus on a single control-plane target (use role: dp on additional targets or deploy Nexus in one target only)"),
+                );
+            }
+        }
         if !eff.edge_enabled() {
             push(
                 Diagnostic::error(

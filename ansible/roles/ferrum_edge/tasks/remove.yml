@@ -5,6 +5,10 @@
     tasks_from: stop_and_disable_unit.yml
   vars:
     ferrum_host_unit_name: ferrum-edge.service
+    ferrum_host_unit_product: edge
+    ferrum_host_container_backed: "{{ ferrum_edge_install_method == 'container' }}"
+    ferrum_host_container_runtime_bin: "{{ ferrum_edge_runtime_bin | default('/usr/bin/docker') }}"
+    ferrum_host_container_name: "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
 
 - name: Remove ferrum-edge files
   ansible.builtin.file:

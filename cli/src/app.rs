@@ -1649,57 +1649,104 @@ fn validate_external_vm_product_groups(
                 .and_then(|v| v.inventory_file.as_ref())
                 .is_some()
     };
+    let is_definite_nexus_target = |t: &Target| -> bool {
+        if !t.runs_cp() {
+            return false;
+        }
+        match t.kind {
+            TargetType::Compose | TargetType::Kubernetes => true,
+            TargetType::Vm => {
+                !render::vm::blueprint_installed(t)
+                    && t.vm.as_ref().is_some_and(|v| {
+                        v.inventory_file.is_none()
+                            && v.hosts.iter().any(|h| {
+                                render::vm::host_groups(eff, t, &h.groups)
+                                    .iter()
+                                    .any(|g| g == "ferrum_nexus")
+                            })
+                    })
+            }
+        }
+    };
+    let nexus_referenced_db = eff
+        .nexus_enabled()
+        .then_some(eff.products.nexus.database.as_deref())
+        .flatten()
+        .and_then(|db| {
+            eff.databases
+                .get(db)
+                .filter(|d| d.ownership == crate::model::Ownership::Referenced)
+                .map(|_| db)
+        });
     let has_unselected_external_vm = eff
         .env
         .targets
         .iter()
         .any(|t| is_external_cp_vm(t) && !selected_names.contains(t.name.as_str()));
-    if has_unselected_external_vm {
-        return Ok(BTreeMap::new());
-    }
     let mut needed: Vec<(&str, &str)> = Vec::new();
-    for (product, vm_group, enabled) in [
-        ("Foundry", "ferrum_foundry", eff.foundry_enabled()),
-        ("Nexus", "ferrum_nexus", eff.nexus_enabled()),
-    ] {
-        if !enabled {
-            continue;
-        }
-        let covered_without_external = eff.env.targets.iter().any(|t| {
-            if !t.runs_cp() {
-                return false;
+    if !has_unselected_external_vm {
+        for (product, vm_group, enabled) in [
+            ("Foundry", "ferrum_foundry", eff.foundry_enabled()),
+            ("Nexus", "ferrum_nexus", eff.nexus_enabled()),
+        ] {
+            if !enabled {
+                continue;
             }
-            match t.kind {
-                TargetType::Compose | TargetType::Kubernetes => true,
-                TargetType::Vm => {
-                    if render::vm::blueprint_installed(t) {
-                        return false;
-                    }
-                    t.vm.as_ref().is_some_and(|v| {
-                        v.inventory_file.is_none()
-                            && v.hosts.iter().any(|h| {
-                                render::vm::host_groups(eff, t, &h.groups)
-                                    .iter()
-                                    .any(|g| g == vm_group)
-                            })
-                    })
+            let covered_without_external = eff.env.targets.iter().any(|t| {
+                if !t.runs_cp() {
+                    return false;
                 }
+                match t.kind {
+                    TargetType::Compose | TargetType::Kubernetes => true,
+                    TargetType::Vm => {
+                        if render::vm::blueprint_installed(t) {
+                            return false;
+                        }
+                        t.vm.as_ref().is_some_and(|v| {
+                            v.inventory_file.is_none()
+                                && v.hosts.iter().any(|h| {
+                                    render::vm::host_groups(eff, t, &h.groups)
+                                        .iter()
+                                        .any(|g| g == vm_group)
+                                })
+                        })
+                    }
+                }
+            });
+            if !covered_without_external {
+                needed.push((product, vm_group));
             }
-        });
-        if !covered_without_external {
-            needed.push((product, vm_group));
         }
     }
-    if needed.is_empty() {
-        return Ok(BTreeMap::new());
-    }
+    let need_probe_external = !needed.is_empty() || nexus_referenced_db.is_some();
     let mut resolved_groups = std::collections::BTreeSet::new();
-    let mut per_target_groups: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
-    for tc in tcs {
-        if is_external_cp_vm(&tc.target) {
-            let (_, groups) = ex.resolve_external_vm_hosts_with_groups_scratch(tc, false)?;
-            resolved_groups.extend(groups.iter().cloned());
-            per_target_groups.push((tc.target.name.clone(), groups));
+    let mut per_target_members: Vec<(
+        String,
+        BTreeMap<String, std::collections::BTreeSet<String>>,
+    )> = Vec::new();
+    if need_probe_external {
+        for tc in tcs {
+            if is_external_cp_vm(&tc.target) {
+                let (_, members) = ex.resolve_external_vm_group_members_scratch(tc, false)?;
+                if eff.nexus_enabled()
+                    && let Some(nh) = members.get("ferrum_nexus")
+                    && nh.len() > 1
+                {
+                    let list: Vec<&str> = nh.iter().map(String::as_str).collect();
+                    return Err(BastionError::failure(
+                        "BST-3076",
+                        format!(
+                            "Nexus allows only one active writer, but external VM target '{}' places {} hosts in `ferrum_nexus` ({})",
+                            tc.target.name,
+                            nh.len(),
+                            list.join(", ")
+                        ),
+                    )
+                    .with_hint("assign at most one host to `ferrum_nexus` in the external Ansible inventory"));
+                }
+                resolved_groups.extend(members.keys().cloned());
+                per_target_members.push((tc.target.name.clone(), members));
+            }
         }
     }
     for (product, vm_group) in &needed {
@@ -1716,13 +1763,81 @@ fn validate_external_vm_product_groups(
             )));
         }
     }
+    // Single-writer guard for referenced (`ownership: referenced`) Nexus databases: reject any
+    // deployment that would run >1 active Nexus instance across selected targets, mixed target
+    // types (including probed external VM inventories), or already-deployed live sibling targets.
+    if let Some(db_name) = nexus_referenced_db {
+        let mut selected_nexus: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for tc in tcs {
+            if is_definite_nexus_target(&tc.target) {
+                selected_nexus.insert(tc.target.name.clone());
+            }
+        }
+        for (target_name, members) in &per_target_members {
+            if members.contains_key("ferrum_nexus") {
+                selected_nexus.insert(target_name.clone());
+            }
+        }
+        if !selected_nexus.is_empty() {
+            let mut active_nexus: std::collections::BTreeSet<String> = selected_nexus.clone();
+            for t in &eff.env.targets {
+                if is_definite_nexus_target(t) {
+                    active_nexus.insert(t.name.clone());
+                }
+            }
+            for rec_target in state::recorded_targets(ex.ctx.state, ex.ctx.stack(), ex.ctx.env())? {
+                if selected_names.contains(rec_target.as_str()) {
+                    continue;
+                }
+                let Some(rec) = state::DeploymentRecord::load(
+                    ex.ctx.state,
+                    ex.ctx.stack(),
+                    ex.ctx.env(),
+                    &rec_target,
+                )?
+                else {
+                    continue;
+                };
+                if rec.data_kept_by.is_some() || rec.infra_only || rec.app_never_deployed {
+                    continue;
+                }
+                let k8s_nexus = rec.kubernetes.as_ref().is_some_and(|k| {
+                    k.helm_releases.iter().any(|r| r.name == "ferrum-nexus")
+                        || k.all_nexus_storages()
+                            .iter()
+                            .any(|s| s == "referenced" || s == "unknown-legacy")
+                });
+                let non_k8s_nexus = rec.nexus_key_fingerprint.is_some()
+                    || rec
+                        .nexus_storages
+                        .iter()
+                        .any(|s| s == "referenced" || s == "unknown-legacy");
+                if k8s_nexus || non_k8s_nexus {
+                    active_nexus.insert(rec_target);
+                }
+            }
+            if active_nexus.len() > 1 {
+                let list: Vec<&str> = active_nexus.iter().map(String::as_str).collect();
+                return Err(BastionError::failure(
+                    "BST-3076",
+                    format!(
+                        "Nexus allows only one active writer against referenced database '{db_name}', but environment '{}' would have multiple active Nexus targets ({})",
+                        eff.env.name,
+                        list.join(", ")
+                    ),
+                )
+                .with_hint("destroy the existing Nexus target before deploying Nexus to another target, or keep Nexus on a single control-plane target"));
+            }
+        }
+    }
     let mut required_by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (target_name, groups) in per_target_groups {
+    for (target_name, members) in per_target_members {
         let mut req: Vec<String> = needed
             .iter()
             .filter_map(|(_, vm_group)| {
-                groups
-                    .contains(*vm_group)
+                members
+                    .contains_key(*vm_group)
                     .then_some((*vm_group).to_string())
             })
             .collect();

@@ -50,7 +50,7 @@
       - >-
         (not ferrum_host_recorded_needs_edge)
         or (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0)
-      - "'ferrum_foundry' not in ferrum_host_recorded_groups or 'ferrum_foundry' in ferrum_host_groups"
+      - "(not ferrum_host_recorded_needs_foundry) or ('ferrum_foundry' in ferrum_host_groups)"
       - "(not ferrum_host_recorded_needs_nexus) or ('ferrum_nexus' in ferrum_host_groups)"
     fail_msg: >-
       {{ ferrum_host_config_dir }}/bastion.json on {{ inventory_hostname }} records Ferrum
@@ -71,21 +71,30 @@
       {{ ferrum_host_remove_record.dataDirBindings
          if (ferrum_host_remove_record.dataDirBindings is defined and ferrum_host_remove_record.dataDirBindings is mapping)
          else {} }}
+    ferrum_host_rec_containers_map: >-
+      {{ ferrum_host_remove_record.containers
+         if (ferrum_host_remove_record.containers is defined and ferrum_host_remove_record.containers is mapping)
+         else {} }}
     ferrum_host_recorded_needs_edge: >-
       {{ ((ferrum_host_recorded_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+         or ('edge' in ferrum_host_rec_containers_map)
          or ('edge' in ferrum_host_rec_dirs_map)
          or (('edge' in ferrum_host_rec_bind_map)
              and ((ferrum_host_rec_bind_map['edge'].get('status') if (ferrum_host_rec_bind_map['edge'] is mapping) else '')
-                  not in ['absent', 'deleted'])) }}
+                  not in ['pending', 'absent', 'deleted'])) }}
+    ferrum_host_recorded_needs_foundry: >-
+      {{ ('ferrum_foundry' in ferrum_host_recorded_groups)
+         or ('foundry' in ferrum_host_rec_containers_map) }}
     ferrum_host_recorded_needs_nexus: >-
       {{ ('ferrum_nexus' in ferrum_host_recorded_groups)
+         or ('nexus' in ferrum_host_rec_containers_map)
          or ('nexus' in ferrum_host_rec_dirs_map)
          or (('nexus' in ferrum_host_rec_bind_map)
              and ((ferrum_host_rec_bind_map['nexus'].get('status') if (ferrum_host_rec_bind_map['nexus'] is mapping) else '')
-                  not in ['absent', 'deleted'])) }}
+                  not in ['pending', 'absent', 'deleted'])) }}
     ferrum_host_recorded_products: >-
       {{ (['edge'] if ferrum_host_recorded_needs_edge else [])
-         + (['foundry'] if ('ferrum_foundry' in ferrum_host_recorded_groups) else [])
+         + (['foundry'] if ferrum_host_recorded_needs_foundry else [])
          + (['nexus'] if ferrum_host_recorded_needs_nexus else []) }}
   when: ferrum_host_remove_record_stat.stat.exists
 
@@ -178,25 +187,49 @@
       {%- endfor -%}
       {%- set products = [] -%}
       {%- set rec_groups = ferrum_host_remove_record.groups | default([]) -%}
+      {%- set rec_containers = ferrum_host_remove_record.containers
+            if (ferrum_host_remove_record.containers is defined and ferrum_host_remove_record.containers is mapping)
+            else {} -%}
       {%- set has_rec_groups = ('groups' in ferrum_host_remove_record)
             and (ferrum_host_remove_record.groups is sequence)
             and (ferrum_host_remove_record.groups is not string) -%}
-      {%- set edge_recorded = ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+      {%- set edge_b_status = (ferrum_host_remove_recorded_bindings['edge'].get('status', '')
+            if ('edge' in ferrum_host_remove_recorded_bindings and ferrum_host_remove_recorded_bindings['edge'] is mapping)
+            else '') -%}
+      {%- set nexus_b_status = (ferrum_host_remove_recorded_bindings['nexus'].get('status', '')
+            if ('nexus' in ferrum_host_remove_recorded_bindings and ferrum_host_remove_recorded_bindings['nexus'] is mapping)
+            else '') -%}
+      {%- set edge_recorded_auth = ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+            or ('edge' in rec_containers)
+            or (('edge' in ferrum_host_remove_recorded_data_dirs) and (edge_b_status not in ['pending', 'absent', 'deleted']))
+            or (('edge' in ferrum_host_remove_recorded_bindings) and (edge_b_status not in ['pending', 'absent', 'deleted'])) -%}
+      {%- set nexus_recorded_auth = ('ferrum_nexus' in rec_groups)
+            or ('nexus' in rec_containers)
+            or (('nexus' in ferrum_host_remove_recorded_data_dirs) and (nexus_b_status not in ['pending', 'absent', 'deleted']))
+            or (('nexus' in ferrum_host_remove_recorded_bindings) and (nexus_b_status not in ['pending', 'absent', 'deleted'])) -%}
+      {%- set edge_recorded = edge_recorded_auth
             or ('edge' in ferrum_host_remove_recorded_data_dirs)
             or ('edge' in ferrum_host_remove_recorded_bindings) -%}
-      {%- set nexus_recorded = ('ferrum_nexus' in rec_groups)
+      {%- set nexus_recorded = nexus_recorded_auth
             or ('nexus' in ferrum_host_remove_recorded_data_dirs)
             or ('nexus' in ferrum_host_remove_recorded_bindings) -%}
       {%- set edge_active = edge_recorded or ((not has_rec_groups) and (ferrum_host_remove_has_edge_group | bool))
             or ((not (ferrum_host_remove_has_data_dirs | bool)) and (not has_rec_groups) and ((ferrum_host_groups | length) == 0)) -%}
       {%- set nexus_active = nexus_recorded or ((not has_rec_groups) and (ferrum_host_remove_has_nexus_group | bool))
             or ((not (ferrum_host_remove_has_data_dirs | bool)) and (not has_rec_groups) and ((ferrum_host_groups | length) == 0)) -%}
+      {%- set edge_auth = edge_recorded_auth or ((not has_rec_groups) and (ferrum_host_remove_has_edge_group | bool))
+            or ((not (ferrum_host_remove_has_data_dirs | bool)) and (not has_rec_groups) and ((ferrum_host_groups | length) == 0)) -%}
+      {%- set nexus_auth = nexus_recorded_auth or ((not has_rec_groups) and (ferrum_host_remove_has_nexus_group | bool))
+            or ((not (ferrum_host_remove_has_data_dirs | bool)) and (not has_rec_groups) and ((ferrum_host_groups | length) == 0)) -%}
       {%- set auth_products = [] -%}
-      {%- if edge_active -%}{%- set _ = products.append('edge') -%}{%- set _ = auth_products.append('edge') -%}{%- endif -%}
-      {%- if ('ferrum_foundry' in rec_groups) or ((not has_rec_groups) and ('ferrum_foundry' in ferrum_host_groups)) -%}
+      {%- if edge_active -%}{%- set _ = products.append('edge') -%}{%- endif -%}
+      {%- if edge_auth -%}{%- set _ = auth_products.append('edge') -%}{%- endif -%}
+      {%- if ('ferrum_foundry' in rec_groups) or ('foundry' in rec_containers)
+             or ((not has_rec_groups) and ('ferrum_foundry' in ferrum_host_groups)) -%}
       {%- set _ = auth_products.append('foundry') -%}
       {%- endif -%}
-      {%- if nexus_active -%}{%- set _ = products.append('nexus') -%}{%- set _ = auth_products.append('nexus') -%}{%- endif -%}
+      {%- if nexus_active -%}{%- set _ = products.append('nexus') -%}{%- endif -%}
+      {%- if nexus_auth -%}{%- set _ = auth_products.append('nexus') -%}{%- endif -%}
       {%- for p in products -%}
       {%- set cur = ferrum_host_remove_resolved[p] -%}
       {%- set um = unit_meta.get(p ~ '_unit', {}) -%}
@@ -220,6 +253,10 @@
             p ~ ': configured path ' ~ cur.configured
             ~ ' is root, a symlink, or has an invalid ' ~ ferrum_host_dir_id_file) -%}
       {%- elif rec_status == 'deleting' -%}
+      {%- set d_parent_ok = (rec_b.get('parent_dev') is not none) and (rec_b.get('parent_ino') is not none)
+            and (cur.get('parent_exists', false) | bool)
+            and (cur.get('parent_dev') == rec_b.get('parent_dev'))
+            and (cur.get('parent_ino') == rec_b.get('parent_ino')) -%}
       {%- set d_dev_ino_ok = (rec_b.get('dev') is not none) and (rec_b.get('ino') is not none)
             and (cur.dev == rec_b.get('dev')) and (cur.ino == rec_b.get('ino')) -%}
       {%- set d_entries = cur.get('entries', []) -%}
@@ -230,18 +267,26 @@
       {%- set d_empty_ok = (d_ecount == (d_entries | length)) and ((d_foreign | length) == 0) -%}
       {%- if cur.realpath != rec_real -%}
       {%- set _ = errs.append(p ~ ': ' ~ cur.configured ~ ' resolves to ' ~ cur.realpath ~ ', recorded ' ~ rec_real) -%}
-      {%- elif not cur.exists -%}
-      {%- set _ = persist.update({p: {
-            'configured': cur.configured,
-            'realpath': rec_real,
-            'id': none,
-            'expected_exists': false,
-            'status': 'deleted',
-          }}) -%}
       {%- elif not (bastion_remove_data | default(false) | bool) -%}
       {%- set _ = errs.append(
             p ~ ': interrupted data deletion in progress at ' ~ rec_real
             ~ ' (re-run remove.yml with bastion_remove_data=true to finish removal)') -%}
+      {%- elif not cur.exists -%}
+      {%- if not d_parent_ok -%}
+      {%- set _ = errs.append(
+            p ~ ': interrupted data deletion at ' ~ rec_real
+            ~ ' cannot be finalized because backing parent directory identity does not match (remount volume first)') -%}
+      {%- else -%}
+      {%- set _ = verified.update({p: {
+            'configured': cur.configured,
+            'realpath': rec_real,
+            'id': none,
+            'expected_exists': false,
+            'expected_parent_dev': rec_b.get('parent_dev'),
+            'expected_parent_ino': rec_b.get('parent_ino'),
+            'status': 'deleting',
+          }}) -%}
+      {%- endif -%}
       {%- elif not (d_dev_ino_ok and d_empty_ok) -%}
       {%- set _ = errs.append(
             p ~ ': interrupted data deletion directory at ' ~ rec_real
@@ -254,6 +299,8 @@
             'expected_exists': true,
             'expected_dev': cur.dev,
             'expected_ino': cur.ino,
+            'expected_parent_dev': rec_b.get('parent_dev'),
+            'expected_parent_ino': rec_b.get('parent_ino'),
             'status': 'deleting',
           }}) -%}
       {%- endif -%}

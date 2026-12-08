@@ -55,6 +55,21 @@
     fail_msg: "{{ ferrum_nexus_runtime_bin }} not found; apply ferrum_container_runtime first."
     quiet: true
 
+- name: Refuse deploying unrecorded Nexus when unmanaged Nexus artifacts or containers exist
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: check_unmanaged_product.yml
+  vars:
+    ferrum_host_check_product: nexus
+    ferrum_host_check_unit: ferrum-nexus.service
+    ferrum_host_check_files:
+      - /etc/systemd/system/ferrum-nexus.service
+      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    ferrum_host_check_container_backed: true
+    ferrum_host_check_runtime_bin: "{{ ferrum_nexus_runtime_bin }}"
+    ferrum_host_check_container_name: "{{ ferrum_nexus_container_name }}"
+
 - name: Create the ferrum group
   ansible.builtin.group:
     name: "{{ ferrum_nexus_group }}"
@@ -84,6 +99,10 @@
   vars:
     ferrum_host_binding_product: nexus
     ferrum_host_binding_configured_dir: "{{ ferrum_nexus_data_dir }}"
+    ferrum_host_binding_groups: [ferrum_nexus]
+    ferrum_host_binding_container:
+      runtime: "{{ ferrum_nexus_runtime_bin }}"
+      name: "{{ ferrum_nexus_container_name }}"
 
 - name: Look up the pinned image
   ansible.builtin.command:

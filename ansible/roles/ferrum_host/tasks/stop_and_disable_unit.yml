@@ -1,7 +1,101 @@
-# Fail-closed stop and disable of a Ferrum systemd unit before deleting its files or data.
-# Allows an already-absent and inactive unit on retry, surfaces real systemd stop/disable errors
-# (e.g., RefuseManualStop=yes drop-ins), and verifies the service is inactive before continuing.
-# Input: ferrum_host_unit_name (e.g., 'ferrum-edge.service').
+# Fail-closed stop and disable of a Ferrum systemd unit (and verification of its underlying
+# container runtime state for container-backed units) before deleting unit files, config, data,
+# or bastion.json.
+# - Allows an already-absent and inactive unit on retry.
+# - Surfaces real systemd stop/disable errors (e.g., RefuseManualStop=yes drop-ins).
+# - For container-backed units (detected from the installed unit file, bastion.json.containers, or
+#   role defaults), verifies the container is stopped (State.Running == false) or confirmed absent
+#   ("no such container/object") in its actual runtime, failing closed on daemon/probe errors
+#   (e.g., Docker live-restore with an unreachable daemon) while retaining unit/record identity.
+# Inputs:
+#   ferrum_host_unit_name: e.g., 'ferrum-edge.service'
+#   ferrum_host_unit_product: 'edge' | 'foundry' | 'nexus' (optional)
+#   ferrum_host_container_backed: bool (optional)
+#   ferrum_host_container_runtime_bin: runtime binary path (optional)
+#   ferrum_host_container_name: container name (optional)
+- name: Detect actual container runtime and name before stopping unit
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, re, shlex, sys
+        unit_path, rec_path, product = sys.argv[1], sys.argv[2], sys.argv[3]
+        cfg_backed = sys.argv[4].lower() == "true"
+        cfg_bin, cfg_name = sys.argv[5], sys.argv[6]
+        res = {"check": False, "runtime": "", "name": "", "strict": False}
+
+        def parse_unit_container(path):
+            if not path or not os.path.isfile(path):
+                return None
+            txt = open(path, "r", encoding="utf-8", errors="replace").read()
+            # Join line continuations in systemd unit files.
+            joined = re.sub(r"\\\n\s*", " ", txt)
+            for line in joined.splitlines():
+                s = line.strip()
+                if s.startswith("ExecStart="):
+                    cmd = s.split("=", 1)[1].strip().lstrip("-@+!:")
+                    try:
+                        toks = shlex.split(cmd)
+                    except ValueError:
+                        toks = cmd.split()
+                    if toks and os.path.basename(toks[0]) in ("docker", "podman") or (
+                        len(toks) >= 2 and toks[1] == "run" and "--name" in toks
+                    ):
+                        cname = ""
+                        for i, tok in enumerate(toks):
+                            if tok == "--name" and i + 1 < len(toks):
+                                cname = toks[i + 1]
+                                break
+                            if tok.startswith("--name="):
+                                cname = tok.split("=", 1)[1]
+                                break
+                        if cname:
+                            return (toks[0], cname)
+                elif s.startswith("ExecStop="):
+                    cmd = s.split("=", 1)[1].strip().lstrip("-@+!:")
+                    try:
+                        toks = shlex.split(cmd)
+                    except ValueError:
+                        toks = cmd.split()
+                    if len(toks) >= 3 and toks[1] == "stop":
+                        return (toks[0], toks[-1])
+            return None
+
+        parsed = parse_unit_container(unit_path)
+        if parsed:
+            res = {"check": True, "runtime": parsed[0], "name": parsed[1], "strict": True}
+        elif rec_path and product and os.path.isfile(rec_path):
+            try:
+                rec = json.load(open(rec_path, "r", encoding="utf-8"))
+                cinfo = (rec.get("containers") or {}).get(product)
+                if isinstance(cinfo, dict) and cinfo.get("runtime") and cinfo.get("name"):
+                    res = {
+                        "check": True,
+                        "runtime": cinfo["runtime"],
+                        "name": cinfo["name"],
+                        "strict": True,
+                    }
+            except Exception:
+                pass
+        if not res["check"] and cfg_backed and cfg_bin and cfg_name and not os.path.isfile(unit_path):
+            if os.path.isfile(cfg_bin) and os.access(cfg_bin, os.X_OK):
+                res = {"check": True, "runtime": cfg_bin, "name": cfg_name, "strict": False}
+        print(json.dumps(res, sort_keys=True))
+      - "/etc/systemd/system/{{ ferrum_host_unit_name }}"
+      - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+      - "{{ ferrum_host_unit_product | default('') }}"
+      - "{{ (ferrum_host_container_backed | default(false) | bool) | string }}"
+      - "{{ ferrum_host_container_runtime_bin | default('') }}"
+      - "{{ ferrum_host_container_name | default('') }}"
+  register: ferrum_host_stop_container_info_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Parse container runtime target for unit stop verification
+  ansible.builtin.set_fact:
+    ferrum_host_stop_container_info: "{{ ferrum_host_stop_container_info_cmd.stdout | from_json }}"
+
 - name: Inspect systemd unit state before stopping
   ansible.builtin.command:
     argv:
@@ -57,3 +151,49 @@
       unit ActiveState is '{{ ferrum_host_unit_after.stdout | trim }}' (expected inactive or failed).
     quiet: true
   when: not ansible_check_mode
+
+- name: Verify container-backed workload is stopped or absent in its runtime before removing files or data
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import os, re, subprocess, sys
+        runtime_bin, cname, unit_name = sys.argv[1], sys.argv[2], sys.argv[3]
+        if not runtime_bin or not os.path.isfile(runtime_bin) or not os.access(runtime_bin, os.X_OK):
+            sys.exit(
+                f"Refusing to delete files or data for {unit_name}: container runtime {runtime_bin!r} "
+                f"is unavailable; cannot confirm container {cname!r} is stopped"
+            )
+        fmt = "{" + "{.State.Running}" + "}"
+        proc = subprocess.run(
+            [runtime_bin, "container", "inspect", "--format", fmt, cname],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            state = proc.stdout.strip().lower()
+            if state == "false":
+                print("STOPPED")
+                sys.exit(0)
+            sys.exit(
+                f"Refusing to delete files or data for {unit_name}: container {cname!r} in "
+                f"{runtime_bin} is still running (State.Running={state!r})"
+            )
+        err_txt = (proc.stderr or proc.stdout or "").strip()
+        if re.search(r"no such (container|object)", err_txt, re.IGNORECASE):
+            print("ABSENT")
+            sys.exit(0)
+        sys.exit(
+            f"Refusing to delete files or data for {unit_name}: could not verify state of container "
+            f"{cname!r} via {runtime_bin} ({err_txt or f'exit {proc.returncode}'})"
+        )
+      - "{{ ferrum_host_stop_container_info.runtime }}"
+      - "{{ ferrum_host_stop_container_info.name }}"
+      - "{{ ferrum_host_unit_name }}"
+  changed_when: false
+  check_mode: false
+  when:
+    - not ansible_check_mode
+    - ferrum_host_stop_container_info.check | default(false) | bool

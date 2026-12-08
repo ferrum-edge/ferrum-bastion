@@ -159,83 +159,111 @@
     ferrum_host_recorded_data_dir_bindings_existing: >-
       {%- set raw = (ferrum_host_record_existing.content | b64decode | from_json).dataDirBindings | default({}) -%}
       {{ raw if (raw is mapping) else {} }}
+    ferrum_host_recorded_containers_existing: >-
+      {%- set raw = (ferrum_host_record_existing.content | b64decode | from_json).containers | default({}) -%}
+      {{ raw if (raw is mapping) else {} }}
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
 
-- name: Check for unmanaged Ferrum Foundry files when adding unrecorded Foundry to a managed host
+- name: Compute newly added unrecorded products on an already managed host
+  ansible.builtin.set_fact:
+    ferrum_host_new_unrecorded_products: >-
+      {%- set rec_g = ferrum_host_recorded_groups_existing | default([]) -%}
+      {%- set rec_d = ferrum_host_recorded_data_dirs_existing | default({}) -%}
+      {%- set rec_b = ferrum_host_recorded_data_dir_bindings_existing | default({}) -%}
+      {%- set rec_c = ferrum_host_recorded_containers_existing | default({}) -%}
+      {%- set has_g = ferrum_host_has_recorded_groups_existing | default(false) | bool -%}
+      {%- set has_m = ferrum_host_has_modern_record_existing | default(false) | bool -%}
+      {%- set out = [] -%}
+      {%- if has_g or has_m -%}
+      {%- set edge_want = (ferrum_host_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0 -%}
+      {%- set edge_owned = ((rec_g | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0)
+            or ('edge' in rec_d) or ('edge' in rec_c)
+            or (('edge' in rec_b) and (rec_b['edge'] is mapping)
+                and (rec_b['edge'].get('status') not in ['pending', 'absent', 'deleted'])) -%}
+      {%- if edge_want and (not edge_owned) -%}{%- set _ = out.append('edge') -%}{%- endif -%}
+      {%- set foundry_want = 'ferrum_foundry' in ferrum_host_groups -%}
+      {%- set foundry_owned = ('ferrum_foundry' in rec_g) or ('foundry' in rec_c) or (not has_g) -%}
+      {%- if foundry_want and (not foundry_owned) -%}{%- set _ = out.append('foundry') -%}{%- endif -%}
+      {%- set nexus_want = 'ferrum_nexus' in ferrum_host_groups -%}
+      {%- set nexus_owned = ('ferrum_nexus' in rec_g) or ('nexus' in rec_d) or ('nexus' in rec_c)
+            or (('nexus' in rec_b) and (rec_b['nexus'] is mapping)
+                and (rec_b['nexus'].get('status') not in ['pending', 'absent', 'deleted'])) -%}
+      {%- if nexus_want and (not nexus_owned) -%}{%- set _ = out.append('nexus') -%}{%- endif -%}
+      {%- endif -%}
+      {{ out }}
+  when:
+    - ferrum_host_record_stat.stat.exists
+    - not (ferrum_host_adopt | bool)
+
+- name: Check for unmanaged product files when adding unrecorded products to a managed host
   ansible.builtin.stat:
     path: "{{ item }}"
     get_checksum: false
     get_mime: false
     get_attributes: false
-  loop:
-    - /etc/systemd/system/ferrum-foundry.service
-    - "{{ (ferrum_foundry_config_dir | default('/etc/ferrum')) | regex_replace('/+$', '') }}/ferrum-foundry.env"
-    - "{{ (ferrum_foundry_config_dir | default('/etc/ferrum')) | regex_replace('/+$', '') }}/ferrum-foundry.secrets.env"
-  register: ferrum_host_unmanaged_foundry_files
+  loop: >-
+    {{ (['/etc/systemd/system/ferrum-edge.service',
+         (ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-edge.env',
+         (ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-edge.secrets.env',
+         ferrum_edge_resources_path | default((ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/resources.yaml'),
+         ferrum_edge_binary_path | default('/usr/local/bin/ferrum-edge'),
+         ferrum_edge_download_dir | default('/var/cache/ferrum-bastion')]
+        if ('edge' in (ferrum_host_new_unrecorded_products | default([]))) else [])
+       + (['/etc/systemd/system/ferrum-foundry.service',
+           (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-foundry.env',
+           (ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-foundry.secrets.env']
+          if ('foundry' in (ferrum_host_new_unrecorded_products | default([]))) else [])
+       + (['/etc/systemd/system/ferrum-nexus.service',
+           (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-nexus.env',
+           (ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/ferrum-nexus.secrets.env']
+          if ('nexus' in (ferrum_host_new_unrecorded_products | default([]))) else []) }}
+  register: ferrum_host_unmanaged_product_files
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
-    - "'ferrum_foundry' in ferrum_host_groups"
-    - ferrum_host_has_recorded_groups_existing | default(false) | bool
-    - "'ferrum_foundry' not in (ferrum_host_recorded_groups_existing | default([]))"
+    - (ferrum_host_new_unrecorded_products | default([])) | length > 0
 
-- name: Check systemd services for unmanaged Ferrum Foundry unit
+- name: Check systemd services for unmanaged product units on a managed host
   ansible.builtin.service_facts:
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
-    - "'ferrum_foundry' in ferrum_host_groups"
-    - ferrum_host_has_recorded_groups_existing | default(false) | bool
-    - "'ferrum_foundry' not in (ferrum_host_recorded_groups_existing | default([]))"
+    - (ferrum_host_new_unrecorded_products | default([])) | length > 0
 
-- name: Check Docker containers for unmanaged Ferrum Foundry container
-  ansible.builtin.command: docker ps --all --format "{{ '{{' }}.Names{{ '}}' }}"
-  register: ferrum_host_unmanaged_foundry_containers
-  changed_when: false
-  failed_when: false
-  check_mode: false
-  when:
-    - ferrum_host_record_stat.stat.exists
-    - not (ferrum_host_adopt | bool)
-    - "'ferrum_foundry' in ferrum_host_groups"
-    - ferrum_host_has_recorded_groups_existing | default(false) | bool
-    - "'ferrum_foundry' not in (ferrum_host_recorded_groups_existing | default([]))"
-
-- name: Refuse adding unrecorded Ferrum Foundry when unmanaged Foundry artifacts exist
+- name: Refuse adding unrecorded Ferrum product when unmanaged artifacts exist
   ansible.builtin.assert:
     that:
-      - ferrum_host_unmanaged_foundry_found | length == 0
+      - ferrum_host_unmanaged_product_found | length == 0
     fail_msg: >-
-      Refusing to deploy ferrum_foundry on {{ inventory_hostname }}: ferrum_foundry is not recorded
-      in {{ ferrum_host_config_dir }}/bastion.json, but unmanaged Foundry artifact(s) already exist:
-      {{ ferrum_host_unmanaged_foundry_found | join(', ') }}. Re-run once with
-      -e bastion_adopt_host=true if this stack should adopt the existing Foundry installation.
+      Refusing to deploy unrecorded product(s) {{ ferrum_host_new_unrecorded_products | join(', ') }}
+      on {{ inventory_hostname }}: unmanaged artifact(s) already exist:
+      {{ ferrum_host_unmanaged_product_found | join(', ') }}. Re-run once with
+      -e bastion_adopt_host=true if this stack should adopt the existing installation.
     quiet: true
   vars:
-    ferrum_host_foundry_cname: "{{ ferrum_foundry_container_name | default('ferrum-foundry') }}"
-    ferrum_host_foundry_unit: >-
-      {{ (ferrum_host_service_facts | default(ansible_facts.services | default({}))).get('ferrum-foundry.service', {}) }}
-    ferrum_host_unmanaged_foundry_found: >-
-      {{ (ferrum_host_unmanaged_foundry_files.results | default([])
+    ferrum_host_unmanaged_product_units: >-
+      {%- set sfacts = ferrum_host_service_facts | default(ansible_facts.services | default({})) -%}
+      {%- set out = [] -%}
+      {%- for p in (ferrum_host_new_unrecorded_products | default([])) -%}
+      {%- set uname = 'ferrum-' ~ p ~ '.service' -%}
+      {%- set u = sfacts.get(uname, {}) -%}
+      {%- if u is mapping and (u | length > 0)
+             and ((u.state | default('unknown')) == 'running' or (u.status | default('unknown')) != 'not-found') -%}
+      {%- set _ = out.append(uname ~ ' (' ~ (u.state | default('unknown')) ~ ', ' ~ (u.status | default('unknown')) ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    ferrum_host_unmanaged_product_found: >-
+      {{ (ferrum_host_unmanaged_product_files.results | default([])
           | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
           | map(attribute='item') | list)
-         + (['ferrum-foundry.service (' ~ (ferrum_host_foundry_unit.state | default('unknown'))
-             ~ ', ' ~ (ferrum_host_foundry_unit.status | default('unknown')) ~ ')']
-            if (ferrum_host_foundry_unit is mapping and (ferrum_host_foundry_unit | length > 0)
-                and ((ferrum_host_foundry_unit.state | default('unknown')) == 'running'
-                     or (ferrum_host_foundry_unit.status | default('unknown')) != 'not-found'))
-            else [])
-         + (['container ' ~ ferrum_host_foundry_cname]
-            if ferrum_host_foundry_cname in (ferrum_host_unmanaged_foundry_containers.stdout_lines | default([]))
-            else []) }}
+         + ferrum_host_unmanaged_product_units }}
   when:
     - ferrum_host_record_stat.stat.exists
     - not (ferrum_host_adopt | bool)
-    - "'ferrum_foundry' in ferrum_host_groups"
-    - ferrum_host_has_recorded_groups_existing | default(false) | bool
-    - "'ferrum_foundry' not in (ferrum_host_recorded_groups_existing | default([]))"
+    - (ferrum_host_new_unrecorded_products | default([])) | length > 0
 
 - name: Inspect installed systemd units for legacy data-directory provenance on redeploy
   ansible.builtin.include_tasks: legacy_data_provenance.yml
@@ -355,13 +383,47 @@
     - not (ferrum_host_adopt | bool)
     - (ferrum_host_configured_data_dirs | length) > 0
 
-- name: Build host-resolved data directory maps without trusting unverified live tokens
+- name: Build host-resolved data directory maps for already-established products only
   ansible.builtin.set_fact:
     ferrum_host_configured_real_data_dirs: >-
       {%- set out = {} -%}
+      {%- set existing_dirs = (ferrum_host_recorded_data_dirs_existing | default({}))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
+      {%- set existing_bindings = (ferrum_host_recorded_data_dir_bindings_existing | default({}))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
+      {%- set has_modern = (ferrum_host_has_modern_record_existing | default(false) | bool)
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else true -%}
+      {%- set has_rec_groups = (ferrum_host_has_recorded_groups_existing | default(false) | bool)
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else true -%}
+      {%- set rec_groups = (ferrum_host_recorded_groups_existing | default([]))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else [] -%}
+      {%- set unit_meta = (ferrum_host_resolved_paths | default({}))
+            if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} -%}
       {%- for k, cur in (ferrum_host_deploy_resolved | default({})).items() -%}
       {%- if cur.get('realpath') -%}
+      {%- set prev_b = existing_bindings.get(k, {}) if (existing_bindings is mapping) else {} -%}
+      {%- set prev_real = prev_b.get('realpath', existing_dirs.get(k, '')) -%}
+      {%- set prev_id = prev_b.get('id') -%}
+      {%- set prev_status = prev_b.get('status') -%}
+      {%- set is_era2 = (not prev_id) and (prev_status not in ['pending', 'absent', 'deleted', 'binding', 'deleting'])
+                        and (prev_b.get('dev') is not none) and (prev_b.get('ino') is not none) -%}
+      {%- set era4_covers_k = (not has_modern)
+            and ((not has_rec_groups)
+                 or ((k == 'edge') and ((rec_groups | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length) > 0))
+                 or ((k == 'nexus') and ('ferrum_nexus' in rec_groups))) -%}
+      {%- set is_legacy_product = era4_covers_k
+            or ((existing_dirs is mapping) and (k in existing_dirs) and (not ((existing_bindings is mapping) and (k in existing_bindings)))) -%}
+      {%- set um = unit_meta.get(k ~ '_unit', {}) -%}
+      {%- set unit_ok = (um.get('realpath', '') == cur.realpath)
+            and (not um.get('has_symlink_component', false))
+            and (not (cur.has_symlink_component | default(false))) -%}
+      {%- set legacy_unit_ok = is_legacy_product and unit_ok and ((not prev_real) or (prev_real == cur.realpath)) and (cur.id is none) -%}
+      {%- if (prev_id and (prev_status != 'binding') and (prev_real == cur.realpath) and cur.exists and (cur.id == prev_id))
+             or (prev_id and (prev_status == 'binding') and (prev_real == cur.realpath) and cur.exists and ((cur.id is none) or (cur.id == prev_id)))
+             or (is_era2 and (prev_real == cur.realpath) and cur.exists and (cur.dev == prev_b.get('dev')) and (cur.ino == prev_b.get('ino')))
+             or legacy_unit_ok -%}
       {%- set _ = out.update({k: cur.realpath}) -%}
+      {%- endif -%}
       {%- endif -%}
       {%- endfor -%}
       {{ out }}
@@ -406,8 +468,6 @@
       {%- set _ = out.update({k: prev_b}) -%}
       {%- elif legacy_unit_ok -%}
       {# Preserve Era-3/Era-4 legacy product without overwriting to pending so product role finalizes it cleanly. #}
-      {%- else -%}
-      {%- set _ = out.update({k: {'configured': cur.configured, 'realpath': cur.realpath, 'id': none, 'status': 'pending'}}) -%}
       {%- endif -%}
       {%- endif -%}
       {%- endfor -%}
@@ -580,12 +640,11 @@
     group: root
     mode: "0755"
 
-- name: Preserve previously recorded Ferrum groups and data directories across redeploys
+- name: Preserve previously recorded Ferrum groups, containers, and data directories across redeploys
   ansible.builtin.set_fact:
     ferrum_host_effective_groups: >-
       {{ ((ferrum_host_record_existing.content | b64decode | from_json).groups | default([])
           if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else [])
-         | union(ferrum_host_groups | reject('equalto', 'ferrum_foundry') | list)
          | select('match', '^ferrum_') | unique | sort }}
     ferrum_host_effective_data_dirs: >-
       {{ (ferrum_host_recorded_data_dirs_existing
@@ -595,6 +654,9 @@
       {{ (ferrum_host_recorded_data_dir_bindings_existing
           if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {})
          | combine(ferrum_host_configured_data_dir_bindings | default({})) }}
+    ferrum_host_effective_containers: >-
+      {{ ferrum_host_recorded_containers_existing
+         if (ferrum_host_record_stat.stat.exists and not (ferrum_host_adopt | bool)) else {} }}
 
 - name: Write the ownership record
   ansible.builtin.template:
