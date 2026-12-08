@@ -130,20 +130,23 @@ PY
 #   inherited descriptor keeps the advisory lock held until the actual worker exits (preventing
 #   concurrent prepare/provision/destroy races).
 # - Catchable termination signals are forwarded to the worker's process group and awaited.
-# - When `interrupt_on_busy=1` (used by teardown), if the lock is still held by an orphaned step
-#   from a timed-out/cancelled runner step, teardown sends SIGINT (and later SIGTERM) to the
-#   recorded process group and waits for the worker to finish cleanly before taking the lock.
+# - When `interrupt_on_busy=1` (used by teardown after recovery validation), teardown sends SIGINT
+#   (and later SIGTERM) ONLY when the lock record proves the holder is an orphaned `_provision` or
+#   `_deploy` of this exact run (wrapperPid, callerPid, or callerPpid is dead). Live workers and
+#   other operations (such as an active teardown or prepare) are never signaled; teardown waits or
+#   fails cleanly.
 with_work_lock() {
   local wait_secs=$1 interrupt_on_busy=$2 subcmd=$3
   check_inputs
   mkdir -p "$WORK"
   chmod 0700 "$WORK"
   local lock_file="$WORK/.qual.lock"
-  _QUAL_LOCKED=1 python3 -I - "$lock_file" "$wait_secs" "$interrupt_on_busy" "$0" "$subcmd" <<'PY'
+  _QUAL_LOCKED=1 python3 -I - "$lock_file" "$wait_secs" "$interrupt_on_busy" "$0" "$subcmd" "$LABEL" "$$" "$PPID" <<'PY'
 import errno, fcntl, json, os, signal, subprocess, sys, time
 
-lock_path, wait_secs, interrupt_on_busy, prog, subcmd = (
-    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+lock_path, wait_secs, interrupt_on_busy, prog, subcmd, label, caller_pid, caller_ppid = (
+    sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5],
+    sys.argv[6], int(sys.argv[7]), int(sys.argv[8]),
 )
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
 os.set_inheritable(fd, True)
@@ -154,6 +157,17 @@ def read_holder():
         return json.loads(raw) if raw.startswith("{") else {"pid": raw or "unknown"}
     except Exception:
         return {}
+
+def pid_dead(p):
+    if not isinstance(p, int) or p <= 1:
+        return False
+    try:
+        os.kill(p, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
 
 start = time.monotonic()
 deadline = start + wait_secs
@@ -169,7 +183,18 @@ while True:
         holder = read_holder()
         pgid = holder.get("pgid")
         now = time.monotonic()
-        if interrupt_on_busy and isinstance(pgid, int) and pgid > 0:
+        orphaned = any(
+            pid_dead(holder.get(k)) for k in ("wrapperPid", "callerPid", "callerPpid")
+        )
+        can_interrupt = (
+            interrupt_on_busy
+            and isinstance(pgid, int)
+            and pgid > 0
+            and holder.get("label") == label
+            and holder.get("operation") in ("_provision", "_deploy")
+            and orphaned
+        )
+        if can_interrupt:
             if not sent_int:
                 try:
                     os.killpg(pgid, signal.SIGINT)
@@ -194,7 +219,20 @@ os.ftruncate(fd, 0)
 os.lseek(fd, 0, os.SEEK_SET)
 os.write(
     fd,
-    (json.dumps({"pid": proc.pid, "pgid": proc.pid, "wrapperPid": os.getpid()}) + "\n").encode(),
+    (
+        json.dumps(
+            {
+                "operation": subcmd,
+                "label": label,
+                "pid": proc.pid,
+                "pgid": proc.pid,
+                "wrapperPid": os.getpid(),
+                "callerPid": caller_pid,
+                "callerPpid": caller_ppid,
+            }
+        )
+        + "\n"
+    ).encode(),
 )
 
 def forward(signum, _frame):
@@ -210,15 +248,56 @@ sys.exit(rc)
 PY
 }
 
+# Run OpenTofu audit commands with the exact same workspace/CLI-arg sanitization Bastion's runner
+# applies (`TF_WORKSPACE=default`, clearing `TF_DATA_DIR` and `TF_CLI_ARGS*`).
+tofu_clean() {
+  local -a unset_args=()
+  local v
+  while IFS='=' read -r v _; do
+    case "$v" in
+      TF_WORKSPACE|TF_DATA_DIR|TF_CLI_ARGS|TF_CLI_ARGS_*) unset_args+=(-u "$v") ;;
+    esac
+  done < <(env)
+  env "${unset_args[@]}" TF_WORKSPACE=default tofu "$@"
+}
+
+# Validate recovery binding requirements BEFORE entering the lock wrapper so an invalid or missing
+# recovery prepare.json can never signal or contend with a live worker.
+validate_teardown_prelock() {
+  check_inputs
+  local eff_mode="${QUAL_MODE:-teardown}"
+  if [ "$eff_mode" != qualify ]; then
+    [ -n "${QUAL_EXPECTED_PREPARE_JSON:-}" ] && [ -f "$QUAL_EXPECTED_PREPARE_JSON" ] \
+      || die "recovery teardown (QUAL_MODE=${QUAL_MODE:-<unset>}) requires QUAL_EXPECTED_PREPARE_JSON pointing to the original run's prepare.json artifact so the remote backend locator is verified before teardown (set QUAL_MODE=qualify only for in-run teardown)"
+    if [ -f "$WORK/prepare.json" ]; then
+      python3 -I - "$QUAL_EXPECTED_PREPARE_JSON" "$WORK/prepare.json" <<'PY'
+import json, sys
+exp = json.load(open(sys.argv[1]))
+got = json.load(open(sys.argv[2]))
+for k in ("provider", "region", "label", "backend"):
+    if exp.get(k) != got.get(k):
+        sys.exit(
+            f"[cloud-qualification] FAIL: teardown backend/target does not match original run's "
+            f"prepare.json ({k}: expected={exp.get(k)!r}, configured={got.get(k)!r})"
+        )
+PY
+    fi
+  fi
+}
+
 # check_remote_state_exists PREPARE_JSON: read-only provider lookup verifying that the remote state
 # object actually exists BEFORE invoking `bastion destroy` or `tofu init`/`tofu state pull` (which
 # can initialize a new empty remote state on Azure/GCS/S3 when pointed at a missing key).
-# Uses the same ambient credentials as the OpenTofu backend (AWS_* / STS, GCP ADC / access token /
-# gcloud, Azure ARM_OIDC_TOKEN / ARM_OIDC_TOKEN_FILE / GitHub OIDC / az login).
+# Follows OpenTofu's backend-native credential precedence:
+#   - s3: AWS_* / shared credentials / STS via aws CLI
+#   - gcs: GOOGLE_BACKEND_CREDENTIALS -> GOOGLE_OAUTH_ACCESS_TOKEN -> GOOGLE_CREDENTIALS /
+#          GOOGLE_CLOUD_KEYFILE_JSON / GCLOUD_KEYFILE_JSON -> ADC -> gcloud storage
+#   - azurerm: ARM_OIDC_TOKEN -> ARM_OIDC_TOKEN_FILE_PATH -> AZURE_FEDERATED_TOKEN_FILE ->
+#              ARM_OIDC_TOKEN_FILE -> GitHub OIDC -> az CLI
 # Prints `present` or `absent`; exits non-zero on transport/auth/config errors.
 check_remote_state_exists() {
   python3 -I - "$1" <<'PY'
-import json, os, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import json, os, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
 
 prep_path = sys.argv[1]
 meta = json.load(open(prep_path))
@@ -226,9 +305,9 @@ backend = meta.get("backend") or {}
 btype = backend.get("type", "")
 cfg = backend.get("config") or {}
 
-def run_cmd(argv):
+def run_cmd(argv, env=None):
     try:
-        return subprocess.run(argv, capture_output=True, text=True)
+        return subprocess.run(argv, capture_output=True, text=True, env=env)
     except FileNotFoundError:
         sys.exit(f"[cloud-qualification] FAIL: required CLI not found on PATH: {argv[0]}")
 
@@ -252,17 +331,13 @@ if btype == "gcs":
     if not (bucket and prefix):
         sys.exit("[cloud-qualification] FAIL: incomplete GCS backend locator in prepare.json")
     obj_name = f"{prefix}/default.tfstate"
-    token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN", "").strip()
-    if not token:
-        adc = run_cmd(["gcloud", "auth", "application-default", "print-access-token"])
-        if adc.returncode == 0 and adc.stdout.strip():
-            token = adc.stdout.strip()
-    if token:
+
+    def gcs_lookup_with_token(tok):
         url = (
             f"https://storage.googleapis.com/storage/v1/b/"
             f"{urllib.parse.quote(bucket, safe='')}/o/{urllib.parse.quote(obj_name, safe='')}"
         )
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 if resp.status == 200:
@@ -274,6 +349,56 @@ if btype == "gcs":
                 sys.exit(0)
             sys.exit(f"[cloud-qualification] FAIL: GCS object lookup failed with HTTP {he.code}")
         sys.exit("[cloud-qualification] FAIL: unexpected GCS object lookup response")
+
+    def gcs_lookup_with_cred_value(raw_val, var_name):
+        with tempfile.TemporaryDirectory() as td:
+            if os.path.isfile(raw_val):
+                cred_path = raw_val
+            elif raw_val.lstrip().startswith("{"):
+                cred_path = os.path.join(td, "cred.json")
+                fd = os.open(cred_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as cf:
+                    cf.write(raw_val)
+            else:
+                sys.exit(f"[cloud-qualification] FAIL: {var_name} is neither an existing file nor JSON")
+            env = dict(os.environ)
+            env.pop("GOOGLE_OAUTH_ACCESS_TOKEN", None)
+            env["GOOGLE_APPLICATION_CREDENTIALS"] = cred_path
+            env["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] = cred_path
+            adc = run_cmd(["gcloud", "auth", "application-default", "print-access-token"], env=env)
+            if adc.returncode == 0 and adc.stdout.strip():
+                gcs_lookup_with_token(adc.stdout.strip())
+            obj_uri = f"gs://{bucket}/{obj_name}"
+            proc = run_cmd(["gcloud", "storage", "objects", "describe", obj_uri, "--format=value(name)"], env=env)
+            if proc.returncode == 0 and proc.stdout.strip():
+                print("present")
+                sys.exit(0)
+            err = (proc.stderr or "") + "\n" + (proc.stdout or "")
+            low = err.lower()
+            if any(tok in low for tok in ("matched no objects", "not found", "404", "does not exist")):
+                print("absent")
+                sys.exit(0)
+            sys.exit(f"[cloud-qualification] FAIL: GCS lookup with {var_name} failed: {err.strip()}")
+
+    # OpenTofu GCS backend credential precedence:
+    # 1. GOOGLE_BACKEND_CREDENTIALS
+    backend_cred = os.environ.get("GOOGLE_BACKEND_CREDENTIALS", "").strip()
+    if backend_cred:
+        gcs_lookup_with_cred_value(backend_cred, "GOOGLE_BACKEND_CREDENTIALS")
+    # 2. GOOGLE_OAUTH_ACCESS_TOKEN
+    token = os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN", "").strip()
+    if token:
+        gcs_lookup_with_token(token)
+    # 3. GOOGLE_CREDENTIALS / GOOGLE_CLOUD_KEYFILE_JSON / GCLOUD_KEYFILE_JSON
+    for cred_var in ("GOOGLE_CREDENTIALS", "GOOGLE_CLOUD_KEYFILE_JSON", "GCLOUD_KEYFILE_JSON"):
+        val = os.environ.get(cred_var, "").strip()
+        if val:
+            gcs_lookup_with_cred_value(val, cred_var)
+    # 4. Ambient ADC
+    adc = run_cmd(["gcloud", "auth", "application-default", "print-access-token"])
+    if adc.returncode == 0 and adc.stdout.strip():
+        gcs_lookup_with_token(adc.stdout.strip())
+    # 5. Active gcloud account fallback
     obj_uri = f"gs://{bucket}/{obj_name}"
     proc = run_cmd(["gcloud", "storage", "objects", "describe", obj_uri, "--format=value(name)"])
     if proc.returncode == 0 and proc.stdout.strip():
@@ -292,15 +417,18 @@ if btype == "azurerm":
     key = cfg.get("key", "")
     if not (account and container and key):
         sys.exit("[cloud-qualification] FAIL: incomplete azurerm backend locator in prepare.json")
-    client_id = os.environ.get("ARM_CLIENT_ID", "")
-    tenant_id = os.environ.get("ARM_TENANT_ID", "")
+    client_id = os.environ.get("ARM_CLIENT_ID", "") or os.environ.get("AZURE_CLIENT_ID", "")
+    tenant_id = os.environ.get("ARM_TENANT_ID", "") or os.environ.get("AZURE_TENANT_ID", "")
     assertion = os.environ.get("ARM_OIDC_TOKEN", "").strip()
-    token_file = os.environ.get("ARM_OIDC_TOKEN_FILE", "").strip()
-    if not assertion and token_file:
-        try:
-            assertion = open(token_file, "r", encoding="utf-8").read().strip()
-        except Exception as e:
-            sys.exit(f"[cloud-qualification] FAIL: cannot read ARM_OIDC_TOKEN_FILE {token_file}: {e}")
+    if not assertion:
+        for file_var in ("ARM_OIDC_TOKEN_FILE_PATH", "AZURE_FEDERATED_TOKEN_FILE", "ARM_OIDC_TOKEN_FILE"):
+            token_file = os.environ.get(file_var, "").strip()
+            if token_file:
+                try:
+                    assertion = open(token_file, "r", encoding="utf-8").read().strip()
+                except Exception as e:
+                    sys.exit(f"[cloud-qualification] FAIL: cannot read {file_var} {token_file}: {e}")
+                break
     oidc_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     oidc_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     if not assertion and os.environ.get("ARM_USE_OIDC") == "true" and oidc_url and oidc_tok:
@@ -634,10 +762,10 @@ PY
   local wd status left
   wd=$(dirname "$(find "$WORK/state-check" -path '*infrastructure/blueprints/*' -name backend.tf -print -quit)")
   [ -d "$wd" ] || die "rendered blueprint not found under $WORK/state-check"
-  tofu -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 || die "tofu init for the state check failed (see state-init.log)"
-  tofu -chdir="$wd" state pull >"$WORK/state-pull.json" 2>"$WORK/state-pull.err" \
+  tofu_clean -chdir="$wd" init -input=false >"$WORK/state-init.log" 2>&1 || die "tofu init for the state check failed (see state-init.log)"
+  tofu_clean -chdir="$wd" state pull >"$WORK/state-pull.json" 2>"$WORK/state-pull.err" \
     || die "tofu state pull failed for the state check (see state-pull.err)"
-  tofu -chdir="$wd" show -json >"$WORK/state-after-destroy.json" 2>"$WORK/state-show.err" \
+  tofu_clean -chdir="$wd" show -json >"$WORK/state-after-destroy.json" 2>"$WORK/state-show.err" \
     || die "tofu show failed for the state check (see state-show.err)"
   status=$(state_status "$WORK/state-pull.json" "$WORK/state-after-destroy.json") || die "cannot classify state status for the state check"
   left=""
@@ -705,7 +833,7 @@ case "${1:-}" in
   provision) with_work_lock 0 0 _provision ;;
   deploy) with_work_lock 0 0 _deploy ;;
   probe) cmd_probe ;;
-  teardown) with_work_lock "${QUAL_TEARDOWN_LOCK_WAIT:-90}" 1 _teardown ;;
+  teardown) validate_teardown_prelock; with_work_lock "${QUAL_TEARDOWN_LOCK_WAIT:-90}" 1 _teardown ;;
   record) cmd_record ;;
   _prepare) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_prepare ;;
   _provision) [ "${_QUAL_LOCKED:-0}" = 1 ] || die "internal subcommand"; cmd_provision ;;

@@ -149,7 +149,11 @@ exit 254
 SH
 cat >"$stub_bin/tofu" <<SH
 #!/usr/bin/env bash
-echo "tofu \$*" >>"$td_log"
+echo "tofu \$* [WS=\${TF_WORKSPACE:-} DATA=\${TF_DATA_DIR:-} CLI=\${TF_CLI_ARGS:-}]" >>"$td_log"
+if [ "\${TF_WORKSPACE:-}" != "default" ] || [ -n "\${TF_DATA_DIR:-}" ] || [ -n "\${TF_CLI_ARGS:-}" ] || [ -n "\${TF_CLI_ARGS_init:-}" ]; then
+  echo "UNSANITIZED_TF_ENV" >&2
+  exit 97
+fi
 case "\$*" in
   *"init"*) exit 0 ;;
   *"state pull"*)
@@ -221,6 +225,33 @@ if [ ! -f "$block_marker" ]; then
   echo "FAIL: blocked provision stub did not start" >&2
   fail=1
 else
+  # Round-51 Sol F2: while the outer shell and wrapper are ALIVE, a recovery teardown missing its
+  # prepare artifact AND a live-holder teardown must NOT signal the running provision worker!
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=1 \
+     QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+     QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+     "$run" teardown >"$out_err" 2>&1; then
+    echo "FAIL: recovery teardown without artifact must fail against live holder" >&2
+    fail=1
+  elif grep -q 'bastion-interrupted' "$td_log"; then
+    echo "FAIL: unverified recovery teardown signaled live provision worker!" >&2
+    fail=1
+  else
+    echo "ok: teardown: missing recovery artifact fails before signaling live provision worker"
+  fi
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_TEARDOWN_LOCK_WAIT=1 QUAL_MODE=qualify \
+     QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 \
+     QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+     "$run" teardown >"$out_err" 2>&1; then
+    echo "FAIL: teardown must not preempt a live non-orphaned provision worker" >&2
+    fail=1
+  elif grep -q 'bastion-interrupted' "$td_log"; then
+    echo "FAIL: teardown signaled a live non-orphaned provision worker!" >&2
+    fail=1
+  else
+    echo "ok: teardown: does not signal a live non-orphaned provision worker"
+  fi
+
   wrapper_pid=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("wrapperPid",""))' "$work_dir/.qual.lock")
   kill -9 "$outer_pid" "$wrapper_pid" 2>/dev/null || true
   wait "$outer_pid" 2>/dev/null || true
@@ -363,13 +394,85 @@ fi
 
 : >"$work_dir/provision-complete.ok"
 : >"$td_log"
+# Round-51 Sol F4: inherited TF_WORKSPACE/TF_DATA_DIR/TF_CLI_ARGS* must be stripped/pinned to default on tofu audit calls!
 if PATH="$stub_bin:$PATH" STUB_AWS_STATE=present QUAL_MODE=qualify QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 \
    QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+   TF_WORKSPACE=staging TF_DATA_DIR=/tmp/bad-tf-dir TF_CLI_ARGS=-no-color TF_CLI_ARGS_init=-reconfigure \
    "$run" teardown >"$out_err" 2>&1; then
-  echo "ok: teardown: completed provision + verified empty state exits 0"
+  echo "ok: teardown: completed provision + verified empty state exits 0 with sanitized TF_* env"
 else
   echo "FAIL: teardown after completed provision should succeed: $(cat "$out_err")" >&2
   fail=1
+fi
+
+# Round-51 Sol F3: backend-native credential precedence (GOOGLE_BACKEND_CREDENTIALS before ambient ADC,
+# and ARM_OIDC_TOKEN_FILE_PATH / AZURE_FEDERATED_TOKEN_FILE before az CLI).
+gcp_prep="$tmpdir/gcp-prepare.json"
+cat >"$gcp_prep" <<'JSON'
+{
+  "backend": {
+    "config": {"bucket": "gcp-state-bucket", "prefix": "bastion-qualification/bq-12345"},
+    "type": "gcs"
+  }
+}
+JSON
+gcp_cred_file="$tmpdir/backend-sa.json"
+echo '{"type":"service_account"}' >"$gcp_cred_file"
+gcloud_log="$tmpdir/gcloud.log"
+cat >"$stub_bin/gcloud" <<SH
+#!/usr/bin/env bash
+echo "gcloud \$* [GAC=\${GOOGLE_APPLICATION_CREDENTIALS:-} OVERRIDE=\${CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE:-}]" >>"$gcloud_log"
+if [ "\$1 \$2 \$3" = "auth application-default print-access-token" ]; then
+  # Force fallback to storage objects describe so we verify credential env without live HTTP.
+  exit 1
+fi
+if [ "\${GOOGLE_APPLICATION_CREDENTIALS:-}" = "$gcp_cred_file" ] && [ "\${CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE:-}" = "$gcp_cred_file" ]; then
+  echo "bastion-qualification/bq-12345/default.tfstate"
+  exit 0
+fi
+echo "ERROR: ambient account lacks bucket permission" >&2
+exit 1
+SH
+chmod +x "$stub_bin/gcloud"
+: >"$gcloud_log"
+got_gcs=$(PATH="$stub_bin:$PATH" GOOGLE_BACKEND_CREDENTIALS="$gcp_cred_file" GOOGLE_APPLICATION_CREDENTIALS=/nonexistent/ambient.json \
+  "$run" remote-state-exists "$gcp_prep" 2>"$out_err" || true)
+expect "remote-state-exists: GOOGLE_BACKEND_CREDENTIALS takes precedence over ambient ADC" "present" "$got_gcs"
+
+az_prep="$tmpdir/az-prepare.json"
+cat >"$az_prep" <<'JSON'
+{
+  "backend": {
+    "config": {"storage_account_name": "qualacct", "container_name": "tfstate", "key": "bastion-qualification/bq-12345.tfstate"},
+    "type": "azurerm"
+  }
+}
+JSON
+cat >"$stub_bin/az" <<'SH'
+#!/usr/bin/env bash
+echo "AZ_SHOULD_NOT_RUN" >&2
+exit 99
+SH
+chmod +x "$stub_bin/az"
+if PATH="$stub_bin:$PATH" ARM_CLIENT_ID=cid ARM_TENANT_ID=tid ARM_OIDC_TOKEN_FILE_PATH="$tmpdir/missing-oidc-token" \
+   "$run" remote-state-exists "$az_prep" >"$out_err" 2>&1; then
+  echo "FAIL: unreadable ARM_OIDC_TOKEN_FILE_PATH must fail instead of falling through to az" >&2
+  fail=1
+elif grep -q 'AZ_SHOULD_NOT_RUN' "$out_err" || ! grep -q 'ARM_OIDC_TOKEN_FILE_PATH' "$out_err"; then
+  echo "FAIL: ARM_OIDC_TOKEN_FILE_PATH was not checked before az CLI: $(cat "$out_err")" >&2
+  fail=1
+else
+  echo "ok: remote-state-exists: honors ARM_OIDC_TOKEN_FILE_PATH before az CLI"
+fi
+if PATH="$stub_bin:$PATH" ARM_CLIENT_ID=cid ARM_TENANT_ID=tid AZURE_FEDERATED_TOKEN_FILE="$tmpdir/missing-fed-token" \
+   "$run" remote-state-exists "$az_prep" >"$out_err" 2>&1; then
+  echo "FAIL: unreadable AZURE_FEDERATED_TOKEN_FILE must fail instead of falling through to az" >&2
+  fail=1
+elif grep -q 'AZ_SHOULD_NOT_RUN' "$out_err" || ! grep -q 'AZURE_FEDERATED_TOKEN_FILE' "$out_err"; then
+  echo "FAIL: AZURE_FEDERATED_TOKEN_FILE was not checked before az CLI: $(cat "$out_err")" >&2
+  fail=1
+else
+  echo "ok: remote-state-exists: honors AZURE_FEDERATED_TOKEN_FILE before az CLI"
 fi
 
 # Also refuse when stack file was modified after prepare.json was written.

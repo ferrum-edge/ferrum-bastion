@@ -107,7 +107,8 @@ locals {
   health_check_ranges = ["35.191.0.0/16", "130.211.0.0/22", "209.85.152.0/22", "209.85.204.0/22"]
   iap_range           = "35.235.240.0/20"
 
-  sa_email = var.existing_service_account_email != null ? var.existing_service_account_email : google_service_account.edge[0].email
+  sa_email          = var.existing_service_account_email != null ? var.existing_service_account_email : google_service_account.edge[0].email
+  fleet_network_tag = "${var.name_prefix}-edge"
 
   # Regional MIG proactive updates need surge >= number of zones (GCP default spreads over 3).
   zone_count = max(3, length(var.distribution_zones))
@@ -187,6 +188,7 @@ resource "google_compute_instance_template" "edge" {
   machine_type = var.machine_type
   region       = var.region
   labels       = local.labels
+  tags         = [local.fleet_network_tag]
 
   can_ip_forward = false
 
@@ -467,14 +469,14 @@ resource "google_compute_forwarding_rule" "udp" {
 resource "google_compute_firewall" "proxy" {
   count = length(local.proxy_tcp_ports) > 0 ? 1 : 0
 
-  project                 = var.project_id
-  name                    = "${var.name_prefix}-edge-proxy"
-  description             = "Clients to the enabled Edge proxy listeners (passthrough NLB keeps client source IPs)."
-  network                 = var.network_self_link
-  direction               = "INGRESS"
-  priority                = var.firewall_priority
-  source_ranges           = var.proxy_ingress_cidrs
-  target_service_accounts = [local.sa_email]
+  project       = var.project_id
+  name          = "${var.name_prefix}-edge-proxy"
+  description   = "Clients to the enabled Edge proxy listeners (passthrough NLB keeps client source IPs)."
+  network       = var.network_self_link
+  direction     = "INGRESS"
+  priority      = var.firewall_priority
+  source_ranges = var.proxy_ingress_cidrs
+  target_tags   = [local.fleet_network_tag]
 
   allow {
     protocol = "tcp"
@@ -495,14 +497,14 @@ resource "google_compute_firewall" "proxy" {
 }
 
 resource "google_compute_firewall" "health_checks" {
-  project                 = var.project_id
-  name                    = "${var.name_prefix}-edge-hc"
-  description             = "Google health checkers to the health-checked proxy port only."
-  network                 = var.network_self_link
-  direction               = "INGRESS"
-  priority                = var.firewall_priority
-  source_ranges           = local.health_check_ranges
-  target_service_accounts = [local.sa_email]
+  project       = var.project_id
+  name          = "${var.name_prefix}-edge-hc"
+  description   = "Google health checkers to the health-checked proxy port only."
+  network       = var.network_self_link
+  direction     = "INGRESS"
+  priority      = var.firewall_priority
+  source_ranges = local.health_check_ranges
+  target_tags   = [local.fleet_network_tag]
 
   allow {
     protocol = "tcp"
@@ -517,14 +519,14 @@ resource "google_compute_firewall" "health_checks" {
 resource "google_compute_firewall" "admin" {
   count = local.admin_exposed ? 1 : 0
 
-  project                 = var.project_id
-  name                    = "${var.name_prefix}-edge-admin"
-  description             = "Operators to the Edge admin API (prefer admin TLS on 9443)."
-  network                 = var.network_self_link
-  direction               = "INGRESS"
-  priority                = var.firewall_priority
-  source_ranges           = var.admin_ingress_cidrs
-  target_service_accounts = [local.sa_email]
+  project       = var.project_id
+  name          = "${var.name_prefix}-edge-admin"
+  description   = "Operators to the Edge admin API (prefer admin TLS on 9443)."
+  network       = var.network_self_link
+  direction     = "INGRESS"
+  priority      = var.firewall_priority
+  source_ranges = var.admin_ingress_cidrs
+  target_tags   = [local.fleet_network_tag]
 
   allow {
     protocol = "tcp"
@@ -539,14 +541,14 @@ resource "google_compute_firewall" "admin" {
 resource "google_compute_firewall" "iap_ssh" {
   count = var.enable_iap_ssh ? 1 : 0
 
-  project                 = var.project_id
-  name                    = "${var.name_prefix}-edge-iap-ssh"
-  description             = "SSH through Identity-Aware Proxy TCP forwarding only."
-  network                 = var.network_self_link
-  direction               = "INGRESS"
-  priority                = var.firewall_priority
-  source_ranges           = [local.iap_range]
-  target_service_accounts = [local.sa_email]
+  project       = var.project_id
+  name          = "${var.name_prefix}-edge-iap-ssh"
+  description   = "SSH through Identity-Aware Proxy TCP forwarding only."
+  network       = var.network_self_link
+  direction     = "INGRESS"
+  priority      = var.firewall_priority
+  source_ranges = [local.iap_range]
+  target_tags   = [local.fleet_network_tag]
 
   allow {
     protocol = "tcp"
@@ -560,14 +562,14 @@ resource "google_compute_firewall" "iap_ssh" {
 
 # Explicit denies beat broad brownfield allows such as default-allow-internal (priority 65534).
 resource "google_compute_firewall" "deny_admin_ssh" {
-  project                 = var.project_id
-  name                    = "${var.name_prefix}-edge-deny-admin-ssh"
-  description             = "Deny the Edge admin ports and SSH unless an allow rule above matches."
-  network                 = var.network_self_link
-  direction               = "INGRESS"
-  priority                = var.firewall_priority + 100
-  source_ranges           = ["0.0.0.0/0"]
-  target_service_accounts = [local.sa_email]
+  project       = var.project_id
+  name          = "${var.name_prefix}-edge-deny-admin-ssh"
+  description   = "Deny the Edge admin ports and SSH unless an allow rule above matches."
+  network       = var.network_self_link
+  direction     = "INGRESS"
+  priority      = var.firewall_priority + 100
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = [local.fleet_network_tag]
 
   deny {
     protocol = "tcp"

@@ -16,7 +16,7 @@ locals {
 }
 
 resource "google_compute_network" "this" {
-  #checkov:skip=CKV2_GCP_18:A VPC created here has only GCP's implied rules (deny all ingress) and no default-allow rules; the fleet module defines its own service-account-scoped firewall rules on this network.
+  #checkov:skip=CKV2_GCP_18:A VPC created here has only GCP's implied rules (deny all ingress) and no default-allow rules; the fleet module defines its own fleet-tag-scoped firewall rules on this network.
   count = local.create_network ? 1 : 0
 
   project                 = var.project_id

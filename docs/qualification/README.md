@@ -96,13 +96,15 @@ request or schedule. The only way to start one is the manually dispatched
 6. `deploy`: `ferrum-bastion deploy` and `verify` against the ready fleet.
 7. `teardown` (always, also after failure, timeout or cancellation):
    first performs a read-only provider check (`aws s3api head-object`, Azure Storage `HEAD` via
-   `ARM_OIDC_TOKEN`/`ARM_OIDC_TOKEN_FILE`/GitHub OIDC or `az storage blob exists`, or GCS JSON API
-   via `GOOGLE_OAUTH_ACCESS_TOKEN`/ADC or `gcloud storage objects describe`) to confirm the remote
-   state object exists before invoking OpenTofu (failing closed as **unverified** if the state
-   object is absent, so a misconfigured backend cannot initialize a fresh empty state and falsely
-   report clean), then runs `ferrum-bastion destroy --env qual --confirm qual --delete-data`, a
-   fresh render, `tofu init` against the same remote state, and a check via `tofu state pull` and
-   `tofu show -json` that the existing remote state holds no managed resource. When provisioning did
+   `ARM_OIDC_TOKEN`/`ARM_OIDC_TOKEN_FILE_PATH`/`AZURE_FEDERATED_TOKEN_FILE`/GitHub OIDC or
+   `az storage blob exists`, or GCS lookup following OpenTofu's `GOOGLE_BACKEND_CREDENTIALS` ->
+   `GOOGLE_OAUTH_ACCESS_TOKEN` -> `GOOGLE_CREDENTIALS` -> ADC -> `gcloud` precedence) to confirm the
+   remote state object exists before invoking OpenTofu (failing closed as **unverified** if the
+   state object is absent, so a misconfigured backend cannot initialize a fresh empty state and
+   falsely report clean), then runs `ferrum-bastion destroy --env qual --confirm qual --delete-data`,
+   a fresh render, and sanitized (`TF_WORKSPACE=default`, clearing `TF_DATA_DIR` and `TF_CLI_ARGS*`)
+   `tofu init`, `tofu state pull`, and `tofu show -json` checks that the existing remote state holds
+   no managed resource. When provisioning did
    not finish cleanly on the same runner (an interrupted/failed apply or a separate `mode: teardown`
    recovery runner), teardown destroys all tracked state and still exits non-zero as **unverified**
    for pre-state resources that a cloud provider may have created before OpenTofu recorded them in

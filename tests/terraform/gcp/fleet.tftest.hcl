@@ -88,6 +88,13 @@ run "defaults_are_closed" {
     error_message = "admin ports and SSH must be explicitly denied below the allow rules"
   }
 
+  # Firewall rules target a fleet-specific network tag (never target_service_accounts) so reusing
+  # an existing service account in a shared VPC cannot affect unrelated VMs.
+  assert {
+    condition     = toset(google_compute_instance_template.edge.tags) == toset(["demo-prod-edge"]) && toset(google_compute_firewall.proxy[0].target_tags) == toset(["demo-prod-edge"]) && length(coalesce(google_compute_firewall.proxy[0].target_service_accounts, [])) == 0 && toset(google_compute_firewall.health_checks.target_tags) == toset(["demo-prod-edge"]) && length(coalesce(google_compute_firewall.health_checks.target_service_accounts, [])) == 0 && toset(google_compute_firewall.deny_admin_ssh.target_tags) == toset(["demo-prod-edge"]) && length(coalesce(google_compute_firewall.deny_admin_ssh.target_service_accounts, [])) == 0
+    error_message = "firewall rules must target the fleet-specific network tag, not target_service_accounts"
+  }
+
   assert {
     condition     = !strcontains(base64decode(one([for f in yamldecode(module.cloud_init.user_data).write_files : f.content if f.path == "/etc/ferrum/ferrum-edge.env"])), "FERRUM_ADMIN_BIND_ADDRESS")
     error_message = "admin must keep its loopback default (FERRUM_ADMIN_BIND_ADDRESS unset)"
