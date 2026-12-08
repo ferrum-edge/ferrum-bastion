@@ -313,6 +313,80 @@ pub fn ansible_completed_hosts(stdout: &str, playbook: &str) -> BTreeSet<String>
         .collect()
 }
 
+/// Extract per-product completion markers (`BASTION_PRODUCT_COMPLETE playbook=<playbook>
+/// product=<group> host=<host>`) emitted by `site.yml` product plays (`ferrum_foundry`,
+/// `ferrum_nexus`), filtered to hosts that also reported a clean `PLAY RECAP` (`ok > 0`,
+/// `failed=0`, `unreachable=0`).
+pub fn ansible_completed_products(
+    stdout: &str,
+    playbook: &str,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let clean = strip_ansi(stdout);
+    let mut recap_ok = BTreeSet::new();
+    let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_recap = false;
+    let needle = format!("BASTION_PRODUCT_COMPLETE playbook={playbook} product=");
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find(&needle) {
+            let rest = &trimmed[idx + needle.len()..];
+            let product: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                .collect();
+            let host = rest.find("host=").map(|hi| {
+                rest[hi + "host=".len()..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                    .collect::<String>()
+            });
+            if !product.is_empty()
+                && let Some(h) = host
+                && !h.is_empty()
+            {
+                marked.entry(product).or_default().insert(h);
+            }
+        }
+        if trimmed.starts_with("PLAY RECAP") {
+            in_recap = true;
+            continue;
+        }
+        if !in_recap || trimmed.is_empty() {
+            continue;
+        }
+        let Some((host, stats)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            continue;
+        }
+        let stat = |k: &str| {
+            stats
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix(k))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        if stat("ok=") > 0 && stat("failed=") == 0 && stat("unreachable=") == 0 {
+            recap_ok.insert(host.to_string());
+        }
+    }
+    marked
+        .into_iter()
+        .map(|(prod, hosts)| {
+            (
+                prod,
+                hosts
+                    .into_iter()
+                    .filter(|h| recap_ok.contains(h))
+                    .collect::<BTreeSet<_>>(),
+            )
+        })
+        .filter(|(_, hosts)| !hosts.is_empty())
+        .collect()
+}
+
 /// Compare machine identities reported by Ansible against previously recorded `vm_host_ids`.
 /// Returns `Some(detail)` describing the first host whose reported identity changed or went
 /// missing, so a clean replacement VM reusing an existing alias fails closed.
@@ -578,6 +652,10 @@ pub struct Executor<'a> {
     /// remapped during this run (so `verify_eso_synced_nexus_key` tolerates a stale invalid
     /// Secret until ESO reconciles the updated mapping within the rollout budget).
     pub remapped_nexus_eso: std::sync::Mutex<BTreeSet<String>>,
+    /// Per external-inventory VM target, the enabled Ferrum product groups (`ferrum_foundry`,
+    /// `ferrum_nexus`) verified during preflight that must remain populated when `site.yml`
+    /// runs and emit `BASTION_PRODUCT_COMPLETE` markers before the target can succeed.
+    pub required_vm_groups: BTreeMap<String, Vec<String>>,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -1242,13 +1320,57 @@ impl<'a> Executor<'a> {
 
     /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
     /// inventory (`ansible-inventory --list`). Set `allow_empty` only during `destroy` when every
-    /// recorded host is explicitly retired.
+    /// recorded host is explicitly retired. When `tc.dir/ansible.cfg` does not exist yet (for
+    /// example during pre-render validation), probes in a temporary scratch directory using the
+    /// candidate embedded `ansible/ansible.cfg` without modifying `.bastion/deployed`.
     pub fn resolve_external_vm_hosts_with_groups(
         &self,
         tc: &TargetCtx,
         allow_empty: bool,
     ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-        let inv_spec = tc.ansible_inventory(self.ctx);
+        if tc.dir.join("ansible.cfg").is_file() {
+            self.resolve_external_vm_hosts_with_groups_in(tc, &tc.dir, allow_empty)
+        } else {
+            self.resolve_external_vm_hosts_with_groups_scratch(tc, allow_empty)
+        }
+    }
+
+    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
+    /// inventory inside a fresh scratch directory carrying the candidate embedded `ansible.cfg`
+    /// so `.bastion/deployed` is never read or modified during preflight.
+    pub fn resolve_external_vm_hosts_with_groups_scratch(
+        &self,
+        tc: &TargetCtx,
+        allow_empty: bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        struct ScratchGuard(PathBuf);
+        impl Drop for ScratchGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = self
+            .ctx
+            .state
+            .runtime_dir()
+            .join(format!("ansible-probe-{}", crate::util::random_hex(4)?));
+        let _guard = ScratchGuard(dir.clone());
+        let cfg = crate::embedded::get("ansible/ansible.cfg")
+            .map(|f| f.contents)
+            .unwrap_or(b"[defaults]\nhost_key_checking = true\n");
+        let _ = runtime_file(&dir, "ansible.cfg", cfg, 0o600)?;
+        self.resolve_external_vm_hosts_with_groups_in(tc, &dir, allow_empty)
+    }
+
+    /// Resolve eligible Ferrum hosts and populated Ferrum groups from an external Ansible
+    /// inventory using `workdir` and `workdir/ansible.cfg`.
+    pub fn resolve_external_vm_hosts_with_groups_in(
+        &self,
+        tc: &TargetCtx,
+        workdir: &Path,
+        allow_empty: bool,
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let inv_spec = tc.ansible_inventory_in(self.ctx, workdir);
         let inv_out = self.probe(&inv_spec)?;
         if inv_out.timed_out || !inv_out.success() {
             return Err(BastionError::failure(
@@ -1595,8 +1717,28 @@ impl<'a> Executor<'a> {
                     .as_ref()
                     .and_then(|v| v.inventory_file.as_ref())
                     .is_some();
+                let required_groups: Vec<String> = self
+                    .required_vm_groups
+                    .get(&tc.target.name)
+                    .cloned()
+                    .unwrap_or_default();
                 let allowed_hosts: BTreeSet<String> = if is_external {
-                    let resolved = self.resolve_external_vm_hosts(tc, false)?;
+                    let (resolved, resolved_groups) =
+                        self.resolve_external_vm_hosts_with_groups(tc, false)?;
+                    for req_g in &required_groups {
+                        if !resolved_groups.contains(req_g) {
+                            return Err(BastionError::failure(
+                                "BST-3075",
+                                format!(
+                                    "external VM target {} no longer defines any host in required Ferrum product group `{req_g}`",
+                                    tc.target.name
+                                ),
+                            )
+                            .with_hint(format!(
+                                "ensure the external Ansible inventory keeps at least one host in `{req_g}` for this rollout"
+                            )));
+                        }
+                    }
                     if let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
@@ -1660,6 +1802,9 @@ impl<'a> Executor<'a> {
                             "bastion_adopt_legacy_target_hosts".into(),
                             json!(legacy_adopt_hosts),
                         );
+                    }
+                    if !required_groups.is_empty() {
+                        m.insert("bastion_required_groups".into(), json!(required_groups));
                     }
                     Value::Object(m)
                 };
@@ -1938,6 +2083,23 @@ impl<'a> Executor<'a> {
                             extra.join(", ")
                         ),
                     ));
+                }
+                if !required_groups.is_empty() {
+                    let completed_products = ansible_completed_products(&o.stdout, "site");
+                    for req_g in &required_groups {
+                        let covered = completed_products
+                            .get(req_g)
+                            .is_some_and(|hosts| hosts.iter().any(|h| completed_names.contains(h)));
+                        if !covered {
+                            return Err(BastionError::failure(
+                                "BST-6015",
+                                format!(
+                                    "playbook site.yml exited 0 without completing required Ferrum product group `{req_g}` on any allowed host of target {} (missing BASTION_PRODUCT_COMPLETE marker)",
+                                    tc.target.name
+                                ),
+                            ));
+                        }
+                    }
                 }
                 // Verify machine identities match any recorded binding and merge converged hosts.
                 let site_exempt: &[String] = if identified_before_site {
@@ -5868,6 +6030,8 @@ impl<'a> Executor<'a> {
             let same_eso_ref = desired_eso_ref.as_ref().is_some_and(|desired| {
                 prev.external_nexus_eso_ref.as_ref().is_some_and(|stored| {
                     stored.matches(desired)
+                        || (cm_eso_ref.as_ref() == Some(desired)
+                            && stored.consistent_with_cluster_ref(desired))
                         || match stored {
                             crate::state::StoredEsoKeyRef::Legacy(raw) => {
                                 matches!(

@@ -309,14 +309,20 @@ impl TargetCtx {
 
     /// `ansible-inventory -i <inv> --list`: resolves eligible Ferrum hosts before mutating them.
     pub fn ansible_inventory(&self, ctx: &Context) -> CommandSpec {
+        self.ansible_inventory_in(ctx, &self.dir)
+    }
+
+    /// `ansible-inventory -i <inv> --list` executed inside `workdir` with `workdir/ansible.cfg`
+    /// (used for pre-render preflight probes so `.bastion/deployed` is never modified on failure).
+    pub fn ansible_inventory_in(&self, ctx: &Context, workdir: &std::path::Path) -> CommandSpec {
         CommandSpec::new(
             "ansible-inventory",
             vec!["-i".to_string(), self.inventory(ctx), "--list".to_string()],
         )
-        .cwd(&self.dir)
+        .cwd(workdir)
         .env(
             "ANSIBLE_CONFIG",
-            self.dir.join("ansible.cfg").display().to_string(),
+            workdir.join("ansible.cfg").display().to_string(),
         )
         .env("ANSIBLE_NOCOLOR", "1")
         .env("ANSIBLE_FORCE_COLOR", "0")

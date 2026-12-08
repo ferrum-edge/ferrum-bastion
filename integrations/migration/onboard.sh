@@ -144,17 +144,26 @@ teardown_env() {
     log "ferrum-bastion destroy: done"
     return 0
   fi
-  local ids
-  ids="$(docker ps -aq --filter "name=^/${container}$" --filter "label=$label_purpose")"
+  local ids cid net_id net_ok
+  ids="$(docker ps -aq \
+    --filter "name=^/${container}$" \
+    --filter "label=$label_purpose" \
+    --filter "label=com.ferrumedge.bastion.stack=$project" \
+    --filter "label=com.ferrumedge.bastion.environment=evaluation" \
+    --filter "label=com.ferrumedge.bastion.ownership=managed")"
   if [ -n "$ids" ]; then
-    [ -n "$wd_abs" ] && docker logs "$container" >"$wd_abs/05-evaluation/edge.log" 2>&1 || true
-    docker rm -f "$container" >/dev/null && log "removed container $container"
+    while IFS= read -r cid; do
+      [ -n "$cid" ] || continue
+      [ -n "$wd_abs" ] && docker logs "$cid" >"$wd_abs/05-evaluation/edge.log" 2>&1 || true
+      docker rm -f "$cid" >/dev/null && log "removed container $container ($cid)"
+    done <<<"$ids"
   else
-    log "no container $container labelled $label_purpose"
+    log "no owned container $container labelled $label_purpose for stack $project"
   fi
-  if docker network inspect "${project}-net" >/dev/null 2>&1; then
-    if [ "$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}' "${project}-net")" = "migration-evaluation" ]; then
-      docker network rm "${project}-net" >/dev/null && log "removed network ${project}-net"
+  if net_id="$(docker network inspect -f '{{.Id}}' "${project}-net" 2>/dev/null)" && [ -n "$net_id" ]; then
+    net_ok="$(docker network inspect -f '{{index .Labels "com.ferrumedge.bastion.purpose"}}|{{index .Labels "com.ferrumedge.bastion.stack"}}|{{index .Labels "com.ferrumedge.bastion.environment"}}|{{index .Labels "com.ferrumedge.bastion.ownership"}}' "$net_id" 2>/dev/null || true)"
+    if [ "$net_ok" = "migration-evaluation|${project}|evaluation|managed" ]; then
+      docker network rm "$net_id" >/dev/null && log "removed network ${project}-net ($net_id)"
     fi
   fi
 }
@@ -462,7 +471,6 @@ else
   else
     docker network inspect "$eval_network" >/dev/null 2>&1 || die "$EXIT_DEPLOY" "--eval-network $eval_network does not exist"
   fi
-  docker rm -f "$container" >/dev/null 2>&1 || true
   port_args=()
   [ "$http_enabled" = true ] && port_args+=(-p "127.0.0.1:$http_host_port:$http_port")
   [ "$https_enabled" = true ] && port_args+=(-p "127.0.0.1:$https_host_port:$https_port")
@@ -481,7 +489,7 @@ else
     "$edge_image" run --settings /cfg/ferrum.conf --spec /cfg/resources.yaml >"$ev/container.id" 2>"$ev/docker-run.stderr"
   run_rc=$?
   set -e
-  [ "$run_rc" = 0 ] || { cat "$ev/docker-run.stderr" >&2; die "$EXIT_DEPLOY" "docker run failed (port in use? see $ev/docker-run.stderr)"; }
+  [ "$run_rc" = 0 ] || { cat "$ev/docker-run.stderr" >&2; die "$EXIT_DEPLOY" "docker run failed (port or container name $container in use? see $ev/docker-run.stderr)"; }
   ready_cmd=(docker exec "$container" /app/ferrum-edge health)
 fi
 

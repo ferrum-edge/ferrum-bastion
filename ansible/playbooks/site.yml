@@ -22,6 +22,19 @@
           succeeded.
         quiet: true
 
+    - name: Assert every required Ferrum product group has an allowed host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get(item, [])
+             | intersect(bastion_allowed_hosts | default(groups.get(item, [])))
+             | length) > 0
+        fail_msg: >-
+          Required Ferrum product group '{{ item }}' has no allowed hosts in the inventory;
+          refusing to mutate hosts or treat a skipped product as succeeded.
+        quiet: true
+      loop: "{{ bastion_required_groups | default([]) }}"
+
 - name: Prepare Ferrum hosts
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
   any_errors_fatal: true
@@ -89,11 +102,21 @@
   hosts: ferrum_foundry
   roles:
     - role: ferrum_foundry
+  post_tasks:
+    - name: Emit completion marker for Foundry host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PRODUCT_COMPLETE playbook=site product=ferrum_foundry host={{ inventory_hostname }}
 
 - name: Deploy Ferrum Nexus
   hosts: ferrum_nexus
   roles:
     - role: ferrum_nexus
+  post_tasks:
+    - name: Emit completion marker for Nexus host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PRODUCT_COMPLETE playbook=site product=ferrum_nexus host={{ inventory_hostname }}
 
 - name: Record completed Ferrum deploy hosts
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus

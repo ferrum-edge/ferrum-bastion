@@ -66,7 +66,7 @@ shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut
 
 cleanup() {
   for n in it-a it-b it-g it-h it-j; do "$onboard" --teardown --name "$n" --workdir "$work/$n" >/dev/null 2>&1 || true; done
-  docker rm -f bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
+  docker rm -f it-k-mig-eval-edge bastion-mig-it-app1 bastion-mig-it-app2 bastion-mig-it-uploads bastion-mig-it-kong8080 \
     bastion-mig-it-kong9000 >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
@@ -265,6 +265,20 @@ if [ -n "${BASTION_BIN:-}" ]; then
 else
   note "SKIP J: BASTION_BIN not set (Kong example through --deploy-via bastion)"
 fi
+
+# --- case K ------------------------------------------------------------------------------------------
+# Foreign container sharing the evaluation container name must never be removed by onboard.sh.
+foreign_cid="$(docker run -d --name it-k-mig-eval-edge --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --user 65532:65532 "$STUB_IMAGE" python -I -c 'import time; time.sleep(300)')"
+rc="$(run_case it-k "$work/case-k.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
+  --acceptance curl --eval-network "$NET" --http-port 18185 --https-port 18548)"
+check K 6 "$rc" "occupied foreign container name refuses deploy (exit 6) without removing it"
+expect_true K "foreign container still exists with the same ID after failed onboard" \
+  test "$(docker inspect -f '{{.Id}}' it-k-mig-eval-edge 2>/dev/null || true)" = "$foreign_cid"
+"$onboard" --teardown --name it-k --workdir "$work/it-k" >/dev/null 2>&1 || true
+expect_true K "foreign container still exists after --teardown" \
+  test "$(docker inspect -f '{{.Id}}' it-k-mig-eval-edge 2>/dev/null || true)" = "$foreign_cid"
+docker rm -f "$foreign_cid" >/dev/null 2>&1 || true
 
 note "failures: $failures"
 [ "$failures" -eq 0 ]

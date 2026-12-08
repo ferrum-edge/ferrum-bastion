@@ -1071,7 +1071,7 @@ fn cmd_deploy(
         &p.loaded.dir,
         &p.state.secrets_dir(&stack, &env),
     );
-    let exec = Executor {
+    let mut exec = Executor {
         ctx: &ctx,
         runner: s.runner,
         resolver: &resolver,
@@ -1081,11 +1081,13 @@ fn cmd_deploy(
         allow_load_test: flags.allow_load_test,
         accept_vm_host_ids: flags.accept_vm_host_id.iter().cloned().collect(),
         remapped_nexus_eso: std::sync::Mutex::new(run.remapped_nexus_eso_targets.clone()),
+        required_vm_groups: BTreeMap::new(),
         log: s.log,
     };
     let clusters = check_deploy_cluster(s, &p, &exec, &tcs, mode)?;
     validate_retire_vm_hosts(&exec, &tcs, &flags.retire_vm_host, false)?;
     validate_accept_vm_host_ids(&selected_targets, &flags.accept_vm_host_id)?;
+    exec.required_vm_groups = validate_external_vm_product_groups(&exec, &tcs, &p.eff, mode)?;
     let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
     let infra_prep: Vec<Step> = all
         .iter()
@@ -1179,7 +1181,6 @@ fn cmd_deploy(
     for d in &rdiags {
         (s.log)(&d.to_string());
     }
-    validate_external_vm_product_groups(&exec, &tcs, &p.eff, mode)?;
     // Before the first step: what this run may create is recorded, whatever happens next.
     record_attempts(
         &exec,
@@ -1602,19 +1603,22 @@ fn merged_vm_verified_host_ids(
     ids
 }
 
-/// Verify before any mutation that when Foundry or Nexus is enabled and the environment relies on
-/// external Ansible inventory target(s) (`vm.inventoryFile`) to deploy it (no Compose, Kubernetes
-/// control-plane, or inline VM target satisfies the group, and no unselected external VM target
-/// remains outside `tcs`), at least one resolved external inventory contains a host in
-/// `ferrum_foundry` / `ferrum_nexus` (`BST-3075`).
+/// Verify before `render_deployed` or any mutation that when Foundry or Nexus is enabled and the
+/// environment relies on external Ansible inventory target(s) (`vm.inventoryFile`) to deploy it
+/// (no Compose, Kubernetes control-plane, or inline VM target satisfies the group, and no
+/// unselected external VM target remains outside `tcs`), at least one resolved external inventory
+/// contains a host in `ferrum_foundry` / `ferrum_nexus` (`BST-3075`). Probes in a scratch
+/// directory with the candidate embedded `ansible.cfg` so `.bastion/deployed` is never modified on
+/// failure, and returns per-target required product groups so execution re-verifies them and
+/// requires `BASTION_PRODUCT_COMPLETE` evidence from `site.yml`.
 fn validate_external_vm_product_groups(
     ex: &Executor,
     tcs: &[TargetCtx],
     eff: &crate::model::Effective,
     mode: Mode,
-) -> Result<()> {
+) -> Result<BTreeMap<String, Vec<String>>> {
     if mode == Mode::Provision {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let selected_names: std::collections::BTreeSet<&str> =
         tcs.iter().map(|tc| tc.target.name.as_str()).collect();
@@ -1633,7 +1637,7 @@ fn validate_external_vm_product_groups(
         .iter()
         .any(|t| is_external_cp_vm(t) && !selected_names.contains(t.name.as_str()));
     if has_unselected_external_vm {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let mut needed: Vec<(&str, &str)> = Vec::new();
     for (product, vm_group, enabled) in [
@@ -1669,17 +1673,19 @@ fn validate_external_vm_product_groups(
         }
     }
     if needed.is_empty() {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let mut resolved_groups = std::collections::BTreeSet::new();
+    let mut per_target_groups: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
     for tc in tcs {
         if is_external_cp_vm(&tc.target) {
-            let (_, groups) = ex.resolve_external_vm_hosts_with_groups(tc, false)?;
-            resolved_groups.extend(groups);
+            let (_, groups) = ex.resolve_external_vm_hosts_with_groups_scratch(tc, false)?;
+            resolved_groups.extend(groups.iter().cloned());
+            per_target_groups.push((tc.target.name.clone(), groups));
         }
     }
-    for (product, vm_group) in needed {
-        if !resolved_groups.contains(vm_group) {
+    for (product, vm_group) in &needed {
+        if !resolved_groups.contains(*vm_group) {
             return Err(BastionError::failure(
                 "BST-3075",
                 format!(
@@ -1692,7 +1698,23 @@ fn validate_external_vm_product_groups(
             )));
         }
     }
-    Ok(())
+    let mut required_by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (target_name, groups) in per_target_groups {
+        let mut req: Vec<String> = needed
+            .iter()
+            .filter_map(|(_, vm_group)| {
+                groups
+                    .contains(*vm_group)
+                    .then_some((*vm_group).to_string())
+            })
+            .collect();
+        req.sort();
+        req.dedup();
+        if !req.is_empty() {
+            required_by_target.insert(target_name, req);
+        }
+    }
+    Ok(required_by_target)
 }
 
 /// Full validation for `--retire-vm-host` under lock: enforces inline checks and also refuses
@@ -2571,6 +2593,7 @@ fn executor<'a>(
         allow_load_test,
         accept_vm_host_ids: std::collections::BTreeSet::new(),
         remapped_nexus_eso: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        required_vm_groups: BTreeMap::new(),
         log: s.log,
     }
 }
@@ -6272,6 +6295,42 @@ fn destroy_kubernetes_locked(
                     return false;
                 }
             }
+        }
+    }
+    // Once teardown has verified a slash-bearing legacy local ESO reference against structured
+    // cluster provenance (or live ExternalSecret) and verified the live key, normalize the local
+    // DeploymentRecord to the structured reference under the Lease BEFORE deleting the
+    // ExternalSecret, so a subsequent unchanged redeploy does not fail closed with BST-6113.
+    let verified_structured_ref = cm_eso_meta
+        .eso_ref
+        .as_ref()
+        .or(verified_legacy_live_ref.as_ref());
+    if local_eso_ref.is_none()
+        && local_stored_eso_ref.is_some()
+        && let Some(structured_ref) = verified_structured_ref
+    {
+        if !renew_lease(a, tc) {
+            return false;
+        }
+        let norm_res = (|| -> Result<()> {
+            if let Some(mut rec) =
+                state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name)?
+                && let Some(k) = rec.kubernetes.as_mut()
+            {
+                k.external_nexus_eso_ref =
+                    Some(state::StoredEsoKeyRef::Structured(structured_ref.clone()));
+                rec.save(ex.ctx.state)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = norm_res {
+            a.act(
+                name,
+                "normalize verified legacy ESO reference in DeploymentRecord: nothing was removed"
+                    .into(),
+                Err(e),
+            );
+            return false;
         }
     }
     // If local state already recorded an ESO Nexus fingerprint/ref while the cluster binding

@@ -63,64 +63,13 @@ parse_duration_secs() {
   printf '%s\n' "$total"
 }
 HELM_TIMEOUT_SECS=$(parse_duration_secs "$HELM_TIMEOUT")
+KUBECTL_TIMEOUT_SECS=$(parse_duration_secs "$KUBECTL_TIMEOUT")
 LEASE_DURATION_SECONDS=$(( HELM_TIMEOUT_SECS * (RELEASE_COUNT + 2) ))
 [ "$LEASE_DURATION_SECONDS" -ge 600 ] || LEASE_DURATION_SECONDS=600
-acquire_lease() {
-  local now err got labels holder renew
-  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
-  if err=$(kubectl create -f - 2>&1 >/dev/null <<BASTION_LEASE_EOF
-{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
-BASTION_LEASE_EOF
-  ); then
-    LEASE_HELD=1
-    return 0
-  fi
-  if grep -qv 'AlreadyExists' <<<"$err"; then
-    refuse "$err"
-  fi
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}")
-  IFS='|' read -r _ labels holder renew <<<"$got"
-  if [ "$labels" != "$OWNER" ]; then
-    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/staging (BST-5308): nothing was changed"
-  fi
-  refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish, or run ferrum-bastion deploy --force-unlock if it crashed"
-}
-renew_lease() {
-  local now got rv labels holder acq err
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.acquireTime}")
-  [ -n "$got" ] || refuse "Lease $NAMESPACE/$LEASE_NAME lost (it no longer exists; BST-5002): stopping before the next change"
-  IFS='|' read -r rv labels holder acq <<<"$got"
-  if [ "$labels" != "$OWNER" ]; then
-    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/staging (BST-5308): stopping before the next change"
-  fi
-  if [ "$holder" != "$LEASE_HOLDER" ]; then
-    refuse "Lease $NAMESPACE/$LEASE_NAME lost (now held by '${holder:-unknown}'; BST-5002): stopping before the next change"
-  fi
-  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
-  if ! err=$(kubectl replace -f - 2>&1 >/dev/null <<BASTION_RENEW_EOF
-{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"${acq:-$now}","renewTime":"$now"}}
-BASTION_RENEW_EOF
-  ); then
-    refuse "Lease $NAMESPACE/$LEASE_NAME lost during renewal (BST-5002): $err"
-  fi
-}
-release_lease() {
-  if [ -n "${ACTIVE_CHILD_PID:-}" ]; then
-    kill_child_tree "$ACTIVE_CHILD_PID"
-    ACTIVE_CHILD_PID=''
-  fi
-  [ "$LEASE_HELD" = "1" ] || return 0
-  LEASE_HELD=0
-  local got rv holder path
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
-  [ -n "$got" ] || return 0
-  IFS='|' read -r rv holder <<<"$got"
-  [ "$holder" = "$LEASE_HOLDER" ] || return 0
-  path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
-  kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
-{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
-BASTION_REL_EOF
-}
+LEASE_CALL_TIMEOUT=$((KUBECTL_TIMEOUT_SECS + 2))
+[ "$LEASE_CALL_TIMEOUT" -le 60 ] || LEASE_CALL_TIMEOUT=60
+[ "$LEASE_CALL_TIMEOUT" -ge 2 ] || LEASE_CALL_TIMEOUT=2
+LEASE_TMP_FILE=''
 SLEEP_STEP=1
 if sleep 0.1 2>/dev/null; then
   SLEEP_STEP=0.1
@@ -159,8 +108,8 @@ run_under_lease() {
   local attempt_start now remaining renew_budget pid rc=0 last_renew
   attempt_start=$(date +%s)
   renew_budget=$((LEASE_DURATION_SECONDS / 4))
-  [ "$renew_budget" -le 60 ] || renew_budget=60
-  [ "$renew_budget" -ge 15 ] || renew_budget=15
+  [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
+  [ "$renew_budget" -ge 2 ] || renew_budget=2
   if ! run_with_timeout "$renew_budget" renew_lease; then
     refuse "Lease $NAMESPACE/$LEASE_NAME renewal failed or timed out before mutation (BST-5002)"
   fi
@@ -182,7 +131,7 @@ run_under_lease() {
     if [ $((now - last_renew)) -ge 60 ]; then
       attempt_start=$now
       renew_budget=$((remaining - 30))
-      [ "$renew_budget" -le 60 ] || renew_budget=60
+      [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
       if [ "$renew_budget" -le 0 ] || ! run_with_timeout "$renew_budget" renew_lease; then
         kill_child_tree "$pid"
         ACTIVE_CHILD_PID=''
@@ -196,6 +145,103 @@ run_under_lease() {
   wait "$pid" || rc=$?
   ACTIVE_CHILD_PID=''
   return "$rc"
+}
+_create_lease_api() {
+  local now=$1 err_file=$2
+  kubectl create -f - >/dev/null 2>"$err_file" <<BASTION_LEASE_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
+BASTION_LEASE_EOF
+}
+_inspect_lease_api() {
+  local out_file=$1
+  kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}" >"$out_file"
+}
+acquire_lease() {
+  local now err got labels holder renew rc=0
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  LEASE_TMP_FILE=$(mktemp)
+  run_with_timeout "$LEASE_CALL_TIMEOUT" _create_lease_api "$now" "$LEASE_TMP_FILE" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    LEASE_HELD=1
+    return 0
+  fi
+  if [ "$rc" -eq 124 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "timed out acquiring Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
+  fi
+  err=$(cat "$LEASE_TMP_FILE")
+  rm -f "$LEASE_TMP_FILE"
+  LEASE_TMP_FILE=''
+  if grep -qv 'AlreadyExists' <<<"$err"; then
+    refuse "$err"
+  fi
+  LEASE_TMP_FILE=$(mktemp)
+  rc=0
+  run_with_timeout "$LEASE_CALL_TIMEOUT" _inspect_lease_api "$LEASE_TMP_FILE" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "timed out inspecting existing Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "could not inspect existing Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+  fi
+  got=$(cat "$LEASE_TMP_FILE")
+  rm -f "$LEASE_TMP_FILE"
+  LEASE_TMP_FILE=''
+  IFS='|' read -r _ labels holder renew <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/staging (BST-5308): nothing was changed"
+  fi
+  refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish, or run ferrum-bastion deploy --force-unlock if it crashed"
+}
+renew_lease() {
+  local now got rv labels holder acq err
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.acquireTime}")
+  [ -n "$got" ] || refuse "Lease $NAMESPACE/$LEASE_NAME lost (it no longer exists; BST-5002): stopping before the next change"
+  IFS='|' read -r rv labels holder acq <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for shop/staging (BST-5308): stopping before the next change"
+  fi
+  if [ "$holder" != "$LEASE_HOLDER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost (now held by '${holder:-unknown}'; BST-5002): stopping before the next change"
+  fi
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  if ! err=$(kubectl replace -f - 2>&1 >/dev/null <<BASTION_RENEW_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"${acq:-$now}","renewTime":"$now"}}
+BASTION_RENEW_EOF
+  ); then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost during renewal (BST-5002): $err"
+  fi
+}
+_release_lease_api() {
+  local got rv holder path
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
+  [ -n "$got" ] || return 0
+  IFS='|' read -r rv holder <<<"$got"
+  [ "$holder" = "$LEASE_HOLDER" ] || return 0
+  path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
+  kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
+{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
+BASTION_REL_EOF
+}
+release_lease() {
+  if [ -n "${ACTIVE_CHILD_PID:-}" ]; then
+    kill_child_tree "$ACTIVE_CHILD_PID"
+    ACTIVE_CHILD_PID=''
+  fi
+  if [ -n "${LEASE_TMP_FILE:-}" ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+  fi
+  [ "$LEASE_HELD" = "1" ] || return 0
+  LEASE_HELD=0
+  run_with_timeout "$LEASE_CALL_TIMEOUT" _release_lease_api || true
 }
 TARGET_BINDING_FILE=''
 cleanup() {
@@ -317,6 +363,22 @@ reconcile_namespace() {
   patch=$(printf '{"metadata":{"resourceVersion":"%s","labels":%s}}' "$rv" '{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop","pod-security.kubernetes.io/audit":"restricted","pod-security.kubernetes.io/enforce":"restricted","pod-security.kubernetes.io/enforce-version":"latest","pod-security.kubernetes.io/warn":"restricted"}')
   run_under_lease kubectl patch namespace "$NAMESPACE" --type=merge -p "$patch" >/dev/null
 }
+NEXUS_STORAGE=managed-postgres
+nexus_storage_rank() {
+  case "$1" in
+    referenced) echo 4 ;;
+    unknown-legacy) echo 3 ;;
+    managed-postgres) echo 2 ;;
+    sqlite) echo 1 ;;
+    *) echo 0 ;;
+  esac
+}
+merge_nexus_storage() {
+  local a=$1 b=$2 ra rb
+  ra=$(nexus_storage_rank "$a")
+  rb=$(nexus_storage_rank "$b")
+  if [ "$ra" -ge "$rb" ]; then printf '%s' "$a"; else printf '%s' "$b"; fi
+}
 sha256_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum | awk '{print $1}'
@@ -332,9 +394,17 @@ check_nexus_key_chars() {
   elif command -v perl >/dev/null 2>&1; then
     perl -MEncode -e 'local $/; my $b = <STDIN>; my $s = eval { Encode::decode("UTF-8", $b, Encode::FB_CROAK) }; exit(defined($s) && length($s) >= 32 ? 0 : 1)' 2>/dev/null
   elif command -v iconv >/dev/null 2>&1; then
-    local raw n
-    raw=$(iconv -f UTF-8 -t UTF-8 2>/dev/null) || return 1
-    n=$(printf '%s' "$raw" | LC_ALL=C.UTF-8 wc -m 2>/dev/null || printf '%s' "$raw" | LC_ALL=UTF-8 wc -m 2>/dev/null || echo 0)
+    local utf8_loc='' n
+    if LC_ALL=C.UTF-8 locale charmap 2>/dev/null | grep -qiE '^utf-?8$'; then
+      utf8_loc=C.UTF-8
+    elif LC_ALL=UTF-8 locale charmap 2>/dev/null | grep -qiE '^utf-?8$'; then
+      utf8_loc=UTF-8
+    elif LC_ALL=en_US.UTF-8 locale charmap 2>/dev/null | grep -qiE '^utf-?8$'; then
+      utf8_loc=en_US.UTF-8
+    else
+      refuse "a UTF-8 locale (or python3/perl) is required to verify NEXUS_SECRET_KEY UTF-8 character length (BST-6112)"
+    fi
+    n=$(iconv -f UTF-8 -t UTF-8 2>/dev/null | LC_ALL="$utf8_loc" wc -m 2>/dev/null) || return 1
     n=${n//[[:space:]]/}
     [ "${n:-0}" -ge 32 ]
   else
@@ -343,19 +413,20 @@ check_nexus_key_chars() {
 }
 NEXUS_SECRET_NAME=ferrum-nexus-credentials
 # Always verify the effective Nexus Secret holds a valid UTF-8 secret-key of at least 32
-# characters (BST-6112) before mutating any release, and match any owned generated-key marker
-# (ConfigMap/ferrum-nexus-key-marker) or retained nexusEsoFingerprint (BST-6113).
+# characters (BST-6112) before mutating any release, match any owned generated-key marker
+# (ConfigMap/ferrum-nexus-key-marker) or retained nexusEsoFingerprint (BST-6113), and promote
+# durable storage provenance under the Lease before any Helm upgrade.
 verify_nexus_key_against_binding() {
-  local b64 actual_fp cm_fp marker_meta marker_labels marker_fp=''
+  local b64 actual_fp cm_meta cm_rv='' cm_fp='' cm_st='' eff_cm_st merged_cm_st marker_meta marker_rv='' marker_labels='' marker_fp='' marker_st='' eff_marker_st merged_marker_st patch
   b64=$(kubectl -n "$NAMESPACE" get secret "$NEXUS_SECRET_NAME" --ignore-not-found -o 'jsonpath={.data.secret-key}')
   [ -n "$b64" ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key (BST-6112): create the Secrets listed in README.md before running deploy.sh"
   if ! printf '%s' "$b64" | base64 -d | check_nexus_key_chars; then
     refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key must be valid UTF-8 of at least 32 characters (BST-6112)"
   fi
   actual_fp="sha256:$(printf '%s' "$b64" | base64 -d | sha256_stdin)"
-  marker_meta=$(kubectl -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS|{.data.fingerprint}")
+  marker_meta=$(kubectl -n "$NAMESPACE" get configmap ferrum-nexus-key-marker --ignore-not-found -o "jsonpath={.metadata.name}|{.metadata.resourceVersion}|$LABELS|{.data.fingerprint}|{.data.storage}")
   if [ -n "$marker_meta" ]; then
-    IFS='|' read -r _ marker_labels marker_fp <<<"$marker_meta"
+    IFS='|' read -r _ marker_rv marker_labels marker_fp marker_st <<<"$marker_meta"
     if [ "$marker_labels" != "$OWNER" ]; then
       refuse "ConfigMap $NAMESPACE/ferrum-nexus-key-marker exists and was not created by Bastion for this stack environment (BST-5304)"
     fi
@@ -364,13 +435,38 @@ verify_nexus_key_against_binding() {
       refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match fingerprint recorded on ConfigMap $NAMESPACE/ferrum-nexus-key-marker (BST-6113)"
     fi
   fi
-  cm_fp=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')
-  if [ -n "$cm_fp" ]; then
-    if [ -n "$marker_fp" ] && [ "$cm_fp" != "$marker_fp" ]; then
-      refuse "ConfigMap $NAMESPACE/$TARGET_BINDING_CM and ConfigMap $NAMESPACE/ferrum-nexus-key-marker record conflicting Nexus key fingerprints (BST-6113)"
+  cm_meta=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.data.nexusEsoFingerprint}|{.data.nexusStorage}')
+  if [ -n "$cm_meta" ]; then
+    IFS='|' read -r cm_rv cm_fp cm_st <<<"$cm_meta"
+    if [ -n "$cm_fp" ]; then
+      if [ -n "$marker_fp" ] && [ "$cm_fp" != "$marker_fp" ]; then
+        refuse "ConfigMap $NAMESPACE/$TARGET_BINDING_CM and ConfigMap $NAMESPACE/ferrum-nexus-key-marker record conflicting Nexus key fingerprints (BST-6113)"
+      fi
+      if [ "$actual_fp" != "$cm_fp" ]; then
+        refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)"
+      fi
     fi
-    if [ "$actual_fp" != "$cm_fp" ]; then
-      refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)"
+  fi
+  if [ -n "$marker_meta" ]; then
+    eff_marker_st=$marker_st
+    if [ -z "$eff_marker_st" ]; then
+      eff_marker_st="unknown-legacy"
+    fi
+    merged_marker_st=$(merge_nexus_storage "$eff_marker_st" "$NEXUS_STORAGE")
+    if [ "$merged_marker_st" != "$marker_st" ]; then
+      patch=$(printf '{"metadata":{"resourceVersion":"%s"},"data":{"storage":"%s"}}' "$marker_rv" "$merged_marker_st")
+      run_under_lease kubectl -n "$NAMESPACE" patch configmap ferrum-nexus-key-marker --type=merge -p "$patch" >/dev/null
+    fi
+  fi
+  if [ -n "$cm_fp" ]; then
+    eff_cm_st=$cm_st
+    if [ -z "$eff_cm_st" ]; then
+      eff_cm_st="unknown-legacy"
+    fi
+    merged_cm_st=$(merge_nexus_storage "$eff_cm_st" "$NEXUS_STORAGE")
+    if [ "$merged_cm_st" != "$cm_st" ]; then
+      patch=$(printf '{"metadata":{"resourceVersion":"%s"},"data":{"nexusStorage":"%s"}}' "$cm_rv" "$merged_cm_st")
+      run_under_lease kubectl -n "$NAMESPACE" patch configmap "$TARGET_BINDING_CM" --type=merge -p "$patch" >/dev/null
     fi
   fi
 }
@@ -399,5 +495,6 @@ check_release ferrum-edge '^(ferrum-edge)$'
 run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
 check_release ferrum-foundry '^(ferrum-foundry)$'
 run_under_lease helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+verify_nexus_key_against_binding
 check_release ferrum-nexus '^(ferrum-nexus)$'
 run_under_lease helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"

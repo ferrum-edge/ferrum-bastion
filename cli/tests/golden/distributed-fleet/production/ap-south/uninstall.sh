@@ -59,64 +59,13 @@ parse_duration_secs() {
   printf '%s\n' "$total"
 }
 HELM_TIMEOUT_SECS=$(parse_duration_secs "$HELM_TIMEOUT")
+KUBECTL_TIMEOUT_SECS=$(parse_duration_secs "$KUBECTL_TIMEOUT")
 LEASE_DURATION_SECONDS=$(( HELM_TIMEOUT_SECS * (RELEASE_COUNT + 2) ))
 [ "$LEASE_DURATION_SECONDS" -ge 600 ] || LEASE_DURATION_SECONDS=600
-acquire_lease() {
-  local now err got labels holder renew
-  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
-  if err=$(kubectl create -f - 2>&1 >/dev/null <<BASTION_LEASE_EOF
-{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
-BASTION_LEASE_EOF
-  ); then
-    LEASE_HELD=1
-    return 0
-  fi
-  if grep -qv 'AlreadyExists' <<<"$err"; then
-    refuse "$err"
-  fi
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}")
-  IFS='|' read -r _ labels holder renew <<<"$got"
-  if [ "$labels" != "$OWNER" ]; then
-    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for global-edge/production (BST-5308): nothing was removed"
-  fi
-  refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish"
-}
-renew_lease() {
-  local now got rv labels holder acq err
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.acquireTime}")
-  [ -n "$got" ] || refuse "Lease $NAMESPACE/$LEASE_NAME lost (it no longer exists; BST-5002): stopping before the next removal"
-  IFS='|' read -r rv labels holder acq <<<"$got"
-  if [ "$labels" != "$OWNER" ]; then
-    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for global-edge/production (BST-5308): stopping before the next removal"
-  fi
-  if [ "$holder" != "$LEASE_HOLDER" ]; then
-    refuse "Lease $NAMESPACE/$LEASE_NAME lost (now held by '${holder:-unknown}'; BST-5002): stopping before the next removal"
-  fi
-  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
-  if ! err=$(kubectl replace -f - 2>&1 >/dev/null <<BASTION_RENEW_EOF
-{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"${acq:-$now}","renewTime":"$now"}}
-BASTION_RENEW_EOF
-  ); then
-    refuse "Lease $NAMESPACE/$LEASE_NAME lost during renewal (BST-5002): $err"
-  fi
-}
-release_lease() {
-  if [ -n "${ACTIVE_CHILD_PID:-}" ]; then
-    kill_child_tree "$ACTIVE_CHILD_PID"
-    ACTIVE_CHILD_PID=''
-  fi
-  [ "$LEASE_HELD" = "1" ] || return 0
-  LEASE_HELD=0
-  local got rv holder path
-  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
-  [ -n "$got" ] || return 0
-  IFS='|' read -r rv holder <<<"$got"
-  [ "$holder" = "$LEASE_HOLDER" ] || return 0
-  path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
-  kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
-{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
-BASTION_REL_EOF
-}
+LEASE_CALL_TIMEOUT=$((KUBECTL_TIMEOUT_SECS + 2))
+[ "$LEASE_CALL_TIMEOUT" -le 60 ] || LEASE_CALL_TIMEOUT=60
+[ "$LEASE_CALL_TIMEOUT" -ge 2 ] || LEASE_CALL_TIMEOUT=2
+LEASE_TMP_FILE=''
 SLEEP_STEP=1
 if sleep 0.1 2>/dev/null; then
   SLEEP_STEP=0.1
@@ -155,8 +104,8 @@ run_under_lease() {
   local attempt_start now remaining renew_budget pid rc=0 last_renew
   attempt_start=$(date +%s)
   renew_budget=$((LEASE_DURATION_SECONDS / 4))
-  [ "$renew_budget" -le 60 ] || renew_budget=60
-  [ "$renew_budget" -ge 15 ] || renew_budget=15
+  [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
+  [ "$renew_budget" -ge 2 ] || renew_budget=2
   if ! run_with_timeout "$renew_budget" renew_lease; then
     refuse "Lease $NAMESPACE/$LEASE_NAME renewal failed or timed out before mutation (BST-5002)"
   fi
@@ -178,7 +127,7 @@ run_under_lease() {
     if [ $((now - last_renew)) -ge 60 ]; then
       attempt_start=$now
       renew_budget=$((remaining - 30))
-      [ "$renew_budget" -le 60 ] || renew_budget=60
+      [ "$renew_budget" -le "$LEASE_CALL_TIMEOUT" ] || renew_budget=$LEASE_CALL_TIMEOUT
       if [ "$renew_budget" -le 0 ] || ! run_with_timeout "$renew_budget" renew_lease; then
         kill_child_tree "$pid"
         ACTIVE_CHILD_PID=''
@@ -192,6 +141,103 @@ run_under_lease() {
   wait "$pid" || rc=$?
   ACTIVE_CHILD_PID=''
   return "$rc"
+}
+_create_lease_api() {
+  local now=$1 err_file=$2
+  kubectl create -f - >/dev/null 2>"$err_file" <<BASTION_LEASE_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"$now","renewTime":"$now"}}
+BASTION_LEASE_EOF
+}
+_inspect_lease_api() {
+  local out_file=$1
+  kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.renewTime}" >"$out_file"
+}
+acquire_lease() {
+  local now err got labels holder renew rc=0
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  LEASE_TMP_FILE=$(mktemp)
+  run_with_timeout "$LEASE_CALL_TIMEOUT" _create_lease_api "$now" "$LEASE_TMP_FILE" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    LEASE_HELD=1
+    return 0
+  fi
+  if [ "$rc" -eq 124 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "timed out acquiring Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
+  fi
+  err=$(cat "$LEASE_TMP_FILE")
+  rm -f "$LEASE_TMP_FILE"
+  LEASE_TMP_FILE=''
+  if grep -qv 'AlreadyExists' <<<"$err"; then
+    refuse "$err"
+  fi
+  LEASE_TMP_FILE=$(mktemp)
+  rc=0
+  run_with_timeout "$LEASE_CALL_TIMEOUT" _inspect_lease_api "$LEASE_TMP_FILE" || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "timed out inspecting existing Lease $NAMESPACE/$LEASE_NAME after ${LEASE_CALL_TIMEOUT}s (BST-5002)"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+    refuse "could not inspect existing Lease $NAMESPACE/$LEASE_NAME (BST-5002)"
+  fi
+  got=$(cat "$LEASE_TMP_FILE")
+  rm -f "$LEASE_TMP_FILE"
+  LEASE_TMP_FILE=''
+  IFS='|' read -r _ labels holder renew <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for global-edge/production (BST-5308): nothing was removed"
+  fi
+  refuse "Lease $NAMESPACE/$LEASE_NAME is held by '${holder:-unknown}' (renewTime=${renew:-unknown}; BST-5002): wait for that run to finish"
+}
+renew_lease() {
+  local now got rv labels holder acq err
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o "jsonpath={.metadata.resourceVersion}|$LABELS|{.spec.holderIdentity}|{.spec.acquireTime}")
+  [ -n "$got" ] || refuse "Lease $NAMESPACE/$LEASE_NAME lost (it no longer exists; BST-5002): stopping before the next removal"
+  IFS='|' read -r rv labels holder acq <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME exists and was not created by Bastion for global-edge/production (BST-5308): stopping before the next removal"
+  fi
+  if [ "$holder" != "$LEASE_HOLDER" ]; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost (now held by '${holder:-unknown}'; BST-5002): stopping before the next removal"
+  fi
+  now=$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)
+  if ! err=$(kubectl replace -f - 2>&1 >/dev/null <<BASTION_RENEW_EOF
+{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"$LEASE_NAME","namespace":"$NAMESPACE","resourceVersion":"$rv","labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"}},"spec":{"holderIdentity":"$LEASE_HOLDER","leaseDurationSeconds":$LEASE_DURATION_SECONDS,"acquireTime":"${acq:-$now}","renewTime":"$now"}}
+BASTION_RENEW_EOF
+  ); then
+    refuse "Lease $NAMESPACE/$LEASE_NAME lost during renewal (BST-5002): $err"
+  fi
+}
+_release_lease_api() {
+  local got rv holder path
+  got=$(kubectl -n "$NAMESPACE" get lease "$LEASE_NAME" --ignore-not-found -o 'jsonpath={.metadata.resourceVersion}|{.spec.holderIdentity}') || return 0
+  [ -n "$got" ] || return 0
+  IFS='|' read -r rv holder <<<"$got"
+  [ "$holder" = "$LEASE_HOLDER" ] || return 0
+  path="/apis/coordination.k8s.io/v1/namespaces/${NAMESPACE}/leases/${LEASE_NAME}"
+  kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
+{"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
+BASTION_REL_EOF
+}
+release_lease() {
+  if [ -n "${ACTIVE_CHILD_PID:-}" ]; then
+    kill_child_tree "$ACTIVE_CHILD_PID"
+    ACTIVE_CHILD_PID=''
+  fi
+  if [ -n "${LEASE_TMP_FILE:-}" ]; then
+    rm -f "$LEASE_TMP_FILE"
+    LEASE_TMP_FILE=''
+  fi
+  [ "$LEASE_HELD" = "1" ] || return 0
+  LEASE_HELD=0
+  run_with_timeout "$LEASE_CALL_TIMEOUT" _release_lease_api || true
 }
 trap release_lease EXIT
 list_legacy_crd() {
