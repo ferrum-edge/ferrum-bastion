@@ -144,9 +144,14 @@ existing() { # existing <name> <pass|refuse> [ansible-playbook args...]
   fi
 }
 reset_fixture() { rm -rf -- "$fx"; mkdir -p "$fx/etc-ferrum" "$fx/var-lib-ferrum"; }
-kept_marker() { # kept_marker <stack> <environment>: what ferrum_host's remove.yml writes into kept data
-  printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "%s"}\n' \
-    "$2" "$1" >"$fx/var-lib-ferrum/.bastion-kept.json"
+kept_marker() { # kept_marker <stack> <environment> [target]: what ferrum_host's remove.yml writes into kept data
+  if [[ -n "${3:-}" ]]; then
+    printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "%s", "target": "%s"}\n' \
+      "$2" "$1" "$3" >"$fx/var-lib-ferrum/.bastion-kept.json"
+  else
+    printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "ferrum-bastion", "stack": "%s"}\n' \
+      "$2" "$1" >"$fx/var-lib-ferrum/.bastion-kept.json"
+  fi
 }
 unit() { # unit <name> <state> <status>: one unit as service_facts reports it under systemd
   printf '{"fixture_services": {"%s": {"name": "%s", "state": "%s", "status": "%s", "source": "systemd"}}}' \
@@ -163,6 +168,12 @@ touch "$fx/var-lib-ferrum/ferrum.db"
 existing standalone-data refuse
 kept_marker it ansible
 existing kept-by-this-stack pass
+existing kept-legacy-targeted-refuse refuse -e bastion_target=vm-a
+existing kept-legacy-targeted-adopt pass -e bastion_target=vm-a -e bastion_adopt_legacy_target=true
+kept_marker it ansible vm-a
+existing kept-same-target pass -e bastion_target=vm-a
+existing kept-other-target refuse -e bastion_target=vm-b
+existing kept-targeted-untargeted-refuse refuse
 kept_marker other-stack ansible
 existing kept-by-other-stack refuse
 # The paths the product roles replace or remove: a custom ferrum_edge_config_dir, the binary.
@@ -182,7 +193,7 @@ grep -qF "ferrum-edge.service (stopped, enabled)" "$work/existing-stopped-unit.l
 existing disabled-unit refuse -e "$(unit ferrum-nexus.service inactive disabled)"
 existing running-unit refuse -e "$(unit ferrum-edge.service running not-found)"
 existing absent-unit pass -e "$(unit ferrum-edge.service inactive not-found)"
-record "ferrum_host on a host without a record: refuses existing config (also in a custom ferrum_edge_config_dir), data (also another stack's kept data), the binary, and a running or installed unit; takes back its own kept data, adopts with bastion_adopt_host=true (12 scenarios on the controller)" \
+record "ferrum_host on a host without a record: refuses existing config (also in a custom ferrum_edge_config_dir), data (also another stack's or target's kept data), the binary, and a running or installed unit; takes back its own kept data, adopts with bastion_adopt_host=true (17 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_host's removal check (remove.yml), on the controller against fixtures: a recorded host of
@@ -196,25 +207,38 @@ remove_check() { # remove_check <name> <refuse-record|refuse|runs|nothing> [ansi
   ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/remove-check.yml" \
     -e "fixture_root=$fx" "$@" >"$log" 2>&1 || rc=$?
   case "$expect" in
-    refuse-record) [[ $rc -ne 0 ]] && grep -q 'expected it/ansible (managed)' "$log" ;;
+    refuse-record) [[ $rc -ne 0 ]] && grep -qE 'expected it/ansible target=[^ ]+ \(managed\)' "$log" ;;
     refuse-groups) [[ $rc -ne 0 ]] && grep -q 'omitted product role(s) would remain live' "$log" ;;
     refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing to remove anything' "$log" ;;
     runs) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=yes' "$log" ;;
     nothing) [[ $rc -eq 0 ]] && grep -q 'remove-check: runs=no' "$log" ;;
   esac || { tail -30 "$log" >&2; die "remove-check $name: expected $expect (exit $rc)"; }
 }
-marker_in() { # marker_in <dir> <stack> <environment> [managedBy]
+marker_in() { # marker_in <dir> <stack> <environment> [managedBy] [target]
   mkdir -p "$fx/$1"
-  printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "%s", "stack": "%s"}\n' \
-    "$3" "${4:-ferrum-bastion}" "$2" >"$fx/$1/.bastion-kept.json"
+  if [[ -n "${5:-}" ]]; then
+    printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "%s", "stack": "%s", "target": "%s"}\n' \
+      "$3" "${4:-ferrum-bastion}" "$2" "$5" >"$fx/$1/.bastion-kept.json"
+  else
+    printf '{"apiVersion": "bastion.ferrumedge.com/v1alpha1", "environment": "%s", "kind": "KeptData", "managedBy": "%s", "stack": "%s"}\n' \
+      "$3" "${4:-ferrum-bastion}" "$2" >"$fx/$1/.bastion-kept.json"
+  fi
 }
-record_file() { # record_file <stack>: the ownership record site.yml writes
-  printf '{"environment": "ansible", "ownership": "managed", "stack": "%s"}\n' "$1" >"$fx/etc-ferrum/bastion.json"
+record_file() { # record_file <stack> [target]: the ownership record site.yml writes
+  if [[ -n "${2:-}" ]]; then
+    printf '{"environment": "ansible", "ownership": "managed", "stack": "%s", "target": "%s"}\n' "$1" "$2" >"$fx/etc-ferrum/bastion.json"
+  else
+    printf '{"environment": "ansible", "ownership": "managed", "stack": "%s"}\n' "$1" >"$fx/etc-ferrum/bastion.json"
+  fi
 }
 reset_fixture
 record_file it
 remove_check recorded runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-recorded.log" || die "a recorded host may not delete both data directories"
+record_file it vm-a
+remove_check recorded-other-target refuse-record -e bastion_remove_data=true -e bastion_target=vm-b
+remove_check recorded-targeted-untargeted refuse-record -e bastion_remove_data=true
+remove_check recorded-same-target runs -e bastion_remove_data=true -e bastion_target=vm-a
 printf '{"environment": "ansible", "groups": ["ferrum_edge", "ferrum_foundry"], "ownership": "managed", "stack": "it"}\n' >"$fx/etc-ferrum/bastion.json"
 remove_check recorded-missing-role refuse-groups -e bastion_remove_data=true -e '{"ferrum_host_groups": ["ferrum_foundry"]}'
 record_file other-stack
@@ -225,6 +249,10 @@ touch "$fx/var-lib-ferrum/ferrum.db"
 remove_check kept runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum"' "$work/remove-check-kept.log" || die "kept data: wrong directories to delete"
 remove_check kept-without-delete-data nothing
+marker_in var-lib-ferrum it ansible ferrum-bastion vm-a
+remove_check kept-other-target refuse -e bastion_remove_data=true -e bastion_target=vm-b
+remove_check kept-same-target runs -e bastion_remove_data=true -e bastion_target=vm-a
+marker_in var-lib-ferrum it ansible
 marker_in var-lib-ferrum-nexus it ansible
 remove_check kept-both runs -e bastion_remove_data=true
 grep -q 'dirs=var-lib-ferrum,var-lib-ferrum-nexus' "$work/remove-check-kept-both.log" || die "kept data: wrong directories to delete"
@@ -247,7 +275,7 @@ rm -rf "$fx/usr-local-bin"
 remove_check kept-beside-a-unit refuse -e bastion_remove_data=true -e "$(unit ferrum-edge.service running enabled)"
 rm -rf "$fx/var-lib-ferrum"
 remove_check nothing-left nothing -e bastion_remove_data=true
-record "ferrum_host's removal check: a recorded host of this stack (another stack's refused); without a record, only data whose every directory carries this stack's marker, with nothing else installed (unmarked, another stack's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (12 scenarios on the controller)" \
+record "ferrum_host's removal check: a recorded host of this stack/target (another stack's or target's refused); without a record, only data whose every directory carries this stack/target's marker, with nothing else installed (unmarked, another stack's/target's or foreign markers, a binary or a unit beside it refused); nothing to do without bastion_remove_data or once nothing is left (17 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
@@ -315,6 +343,7 @@ EOF
 cat >"$work/group_vars/all/bastion.yml" <<'EOF'
 bastion_stack: it
 bastion_environment: ansible
+bastion_target: vm-it
 ferrum_edge_mode: file
 ferrum_edge_env:
   FERRUM_LOG_LEVEL: info
@@ -390,7 +419,7 @@ in_target grep -q '^FERRUM_ADMIN_JWT_SECRET=' /etc/ferrum/ferrum-edge.secrets.en
 in_target python3 -c '
 import json
 r = json.load(open("/etc/ferrum/bastion.json"))
-assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
+assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
 ' || die "/etc/ferrum/bastion.json"
 [[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "unexpected route before the resources change"
 record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, env files 0640 root:ferrum)" \
@@ -425,9 +454,31 @@ play site-adopt 0 site.yml -e bastion_adopt_host=true
 in_target python3 -c '
 import json
 r = json.load(open("/etc/ferrum/bastion.json"))
-assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
+assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
 ' || die "bastion_adopt_host=true did not rewrite the ownership record"
 record "site.yml -e bastion_adopt_host=true adopts the host (record rewritten)" "pass (changed=$play_changed)" "$play_seconds"
+
+# 2c. A host recorded for the same stack/environment but a different target is also refused.
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["target"] = "vm-other"
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+play site-foreign-target fail site.yml
+grep -q 'bastion_adopt_host=true' "$work/site-foreign-target.log" || die "foreign target ownership record was not refused by ferrum_host"
+[[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed on a host owned by another target"
+play remove-foreign-target fail remove.yml -e bastion_remove_confirm=ansible
+grep -q 'PLAY \[Remove Ferrum' "$work/remove-foreign-target.log" && die "remove.yml went on to remove another target's host"
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["target"] = "vm-it"
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+record "site.yml and remove.yml refuse a host recorded for another target in the same stack/environment" pass "$play_seconds"
 
 # 3. Verify and drift (no changes).
 play verify-1 0 verify.yml
@@ -491,8 +542,8 @@ record "remove.yml -e bastion_remove_confirm=ansible (files, unit, ownership rec
 in_target python3 -c '
 import json
 m = json.load(open("/var/lib/ferrum/.bastion-kept.json"))
-assert (m["kind"], m["stack"], m["environment"]) == ("KeptData", "it", "ansible"), m
-' || die "remove.yml did not mark the kept data as this stack's"
+assert (m["kind"], m["stack"], m["environment"], m["target"]) == ("KeptData", "it", "ansible", "vm-it"), m
+' || die "remove.yml did not mark the kept data as this stack/target'\''s"
 
 # 7b. A host without a record that holds a Ferrum install Bastion did not make is refused before any
 # change: here a standalone configuration file next to the kept data.
@@ -512,7 +563,7 @@ in_target test ! -e /var/lib/ferrum/.bastion-kept.json || die "site.yml left the
 in_target python3 -c '
 import json
 r = json.load(open("/etc/ferrum/bastion.json"))
-assert (r["stack"], r["environment"], r["ownership"]) == ("it", "ansible", "managed"), r
+assert (r["stack"], r["environment"], r["target"], r["ownership"]) == ("it", "ansible", "vm-it", "managed"), r
 ' || die "site.yml did not record the host after taking back its kept data"
 record "site.yml takes back data kept by this stack's removal (marker removed, host recorded)" "pass (changed=$play_changed)" "$play_seconds"
 # If writing a kept-data marker fails, bastion.json stays on the host so a retry still has

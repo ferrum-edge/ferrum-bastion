@@ -10,14 +10,15 @@
       - ferrum_host_record.stack == bastion_stack
       - ferrum_host_record.environment == bastion_environment
       - >-
-        (ferrum_host_target | length == 0)
-        or (ferrum_host_record.target | default('') == ferrum_host_target)
-        or ((ferrum_host_record.target | default('') | length == 0) and (ferrum_host_adopt_legacy_target | bool))
+        (ferrum_host_record.target | default('') == ferrum_host_target)
+        or ((ferrum_host_target | length > 0)
+            and (ferrum_host_record.target | default('') | length == 0)
+            and (ferrum_host_adopt_legacy_target | bool))
     fail_msg: >-
       {{ ferrum_host_config_dir }}/bastion.json records {{ ferrum_host_record.stack | default('?') }}/{{
       ferrum_host_record.environment | default('?') }} target={{ ferrum_host_record.target | default('(untargeted)', true) }}
       ({{ ferrum_host_record.ownership | default('?') }}), expected {{ bastion_stack }}/{{ bastion_environment }}
-      target={{ ferrum_host_target | default('(any)', true) }} (managed).
+      target={{ ferrum_host_target | default('(untargeted)', true) }} (managed).
     quiet: true
   vars:
     ferrum_host_record: "{{ ferrum_host_record_raw.content | b64decode | from_json }}"
