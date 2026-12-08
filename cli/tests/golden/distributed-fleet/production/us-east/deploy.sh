@@ -105,6 +105,10 @@ BASTION_RENEW_EOF
   fi
 }
 release_lease() {
+  if [ -n "${ACTIVE_CHILD_PID:-}" ]; then
+    kill_child_tree "$ACTIVE_CHILD_PID"
+    ACTIVE_CHILD_PID=''
+  fi
   [ "$LEASE_HELD" = "1" ] || return 0
   LEASE_HELD=0
   local got rv holder path
@@ -116,6 +120,89 @@ release_lease() {
   kubectl delete --raw "$path" -f - >/dev/null 2>&1 <<BASTION_REL_EOF || true
 {"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"resourceVersion":"$rv"}}
 BASTION_REL_EOF
+}
+SLEEP_STEP=1
+if sleep 0.1 2>/dev/null; then
+  SLEEP_STEP=0.1
+fi
+ACTIVE_CHILD_PID=''
+LEASE_EXPIRES_AT=0
+kill_descendants() {
+  local sig=$1 pid=$2 child
+  if command -v pgrep >/dev/null 2>&1; then
+    while IFS= read -r child; do
+      [ -n "$child" ] && kill_descendants "$sig" "$child"
+    done < <(pgrep -P "$pid" 2>/dev/null || true)
+  elif command -v pkill >/dev/null 2>&1; then
+    pkill "-$sig" -P "$pid" 2>/dev/null || true
+  fi
+  kill "-$sig" "$pid" 2>/dev/null || true
+}
+kill_child_tree() {
+  local pid=$1
+  kill_descendants TERM "$pid"
+  if kill -0 "$pid" 2>/dev/null; then
+    sleep 1
+    kill_descendants KILL "$pid"
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+run_with_timeout() {
+  local limit=$1; shift
+  local start now pid rc=0
+  start=$(date +%s)
+  "$@" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    now=$(date +%s)
+    if [ $((now - start)) -ge "$limit" ]; then
+      kill_child_tree "$pid"
+      return 124
+    fi
+    sleep "$SLEEP_STEP"
+  done
+  wait "$pid" || rc=$?
+  return "$rc"
+}
+run_under_lease() {
+  local attempt_start now remaining renew_budget pid rc=0 last_renew
+  attempt_start=$(date +%s)
+  renew_budget=$((LEASE_DURATION_SECONDS / 4))
+  [ "$renew_budget" -le 60 ] || renew_budget=60
+  [ "$renew_budget" -ge 15 ] || renew_budget=15
+  if ! run_with_timeout "$renew_budget" renew_lease; then
+    refuse "Lease $NAMESPACE/$LEASE_NAME renewal failed or timed out before mutation (BST-5002)"
+  fi
+  LEASE_EXPIRES_AT=$((attempt_start + LEASE_DURATION_SECONDS))
+  last_renew=$attempt_start
+  "$@" &
+  pid=$!
+  ACTIVE_CHILD_PID=$pid
+  while kill -0 "$pid" 2>/dev/null; do
+    now=$(date +%s)
+    remaining=$((LEASE_EXPIRES_AT - now))
+    if [ "$remaining" -le 60 ]; then
+      kill_child_tree "$pid"
+      ACTIVE_CHILD_PID=''
+      refuse "mutation aborted before Lease $NAMESPACE/$LEASE_NAME expired (BST-5002)"
+    fi
+    if [ $((now - last_renew)) -ge 60 ]; then
+      attempt_start=$now
+      renew_budget=$((remaining - 30))
+      [ "$renew_budget" -le 60 ] || renew_budget=60
+      if [ "$renew_budget" -le 0 ] || ! run_with_timeout "$renew_budget" renew_lease; then
+        kill_child_tree "$pid"
+        ACTIVE_CHILD_PID=''
+        refuse "Lease $NAMESPACE/$LEASE_NAME lost or renewal timed out while mutation was running (BST-5002)"
+      fi
+      LEASE_EXPIRES_AT=$((attempt_start + LEASE_DURATION_SECONDS))
+      last_renew=$attempt_start
+    fi
+    sleep "$SLEEP_STEP"
+  done
+  wait "$pid" || rc=$?
+  ACTIVE_CHILD_PID=''
+  return "$rc"
 }
 trap release_lease EXIT
 list_legacy_crd() {
@@ -264,9 +351,8 @@ reconcile_namespace() {
   if [ "$labels" != "$OWNER" ]; then
     refuse "namespace $NAMESPACE was not created for global-edge/production (BST-5304); refusing to update labels"
   fi
-  renew_lease
   patch=$(printf '{"metadata":{"resourceVersion":"%s","labels":%s}}' "$rv" '{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge","pod-security.kubernetes.io/audit":"restricted","pod-security.kubernetes.io/enforce":"restricted","pod-security.kubernetes.io/enforce-version":"latest","pod-security.kubernetes.io/warn":"restricted"}')
-  kubectl patch namespace "$NAMESPACE" --type=merge -p "$patch" >/dev/null
+  run_under_lease kubectl patch namespace "$NAMESPACE" --type=merge -p "$patch" >/dev/null
 }
 # Before anything is changed.
 check_target_binding adopt
@@ -284,15 +370,11 @@ create_absent_stdin <<'BASTION_TARGET_EOF'
 BASTION_TARGET_EOF
 check_target_binding present
 reconcile_namespace
-renew_lease
-create_absent manifests/external-secrets.yaml
+run_under_lease create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
-renew_lease
-apply -f manifests/external-secrets.yaml
+run_under_lease apply -f manifests/external-secrets.yaml
 check_release ferrum-cp '^(ferrum-cp)$'
-renew_lease
-helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
 check_release ferrum-dp '^(ferrum-dp)$'
-renew_lease
-helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"

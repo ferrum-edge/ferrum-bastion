@@ -1416,7 +1416,8 @@ fn record_attempts(
         // replacement identities; a failed `--accept-vm-host-id` attempt must never erase a
         // previous machine-identity binding.
         let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
-        let vm_verified_host_ids = merged_vm_verified_host_ids(previous.as_ref(), retire_vm_host);
+        let vm_verified_host_ids = (t.kind == TargetType::Vm)
+            .then(|| merged_vm_verified_host_ids(previous.as_ref(), retire_vm_host));
         let nexus_key_fingerprint = previous
             .as_ref()
             .and_then(|r| r.nexus_key_fingerprint.clone());
@@ -1584,29 +1585,16 @@ fn merged_vm_host_ids(
 }
 
 /// Verified VM host machine identities from SUCCEEDED `site.yml` converges (never populated by
-/// `identify.yml` alone or failed attempts). For legacy pre-`vmVerifiedHostIds` records whose last
-/// application deployment succeeded (`pending_run.is_none()`, `!infra_only`, `!app_never_deployed`),
-/// seeds from `vm_host_ids` restricted to `vm_hosts`.
+/// `identify.yml` alone or failed attempts). Delegates to
+/// [`state::DeploymentRecord::resolved_vm_verified_host_ids`], which distinguishes an explicitly
+/// tracked empty set (`Some({})`) from a pre-field legacy record (`None`).
 fn merged_vm_verified_host_ids(
     previous: Option<&state::DeploymentRecord>,
     retire_vm_host: &[String],
 ) -> BTreeMap<String, String> {
-    let mut ids = match previous {
-        Some(prev) if !prev.vm_verified_host_ids.is_empty() => prev.vm_verified_host_ids.clone(),
-        Some(prev)
-            if prev.pending_run.is_none()
-                && !prev.infra_only
-                && !prev.app_never_deployed
-                && !prev.vm_hosts.is_empty() =>
-        {
-            prev.vm_host_ids
-                .iter()
-                .filter(|(h, id)| prev.vm_hosts.contains(*h) && !id.is_empty())
-                .map(|(h, id)| (h.clone(), id.clone()))
-                .collect()
-        }
-        _ => BTreeMap::new(),
-    };
+    let mut ids = previous
+        .map(state::DeploymentRecord::resolved_vm_verified_host_ids)
+        .unwrap_or_default();
     for h in retire_vm_host {
         ids.remove(h);
     }
@@ -1822,7 +1810,8 @@ fn record_deployments(
         // `identify.yml` / `site.yml` already persisted the new host_id for any host accepted via
         // `--accept-vm-host-id` into `previous.vm_host_ids`, so preserve them here.
         let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
-        let vm_verified_host_ids = merged_vm_verified_host_ids(previous.as_ref(), retire_vm_host);
+        let vm_verified_host_ids = (t.kind == TargetType::Vm)
+            .then(|| merged_vm_verified_host_ids(previous.as_ref(), retire_vm_host));
         let nexus_key_fingerprint = previous
             .as_ref()
             .and_then(|r| r.nexus_key_fingerprint.clone());
@@ -3623,16 +3612,29 @@ fn record_kept_data(
         // preserving `nexus_key_fingerprint` and `nexus_storages`.
         record.vm_hosts.clear();
         record.vm_host_ids.clear();
-        record.vm_verified_host_ids.clear();
+        if t.kind == TargetType::Vm {
+            record.vm_verified_host_ids = Some(BTreeMap::new());
+        } else {
+            record.vm_verified_host_ids = None;
+        }
         record.vm_hosts_retired = false;
         record.compose_postgres_created = false;
     } else {
+        // Materialize `vm_verified_host_ids` BEFORE clearing `pending_run` or inserting newly
+        // observed host IDs, so a pre-field legacy record with a failed deploy can never turn its
+        // observed IDs into verified legacy adoption grants after destroy clears `pending_run`.
+        if t.kind == TargetType::Vm {
+            let mut verified = record.resolved_vm_verified_host_ids();
+            for h in retire_vm_host {
+                verified.remove(h);
+            }
+            record.vm_verified_host_ids = Some(verified);
+        }
         if !retire_vm_host.is_empty() {
             let had_hosts = !record.vm_hosts.is_empty();
             record.vm_hosts.retain(|h| !retire_vm_host.contains(h));
             for h in retire_vm_host {
                 record.vm_host_ids.remove(h);
-                record.vm_verified_host_ids.remove(h);
             }
             if had_hosts && record.vm_hosts.is_empty() {
                 record.vm_hosts_retired = true;
@@ -5992,20 +5994,19 @@ fn destroy_kubernetes_locked(
     // `destroy_rendered_objects` removes `Deployment/ferrum-nexus`, `ExternalSecret`, and its
     // materialized Secret. Fail closed (`BST-6113`) when an established installation whose data
     // survives teardown has no trustworthy key evidence or disagrees with cluster provenance.
-    let (local_ext_fp, local_eso_ref) =
+    let (local_ext_fp, local_stored_eso_ref, local_eso_ref) =
         match state::DeploymentRecord::load(ex.ctx.state, ex.ctx.stack(), ex.ctx.env(), name) {
             Ok(r) => {
                 let k = r.and_then(|r| r.kubernetes);
                 let fp = k
                     .as_ref()
                     .and_then(|k| k.external_nexus_key_fingerprint.clone());
-                let eso = k
-                    .as_ref()
-                    .and_then(|k| match k.external_nexus_eso_ref.as_ref() {
-                        Some(state::StoredEsoKeyRef::Structured(s)) => Some(s.clone()),
-                        _ => None,
-                    });
-                (fp, eso)
+                let stored = k.as_ref().and_then(|k| k.external_nexus_eso_ref.clone());
+                let eso = match stored.as_ref() {
+                    Some(state::StoredEsoKeyRef::Structured(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                (fp, stored, eso)
             }
             Err(e) => {
                 a.act(
@@ -6038,8 +6039,9 @@ fn destroy_kubernetes_locked(
         );
         return false;
     }
-    if let (Some(loc_ref), Some(cm_ref)) = (local_eso_ref.as_ref(), cm_eso_meta.eso_ref.as_ref())
-        && loc_ref != cm_ref
+    if let (Some(loc_stored), Some(cm_ref)) =
+        (local_stored_eso_ref.as_ref(), cm_eso_meta.eso_ref.as_ref())
+        && !loc_stored.matches(cm_ref)
     {
         a.act(
             name,
@@ -6059,21 +6061,28 @@ fn destroy_kubernetes_locked(
     let nexus_es_obj = rm.objects.iter().find(|o| {
         o.kind == "ExternalSecret" && o.produces.as_deref() == Some("ferrum-nexus-credentials")
     });
-    // Whenever a recorded ESO fingerprint or mapping exists (locally or on ConfigMap
-    // `ferrum-bastion-target`), verify any live ESO-owned Secret and ExternalSecret against that
-    // provenance BEFORE uninstalling releases (even when the local fingerprint is already recorded).
+    // Whenever a recorded ESO fingerprint or mapping exists (locally — including legacy
+    // slash-joined refs — or on ConfigMap `ferrum-bastion-target`), verify any live ESO-owned
+    // Secret and ExternalSecret against that provenance BEFORE uninstalling releases (even when
+    // the local fingerprint is already recorded).
     let expected_eso_fp = local_ext_fp
         .as_deref()
         .or(cm_eso_meta.fingerprint.as_deref());
-    let expected_eso_ref = cm_eso_meta.eso_ref.as_ref().or(local_eso_ref.as_ref());
-    if expected_eso_fp.is_some() || expected_eso_ref.is_some() {
+    let mut verified_legacy_live_ref: Option<state::EsoKeyRef> = None;
+    if expected_eso_fp.is_some() || cm_eso_meta.eso_ref.is_some() || local_stored_eso_ref.is_some()
+    {
         if let Some(es) = nexus_es_obj {
             match ex.live_owner(tc, &es.resource, &es.name) {
                 Ok(exec::LiveOwner::Ours) => match ex.owned_nexus_external_secret_info(tc) {
                     Ok(Some((live_ref, _))) => {
-                        if let Some(exp_ref) = expected_eso_ref
-                            && &live_ref != exp_ref
-                        {
+                        let ref_conflict = if let Some(cm_ref) = cm_eso_meta.eso_ref.as_ref() {
+                            &live_ref != cm_ref
+                        } else if let Some(loc_stored) = local_stored_eso_ref.as_ref() {
+                            !loc_stored.matches(&live_ref)
+                        } else {
+                            false
+                        };
+                        if ref_conflict {
                             a.act(
                                 name,
                                 "verify live ExternalSecret mapping against provenance: nothing was removed"
@@ -6089,6 +6098,13 @@ fn destroy_kubernetes_locked(
                                 )),
                             );
                             return false;
+                        }
+                        if local_eso_ref.is_none()
+                            && local_stored_eso_ref
+                                .as_ref()
+                                .is_some_and(|s| s.matches(&live_ref))
+                        {
+                            verified_legacy_live_ref = Some(live_ref);
                         }
                     }
                     Ok(None) => {}
@@ -6171,11 +6187,14 @@ fn destroy_kubernetes_locked(
     };
     let promoted_cm_storage =
         exec::merge_target_binding_nexus_storage(effective_cm_storage, marker_backfill_storage);
+    let backfill_eso_ref = local_eso_ref.as_ref().or(verified_legacy_live_ref.as_ref());
     let needs_cm_eso_sync = cm_eso_meta.fingerprint.is_none()
-        || (cm_eso_meta.eso_ref.is_none() && local_eso_ref.is_some())
+        || (cm_eso_meta.eso_ref.is_none() && backfill_eso_ref.is_some())
         || promoted_cm_storage != cm_eso_meta.nexus_storage;
     if let Some(loc_fp) = local_ext_fp.as_deref()
-        && (local_eso_ref.is_some() || nexus_es_obj.is_some() || cm_eso_meta.fingerprint.is_some())
+        && (local_stored_eso_ref.is_some()
+            || nexus_es_obj.is_some()
+            || cm_eso_meta.fingerprint.is_some())
         && needs_cm_eso_sync
     {
         if !renew_lease(a, tc) {
@@ -6185,7 +6204,7 @@ fn destroy_kubernetes_locked(
             tc,
             &l.namespace,
             loc_fp,
-            local_eso_ref.as_ref(),
+            backfill_eso_ref,
             promoted_cm_storage.as_deref(),
         ) {
             a.act(
@@ -6200,7 +6219,7 @@ fn destroy_kubernetes_locked(
         }
         cm_eso_meta.fingerprint = Some(loc_fp.to_string());
         if cm_eso_meta.eso_ref.is_none() {
-            cm_eso_meta.eso_ref = local_eso_ref.clone();
+            cm_eso_meta.eso_ref = backfill_eso_ref.cloned();
         }
         cm_eso_meta.nexus_storage = promoted_cm_storage;
     }

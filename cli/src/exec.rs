@@ -1285,7 +1285,12 @@ impl<'a> Executor<'a> {
         })
     }
 
-    pub fn run_step(&self, tc: &TargetCtx, s: &Step) -> Result<StepOutcome> {
+    pub fn run_step(
+        &self,
+        tc: &TargetCtx,
+        s: &Step,
+        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+    ) -> Result<StepOutcome> {
         let done: Result<String> = match &s.kind {
             StepKind::Verify => return self.verify_step(tc),
             StepKind::InfraInit | StepKind::InfraPlan | StepKind::InfraApply => {
@@ -1326,7 +1331,7 @@ impl<'a> Executor<'a> {
                 self.verify_or_bind_k8s_target(tc, lay, true, None)?;
                 Ok(msg)
             }
-            StepKind::K8sSecrets => self.k8s_secrets(tc),
+            StepKind::K8sSecrets => self.k8s_secrets(tc, shared_run),
             StepKind::K8sManifests => self.k8s_manifests(tc),
             StepKind::K8sConfig => self.k8s_config(tc),
             StepKind::K8sRelease(name) => {
@@ -1559,7 +1564,7 @@ impl<'a> Executor<'a> {
                     .unwrap_or_default();
                 let pre_run_verified_ids = pre_run_rec
                     .as_ref()
-                    .map(|r| r.vm_verified_host_ids.clone())
+                    .map(crate::state::DeploymentRecord::resolved_vm_verified_host_ids)
                     .unwrap_or_default();
                 let is_external = tc
                     .target
@@ -1700,13 +1705,17 @@ impl<'a> Executor<'a> {
                     }
                     // Durably record all discovered host identities (including accepted
                     // replacements) ONLY AFTER identify.yml succeeds on the full host set and
-                    // BEFORE `site.yml` mutates any host.
+                    // BEFORE `site.yml` mutates any host. Materialize `vm_verified_host_ids`
+                    // first so newly discovered IDs can never be misclassified as verified legacy
+                    // bindings.
                     if let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
                         self.ctx.stack(),
                         self.ctx.env(),
                         &tc.target.name,
                     )? {
+                        let verified = rec.resolved_vm_verified_host_ids();
+                        rec.vm_verified_host_ids = Some(verified);
                         for (h, id) in &identified {
                             if !rec.vm_hosts.contains(h) {
                                 rec.vm_hosts.push(h.clone());
@@ -1926,6 +1935,7 @@ impl<'a> Executor<'a> {
                             "confirm the previous VM is stopped and pass --accept-vm-host-id <host> to adopt the rebuilt machine under this alias",
                         ));
                     }
+                    let mut verified = rec.resolved_vm_verified_host_ids();
                     for (h, id) in &completed {
                         if !rec.vm_hosts.contains(h) {
                             rec.vm_hosts.push(h.clone());
@@ -1933,10 +1943,11 @@ impl<'a> Executor<'a> {
                         if let Some(host_id) = id {
                             rec.vm_host_ids.insert(h.clone(), host_id.clone());
                             if !host_id.is_empty() {
-                                rec.vm_verified_host_ids.insert(h.clone(), host_id.clone());
+                                verified.insert(h.clone(), host_id.clone());
                             }
                         }
                     }
+                    rec.vm_verified_host_ids = Some(verified);
                     rec.vm_hosts.sort();
                     for st in &observed_vm_drivers {
                         rec.add_nexus_storage(st);
@@ -5720,7 +5731,12 @@ impl<'a> Executor<'a> {
     /// `secret-key` from a remote store whose value Bastion cannot verify against the established
     /// Nexus master key fingerprint. Unchanged ESO redeploys (matching the live or recorded
     /// `externalNexusEsoRef`) and fixing a typo on a never-synced failed first deploy are permitted.
-    fn verify_external_secret_nexus_handoff(&self, tc: &TargetCtx, ns: &str) -> Result<()> {
+    fn verify_external_secret_nexus_handoff(
+        &self,
+        tc: &TargetCtx,
+        ns: &str,
+        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+    ) -> Result<()> {
         let desired_eso_ref = nexus_eso_ref(self.ctx.eff);
         let mut bound = self.nexus_key_marker_fingerprint(tc, ns)?.is_some();
         let prev_k8s = crate::state::DeploymentRecord::load(
@@ -5896,20 +5912,21 @@ impl<'a> Executor<'a> {
                 ));
             }
             if pre_helm_unusable_eso_key {
-                // Journal the authorized remap to RunRecord BEFORE removing the stale invalid
-                // Secret so a failure or crash before `k8s_manifests` can safely `--resume`
-                // without losing the authorization when the Secret is already gone.
+                // Journal the authorized remap to the scheduler's shared RunRecord under its
+                // mutex BEFORE removing the stale invalid Secret so neither a parallel target's
+                // step save nor a crash before `k8s_manifests` can lose the authorization, and
+                // abort before deleting the Secret if the journal write fails.
+                {
+                    let mut run_rec = shared_run.lock().unwrap_or_else(|e| e.into_inner());
+                    run_rec
+                        .remapped_nexus_eso_targets
+                        .insert(tc.target.name.clone());
+                    run_rec.save(self.ctx.state)?;
+                }
                 self.remapped_nexus_eso
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(tc.target.name.clone());
-                if let Ok(mut run_rec) = crate::state::RunRecord::load(self.ctx.state, &self.run_id)
-                    && run_rec
-                        .remapped_nexus_eso_targets
-                        .insert(tc.target.name.clone())
-                {
-                    run_rec.save(self.ctx.state)?;
-                }
                 self.run(&tc.kubectl(&[
                     "delete",
                     "secret",
@@ -6459,7 +6476,11 @@ impl<'a> Executor<'a> {
     /// whose values are all Bastion-generated are created only if absent; Secrets fed from
     /// external references are applied (updated) on every deployment. Only Secrets carrying
     /// this stack environment's ownership labels are ever updated or kept.
-    pub fn k8s_secrets(&self, tc: &TargetCtx) -> Result<String> {
+    pub fn k8s_secrets(
+        &self,
+        tc: &TargetCtx,
+        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+    ) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
         let (prev_nexus_storages, has_trusted_prior_nexus_storage): (BTreeSet<String>, bool) =
@@ -6620,7 +6641,7 @@ impl<'a> Executor<'a> {
                 }
                 K8sSecretMode::External => {
                     if s.name == "ferrum-nexus-credentials" {
-                        self.verify_external_secret_nexus_handoff(tc, ns)?;
+                        self.verify_external_secret_nexus_handoff(tc, ns, shared_run)?;
                     }
                 }
             }

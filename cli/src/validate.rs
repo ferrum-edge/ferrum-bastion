@@ -987,9 +987,29 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     }
 
     // --- Foundry ----------------------------------------------------------------------------
+    // Blueprint-installed VM fleets (hostless VM targets with managed fleet blueprints) install
+    // Edge only via cloud-init and never run Ansible; data-plane targets never run Foundry/Nexus.
+    // Refuse enabling Foundry or Nexus when the environment has no eligible target to deploy it.
+    let has_cp_app_target = eff.env.targets.iter().any(|t| {
+        t.runs_cp() && !(t.kind == TargetType::Vm && crate::render::vm::blueprint_installed(t))
+    });
     if eff.foundry_enabled() {
         let pp = "/spec/products/foundry";
         let foundry = &eff.products.foundry;
+        if !has_cp_app_target {
+            push(
+                Diagnostic::error(
+                    "BST-3075",
+                    Category::Compatibility,
+                    format!(
+                        "Foundry is enabled, but environment '{}' has no eligible target to deploy it (blueprint-installed VM fleets install Edge only and data-plane targets do not run Foundry)",
+                        eff.env.name
+                    ),
+                )
+                .path(pp)
+                .hint("add a Compose, Kubernetes, or Ansible-managed VM control-plane target, or set products.foundry.enabled: false"),
+            );
+        }
         if !eff.edge_enabled() {
             push(
                 Diagnostic::error(
@@ -1049,6 +1069,20 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     if eff.nexus_enabled() {
         let pp = "/spec/products/nexus";
         let nexus = &eff.products.nexus;
+        if !has_cp_app_target {
+            push(
+                Diagnostic::error(
+                    "BST-3075",
+                    Category::Compatibility,
+                    format!(
+                        "Nexus is enabled, but environment '{}' has no eligible target to deploy it (blueprint-installed VM fleets install Edge only and data-plane targets do not run Nexus)",
+                        eff.env.name
+                    ),
+                )
+                .path(pp)
+                .hint("add a Compose, Kubernetes, or Ansible-managed VM control-plane target, or set products.nexus.enabled: false"),
+            );
+        }
         if !eff.edge_enabled() {
             push(
                 Diagnostic::error(

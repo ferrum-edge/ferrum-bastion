@@ -291,9 +291,10 @@ fn run_target(
         // Another run may have taken an expired Lease while this one worked: re-check and renew
         // it before every later step, and stop (BST-5002) once it is lost.
         let res = if lease_held && k8s {
-            exec.k8s_renew_lease(tc).and_then(|()| exec.run_step(tc, s))
+            exec.k8s_renew_lease(tc)
+                .and_then(|()| exec.run_step(tc, s, shared))
         } else {
-            exec.run_step(tc, s)
+            exec.run_step(tc, s, shared)
         };
         if s.kind == StepKind::K8sLease && res.is_ok() {
             lease_held = true;

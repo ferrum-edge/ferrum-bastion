@@ -450,8 +450,12 @@ pub struct DeploymentRecord {
     /// VM hosts whose Bastion ownership was verified by a SUCCEEDED `site.yml` converge (never
     /// populated by `identify.yml` alone or by failed deploys/replaced hosts). Only hosts in this
     /// map with matching pre-run machine IDs qualify for automatic legacy target adoption.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vm_verified_host_ids: BTreeMap<String, String>,
+    ///
+    /// Stored as `Option` so an explicitly tracked empty set (`Some({})`, serialized as
+    /// `"vmVerifiedHostIds": {}`) is never confused with a pre-field legacy record (`None`, field
+    /// omitted on disk).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_verified_host_ids: Option<BTreeMap<String, String>>,
     /// Non-secret SHA-256 fingerprint (`"sha256:<hex>"`) of `NEXUS_SECRET_KEY` deployed for a
     /// non-Kubernetes target (Compose or VM), retained across data-keeping destroys (and across
     /// `--delete-data` destroys when Nexus used a referenced external database) so a redeploy
@@ -783,7 +787,7 @@ impl DeploymentRecord {
             kubernetes: None,
             vm_hosts: Vec::new(),
             vm_host_ids: BTreeMap::new(),
-            vm_verified_host_ids: BTreeMap::new(),
+            vm_verified_host_ids: None,
             nexus_key_fingerprint: None,
             nexus_storages: Vec::new(),
             compose_postgres_created: false,
@@ -794,6 +798,33 @@ impl DeploymentRecord {
             app_never_deployed: false,
             compose_daemon_id: None,
         }
+    }
+
+    /// Verified VM host machine identities from SUCCEEDED `site.yml` converges (never populated by
+    /// `identify.yml` alone or failed attempts).
+    ///
+    /// - `Some(map)` is authoritative (including an explicitly tracked empty set `Some({})`), so
+    ///   an empty verified map is never re-seeded from `vm_host_ids`.
+    /// - `None` (a legacy pre-field record) seeds from `vm_host_ids` restricted to `vm_hosts` ONLY
+    ///   when the record represents a completed application deployment (`pending_run.is_none() &&
+    ///   !infra_only && !app_never_deployed`).
+    pub fn resolved_vm_verified_host_ids(&self) -> BTreeMap<String, String> {
+        if let Some(ref verified) = self.vm_verified_host_ids {
+            return verified.clone();
+        }
+        if self.pending_run.is_none()
+            && !self.infra_only
+            && !self.app_never_deployed
+            && !self.vm_hosts.is_empty()
+        {
+            return self
+                .vm_host_ids
+                .iter()
+                .filter(|(h, id)| self.vm_hosts.contains(*h) && !id.is_empty())
+                .map(|(h, id)| (h.clone(), id.clone()))
+                .collect();
+        }
+        BTreeMap::new()
     }
 
     /// Record a non-Kubernetes Nexus storage mode (`"sqlite"`, `"managed-postgres"`,
