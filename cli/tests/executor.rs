@@ -18191,6 +18191,14 @@ fn round30_compose_backfill_mount_guard_and_vm_pre_remove_backfill() {
     sib.lock();
     let (code, doc) = sib.json(&cf, &["deploy", "--env", "dev", "--target", "local"]);
     assert_eq!(code, 0, "{doc:#}");
+    // Remove sibling `local` from the stack when switching to referenced PG (BST-3076 allows one
+    // Nexus writer per referenced DB); `local`'s deployed `nexus.env` remains on disk and must
+    // still not be attributed to Edge-only `edge-b` on `destroy --target edge-b --delete-data`.
+    edit_stack(
+        &sib,
+        "        - name: local\n          type: compose\n          compose:\n            projectName: sib-a\n            bindAddress: 127.0.0.1\n            ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000, foundry: 3000}\n",
+        "",
+    );
     let sib_ref_db = format!(
         "  databases:\n    nexus: {{engine: postgres, ownership: referenced, url: {{file: {}}}}}\n",
         sib_db.display()
