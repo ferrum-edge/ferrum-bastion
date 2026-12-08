@@ -9,6 +9,7 @@ CONTEXT="${KUBE_CONTEXT:-}"
 [ -n "$CONTEXT" ] || CONTEXT=prod-ap-south-1
 NAMESPACE=ferrum-edge
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
+KUBECTL_TIMEOUT="${KUBECTL_TIMEOUT:-30s}"
 # Match the CLI runner: drop Helm cluster, namespace and driver overrides so helm targets the
 # same cluster, namespace and release storage as kubectl.
 unset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING
@@ -16,7 +17,7 @@ for _v in "${!HELM_KUBE@}"; do
   unset "$_v"
 done
 unset _v
-kubectl() { command kubectl --context "$CONTEXT" "$@"; }
+kubectl() { command kubectl --context "$CONTEXT" --request-timeout="$KUBECTL_TIMEOUT" "$@"; }
 helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
 # Server-side apply only: client-side apply copies objects into an annotation.
@@ -236,9 +237,9 @@ create_absent() {
     fi
   fi
 }
-# Create an absent namespace with `kubectl create` (never `--force-conflicts` on an
-# unverified namespace) and re-check labels on AlreadyExists to prevent concurrent takeover.
-ensure_namespace() {
+# Create an absent namespace with `kubectl create` (never mutating an existing namespace
+# before Lease acquisition) and re-check labels on AlreadyExists to prevent concurrent takeover.
+ensure_namespace_exists() {
   local got err
   got=$(kubectl get namespace "$NAMESPACE" --ignore-not-found -o "jsonpath={.metadata.name}|$LABELS")
   if [ -z "$got" ]; then
@@ -253,7 +254,19 @@ ensure_namespace() {
   if [ "${got#*|}" != "$OWNER" ]; then
     refuse "namespace $NAMESPACE exists and was not created for global-edge/production (BST-5304); set kubernetes.createNamespace: false"
   fi
-  apply -f 'manifests/namespace.yaml'
+}
+# After acquiring the Lease and verifying target binding, reconcile namespace labels conditioned
+# on the observed resourceVersion so a concurrent recreation can never be relabelled.
+reconcile_namespace() {
+  local got rv labels patch
+  got=$(kubectl get namespace "$NAMESPACE" -o "jsonpath={.metadata.resourceVersion}|$LABELS")
+  IFS='|' read -r rv labels <<<"$got"
+  if [ "$labels" != "$OWNER" ]; then
+    refuse "namespace $NAMESPACE was not created for global-edge/production (BST-5304); refusing to update labels"
+  fi
+  renew_lease
+  patch=$(printf '{"metadata":{"resourceVersion":"%s","labels":%s}}' "$rv" '{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge","pod-security.kubernetes.io/audit":"restricted","pod-security.kubernetes.io/enforce":"restricted","pod-security.kubernetes.io/enforce-version":"latest","pod-security.kubernetes.io/warn":"restricted"}')
+  kubectl patch namespace "$NAMESPACE" --type=merge -p "$patch" >/dev/null
 }
 # Before anything is changed.
 check_target_binding adopt
@@ -262,7 +275,7 @@ check_release ferrum-dp '^(ferrum-dp)$'
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
 
-ensure_namespace
+ensure_namespace_exists
 # Acquire the deployment Lease and establish target binding (matching `ferrum-bastion deploy`, BST-5002/5210).
 acquire_lease
 check_target_binding adopt
@@ -270,14 +283,16 @@ create_absent_stdin <<'BASTION_TARGET_EOF'
 {"apiVersion":"v1","data":{"target":"ap-south"},"kind":"ConfigMap","metadata":{"labels":{"bastion.ferrumedge.com/environment":"production","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"global-edge"},"name":"ferrum-bastion-target","namespace":"ferrum-edge"}}
 BASTION_TARGET_EOF
 check_target_binding present
+reconcile_namespace
 renew_lease
 create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
+renew_lease
 apply -f manifests/external-secrets.yaml
-renew_lease
 check_release ferrum-cp '^(ferrum-cp)$'
-helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
 renew_lease
+helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
 check_release ferrum-dp '^(ferrum-dp)$'
+renew_lease
 helm upgrade --install ferrum-dp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-dp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"

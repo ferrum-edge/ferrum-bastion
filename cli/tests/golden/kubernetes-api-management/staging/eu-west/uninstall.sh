@@ -9,6 +9,7 @@ CONTEXT="${KUBE_CONTEXT:-}"
 [ -n "$CONTEXT" ] || CONTEXT=staging-eu-west
 NAMESPACE=ferrum
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
+KUBECTL_TIMEOUT="${KUBECTL_TIMEOUT:-30s}"
 
 # Match deploy.sh and the CLI runner: drop Helm cluster, namespace and driver overrides so
 # helm targets the exact context and kubeconfig selected here.
@@ -17,7 +18,7 @@ for _v in "${!HELM_KUBE@}"; do
   unset "$_v"
 done
 unset _v
-kubectl() { command kubectl --context "$CONTEXT" "$@"; }
+kubectl() { command kubectl --context "$CONTEXT" --request-timeout="$KUBECTL_TIMEOUT" "$@"; }
 helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
 OWNER=shop/staging/managed
@@ -178,11 +179,15 @@ check_release ferrum-foundry '^(ferrum-foundry)$'
 check_release ferrum-edge '^(ferrum-edge)$'
 check_release ferrum-postgres '^(ferrum-postgres)$'
 
+check_release ferrum-nexus '^(ferrum-nexus)$'
 renew_lease
 helm uninstall ferrum-nexus --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-foundry '^(ferrum-foundry)$'
 renew_lease
 helm uninstall ferrum-foundry --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-edge '^(ferrum-edge)$'
 renew_lease
 helm uninstall ferrum-edge --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"
+check_release ferrum-postgres '^(ferrum-postgres)$'
 renew_lease
 helm uninstall ferrum-postgres --namespace "$NAMESPACE" --ignore-not-found --wait --timeout "$HELM_TIMEOUT"

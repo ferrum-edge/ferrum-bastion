@@ -9,6 +9,7 @@ CONTEXT="${KUBE_CONTEXT:-}"
 [ -n "$CONTEXT" ] || CONTEXT=prod-eu-west
 NAMESPACE=ferrum
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
+KUBECTL_TIMEOUT="${KUBECTL_TIMEOUT:-30s}"
 # Match the CLI runner: drop Helm cluster, namespace and driver overrides so helm targets the
 # same cluster, namespace and release storage as kubectl.
 unset HELM_NAMESPACE HELM_DRIVER HELM_DRIVER_SQL_CONNECTION_STRING
@@ -16,7 +17,7 @@ for _v in "${!HELM_KUBE@}"; do
   unset "$_v"
 done
 unset _v
-kubectl() { command kubectl --context "$CONTEXT" "$@"; }
+kubectl() { command kubectl --context "$CONTEXT" --request-timeout="$KUBECTL_TIMEOUT" "$@"; }
 helm() { command helm --kube-context "$CONTEXT" "$@"; }
 
 # Server-side apply only: client-side apply copies objects into an annotation.
@@ -230,6 +231,31 @@ create_absent() {
     fi
   fi
 }
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  else
+    refuse "sha256sum or shasum is required to verify NEXUS_SECRET_KEY (BST-6113)"
+  fi
+}
+NEXUS_SECRET_NAME=ferrum-nexus-credentials
+# If ConfigMap ferrum-bastion-target carries a retained nexusEsoFingerprint, verify
+# the Nexus Secret matches it before Helm upgrades Nexus.
+verify_nexus_key_against_binding() {
+  local cm_fp b64 key_len actual_fp
+  cm_fp=$(kubectl -n "$NAMESPACE" get configmap "$TARGET_BINDING_CM" --ignore-not-found -o 'jsonpath={.data.nexusEsoFingerprint}')
+  [ -n "$cm_fp" ] || return 0
+  b64=$(kubectl -n "$NAMESPACE" get secret "$NEXUS_SECRET_NAME" --ignore-not-found -o 'jsonpath={.data.secret-key}')
+  [ -n "$b64" ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME is missing secret-key while ConfigMap $NAMESPACE/$TARGET_BINDING_CM records nexusEsoFingerprint (BST-6113)"
+  key_len=$(printf '%s' "$b64" | base64 -d | wc -c | tr -d '[:space:]')
+  [ "$key_len" -ge 32 ] || refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key is shorter than 32 bytes (BST-6112)"
+  actual_fp="sha256:$(printf '%s' "$b64" | base64 -d | sha256_stdin)"
+  if [ "$actual_fp" != "$cm_fp" ]; then
+    refuse "Secret $NAMESPACE/$NEXUS_SECRET_NAME/secret-key does not match nexusEsoFingerprint recorded on ConfigMap $NAMESPACE/$TARGET_BINDING_CM (BST-6113)"
+  fi
+}
 # Before anything is changed.
 check_target_binding adopt
 check_release ferrum-edge '^(ferrum-edge)$'
@@ -249,13 +275,15 @@ renew_lease
 create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-nexus-db ferrum-nexus-db present
+renew_lease
 apply -f manifests/external-secrets.yaml
-renew_lease
 check_release ferrum-edge '^(ferrum-edge)$'
+renew_lease
 helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
-renew_lease
 check_release ferrum-foundry '^(ferrum-foundry)$'
-helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
 renew_lease
+helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+verify_nexus_key_against_binding
 check_release ferrum-nexus '^(ferrum-nexus)$'
+renew_lease
 helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"

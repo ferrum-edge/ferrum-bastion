@@ -447,6 +447,11 @@ pub struct DeploymentRecord {
     /// while the original VM is still running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vm_host_ids: BTreeMap<String, String>,
+    /// VM hosts whose Bastion ownership was verified by a SUCCEEDED `site.yml` converge (never
+    /// populated by `identify.yml` alone or by failed deploys/replaced hosts). Only hosts in this
+    /// map with matching pre-run machine IDs qualify for automatic legacy target adoption.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_verified_host_ids: BTreeMap<String, String>,
     /// Non-secret SHA-256 fingerprint (`"sha256:<hex>"`) of `NEXUS_SECRET_KEY` deployed for a
     /// non-Kubernetes target (Compose or VM), retained across data-keeping destroys (and across
     /// `--delete-data` destroys when Nexus used a referenced external database) so a redeploy
@@ -778,6 +783,7 @@ impl DeploymentRecord {
             kubernetes: None,
             vm_hosts: Vec::new(),
             vm_host_ids: BTreeMap::new(),
+            vm_verified_host_ids: BTreeMap::new(),
             nexus_key_fingerprint: None,
             nexus_storages: Vec::new(),
             compose_postgres_created: false,

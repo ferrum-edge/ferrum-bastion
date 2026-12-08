@@ -532,7 +532,7 @@ pub struct TargetBindingEsoMeta {
     pub nexus_storage: Option<String>,
 }
 
-fn merge_target_binding_nexus_storage(
+pub(crate) fn merge_target_binding_nexus_storage(
     existing: Option<&str>,
     incoming: Option<&str>,
 ) -> Option<String> {
@@ -1411,12 +1411,31 @@ impl<'a> Executor<'a> {
                         // `ConfigMap/ferrum-bastion-target` — so later rollouts (including from
                         // fresh CI runners) and teardowns detect silent remote-store drift even if
                         // Helm subsequently fails.
+                        // Merge historical local Nexus storages alongside the current layout's
+                        // storage mode so upgrading or switching from a referenced database to
+                        // SQLite never downgrades cluster-side `nexusStorage` provenance.
+                        let mut merged_eso_storage =
+                            nexus_storage_mode(self.ctx.eff, l).map(str::to_string);
+                        if let Some(rec) = crate::state::DeploymentRecord::load(
+                            self.ctx.state,
+                            self.ctx.stack(),
+                            self.ctx.env(),
+                            &tc.target.name,
+                        )? && let Some(k) = rec.kubernetes.as_ref()
+                        {
+                            for st in k.all_nexus_storages() {
+                                merged_eso_storage = merge_target_binding_nexus_storage(
+                                    merged_eso_storage.as_deref(),
+                                    Some(st.as_str()),
+                                );
+                            }
+                        }
                         self.persist_target_binding_eso_metadata(
                             tc,
                             &l.namespace,
                             &verified_fp,
                             Some(&eso_ref),
-                            nexus_storage_mode(self.ctx.eff, l),
+                            merged_eso_storage.as_deref(),
                         )?;
                         if let Some(mut rec) = crate::state::DeploymentRecord::load(
                             self.ctx.state,
@@ -1534,13 +1553,13 @@ impl<'a> Executor<'a> {
                     self.ctx.env(),
                     &tc.target.name,
                 )?;
-                let pre_run_hosts: BTreeSet<String> = pre_run_rec
-                    .as_ref()
-                    .map(|r| r.vm_hosts.iter().cloned().collect())
-                    .unwrap_or_default();
                 let mut expected_host_ids = pre_run_rec
                     .as_ref()
                     .map(|r| r.vm_host_ids.clone())
+                    .unwrap_or_default();
+                let pre_run_verified_ids = pre_run_rec
+                    .as_ref()
+                    .map(|r| r.vm_verified_host_ids.clone())
                     .unwrap_or_default();
                 let is_external = tc
                     .target
@@ -1579,20 +1598,18 @@ impl<'a> Executor<'a> {
                 for h in &self.accept_vm_host_ids {
                     identify_expected_ids.remove(h);
                 }
-                // Authorize legacy untargeted host adoption ONLY per host that was ALREADY
-                // bound to this target in its pre-run DeploymentRecord (`vmHosts`) with a
-                // recorded non-empty machine identity (`vmHostIds`) and is NOT being replaced
-                // via `--accept-vm-host-id`. Both `identify.yml` and `site.yml` verify
-                // `bastion_expected_host_ids` before `ferrum_host` evaluates `bastion.json`,
-                // so a newly discovered host from another legacy target can never be adopted.
+                // Authorize legacy untargeted host adoption ONLY per host whose ownership was
+                // already verified by a SUCCEEDED `site.yml` converge (`vmVerifiedHostIds`) with
+                // a matching pre-run machine identity (excluding newly discovered hosts whose
+                // `identify.yml` succeeded before `site.yml` failed, and excluding hosts replaced
+                // via `--accept-vm-host-id`).
                 let legacy_adopt_hosts: Vec<String> = if tc.had_prior_state {
                     allowed_hosts
                         .iter()
                         .filter(|h| {
-                            pre_run_hosts.contains(*h)
-                                && identify_expected_ids
-                                    .get(*h)
-                                    .is_some_and(|id| !id.is_empty())
+                            pre_run_verified_ids.get(*h).is_some_and(|vid| {
+                                !vid.is_empty() && identify_expected_ids.get(*h) == Some(vid)
+                            })
                         })
                         .cloned()
                         .collect()
@@ -1915,6 +1932,9 @@ impl<'a> Executor<'a> {
                         }
                         if let Some(host_id) = id {
                             rec.vm_host_ids.insert(h.clone(), host_id.clone());
+                            if !host_id.is_empty() {
+                                rec.vm_verified_host_ids.insert(h.clone(), host_id.clone());
+                            }
                         }
                     }
                     rec.vm_hosts.sort();
@@ -3295,8 +3315,18 @@ impl<'a> Executor<'a> {
                 ),
             ));
         }
+        // An existing ESO binding written before `nexusStorage` existed carries implicit unknown
+        // storage history: preserve that uncertainty as `unknown-legacy` so switching to `sqlite`
+        // or `managed-postgres` cannot downgrade a surviving referenced database's provenance.
+        let effective_existing_storage = match (
+            existing.fingerprint.as_deref(),
+            existing.nexus_storage.as_deref(),
+        ) {
+            (Some(_), None) => Some("unknown-legacy"),
+            (_, st) => st,
+        };
         let merged_storage =
-            merge_target_binding_nexus_storage(existing.nexus_storage.as_deref(), nexus_storage);
+            merge_target_binding_nexus_storage(effective_existing_storage, nexus_storage);
         let mut data = serde_json::Map::new();
         data.insert("target".into(), json!(tc.target.name));
         data.insert("nexusEsoFingerprint".into(), json!(fp));
@@ -3364,6 +3394,46 @@ impl<'a> Executor<'a> {
         }
         for o in self.rendered_objects(tc, &lay.manifests)? {
             if self.live_owner(tc, &o.resource, &o.name)? == LiveOwner::Ours {
+                return Ok(true);
+            }
+        }
+        // Also scan both controller CRD types independently of the current layout so a legacy
+        // ExternalSecret or Certificate left by an interrupted deploy of another target cannot be
+        // overlooked by an Edge-only target without prior state.
+        let selector = render::owner_selector(self.ctx.eff);
+        for crd in [
+            "externalsecret.external-secrets.io",
+            "certificate.cert-manager.io",
+        ] {
+            let spec = tc.kubectl(&["get", crd, "-l", &selector, "-o", "name"]);
+            let out = self.probe(&spec)?;
+            if out.timed_out {
+                return Err(BastionError::failure(
+                    "BST-5304",
+                    format!(
+                        "timed out inspecting legacy {crd} objects in namespace {}",
+                        lay.namespace
+                    ),
+                ));
+            }
+            if !out.success() {
+                let err_l = out.stderr.to_ascii_lowercase();
+                if err_l.contains("the server doesn't have a resource type")
+                    || err_l.contains("no matches for kind")
+                    || err_l.contains("could not find the requested resource")
+                {
+                    continue;
+                }
+                return Err(BastionError::failure(
+                    "BST-5304",
+                    format!(
+                        "could not inspect legacy {crd} objects in namespace {}: {}",
+                        lay.namespace,
+                        self.redactor.redact(out.stderr.trim())
+                    ),
+                ));
+            }
+            if !out.stdout.trim().is_empty() {
                 return Ok(true);
             }
         }
@@ -4975,8 +5045,10 @@ impl<'a> Executor<'a> {
             ));
         }
         let known_pg_uid = known_pg_without_nexus_pvc_uid(prev_k8s.as_ref());
-        let has_trusted_fp =
-            marker_fp.is_some() || gen_record_fp.is_some() || ext_record_fp.is_some();
+        let has_trusted_fp = marker_fp.is_some()
+            || cm_eso_fp.is_some()
+            || gen_record_fp.is_some()
+            || ext_record_fp.is_some();
         let rec_deployed_secret_key = prev_k8s.as_ref().is_some_and(|k| {
             k.secret_keys
                 .get("ferrum-nexus-credentials")
@@ -5796,6 +5868,11 @@ impl<'a> Executor<'a> {
                             .contains_key(secretplan::NEXUS_SECRET_KEY)
                         && !p.secret_keys.contains_key("ferrum-nexus-credentials")
                 });
+            let already_authorized_remap = self
+                .remapped_nexus_eso
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&tc.target.name);
             let pre_helm_unusable_eso_key = live_creds_exists
                 && live_creds_is_eso
                 && match self.read_k8s_nexus_secret_key_fp(tc, ns, "ferrum-nexus-credentials") {
@@ -5804,7 +5881,8 @@ impl<'a> Executor<'a> {
                     _ => false,
                 };
             let can_correct_first_attempt = no_nexus_ever_installed
-                && ((!live_creds_exists && !ever_synced) || pre_helm_unusable_eso_key);
+                && ((!live_creds_exists && (!ever_synced || already_authorized_remap))
+                    || pre_helm_unusable_eso_key);
             if !can_correct_first_attempt {
                 return Err(BastionError::failure(
                     "BST-6113",
@@ -5818,20 +5896,26 @@ impl<'a> Executor<'a> {
                 ));
             }
             if pre_helm_unusable_eso_key {
-                // Remove the stale unusable ESO-owned Secret from the failed first mapping so
-                // ESO reconciles a fresh Secret for the corrected mapping, and tell the upcoming
-                // pre-Helm wait to tolerate any transient stale invalid Secret until ESO catches
-                // up within the rollout budget.
+                // Journal the authorized remap to RunRecord BEFORE removing the stale invalid
+                // Secret so a failure or crash before `k8s_manifests` can safely `--resume`
+                // without losing the authorization when the Secret is already gone.
+                self.remapped_nexus_eso
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(tc.target.name.clone());
+                if let Ok(mut run_rec) = crate::state::RunRecord::load(self.ctx.state, &self.run_id)
+                    && run_rec
+                        .remapped_nexus_eso_targets
+                        .insert(tc.target.name.clone())
+                {
+                    run_rec.save(self.ctx.state)?;
+                }
                 self.run(&tc.kubectl(&[
                     "delete",
                     "secret",
                     "ferrum-nexus-credentials",
                     "--ignore-not-found",
                 ]))?;
-                self.remapped_nexus_eso
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(tc.target.name.clone());
             }
         }
         if bound {

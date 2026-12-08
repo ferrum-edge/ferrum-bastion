@@ -548,6 +548,28 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 None => CommandOutput::ok(KUBE_SYSTEM_UID),
             };
         }
+        if (kind == "externalsecret.external-secrets.io" || kind == "certificate.cert-manager.io")
+            && name == "-l"
+        {
+            let short = kind.split('.').next().unwrap_or(kind);
+            let req_ctx = after(&argv, "--context", 1).to_string();
+            let req_ns = after(&argv, "--namespace", 1).to_string();
+            let scope = (req_ctx, req_ns.clone());
+            let mut names: Vec<String> = Vec::new();
+            for ((k, n), labels) in &c.objects {
+                let in_scope = req_ns.is_empty()
+                    || c.object_namespaces
+                        .get(&(k.clone(), n.clone()))
+                        .is_none_or(|scopes| scopes.contains(&scope));
+                if (k == short || k == kind)
+                    && in_scope
+                    && labels.contains("\"bastion.ferrumedge.com/ownership\":\"managed\"")
+                {
+                    names.push(format!("{kind}/{n}"));
+                }
+            }
+            return CommandOutput::ok(&names.join("\n"));
+        }
         if kind == "pvc" && name == "-l" {
             let selector = after(&argv, "-l", 1);
             let want_instance = selector
@@ -5307,20 +5329,44 @@ fn kubernetes_destroy_removes_its_external_secrets_and_certificates() {
 /// content` per line), AlreadyExists for one that exists. Every call is logged.
 const FAKE_KUBECTL: &str = r#"#!/usr/bin/env bash
 set -u
-printf '%s\n' "$*" >>"$FAKE_STATE/log"
+raw_args="$*"
+printf '%s\n' "$raw_args" >>"$FAKE_STATE/log"
 args=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --context|--kubeconfig|-n|--namespace) shift 2 ;;
+    --request-timeout=*) shift ;;
+    --request-timeout) shift 2 ;;
     *) args+=("$1"); shift ;;
   esac
 done
 case "${args[0]}" in
   get)
+    if [ "${args[1]}" = "configmap" ] && [ "${args[2]}" = "ferrum-bastion-target" ] && [[ "$raw_args" == *"{.data.nexusEsoFingerprint}"* ]]; then
+      exit 0
+    fi
     f="$FAKE_STATE/objects/${args[1]}/${args[2]}"
-    if [ -f "$f" ]; then printf '%s' "$(cat "$f")"; fi
+    if [ -f "$f" ]; then
+      val=$(cat "$f")
+      if [ "${args[1]}" = "namespace" ] && [[ "$raw_args" == *"resourceVersion"* ]]; then
+        printf '1|%s' "${val#*|}"
+      else
+        printf '%s' "$val"
+      fi
+    fi
     ;;
   create)
+    if [ "${args[2]:-}" = "manifests/namespace.yaml" ]; then
+      ns_name=$(sed -n 's/^  name: //p' manifests/namespace.yaml | head -1)
+      f="$FAKE_STATE/objects/namespace/${ns_name:-ferrum}"
+      if [ -f "$f" ]; then
+        echo "Error from server (AlreadyExists): namespaces \"${ns_name:-ferrum}\" already exists" >&2
+        exit 1
+      fi
+      mkdir -p "$(dirname "$f")"
+      printf '%s|shop/staging/managed' "${ns_name:-ferrum}" >"$f"
+      exit 0
+    fi
     if [ "${args[2]:-}" = "-" ]; then
       body=$(cat)
       if [[ "$body" == *'"kind":"Lease"'* ]]; then
@@ -21471,7 +21517,16 @@ fn round36_rendered_k8s_deploy_and_uninstall_scripts_enforce_target_binding() {
         format!(
             r#"#!/usr/bin/env bash
 echo "kubectl $*" >> "{log}"
+if [[ "$*" == *" get namespace "* ]]; then
+  if [[ "$*" == *"resourceVersion"* ]]; then
+    printf '1|%s\n' "${{STUB_LABELS:-shop/staging/managed}}"
+  fi
+  exit 0
+fi
 if [[ "$*" == *" get configmap ferrum-bastion-target "* ]]; then
+  if [[ "$*" == *"{{.data.nexusEsoFingerprint}}"* ]]; then
+    exit 0
+  fi
   if [ -f "{log}.bound" ]; then
     cat "{log}.bound"
     exit 0
@@ -21798,6 +21853,34 @@ fn round36_eso_persists_fp_pre_helm_recovers_invalid_first_key_and_honors_rollou
         .is_empty(),
         "helm upgrade ferrum-nexus must not run after ESO key drift"
     );
+    let fk_keep_drifted = k8s_fake_on(&c1);
+    fk_keep_drifted.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    let (code, doc) = f1.json(
+        &fk_keep_drifted,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_ne!(
+        code, 0,
+        "data-keeping destroy must refuse while live ESO Secret still holds drifted key B: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        find(&fk_keep_drifted.calls(), &["helm", "uninstall"]).is_empty(),
+        "drifted live ESO key must stop destroy before uninstalling releases"
+    );
+
+    // Restoring key A in the live ESO Secret allows data-keeping destroy to proceed and retain key A.
+    c1.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_a_b64.clone()}),
+    );
+    c1.lock().unwrap().secret_data.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_a_b64}),
+    );
     let fk_keep = k8s_fake_on(&c1);
     fk_keep.ok(
         &["helm", "list"],
@@ -21807,7 +21890,10 @@ fn round36_eso_persists_fp_pre_helm_recovers_invalid_first_key_and_honors_rollou
         &fk_keep,
         &["destroy", "--env", "staging", "--confirm", "staging"],
     );
-    assert_eq!(code, 0, "data-keeping destroy must succeed: {doc:#}");
+    assert_eq!(
+        code, 0,
+        "data-keeping destroy must succeed after restoring key A: {doc:#}"
+    );
     let rec_after_keep =
         ferrum_bastion::state::DeploymentRecord::load(&st1, "shop", "staging", "eu-west")
             .unwrap()
@@ -22901,6 +22987,8 @@ echo "kubectl $*" >> "{log}"
 if [[ "$*" == *" get namespace "* ]]; then
   if [ "${{STUB_NS_RACE_FOREIGN:-0}}" = "1" ] && [ -f "{log}.ns_created" ]; then
     printf 'ferrum|other/other/managed\n'
+  elif [[ "$*" == *"resourceVersion"* ]]; then
+    printf '1|shop/staging/managed\n'
   fi
   exit 0
 fi
@@ -22925,6 +23013,9 @@ if [[ "$*" == *" get certificate.cert-manager.io "* ]]; then
   exit 1
 fi
 if [[ "$*" == *" get configmap ferrum-bastion-target "* ]]; then
+  if [[ "$*" == *"{{.data.nexusEsoFingerprint}}"* ]]; then
+    exit 0
+  fi
   if [ -f "{log}.bound" ]; then
     cat "{log}.bound"
   fi
@@ -22955,7 +23046,11 @@ fi
 if [[ "$*" == *" replace -f -"* ]]; then
   body=$(cat)
   printf 'replace %s\n' "$body" >> "{log}"
-  touch "{log}.renewed"
+  if [ -f "{log}.renew1" ]; then
+    touch "{log}.renewed"
+  else
+    touch "{log}.renew1"
+  fi
   exit 0
 fi
 exit 0
@@ -23048,6 +23143,7 @@ exit 0
     //    before each release; losing the Lease stops before the second release with BST-5002!
     let _ = std::fs::remove_file(format!("{}.bound", log_file.display()));
     let _ = std::fs::remove_file(format!("{}.lease", log_file.display()));
+    let _ = std::fs::remove_file(format!("{}.renew1", log_file.display()));
     let _ = std::fs::remove_file(format!("{}.renewed", log_file.display()));
     std::fs::write(&log_file, "").unwrap();
     let out = std::process::Command::new("bash")
@@ -23218,5 +23314,721 @@ fn round38_eso_polling_bounded_deadline_and_resume_preserves_remap() {
     assert!(
         reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
         "expected at least 2 ESO key probes across stale-key retry"
+    );
+}
+
+/// Round-39 Sol F1: A failed deploy where `identify.yml` observes a newly added sibling host `gw-2`
+/// before `site.yml` fails MUST NOT promote `gw-2` into `vmVerifiedHostIds` or authorize legacy
+/// target adoption of `gw-2` on retry or destroy.
+#[test]
+fn round39_failed_vm_deploy_cannot_authorize_sibling_adoption_on_retry_or_destroy() {
+    let vm = Fixture::new("vm-gateway");
+    let edge_file = vm.dir.join("r39-edge.txt");
+    std::fs::write(&edge_file, "round39-vm-edge-secret-32-chars00\n").unwrap();
+    let inv_path = vm.dir.join("external-inv.yml");
+    std::fs::write(
+        &inv_path,
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-1:\n          ansible_host: 10.0.0.1\n",
+    )
+    .unwrap();
+    edit_stack(
+        &vm,
+        "    - name: staging\n",
+        &format!(
+            "    - name: staging\n      overrides:\n        secrets:\n          edgeAdminJwt: {{file: {}}}\n          edgeBasicAuthHmac: {{file: {}}}\n          edgeMetricsBearer: {{file: {}}}\n",
+            edge_file.display(),
+            edge_file.display(),
+            edge_file.display(),
+        ),
+    );
+    let stack_path = vm.stack();
+    let raw = std::fs::read_to_string(&stack_path).unwrap();
+    let updated = raw.replace(
+        "hosts:\n              - {name: gw-1, address: 10.20.0.11, user: ubuntu}\n              - {name: gw-2, address: 10.20.0.12, user: ubuntu}",
+        "inventoryFile: external-inv.yml",
+    );
+    assert_ne!(raw, updated);
+    std::fs::write(&stack_path, updated).unwrap();
+    vm.lock();
+
+    let vm_fake = |hosts: Vec<&'static str>, fail_site: bool| {
+        let fk = FakeRunner::new();
+        let inv_json =
+            json!({"ferrum_edge": {"hosts": hosts}, "_meta": {"hostvars": {}}}).to_string();
+        let mk = |pb: &str| {
+            format!(
+                "{}\nPLAY RECAP *********************************************************************\n{}",
+                hosts
+                    .iter()
+                    .map(|h| format!("ok: [{h}] => {{\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook={pb} host={h} host_id=mid-{h}\"}}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                hosts
+                    .iter()
+                    .map(|h| format!("{h} : ok=2 changed=0 unreachable=0 failed=0"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        fk.ok(&["ansible-inventory"], &inv_json);
+        fk.ok(
+            &["ansible-playbook", "playbooks/identify.yml"],
+            &mk("identify"),
+        );
+        if fail_site {
+            fk.fail(
+                &["ansible-playbook", "playbooks/site.yml"],
+                2,
+                "bastion.json on gw-2 records untargeted host",
+            );
+        } else {
+            fk.ok(&["ansible-playbook", "playbooks/site.yml"], &mk("site"));
+        }
+        fk.ok(&["ansible-playbook", "playbooks/verify.yml"], &mk("verify"));
+        fk.ok(&["ansible-playbook", "playbooks/remove.yml"], &mk("remove"));
+        fk
+    };
+
+    // 1) Initial deploy succeeds on `gw-1` -> `vmVerifiedHostIds` records `gw-1: mid-gw-1`.
+    let (code, doc) = vm.json(
+        &vm_fake(vec!["gw-1"], false),
+        &["deploy", "--env", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+
+    // 2) Dynamic inventory adds sibling legacy host `gw-2`. `identify.yml` observes `mid-gw-2`,
+    //    then `site.yml` fails refusing `gw-2`.
+    let (code, doc) = vm.json(
+        &vm_fake(vec!["gw-1", "gw-2"], true),
+        &["deploy", "--env", "staging"],
+    );
+    assert_ne!(code, 0, "{doc:#}");
+
+    // 3) Retry deploy: `gw-2` MUST STILL NOT be in `bastion_adopt_legacy_target_hosts`!
+    let fk_retry = vm_fake(vec!["gw-1", "gw-2"], true);
+    let (code, _) = vm.json(&fk_retry, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0);
+    let retry_calls = fk_retry.calls();
+    let retry_site = find(&retry_calls, &["ansible-playbook", "playbooks/site.yml"]);
+    let retry_args = retry_site[0].argv().join(" ");
+    assert!(
+        retry_args.contains("\"bastion_adopt_legacy_target_hosts\":[\"gw-1\"]")
+            && !retry_args.contains("\"gw-2\",\"bastion")
+            && !retry_args.contains("\"bastion_adopt_legacy_target_hosts\":[\"gw-1\",\"gw-2\"]"),
+        "failed deploy must NEVER authorize legacy adoption of unverified sibling gw-2 on retry: {retry_args}"
+    );
+
+    // 4) Destroy: `gw-2` MUST STILL NOT be in `bastion_adopt_legacy_target_hosts`!
+    let fk_destroy = vm_fake(vec!["gw-1", "gw-2"], false);
+    let (code, doc) = vm.json(
+        &fk_destroy,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let destroy_calls = fk_destroy.calls();
+    let rem = find(
+        &destroy_calls,
+        &["ansible-playbook", "playbooks/remove.yml"],
+    );
+    let rem_args = rem[0].argv().join(" ");
+    assert!(
+        rem_args.contains("\"bastion_adopt_legacy_target_hosts\":[\"gw-1\"]")
+            && !rem_args.contains("\"bastion_adopt_legacy_target_hosts\":[\"gw-1\",\"gw-2\"]"),
+        "destroy must NEVER authorize legacy adoption of unverified sibling gw-2: {rem_args}"
+    );
+}
+
+/// Round-39 Sol F3, F4, F5:
+/// - F4: Normal destroy from the original state directory (where BOTH local and cluster records
+///   hold key A) refuses `BST-6113` when the live ESO Secret drifted to key B.
+/// - F3: After ESO referenced-DB `--delete-data`, a fresh runner migrating to CLI-managed `file:`
+///   with the EXACT matching key A succeeds (counting `nexusEsoFingerprint` as trusted evidence).
+/// - F5: Upgrading an untyped historical ESO binding (lacking `nexusStorage`) while switching to
+///   SQLite preserves `unknown-legacy` on `ConfigMap/ferrum-bastion-target` so later Edge-only
+///   teardowns never discard surviving referenced-DB provenance.
+#[test]
+fn round39_eso_matching_file_key_restore_normal_destroy_drift_and_storage_upgrade() {
+    let key_a = "round39-eso-key-a-at-least-thirty-two-chars!!";
+    let key_b = "round39-eso-key-b-different-thirty-two-chars!";
+    let key_a_b64 = base64::engine::general_purpose::STANDARD.encode(key_a);
+    let key_b_b64 = base64::engine::general_purpose::STANDARD.encode(key_b);
+    let key_a_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(key_a.as_bytes())
+    );
+
+    let f_eso = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-db}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-db}
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key-a}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f_eso, "    - name: staging\n", eso_override);
+    f_eso.lock();
+
+    let cluster = Shared::default();
+    object(&cluster, "secret", "existing-admin-tls", "{}");
+    cluster.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_a_b64.clone()}),
+    );
+
+    // 1) Initial ESO deploy succeeds -> both local record and cluster ConfigMap record key A.
+    let (code, doc) = f_eso.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    // 2) Sol F4: Drift live ESO Secret to key B WITHOUT clearing local fingerprint -> destroy from
+    //    the ORIGINAL state directory MUST fail closed with BST-6113 before uninstalling!
+    cluster.lock().unwrap().secret_data.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_b_b64}),
+    );
+    let fk_drift = k8s_fake_on(&cluster);
+    fk_drift.ok(
+        &["helm", "list"],
+        r#"[{"name":"ferrum-edge"},{"name":"ferrum-nexus"}]"#,
+    );
+    let (code, doc) = f_eso.json(
+        &fk_drift,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_ne!(
+        code, 0,
+        "normal destroy with local fp must still detect live ESO key drift: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-6113"), "{doc:#}");
+    assert!(
+        find(&fk_drift.calls(), &["helm", "uninstall", "ferrum-nexus"]).is_empty(),
+        "ferrum-nexus must not be uninstalled when live ESO Secret drifted"
+    );
+
+    // 3) Sol F5: Simulate upgrading an untyped Round-38 binding (remove `nexusStorage` from
+    //    ConfigMap while keeping `nexusEsoFingerprint`) and switching ESO Nexus to SQLite ->
+    //    `nexusStorage` MUST stay `unknown-legacy` (or `referenced`), NEVER downgrade to `sqlite`!
+    cluster.lock().unwrap().secret_data.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": key_a_b64.clone()}),
+    );
+    cluster
+        .lock()
+        .unwrap()
+        .target_binding_data
+        .get_mut(&("staging-eu-west".into(), "ferrum".into()))
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("nexusStorage");
+    let f_sqlite = k8s_fixture();
+    let sqlite_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-db}
+          nexus:
+            engine: sqlite
+            ownership: managed
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key-a}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f_sqlite, "    - name: staging\n", sqlite_override);
+    f_sqlite.lock();
+    let (code, doc) = f_sqlite.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "upgrade of untyped ESO binding to sqlite must succeed: {doc:#}"
+    );
+    let upgraded_st = cluster
+        .lock()
+        .unwrap()
+        .target_binding_data
+        .get(&("staging-eu-west".into(), "ferrum".into()))
+        .and_then(|v| v.get("nexusStorage"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    assert_eq!(
+        upgraded_st.as_deref(),
+        Some("unknown-legacy"),
+        "untyped historical ESO binding must preserve unknown-legacy instead of downgrading to sqlite"
+    );
+
+    // 4) Sol F3: Destroy with `--delete-data` (retaining `ConfigMap/ferrum-bastion-target` with
+    //    `nexusEsoFingerprint(A)` and removing `ferrum-nexus-credentials`), then from a FRESH
+    //    runner switch to CLI-managed `file:` with the EXACT matching key A -> MUST SUCCEED!
+    let (code, doc) = f_eso.json(
+        &k8s_fake_on(&cluster),
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--confirm",
+            "staging",
+            "--delete-data",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        cluster
+            .lock()
+            .unwrap()
+            .target_binding_data
+            .get(&("staging-eu-west".into(), "ferrum".into()))
+            .and_then(|v| v.get("nexusEsoFingerprint"))
+            .and_then(Value::as_str),
+        Some(key_a_fp.as_str())
+    );
+    let f_file_match = k8s_fixture();
+    let db_file = f_file_match.dir.join("ref-db.txt");
+    let sec_file = f_file_match.dir.join("common-sec.txt");
+    let key_file = f_file_match.dir.join("nexus-a.txt");
+    std::fs::write(
+        &db_file,
+        "postgres://u:p@db.example.com:5432/ferrum?sslmode=require\n",
+    )
+    .unwrap();
+    std::fs::write(&sec_file, "common-secret-value-at-least-32-chars!\n").unwrap();
+    std::fs::write(&key_file, format!("{key_a}\n")).unwrap();
+    let file_ov = format!(
+        "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url: {{file: {db}}}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url: {{file: {db}}}
+        secrets:
+          edgeAdminJwt: {{file: {sec}}}
+          edgeBasicAuthHmac: {{file: {sec}}}
+          edgeMetricsBearer: {{file: {sec}}}
+          nexusSecretKey: {{file: {key}}}
+          nexusBootstrapToken: {{file: {sec}}}
+",
+        db = db_file.display(),
+        sec = sec_file.display(),
+        key = key_file.display(),
+    );
+    edit_stack(&f_file_match, "    - name: staging\n", &file_ov);
+    f_file_match.lock();
+    let (code, doc) = f_file_match.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 0,
+        "fresh runner migrating from ESO to file: with exact matching key A must succeed: {doc:#}"
+    );
+}
+
+/// Round-39 Sol F6 & F10:
+/// - F6: CLI target binding scans `externalsecret.external-secrets.io` and
+///   `certificate.cert-manager.io` independently of the current layout, so an Edge-only target
+///   without prior state refuses (`BST-5210`) a namespace holding a legacy owned `ExternalSecret`.
+/// - F10: First-attempt ESO remap journals `remappedNexusEsoTargets` to `RunRecord` BEFORE
+///   deleting the stale invalid Secret; if a later managed Secret write fails in `k8s_secrets`
+///   BEFORE `k8s_manifests`, `--resume` honors the journaled remap even though `ExternalSecret`
+///   has `ever_synced = true` and the Secret is already deleted.
+#[test]
+fn round39_cli_target_binding_detects_legacy_crds_outside_layout_and_resume_before_manifest() {
+    // Part 1 (Sol F6): Legacy owned ExternalSecret blocks fresh Edge-only target `green`.
+    let c_crd = Shared::default();
+    object(
+        &c_crd,
+        "namespace",
+        "ferrum",
+        r#"{"bastion.ferrumedge.com/stack":"shop","bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed"}"#,
+    );
+    object(
+        &c_crd,
+        "externalsecret",
+        "ferrum-nexus-credentials",
+        r#"{"bastion.ferrumedge.com/stack":"shop","bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed"}"#,
+    );
+    let f_edge = k8s_fixture();
+    edit_stack(
+        &f_edge,
+        "        - name: eu-west\n",
+        "        - name: green\n",
+    );
+    edit_stack(
+        &f_edge,
+        "    - name: staging\n",
+        "    - name: staging\n      overrides:\n        products:\n          foundry:\n            enabled: false\n          nexus:\n            enabled: false\n",
+    );
+    f_edge.lock();
+    let (code, doc) = f_edge.json(&k8s_fake_on(&c_crd), &["deploy", "--env", "staging"]);
+    assert_eq!(
+        code, 5,
+        "legacy owned ExternalSecret outside Edge-only layout must block binding with BST-5210: {doc:#}"
+    );
+    assert!(doc.to_string().contains("BST-5210"), "{doc:#}");
+
+    // Part 2 (Sol F10): Failure in `k8s_secrets` AFTER deleting stale ESO Secret (before
+    // `k8s_manifests`) still resumes cleanly via journaled `remappedNexusEsoTargets`.
+    let f = k8s_fixture();
+    let sec_file = f.dir.join("r39-sec.txt");
+    let db_file = f.dir.join("r39-db.txt");
+    std::fs::write(
+        &sec_file,
+        "round39-edge-managed-secret-at-least-32-chars!\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &db_file,
+        "postgres://u:p@db.example.com:5432/ferrum?sslmode=require\n",
+    )
+    .unwrap();
+    let ov = format!(
+        "    - name: staging
+      rollout:
+        healthTimeoutSeconds: 120
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url: {{file: {db}}}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url: {{file: {db}}}
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}}
+          edgeBasicAuthHmac:
+            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}}
+          edgeMetricsBearer:
+            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}}
+          nexusSecretKey:
+            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/bad-key}}
+          nexusBootstrapToken:
+            externalSecret: {{storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}}
+",
+        db = db_file.display(),
+    );
+    let _ = sec_file;
+    edit_stack(&f, "    - name: staging\n", &ov);
+    f.lock();
+
+    let cluster = Shared::default();
+    object(&cluster, "secret", "existing-admin-tls", "{}");
+    cluster
+        .lock()
+        .unwrap()
+        .helm_history
+        .insert("ferrum-nexus".into(), "[]".into());
+    let short_b64 = base64::engine::general_purpose::STANDARD.encode("too-short-key");
+    let valid_b64 = base64::engine::general_purpose::STANDARD
+        .encode("round39-resumed-valid-eso-key-thirty-two-chars!!");
+    cluster.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": short_b64}),
+    );
+    // First deploy creates ExternalSecret (synced with short key) and fails BST-6112 pre-Helm.
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0);
+    assert!(doc.to_string().contains("BST-6112"), "{doc:#}");
+
+    // Remap remoteKey; fail `kubectl apply` on managed Secret `ferrum-edge-db` AFTER
+    // `verify_external_secret_nexus_handoff` already journaled the remap and deleted the stale
+    // `ferrum-nexus-credentials` Secret (so `k8s_secrets` fails BEFORE `k8s_manifests`).
+    edit_stack(&f, "staging/bad-key", "staging/good-key");
+    f.lock();
+    let fk_fail = k8s_fake_on(&cluster);
+    fk_fail.on_fn(&["kubectl", "apply"], |spec| {
+        if spec
+            .stdin
+            .as_deref()
+            .is_some_and(|b| String::from_utf8_lossy(b).contains("ferrum-edge-db"))
+        {
+            CommandOutput::failed(1, "transient secret apply error")
+        } else {
+            CommandOutput::ok("")
+        }
+    });
+    let (code, doc) = f.json(&fk_fail, &["deploy", "--env", "staging"]);
+    assert_ne!(
+        code, 0,
+        "transient managed Secret apply must fail k8s_secrets: {doc:#}"
+    );
+    let run_id = doc["runId"].as_str().unwrap().to_string();
+    assert!(
+        !cluster
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key(&("secret".into(), "ferrum-nexus-credentials".into())),
+        "stale invalid Secret must have been deleted before failure"
+    );
+
+    // Now `--resume`: `k8s_secrets` reruns with `ferrum-nexus-credentials` absent and old
+    // `ExternalSecret` still showing `ever_synced = true`. Because the remap was journaled before
+    // deletion, `--resume` MUST succeed!
+    cluster.lock().unwrap().eso_auto_sync.insert(
+        "ferrum-nexus-credentials".into(),
+        json!({"secret-key": valid_b64}),
+    );
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &["deploy", "--env", "staging", "--resume", &run_id],
+    );
+    assert_eq!(
+        code, 0,
+        "--resume after failure inside k8s_secrets post-delete must honor journaled remap: {doc:#}"
+    );
+}
+
+/// Round-39 Sol F2, F7, F8:
+/// - F2: Standalone ESO `deploy.sh` refuses (`BST-6113`) when `ConfigMap/ferrum-bastion-target`
+///   binds a different `nexusEsoRef` or `Secret/ferrum-nexus-credentials` mismatches
+///   `nexusEsoFingerprint`.
+/// - F7: Standalone `deploy.sh` never patches/applies an existing namespace before `acquire_lease`,
+///   and reconciles namespace labels via `resourceVersion`-conditioned `kubectl patch` after Lease
+///   acquisition.
+/// - F8: Standalone `deploy.sh` bounds `kubectl` with `--request-timeout=` and runs `renew_lease`
+///   AFTER `check_release` immediately before `helm upgrade --install`.
+#[test]
+fn round39_standalone_eso_remap_guard_ns_reconcile_after_lease_and_renew_after_check_release() {
+    let f = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          edge:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-db}
+          nexus:
+            engine: postgres
+            ownership: referenced
+            url:
+              externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-db}
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key-v2}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f, "    - name: staging\n", eso_override);
+    f.lock();
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "render",
+            "--env",
+            "staging",
+            "--out",
+            &out_dir.path().display().to_string(),
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let target_dir = std::path::PathBuf::from(doc["targets"][0]["dir"].as_str().unwrap());
+    let deploy_sh = target_dir.join("deploy.sh");
+    let script_text = std::fs::read_to_string(&deploy_sh).unwrap();
+    // Sol F8: `--request-timeout=` on kubectl and `check_release` immediately followed by `renew_lease`.
+    assert!(script_text.contains("--request-timeout=\"$KUBECTL_TIMEOUT\""));
+    assert!(
+        script_text.contains("check_release ferrum-nexus '^(ferrum-nexus)$'\nrenew_lease\nhelm upgrade --install ferrum-nexus"),
+        "renew_lease must run AFTER check_release immediately before helm upgrade"
+    );
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let log_file = bin_dir.path().join("calls.log");
+    let kubectl_stub = bin_dir.path().join("kubectl");
+    let helm_stub = bin_dir.path().join("helm");
+    std::fs::write(
+        &kubectl_stub,
+        format!(
+            r#"#!/usr/bin/env bash
+echo "kubectl $*" >> "{log}"
+if [[ "$*" == *" get namespace "* ]]; then
+  if [[ "$*" == *"resourceVersion"* ]]; then
+    printf '42|shop/staging/managed\n'
+  elif [[ "$*" == *"metadata.name"* ]]; then
+    printf 'ferrum|shop/staging/managed\n'
+  else
+    printf 'shop/staging/managed\n'
+  fi
+  exit 0
+fi
+if [[ "$*" == *" get configmap ferrum-nexus-key-marker "* ]]; then
+  exit 0
+fi
+if [[ "$*" == *" get configmap ferrum-bastion-target "* ]]; then
+  if [[ "$*" == *"{{.data.nexusEsoFingerprint}}|{{.data.nexusEsoRef}}"* ]]; then
+    if [ "${{STUB_ESO_REF_CONFLICT:-0}}" = "1" ]; then
+      printf 'sha256:aaaa|{{"storeKind":"ClusterSecretStore","storeName":"vault","remoteKey":"staging/nexus-key-v1"}}\n'
+    fi
+    exit 0
+  fi
+  printf 'ferrum-bastion-target|shop/staging/managed|eu-west\n'
+  exit 0
+fi
+if [[ "$*" == *" get lease "* ]]; then
+  if [ "${{STUB_LEASE_HELD:-0}}" = "1" ]; then
+    printf '9|shop/staging/managed|other-run|2026-12-08T00:00:00Z\n'
+  elif [ -f "{log}.lease" ]; then
+    cat "{log}.lease"
+  fi
+  exit 0
+fi
+if [[ "$*" == *" create -f -"* ]]; then
+  body=$(cat)
+  if [[ "$body" == *'"kind":"Lease"'* ]]; then
+    if [ "${{STUB_LEASE_HELD:-0}}" = "1" ]; then
+      echo 'Error from server (AlreadyExists): leases "bastion.shop.staging" already exists' >&2
+      exit 1
+    fi
+    holder=$(printf '%s' "$body" | sed -n 's/.*"holderIdentity":"\([^"]*\)".*/\1/p')
+    printf '1|shop/staging/managed|%s|2026-12-08T00:00:00Z\n' "$holder" > "{log}.lease"
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            log = log_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &helm_stub,
+        format!(
+            "#!/usr/bin/env bash\necho \"helm $*\" >> \"{}\"\nexit 0\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&kubectl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&helm_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1) Sol F7: Held Lease blocks deploy.sh BEFORE any namespace patch or apply!
+    std::fs::write(&log_file, "").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&deploy_sh)
+        .env("PATH", &path_env)
+        .env("STUB_LEASE_HELD", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BST-5002"));
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        !log.contains("patch namespace") && !log.contains("apply --server-side"),
+        "existing namespace must NOT be mutated while Lease is held: {log}"
+    );
+
+    // 2) Sol F2: Conflicting `nexusEsoRef` on `ConfigMap/ferrum-bastion-target` refuses BST-6113
+    //    BEFORE applying `manifests/external-secrets.yaml` or running Helm, while `reconcile_namespace`
+    //    uses `resourceVersion: "42"` after acquiring the Lease!
+    let _ = std::fs::remove_file(format!("{}.lease", log_file.display()));
+    std::fs::write(&log_file, "").unwrap();
+    let out = std::process::Command::new("bash")
+        .arg(&deploy_sh)
+        .env("PATH", &path_env)
+        .env("STUB_ESO_REF_CONFLICT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "conflicting nexusEsoRef must fail BST-6113"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("BST-6113"));
+    let log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log.contains("patch namespace ferrum --type=merge")
+            && log.contains("\"resourceVersion\":\"42\""),
+        "reconcile_namespace must patch namespace with observed resourceVersion after Lease: {log}"
+    );
+    assert!(
+        !log.contains("external-secrets.yaml") && !log.contains("helm upgrade"),
+        "conflicting nexusEsoRef must stop before applying ExternalSecret or running Helm: {log}"
     );
 }
