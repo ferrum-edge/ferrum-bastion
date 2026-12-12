@@ -1,0 +1,28 @@
+# dev overlay: one replica, smaller resources, no PodDisruptionBudget (a single replica with
+# minAvailable 1 would block every node drain).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+labels:
+  - includeSelectors: false
+    pairs:
+      bastion.ferrumedge.com/environment: dev
+replicas:
+  - name: ferrum-edge-ferrum-gateway
+    count: 1
+patches:
+  - target: {kind: PodDisruptionBudget, name: ferrum-edge-ferrum-gateway}
+    patch: |-
+      $patch: delete
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: ferrum-edge-ferrum-gateway
+  - target: {kind: Deployment, name: ferrum-edge-ferrum-gateway}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {cpu: "1", memory: 256Mi}

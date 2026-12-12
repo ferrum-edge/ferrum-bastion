@@ -1,0 +1,61 @@
+# Ferrum Edge on an EC2 Auto Scaling group behind a Network Load Balancer, provisioned with the
+# aws-vm-fleet blueprint (terraform/blueprints/aws-vm-fleet, experimental). The instances install
+# the sha256-verified release binary through cloud-init, so this vm target lists no hosts and
+# Bastion does not run Ansible: `provision` runs tofu init/plan, shows the plan, and applies it
+# only after confirmation; `verify` checks the blueprint's gateway_endpoints output.
+#
+#   ferrum-bastion lock
+#   ferrum-bastion provision --env staging          # review the plan, then confirm
+#   ferrum-bastion verify --env staging
+#   ferrum-bastion destroy --env staging --confirm staging --delete-data   # the whole blueprint
+#
+# Bastion passes products.edge to the blueprint: edge_mode from products.edge.mode and
+# resources_yaml from the content of products.edge.configFile (gateway/resources.yaml), so do
+# not set those two variables. Other Edge settings for these instances are blueprint variables;
+# secrets are Secrets Manager references (edge_secret_env / secret_arns), never values.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+  environments:
+    - name: staging
+      targets:
+        - name: eu-west-1
+          type: vm
+          region: eu-west-1
+          infrastructure:
+            provider: aws
+            ownership: managed
+            blueprint: aws-vm-fleet
+            tool: tofu
+            backend:
+              type: s3
+              config:
+                bucket: example-tofu-state
+                key: ferrum/shop/staging/eu-west-1.tfstate
+                region: eu-west-1
+                encrypt: true
+                use_lockfile: true
+            variables:
+              # Brownfield network: looked up, nothing created.
+              vpc_id: vpc-0123456789abcdef0
+              private_subnet_ids: [subnet-0aaaaaaaaaaaaaaa1, subnet-0aaaaaaaaaaaaaaa2, subnet-0aaaaaaaaaaaaaaa3]
+              lb_internal: true
+              proxy_ingress_cidrs: [10.0.0.0/8]
+              health_check_mode: tcp
+              instance_type: c7g.large
+              min_size: 2
+              max_size: 4
+              desired_capacity: 2
+              edge_env: {FERRUM_LOG_LEVEL: info}
+              edge_secret_env:
+                FERRUM_ADMIN_JWT_SECRET_AWS: arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf
+              secret_arns:
+                - arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf

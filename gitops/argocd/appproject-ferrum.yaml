@@ -1,0 +1,22 @@
+# Argo CD AppProject restricting the Ferrum Applications to the deploy repo and to one destination
+# (cluster and namespace) per environment: the staging and production clusters of the example
+# stack, namespace `ferrum` in each. Cluster-scoped kinds are limited to the Namespace created from
+# manifests/. List exactly the destinations of your environments; tests/e2e/kubernetes/static.sh
+# checks that every Application and ApplicationSet destination is listed here.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: ferrum
+  namespace: argocd
+spec:
+  description: Bastion-rendered Ferrum application releases
+  sourceRepos:
+    - https://git.example.com/platform/ferrum-deploy.git
+  destinations:
+    - server: https://staging.k8s.example.com
+      namespace: ferrum
+    - server: https://prod.k8s.example.com
+      namespace: ferrum
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace

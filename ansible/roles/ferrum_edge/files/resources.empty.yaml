@@ -1,0 +1,14 @@
+# Default file-mode resources document: valid and empty (no proxies). Gateway resources are
+# customer content (ADR-0005): replace this file with your own document (ferrum_edge_config_src).
+# Format: ferrum-edge docs/configuration.md "File Mode".
+# Validate before use:  ferrum-edge validate --mode file --spec <path>
+version: "1"
+resource_counts:
+  proxies: 0
+  consumers: 0
+  plugin_configs: 0
+  upstreams: 0
+proxies: []
+consumers: []
+plugin_configs: []
+upstreams: []

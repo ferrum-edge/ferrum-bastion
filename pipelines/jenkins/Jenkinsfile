@@ -1,0 +1,108 @@
+// Ferrum Bastion declarative pipeline for Jenkins (template). Copy to Jenkinsfile in the repository
+// holding ferrum-stack.yaml / ferrum-stack.lock, and copy pipelines/scripts/*.sh to ci/ferrum-bastion/.
+// Use a Multibranch Pipeline so change requests (pull requests) get plan-only builds.
+//
+// Change requests: validate + lock --check + plan (plan JSON archived). No deploy.
+// main:            plan, then an `input` approval restricted to a submitter group, then deploy and verify.
+//                  Approval stages run without an agent, so waiting for a human holds no executor.
+//                  Each deploy re-plans and refuses to run if the plan differs from the approved one.
+//
+// Credentials: Jenkins credentials of type "Secret file" bound with withCredentials, only in the
+// deploy stages. Prefer workload identity of the agent (IRSA, AKS/GKE workload identity) to any stored
+// cloud key, and give it only to the agents that run the deploy stages: the Plan stage runs a change
+// request's own scripts and needs no cloud identity (`ferrum-bastion plan` calls no cloud or cluster
+// API). Bastion resolves stack secret references itself at deploy time (ADR-0006).
+// Bastion never writes gateway resources (ADR-0005).
+//
+// Set by an administrator as job or folder environment variables: BASTION_CI_IMAGE (digest-pinned
+// image providing bash, curl, jq and your target tools), BASTION_VERSION, BASTION_ASSET,
+// BASTION_SHA256. Credentials IDs: ferrum-bastion-kubeconfig-staging and
+// ferrum-bastion-kubeconfig-production (Secret file; kubeconfig whose context equals the stack target's
+// kubernetes.context; drop the bindings for compose/vm-only stacks). Approver group: ferrum-deployers.
+
+def installBastion() {
+  sh '''#!/usr/bin/env bash
+    set -euo pipefail
+    echo "$BASTION_CI_IMAGE" | grep -Eq '@sha256:[0-9a-f]{64}$' || { echo "BASTION_CI_IMAGE must be pinned by digest"; exit 1; }
+    bash ci/ferrum-bastion/install-ferrum-bastion.sh
+  '''
+}
+
+pipeline {
+  agent none
+
+  options {
+    timeout(time: 2, unit: 'DAYS')
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '50', artifactNumToKeepStr: '20'))
+  }
+
+  environment {
+    STACK_DIR = '.'
+  }
+
+  stages {
+    stage('Plan') {
+      agent { docker { image "${env.BASTION_CI_IMAGE}" } }
+      environment { BASTION_BIN_DIR = "${env.WORKSPACE}/.bastion-bin" }
+      options { timeout(time: 30, unit: 'MINUTES') }
+      steps {
+        installBastion()
+        sh 'PATH="$BASTION_BIN_DIR:$PATH" BASTION_ENV=staging bash ci/ferrum-bastion/bastion-plan.sh plan-staging.json'
+        sh 'PATH="$BASTION_BIN_DIR:$PATH" BASTION_ENV=production bash ci/ferrum-bastion/bastion-plan.sh plan-production.json'
+        archiveArtifacts artifacts: 'plan-*.json', fingerprint: true
+        stash name: 'plans', includes: 'plan-*.json'
+      }
+    }
+
+    stage('Approve staging') {
+      when { branch 'main' }
+      options { timeout(time: 24, unit: 'HOURS') }
+      steps {
+        input message: 'Deploy the archived plan-staging.json to staging?', ok: 'Deploy', submitter: 'ferrum-deployers'
+      }
+    }
+
+    stage('Deploy staging') {
+      when { branch 'main' }
+      agent { docker { image "${env.BASTION_CI_IMAGE}" } }
+      environment {
+        BASTION_ENV = 'staging'
+        BASTION_BIN_DIR = "${env.WORKSPACE}/.bastion-bin"
+      }
+      options { timeout(time: 2, unit: 'HOURS') }
+      steps {
+        installBastion()
+        unstash 'plans'
+        withCredentials([file(credentialsId: 'ferrum-bastion-kubeconfig-staging', variable: 'KUBECONFIG')]) {
+          sh 'PATH="$BASTION_BIN_DIR:$PATH" bash ci/ferrum-bastion/bastion-deploy.sh plan-staging.json'
+        }
+      }
+    }
+
+    stage('Approve production') {
+      when { branch 'main' }
+      options { timeout(time: 24, unit: 'HOURS') }
+      steps {
+        input message: 'Deploy the archived plan-production.json to production?', ok: 'Deploy', submitter: 'ferrum-deployers'
+      }
+    }
+
+    stage('Deploy production') {
+      when { branch 'main' }
+      agent { docker { image "${env.BASTION_CI_IMAGE}" } }
+      environment {
+        BASTION_ENV = 'production'
+        BASTION_BIN_DIR = "${env.WORKSPACE}/.bastion-bin"
+      }
+      options { timeout(time: 2, unit: 'HOURS') }
+      steps {
+        installBastion()
+        unstash 'plans'
+        withCredentials([file(credentialsId: 'ferrum-bastion-kubeconfig-production', variable: 'KUBECONFIG')]) {
+          sh 'PATH="$BASTION_BIN_DIR:$PATH" bash ci/ferrum-bastion/bastion-deploy.sh plan-production.json'
+        }
+      }
+    }
+  }
+}

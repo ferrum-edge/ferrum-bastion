@@ -1,0 +1,28 @@
+image:
+  repository: docker.io/ferrumedge/ferrum-foundry
+  digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+auth:
+  existingSecret: ferrum-foundry-credentials
+oauth2Proxy:
+  enabled: true
+  topology: deployment
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    digest: sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+  existingSecret: ferrum-foundry-oauth2-proxy
+  issuerUrl: https://idp.example.com/
+  redirectUrl: https://foundry.example.com/oauth2/callback
+  emailDomains: ["*"]
+  role: admin
+networkPolicy:
+  enabled: true
+  allowedNamespaceSelectors:
+    - matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [foundry.example.com]
+  tls: [{secretName: foundry-tls, hosts: [foundry.example.com]}]

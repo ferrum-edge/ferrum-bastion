@@ -1,0 +1,16 @@
+# Namespace for a Ferrum stack. Pod Security Admission `restricted` is enforced: every Bastion
+# chart and the vendored ferrum-gateway chart run non-root, drop ALL capabilities, use
+# seccomp RuntimeDefault and forbid privilege escalation (verified in the kind e2e).
+# The bastion.ferrumedge.com/* labels are the render-contract ownership labels (section 7).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ferrum
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted
+    bastion.ferrumedge.com/stack: example
+    bastion.ferrumedge.com/environment: dev
+    bastion.ferrumedge.com/ownership: managed

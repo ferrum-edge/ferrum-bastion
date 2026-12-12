@@ -24,10 +24,18 @@ spec:
         edge: 1.0.1
         alloy: 1.0.0
       cliArchives:
-        - {target: x86_64-unknown-linux-gnu, asset: anvil-cli-1.0.0-x86_64-unknown-linux-gnu.tar.gz, sha256: 2414732a76475f2c0bb9abcaba5abe09b6c2da1c2626d857f7b5581bb3e7ab74}
-        - {target: aarch64-apple-darwin, asset: anvil-cli-1.0.0-aarch64-apple-darwin.tar.gz, sha256: a8242306c8c4b1fdebd977471c35549ce613508520ad95f4f435c2f5d22a044b}
-        - {target: x86_64-apple-darwin, asset: anvil-cli-1.0.0-x86_64-apple-darwin.tar.gz, sha256: bf4285cd647e200a177390f0ab68d3b53e3f77ba36f8831314de40b690159795}
-        - {target: x86_64-pc-windows-msvc, asset: anvil-cli-1.0.0-x86_64-pc-windows-msvc.zip, sha256: 482a5b6da1646c16e728b828a8642086057da8e66e6cc9fae73dc9caef2a7364}
+        - target: x86_64-unknown-linux-gnu
+          asset: anvil-cli-1.0.0-x86_64-unknown-linux-gnu.tar.gz
+          sha256: 2414732a76475f2c0bb9abcaba5abe09b6c2da1c2626d857f7b5581bb3e7ab74
+        - target: aarch64-apple-darwin
+          asset: anvil-cli-1.0.0-aarch64-apple-darwin.tar.gz
+          sha256: a8242306c8c4b1fdebd977471c35549ce613508520ad95f4f435c2f5d22a044b
+        - target: x86_64-apple-darwin
+          asset: anvil-cli-1.0.0-x86_64-apple-darwin.tar.gz
+          sha256: bf4285cd647e200a177390f0ab68d3b53e3f77ba36f8831314de40b690159795
+        - target: x86_64-pc-windows-msvc
+          asset: anvil-cli-1.0.0-x86_64-pc-windows-msvc.zip
+          sha256: 482a5b6da1646c16e728b828a8642086057da8e66e6cc9fae73dc9caef2a7364
       checksumsAsset: SHA256SUMS
       sbom: CycloneDX per archive (*.cdx.json)
       releaseUrl: https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.0.0/

@@ -1,0 +1,3 @@
+# Throwaway certificates, tokens and logs written by run.sh
+/.work/
+/target/

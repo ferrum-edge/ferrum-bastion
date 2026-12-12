@@ -1,0 +1,64 @@
+# OpenTelemetry Collector (contrib) configuration receiving traces from Ferrum Edge and Ferrum Alloy.
+# Validated with otel/opentelemetry-collector-contrib:0.161.0 (see ../README.md, "Validation").
+#
+# Senders:
+# - Ferrum Edge: the `otel_tracing` plugin exports OTLP/HTTP **JSON** to the plugin's `endpoint`
+#   (ferrum-edge v1.0.1 docs/plugins.md:2409-2501). Edge reads no OTEL_* variables. It refuses an
+#   `http://` endpoint unless the host is a loopback IP literal or `allow_plaintext: true` is set, so
+#   this receiver serves TLS. Edge verifies the collector certificate against the platform roots, or
+#   against FERRUM_TLS_CA_BUNDLE_PATH when set (that bundle then becomes the SOLE trust anchor for all
+#   of Edge's outbound TLS, backends included: docs/configuration.md:965).
+# - Ferrum Alloy services: OTLP/HTTP **protobuf** (FERRUM_ALLOY_OTLP_ENABLED=true,
+#   FERRUM_ALLOY_OTLP_ENDPOINT=https://<collector>:4318/v1/traces; ferrum-alloy v1.0.0
+#   docs/configuration.md:97-100,324-339). Compression must stay `none`.
+# The OTLP/HTTP receiver accepts both encodings on the same endpoint (chosen by Content-Type).
+#
+# Paths under /etc/otelcol-contrib/tls/ are mounted from a Secret or files you provision; the
+# exporter endpoint and its credentials are placeholders for your tracing backend.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        tls:
+          cert_file: /etc/otelcol-contrib/tls/tls.crt
+          key_file: /etc/otelcol-contrib/tls/tls.key
+  # Alternative used by the upstream Alloy end-to-end example
+  # (ferrum-alloy examples/edge-observability/collector.yaml): Edge on a TLS receiver, Alloy on a
+  # cleartext receiver reachable only inside a private network. Use it only if your Alloy services
+  # cannot verify the collector certificate; how Alloy's exporter selects trust roots is not
+  # documented upstream.
+  # otlp/cluster-internal:
+  #   protocols:
+  #     http:
+  #       endpoint: 0.0.0.0:4319
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  batch:
+    send_batch_size: 1024
+    timeout: 5s
+
+exporters:
+  # Placeholder: your tracing backend (Tempo, Jaeger, a vendor OTLP endpoint, ...).
+  otlp/backend:
+    endpoint: tracing-backend.example.internal:4317
+    tls:
+      ca_file: /etc/otelcol-contrib/tls/backend-ca.crt
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/backend, debug]

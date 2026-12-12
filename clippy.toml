@@ -1,0 +1,6 @@
+# Production code must not unwrap/expect/panic (lints denied in cli/Cargo.toml);
+# tests may, so a failing assertion stays readable.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true

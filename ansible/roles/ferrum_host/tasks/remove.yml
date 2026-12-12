@@ -1,0 +1,169 @@
+# Kernel settings stay in effect until reboot; the files are removed so they are not re-applied.
+- name: Remove host tuning files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/sysctl.d/90-ferrum-bastion.conf
+    - /etc/security/limits.d/90-ferrum-bastion.conf
+
+# Data kept by this removal (bastion_remove_data=false) is marked as this stack's BEFORE
+# bastion.json is removed: if the run is interrupted or a marker write fails, the host still
+# carries its ownership record so a retry (or remove.yml -e bastion_remove_data=true) succeeds.
+# Opens each verified directory via dir_fd + O_NOFOLLOW, verifies .bastion-id inside it, refuses
+# any non-regular existing marker entry (including symlinks and directories), and replaces the
+# marker atomically within dir_fd so no symlink can redirect writes outside the bound directory.
+- name: Verify and mark kept data directories as this stack's
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, stat, sys
+        bindings = json.loads(sys.argv[1])
+        marker_name, id_name = sys.argv[2], sys.argv[3]
+        stack, env, target = sys.argv[4], sys.argv[5], sys.argv[6]
+        changed = False
+        for product, b in sorted(bindings.items()):
+            if not isinstance(b, dict):
+                continue
+            status = b.get("status", "bound")
+            expected_real = b.get("realpath")
+            configured = b.get("configured") or expected_real or ""
+            if status in ("pending", "absent", "deleted", "deleting"):
+                if configured and os.path.exists(os.path.realpath(os.path.normpath(configured))):
+                    sys.exit(
+                        f"Refusing to mark {product} directory at {configured}: binding is {status}"
+                    )
+                continue
+            if not expected_real:
+                continue
+            norm_cfg = os.path.normpath(configured)
+            if os.path.islink(norm_cfg) or os.path.islink(expected_real):
+                sys.exit(f"Refusing to mark symlinked {product} data directory: {norm_cfg}")
+            actual_real = os.path.realpath(norm_cfg)
+            if actual_real != expected_real:
+                sys.exit(
+                    f"Refusing to mark {product} data directory: {norm_cfg} now resolves to "
+                    f"{actual_real}, expected {expected_real}"
+                )
+            if not os.path.exists(expected_real):
+                sys.exit(
+                    f"Refusing to delete bastion.json before marking {product} directory "
+                    f"{expected_real}: directory is absent on host (remount the volume first)"
+                )
+            dfd = os.open(expected_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fst = os.fstat(dfd)
+                lst = os.lstat(expected_real)
+                if lst.st_dev != fst.st_dev or lst.st_ino != fst.st_ino:
+                    sys.exit(f"Refusing to mark {product} directory {expected_real}: changed during open")
+                exp_id = b.get("id")
+                live_id = None
+                try:
+                    ist = os.lstat(id_name, dir_fd=dfd)
+                except FileNotFoundError:
+                    ist = None
+                if exp_id:
+                    if ist is None or not stat.S_ISREG(ist.st_mode):
+                        sys.exit(
+                            f"Refusing to mark {product} data directory {expected_real}: missing or non-regular {id_name}"
+                        )
+                    ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    live_id = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                    if live_id != exp_id:
+                        sys.exit(
+                            f"Refusing to mark {product} data directory {expected_real}: {id_name} mismatch "
+                            f"(got {live_id!r}, expected {exp_id!r})"
+                        )
+                elif ist is not None and stat.S_ISREG(ist.st_mode):
+                    ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    live_id = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+
+                payload = {
+                    "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+                    "kind": "KeptData",
+                    "managedBy": "ferrum-bastion",
+                    "stack": stack,
+                    "environment": env,
+                    "target": target,
+                    "realpath": expected_real,
+                }
+                if live_id:
+                    payload["id"] = live_id
+                rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+                # Refuse any non-regular marker entry (symlink, directory, FIFO, etc.) before writing.
+                try:
+                    mst = os.lstat(marker_name, dir_fd=dfd)
+                except FileNotFoundError:
+                    mst = None
+                if mst is not None:
+                    if not stat.S_ISREG(mst.st_mode):
+                        sys.exit(
+                            f"Refusing to overwrite non-regular kept-data marker {expected_real}/{marker_name}"
+                        )
+                    mfd = os.open(marker_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                    existing = os.fdopen(mfd, "r", encoding="utf-8").read()
+                    if existing == rendered:
+                        continue
+
+                tmp_name = f"{marker_name}.tmp.{os.getpid()}"
+                tfd = os.open(
+                    tmp_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o644,
+                    dir_fd=dfd,
+                )
+                try:
+                    os.fchmod(tfd, 0o644)
+                    with os.fdopen(tfd, "w", encoding="utf-8") as tf:
+                        tf.write(rendered)
+                        tf.flush()
+                        os.fsync(tf.fileno())
+                    os.replace(tmp_name, marker_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    os.fsync(dfd)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dfd)
+                    except OSError:
+                        pass
+                    raise
+                changed = True
+            finally:
+                os.close(dfd)
+        print("CHANGED" if changed else "UNCHANGED")
+      - "{{ ferrum_host_verified_data_dir_bindings | default({}) | to_json }}"
+      - "{{ ferrum_host_kept_marker }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
+      - "{{ bastion_stack }}"
+      - "{{ bastion_environment }}"
+      - "{{ ferrum_host_target }}"
+  register: ferrum_host_mark_kept_result
+  changed_when: ferrum_host_mark_kept_result.stdout | trim == 'CHANGED'
+  when:
+    - not ansible_check_mode
+    - not (bastion_remove_data | default(false) | bool)
+
+- name: Remove the ownership record
+  ansible.builtin.file:
+    path: "{{ ferrum_host_config_dir }}/bastion.json"
+    state: absent
+
+- name: Find what is left in the configuration directory
+  ansible.builtin.find:
+    paths: "{{ ferrum_host_config_dir }}"
+    file_type: any
+    hidden: true
+  register: ferrum_host_leftovers
+
+- name: Remove the configuration directory when it is empty
+  ansible.builtin.file:
+    path: "{{ ferrum_host_config_dir }}"
+    state: absent
+  when: ferrum_host_leftovers.matched == 0
+
+- name: Report files left in the configuration directory
+  ansible.builtin.debug:
+    msg: "Kept {{ ferrum_host_config_dir }}: not created by Bastion ({{ ferrum_host_leftovers.files | map(attribute='path') | join(', ') }})."
+  when: ferrum_host_leftovers.matched > 0

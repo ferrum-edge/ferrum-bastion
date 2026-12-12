@@ -1,0 +1,33 @@
+- name: Read the ferrum-nexus unit state
+  ansible.builtin.command:
+    argv: [systemctl, show, ferrum-nexus.service, "--property=ActiveState,UnitFileState"]
+  register: ferrum_nexus_unit_state
+  changed_when: false
+  check_mode: false
+
+- name: Require ferrum-nexus enabled and active
+  ansible.builtin.assert:
+    that:
+      - "'ActiveState=active' in ferrum_nexus_unit_state.stdout_lines"
+      - "'UnitFileState=enabled' in ferrum_nexus_unit_state.stdout_lines"
+    fail_msg: "ferrum-nexus.service is not enabled and active: {{ ferrum_nexus_unit_state.stdout_lines | join(', ') }}"
+    quiet: true
+
+- name: Probe Nexus health
+  ansible.builtin.uri:
+    url: "http://{{ ferrum_nexus_probe_host }}:{{ ferrum_nexus_port }}/api/health"
+    status_code: 200
+  check_mode: false
+
+# Gateway reachability is reported, not enforced: Nexus stays up (degraded) while Edge is down.
+- name: Probe Nexus's view of Edge
+  ansible.builtin.uri:
+    url: "http://{{ ferrum_nexus_probe_host }}:{{ ferrum_nexus_port }}/api/health/edge"
+    return_content: true
+    status_code: [200, 503]
+  register: ferrum_nexus_edge_health
+  check_mode: false
+
+- name: Report Nexus's view of Edge
+  ansible.builtin.debug:
+    msg: "Nexus -> Edge: {{ ferrum_nexus_edge_health.json.status | default('unknown') }}"

@@ -1,0 +1,97 @@
+# bastion-postgres values - EVALUATION ONLY (render contract 3.3a).
+#
+# The first block is the interface the ferrum-bastion CLI writes. Every other key is a Bastion
+# extension with a safe default; see README.md.
+
+# -- Render-contract keys ---------------------------------------------------------------------
+
+# Digest-pinned image from catalog/dependencies.yaml (postgres:16.16-alpine, resolved 2026-12-06).
+image:
+  repository: docker.io/library/postgres
+  digest: "sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+  # -- Bastion extensions --
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# Secret with key postgres-password (superuser `postgres`). Bastion creates it.
+existingSecret: ferrum-postgres-credentials
+
+# Databases created on FIRST start only (empty data directory), owned by `postgres`.
+databases:
+  - ferrum
+  - nexus
+
+persistence:
+  enabled: true
+  size: 2Gi
+  storageClass: ""
+  # -- Bastion extensions --
+  accessModes: [ReadWriteOnce]
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+commonLabels: {}
+
+# -- Bastion extensions (safe defaults) -------------------------------------------------------
+
+nameOverride: ""
+# The Service is named after the release (`ferrum-postgres` -> ferrum-postgres.<ns>.svc:5432,
+# the DNS name the CLI writes into the ferrum-edge-db / ferrum-nexus-db `url` keys).
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 5432
+  annotations: {}
+
+# Ingress allowed only from these peers (fail-closed when both lists are empty). The default
+# admits the Bastion releases that use this database in the same namespace.
+networkPolicy:
+  enabled: true
+  allowedNamespaceSelectors: []
+  allowedPodSelectors:
+    - matchExpressions:
+        - key: app.kubernetes.io/instance
+          operator: In
+          values: [ferrum-edge, ferrum-cp, ferrum-nexus]
+
+# The image's STOPSIGNAL is SIGINT (fast shutdown); the kubelet budget for it.
+terminationGracePeriodSeconds: 60
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# postgres:*-alpine runs as uid/gid 70 (`postgres`); the data directory is PGDATA under the
+# volume so initdb never sees a lost+found directory.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 70
+  runAsGroup: 70
+  fsGroup: 70
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""

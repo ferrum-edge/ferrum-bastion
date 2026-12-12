@@ -1,0 +1,89 @@
+{{- if include "ferrum-foundry.proxyDeployment" . }}
+{{- $o := .Values.oauth2Proxy -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ferrum-foundry.proxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" . "component" "identity-proxy") | nindent 4 }}
+spec:
+  replicas: {{ $o.replicaCount }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "ferrum-foundry.selectorLabels" (dict "root" . "component" "identity-proxy") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ferrum-foundry.podLabels" (dict "root" . "component" "identity-proxy") | nindent 8 }}
+      annotations:
+        checksum/oauth2-proxy-config: {{ include (print $.Template.BasePath "/oauth2-proxy-configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "ferrum-foundry.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        {{- include "ferrum-foundry.oauth2ProxyContainer" (dict "root" .) | nindent 8 }}
+      volumes:
+        - name: oauth2-proxy-config
+          configMap:
+            name: {{ include "ferrum-foundry.proxyName" . }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ferrum-foundry.proxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" . "component" "identity-proxy") | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "ferrum-foundry.selectorLabels" (dict "root" . "component" "identity-proxy") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: proxy
+      protocol: TCP
+{{- if and .Values.podDisruptionBudget.enabled (ge (int $o.replicaCount) 2) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "ferrum-foundry.proxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" . "component" "identity-proxy") | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "ferrum-foundry.selectorLabels" (dict "root" . "component" "identity-proxy") | nindent 6 }}
+{{- end }}
+{{- end }}

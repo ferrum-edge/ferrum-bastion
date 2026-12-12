@@ -1,0 +1,25 @@
+# Profile: local - release ferrum-nexus (optional), chart kubernetes/helm/charts/ferrum-nexus.
+# SQLite on a PVC. Publishing APIs needs a writable Edge (database mode): with the file-mode
+# Edge of this profile the portal runs but reports the gateway read-only.
+# Nexus publishes no image. Build it from the tagged commit (scripts/build-nexus-image.sh
+# --commit 40e21d0fc16af459f0edb4b773d891421b61129a --push <your registry>/ferrum-nexus) and put
+# YOUR registry repository and the printed digest here.
+image:
+  repository: registry.example.com/ferrum/ferrum-nexus
+  digest: ""   # REQUIRED: sha256:<digest printed by build-nexus-image.sh --push>
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+  namespace: ferrum
+publicUrl: http://127.0.0.1:8787
+database:
+  driver: sqlite
+persistence:
+  enabled: true
+  size: 1Gi
+existingSecret: ferrum-nexus-credentials   # keys: secret-key, admin-jwt-secret, bootstrap-token
+allowPrivateUpstreams: true
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: dev
+  bastion.ferrumedge.com/ownership: managed

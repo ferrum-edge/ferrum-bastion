@@ -1,0 +1,132 @@
+# Scan of a host WITHOUT an ownership record for a Ferrum installation (read-only, also in check
+# mode). Sets ferrum_host_kept_dirs, the data directories that carry a kept-data marker of this
+# stack and environment (written by this stack's own remove.yml with bastion_remove_data=false),
+# and ferrum_host_found, everything else that belongs to a Ferrum installation: entries of the
+# configuration and data directories (except those directly inside a kept data directory), the
+# files the product roles install outside them, installed or running units, and containers.
+# Used by existing_install.yml (site.yml) and verify_kept.yml (remove.yml); what is checked is
+# listed in defaults/main.yml.
+- name: List entries in the Ferrum configuration and data directories
+  ansible.builtin.find:
+    paths: "{{ ferrum_host_install_dirs }}"
+    file_type: any
+    hidden: true
+  register: ferrum_host_existing_entries
+
+- name: Look for the files the product roles install or remove outside those directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop: "{{ ferrum_host_install_files }}"
+  register: ferrum_host_existing_files
+
+- name: Resolve data directories and kept-data markers via O_NOFOLLOW
+  ansible.builtin.include_tasks: resolve_paths.yml
+  vars:
+    ferrum_host_paths_to_resolve: >-
+      {%- set m = {} -%}
+      {%- for d in ferrum_host_data_dirs -%}
+      {%- set k = d | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') -%}
+      {%- set _ = m.update({k: k}) -%}
+      {%- endfor -%}
+      {{ m }}
+
+- name: Read the service states
+  ansible.builtin.service_facts:
+
+- name: List containers (when docker is installed)
+  ansible.builtin.command: docker ps --all --format "{{ '{{' }}.Names{{ '}}' }}"
+  register: ferrum_host_existing_containers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: List containers (when podman is installed)
+  ansible.builtin.command: podman ps --all --format "{{ '{{' }}.Names{{ '}}' }}"
+  register: ferrum_host_existing_podman_containers
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Start with no kept data directories
+  ansible.builtin.set_fact:
+    ferrum_host_kept_dirs: []
+
+- name: Note data directories this stack's own removal kept
+  ansible.builtin.set_fact:
+    ferrum_host_kept_dirs: "{{ ferrum_host_kept_dirs + [ferrum_host_kept_key] }}"
+  loop: "{{ ferrum_host_data_dirs }}"
+  vars:
+    ferrum_host_kept_key: "{{ item | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}"
+    ferrum_host_kept_meta: "{{ ferrum_host_resolved_paths.get(ferrum_host_kept_key, {}) }}"
+    ferrum_host_kept_doc: "{{ ferrum_host_kept_meta.get('kept_marker') if (ferrum_host_kept_meta.get('kept_marker') is mapping) else {} }}"
+  when:
+    - ferrum_host_kept_meta.get('kept_marker') is mapping
+    - not (ferrum_host_kept_meta.islink | default(false) | bool)
+    - not (ferrum_host_kept_meta.id_invalid | default(false) | bool)
+    - ferrum_host_kept_doc.managedBy | default('') == 'ferrum-bastion'
+    - ferrum_host_kept_doc.stack | default('') == bastion_stack
+    - ferrum_host_kept_doc.environment | default('') == bastion_environment
+    - >-
+      (ferrum_host_kept_doc.target | default('') == ferrum_host_target)
+      or ((ferrum_host_target | length > 0)
+          and (ferrum_host_kept_doc.target | default('') | length == 0)
+          and ((ferrum_host_adopt_legacy_target | bool)
+               or (inventory_hostname in (ferrum_host_adopt_legacy_target_hosts | default([])))))
+    - >-
+      (not (ferrum_host_kept_meta.has_symlink_component | default(false) | bool))
+      or ((ferrum_host_kept_doc.realpath is defined)
+          and (ferrum_host_kept_doc.realpath == (ferrum_host_kept_meta.realpath | default('')))
+          and (ferrum_host_kept_doc.id is defined)
+          and (ferrum_host_kept_doc.id is string)
+          and (ferrum_host_kept_doc.id is match('^[0-9a-f]{32}$'))
+          and (ferrum_host_kept_doc.id == (ferrum_host_kept_meta.id | default(''))))
+    - >-
+      (ferrum_host_kept_doc.realpath is not defined)
+      or (ferrum_host_kept_doc.realpath == (ferrum_host_kept_meta.realpath | default('')))
+    - >-
+      (((ferrum_host_kept_meta.id | default(none)) is none)
+       and ((ferrum_host_kept_doc.id is not defined) or (ferrum_host_kept_doc.id is none)))
+      or (((ferrum_host_kept_meta.id | default(none)) is not none)
+          and (ferrum_host_kept_doc.id is defined)
+          and (ferrum_host_kept_doc.id is string)
+          and (ferrum_host_kept_doc.id is match('^[0-9a-f]{32}$'))
+          and (ferrum_host_kept_doc.id == ferrum_host_kept_meta.id))
+    - >-
+      (ferrum_host_kept_doc.dev is not defined and ferrum_host_kept_doc.ino is not defined)
+      or ((ferrum_host_kept_doc.dev is defined)
+          and (ferrum_host_kept_doc.ino is defined)
+          and (ferrum_host_kept_doc.dev == ferrum_host_kept_meta.dev)
+          and (ferrum_host_kept_doc.ino == ferrum_host_kept_meta.ino))
+
+- name: Collect what belongs to an installation Bastion did not record
+  ansible.builtin.set_fact:
+    ferrum_host_found: >-
+      {{ ((ferrum_host_existing_entries.files | default([]) | map(attribute='path')
+           | reject('search', ferrum_host_kept_regex) | list)
+          + (ferrum_host_existing_files.results | default([])
+             | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+             | map(attribute='item') | list)
+          + ferrum_host_existing_units
+          + (((ferrum_host_existing_containers.stdout_lines | default([]))
+              + (ferrum_host_existing_podman_containers.stdout_lines | default([])))
+             | select('in', ferrum_host_container_names) | map('regex_replace', '^', 'container ') | list))
+         | unique | list }}
+  vars:
+    # Entries directly inside a kept data directory (find does not recurse), or nothing.
+    ferrum_host_kept_regex: >-
+      {{ ('^(' ~ (ferrum_host_kept_dirs | map('regex_escape') | join('|')) ~ ')/[^/]+$')
+         if ferrum_host_kept_dirs | length > 0 else '^$' }}
+    # A unit that runs, or is installed in any state: systemd reports a unit without a unit
+    # file as not-found. service_facts gives each unit a state and, under systemd, a status.
+    ferrum_host_existing_units: >-
+      {%- set units = [] -%}
+      {%- for name, unit in (ferrum_host_service_facts | default(ansible_facts.services | default({}))).items()
+          if name in ferrum_host_unit_names -%}
+      {%- if unit.state | default('unknown') == 'running' or unit.status | default('unknown') != 'not-found' -%}
+      {%- set _ = units.append(name ~ ' (' ~ unit.state | default('unknown') ~ ', ' ~ unit.status | default('unknown') ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ units }}

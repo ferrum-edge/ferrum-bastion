@@ -1,0 +1,16 @@
+ferrum_nexus_runtime_bin: "/usr/bin/{{ ferrum_nexus_container_runtime }}"
+ferrum_nexus_reserved_env:
+  [NEXUS_HOST, NEXUS_PORT, NEXUS_PUBLIC_URL, NEXUS_TRUSTED_PROXIES, NEXUS_DB_DRIVER, NEXUS_SQLITE_PATH, FERRUM_ADMIN_URL, FERRUM_NAMESPACE]
+ferrum_nexus_role_env:
+  NEXUS_HOST: "{{ ferrum_nexus_host }}"
+  NEXUS_PORT: "{{ ferrum_nexus_port }}"
+  NEXUS_PUBLIC_URL: "{{ ferrum_nexus_public_url }}"
+  NEXUS_TRUSTED_PROXIES: "{{ ferrum_nexus_trusted_proxies }}"
+  NEXUS_DB_DRIVER: "{{ ferrum_nexus_db_driver }}"
+  NEXUS_SQLITE_PATH: /app/data/nexus.sqlite
+  FERRUM_ADMIN_URL: "{{ ferrum_nexus_admin_url }}"
+  FERRUM_NAMESPACE: "{{ ferrum_nexus_namespace }}"
+ferrum_nexus_required_secrets: >-
+  {{ ['NEXUS_SECRET_KEY', 'FERRUM_ADMIN_JWT_SECRET'] + (['NEXUS_DB_URL'] if ferrum_nexus_db_driver != 'sqlite' else []) }}
+ferrum_nexus_env_names: "{{ (((ferrum_nexus_env | combine(ferrum_nexus_role_env)).keys() | list) + (ferrum_nexus_secret_env_names.keys() | list)) | sort }}"
+ferrum_nexus_probe_host: "{{ '127.0.0.1' if ferrum_nexus_host in ['0.0.0.0', '::'] else ferrum_nexus_host }}"

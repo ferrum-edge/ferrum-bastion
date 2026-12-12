@@ -1,0 +1,15 @@
+galaxy_info:
+  role_name: ferrum_nexus
+  namespace: ferrum_bastion
+  author: Ferrum Bastion
+  description: Run a single Ferrum Nexus instance from a digest-pinned image under systemd.
+  license: Apache-2.0
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Ubuntu
+      versions: [jammy, noble]
+    - name: Debian
+      versions: [bookworm]
+    - name: EL
+      versions: ["9"]
+dependencies: []

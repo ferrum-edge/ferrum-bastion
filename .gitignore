@@ -16,6 +16,11 @@ __pycache__/
 *.tfplan
 crash.log
 .terraform.lock.hcl.bak
+# Written by `tofu init` during `make lint`/`make test-terraform`; Bastion does not track or embed
+# provider lock files (the operator's working copy under rendered/ gets its own).
+.terraform.lock.hcl
 # Python
 .venv/
 venv/
+# Test and e2e scratch directories (may hold throwaway keys and generated config)
+.work/

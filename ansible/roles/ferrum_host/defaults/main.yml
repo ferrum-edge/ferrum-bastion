@@ -1,0 +1,96 @@
+# ferrum_host: OS preparation shared by every Ferrum host.
+# Inputs written by the CLI (render contract section 4): bastion_stack, bastion_environment.
+# Everything below is a role default documented here.
+
+# Ownership record (/etc/ferrum/bastion.json, render contract section 7).
+ferrum_host_target: "{{ bastion_target | default('') }}"
+ferrum_host_lock_digest: "{{ bastion_lock_digest | default('') }}"
+ferrum_host_config_dir: /etc/ferrum
+# A host whose record names another stack, environment, or target (or is not `managed`) is refused
+# before anything changes. -e bastion_adopt_host=true takes it over for this run (the record is
+# rewritten, and from then on only this stack's remove.yml acts on it). Meant for one deliberate
+# run, not group_vars. -e bastion_adopt_legacy_target=true allows migrating a pre-target-binding
+# record (same stack and environment, empty target) once prior ownership is verified.
+ferrum_host_adopt: "{{ bastion_adopt_host | default(false) | bool }}"
+ferrum_host_adopt_legacy_target: "{{ bastion_adopt_legacy_target | default(false) | bool }}"
+ferrum_host_adopt_legacy_target_hosts: "{{ bastion_adopt_legacy_target_hosts | default([]) }}"
+
+# A host WITHOUT an ownership record must not already hold a Ferrum install that Bastion did not
+# make: recording it as managed would let a later remove.yml (bastion_remove_data=true) delete its
+# data. Before the first record is written, site.yml refuses the host (unless bastion_adopt_host)
+# when it finds any of:
+#   * an entry in one of ferrum_host_install_dirs: the record's directory, every product role's
+#     configuration directory and the data directories. A data directory that this stack's own
+#     remove.yml kept (bastion_remove_data=false) carries ferrum_host_kept_marker naming this
+#     stack and environment, and is taken back without adoption;
+#   * one of ferrum_host_install_files, the files and directories the product roles install,
+#     replace or remove outside those directories (binary, unit files, download cache);
+#   * a unit in ferrum_host_unit_names that is running, or installed in any state (enabled,
+#     disabled, static, masked): a stopped install counts too. This includes the Packer image,
+#     whose unit is installed and enabled: adopt such a host once with bastion_adopt_host=true;
+#   * a container named in ferrum_host_container_names (when docker is installed).
+# The defaults follow the product roles' own defaults and group_vars overrides (the product roles
+# are not loaded when this check runs, so their variables apply only when set in the inventory).
+ferrum_host_edge_data_dir: "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
+ferrum_host_nexus_data_dir: "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
+ferrum_host_data_dirs:
+  - "{{ ferrum_host_edge_data_dir }}"
+  - "{{ ferrum_host_nexus_data_dir }}"
+ferrum_host_edge_unit_path: /etc/systemd/system/ferrum-edge.service
+ferrum_host_nexus_unit_path: /etc/systemd/system/ferrum-nexus.service
+ferrum_host_product_config_dirs:
+  - "{{ ferrum_edge_config_dir | default('/etc/ferrum') }}"
+  - "{{ ferrum_foundry_config_dir | default('/etc/ferrum') }}"
+  - "{{ ferrum_nexus_config_dir | default('/etc/ferrum') }}"
+ferrum_host_install_dirs: >-
+  {{ ([ferrum_host_config_dir] + ferrum_host_product_config_dirs + ferrum_host_data_dirs)
+     | map('regex_replace', '(?<=.)/+$', '') | unique | list }}
+ferrum_host_install_files:
+  - "{{ ferrum_edge_resources_path | default((ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '')) ~ '/resources.yaml') }}"
+  - "{{ ferrum_edge_binary_path | default('/usr/local/bin/ferrum-edge') }}"
+  - "{{ ferrum_edge_download_dir | default('/var/cache/ferrum-bastion') }}"
+  - /etc/systemd/system/ferrum-edge.service
+  - /etc/systemd/system/ferrum-foundry.service
+  - /etc/systemd/system/ferrum-nexus.service
+ferrum_host_unit_names: [ferrum-edge.service, ferrum-foundry.service, ferrum-nexus.service]
+ferrum_host_container_names:
+  - "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
+  - "{{ ferrum_foundry_container_name | default('ferrum-foundry') }}"
+  - "{{ ferrum_nexus_container_name | default('ferrum-nexus') }}"
+ferrum_host_kept_marker: .bastion-kept.json
+ferrum_host_dir_id_file: .bastion-id
+
+# Packages installed on every host (Debian/Ubuntu and RHEL-family names).
+ferrum_host_packages_debian: [ca-certificates, gnupg]
+ferrum_host_packages_redhat: [ca-certificates, gnupg2]
+
+# Kernel/network tuning from ferrum-edge docs/infrastructure_sizing.md "OS-Level Tuning"
+# (somaxconn 4096+, tcp_tw_reuse 1, ip_local_port_range 1024 65535, rmem/wmem_max 16 MB+).
+ferrum_host_sysctls:
+  net.core.somaxconn: 4096
+  net.ipv4.tcp_tw_reuse: 1
+  net.ipv4.ip_local_port_range: "1024 65535"
+  net.core.rmem_max: 16777216
+  net.core.wmem_max: 16777216
+ferrum_host_apply_sysctls: true
+
+# File descriptors for the ferrum user (ulimit -n 65536+; the systemd unit sets LimitNOFILE=65536).
+ferrum_host_nofile_limit: 65536
+ferrum_host_limits_user: ferrum
+
+# Time sync: systemd-timesyncd (Debian family) or chrony (RHEL family). Not started inside containers.
+ferrum_host_time_sync: true
+
+# Optional generic OS hardening (not Ferrum upstream guidance; off by default).
+ferrum_host_hardening_enabled: false
+ferrum_host_hardening_sysctls:
+  kernel.kptr_restrict: 2
+  kernel.dmesg_restrict: 1
+  fs.suid_dumpable: 0
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv4.conf.all.rp_filter: 1
+  net.ipv4.tcp_syncookies: 1
+ferrum_host_disable_core_dumps: false

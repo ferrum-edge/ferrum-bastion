@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ferrum-foundry.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" .) | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "ferrum-foundry.selectorLabels" (dict "root" .) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      {{- if include "ferrum-foundry.sidecar" . }}
+      # Sidecar topology: the Service reaches oauth2-proxy; Foundry itself listens on loopback.
+      targetPort: proxy
+      {{- else }}
+      targetPort: http
+      {{- end }}
+      protocol: TCP

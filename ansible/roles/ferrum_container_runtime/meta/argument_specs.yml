@@ -1,0 +1,24 @@
+argument_specs:
+  main:
+    short_description: Container engine for container-method Ferrum products
+    options:
+      ferrum_container_runtime_engine:
+        type: str
+        choices: [docker, podman]
+        default: docker
+      ferrum_container_runtime_install:
+        type: bool
+        default: true
+        description: Install the engine; false only checks that it is present.
+      ferrum_container_runtime_docker_repo_base:
+        type: str
+      ferrum_container_runtime_docker_packages:
+        type: list
+        elements: str
+      ferrum_container_runtime_docker_debian_fingerprint:
+        type: str
+      ferrum_container_runtime_docker_rhel_fingerprint:
+        type: str
+      ferrum_container_runtime_podman_packages:
+        type: list
+        elements: str

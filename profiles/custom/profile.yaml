@@ -4,13 +4,15 @@ kind: Profile
 metadata:
   id: custom
   title: Custom
-  status: supported
+  status: experimental
 spec:
   summary: "No defaults: you choose every product and setting explicitly."
   supportedTargets: [compose, kubernetes, vm]
   products: [edge, foundry, nexus, gitforgeops, anvil]
   footprint: "Depends on your selection."
   costDrivers: "Depends on your selection."
+  evidence:
+    - "no defaults of its own: qualification follows the targets and products the stack chooses"
   limitations:
     - "All validation rules still apply (compatibility, secrets, protected environments)."
   defaults:

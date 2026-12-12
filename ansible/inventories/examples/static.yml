@@ -1,0 +1,40 @@
+# Static inventory example (render contract section 4 groups). Copy to ansible/inventory.yml.
+# ferrum_edge holds every gateway host; cp-dp deployments put hosts in its children
+# ferrum_cp / ferrum_dp and set the mode per group. Hosts must be reachable over SSH with sudo.
+all:
+  vars:
+    ansible_user: ubuntu
+  children:
+    ferrum_edge:
+      hosts:
+        edge-1.example.internal:
+        edge-2.example.internal:
+      vars:
+        ferrum_edge_mode: file
+      # Declare every contract group, even empty, so playbooks do not warn about unknown patterns.
+      children:
+        ferrum_cp:
+        ferrum_dp:
+    # cp-dp mode instead of the hosts above:
+    # ferrum_edge:
+    #   children:
+    #     ferrum_cp:
+    #       hosts:
+    #         cp-1.example.internal:
+    #       vars:
+    #         ferrum_edge_mode: cp
+    #     ferrum_dp:
+    #       hosts:
+    #         dp-1.example.internal:
+    #         dp-2.example.internal:
+    #       vars:
+    #         ferrum_edge_mode: dp
+    #         ferrum_edge_cp_grpc_urls: https://cp-1.example.internal:50051
+    ferrum_foundry:
+      hosts:
+        edge-1.example.internal:
+    ferrum_nexus:
+      hosts:
+        portal-1.example.internal:
+      vars:
+        ferrum_nexus_public_url: https://portal.example.com

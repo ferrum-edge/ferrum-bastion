@@ -1,0 +1,60 @@
+# Ferrum Alloy configuration for the reference service running behind Ferrum Edge with a verified
+# gateway identity (ferrum-alloy@v1.0.0 docs/security.md:52, docs/getting-started.md "Behind
+# Ferrum Edge", examples/edge-observability/alloy.toml). Mounted from a ConfigMap and selected
+# with FERRUM_ALLOY_CONFIG. Precedence: FERRUM_ALLOY_* environment > this file > defaults
+# (docs/configuration.md:5-16). No secret belongs here: the management token arrives through
+# FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE.
+#
+# Check offline with:
+#   ferrum-alloy check --no-env --config alloy.toml --features otel,tls,edge
+
+[service]
+environment = "production"
+
+[server]
+# Containers must bind a non-loopback address explicitly (docs/configuration.md:162).
+bind = "0.0.0.0:8080"
+
+[server.tls]
+# Serving certificate for reference-service.reference-apps.svc(.cluster.local), plus the CA that
+# issues Edge's client certificate (Secret reference-service-tls; see certificates.yaml).
+cert_path = "/etc/alloy/tls/tls.crt"
+key_path = "/etc/alloy/tls/tls.key"
+client_ca_path = "/etc/alloy/tls/ca.crt"
+# "optional": kubelet probes and direct callers connect without a client certificate and get a
+# status-only probe answer or 403 gateway-required; Edge presents its SVID. "required" also works
+# because Edge health probes present the client certificate.
+client_auth = "optional"
+
+[shutdown]
+# Keep accepting for 5 s after SIGTERM while readiness reports draining, so Endpoints and Edge's
+# health checks stop routing first. terminationGracePeriodSeconds covers this + 30 s drain + flush.
+readiness_grace_ms = 5000
+
+[management]
+# Non-loopback so Prometheus can scrape /metrics. A non-loopback bind REQUIRES the bearer token
+# (FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE), and management.tls keeps that token off the pod network in
+# cleartext (docs/security.md:84-86, docs/configuration.md [management]). If you do not scrape,
+# remove this section: the default 127.0.0.1:9090 is unreachable from outside the pod.
+bind = "0.0.0.0:9090"
+
+[management.tls]
+cert_path = "/etc/alloy/tls/tls.crt"
+key_path = "/etc/alloy/tls/tls.key"
+
+[logging]
+format = "json"
+
+[trust]
+# The ONLY identity trusted for trace context, request ids and consumer identity: Edge's SPIFFE
+# id (the single URI SAN of the client certificate Edge presents). Replace the trust domain and
+# service account with yours.
+identities = ["spiffe://example.org/ns/ferrum/sa/ferrum-gateway"]
+
+[edge]
+# Reject (403 gateway-required) every request that did not arrive over a verified gateway
+# identity; /livez and /readyz stay exempt because health.app_endpoints defaults to true
+# (docs/security.md:48).
+mode = "gateway_required"
+# TOML only; there is no FERRUM_ALLOY_* variable for it (crates/ferrum-alloy/src/config.rs).
+accept_consumer_identity = true

@@ -1,0 +1,75 @@
+# Rolling upgrade after changing versions/digests in group_vars (or a new lock from the CLI).
+#   cd ansible && ansible-playbook playbooks/upgrade.yml [-e bastion_upgrade_serial=25%]
+# Order: control planes one at a time, then gateways/data planes in batches, then Foundry and
+# Nexus. Every host must pass the role's health gate (/health ready) before the next batch
+# starts; max_fail_percentage 0 stops the rollout at the first failure.
+# Database and cp modes and Nexus run forward-only migrations: take the paired backup first
+# (Edge GET /backup + database dump, Nexus database) and confirm with -e bastion_upgrade_backup_confirmed=true.
+# Only hosts whose /etc/ferrum/bastion.json records this stack and environment as managed are upgraded.
+- name: Check host ownership
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  any_errors_fatal: true
+  gather_facts: false
+  tasks:
+    - name: Require the host to be managed by this stack and environment
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify.yml
+
+    - name: Verify product data directory bindings before upgrading
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify_upgrade.yml
+
+- name: Check upgrade preconditions
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_nexus
+  any_errors_fatal: true
+  gather_facts: false
+  tasks:
+    - name: Require a confirmed backup for stateful components
+      ansible.builtin.assert:
+        that: >-
+          bastion_upgrade_backup_confirmed | default(false) | bool
+          or ('ferrum_nexus' not in group_names and (ferrum_edge_mode | default('file')) in ['file', 'dp'])
+        fail_msg: >-
+          {{ inventory_hostname }} runs a migrating component (Edge database/cp mode or Nexus). Take the paired
+          backup, then re-run with -e bastion_upgrade_backup_confirmed=true.
+        quiet: true
+
+- name: Upgrade Ferrum Edge control planes
+  hosts: ferrum_cp
+  serial: 1
+  max_fail_percentage: 0
+  roles:
+    - role: ferrum_edge
+  post_tasks:
+    - name: Verify the upgraded control plane
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: verify.yml
+
+- name: Upgrade Ferrum Edge gateways and data planes
+  hosts: ferrum_edge:ferrum_dp:!ferrum_cp
+  serial: "{{ bastion_upgrade_serial | default(1) }}"
+  max_fail_percentage: 0
+  roles:
+    - role: ferrum_edge
+  post_tasks:
+    - name: Verify the upgraded gateway
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: verify.yml
+
+- name: Upgrade Ferrum Foundry
+  hosts: ferrum_foundry
+  serial: 1
+  max_fail_percentage: 0
+  roles:
+    - role: ferrum_foundry
+
+- name: Upgrade Ferrum Nexus
+  hosts: ferrum_nexus
+  serial: 1
+  max_fail_percentage: 0
+  roles:
+    - role: ferrum_nexus

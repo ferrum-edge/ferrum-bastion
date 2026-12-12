@@ -1,0 +1,12 @@
+# ferrum_container_runtime: the container engine for container-method Edge, Foundry and Nexus.
+ferrum_container_runtime_engine: docker # docker | podman
+# false: use the engine already on the host (the role only checks it is there).
+ferrum_container_runtime_install: true
+# Docker CE from Docker's own repositories (docs.docker.com/engine/install/{ubuntu,debian,rhel}).
+ferrum_container_runtime_docker_repo_base: https://download.docker.com/linux
+ferrum_container_runtime_docker_packages: [docker-ce, docker-ce-cli, containerd.io]
+# Repository signing keys; the downloaded key must carry this fingerprint before it is trusted
+# (verified 2026-12-06 with gpg --show-keys against download.docker.com).
+ferrum_container_runtime_docker_debian_fingerprint: 9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+ferrum_container_runtime_docker_rhel_fingerprint: 060A61C51B558A7F742B77AAC52FEB6B621E9F35
+ferrum_container_runtime_podman_packages: [podman]

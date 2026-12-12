@@ -1,0 +1,193 @@
+# Ferrum Bastion pipeline for Azure DevOps (template). Copy to azure-pipelines.yml in the repository
+# holding ferrum-stack.yaml / ferrum-stack.lock, and copy pipelines/scripts/*.sh to ci/ferrum-bastion/.
+#
+# Pull requests (build validation policy on main): validate + lock --check + plan, plan published as a
+# pipeline artifact. Main: plan, then deployment jobs targeting Azure DevOps Environments
+# `ferrum-staging` and `ferrum-production`. Approvals and checks (required approvers, branch control =
+# refs/heads/main, business hours, exclusive lock) are configured ON THE ENVIRONMENT
+# (Pipelines > Environments > Approvals and checks), so the YAML cannot bypass them. Because an
+# Exclusive Lock releases when deploy_staging finishes, deploy_production checks via the Azure
+# DevOps Builds API that no newer main pipeline run has superseded this run before restoring the
+# per-run staging history artifact (or set BASTION_STATE_DIR to a shared persistent state directory).
+#
+# Azure access uses an Azure Resource Manager service connection with workload identity federation
+# (no client secret), in the deployment jobs only: the plan job uses no service connection
+# (`ferrum-bastion plan` calls no cloud or cluster API), so a pull request's own scripts never run
+# with Azure credentials. Marketplace/built-in task versions (AzureCLI@2, ...) cannot be pinned to a
+# commit SHA in Azure DevOps; pin the agent image or use self-hosted agents if you need that control.
+# Bastion never writes gateway resources (ADR-0005).
+#
+# Required variables (non-secret; variable group `ferrum-bastion`): BASTION_VERSION, BASTION_ASSET,
+# BASTION_SHA256, BASTION_AKS_RESOURCE_GROUP, BASTION_STAGING_AKS_CLUSTER, BASTION_PRODUCTION_AKS_CLUSTER.
+# Service connections are authorized when the pipeline is compiled, so their names are parameters,
+# not variable-group variables. Grant the deploy connection only to this pipeline and add the same
+# approvals and branch control to the service connection (Project settings > Service connections >
+# Approvals and checks).
+
+parameters:
+  - name: serviceConnectionDeploy
+    type: string
+    default: ferrum-bastion-deploy
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [ferrum-stack.yaml, ferrum-stack.lock, gateway, ci/ferrum-bastion]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  - group: ferrum-bastion
+  - name: STACK_DIR
+    value: "."
+
+stages:
+  - stage: plan
+    displayName: Validate, lock check, plan
+    jobs:
+      - job: plan
+        timeoutInMinutes: "30"
+        strategy:
+          matrix:
+            staging:
+              BASTION_ENV: staging
+            production:
+              BASTION_ENV: production
+        steps:
+          - checkout: self
+            persistCredentials: "false"
+            fetchDepth: "1"
+          - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
+            displayName: Install ferrum-bastion (pinned, sha256-verified)
+            env:
+              BASTION_VERSION: $(BASTION_VERSION)
+              BASTION_ASSET: $(BASTION_ASSET)
+              BASTION_SHA256: $(BASTION_SHA256)
+          # No service connection: plans run for every pull request, with the pull request's scripts.
+          - bash: bash ci/ferrum-bastion/bastion-plan.sh "$(Build.ArtifactStagingDirectory)/plan.json"
+            displayName: Validate, lock check, plan (no cloud identity)
+          - publish: $(Build.ArtifactStagingDirectory)/plan.json
+            artifact: bastion-plan-$(BASTION_ENV)
+
+  - stage: deploy_staging
+    displayName: Deploy staging
+    dependsOn: plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: deploy
+        environment: ferrum-staging
+        timeoutInMinutes: "120"
+        variables:
+          BASTION_ENV: staging
+          CLUSTER_LOGIN: aks
+          CLUSTER_NAME: $(BASTION_STAGING_AKS_CLUSTER)
+          CLUSTER_LOCATION: $(BASTION_AKS_RESOURCE_GROUP)
+          KUBE_CONTEXT: staging-aks
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: "false"
+                  fetchDepth: "1"
+                - download: current
+                  artifact: bastion-plan-staging
+                - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
+                  displayName: Install ferrum-bastion (pinned, sha256-verified)
+                  env:
+                    BASTION_VERSION: $(BASTION_VERSION)
+                    BASTION_ASSET: $(BASTION_ASSET)
+                    BASTION_SHA256: $(BASTION_SHA256)
+                - task: AzureCLI@2
+                  displayName: Deploy the approved plan, then verify
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnectionDeploy }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" \
+                        ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                      bash ci/ferrum-bastion/cluster-login.sh
+                      bash ci/ferrum-bastion/bastion-deploy.sh "$(Pipeline.Workspace)/bastion-plan-staging/plan.json"
+                - bash: |
+                    set -euo pipefail
+                    mkdir -p "$(Build.ArtifactStagingDirectory)/bastion-history"
+                    if [ -d "$(STACK_DIR)/.bastion/history" ]; then
+                      cp -R "$(STACK_DIR)/.bastion/history/." "$(Build.ArtifactStagingDirectory)/bastion-history/"
+                    fi
+                  displayName: Stage promotion history
+                - publish: $(Build.ArtifactStagingDirectory)/bastion-history
+                  artifact: bastion-history-staging
+
+  - stage: deploy_production
+    displayName: Deploy production
+    dependsOn: deploy_staging
+    condition: succeeded()
+    jobs:
+      - deployment: deploy
+        environment: ferrum-production
+        timeoutInMinutes: "120"
+        variables:
+          BASTION_ENV: production
+          CLUSTER_LOGIN: aks
+          CLUSTER_NAME: $(BASTION_PRODUCTION_AKS_CLUSTER)
+          CLUSTER_LOCATION: $(BASTION_AKS_RESOURCE_GROUP)
+          KUBE_CONTEXT: production-aks
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  persistCredentials: "false"
+                  fetchDepth: "1"
+                - download: current
+                  artifact: bastion-plan-production
+                - download: current
+                  artifact: bastion-history-staging
+                - bash: |
+                    set -euo pipefail
+                    if [ -z "${BASTION_STATE_DIR:-}" ]; then
+                      builds_url="$(System.CollectionUri)$(System.TeamProject)/_apis/build/builds"
+                      builds_url="${builds_url}?definitions=$(System.DefinitionId)"
+                      builds_url="${builds_url}&branchName=refs/heads/main"
+                      builds_url="${builds_url}&statusFilter=inProgress,completed&\$top=1&api-version=7.1"
+                      latest_build="$(curl -fsS -u ":$SYSTEM_ACCESSTOKEN" "$builds_url" \
+                        | jq -r '.value[0].id // empty')"
+                      if [ -z "$latest_build" ] || [ "$latest_build" != "$(Build.BuildId)" ]; then
+                        echo "A newer main pipeline run ($latest_build) superseded build $(Build.BuildId);" \
+                          "refusing to promote frozen staging history." >&2
+                        exit 1
+                      fi
+                      mkdir -p "$(STACK_DIR)/.bastion/history"
+                      cp -R "$(Pipeline.Workspace)/bastion-history-staging/." "$(STACK_DIR)/.bastion/history/"
+                    fi
+                  displayName: Verify latest staging run and restore promotion history
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                - bash: bash ci/ferrum-bastion/install-ferrum-bastion.sh && echo "##vso[task.prependpath]$HOME/.local/bin"
+                  displayName: Install ferrum-bastion (pinned, sha256-verified)
+                  env:
+                    BASTION_VERSION: $(BASTION_VERSION)
+                    BASTION_ASSET: $(BASTION_ASSET)
+                    BASTION_SHA256: $(BASTION_SHA256)
+                - task: AzureCLI@2
+                  displayName: Deploy the approved plan, then verify
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnectionDeploy }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" \
+                        ARM_OIDC_TOKEN="$idToken" ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+                      bash ci/ferrum-bastion/cluster-login.sh
+                      bash ci/ferrum-bastion/bastion-deploy.sh "$(Pipeline.Workspace)/bastion-plan-production/plan.json"

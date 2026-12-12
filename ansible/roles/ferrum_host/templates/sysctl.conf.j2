@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+# Ferrum Bastion host tuning (ferrum-edge docs/infrastructure_sizing.md "OS-Level Tuning").
+{% for key, value in ferrum_host_sysctls | dictsort %}
+{{ key }} = {{ value }}
+{% endfor %}
+{% if ferrum_host_hardening_enabled %}
+# Optional generic hardening (ferrum_host_hardening_enabled).
+{% for key, value in ferrum_host_hardening_sysctls | dictsort %}
+{{ key }} = {{ value }}
+{% endfor %}
+{% endif %}

@@ -1,0 +1,192 @@
+# Ferrum Nexus bridge chart values.
+#
+# The first block is the interface the ferrum-bastion CLI writes (render contract 3.3). Every
+# other key is a Bastion extension with a safe default; see README.md. Every environment
+# variable this chart sets exists in ferrum-nexus v1.0.0 server/src/config/index.ts (cited inline
+# in templates/deployment.yaml).
+#
+# Fixed by the chart (not values): replicas 1 and strategy Recreate. Upstream requires exactly
+# one active Nexus writer (docs/operations.md:2834-2845).
+
+# -- Render-contract keys (docs/architecture/render-contract.md section 3.3) -----------------
+
+# Digest-only image reference. Rendering FAILS when repository or digest is empty.
+# Nexus publishes no image: build it from the tagged commit with scripts/build-nexus-image.sh
+# (or supply your registry's digest-pinned image).
+image:
+  repository: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+edge:
+  # Edge admin API URL (FERRUM_ADMIN_URL), e.g.
+  # https://ferrum-edge-ferrum-gateway-admin.<namespace>.svc:9443
+  adminUrl: ""
+  # Secret holding the CA of the Edge admin certificate; only `key` is projected into the pod
+  # (FERRUM_ADMIN_CA_FILE).
+  caSecret:
+    name: ""
+    key: ca.crt
+  # FERRUM_NAMESPACE - MUST equal the serving Edge FERRUM_NAMESPACE (Edge default "ferrum";
+  # the Nexus default "nexus" is overridden here).
+  namespace: ferrum
+  # FERRUM_ADMIN_JWT_AUDIENCE - set only if Edge sets FERRUM_ADMIN_JWT_AUDIENCE.
+  jwtAudience: ""
+  # FERRUM_GATEWAY_PUBLIC_URL - public origin of the Edge proxy listener (API invoke URLs).
+  gatewayPublicUrl: ""
+  # -- Bastion extension --
+  # FERRUM_ADMIN_ALLOW_INSECURE_HTTP=true permits an http:// admin URL to a non-loopback host.
+  allowInsecureHttp: false
+
+# NEXUS_PUBLIC_URL - the portal's public origin (required in production; email links, SSO).
+publicUrl: ""
+# NEXUS_TRUSTED_PROXIES - hop count or IP/CIDR list of reverse proxies in front of Nexus.
+trustedProxies: ""
+
+database:
+  # sqlite (single instance, PVC below) | postgres | mysql | mongodb (replica set)
+  driver: sqlite
+  # Secret with key `url` (NEXUS_DB_URL); not used for sqlite. Bastion name: ferrum-nexus-db
+  existingSecret: ""
+
+# SQLite only: PVC mounted at /app/data (NEXUS_SQLITE_PATH=/app/data/nexus.sqlite).
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClass: ""
+  # -- Bastion extensions --
+  accessModes: [ReadWriteOnce]
+  # Use a pre-created PVC instead of the chart's (the chart's PVC is kept on uninstall).
+  existingClaim: ""
+  annotations: {}
+
+# Secret with keys secret-key (NEXUS_SECRET_KEY), admin-jwt-secret (FERRUM_ADMIN_JWT_SECRET,
+# = Edge admin JWT secret) and, optionally, bootstrap-token (NEXUS_BOOTSTRAP_TOKEN; without the
+# key the variable stays unset, which ferrum-nexus@v1.0.0 server/src/config/index.ts:643 allows).
+# Bastion name: ferrum-nexus-credentials
+existingSecret: ""
+# Optional separate Secret holding `secret-key` (NEXUS_SECRET_KEY); defaults to `existingSecret`
+# when empty. Used by Bastion's ESO path to pin Nexus to a Bastion-owned immutable Secret named by
+# the verified key fingerprint while keeping `existingSecret` rotatable (e.g. admin-jwt-secret).
+secretKeySecret: ""
+
+smtp:
+  host: ""
+  port: 587
+  secure: false
+  user: ""
+  from: ""
+  passwordSecret:
+    name: ""
+    key: smtp-password
+
+service:
+  type: ClusterIP
+  port: 80
+  # -- Bastion extension --
+  annotations: {}
+
+# Upstream publishes no CPU/memory guidance for Nexus (catalog upstreamGaps). These are Bastion
+# starting points, not upstream figures; tune them for your load.
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 768Mi
+
+commonLabels: {}
+
+networkPolicy:
+  enabled: true
+  # -- Bastion extensions --
+  # Peers allowed to reach port 8787 (your ingress controller / Gateway namespace).
+  # FAIL-CLOSED: both lists empty renders no ingress rule (nothing in-cluster can connect).
+  # Egress is NOT restricted (Nexus needs DNS, the Edge admin port, its database, SMTP, OIDC).
+  allowedNamespaceSelectors: []
+  allowedPodSelectors: []
+
+# -- Bastion extensions (safe defaults) -------------------------------------------------------
+
+nameOverride: ""
+fullnameOverride: ""
+
+# NEXUS_ALLOW_PRIVATE_UPSTREAMS=true: permit private/internal API upstreams (Edge then decides
+# reachability). Leave false in production with Edge FERRUM_BACKEND_ALLOW_IPS=public.
+allowPrivateUpstreams: false
+
+# NEXUS_LOG_LEVEL (empty: upstream default "info").
+logLevel: ""
+
+# Nexus closes Fastify and its database pool on SIGTERM with no internal timeout
+# (server/src/index.ts:1292-1304); this is the kubelet budget for that drain.
+terminationGracePeriodSeconds: 30
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# The image's runtime user is the named user `node` (uid/gid 1000 in node:22-bookworm-slim,
+# verified with `docker run --entrypoint id`); Kubernetes runAsNonRoot needs it numerically.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# readOnlyRootFilesystem works: the only filesystem write is the SQLite file under /app/data
+# (server/src/db/adapters/sqlite/index.ts:793), which is a volume; /tmp is an emptyDir.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+probes:
+  # First start on an empty database creates the schema before listening.
+  startup:
+    failureThreshold: 60
+    periodSeconds: 5
+  liveness:
+    failureThreshold: 3
+    periodSeconds: 15
+  readiness:
+    failureThreshold: 3
+    periodSeconds: 10
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+# Additional EnvVar entries (upstream NEXUS_* / FERRUM_* variables only; see ferrum-nexus
+# docs/operations.md). Names this chart manages are rejected.
+extraEnv: []
+
+# Gateway API v1 HTTPRoute (requires the Gateway API CRDs and a Gateway you operate).
+httpRoute:
+  enabled: false
+  annotations: {}
+  labels: {}
+  parentRefs: []
+  hostnames: []
+  path: /
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  path: /
+  pathType: Prefix
+  tls: []

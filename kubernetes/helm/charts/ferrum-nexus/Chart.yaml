@@ -1,0 +1,19 @@
+apiVersion: v2
+name: ferrum-nexus
+description: >-
+  Ferrum Nexus (developer portal for Ferrum Edge). Bastion bridge chart: upstream ships no
+  Kubernetes artifacts and no container image, so Bastion maintains this chart until Ferrum
+  Nexus owns one (ADR-0007).
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/ferrum-edge/ferrum-nexus
+sources:
+  - https://github.com/ferrum-edge/ferrum-nexus
+  - https://github.com/ferrum-edge/ferrum-bastion
+keywords: [ferrum, nexus, developer-portal, api-gateway]
+annotations:
+  bastion.ferrumedge.com/artifact: bridge-chart
+  bastion.ferrumedge.com/upstream-tag: v1.0.0
+  bastion.ferrumedge.com/upstream-commit: 40e21d0fc16af459f0edb4b773d891421b61129a

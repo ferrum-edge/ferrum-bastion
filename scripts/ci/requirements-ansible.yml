@@ -1,0 +1,4 @@
+# Ansible collections used by tests/integration/ansible (docker connection plugin).
+collections:
+  - name: community.docker
+    version: "4.8.1"

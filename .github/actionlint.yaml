@@ -1,0 +1,8 @@
+# actionlint configuration. actionlint 1.7.12 predates the GitHub-hosted Ubuntu 26.04 images
+# (actions/runner-images README: `ubuntu-26.04`, `ubuntu-26.04-arm`), so it reports their labels
+# as unknown. Declaring them here is actionlint's documented way to accept extra runner labels;
+# remove the entries once actionlint knows them.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

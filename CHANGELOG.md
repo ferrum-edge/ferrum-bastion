@@ -1,0 +1,540 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Verified product catalog for the Ferrum Edge v1.0 family and suite release `2026.12.0`.
+- Per-target ownership bindings across independent state directories: Kubernetes namespaces record
+  `ConfigMap/ferrum-bastion-target` (`data.target`, enforced by both the CLI and rendered standalone
+  `deploy.sh`/`uninstall.sh`, BST-5210) and Compose deployments record target labels
+  (`com.ferrumedge.bastion.target`) and Docker daemon ID (`DeploymentRecord.composeDaemonId`,
+  BST-5307).
+- Argo CD `ApplicationSet` examples set `spec.syncPolicy.preserveResourcesOnDeletion: true` so
+  detaching or deleting an ApplicationSet never cascade-deletes live workloads, namespaces, PVCs,
+  or Secrets.
+- `FerrumStack` v1alpha1 schema, eleven deployment profiles and the render contract.
+- Architecture decision records ADR-0001 to ADR-0012 (ADR-0011: lifecycle changes such as upgrade,
+  rollback and scale go through the stack file and `deploy`; there are no dedicated commands).
+- Documentation: README, step-by-step guides (`docs/guides/`), measured end-to-end timings
+  (`docs/benchmarks.md`), the implementation-status page (`docs/STATUS.md`), secret handling
+  (`docs/security/secrets.md`) and hardening (`docs/security/hardening.md`).
+- The first dated qualification record, `docs/qualification/2026-12-07-local.md`: every local suite
+  run at one commit (CLI on kind and Compose, both bundles, migration onboarding, the Ansible role).
+  It backs the `partial` statuses; no cloud run is recorded.
+- Canonical systemd unit for Ferrum Edge on Linux hosts.
+- Migration onboarding (`integrations/migration/onboard.sh`) can deploy the step-5 evaluation with
+  `ferrum-bastion` when the converted settings are expressible in `ferrum-stack.yaml`; listener ports and
+  the evaluation certificate map to `compose.ports` and `frontendTls`, and `--teardown` runs
+  `ferrum-bastion destroy`. Covered by tests/integration/migration case J.
+- CLI end-to-end tests against real Docker Compose (`make e2e-cli-compose`) and a throwaway kind cluster
+  (`make e2e-cli-kind`): deploy, verify, idempotency, drift, secret-leak scan, HTTP/3 (QUIC) and destroy.
+  Their results files record the Bastion commit (with `+local changes` when the tree differed from
+  it) and the suite release and lock digest of the stack under test. The kind test also runs
+  `lock --check` and `status`.
+- CLI tests for `diff` (a fresh render against the last deployed render) and `doctor` (tool versions
+  against the catalog minimums, an unreachable Docker Engine).
+- Several suite releases in one catalog (ADR-0012). The current suite is the newest stable,
+  supported one; `init`, `catalog`, the generated docs and every pin outside `catalog/` follow it.
+  A suite's `upgradeFrom` lists the suites a stack may move from: `lock` refuses other suite changes
+  (BST-2004) and downgrades (BST-2005) without touching the lock, and reports a newer current suite
+  (`newerSuite`). `catalog suites` orders suites numerically and marks the current one.
+- `scripts/suite-release.py` adopts new upstream releases: `status` (also `make suite-status` and a
+  weekly catalog-drift job), `derive`/`add-version` (catalog entries resolved from the published
+  releases: commits, image digests across both mirrors and every platform, checksums from the
+  releases' checksum files, chart versions, and each product's compatibility declarations; fails
+  closed), `new` (a `candidate` suite with evidence), `promote`, `sync` (moves every pin listed in
+  `scripts/pin-sites.yaml`, including vendored chart paths, plus old digests, checksums and asset
+  names) and
+  `review` (Bastion lines citing upstream files changed between two tags). Unit tests against a fake
+  upstream run in `make test-unit`.
+- Guides: [upgrading a stack](docs/guides/upgrading.md) and
+  [making a suite release](docs/guides/new-suite-release.md); the README's current-suite table is
+  generated from the catalog.
+- `scripts/vendor-upstream-charts.sh --chart --dest --commit`: vendor a changed chart beside the one
+  an older suite still uses. `suite-release.py` records a vendored chart only when its git tree
+  equals the upstream tree at the tag and its `UPSTREAM.md` names that release.
+  `verify-catalog.py` ties every `UPSTREAM.md` to the catalog (and, with `--online`, every tree
+  to upstream), and refuses an `upgradeFrom` that is not an older suite.
+
+- BST-5210: `deploy`, `apply` and `destroy` refuse two Kubernetes targets whose kube contexts
+  reach the same namespace of the same cluster (by `kube-system` uid), whether both are selected or
+  one is only in a record (including an unrecorded `--target` in `destroy`). On `destroy --target`,
+  an unselected same-namespace sibling is cleared as distinct only by its deployment-time recorded
+  `clusterUid` (unbound siblings or unreadable selected uids fail closed with BST-5210), while a
+  whole-environment `destroy` selecting all same-namespace targets proceeds when uids cannot be
+  read. On `deploy`/`apply`, where the uid cannot be read, only BST-3066 applies.
+- BST-6015 / BST-5014: `identify.yml` (read-only pre-mutation check), `site.yml`, `verify.yml`
+  and `remove.yml` require at least one host in a Ferrum inventory group, assert
+  `bastion_allowed_hosts` and `bastion_expected_host_ids` before mutating or removing any host,
+  and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker carrying each host's machine identity
+  (`host_id`); the CLI strips inherited `ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`, `ANSIBLE_LIMIT`
+  and `ANSIBLE_CHECK`, resolves and persists external-inventory hosts via
+  `ansible-inventory --list`, persists `vmHostIds` from `identify.yml` before `site.yml` runs,
+  requires `site.yml` to complete on every identified host (never a strict subset), refreshes
+  preserved legacy `playbooks/` and `roles/` from the embedded bundle on `destroy`, pins
+  `identify.yml`, `site.yml`, and `remove.yml` to the target's authorized host set via `--limit`
+  plus `bastion_allowed_hosts` while rejecting unexpected completion markers (preventing dynamic
+  inventory drift or group-name expansion from mutating unrecorded hosts), and requires `verify`
+  (BST-7001) and `destroy` (BST-6015, blocking managed infrastructure teardown, including when
+  inline `vm.hosts` is cleared on a previously deployed VM target) to complete on every recorded
+  host with matching machine identity. Operators can explicitly retire decommissioned hosts with
+  `--retire-vm-host <host>` (BST-5014 refuses retiring any host still present in inline or external
+  inventory; `destroy` limits `remove.yml` to surviving hosts, treats retiring every recorded host
+  as authoritative so unrecorded sibling hosts in a dynamic inventory are refused with BST-6015,
+  and skips `remove.yml` when all recorded hosts are retired and no active hosts remain, keeping
+  `vmHosts` until teardown succeeds so retries work) or adopt in-place rebuilt VMs under the same
+  alias with `--accept-vm-host-id <host>` on `deploy`, `apply`, or `destroy` (keeping previous
+  `vmHostIds` intact until `identify.yml` succeeds, and saving the replacement `host_id` on
+  data-keeping `destroy`). On each VM host, `bastion.json` preserves previously installed Ferrum
+  product roles across redeploys and `remove.yml` refuses removal if the current inventory omits
+  any recorded role.
+- BST-6113: Kubernetes `deploy` recovers and cross-checks existing generated credentials from owned
+  cluster Secrets before writing mixed-source or dependent Secrets so a fresh runner never splits
+  shared generated credentials (`edgeAdminJwt`, `postgresPassword`, `foundryOidcCookieSecret`),
+  reconciling genuinely newly added generated keys into existing owned Secrets while failing closed
+  if an entire previously deployed Secret or previously deployed key (tracked via
+  `DeploymentRecord.kubernetes.secretKeys`, `DeploymentRecord.kubernetes.secretFingerprints`, the
+  `bastion.ferrumedge.com/managed-keys` annotation, and cluster-side prior-use checks — the durable
+  `ferrum-nexus-key-marker` ConfigMap with a non-secret SHA-256 key fingerprint for
+  SQLite/PostgreSQL/referenced-DB Nexus (also backfilled on legacy pre-marker clusters from
+  `ferrum-nexus`, `ferrum-nexus-credentials`, or `ferrum-nexus-db` even if the stack later dropped
+  Nexus or its key declaration before data-keeping `destroy` removes them), `ferrum-nexus-db`, and
+  surviving `ferrum-nexus` / `ferrum-postgres` Helm releases or PVCs (matched by instance label or
+  expected claim name independent of labels on fresh runners), checked when a Secret is absent or
+  when an owned Secret exists with omitted `.data`, an empty value, or a missing key without
+  `managed-keys`; local `generated.env` recovery requires a matching recorded SHA-256 fingerprint)
+  is missing and unrecoverable, or if existing copies diverge or cannot be read. A data-keeping
+  Kubernetes `destroy` (without `--delete-data`) preserves `ferrum-nexus-credentials` (with
+  `ferrum-nexus-key-marker`) and `ferrum-postgres-credentials` (plus owned managed-DB URL fallback
+  Secrets `ferrum-edge-db`/`ferrum-nexus-db` whenever `ferrum-postgres-credentials` is absent or
+  lacks a non-empty `postgres-password` key) alongside their kept data; `destroy --delete-data`
+  checks for any surviving `ferrum-nexus` / `ferrum-postgres` PVCs independent of ownership labels
+  and preserves those Secrets (including `ferrum-nexus-credentials` and its marker when a backing
+  PostgreSQL PVC survives), the marker, and the namespace if PVC deletion fails, an unowned/restored
+  PVC survives, or Nexus used a referenced external database or unknown legacy storage (persisted
+  via `DeploymentRecord.kubernetes.nexusStorage` even if the stack later edits Nexus's database or
+  drops Nexus; keeping credentials solely for a referenced external Nexus DB protects the namespace
+  without blocking managed database blueprint teardown with BST-5309).
+- `DeploymentRecord.vmHostsRetired` preserves an authoritative empty VM host binding across
+  subsequent `provision` runs and follow-up destroys after a data-keeping
+  `destroy --retire-vm-host` retires a target's last recorded VM host, preventing fallback to
+  external inventory hosts from sibling targets.
+- BST-6303: `destroy` checks local state existence (`BST-6301`) against the effective `backend.tf`
+  in the OpenTofu working directory (or OpenTofu's initialized `.terraform/terraform.tfstate` when
+  `backend "local"` uses HCL interpolation), runs `tofu state list` after `tofu apply` of the
+  destroy plan, and fails (keeping local state and the deployment record) if any managed resource
+  remains or state cannot be read; a succeeded `tofu apply` is immediately journaled as
+  `<target>/infra-destroy-apply` bound to the target's provider, blueprint, SHA-256 of the actual
+  rendered `backend.tf` (or local state path), and workspace before `tofu state list` or later
+  targets run, so a retry against the same backend after a transient state-read error or
+  interruption verifies empty state directly instead of tripping BST-6302. The CLI runner also
+  strips inherited `TF_CLI_ARGS*`, `TF_WORKSPACE` and `TF_DATA_DIR`.
+- Standalone Kubernetes `deploy.sh` and companion `uninstall.sh` (referenced by `README.md`) both
+  honor `KUBE_CONTEXT`, forward `--kubeconfig`, unset `HELM_KUBE*`, `HELM_NAMESPACE`, `HELM_DRIVER`
+  and `HELM_DRIVER_SQL_CONNECTION_STRING` to match the CLI runner, and verify release ownership
+  labels before acting; relative `kubernetes.kubeconfig`, `vm.inventoryFile`, and
+  `products.edge.configFile` paths resolve against the stack directory for execution while `plan`
+  and `renderDigest` keep relative (including parent-relative `../...`) paths portable across
+  checkout directories. GitLab CI promotion checks pass `BASTION_GITLAB_API_TOKEN` via a mode-0600
+  temporary `curl` header file instead of `curl`'s argument vector.
+- Legacy state upgrades and incomplete-record repair: `deploy` on a legacy state directory durably
+  persists the upgraded `DeploymentRecord` (seeding `identity.infrastructure` and legacy Kubernetes
+  inventory) BEFORE `render_deployed` replaces application files; identity checks and `provision`
+  also backfill and repair previously written `infraOnly` records that coexist with a preserved
+  application render.
+- CI templates (GitHub Actions `bastion-reusable.yml`/`example-caller.yml`, GitLab CI, Azure
+  DevOps) support persistent shared `BASTION_STATE_DIR` in both `bastion-plan.sh` and
+  `bastion-deploy.sh` (with `ferrum-bastion plan` keeping the real `--state-dir` for artifact
+  lookups such as `<state>/builds/nexus-<v>.json` while displaying `./.bastion/...` paths before
+  serialization so external `--state-dir` paths—including paths containing spaces—and differing
+  working directories produce byte-identical approved and deployed plans across step commands and
+  `renderDigest`) and, when falling back to staging-history artifact transfer (history only, never
+  `.bastion/secrets/`), fail closed if a job rerun attempts to reuse a frozen staging artifact
+  (GitHub Actions) or if a newer staging deployment superseded the pipeline (GitLab Deployments
+  API via a masked, protected, `production`-scoped `BASTION_GITLAB_API_TOKEN` ignoring unstarted
+  `blocked`/`created` rows and unstarted `canceled`/`failed` rows with `deployable.started_at ==
+  null`, and Azure DevOps Builds API).
+- Terraform hardening: AWS `edge-vm-fleet` accepts `lb_subnet_cidrs` (wired from `aws-vm-fleet`,
+  and still resolves subnets when `proxy_protocol_v2` is enabled directly with TCP health checks),
+  `aws-vm-fleet` keeps `secret_arns` length plan-time known with integrated RDS, `rds-postgres`
+  indexes `from_sg` by static position, Azure `postgres-flexible` keys private DNS VNet links by
+  static keys for greenfield plans, and GCP `cloudsql-postgres` / Azure `postgres-flexible` persist
+  generated write-only passwords once per version and read them back via `ephemeral` secret
+  resources so DB user/server and `database_url` always share the same password across partial
+  apply retries.
+
+### Changed
+
+- The lock's `catalogSha256` is replaced by `suiteCatalogSha256`, a digest of the selected suite
+  file, the pinned entry of each member product, `dependencies.yaml` and `providers.yaml`. Adding
+  suites or product versions no longer makes other locks stale. Locks written before this change
+  report as stale once; run `ferrum-bastion lock`.
+- The Kubernetes renderer takes the gateway chart from the lock (the Edge version's
+  `charts[].vendoredPath`, BST-4111) instead of a fixed path, so each suite renders its own chart.
+- `make catalog` fails when a pin outside `catalog/` is not on the current suite
+  (`scripts/suite-release.py sync --check`); `make lint` lints every vendored chart.
+- Profile statuses follow ADR-0009 (`qualified`, `partial`, `experimental`, `planned`, `unsupported`)
+  instead of `supported`, and every profile lists its `spec.evidence`. `local`, `gateway`,
+  `api-management` and `migration-evaluation` are `partial` (recorded runs under `tests/`); the others
+  are `experimental`, and `mesh` stays `planned`. The Linux VM target is `partial`.
+  `scripts/verify-catalog.py` refuses a `partial` or `qualified` profile without existing `tests/`
+  evidence. The `enterprise` profile no longer claims backups.
+- Azure `edge-vmss-fleet`/`azure-vmss-fleet` and GCP `edge-mig-fleet`/`gcp-mig-fleet` gain
+  `enable_http_listener` and `enable_https_listener` (default `true`, as in the AWS fleet). Only enabled
+  listeners get load balancer rules or forwarding-rule ports, NSG/firewall ports and `gateway_endpoints`
+  entries (`http3` needs the HTTPS listener and `enable_http3`); a disabled listener gets port `0`. The
+  plan now fails when the HTTPS listener is enabled without `FERRUM_FRONTEND_TLS_CERT_*`/`KEY_*` (except
+  in dp mode), instead of publishing an HTTPS endpoint Edge never binds: add frontend TLS settings or set
+  `enable_https_listener = false`.
+- CLI: per-environment names can no longer collide across stacks (with `-`, stack `a-b`/env `c` and
+  stack `a`/env `b-c` shared them). State paths are nested (`locks/`, `history/`, `summaries/`
+  `<stack>/<env>`, `deployed/<stack>/<env>/`, `outputs/<stack>/<env>/<target>.json`), the default
+  Compose project is `<stack>_<env>` and the Kubernetes Lease is `bastion.<stack>.<env>`. Migration:
+  state under the old names is not read (move it, or redeploy); keep an existing Compose project with
+  `compose.projectName: <stack>-<env>`; an old `bastion-<stack>-<env>` Lease is ignored and can be
+  deleted once no old-version deployment runs.
+- CLI: Helm releases are installed with the ownership labels (`helm upgrade --labels`). Releases
+  installed by earlier versions have none and are refused by `deploy` (BST-5302) and left in place by
+  `destroy`; label them once with the same `--labels` (`helm upgrade --reuse-values --labels ...`) to
+  keep managing them.
+- CLI: `verify` of blueprint-installed VM fleets probes every `gateway_endpoints` entry from the
+  operator machine (HTTP(S) request for `http`/`https`, TCP connect otherwise; UDP not probed) instead
+  of only reading the output; behind an internal load balancer an unreachable endpoint is `skipped`
+  with the reason. A target where no check passed and at least one was skipped is reported as not
+  verified (`skipped`) and `verify`/`deploy` exit 4 instead of reporting success. `drift` also compares
+  each release's live Deployments/StatefulSets (missing, replicas, images) with its rendered manifest,
+  and `--fail-on-drift` also fails when an item could not be checked. Failed deployment steps include
+  the error's hint.
+- `validate` refuses `spec.backup.enabled: true` (BST-3022): Bastion does not schedule, run or restore
+  backups (ADR-0011), so the setting must not look effective. The `enterprise` profile no longer sets
+  backup defaults; use the managed database's snapshots and Edge's admin API `GET /backup`.
+
+- Argo CD: the manifests ApplicationSet (`ferrum-manifests`) syncs automatically only outside `prod`,
+  like the releases ApplicationSet; production manifests (NetworkPolicies, ExternalSecrets) are synced
+  by an operator.
+- `ferrum-bastion --help` lists exit 4 for "not verified" and exit 130 (second interrupt).
+
+- `deploy`, `apply` and `provision` write each target's deployment record before their first
+  step, marked `pendingRun`: the identity, a Kubernetes target's releases, Secrets and objects
+  (merged with earlier ones), and the cluster uid. A failed first deployment is bound to its
+  cluster, destroy finds what it may have installed, and a deployment under other names is refused
+  (BST-5207) until the attempt is destroyed or its record removed. `status` reports `pendingRun`.
+
+### Fixed
+
+- `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
+  `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
+- VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
+  control-plane hosts, so an external inventory's value is kept, and `validate` reports BST-3072
+  for a data plane that would get no control-plane URL.
+- Cloud qualification bounds its checkout, toolchain and credential steps; the job timeout is
+  `ttl_minutes + 145`, so setup cannot consume the teardown's 45 minutes.
+- The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
+  `make lint`) left in `terraform/`; they are also git-ignored.
+- `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
+  is unchanged) and the byte-exact golden render outputs under `cli/tests/golden/` are no longer linted.
+- CLI: blueprint-installed VM fleets (aws-vm-fleet, azure-vmss-fleet, gcp-mig-fleet) silently dropped
+  the Edge file-mode resources document: `resources_yaml` is now the content of
+  `products.edge.configFile`, and the blueprint's Edge mode variable (`edge_mode` / `mode`) is set
+  from `products.edge.mode`. A second `resources_yaml` (BST-3019) or a conflicting mode (BST-3021) in
+  `infrastructure.variables` is a validation error.
+- `make security` (the CI security job) passes on a clean checkout. False positives carry their reason
+  next to the resource (`# checkov:skip=` comments, `checkov.io/skipN` annotations on the Alloy
+  sample, the optional Secret-reader RoleBinding and the `bastion-postgres` StatefulSet,
+  `gitleaks:allow` on two test stand-in keys and a public Azure role ID). Bastion's own charts are
+  scanned in a separate Helm run without CKV_K8S_21 (checkov renders charts into `default`); the
+  generated kustomize base joins the vendored chart in `skip-path`; the entropy-only CKV_SECRET_6
+  is off (it flagged Secret names; gitleaks scans values). The `ferrum-foundry` and `ferrum-nexus`
+  charts do not render with their default values, so checkov does not scan them.
+- Kubernetes data-plane pods no longer mount the control plane's gRPC server Secret (and its private
+  key) with `grpcTls.mode` cert-manager or existing: the new `grpcTls.caKubernetesSecret` names a
+  CA-only Secret (BST-3077, BST-3078; render BST-4112). `existing` without `kubernetesSecret` on a
+  Kubernetes control plane no longer renders plaintext gRPC.
+- Foundry OIDC on Kubernetes renders values the bridge chart accepts (`oauth2Proxy.role`,
+  `namespaces`); new `foundry.oidc.role`, `roleClaim` and `namespacesClaim`. Validation checks the
+  callback URL and `emailDomains` (BST-3086) and the oauth2-proxy cookie secret length (BST-3087,
+  BST-6112); generated cookie secrets default to 32 characters. A cookie secret generated earlier
+  at 48 characters fails deploy with BST-6112: delete its `generated.env` line and the
+  `ferrum-foundry-oauth2-proxy` Secret to regenerate it.
+- The `ferrum-nexus` chart's `bootstrap-token` Secret reference is optional, as upstream treats
+  `NEXUS_BOOTSTRAP_TOKEN`.
+- An omitted `externalSecret.storeKind` / `issuerRef.kind` renders as `ClusterSecretStore` /
+  `ClusterIssuer`, the schema defaults (was `SecretStore` / `Issuer`).
+- `validate` reports `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104) instead of
+  leaving it to `render`.
+- `--resume` plans and gates infrastructure again before applying, and every run uses its own plan
+  file (`bastion-<run-id>.tfplan`), so a resumed run never applies a plan that was not gated.
+  Resuming a provision whose apply had failed now reaches apply.
+- `promotesFrom` needs every target of the source environment to have a successful deployment
+  recorded under the current lock digest; a `--target` subset is no longer promotion evidence
+  (BST-5103 lists the missing targets).
+- With `vm.inventoryFile`, generated group variables are written to `playbooks/group_vars/`, where
+  Ansible finds them.
+- Targets running in the same wave no longer share an Anvil runtime directory or collide on
+  atomic-write temporary files.
+- Compose renders `products.edge.backendAllowIps` and `products.nexus.allowPrivateUpstreams`
+  (`FERRUM_EDGE_BACKEND_ALLOW_IPS`, `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` in `bastion.env`), and
+  BST-3009/BST-3012 cover Compose (where an unset `allowPrivateUpstreams` keeps the bundle's
+  default, `true`).
+- Argo CD staging and production use separate destinations; a static check
+  (`check-gitops-destinations.py`, run by `tests/e2e/kubernetes/static.sh`) rejects a destination
+  shared by two environments.
+- The cloud-qualification endpoint probe parsed its endpoints with invalid Python; the parsing is
+  now in helpers with offline tests (`tests/unit/qualification_helpers.sh`, `make test-unit`).
+- Cloud-qualification teardown takes a fresh AWS OIDC session within a computed job timeout, so slow
+  deletes cannot outlive the deploy session.
+- The CI lint job installs a pinned, checksum-verified actionlint (`make lint` requires it under
+  `STRICT=1`).
+- `docs/STATUS.md` describes the GitForgeOps bootstrap script (dry run by default; `--execute` never
+  run); the GitForgeOps README points the drift-check key at `spec.secrets.edgeAdminJwtViewer`.
+- Kubernetes destroy stops removing a target's claims, Secrets, ConfigMap and namespace when a Helm
+  uninstall fails.
+- The Kubernetes Lease is released only at the resourceVersion that run read; a Lease another run
+  took over is left in place.
+- `destroy --delete-data` checks every namespaced type the API server can list (RBAC objects,
+  NetworkPolicies, custom resources) before deleting a namespace, and keeps it when discovery or a
+  listing fails.
+- BST-3072 no longer suggests a second Kubernetes target in the control plane's namespace (BST-3066
+  refuses it): a Kubernetes data-plane-only target needs VM control planes, otherwise use one target
+  with role `all`. Render refuses a data plane with no control-plane URL (BST-4113).
+- A repeated destroy of local-state infrastructure no longer fails with BST-6301 after a succeeded
+  destroy; destroy renders selected targets that have no rendered directory.
+- Promotion evidence (`promotesFrom`, BST-5103) comes from the latest run that changed each source
+  target: a later `provision`, `destroy` or failed deployment takes it away until the target is
+  deployed and verified again, and a VM fleet whose blueprint installs Edge counts its
+  infrastructure apply as its deployment (it could never supply evidence before).
+- `--resume` refuses a run that already succeeded or that another run of the environment followed
+  (BST-5012): resuming it recorded old results as a new success without running anything.
+- In cp-dp mode a VM target with inline hosts is validated by what its hosts' groups run, so a
+  `role: all` target whose hosts are all data planes needs a reachable control plane (BST-3070,
+  BST-3072) and rollout waves order it as a data plane.
+- `kubernetes.createNamespace: false` stops `destroy --delete-data` from deleting a namespace an
+  earlier deployment created (reported `skipped`), as documented.
+- Destroy keeps an ExternalSecret or Certificate whose output Secret cannot be read, so a later
+  destroy can still label and remove both.
+- The documented race window for deleting a Bastion-created namespace covers the whole final
+  listing (one API request per resource type), not one round trip: writers must be stopped for
+  the whole destroy.
+- Destroy removes a destroyed target's deployed render together with its record, so a targeted or
+  partial destroy no longer leaves a render that blocks a later whole-environment destroy
+  (BST-5206) or shows as deployed in `status`, `drift` and `diff`.
+- `destroy --delete-data` on VM targets after a destroy that kept data deletes that data through
+  this stack's kept-data markers; a host whose data is unmarked or another stack's, or that holds
+  a Ferrum installation Bastion did not record, is refused, and each data directory is deleted
+  only when the ownership record or its marker proves it is this stack's.
+- A VM host in both `ferrum_cp` and `ferrum_dp` is refused (BST-3065), and VM roles and the
+  generated CP gRPC URLs follow what `site.yml` runs: a host in `ferrum_cp` runs a control plane
+  only.
+- Every deploy, provision, apply and destroy journals its start in the history (status `running`)
+  under the deployment lock before it changes anything, and deploy records its end before
+  releasing the lock. A run cut off before its end takes promotion evidence away (BST-5103) and
+  counts as a later run for `--resume`, which also refuses after a deployment lock another run
+  left (BST-5012). Planning no longer marks a run `succeeded`, so a run refused at its plan gate
+  can be resumed.
+
+- A destroy without `--delete-data` records the releases the deployed render installs and the
+  cluster uid, so the later `destroy --delete-data` acts on the same cluster and finds every claim.
+- `provision` renders and records only targets with managed infrastructure, so a target it does not
+  deploy no longer reads as deployed or blocks a destroy of the environment (BST-5206).
+- `provision` updates only `infrastructure/` in the deployed render (preserving any deployed
+  application render such as a VM target's `inventory.yml`) and records only the `infrastructure`
+  identity part (`infraOnly` when no application was deployed, preserving legacy application
+  renders' identity and Kubernetes inventory when no record exists yet); `deploy` updates only the
+  application files (preserving any provisioned `infrastructure/` even if `infrastructure` was
+  removed from the stack) and records only the application identity part, and `destroy` compares
+  only the recorded identity parts and never skips application teardown while an application render
+  is present.
+- Updated `serde_json` to `1.0.157` in `Cargo.lock` (addresses RUSTSEC-2026-0649).
+- `deploy`, `apply`, `provision` and `destroy` re-check deployment identity (and `destroy`
+  re-checks deployment evidence) after acquiring the deployment lock, preventing an interactive
+  destroy paused at confirmation from acting on stale state.
+- `destroy` checks Kubernetes cluster/namespace aliasing (BST-5210) before any removal, including
+  for an unrecorded target selected with `--target`.
+- Legacy Kubernetes state without per-attempt records reads the preserved deployed render's
+  releases (`values/*.yaml`) and Bastion-managed Secrets (`README.md` / `values/*.yaml`) before
+  teardown and persists them into kept-data records; repeated data-keeping destroys also store any
+  newly readable `clusterUid` even when the render was reconstructed.
+- `--resume` verifies the run's saved `renderDigest` (catching edits to external inputs such as
+  `products.edge.configFile` under the same lock, BST-5012), refusing on a recovered deployment
+  lock keeps that lock record intact for retries, and the infrastructure planning phase never
+  persists a terminal `succeeded` status on disk before apply.
+- `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
+  `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
+
+### Security
+
+- Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
+  their controllers would overwrite (BST-5306), and applies its manifests object by object;
+  destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
+- Compose deploy and destroy refuse a project holding containers, networks or volumes without this
+  stack environment's ownership labels (BST-5307).
+- Each target's last successful deployment is recorded in
+  `.bastion/deployments/<stack>/<env>/<target>.json`: its identity (Compose project, kube context
+  and namespace, VM inventory file, infrastructure blueprint) and, on Kubernetes, the releases,
+  Secrets, ConfigMap and `manifests/` objects it installed. A deployment that fails, at its
+  preflight or at any step, does not replace it. Destroy refuses when the stack no longer names
+  what was deployed (BST-5206), stops on an unreadable record (BST-5013), and fails when nothing
+  was deployed from the state directory (BST-7002) instead of reporting success.
+- Kubernetes destroy also removes the Helm releases, Secrets, ConfigMap and `manifests/` objects
+  that earlier deployments installed and the stack has since dropped, each after its ownership
+  labels were read.
+- Destroy of managed infrastructure in a remote state backend (s3, azurerm, gcs) works from a fresh
+  state directory, guarded by the destroy-plan owner check: the cloud-qualification
+  `mode: teardown` dispatch can remove an interrupted run. BST-7002 still applies to local state.
+- An infrastructure destroy plan that deletes nothing while a provision of the target is on record
+  fails (BST-6302) instead of reporting success; destroy records `<target>/infra-destroy`.
+- A target whose application teardown failed keeps its managed infrastructure until a later
+  destroy removes the application.
+- `deploy`, `apply` and `provision` refuse a target whose last successful deployment runs under
+  other names (Compose project, kube context or namespace, VM inventory file, infrastructure
+  provider or blueprint) than the stack gives (BST-5207): the first deployment would keep running
+  with nothing that tracks it.
+- The Compose `up`/`down` ownership check also matches networks and volumes by the exact names the
+  rendered Compose files give them, whatever Compose project label they carry (BST-5307).
+- A Kubernetes coordination Lease without this stack environment's ownership labels is never
+  acquired, renewed or deleted, even when expired or with `--force-unlock` (BST-5308).
+- `destroy` labels a cert-manager Certificate's Secret as Bastion's before deleting the
+  Certificate, so a retried destroy still removes the Secret.
+- The rendered Kubernetes `deploy.sh` refuses ExternalSecrets, Certificates and controller-written
+  Secrets that Bastion does not own (the BST-5305/5306 checks), and creates absent ones without
+  replacing anything before applying.
+- `destroy --delete-data` deletes a Bastion-created namespace right after the listing that found
+  it clean; the remaining one-round-trip race is documented as a residual risk.
+- `--resume` refuses a run started by another command or with another target selection
+  (BST-5012). Promotion (`promotesFrom`, BST-5103) credits a source target only when its latest
+  successful `deploy` or `apply` records that target's own deployment and verify steps as
+  succeeded.
+- `lock` refuses a suite downgrade (BST-2005) before it reads `upgradeFrom`: an older suite that
+  lists a newer one does not permit a move to it.
+- `ferrum_host` refuses a host with no ownership record that already has files at the product
+  roles' configured paths or an installed Ferrum unit (stopped or disabled included). Hosts built
+  from the Packer image need `-e bastion_adopt_host=true` once.
+- `infrastructure.backend.config` accepts only the documented non-secret parameters of each backend
+  type: credential keys (BST-3023) and unknown keys (BST-3024) are refused before `backend.tf` is
+  written. Authenticate state backends natively.
+- Infrastructure destroy reads the saved destroy plan and applies it only when the state belongs to
+  this stack, environment and target (BST-5204), refusing a state whose owner cannot be
+  established (BST-5205). Blueprints take `target_name` and tag every resource `bastion-target`. Two targets may not share a remote state (BST-3025).
+- Azure provisioning with `ARM_USE_OIDC` (or a backend's `use_oidc`) passes the GitHub Actions OIDC
+  request variables to OpenTofu only; the token is redacted and never printed or put in argv.
+- Ansible `site.yml` refuses a host without an ownership record that already holds a Ferrum
+  installation (files, a running service, a Foundry or Nexus container) unless
+  `-e bastion_adopt_host=true`; data kept by this stack's own `remove.yml` is marked and taken back.
+- Destroying an Azure PostgreSQL server refuses while its deletion lock exists
+  (`prevent_destroy`); the two-step removal is documented.
+- Environment overrides may not set `products.nexus.image`: the lockfile pins one Nexus image per
+  stack (BST-3026).
+- CLI `destroy` refuses a target with managed infrastructure unless `--delete-data` is given (BST-5203,
+  before any confirmation or removal): `tofu destroy` removes the whole blueprint, including a database
+  and disks it holds, and has no data-keeping variant. Previously the blueprint was destroyed without
+  `--delete-data`, contrary to the documentation.
+- CLI `--update-lock` is refused in protected environments also when the lock is current (BST-4003),
+  not only when it is missing or stale.
+
+- Ansible `ferrum_host` reads `/etc/ferrum/bastion.json` before changing a host and refuses one recorded
+  for another stack or environment (or not `managed`) instead of overwriting the record; take a host over
+  deliberately with `-e bastion_adopt_host=true`. `upgrade.yml` now also requires a matching record.
+- CI templates: pull-request plans run with no cloud identity (GitHub plan job without `id-token`, the
+  `plan-cloud` job removed; GitLab plan jobs without ID tokens; Azure DevOps plan without a service
+  connection, `serviceConnectionPlan` removed). Cloud login happens only in approval-gated deploy jobs.
+  `BASTION_AWS_PLAN_ROLE_ARN` is no longer used.
+- GitHub Actions version comments now name the exact release (`actions/upload-artifact` v7.0.2,
+  `actions/download-artifact` v8.0.2, `Swatinem/rust-cache` v2.9.3); `dtolnay/rust-toolchain` publishes
+  no release tags, so its pin is annotated as the `stable` branch commit it is.
+- AWS edge fleet and the CloudFormation single instance grant Session Manager through an inline policy
+  with only `ssm:UpdateInstanceInformation` and the four `ssmmessages` channel actions instead of
+  `AmazonSSMManagedInstanceCore` (which also allows `ssm:GetParameter(s)` on every parameter). Existing
+  fleets: the plan replaces the policy attachment with an inline role policy.
+- CloudFormation `SecretArns` and `SecretKmsKeyArns` accept full ARNs only (no `*`).
+- `cloud-native/aws/render.sh` reads the tfvars file with `-var-file` against edge-cloud-init's own
+  variable declarations instead of pasting it into HCL, so it cannot add blocks or call functions.
+- Admin and SSH CIDR inputs of the AWS, Azure and GCP fleets reject prefixes shorter than `/8` (IPv4)
+  or `/32` (IPv6) (accidental-exposure guard, not a security boundary).
+- GCP fleet refuses the Compute Engine and App Engine default service accounts as
+  `existing_service_account_email`.
+- Azure cloud-native render accepts only Key Vault hosts as `key_vault_uri` (public cloud vaults in
+  this render).
+- Documented known limitations with tightening steps: database TLS `require` (AWS blueprint, GCP fleet)
+  and the Cloud SQL Edge user's `cloudsqlsuperuser` membership (`docs/security/shared-responsibility.md`).
+- Opt-in real-cloud qualification: `.github/workflows/cloud-qualification.yml` (manual dispatch only,
+  authorization phrase, protected environment with reviewers, OIDC, hard time limit, unconditional
+  teardown with an empty-state check) and `tests/qualification/cloud/`. No run has been recorded.
+- CLI Kubernetes ownership: `deploy` refuses an existing namespace (BST-5301, use
+  `kubernetes.createNamespace: false`), Helm release (BST-5302, adoption is not implemented), Secret
+  (BST-5303) or file-mode resources ConfigMap (BST-5304) of the same name that lacks this stack
+  environment's ownership labels instead of taking it over. A new read-only first step, `preflight`,
+  runs these checks before anything changes. `destroy` takes the deployment Lease, uninstalls only
+  releases `helm list --selector` returns (and removes nothing when that listing fails), deletes Secrets
+  and the ConfigMap by name after a label check (no more label-selector deletes for them), and with
+  `--delete-data` deletes the PostgreSQL and Nexus PVCs that carry this stack environment's ownership
+  labels (also when an earlier destroy without `--delete-data` kept them; the `bastion-postgres` claim
+  template now carries `commonLabels`) and a Bastion-created namespace only when no object without the
+  labels remains in it; everything else is reported `skipped`.
+- CLI Kubernetes Lease taken atomically (`kubectl create -f -`, or `kubectl replace -f -` with the
+  observed `resourceVersion`) by `deploy` and `destroy`, and renewed before every step; a lost race or
+  a Lease lost during the run is BST-5002 and stops the run, an unparsable Lease BST-5003 (never
+  treated as free). The Lease is deleted only after a fresh read shows this run still holds it, also
+  when the Lease step itself failed or the run was interrupted.
+- CLI protected environments: a saved infrastructure plan that destroys or replaces resources (or
+  whose summary cannot be read) is applied only with the new `--allow-destroy` on `provision`/`apply`
+  or a second typed confirmation (BST-5105); experimental components (profile, target types,
+  infrastructure providers/blueprints; ADR-0009) need the new `--allow-experimental` on
+  `provision`/`deploy`/`apply` (BST-5106); managed infrastructure needs a remote state backend
+  (BST-3094).
+- CLI `destroy` with local Terraform state reports `failed` (BST-6301, resources may still exist)
+  when the state file is missing although the history records a succeeded provision.
+- CLI validation refuses `{{`, `{%` and `{#` in stack values that reach the Ansible inventory or
+  group_vars (BST-3018), which Ansible would evaluate on the controller.
+- CLI redaction: values are registered as resolved and trimmed, each also base64-encoded, and each
+  line (16 characters or more, PEM armor lines excepted) of a multi-line value, so indented, CRLF and
+  JSON-escaped renderings are caught; tool output is redacted before it is truncated, and every
+  report, error and progress line (human and JSON) is redacted again as printed.
+- CLI timeouts kill the whole process group of the timed-out command (grandchildren included) and no
+  longer wait for output pipes held open by a surviving grandchild. Because each command runs in
+  its own process group, Bastion forwards Ctrl-C, SIGTERM and SIGHUP to it as one SIGINT (so
+  `tofu apply` or `helm upgrade` can stop cleanly), starts no further step and exits 1 with BST-6005;
+  the command is killed if it has not exited 60 s later. A second interrupt kills it and exits 130 at
+  once. The Kubernetes Lease is still released after an interrupt. Tools run without a terminal and
+  cannot prompt: Ansible's ssh gets `-o BatchMode=yes` (appended to `ANSIBLE_SSH_EXTRA_ARGS`) and every
+  tool `GIT_TERMINAL_PROMPT=0`, so a missing credential or unknown host key fails instead of hanging.
+- Destroy no longer deletes managed infrastructure while the application teardown left an object
+  in place that is still there (a release or object with Bastion's names but without the ownership
+  labels, or whose ownership cannot be read): the target fails with BST-5309.
+- `docker compose` gets no `COMPOSE_*` variable from the caller's environment, so an exported
+  `COMPOSE_FILE` or `COMPOSE_PROFILES` can no longer make Compose load files the BST-5307 ownership
+  check never read.
+- The rendered Kubernetes `deploy.sh` sets the stack's kube context (and every other stack value)
+  as a shell-quoted literal; a context holding shell syntax was expanded as the default of
+  `${KUBE_CONTEXT:-…}`.
+- The rendered `deploy.sh` refuses an existing Helm release without this stack environment's
+  ownership labels (BST-5302, checked before anything changes and again before each upgrade) and an
+  existing resources ConfigMap without them (BST-5304), and creates the ConfigMap create-only with
+  the labels before updating it.
+- `provision` and `apply` read their saved plan (`tofu show -json`) and refuse, before `tofu apply`,
+  a state that another stack, environment or target owns (BST-5204), or a non-empty state of
+  unknown ownership that the plan would change (BST-5205), such as a second stack file pointed at
+  the same state key.
+- A destroy without `--delete-data` keeps the target's deployment record, marked `dataKeptBy`
+  (and writes one from the render for a deployment that never succeeded), so a later
+  `destroy --delete-data` still finds the kept claims, even of a release the stack has dropped,
+  and a deployment under other names is refused (BST-5207). `status` reports `dataKeptBy`.
+- `deploy`, `apply` and `provision` refuse other names than the render of a failed first
+  deployment (BST-5207), so what that attempt installed is not left untracked.
+- Kubernetes deployment records name the cluster (`clusterUid`, the uid of its `kube-system`
+  namespace). Deploy refuses (BST-5207), and destroy fails the target with BST-5206 and removes
+  nothing, when the kube context now reaches another cluster or the cluster cannot be identified.
+- Kubernetes destroy removes nothing of a target (no uninstall, PersistentVolumeClaim, Secret,
+  ConfigMap, manifest object or namespace) while a Helm release of its names exists without this
+  stack environment's ownership labels (BST-5302): that release may use the claims and Secrets
+  destroy would delete.
+- helm no longer gets the caller's `HELM_KUBE*` connection overrides, `HELM_NAMESPACE` or
+  `HELM_DRIVER` (`HELM_DRIVER_SQL_CONNECTION_STRING`): it reaches the same cluster, namespace and
+  release records as kubectl, through the same kubeconfig and context.
+- `gcp-mig-fleet` refuses `dns_managed_zone` unless `dns_record_replaces_existing = true`:
+  `google_dns_record_set` replaces an existing record set of that name and type on apply (which
+  no saved-plan owner check can see) and deletes it on destroy.

@@ -1,0 +1,219 @@
+# Read-only pre-mutation host identification: gathers each Ferrum host's stable machine identity
+# (machine_id / product_uuid), verifies it against any expected binding and allowed host list,
+# and emits BASTION_PLAYBOOK_COMPLETE without mutating any host.
+- name: Require at least one Ferrum host in the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Assert at least one Ferrum group has a host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get('ferrum_edge', [])
+             + groups.get('ferrum_cp', [])
+             + groups.get('ferrum_dp', [])
+             + groups.get('ferrum_foundry', [])
+             + groups.get('ferrum_nexus', [])) | length > 0
+        fail_msg: >-
+          The inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp,
+          ferrum_dp, ferrum_foundry, ferrum_nexus); refusing to proceed.
+        quiet: true
+
+- name: Identify Ferrum hosts before mutation
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  any_errors_fatal: true
+  become: false
+  tasks:
+    - name: Require host to be in the expected host set when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_hosts is not defined or (inventory_hostname in bastion_allowed_hosts)
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' is not in the recorded bastion_allowed_hosts set;
+          refusing to proceed against an unrecorded host.
+        quiet: true
+
+    - name: Resolve stable machine identity
+      ansible.builtin.set_fact:
+        bastion_resolved_host_id: "{{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}"
+
+    - name: Require non-empty machine identity matching any recorded binding
+      ansible.builtin.assert:
+        that:
+          - bastion_resolved_host_id | length > 0
+          - >-
+            inventory_hostname not in (bastion_expected_host_ids | default({}))
+            or bastion_resolved_host_id == bastion_expected_host_ids[inventory_hostname]
+        fail_msg: >-
+          VM host '{{ inventory_hostname }}' reported machine identity '{{ bastion_resolved_host_id }}',
+          expected '{{ (bastion_expected_host_ids | default({})).get(inventory_hostname, '<non-empty>') }}'.
+          Confirm the original machine is stopped and pass --accept-vm-host-id {{ inventory_hostname }}
+          before reusing its inventory alias.
+        quiet: true
+
+    - name: Emit completion marker with host machine identity
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PLAYBOOK_COMPLETE playbook=identify host={{ inventory_hostname }}
+          host_id={{ bastion_resolved_host_id }}
+
+- name: Inspect existing Ferrum Nexus key fingerprint before mutation
+  hosts: ferrum_nexus
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars:
+    identify_nexus_config_dir: "{{ ferrum_nexus_config_dir | default('/etc/ferrum') }}"
+    identify_nexus_data_dir: "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
+  tasks:
+    - name: Verify host ownership before inspecting Nexus key state for removal
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify_remove.yml
+      when: bastion_verify_remove_ownership | default(false) | bool
+
+    - name: Decide whether to inspect Nexus key state
+      ansible.builtin.set_fact:
+        identify_nexus_should_inspect: >-
+          {{ (not (bastion_verify_remove_ownership | default(false) | bool))
+             or (ferrum_host_remove_runs | default(false) | bool)
+             or ((ferrum_host_remove_data_present | default([])) | length > 0) }}
+
+    - name: Stat installed Nexus non-secret settings file
+      ansible.builtin.stat:
+        path: "{{ identify_nexus_config_dir }}/ferrum-nexus.env"
+      register: identify_nexus_env_stat
+      when: identify_nexus_should_inspect | bool
+
+    - name: Read installed Nexus non-secret settings file
+      ansible.builtin.slurp:
+        src: "{{ identify_nexus_config_dir }}/ferrum-nexus.env"
+      register: identify_nexus_env_raw
+      when:
+        - identify_nexus_should_inspect | bool
+        - identify_nexus_env_stat.stat.exists
+
+    - name: Extract installed Nexus database driver
+      ansible.builtin.set_fact:
+        identify_nexus_installed_driver: >-
+          {%- set lines = (identify_nexus_env_raw.content | b64decode).splitlines()
+            | select('match', '^NEXUS_DB_DRIVER=') | list -%}
+          {%- if lines | length > 0 -%}
+          {%- set raw = lines[0].split('=', 1)[1] | trim -%}
+          {%- if raw.startswith('"') and raw.endswith('"') and (raw | length) >= 2 -%}
+          {{ raw[1:-1] | trim }}
+          {%- elif raw.startswith("'") and raw.endswith("'") and (raw | length) >= 2 -%}
+          {{ raw[1:-1] | trim }}
+          {%- else -%}
+          {{ raw }}
+          {%- endif -%}
+          {%- else -%}
+          {{- 'unknown' -}}
+          {%- endif -%}
+      when:
+        - identify_nexus_should_inspect | bool
+        - identify_nexus_env_stat.stat.exists
+
+    - name: Stat installed Nexus secret settings file
+      ansible.builtin.stat:
+        path: "{{ identify_nexus_config_dir }}/ferrum-nexus.secrets.env"
+      register: identify_nexus_secrets_stat
+      when: identify_nexus_should_inspect | bool
+
+    - name: Stat retained Nexus key fingerprint marker
+      ansible.builtin.stat:
+        path: "{{ identify_nexus_data_dir }}/.bastion-nexus-key.sha256"
+      register: identify_nexus_marker_stat
+      when: identify_nexus_should_inspect | bool
+
+    - name: Stat Nexus data directory
+      ansible.builtin.stat:
+        path: "{{ identify_nexus_data_dir }}"
+      register: identify_nexus_data_dir_stat
+      when: identify_nexus_should_inspect | bool
+
+    - name: Check for existing Nexus data files
+      ansible.builtin.find:
+        paths: "{{ identify_nexus_data_dir }}"
+        file_type: any
+        hidden: false
+        recurse: false
+      register: identify_nexus_data_files
+      when:
+        - identify_nexus_should_inspect | bool
+        - identify_nexus_data_dir_stat.stat.exists
+
+    - name: Read installed Nexus secret settings file
+      ansible.builtin.slurp:
+        src: "{{ identify_nexus_config_dir }}/ferrum-nexus.secrets.env"
+      register: identify_nexus_secrets_raw
+      when:
+        - identify_nexus_should_inspect | bool
+        - identify_nexus_secrets_stat.stat.exists
+      no_log: true
+
+    - name: Compute SHA-256 fingerprint of installed NEXUS_SECRET_KEY
+      ansible.builtin.set_fact:
+        identify_nexus_env_sha256: >-
+          {%- set lines = (identify_nexus_secrets_raw.content | b64decode).splitlines()
+            | select('match', '^NEXUS_SECRET_KEY=') | list -%}
+          {%- if lines | length > 0 -%}
+          {%- set raw = lines[0].split('=', 1)[1] | trim -%}
+          {%- if raw.startswith('"') and raw.endswith('"') and (raw | length) >= 2 -%}
+          {%- set val = raw | from_json -%}
+          {%- elif raw.startswith("'") and raw.endswith("'") and (raw | length) >= 2 -%}
+          {%- set val = raw[1:-1] -%}
+          {%- else -%}
+          {%- set val = raw -%}
+          {%- endif -%}
+          {%- if (val | string | length) >= 32 -%}
+          {{ (val | string) | hash('sha256') }}
+          {%- else -%}
+          {{- '' -}}
+          {%- endif -%}
+          {%- else -%}
+          {{- '' -}}
+          {%- endif -%}
+      when:
+        - identify_nexus_should_inspect | bool
+        - identify_nexus_secrets_stat.stat.exists
+      no_log: true
+
+    - name: Read retained Nexus key fingerprint marker
+      ansible.builtin.slurp:
+        src: "{{ identify_nexus_data_dir }}/.bastion-nexus-key.sha256"
+      register: identify_nexus_marker_raw
+      when:
+        - identify_nexus_should_inspect | bool
+        - identify_nexus_marker_stat.stat.exists
+
+    - name: Emit non-secret Nexus key state for CLI verification
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_NEXUS_KEY_STATE host={{ inventory_hostname }} {{ identify_nexus_state_str }}
+      when: identify_nexus_should_inspect | bool
+      vars:
+        identify_nexus_env_fp: "{{ identify_nexus_env_sha256 | default('') | trim }}"
+        identify_nexus_marker_raw_fp: "{{ (identify_nexus_marker_raw.content | b64decode | trim) if identify_nexus_marker_stat.stat.exists else '' }}"
+        identify_nexus_marker_fp: "{{ identify_nexus_marker_raw_fp if (identify_nexus_marker_raw_fp is match('^[0-9a-fA-F]{64}$')) else '' }}"
+        identify_nexus_driver_out: "{{ (identify_nexus_installed_driver | default('unknown', true) | trim) or 'unknown' }}"
+        identify_nexus_recorded_groups: >-
+          {{ ((ferrum_host_record_raw.content | b64decode | from_json).groups | default([]))
+             if (ferrum_host_remove_record_stat.stat.exists | default(false)) else [] }}
+        identify_nexus_non_sqlite_installed: >-
+          {{ (identify_nexus_env_stat.stat.exists and identify_nexus_driver_out != 'sqlite')
+             or ((bastion_verify_remove_ownership | default(false) | bool)
+                 and (ferrum_host_remove_runs | default(false) | bool)
+                 and ('ferrum_nexus' in identify_nexus_recorded_groups)
+                 and identify_nexus_driver_out != 'sqlite') }}
+        identify_nexus_state_str: >-
+          {{ 'state=conflict'
+             if ((identify_nexus_secrets_stat.stat.exists and identify_nexus_env_fp | length == 0)
+                 or (identify_nexus_marker_stat.stat.exists and identify_nexus_marker_fp | length == 0)
+                 or (identify_nexus_env_fp | length > 0 and identify_nexus_marker_fp | length > 0 and identify_nexus_env_fp != identify_nexus_marker_fp))
+             else ('state=present sha256=' ~ identify_nexus_env_fp ~ ' driver=' ~ identify_nexus_driver_out) if (identify_nexus_env_fp | length > 0)
+             else ('state=present sha256=' ~ identify_nexus_marker_fp ~ ' driver=' ~ identify_nexus_driver_out) if (identify_nexus_marker_fp | length > 0)
+             else 'state=unverified_data' if (((identify_nexus_data_files.matched | default(0)) > 0) or (identify_nexus_non_sqlite_installed | bool))
+             else 'state=fresh' }}

@@ -1,0 +1,199 @@
+# Ferrum Foundry bridge chart values.
+#
+# The first block is the interface the ferrum-bastion CLI writes (render contract 3.2). Every
+# other key is a Bastion extension with a safe default; see README.md. Every environment
+# variable this chart sets exists in ferrum-foundry v1.0.0 server/config.ts (cited inline in
+# templates/deployment.yaml).
+
+# -- Render-contract keys (docs/architecture/render-contract.md section 3.2) -----------------
+
+# Digest-only image reference. Rendering FAILS when digest is empty.
+# Catalog pin (catalog/products/foundry.yaml): docker.io/ferrumedge/ferrum-foundry
+#   @sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b (v1.0.0)
+image:
+  repository: docker.io/ferrumedge/ferrum-foundry
+  digest: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# Trusted-proxy mode is stateless and scales horizontally; static mode is single-replica.
+replicaCount: 2
+
+edge:
+  # Edge admin API origin (FERRUM_ADMIN_URL). Must be https:// unless edge.allowInsecureHttp.
+  # Bastion's Edge release exposes it as https://ferrum-edge-ferrum-gateway-admin.<ns>.svc:9443
+  adminUrl: ""
+  # Secret holding the CA that signed the Edge admin certificate. Only `key` is projected into
+  # the pod (FERRUM_TLS_CA_PATH / FERRUM_TLS_CA_ROOT); other keys of the Secret are not mounted.
+  caSecret:
+    name: ""
+    key: ca.crt
+  # FERRUM_JWT_AUDIENCE; must equal Edge FERRUM_ADMIN_JWT_AUDIENCE (empty: no `aud` claim).
+  jwtAudience: ""
+  # -- Bastion extensions --
+  # FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true: permits an http:// admin URL in production.
+  # Disposable/dev stacks only. (Edge reads a variable with the same name; never share env
+  # sources between the two products.)
+  allowInsecureHttp: false
+  # FERRUM_JWT_NAMESPACES. REQUIRED in static mode (namespace list, or "*"). In trusted-proxy
+  # mode it only scopes the readiness probe. Empty: not set.
+  jwtNamespaces: ""
+
+auth:
+  # trusted-proxy (production) or static (development only).
+  mode: trusted-proxy
+  # Static mode is refused unless this is true (renders FERRUM_ALLOW_INSECURE_STATIC_AUTH=true).
+  allowInsecureStatic: false
+  # Secret with keys: jwt-secret (= Edge admin JWT secret) and trusted-proxy-secret
+  # (trusted-proxy mode) or bff-auth-token (static mode). Bastion name: ferrum-foundry-credentials
+  existingSecret: ""
+
+# Optional oauth2-proxy in front of Foundry (OIDC login + identity header injection).
+oauth2Proxy:
+  enabled: false
+  # Catalog pin (catalog/dependencies.yaml): quay.io/oauth2-proxy/oauth2-proxy
+  #   @sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048 (v7.15.6)
+  image:
+    repository: quay.io/oauth2-proxy/oauth2-proxy
+    digest: ""
+  # Secret with keys client-id, client-secret, cookie-secret.
+  # Bastion name: ferrum-foundry-oauth2-proxy
+  existingSecret: ""
+  issuerUrl: ""
+  redirectUrl: ""
+  emailDomains: []
+  # -- Bastion extensions --
+  # sidecar: oauth2-proxy runs in the Foundry pod; Foundry binds 127.0.0.1 only
+  #          (FERRUM_BIND_ADDRESS) so nothing but the sidecar can reach it.
+  # deployment: separate Deployment + Service; Foundry's NetworkPolicy admits only it.
+  topology: sidecar
+  replicaCount: 2
+  pullPolicy: IfNotPresent
+  scope: "openid email profile"
+  # Restrict login to these IdP groups (provider allowedGroups). Empty: any user of emailDomains.
+  allowedGroups: []
+  # Identity headers injected toward Foundry (client-supplied copies are replaced).
+  # X-Forwarded-User comes from this session claim.
+  userClaim: email
+  # X-Ferrum-Role: from an IdP claim carrying viewer|operator|admin, or this fixed role.
+  roleClaim: ""
+  role: viewer
+  # X-Ferrum-Namespaces: from an IdP claim, or this fixed comma list. Required for non-admin
+  # roles (Foundry: "non-admins must send it").
+  namespacesClaim: ""
+  namespaces: ""
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+service:
+  type: ClusterIP
+  port: 80
+  # -- Bastion extension --
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+commonLabels: {}
+
+networkPolicy:
+  enabled: true
+  # -- Bastion extensions --
+  # Peers allowed to reach the entry port (Foundry, or oauth2-proxy when enabled). FAIL-CLOSED:
+  # with both lists empty no ingress rule is rendered, so nothing in the cluster can reach the
+  # pods (same semantics as the upstream ferrum-gateway chart). Typically the namespace of your
+  # ingress controller or Gateway implementation. Egress is NOT restricted by this chart
+  # (Foundry needs DNS + the Edge admin port; oauth2-proxy needs your OIDC issuer).
+  allowedNamespaceSelectors: []
+  allowedPodSelectors: []
+
+# -- Bastion extensions (safe defaults) -------------------------------------------------------
+
+nameOverride: ""
+fullnameOverride: ""
+
+# FERRUM_SHUTDOWN_TIMEOUT (ms, upstream default 10000). terminationGracePeriodSeconds must
+# exceed it (enforced at render).
+shutdownTimeoutMs: 10000
+terminationGracePeriodSeconds: 30
+
+# Render Ingress/HTTPRoute without oauth2Proxy only when an identity-aware proxy outside this
+# chart strips and injects Foundry's identity headers (docs/deployment.md "must not be public").
+externalIdentityProxy: false
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+probes:
+  startup:
+    failureThreshold: 30
+    periodSeconds: 2
+  liveness:
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    periodSeconds: 10
+    failureThreshold: 3
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+# Additional EnvVar entries for the Foundry container (upstream variables only; see
+# ferrum-foundry docs/deployment.md). Names this chart manages are rejected.
+extraEnv: []
+
+# Gateway API v1 HTTPRoute (requires the Gateway API CRDs and a Gateway you operate).
+httpRoute:
+  enabled: false
+  annotations: {}
+  labels: {}
+  # e.g. [{name: public, namespace: gateway-system, sectionName: https}]
+  parentRefs: []
+  hostnames: []
+  path: /
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  path: /
+  pathType: Prefix
+  # e.g. [{secretName: foundry-tls, hosts: [foundry.example.com]}]
+  tls: []

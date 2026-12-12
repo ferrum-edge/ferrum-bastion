@@ -1,0 +1,45 @@
+# Removal of what this role created (playbooks/remove.yml checks ownership and confirmation first).
+- name: Stop and disable ferrum-edge
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: stop_and_disable_unit.yml
+  vars:
+    ferrum_host_unit_name: ferrum-edge.service
+    ferrum_host_unit_product: edge
+    ferrum_host_container_backed: "{{ ferrum_edge_install_method == 'container' }}"
+    ferrum_host_container_runtime_bin: "{{ ferrum_edge_runtime_bin | default('/usr/bin/docker') }}"
+    ferrum_host_container_name: "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
+
+- name: Remove ferrum-edge files
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/ferrum-edge.service
+    - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+    - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+    - "{{ ferrum_edge_resources_path }}"
+    - "{{ ferrum_edge_binary_path }}"
+    - "{{ ferrum_edge_download_dir }}"
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  changed_when: false
+
+# Only a directory playbooks/remove.yml established as this stack's (re-checking host realpath
+# and filesystem identity dev/ino immediately before deletion).
+- name: Remove the verified Edge state directory (bastion_remove_data=true only)
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: remove_verified_data_dir.yml
+  vars:
+    ferrum_host_remove_product: edge
+    ferrum_host_remove_configured_dir: "{{ ferrum_edge_state_dir }}"
+  when: bastion_remove_data | default(false) | bool
+
+- name: Remove the ferrum user (bastion_remove_data=true only)
+  ansible.builtin.user:
+    name: "{{ ferrum_edge_user }}"
+    state: absent
+  when: bastion_remove_data | default(false) | bool

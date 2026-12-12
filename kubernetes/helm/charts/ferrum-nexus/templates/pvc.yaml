@@ -1,0 +1,38 @@
+{{- if and (eq .Values.database.driver "sqlite") .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ferrum-nexus.dataClaimName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-nexus.labels" (dict "root" .) | nindent 4 }}
+  annotations:
+    {{- /*
+      Merge customer persistence.annotations into a single YAML map so duplicate keys can never
+      discard `helm.sh/resource-policy: keep` or `argocd.argoproj.io/sync-options: Prune=false`.
+      Existing Argo CD Applications must sync this annotation before switching Nexus off SQLite.
+    */ -}}
+    {{- $ann := deepCopy (default dict .Values.persistence.annotations) -}}
+    {{- $syncKey := "argocd.argoproj.io/sync-options" -}}
+    {{- $syncRaw := toString (default "" (index $ann $syncKey)) -}}
+    {{- $syncOpts := list -}}
+    {{- range (splitList "," $syncRaw) -}}
+      {{- $opt := trim . -}}
+      {{- if and $opt (not (hasPrefix "Prune=" $opt)) -}}
+        {{- $syncOpts = append $syncOpts $opt -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $syncOpts = append $syncOpts "Prune=false" -}}
+    {{- $_ := set $ann "helm.sh/resource-policy" "keep" -}}
+    {{- $_ := set $ann $syncKey (join "," $syncOpts) -}}
+    {{- toYaml $ann | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.persistence.accessModes | nindent 4 }}
+  {{- with .Values.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}

@@ -1,0 +1,41 @@
+# Flux Kustomization applying the plain manifests of the rendered bundle (Namespace, NetworkPolicies,
+# ExternalSecrets). The HelmReleases in helmreleases.yaml depend on it.
+#
+# SOPS: if you keep encrypted Secrets in this directory instead of ExternalSecrets, Flux decrypts
+# them natively; uncomment `decryption` and create the `sops-age` Secret in flux-system.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: ferrum-manifests
+  namespace: flux-system
+spec:
+  interval: 10m
+  sourceRef:
+    kind: GitRepository
+    name: ferrum-deploy
+  path: ./rendered/acme/prod/kubernetes/manifests
+  prune: false          # never garbage-collect the Namespace or Secrets automatically
+  wait: true
+  timeout: 5m
+  # decryption:
+  #   provider: sops
+  #   secretRef:
+  #     name: sops-age
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: ferrum-releases
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: ferrum-manifests
+  interval: 10m
+  sourceRef:
+    kind: GitRepository
+    name: ferrum-deploy
+  # Directory in YOUR repo containing helmreleases.yaml (adapted from gitops/flux/).
+  path: ./clusters/prod/ferrum
+  prune: true
+  wait: true
+  timeout: 10m

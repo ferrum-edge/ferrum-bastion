@@ -1,0 +1,68 @@
+# Profile: distributed - release ferrum-cp (control plane). REFERENCED PostgreSQL; CP gRPC
+# over TLS from Secret ferrum-cp-grpc-tls (tls.crt/tls.key/ca.crt; SAN
+# ferrum-cp-ferrum-gateway-grpc.<ns>.svc). CP and every DP run the identical build
+# (1.0.1+configsync.r10): upgrade CP first, then all DPs, in one window.
+mode: cp
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 2
+ferrumNamespace: ferrum
+# Admin API over TLS only, reachable in-cluster through the admin Service
+# <release>-ferrum-gateway-admin:9443. The computed probes switch to
+# `ferrum-edge health --tls --tls-no-verify` (verified in the kind e2e; see kubernetes/README.md).
+ports:
+  adminHttp: 0
+admin:
+  bindAddress: 0.0.0.0
+  service:
+    enabled: true
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+tls:
+  admin:
+    enabled: true
+    secretName: ferrum-edge-admin-tls
+  cpGrpc:
+    enabled: true
+    secretName: ferrum-cp-grpc-tls
+grpc:
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: cp-dp-grpc-jwt-secret
+database:
+  type: postgres
+  existingSecret:
+    name: ferrum-edge-db
+    urlKey: url
+env:
+  FERRUM_LOG_LEVEL: warn
+resources:
+  requests: {cpu: "1", memory: 256Mi}
+  limits: {cpu: "4", memory: 1Gi}
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: ferrum-gateway
+        app.kubernetes.io/instance: ferrum-cp
+networkPolicy:
+  enabled: true
+  # Admin (9443) and CP gRPC (50051): Foundry and the in-cluster DP release. DPs in other
+  # clusters reach gRPC through a LoadBalancer (cp.service.type) plus your own policy.
+  allowedPodSelectors:
+    - matchExpressions:
+        - key: app.kubernetes.io/instance
+          operator: In
+          values: [ferrum-foundry, ferrum-dp]
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: production
+  bastion.ferrumedge.com/ownership: managed

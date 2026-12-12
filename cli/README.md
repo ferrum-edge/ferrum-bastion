@@ -1,0 +1,648 @@
+# ferrum-bastion CLI
+
+`ferrum-bastion` validates a `ferrum-stack.yaml`, renders the parameter files of the native bundles
+in this repository (Docker Compose, Helm, Ansible, OpenTofu/Terraform) and runs those tools. The
+bundles are embedded at build time; rendered output is usable without Bastion (ADR-0001). The
+contract between the CLI and the bundles is `docs/architecture/render-contract.md`.
+
+```bash
+cargo build --release --locked          # target/release/ferrum-bastion
+ferrum-bastion init --profile local --target compose
+ferrum-bastion validate && ferrum-bastion lock
+ferrum-bastion deploy --env dev
+```
+
+## Global options
+
+| Option | Meaning |
+|---|---|
+| `--stack <PATH>` | stack file (default `ferrum-stack.yaml`) |
+| `-e, --env <ENV>` | environment to act on (required by environment commands; BST-1020) |
+| `--target <NAME>` | restrict to these targets (repeatable; unknown name BST-1021) |
+| `-o, --output human\|json` | output format |
+| `--non-interactive` | never prompt; implied when stdin is not a terminal or `CI` is set |
+| `--state-dir <DIR>` | state directory (default `.bastion/` next to the stack file) |
+| `--timeout <SECS>` | timeout of every external command and of Helm/Compose waits (default 600). Each command runs in its own process group, killed as a whole on timeout. Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes) is forwarded to the running command's group as SIGINT, exactly once, and the run stops with BST-6005 once that command exits (at most 60 s later, then it is killed). A second one kills the command and exits with status 130 at once. Tools run without a terminal and cannot prompt (see "Tools never prompt" below) |
+| `--max-parallel <N>` | targets deployed concurrently within a wave (default `rollout.maxParallel` or 4) |
+| `-v, --verbose` | print each external command line to stderr (argv only; secret values never reach argv) |
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `init [--profile P] [--name N] [--org O] [--target compose\|kubernetes\|vm]` | writes a commented starter stack on the current suite (the newest stable, supported suite release) and `gateway/resources.yaml`; refuses to overwrite (BST-8001) |
+| `validate` | JSON Schema, precedence merge (catalog < profile < spec < environment < target) and semantic rules; exit 2 on errors |
+| `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, `suiteCatalogSha256` of that suite's catalog facts, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale. A suite change must follow the new suite's `upgradeFrom` (BST-2004) and never go back (BST-2005); the lock is then left untouched. Reports a newer current suite (`newerSuite` in JSON) without changing the stack ([upgrading](../docs/guides/upgrading.md)) |
+| `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
+| `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves |
+| `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, the saved plan's owner check (`tofu show -json`; another stack's, environment's or target's state is refused, BST-5204/5205), `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
+| `deploy --env E` | per target, in waves: secrets, database, Edge, Foundry, Nexus, verify (see below) |
+| `apply --env E [--yes] [--allow-destroy]` | `provision` then `deploy` |
+| `status --env E [--summary]` | live state of what was deployed (`compose ps`, `helm list`; VM hosts are listed, not queried) |
+| `verify --env E [--allow-load-test]` | health checks of a deployed environment (blueprint fleets: every `gateway_endpoints` entry is probed from this machine); Anvil acceptance when the profile asks for it (Compose and VM targets; reported `skipped` on Kubernetes, where this machine has no route to the in-cluster proxy). A target in which no check passed and at least one was skipped is not verified: status `skipped`, `ok: false`, exit 4 |
+| `diff --env E` | unified diff between a fresh render and the last deployed render |
+| `drift --env E [--fail-on-drift]` | live state against the last deployment, read-only (compose images/services; per Helm release the live values and the release's Deployments/StatefulSets: missing workloads, `spec.replicas`, container images; `tofu plan -detailed-exitcode`); VM hosts are reported `not-checked`. `--fail-on-drift` exits 1 on any `drifted` item and also on any `not-checked` one (fail closed: what could not be read, for example workloads RBAC does not let this machine list, may have drifted), naming them |
+| `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`, only when everything in it carries the ownership labels, BST-5307; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
+| `doctor` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses) |
+| `inventory` | environments, targets, waves |
+| `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
+| `history [--env E] [--limit N]` | runs (of every environment without `--env`): finished ones, and as `running` those cut off before they recorded their end |
+| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
+
+Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
+environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
+`--force-unlock` (take over a Kubernetes Lease of a dead run, never one without this stack
+environment's ownership labels, BST-5308; `destroy` has no such flag and never takes over a live
+Lease), `--resume <run-id>` (skip the succeeded steps of a failed run with the same lock, render
+digest (catching edits to external inputs such as `products.edge.configFile`), command
+and target selection, BST-5012; a run that succeeded, or that another run of the environment
+followed (one cut off included, by its journaled start or the deployment lock it left — refusing
+`--resume` on a recovered lock keeps that lock record intact for retries), is not
+resumed; the infrastructure planning phase keeps the run `running` on disk rather than persisting
+`succeeded` before apply, and infrastructure is planned and gated again unless its apply
+succeeded), `--allow-load-test`,
+`--allow-experimental` (protected environments: act on experimental components, see Safety
+rules; BST-5106). `provision` and `apply` also take `--allow-destroy` (protected environments:
+apply a saved plan that destroys or replaces resources, or whose summary cannot be read; BST-5105).
+
+Not offered yet, by design: `upgrade`, `rollback`, `backup`, `restore`, `migrate`, `adopt`, `scale`
+(clap rejects them with exit 2).
+
+### What `deploy` runs per target type
+
+- **compose**: writes the 0600 env files in `<state>/secrets/<stack>/<env>/`, then
+  `docker compose --project-name <stack>_<env> --project-directory <dir> --env-file <dir>/bastion.env up -d --wait --remove-orphans --wait-timeout <timeout>`;
+  verify reads `compose ps` health. HTTP/3 selects `COMPOSE_FILE=compose.yaml:compose.http3.yaml`.
+  Only `bastion.env` configures Compose: no `COMPOSE_*` variable of Bastion's own environment
+  (`COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PATH_SEPARATOR`, ...) reaches `docker compose`,
+  because Compose ranks them above the env file and would load another model than the one the
+  ownership check read (see Safety rules).
+- **kubernetes**: every `kubectl`/`helm` call names `--context`/`--kube-context`. helm reaches
+  the cluster, namespace and release records kubectl does: no `HELM_KUBE*` variable of
+  Bastion's own environment (`HELM_KUBEAPISERVER`, `HELM_KUBETOKEN`, `HELM_KUBECONTEXT`,
+  `HELM_KUBECAFILE`, ...) reaches it, nor `HELM_NAMESPACE`, `HELM_DRIVER` or
+  `HELM_DRIVER_SQL_CONNECTION_STRING`, because helm would follow them where the cluster identity
+  and ownership checks, which read with kubectl, do not (other `HELM_*` settings, such as
+  `HELM_CACHE_HOME` or `HELM_REGISTRY_CONFIG`, still do; the rendered standalone `deploy.sh`
+  unsets the same Helm variables before running `helm`). First a
+  read-only ownership preflight (step `preflight`): the namespace (when Bastion creates it), every
+  Helm release of the target, every Secret Bastion manages, the Edge resources ConfigMap, and the
+  ExternalSecrets and cert-manager Certificates of `manifests/`; any of them that exists without
+  this stack environment's ownership labels refuses the deployment before anything is changed
+  (BST-5301, BST-5302, BST-5303, BST-5304, BST-5305). So does a Secret that one of those
+  ExternalSecrets or Certificates would write (its `spec.target.name` or `spec.secretName`) when
+  it exists, lacks the labels, and its controller did not write it for Bastion's object (an
+  owner reference to that ExternalSecret, or cert-manager's `cert-manager.io/certificate-name`
+  annotation naming that Certificate): the External Secrets Operator or cert-manager would
+  overwrite it (BST-5306; only the Secret's name, labels, ExternalSecret owner names and that
+  annotation are read). Each later step checks its objects again (they may appear in between).
+  Then the namespace
+  (created when absent, updated only when it carries this stack environment's ownership labels,
+  otherwise refused, BST-5301), a coordination Lease (`bastion.<stack>.<env>`, see below), Secrets
+  (generated-only Secrets with `kubectl create -f -` if absent, others with
+  `kubectl apply --server-side -f -`; manifests on stdin, never client-side apply; a same-named
+  Secret without the ownership labels is never overwritten or adopted, BST-5303), the objects of
+  `manifests/` one by one (checked again as in the preflight, then `kubectl create -f -` when
+  absent or `kubectl apply --server-side -f -` when they carry the labels; never a blind apply of
+  the files), the file-mode resources ConfigMap `ferrum-edge-resources` (created when absent,
+  updated only when it carries the ownership labels; one managed by hand or by GitForgeOps is
+  never overwritten or adopted, BST-5304), then
+  `helm upgrade --install --labels <ownership labels> --wait --timeout` in
+  contract order (`ferrum-postgres`, `ferrum-edge` or `ferrum-cp`/`ferrum-dp`, `ferrum-foundry`,
+  `ferrum-nexus`). A same-named release without those labels is refused (BST-5302: adopting
+  existing releases is not implemented). Verify runs inside the pods (`ferrum-edge health`,
+  Foundry `/api/health/ready`, Nexus `/api/health`) plus `helm status` of `ferrum-postgres`.
+- **vm**: before any mutation, `deploy` runs read-only `playbooks/identify.yml` to verify every
+  targeted host's machine identity (`host_id`) against `DeploymentRecord.vmHostIds` and durably
+  persist resolved `vmHostIds` before `ansible-playbook -i inventory.yml --ssh-extra-args='-o BatchMode=yes' playbooks/site.yml`
+  runs (see "Tools never prompt"); secrets reach Ansible only as
+  `BASTION_SECRET_<NAME>` variables in its environment; verify runs `playbooks/verify.yml`.
+  Inherited Ansible task and host filters (`ANSIBLE_RUN_TAGS`, `ANSIBLE_SKIP_TAGS`,
+  `ANSIBLE_LIMIT`, `ANSIBLE_CHECK`) are stripped from child `ansible-playbook` runs. For external
+  inventories (`vm.inventoryFile`), `deploy` resolves eligible Ferrum hosts with
+  `ansible-inventory --list`, persists them into `DeploymentRecord.vmHosts` before invoking
+  `identify.yml`/`site.yml`, and pins `ansible-playbook` with `--limit <resolved>` plus explicit
+  `bastion_allowed_hosts` / `bastion_expected_host_ids` playbook assertions so a dynamic inventory
+  update or group-name collision can never mutate an unrecorded host or an unexpectedly rebuilt VM.
+  `identify.yml`, `site.yml`, `verify.yml` and `remove.yml` all assert that at least one Ferrum
+  group has a host and emit an untagged `BASTION_PLAYBOOK_COMPLETE` marker with each host's machine
+  identity (`host_id`) per converged host; the CLI verifies both that marker (including recorded
+  `vmHostIds`) and `PLAY RECAP` (`ok > 0`, `failed=0`, `unreachable=0`), records converged VM
+  hostnames and machine identities in `DeploymentRecord`, and requires `verify` (BST-7001) and
+  `destroy` (BST-6015, which skips managed-infrastructure teardown) to cover every recorded host
+  and match its recorded machine identity before mutating hosts (including verifying that `site.yml`
+  completes on every identified host, never a subset). On `destroy`, Bastion refreshes any
+  preserved legacy `playbooks/` and `roles/` from the embedded bundle while keeping the deployed
+  `inventory.yml`, `group_vars/`, `host_vars/`, and `bastion.env`, pins `remove.yml` to the
+  target's authorized host set via `--limit` and `bastion_allowed_hosts`, and rejects unexpected
+  host completion markers. To decommission a host removed from the stack/inventory, pass
+  `--retire-vm-host <host>` (repeatable) to `deploy`, `apply`, or `destroy` (BST-5014 refuses
+  retiring any host still present in inline `vm.hosts` or external inventory; on `destroy`,
+  retiring dead inline hosts pins `remove.yml` to the remaining hosts via `--limit` and
+  `bastion_allowed_hosts`, and if every recorded host is explicitly retired, `destroy` persists
+  `vmHostsRetired: true` in `DeploymentRecord` on a data-keeping destroy (preserved across
+  subsequent `provision` runs until a VM deployment records new hosts) so follow-up destroys keep
+  that empty host set authoritative, refusing any unrecorded host appearing in an external
+  inventory with BST-6015 and skipping `remove.yml` cleanly only when no active hosts remain so
+  managed infrastructure can still be torn down; removing inline `vm.hosts` on a previously
+  deployed VM target with managed infrastructure is refused with BST-6015 until every recorded host
+  is retired). To adopt a VM rebuilt in place under the same
+  inventory alias, pass `--accept-vm-host-id <host>` (repeatable) to `deploy`, `apply`, or
+  `destroy` (previous `vmHostIds` stay intact until `identify.yml` succeeds, and a data-keeping
+  `destroy` retains the observed replacement `host_id`). On each host, `bastion.json` accumulates
+  the Ferrum product roles installed by Bastion across redeploys, and `remove.yml` refuses removal
+  if the current inventory omits any recorded product role.
+  A vm target with managed infrastructure and no hosts is *blueprint-installed*: the blueprint
+  creates the instances and installs Edge; Bastion provisions it and skips Ansible (BST-3073).
+  The blueprint's Edge mode variable (`edge_mode` on aws-vm-fleet, `mode` on azure-vmss-fleet
+  and gcp-mig-fleet) is set from `products.edge.mode` (`cp-dp` becomes `dp` on a `data-plane`
+  target; a conflicting `infrastructure.variables` value is BST-3021) and, in file mode,
+  `resources_yaml` is the content of `products.edge.configFile` (setting it in
+  `infrastructure.variables` too is BST-3019). Verify probes every `gateway_endpoints` entry from
+  this machine: an HTTP(S) request for `http`/`https` (any complete HTTP response passes; the
+  certificate is not checked), a TCP connect for other TCP endpoints.
+- **infrastructure** (`provision`): `tofu`/`terraform` with `-input=false`, an explicit workspace
+  and the rendered `bastion.auto.tfvars.json` / `backend.tf`.
+
+A check that cannot run from this machine is reported as `skipped` with the reason; it neither
+passes nor fails the verification: Anvil against a ClusterIP Service, UDP (HTTP/3) endpoints (no
+QUIC client), and endpoints that do not answer behind an internal load balancer (aws-vm-fleet
+`lb_internal`, default true; azure-vmss-fleet `load_balancer_type: internal`). An endpoint that
+does not answer otherwise fails. A target in which no check passed and at least one was skipped
+(for example a fleet whose every endpoint is behind an internal load balancer) is **not
+verified**, never `ok`: `verify` reports it `skipped` (`ok: false`, `status: skipped`, the reason in
+`unverified[]`, a `SKIP ... verification` line) and exits 4; in `deploy`/`apply` its verify step is
+`skipped` (logged `SKIPPED`), the run is `partial` (exit 4, never `succeeded`, so it does not count
+for promotion), and with `rollout.haltOnFailure` later waves do not start. Verify from inside the
+network, or resume the run there.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003) and a single interrupt (BST-6005) |
+| 2 | usage or validation error |
+| 3 | compatibility error (catalog, suite, lockfile missing or stale) |
+| 4 | partial failure (some targets succeeded, some failed), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
+| 5 | safety policy refused or approval required (protected environment, maintenance window, promotion, destructive confirmation) |
+| 6 | missing dependency (docker, helm, kubectl, ansible-playbook, tofu, a secret-store CLI, or a bundle not embedded in this build) |
+| 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005) |
+
+## JSON output
+
+With `-o json` every command prints exactly one JSON object to stdout with
+`"apiVersion": "bastion.ferrumedge.com/v1alpha1"` and a `kind`; progress goes to stderr.
+
+| Kind | Command |
+|---|---|
+| `ValidationReport` | validate (`valid`, `diagnostics[]` with `code`, `severity`, `category`, `message`, `path`, `target`, `hint`) |
+| `LockResult` | lock |
+| `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
+| `Plan` | plan |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
+| `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
+| `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
+| `DiffReport` | diff |
+| `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items) |
+| `DestroyResult` | destroy (`actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
+| `InitResult` | init |
+| `DoctorReport` | doctor |
+| `Inventory` | inventory |
+| `Catalog` | catalog |
+| `History` | history |
+| `BuildResult` | build |
+| `Error` | any failure (`code`, `exit`, `message`, `hint`, `diagnostics`) |
+
+## Secret handling
+
+- The stack holds references only (`generate`, `env`, `file`, `aws`, `azure`, `gcp`, `vault`,
+  `sops`, `kubernetes`, `externalSecret`; ADR-0006). Values are resolved at deploy time through
+  the backend's own CLI and go only to the target's secret store or a child-process environment:
+  compose env files (0600), Kubernetes Secrets via stdin, `BASTION_SECRET_*` variables for
+  Ansible. Never to argv, `rendered/`, the lockfile, plans, history, run records or summaries.
+- Every resolved value is registered with a redactor (as resolved and trimmed, each also
+  base64-encoded; a multi-line value such as a PEM key also registers each of its lines, trimmed,
+  of at least 16 characters, except `-----` armor lines, so indented, CRLF or JSON-escaped
+  renderings in raw tool output are redacted too); captured tool output is redacted before it is
+  cut to its last lines, and every report, error and progress line is redacted again as printed
+  (human and JSON).
+- `generate` values (and generated TLS material for compose) persist in
+  `<state>/secrets/<stack>/<env>/` (directory 0700, files 0600) so redeployments reuse them.
+  Generated Kubernetes Secrets are created only if absent and never overwritten; Bastion only
+  ever updates or keeps Secrets that carry this stack environment's ownership labels.
+- The Edge admin JWT secret is shared by design: Edge `FERRUM_ADMIN_JWT_SECRET` = Foundry
+  `FERRUM_JWT_SECRET` = Nexus `FERRUM_ADMIN_JWT_SECRET`. The optional `edgeAdminJwtViewer`
+  (`FERRUM_ADMIN_JWT_VIEWER_SECRET`) must differ from it and from `edgeCpDpJwt` (BST-3045).
+- Frontend TLS on compose is passed as inline PEM (`FERRUM_FRONTEND_TLS_CERT_SOURCE` /
+  `FERRUM_FRONTEND_TLS_KEY_SOURCE`) in `edge.env`: `generated` creates a self-signed chain for
+  localhost, 127.0.0.1 and the bind address; `existing` reads `certFile` and resolves `keyFile`.
+
+## State directory
+
+```text
+.bastion/
+  secrets/<stack>/<env>/      0700; generated.env, per-service env files, generated TLS (0600)
+  locks/<stack>/<env>.lock    deployment lock (OS advisory lock + holder record)
+  runs/<run-id>.json          resumable deployment runs (no secret values)
+  history/<stack>/<env>.jsonl one JSON object when a run starts changing anything (status
+                              `running`, written under the deployment lock) and one when it ends;
+                              `history` shows one entry per run (the start of a run cut off)
+  deployed/<stack>/<env>/     the rendered output last deployed (diff, drift, status, destroy; provision renders only targets with managed infrastructure)
+  deployments/<stack>/<env>/<target>.json  what this stack environment may have running on the target (deploy, destroy)
+  outputs/<stack>/<env>/<target>.json   blueprint outputs (`tofu output -json`), no secret values
+  reports/<run-id>/<target>/  Anvil acceptance reports
+  summaries/<stack>/<env>.md  `status --summary` output
+  builds/nexus-<version>.json local Nexus image build records
+  run/                        short-lived runtime material, deleted after use
+```
+
+Stack and environment names are DNS labels, so the nested paths (like the compose project
+`<stack>_<env>` and the Lease `bastion.<stack>.<env>`) never collide: with a `-` separator,
+stack `a-b`/env `c` and stack `a`/env `b-c` shared state. State written by earlier versions
+under `<stack>-<env>` names is not read; compose projects named `<stack>-<env>` can be kept with
+`compose.projectName`.
+
+Kubernetes deployments and destroys additionally hold a cluster-side Lease
+`bastion.<stack>.<env>` in the target namespace, taken atomically: `kubectl create -f -` when
+absent, `kubectl replace -f -` with the observed `resourceVersion` when expired (or, on deploy,
+with `--force-unlock`), so of two concurrent runs exactly one wins. A live Lease of another run,
+or a lost race, refuses the run (BST-5002); a Lease that cannot be parsed is never treated as
+free (BST-5003). A Lease of that name without this stack environment's ownership labels belongs to
+someone else: it is never acquired (expired or not, and with `--force-unlock` too), renewed or
+deleted (BST-5308, exit 5), and the run changes nothing. Its duration is `max(300, timeout x (releases + 2))` seconds, and it is renewed
+before every later step (and before each removal of a destroy): re-read, then `kubectl replace`
+with the observed `resourceVersion` and a new `renewTime`. A Lease this run no longer holds
+(another run took it after it expired, or with `--force-unlock`), that is gone, or whose renewal
+hits a Conflict stops the run before its next change (BST-5002, "Lease lost"). It is deleted at
+the end only when a fresh read shows this run still holds it, and only at that read's
+`resourceVersion` (`kubectl delete --raw /apis/coordination.k8s.io/v1/namespaces/<ns>/leases/<name>`
+with a `DeleteOptions` precondition on stdin), so a Lease another run took over in between stays
+(the delete gets a Conflict). That release runs whenever the
+Lease step was attempted (a `kubectl create` that timed out or was interrupted may still have
+succeeded), also after an interrupt (with a 30 s timeout), so an interrupted deployment does not
+block the next one. A second interrupt exits 130 at once and leaves the Lease until it expires. A namespace that does not exist has nothing to lock or destroy: destroy
+reports it `skipped`.
+
+## Tools never prompt
+
+Every tool runs in its own process group, without a terminal: a tool that tried to read one
+would be stopped (SIGTTIN) until its timeout, so prompts are turned off and the tool fails at
+once instead. `ansible-playbook` gets `--ssh-extra-args='-o BatchMode=yes'`: ssh fails instead
+of asking about an unknown host key or a key passphrase (host keys are still checked: add them
+to `known_hosts`, and load passphrase-protected keys into `ssh-agent`). It is passed as
+`--ssh-extra-args`, not `--ssh-common-args`, because Ansible ranks command-line options below
+inventory variables: an inventory `ansible_ssh_common_args` (a ProxyJump, for example) would
+replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply together with it.
+`ANSIBLE_SSH_EXTRA_ARGS` from the environment is kept in front; only an inventory
+`ansible_ssh_extra_args` replaces it. git (`build nexus`, and git under any other tool) runs with
+`GIT_TERMINAL_PROMPT=0`: use a credential helper or an SSH agent for private repositories.
+
+## Safety rules
+
+- Destructive operations act only on `managed` resources and need `--confirm <env>` (or an
+  interactive confirmation); protected environments also need `--allow-protected` (BST-5201,
+  BST-5202). Compose volumes and PVCs go only with `--delete-data`.
+- Compose destroy runs `docker compose --project-name <project> down --remove-orphans` (plus
+  `--volumes` with `--delete-data`) for the Bastion project (`<stack>_<env>`, or
+  `compose.projectName`). Compose selects what to remove by project name, so Bastion first lists
+  the project (`docker ps --all --filter label=com.docker.compose.project=<project>`,
+  `docker network ls`, `docker volume ls`; names and labels only). Networks and volumes count
+  when they carry that project label, when they have no project label and are named
+  `<project>_*`, or when their name is one the rendered Compose files resolve to (`name:`, else
+  `<project>_<key>`, and `<project>_default`; external ones excluded), whatever project label
+  they carry: Compose would use a same-named one it did not create, and `down --volumes` would
+  delete it. A Compose file that cannot be read, or a network or volume `name:` that Compose
+  would interpolate, fails the check (BST-6013). If any of them lacks this stack
+  environment's labels (`com.ferrumedge.bastion.stack`, `.environment`, `.ownership=managed`, and
+  matching `.target`, or prior local state evidence for this target on legacy untargeted objects),
+  `down` is not run and the target's destroy is `failed` (BST-5307), and so is a listing that
+  fails or cannot be parsed (BST-6013). Deploy runs the same check right before
+  `docker compose up` (refused with BST-5307, exit 5). The check reads the Compose files that
+  `COMPOSE_FILE` in `bastion.env` names, and Compose loads the same ones: Bastion passes no
+  `COMPOSE_*` variable of its own environment to the tools it runs (an exported `COMPOSE_FILE`
+  would take precedence over the env file and select files the check never read).
+- Managed infrastructure (`infrastructure.ownership: managed`) is not gated per database:
+  `tofu plan -destroy` and `apply` remove the target's whole blueprint, including any database,
+  disks and load balancer, and there is no variant that keeps data. So when a selected target has
+  managed infrastructure and `--delete-data` is not given, destroy refuses before any prompt or
+  removal (BST-5203, exit 5). Pass `--delete-data` to destroy the blueprint, or `--target` to
+  destroy only other targets.
+- Before applying a destroy plan, Bastion reads the saved plan (`tofu show -json`, never printed)
+  and establishes that the selected state belongs to this stack, environment and target: the
+  blueprint's ownership output (`labels` or `tags`: `managed-by`, `bastion-stack`,
+  `bastion-environment`, `bastion-target`) must name them, and no resource the plan deletes may
+  carry ownership tags of another stack, environment or target (BST-5204). A backend edited to
+  point at another target's state is refused this way. A state without that output (an apply that failed early) passes only
+  when a deleted resource carries matching tags; otherwise its owner is unknown and nothing is
+  destroyed (BST-5205). The refused target's destroy is `failed`. Validation also refuses two
+  targets that select the same remote state (BST-3025). The destroy plan file is the run's own
+  (`bastion-destroy-<run-id>.tfplan`) and is removed afterwards.
+- `provision` and `apply` make the same check of their saved plan before `tofu apply`, since a
+  stack file whose backend points at another deployment's state key would otherwise update,
+  replace or delete that deployment's resources (two stack files never see each other, so
+  BST-3025 cannot catch it): the plan is refused (BST-5204, the target's `infra-apply` step
+  `failed`, nothing applied, the saved plan removed) when the state's ownership output, any
+  resource it holds, or any resource the plan updates, replaces, deletes or forgets carries
+  ownership tags of another stack, environment or target. An empty state (a first provision)
+  passes. A non-empty state that carries no ownership at all (no ownership output, no tagged
+  resource) passes only when the plan merely creates: every blueprint tags what it creates and
+  records the ownership output, so such a state is not established as this target's, and a plan
+  that would change its resources is refused (BST-5205).
+- Destroy acts on what the stack names now, so it first compares that with what each selected
+  target may run: the `identity` (Compose project; kube context and namespace; a VM
+  `inventoryFile`; the provider and blueprint of managed infrastructure) in its deployment
+  record, `.bastion/deployments/<stack>/<env>/<target>.json`. The record says what this stack
+  environment may have running on the target, failed attempts included. `deploy`, `apply` and
+  `provision` write it for each target they act on before their first step, with what the run
+  may create there: the identity, a Kubernetes target's releases, Secrets, objects and cluster
+  (`clusterUid`), added to what earlier runs recorded in the same place. The record is then
+  marked `pendingRun` (the run's id). Once every step of the target succeeded (a verification
+  without a passing check included) the run writes it again, without `pendingRun` and without
+  `dataKeptBy`; `runId` then names that run. A failed or interrupted deployment, at its
+  preflight or at any step, leaves the record it wrote before its first step: what it says of
+  the last successful deployment (its run and lock) stays, and what the attempt may have created
+  is added. `provision` renders and records only the infrastructure part (preserving any deployed
+  application files, such as a VM target's `inventory.yml`, and marking a provision-only target
+  `infraOnly` so destroying it skips application teardown); `deploy` renders and records only the
+  application part (preserving any provisioned `infrastructure/`). Only the parts recorded are
+  compared. Both deploy/apply/provision and destroy re-check deployment identity (and destroy
+  re-checks deployment evidence) after acquiring the deployment lock. A target without a record in
+  a state directory written before attempts were recorded is compared with the `identity` in its
+  deployed render's `bastion.render.json`.
+  These refuse the destroy before any prompt or removal (BST-5206, exit 5):
+  - a difference: restore those values (or check out the stack as deployed), destroy, then
+    change them;
+  - a deployed render that records none, without a record (written by an older build);
+  - when destroying the whole environment, a record or deployed render of a target the stack no
+    longer has.
+
+  A record that cannot be read stops deploy and destroy (BST-5013). A target destroyed without
+  a failed action loses its deployed render (`.bastion/deployed/<stack>/<env>/<target>`), so a
+  targeted or partial destroy leaves nothing that a later destroy, `status`, `drift` or `diff`
+  would take for a running deployment. With `--delete-data` it loses its record too. Without
+  it, the record stays, marked `dataKeptBy` (that destroy's run id): it describes the data the
+  destroy kept (Compose volumes, PersistentVolumeClaims and a namespace Bastion created, VM
+  data directories), so a later `destroy --delete-data` still finds the claims of a release the
+  stack has dropped since. That destroy adds to the record what the preserved deployed render
+  installs (including releases from `values/*.yaml` and Bastion-managed Secrets from `README.md` /
+  `values/*.yaml`, so legacy state directories written before per-attempt records still remove and
+  retain releases added by an earlier failed upgrade) and, when the record names no cluster, the
+  cluster it can read (also when a repeated data-keeping destroy reconstructed the render); a
+  target without a record (a state directory written before attempts were recorded) gets one from
+  its deployed render.
+  `status` reports the target as not deployed, with `dataKeptBy`. The next successful
+  deployment replaces the record (a `provision` keeps `dataKeptBy`: it deploys no application).
+  `deploy`, `apply` and `provision` make the same comparison before they change anything and
+  refuse a target whose record names other values (BST-5207, exit 5): a second deployment under
+  the new names would leave the first one running and untracked. Destroy the target with the
+  stack as deployed first, or remove its record when that deployment no longer exists. A record
+  whose only run is its `pendingRun` (no deployment of the target succeeded) refuses the same
+  way: the attempt may have installed something under those names before it failed. This is
+  fail-closed: an attempt that failed at a read-only preflight, or whose infrastructure plan was
+  not confirmed, created nothing but leaves such a record too, and a deployment under other
+  names stays refused until a destroy with the stack as that run had it removes the record, or
+  you remove the record (and the target's deployed render directory, which is compared instead
+  when there is no record). Data a destroy kept is protected the same way: remove it with
+  `destroy --delete-data` and the stack as deployed, or remove the record to leave it in place
+  untracked.
+
+  A Kubernetes target's record also names the cluster, not only the kube context: the uid of
+  its `kube-system` namespace (`clusterUid`), which `deploy` and `apply` read before they change
+  anything (`kubectl --context <ctx> [--kubeconfig <file>] get namespace kube-system`; this
+  needs `get` on that namespace). The same context name in another kubeconfig can reach another
+  cluster. When the cluster the context reaches now is not the recorded one, or cannot be
+  identified, `deploy` and `apply` refuse (BST-5207), and `destroy` removes nothing for the
+  target and reports it `failed` (BST-5206), since in another cluster it would find nothing and
+  report success. Select the kubeconfig the target was deployed with, or remove the record if
+  that cluster no longer exists. The record is written before the first step, so a first
+  deployment that fails is bound to its cluster as well. When a deployment cannot read the uid
+  (RBAC), it notes that and records the context name only, as records of older builds do; the
+  next deployment that can read it records it.
+
+  Two Kubernetes targets of one environment must not reach the same namespace of the same
+  cluster: they would install the same releases and Secrets, and a destroy of either would
+  remove the other's. Validation refuses the same context and namespace (BST-3066), but two
+  context names can reach one cluster. `deploy`, `apply` and `destroy` therefore refuse, before
+  they change or remove anything (BST-5210, exit 5), when two selected targets resolve to the same
+  cluster uid and namespace, or when a selected target (including an unrecorded target in
+  `destroy --target`) uses a namespace that an unselected sibling target of the environment also
+  has deployment evidence for. On `destroy`:
+  - Two **selected** targets in the same namespace are refused when both cluster uids are readable
+    and equal; when either uid cannot be read (namespace-scoped RBAC), the run proceeds because
+    both targets are being destroyed in that run (e.g., whole-environment `destroy`).
+  - A selected target vs an **unselected** same-namespace sibling fails closed with BST-5210
+    unless both the selected target's live uid AND the sibling's deployment-time recorded
+    `clusterUid` are known and distinct (a live context probe never clears an unbound sibling,
+    because its context could have been repointed). To destroy when a sibling has no recorded uid,
+    select both targets in one run (`--target a --target b` or omit `--target` to destroy the
+    whole environment), or redeploy the sibling with `get` on `kube-system`.
+  On `deploy`/`apply`, where a cluster's uid cannot be read (RBAC), only the context-name check of
+  BST-3066 applies.
+- A destroy for which nothing was deployed from this state directory (no deployed render of a
+  selected target and no `deploy`, `apply` or `provision` in the history: another stack or
+  environment name, another `--state-dir`) fails with BST-7002 after the confirmation instead of
+  reporting success, and removes nothing. The exception is a selection whose every target has
+  managed infrastructure in a remote state backend (`s3`, `azurerm`, `gcs`). That destroy runs
+  from any state directory, for example a fresh CI runner (the cloud-qualification teardown
+  dispatch), and the destroy plan's owner check (BST-5204, BST-5205) is its safeguard. A
+  selection that mixes such targets with others fails with BST-7002 naming the others.
+- Kubernetes ownership: Helm releases carry the labels `bastion.ferrumedge.com/stack`,
+  `/environment` and `/ownership=managed` (`helm upgrade --labels`). Destroy first takes the
+  coordination Lease (a live Lease of another run stops it before anything is removed, BST-5002;
+  destroy never takes over a live Lease), renews it before each removal and releases it at the
+  end. What it looks for is the layout's releases, Secrets, ConfigMap and rendered `manifests/`
+  objects plus those the target's deployment record lists: each deployment records, before its
+  first step, what it may install and keeps what earlier runs to the same kube context and
+  namespace recorded (failed attempts included), because a deployment never removes a release
+  or Secret the stack dropped. A record
+  that cannot be read removes nothing for the target (`failed`). It uninstalls only those
+  releases that `helm list --selector <those labels>` returns (if `helm list` fails, nothing at all is removed: the target's destroy is `failed`;
+  if a release of one of those names exists in any state Helm lists without the labels, nothing
+  of the target is removed either, before any uninstall: its pods may use the PVCs, Secrets and
+  ConfigMap destroy would delete, so the target's destroy is `failed`, BST-5302;
+  if an uninstall fails, the target's PVCs, Secrets, ConfigMap and namespace stay, because the
+  release's pods may still use them), deletes PVCs only of owned `ferrum-postgres`/`ferrum-nexus` releases, and deletes Secrets and
+  the ConfigMap by name only after reading their labels; an object without them is
+  reported `skipped` and left in place. Before those Secrets, it deletes the ExternalSecrets and
+  Certificates of the rendered `manifests/` that carry the labels, then the Secret each one's
+  controller wrote for it (read before the object goes: owned by that ExternalSecret, or issued
+  by cert-manager for that Certificate; a Secret of that name written otherwise, and a foreign
+  ExternalSecret or Certificate, are `skipped` and keep the namespace). cert-manager leaves a
+  Certificate's Secret behind, and once the Certificate is gone nothing shows that it was issued
+  for Bastion's object, so before deleting the Certificate Bastion adds this stack environment's
+  ownership labels to that Secret (`kubectl label secret <name> <labels> --resource-version <rv>`,
+  at the version it just read, never overwriting another value; this needs `patch` on Secrets).
+  A retry after a failed Secret delete then still removes it. If the labels cannot be added, the
+  Certificate is not deleted either; nor is an ExternalSecret or Certificate whose Secret cannot
+  be read (`failed`), so a later destroy can still read, label and remove both.
+- `--delete-data` deletes a namespace Bastion created (by name, labels checked), and only while
+  the stack has `kubernetes.createNamespace` (the default; with `false`, destroy never deletes
+  the namespace, even one an earlier deployment created, and reports it `skipped`), only when this
+  destroy skipped nothing in it (a foreign release, Secret or ConfigMap would go with it) and a
+  fresh listing finds no object without this stack environment's ownership labels. The listing
+  covers every namespaced resource type the API server can list
+  (`kubectl api-resources --verbs=list --namespaced -o name`: RBAC objects, NetworkPolicies and
+  custom resources included), except Events and the virtual `*.metrics.k8s.io` types; it reads
+  names, uids, labels, owner uids, types and deletion timestamps only. Kubernetes-created
+  defaults (`kube-root-ca.crt`, the `default` ServiceAccount and its legacy `default-token-*`
+  Secret) and objects already being deleted do not count. A dependent
+  (`metadata.ownerReferences`) whose owner is listed too is judged by its owner; a dependent
+  whose owner is gone, and an `Endpoints` object without its Service, are left for the garbage
+  collector: destroy re-lists every 3 s for up to 30 s, and counts them if they remain.
+  Otherwise the namespace is reported `skipped`, naming what remains; a discovery or listing that
+  fails or cannot be parsed keeps it too and is reported `failed` (BST-6013 when unparsable or
+  empty). The Lease is renewed before that listing, so `kubectl delete namespace` is the next
+  call after the listing that found the namespace clean. That listing is not one snapshot:
+  `kubectl get` lists each resource type with its own API request, one after another, and
+  Kubernetes cannot keep other writers out of a namespace. So an object that another tool or
+  person creates in the namespace from the start of the final listing to the delete (in a type
+  already listed: the whole listing, dozens of requests on a cluster with many custom resource
+  types, not one round trip) is deleted with it, and once the delete is issued nothing can undo
+  it. This affects only `destroy --delete-data`, and only a namespace Bastion created
+  (labels checked) while the stack has `createNamespace`: stop every other writer to that
+  namespace for the whole destroy, or set `kubernetes.createNamespace: false` so Bastion never
+  deletes the namespace.
+- Infrastructure destroy of a target whose provision succeeded according to the history, and
+  that no later destroy undid, reports `failed` instead of "destroying" nothing:
+  - with local state (no remote `infrastructure.backend`) whose state file is missing (BST-6301:
+    resources may still exist), before any plan;
+  - with any backend, when the destroy plan deletes nothing (BST-6302: the selected state may
+    not be the one it was provisioned with, or was emptied outside Bastion), before applying it;
+  - after `tofu apply` of the destroy plan, when `tofu state list` still reports managed resources
+    or fails (BST-6303: partial destroy or transient state-read error — local state and the
+    deployment record are kept; a succeeded `tofu apply` is journaled as `<target>/infra-destroy-apply`
+    so a retry after a transient state-read error verifies the empty state directly instead of
+    tripping BST-6302).
+  No `TF_CLI_ARGS`, `TF_CLI_ARGS_*`, `TF_WORKSPACE` or `TF_DATA_DIR` variable of the caller's
+  environment reaches `tofu`/`terraform` (only `TF_VAR_*` and non-targeting settings pass through),
+  preventing a stray `-target` filter from narrowing a full destroy.
+
+  Without such a provision (a fresh state directory), an empty destroy plan is nothing to
+  destroy. A target whose application teardown failed (a failed `helm uninstall`, Ansible
+  removal or `docker compose down`, or a removal not attempted because ownership could not be
+  read) keeps its infrastructure: its workloads may still run on it, so the infrastructure
+  destroy is reported `skipped`, and runs with the next destroy once the teardown succeeds. So
+  does a target whose teardown left an application object in place although it is still there
+  (a Secret, ConfigMap, ExternalSecret or Certificate of Bastion's names without this stack
+  environment's ownership labels, or one whose ownership or Secret origin could not be read; a
+  Helm release without the labels already failed the target, BST-5302): what uses it may still
+  run on that infrastructure (on the blueprint's database, for example), so the infrastructure
+  destroy is `failed` (BST-5309,
+  naming what was left) and nothing of it is planned or applied. (Compose and Ansible removals
+  leave nothing in place without failing: `down` is refused for a project holding foreign
+  objects, BST-5307, and the remove playbook fails on a host that is not this stack
+  environment's.) Data kept on purpose is not in question, since infrastructure destroy needs
+  `--delete-data`. A
+  destroy undoes a provision when it succeeded for the target, or when the target's
+  infrastructure destroy succeeded within a partial or failed destroy: each destroy records
+  `<target>/infra-destroy` in the history.
+- Destroy works from the deployed render (`deployed/<stack>/<env>/<target>`). A selected target
+  without one (never deployed from this state directory, or its directory was removed) is
+  rendered from the current stack first. So is a target whose render a later, failed deployment
+  wrote for other names than its record (the stack names the recorded ones by then). Any other
+  existing target directory is never re-rendered. Protected environments
+  need a remote backend for managed infrastructure (BST-3094).
+- In protected environments a saved infrastructure plan that destroys or replaces resources, or
+  whose summary cannot be read, is applied only with `--allow-destroy` or after typing the
+  environment name again at the plan summary (BST-5105).
+- Protected environments refuse experimental components (ADR-0009) unless
+  `--allow-experimental` is given (BST-5106): the stack's profile; on `deploy`/`apply`, the
+  selected target types; on `provision`/`apply`, the infrastructure providers (and so the
+  blueprints) of managed infrastructure. The validation warnings (BST-2011, BST-2014) remain.
+- Protected environments need `--confirm <env>` to deploy (BST-5101), never accept
+  `--update-lock`, refuse Foundry static auth and in-cluster evaluation databases, and honour
+  maintenance windows and promotion (`promotesFrom`, BST-5103).
+- One deployment or destroy per stack/environment at a time (local lock, plus the Kubernetes
+  Lease).
+
+## Diagnostics
+
+Codes are stable: `BST-1xxx` loading and usage, `BST-2xxx` catalog and compatibility,
+`BST-3xxx` semantic validation, `BST-4xxx` rendering, `BST-5xxx` policy and locks,
+`BST-6xxx` tools and secrets, `BST-7xxx` verification, `BST-8xxx` init, `BST-9xxx` internal.
+Rules worth knowing:
+
+| Code | Rule |
+|---|---|
+| BST-2004 / 2005 | `lock`: the new suite is not newer than the locked suite or does not list it in `upgradeFrom` / the stack names an older suite than the lock (downgrade, refused even if that suite lists the locked one in `upgradeFrom`); exit 3, lock unchanged (ADR-0012) |
+| BST-2010 / 2011 | profile status (ADR-0009): `planned`/`unsupported` is an error (exit 3), `experimental` a warning |
+| BST-3009 / 3012 | Edge `backendAllowIps` and Nexus `allowPrivateUpstreams` must agree (Nexus publishes only with public-only Edge egress or the private opt-in) |
+| BST-3013 | `products.edge.http3` needs frontend TLS (Edge starts no HTTPS/QUIC listener without it) |
+| BST-3016 / 3017 | frontend TLS sources per target type (compose: generated or certFile+keyFile; kubernetes: generated or kubernetesSecret; VM: not rendered, warning) |
+| BST-3018 | a stack value that reaches the Ansible inventory or group_vars contains `{{`, `{%` or `{#` (Ansible would evaluate it on the controller) |
+| BST-3019 / 3021 | blueprint-installed Edge: `resources_yaml` comes from `products.edge.configFile` only; the blueprint's Edge mode variable must match `products.edge.mode` |
+| BST-3022 | `spec.backup.enabled: true`: Bastion does not schedule, run or restore backups (ADR-0011) |
+| BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets |
+| BST-3063 | two compose targets would share a Compose project (`compose.projectName`, default `<stack>_<env>`, the name `deploy` passes) |
+| BST-3064 | cp-dp mode is not offered on compose |
+| BST-3065 | cp-dp VM hosts: a host of a role `all` target in neither `ferrum_cp` nor `ferrum_dp`, or a host in both after the target role adds its group (`site.yml` would run only the control-plane play there, with the mode of whichever group's vars Ansible merges last) |
+| BST-3072 / 3074 | a data-plane target needs a reachable control plane (a data-plane-only target, VM or Kubernetes, connects to VM control planes; on Kubernetes alone use one target with role `all`; a Kubernetes data plane, or a VM data plane with inline hosts, needs control-plane hosts inline in `vm.hosts`, since Bastion does not read a `vm.inventoryFile`; a VM target with inline hosts runs what its hosts' groups say, as `site.yml` plays them (a control plane on hosts in `ferrum_cp`, a data plane on hosts in `ferrum_dp` and not in `ferrum_cp`), so a role `all` target whose hosts are all in `ferrum_dp` is a data plane here and in BST-3070, and the generated CP gRPC URLs are those of the hosts in `ferrum_cp`) / Kubernetes DPs of VM CPs need gRPC TLS material the CLI can share |
+| BST-3073 | blueprint-installed VM fleet: no Ansible, no secret delivery to instances |
+| BST-3075 | Foundry or Nexus is enabled in an environment with no eligible target (blueprint-installed VM fleets install Edge only; data-plane targets do not run Foundry or Nexus) |
+| BST-3076 | Nexus allows strictly one active writer: `ferrum_nexus` on a data-plane VM target, multiple hosts in `ferrum_nexus`, or multiple active Nexus targets (including mixed target types, external VM inventories, or live/pending deployed sibling targets) sharing a referenced non-SQLite (`ownership: referenced`, `engine != sqlite`) Nexus database (`destroy` remains allowed for teardown of duplicate writers) |
+| BST-3023 / 3024 | `infrastructure.backend.config` holds a credential parameter (never written to `backend.tf`; authenticate the backend natively) / a key that is not a documented non-secret parameter of the backend type |
+| BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix), as OpenTofu resolves it in the default workspace Bastion uses: an s3 `workspace_key_prefix` does not make two states distinct |
+| BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
+| BST-3077 / 3078 | cp-dp gRPC TLS on Kubernetes: data-plane pods mount a CA-only Secret (`grpcTls.caKubernetesSecret` for `cert-manager`, and for `existing` with a Kubernetes control plane, which also needs `kubernetesSecret`) / `caKubernetesSecret` is grpcTls-only, not for `generated`, and never the server Secret |
+| BST-3086 / 3087 | Foundry OIDC on Kubernetes: `redirectUrl` is `https://<host>/oauth2/callback` and `emailDomains` is not empty / a generated `foundryOidcCookieSecret` length oauth2-proxy accepts (omit `length`: 32 characters) |
+| BST-3094 | managed infrastructure in a protected environment needs a remote state backend (s3, azurerm, gcs) |
+| BST-3099 | Foundry static auth runs one replica (sessions live in process memory); set `products.foundry.replicas: 1` |
+| BST-4101 | render refuses a directory Bastion did not write |
+| BST-4104 | frontend TLS cert-manager is not rendered on Kubernetes targets (refused by `validate` and `render`) |
+| BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus/DP pods |
+| BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
+| BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
+| BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |
+| BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
+| BST-5013 | a deployment record (`.bastion/deployments/<stack>/<env>/<target>.json`) cannot be read; deploy and destroy stop (exit 1) |
+| BST-5014 | `--retire-vm-host`: invalid hostname, used with `provision` or without a selected Ansible-managed VM target, or names a host still declared in inline `vm.hosts` or external `vm.inventoryFile` |
+| BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
+| BST-5106 | protected environment uses experimental components; `--allow-experimental` |
+| BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
+| BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
+| BST-5206 | destroy: the stack no longer names what a target may run (`identity` in its deployment record, written before each deployment's first step, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5). Also a Kubernetes target whose kube context now reaches another cluster than its record names (`clusterUid`), or one that cannot be identified: nothing is removed for it and it is `failed` |
+| BST-5207 | deploy, apply, provision: a target's record (its last successful deployment, an attempt that did not succeed, marked `pendingRun`, or the data a destroy without `--delete-data` kept; without a record, the render of its last attempt) is under other names (Compose project, kube context or namespace, VM inventory file; infrastructure provider or blueprint) than the stack gives, or its kube context now reaches another cluster than the record names (or one that cannot be identified); refused before anything changes (policy, exit 5). Fail-closed: an attempt that created nothing (failed at its preflight) is refused the same way until its record is destroyed or removed |
+| BST-5210 | deploy, apply, destroy: two Kubernetes targets of the environment reach the same namespace of the same cluster (the same `kube-system` uid through different kube contexts), or in `destroy --target` an unselected same-namespace sibling has no deployment-time `clusterUid` binding or the selected target's uid cannot be read; refused before anything changes or is removed (policy, exit 5). When two same-namespace targets are both selected in `destroy` (e.g. whole-environment destroy) and either uid cannot be read, `destroy` proceeds; on `deploy`/`apply` where the uid cannot be read only BST-3066 applies |
+| BST-5301 / 5302 / 5303 / 5304 / 5305 | a namespace, Helm release, Secret, the Edge resources ConfigMap (`ferrum-edge-resources`), or an ExternalSecret or Certificate of `manifests/` of the same name exists without this stack environment's ownership labels (never taken over); found by the deploy preflight before anything is changed, and again by each step. In `destroy`, a Helm release of the target's names without the labels (BST-5302) fails the target before anything of it is removed |
+| BST-5306 | a Secret that a rendered ExternalSecret or Certificate would write exists without the ownership labels and was not written by that controller for Bastion's object (the controller would overwrite it) |
+| BST-5307 | the Compose project (`<stack>_<env>` or `compose.projectName`) holds a container, network or volume without this stack environment's ownership labels (a network or volume with a name the project's Compose files resolve to counts whatever Compose project label it carries); `up` and `down` act on the whole project, so neither is run |
+| BST-5308 | the Kubernetes Lease `bastion.<stack>.<env>` exists without this stack environment's ownership labels; it is never taken over, expired or not and with `--force-unlock`, renewed or deleted |
+| BST-5309 | destroy: the application teardown of a target with managed infrastructure left an object in place although it is still there (not created by Bastion for this stack environment, or its ownership or Secret origin unreadable); it may still run on, or use, that infrastructure, so the infrastructure is not destroyed (the target's destroy is `failed`) |
+| BST-6005 | the operator interrupted the run (Ctrl-C, SIGTERM or SIGHUP); no later step was started |
+| BST-6112 | the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
+| BST-6113 | Kubernetes `deploy`: an existing owned Secret holding Bastion-generated credentials could not be read, is missing a previously deployed generated key that cannot be recovered from another owned Secret or local state (tracked via `DeploymentRecord.kubernetes.secretKeys` and `bastion.ferrumedge.com/managed-keys`), or disagrees with another owned Secret on the same generated secret (refused before updating any Secret so a fresh runner never splits or silently rotates live credentials; genuinely newly added generated keys are reconciled into existing owned Secrets while preserving existing keys) |
+| BST-6011 / 6012 / 6013 | ownership labels unreadable or object created/removed concurrently / `helm list` printed no JSON / live objects unreadable (drift workloads; the objects of a namespace before `destroy --delete-data` deletes it; the containers, networks and volumes of a Compose project before `up` or `down`) |
+| BST-6014 | a rendered manifest of `manifests/` cannot be read as Kubernetes objects of the target's namespace (edited by hand?): render again |
+| BST-6015 | VM `deploy` (`site.yml`) or `destroy` (`remove.yml`): `ansible-inventory --list` failed, returned unsafe hostname characters or no Ferrum hosts (except `destroy` when all recorded hosts are explicitly retired), or Ansible exited 0 without emitting `BASTION_PLAYBOOK_COMPLETE` (matching recorded `vmHostIds`) and a clean `PLAY RECAP` for every recorded VM host (`DeploymentRecord.vmHosts`, minus any `--retire-vm-host`), blocking managed-infrastructure teardown on `destroy` |
+| BST-6301 | infrastructure destroy found no state although a provision succeeded |
+| BST-6302 | infrastructure destroy: the destroy plan deletes nothing although a provision of the target succeeded that no destroy undid (another state selected, or one emptied outside Bastion); nothing is applied (`failed`) |
+| BST-6303 | infrastructure destroy: `tofu state list` still reports managed resources or failed after `tofu apply` of the destroy plan; local state and the deployment record are kept (`failed`; `<target>/infra-destroy-apply` is durably journaled with the target's provider, blueprint, backend coordinates and workspace immediately after `tofu apply` succeeds, so retrying against the same backend after a transient read error or interruption verifies empty state directly) |
+
+## Kubernetes conventions
+
+- Foundry and Nexus NetworkPolicies admit pods labelled
+  `bastion.ferrumedge.com/<release>-client: "true"` (for example your ingress controller).
+- Generated admin TLS: Secret `ferrum-edge-admin-tls`; admin URL
+  `https://ferrum-edge-ferrum-gateway-admin.<ns>.svc:9443`. cp-dp gRPC: `ferrum-cp-grpc-tls`
+  (server, SAN `ferrum-cp-ferrum-gateway-grpc.<ns>.svc`) and the CA-only `ferrum-cp-grpc-ca`
+  mounted by data planes, so the control-plane key never reaches them.
+- Ownership labels (render contract section 7) on everything Bastion creates, Helm releases
+  included (`helm upgrade --labels`, Helm 3.13 or later; the catalog minimum is newer).
+- HTTP/3: `ports.proxyHttps` = `service.httpsPort` = 443 with the
+  `net.ipv4.ip_unprivileged_port_start` sysctl, because Edge advertises
+  `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (values profile `gateway-http3`).
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked                      # unit, golden, executor (fake runner) and CLI tests
+cargo deny check
+BASTION_UPDATE_GOLDEN=1 cargo test --test golden   # regenerate cli/tests/golden after an intended change
+```
+
+Tests never call Docker, Helm, kubectl, Ansible or tofu: `runner::FakeRunner` records every
+command (argv, environment keys, stdin) and returns scripted output. Fixtures live in
+`cli/tests/fixtures/` and are byte-identical to `examples/`.

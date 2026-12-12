@@ -1,0 +1,47 @@
+# Extract installed data-directory provenance from legacy systemd unit files when bastion.json
+# predates the dataDirs field. Read-only.
+- name: Stat installed ferrum-edge.service for legacy data-directory provenance
+  ansible.builtin.stat:
+    path: "{{ ferrum_host_edge_unit_path }}"
+    get_checksum: false
+  register: ferrum_host_legacy_edge_unit_stat
+
+- name: Read installed ferrum-edge.service for legacy data-directory provenance
+  ansible.builtin.slurp:
+    src: "{{ ferrum_host_edge_unit_path }}"
+  register: ferrum_host_legacy_edge_unit_raw
+  when: ferrum_host_legacy_edge_unit_stat.stat.exists
+
+- name: Stat installed ferrum-nexus.service for legacy data-directory provenance
+  ansible.builtin.stat:
+    path: "{{ ferrum_host_nexus_unit_path }}"
+    get_checksum: false
+  register: ferrum_host_legacy_nexus_unit_stat
+
+- name: Read installed ferrum-nexus.service for legacy data-directory provenance
+  ansible.builtin.slurp:
+    src: "{{ ferrum_host_nexus_unit_path }}"
+  register: ferrum_host_legacy_nexus_unit_raw
+  when: ferrum_host_legacy_nexus_unit_stat.stat.exists
+
+- name: Extract legacy data directories from installed systemd units
+  ansible.builtin.set_fact:
+    ferrum_host_legacy_edge_unit_dir: >-
+      {%- set txt = (ferrum_host_legacy_edge_unit_raw.content | b64decode)
+                    if ferrum_host_legacy_edge_unit_stat.stat.exists else '' -%}
+      {%- set wd = txt | regex_findall('(?m)^\\s*WorkingDirectory=([^\\s]+)\\s*$') -%}
+      {%- if wd | length > 0 -%}
+      {{ wd[0] | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
+      {%- else -%}
+      {%- set c = txt | regex_findall('--workdir\\s+([^\\s]+)') -%}
+      {%- if c | length > 0 -%}
+      {{ c[0] | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
+      {%- else -%}{{- '' -}}{%- endif -%}
+      {%- endif -%}
+    ferrum_host_legacy_nexus_unit_dir: >-
+      {%- set txt = (ferrum_host_legacy_nexus_unit_raw.content | b64decode)
+                    if ferrum_host_legacy_nexus_unit_stat.stat.exists else '' -%}
+      {%- set v = txt | regex_findall('--volume\\s+([^\\s:]+):/app/data(?::|\\s|$)') -%}
+      {%- if v | length > 0 -%}
+      {{ v[0] | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
+      {%- else -%}{{- '' -}}{%- endif -%}

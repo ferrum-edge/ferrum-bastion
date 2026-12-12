@@ -1,0 +1,436 @@
+# Fail-closed stop and disable of a Ferrum systemd unit (and verification of its underlying
+# container runtime state in the unit's effective runtime endpoint/context) before deleting unit
+# files, config, data, or bastion.json.
+# - Allows an already-absent and inactive unit on retry.
+# - Surfaces real systemd stop/disable errors (e.g., RefuseManualStop=yes drop-ins).
+# - Extracts the unit's effective container runtime binary, global CLI options (-H/--host, etc.),
+#   container name, and runtime-context environment variables (DOCKER_*, CONTAINER_*, CONTAINERS_*,
+#   PODMAN_*, HOME, XDG_*) across the unit file, systemd DropInPaths, Environment=, and
+#   EnvironmentFile= entries (failing closed if any context source is unreadable or unparseable).
+# - Persists that effective runtime context (non-secret runtime-context vars only) to
+#   bastion.json.containers[product] BEFORE stopping/removing the unit so retries after unit
+#   removal still contact the exact same daemon.
+# - Verifies the container is stopped (State.Running == false) or confirmed absent
+#   ("no such container/object") against that exact runtime context, failing closed on daemon/probe
+#   errors (e.g., Docker live-restore with an unreachable dedicated socket) while retaining unit,
+#   env, data, and record identity.
+# Inputs:
+#   ferrum_host_unit_name: e.g., 'ferrum-edge.service'
+#   ferrum_host_unit_product: 'edge' | 'foundry' | 'nexus' (optional)
+#   ferrum_host_container_backed: bool (optional)
+#   ferrum_host_container_runtime_bin: runtime binary path (optional)
+#   ferrum_host_container_name: container name (optional)
+- name: Detect effective container runtime context and name before stopping unit
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, re, shlex, subprocess, sys
+        unit_name, unit_path, rec_path, product = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+        cfg_backed = sys.argv[5].lower() == "true"
+        cfg_bin, cfg_name = sys.argv[6], sys.argv[7]
+        check_mode = sys.argv[8].lower() == "true"
+
+        CTX_ENV_RE = re.compile(
+            r"^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$"
+        )
+        VAL_FLAGS = {
+            "-H", "--host", "-c", "--context", "--config", "--tlscacert", "--tlscert", "--tlskey",
+            "--url", "--connection", "--identity", "--root", "--runroot", "--storage-driver",
+            "--storage-opt", "--cgroup-manager", "--events-backend", "--hooks-dir",
+            "--network-config-dir", "--runtime", "--tmpdir", "--log-level", "-l",
+        }
+        BOOL_FLAGS = {"-D", "--debug", "--tls", "--tlsverify", "--remote", "--syslog", "--noout"}
+
+        def unquote_systemd_env_val(v):
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                return v[1:-1]
+            return v
+
+        def read_env_file_ctx(path, optional):
+            if "%" in path:
+                sys.exit(
+                    f"Refusing removal of {unit_name}: EnvironmentFile {path!r} uses unresolved "
+                    f"systemd specifier; cannot establish container runtime context"
+                )
+            if not os.path.lexists(path):
+                if optional:
+                    return {}
+                sys.exit(
+                    f"Refusing removal of {unit_name}: required EnvironmentFile {path!r} is missing; "
+                    f"cannot establish container runtime context"
+                )
+            try:
+                fh = open(path, "r", encoding="utf-8", errors="replace")
+            except OSError as exc:
+                sys.exit(
+                    f"Refusing removal of {unit_name}: could not read EnvironmentFile {path!r}: {exc}"
+                )
+            out = {}
+            with fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    if CTX_ENV_RE.match(k):
+                        val = unquote_systemd_env_val(v)
+                        if "$" in val:
+                            sys.exit(
+                                f"Refusing removal of {unit_name}: runtime context variable {k} in "
+                                f"{path!r} contains unexpanded variable reference"
+                            )
+                        out[k] = val
+            return out
+
+        def parse_exec_container(cmd):
+            cmd = cmd.strip().lstrip("-@+!:")
+            if not cmd:
+                return None
+            try:
+                toks = shlex.split(cmd)
+            except ValueError as exc:
+                sys.exit(f"Refusing removal of {unit_name}: could not parse Exec command ({exc})")
+            if not toks:
+                return None
+            base = os.path.basename(toks[0])
+            idx = 1
+            gargs = []
+            while idx < len(toks) and toks[idx].startswith("-"):
+                flag = toks[idx]
+                if "=" in flag:
+                    fname = flag.split("=", 1)[0]
+                    if fname in VAL_FLAGS or fname in BOOL_FLAGS:
+                        gargs.append(flag)
+                        idx += 1
+                        continue
+                    if base in ("docker", "podman"):
+                        sys.exit(
+                            f"Refusing removal of {unit_name}: unsupported container runtime global "
+                            f"option {flag!r}; cannot safely verify container state"
+                        )
+                    return None
+                if flag in BOOL_FLAGS:
+                    gargs.append(flag)
+                    idx += 1
+                elif flag in VAL_FLAGS and idx + 1 < len(toks):
+                    gargs.extend([flag, toks[idx + 1]])
+                    idx += 2
+                else:
+                    if base in ("docker", "podman"):
+                        sys.exit(
+                            f"Refusing removal of {unit_name}: unsupported container runtime global "
+                            f"option {flag!r}; cannot safely verify container state"
+                        )
+                    return None
+            if idx >= len(toks):
+                return None
+            sub = toks[idx]
+            rest = toks[idx + 1 :]
+            if sub == "run" and (base in ("docker", "podman") or "--name" in rest):
+                cname = ""
+                for i, tok in enumerate(rest):
+                    if tok == "--name" and i + 1 < len(rest):
+                        cname = rest[i + 1]
+                        break
+                    if tok.startswith("--name="):
+                        cname = tok.split("=", 1)[1]
+                        break
+                if cname:
+                    return (toks[0], cname, gargs)
+            elif sub == "stop" and base in ("docker", "podman") and rest:
+                return (toks[0], rest[-1], gargs)
+            return None
+
+        uproc = subprocess.run(
+            ["systemctl", "show", "-p", "LoadState", "-p", "FragmentPath", "-p", "DropInPaths", unit_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if uproc.returncode != 0:
+            sys.exit(f"Refusing removal of {unit_name}: systemctl show failed: {uproc.stderr.strip()}")
+        load_state = "not-found"
+        fragment_path = ""
+        dropins = []
+        for line in uproc.stdout.splitlines():
+            if line.startswith("LoadState="):
+                load_state = line.split("=", 1)[1].strip()
+            elif line.startswith("FragmentPath="):
+                fragment_path = line.split("=", 1)[1].strip()
+            elif line.startswith("DropInPaths="):
+                raw = line.split("=", 1)[1].strip()
+                dropins = [p for p in raw.split() if p]
+        ddir = f"/etc/systemd/system/{unit_name}.d"
+        if os.path.isdir(ddir):
+            for entry in sorted(os.listdir(ddir)):
+                if entry.endswith(".conf"):
+                    full = os.path.join(ddir, entry)
+                    if full not in dropins:
+                        dropins.append(full)
+
+        src_files = []
+        primary = fragment_path or unit_path
+        if primary and os.path.isfile(primary):
+            src_files.append(primary)
+        src_files.extend(dropins)
+
+        exec_starts = []
+        exec_stops = []
+        ctx_env = {}
+        for path in src_files:
+            try:
+                txt = open(path, "r", encoding="utf-8", errors="replace").read()
+            except OSError as exc:
+                sys.exit(f"Refusing removal of {unit_name}: could not read systemd file {path!r}: {exc}")
+            joined = re.sub(r"\\\n\s*", " ", txt)
+            for line in joined.splitlines():
+                s = line.strip()
+                if s.startswith("ExecStart="):
+                    val = s.split("=", 1)[1].strip()
+                    if not val:
+                        exec_starts = []
+                    else:
+                        exec_starts.append(val)
+                elif s.startswith("ExecStop="):
+                    val = s.split("=", 1)[1].strip()
+                    if not val:
+                        exec_stops = []
+                    else:
+                        exec_stops.append(val)
+                elif s.startswith("Environment="):
+                    raw_env = s.split("=", 1)[1].strip()
+                    if not raw_env:
+                        ctx_env.clear()
+                        continue
+                    try:
+                        assigns = shlex.split(raw_env)
+                    except ValueError as exc:
+                        sys.exit(f"Refusing removal of {unit_name}: could not parse Environment= in {path!r}: {exc}")
+                    for a in assigns:
+                        if "=" in a:
+                            k, v = a.split("=", 1)
+                            if CTX_ENV_RE.match(k):
+                                if "$" in v:
+                                    sys.exit(
+                                        f"Refusing removal of {unit_name}: runtime context variable {k} in "
+                                        f"{path!r} contains unexpanded variable reference"
+                                    )
+                                ctx_env[k] = v
+                elif s.startswith("EnvironmentFile="):
+                    raw_ef = s.split("=", 1)[1].strip()
+                    if not raw_ef:
+                        continue
+                    optional = raw_ef.startswith("-")
+                    ef_path = raw_ef[1:] if optional else raw_ef
+                    ctx_env.update(read_env_file_ctx(ef_path, optional))
+
+        parsed = None
+        for cmd in reversed(exec_starts):
+            parsed = parse_exec_container(cmd)
+            if parsed:
+                break
+        if not parsed:
+            for cmd in reversed(exec_stops):
+                parsed = parse_exec_container(cmd)
+                if parsed:
+                    break
+
+        res = {"check": False, "runtime": "", "name": "", "args": [], "env": {}, "strict": False}
+        if parsed:
+            rbin, cname, rargs = parsed
+            for tok in rargs:
+                if "$" in tok or "%" in tok:
+                    sys.exit(
+                        f"Refusing removal of {unit_name}: container runtime option {tok!r} contains "
+                        f"unresolved variable/specifier"
+                    )
+            res = {
+                "check": True,
+                "runtime": rbin,
+                "name": cname,
+                "args": rargs,
+                "env": ctx_env,
+                "strict": True,
+            }
+            # Persist effective runtime context into bastion.json BEFORE stopping/removing the unit
+            # so retries after unit deletion still probe the exact same daemon/endpoint.
+            if (not check_mode) and rec_path and product and os.path.isfile(rec_path):
+                with open(rec_path, "r", encoding="utf-8") as fh:
+                    rec = json.load(fh)
+                containers = dict(rec.get("containers")) if isinstance(rec.get("containers"), dict) else {}
+                new_entry = {"runtime": rbin, "name": cname}
+                if rargs:
+                    new_entry["args"] = rargs
+                if ctx_env:
+                    new_entry["env"] = ctx_env
+                if containers.get(product) != new_entry:
+                    containers[product] = new_entry
+                    rec["containers"] = containers
+                    tmp_path = rec_path + ".tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as fh:
+                        json.dump(rec, fh, indent=2, sort_keys=True)
+                        fh.write("\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.chmod(tmp_path, 0o644)
+                    os.replace(tmp_path, rec_path)
+                    rdfd = os.open(os.path.dirname(rec_path), os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(rdfd)
+                    finally:
+                        os.close(rdfd)
+        elif rec_path and product and os.path.isfile(rec_path):
+            try:
+                rec = json.load(open(rec_path, "r", encoding="utf-8"))
+                cinfo = (rec.get("containers") or {}).get(product)
+                if isinstance(cinfo, dict) and cinfo.get("runtime") and cinfo.get("name"):
+                    res = {
+                        "check": True,
+                        "runtime": cinfo["runtime"],
+                        "name": cinfo["name"],
+                        "args": cinfo.get("args") if isinstance(cinfo.get("args"), list) else [],
+                        "env": cinfo.get("env") if isinstance(cinfo.get("env"), dict) else {},
+                        "strict": True,
+                    }
+            except Exception as exc:
+                sys.exit(f"Refusing removal of {unit_name}: could not read {rec_path!r}: {exc}")
+        if not res["check"] and cfg_backed and cfg_bin and cfg_name and not src_files and load_state == "not-found":
+            if os.path.isfile(cfg_bin) and os.access(cfg_bin, os.X_OK):
+                res = {"check": True, "runtime": cfg_bin, "name": cfg_name, "args": [], "env": {}, "strict": False}
+        print(json.dumps(res, sort_keys=True))
+      - "{{ ferrum_host_unit_name }}"
+      - "/etc/systemd/system/{{ ferrum_host_unit_name }}"
+      - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+      - "{{ ferrum_host_unit_product | default('') }}"
+      - "{{ (ferrum_host_container_backed | default(false) | bool) | string }}"
+      - "{{ ferrum_host_container_runtime_bin | default('') }}"
+      - "{{ ferrum_host_container_name | default('') }}"
+      - "{{ (ansible_check_mode | bool) | string }}"
+  register: ferrum_host_stop_container_info_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Parse container runtime target for unit stop verification
+  ansible.builtin.set_fact:
+    ferrum_host_stop_container_info: "{{ ferrum_host_stop_container_info_cmd.stdout | from_json }}"
+
+- name: Inspect systemd unit state before stopping
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - LoadState
+      - -p
+      - ActiveState
+      - "{{ ferrum_host_unit_name }}"
+  register: ferrum_host_unit_before
+  changed_when: false
+  check_mode: false
+
+- name: Parse systemd unit state before stopping
+  ansible.builtin.set_fact:
+    ferrum_host_unit_load_state: >-
+      {{ (ferrum_host_unit_before.stdout_lines | select('match', '^LoadState=')
+          | first | default('LoadState=not-found')).split('=', 1)[1] | trim }}
+    ferrum_host_unit_active_state: >-
+      {{ (ferrum_host_unit_before.stdout_lines | select('match', '^ActiveState=')
+          | first | default('ActiveState=inactive')).split('=', 1)[1] | trim }}
+
+- name: Stop and disable Ferrum unit when installed or running
+  ansible.builtin.systemd_service:
+    name: "{{ ferrum_host_unit_name }}"
+    state: stopped
+    enabled: "{{ false if (ferrum_host_unit_load_state != 'not-found') else omit }}"
+  when: >-
+    (ferrum_host_unit_load_state != 'not-found')
+    or (ferrum_host_unit_active_state not in ['inactive', 'failed'])
+
+- name: Verify Ferrum unit is stopped before removing files or data
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - -p
+      - ActiveState
+      - --value
+      - "{{ ferrum_host_unit_name }}"
+  register: ferrum_host_unit_after
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Refuse removal when Ferrum unit failed to stop
+  ansible.builtin.assert:
+    that:
+      - (ferrum_host_unit_after.stdout | trim) in ['inactive', 'failed']
+    fail_msg: >-
+      Refusing to delete files or data for {{ ferrum_host_unit_name }} on {{ inventory_hostname }}:
+      unit ActiveState is '{{ ferrum_host_unit_after.stdout | trim }}' (expected inactive or failed).
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Verify container-backed workload is stopped or absent in its runtime before removing files or data
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, re, subprocess, sys
+        runtime_bin, cname, unit_name = sys.argv[1], sys.argv[2], sys.argv[3]
+        rargs = json.loads(sys.argv[4])
+        renv = json.loads(sys.argv[5])
+        if not runtime_bin or not os.path.isfile(runtime_bin) or not os.access(runtime_bin, os.X_OK):
+            sys.exit(
+                f"Refusing to delete files or data for {unit_name}: container runtime {runtime_bin!r} "
+                f"is unavailable; cannot confirm container {cname!r} is stopped"
+            )
+        probe_env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+        }
+        if isinstance(renv, dict):
+            for k, v in renv.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    probe_env[k] = v
+        fmt = "{" + "{.State.Running}" + "}"
+        cmd = [runtime_bin] + (rargs if isinstance(rargs, list) else []) + ["container", "inspect", "--format", fmt, cname]
+        proc = subprocess.run(
+            cmd,
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            state = proc.stdout.strip().lower()
+            if state == "false":
+                print("STOPPED")
+                sys.exit(0)
+            sys.exit(
+                f"Refusing to delete files or data for {unit_name}: container {cname!r} in "
+                f"{runtime_bin} is still running (State.Running={state!r})"
+            )
+        err_txt = (proc.stderr or proc.stdout or "").strip()
+        if re.search(r"no such (container|object)", err_txt, re.IGNORECASE):
+            print("ABSENT")
+            sys.exit(0)
+        sys.exit(
+            f"Refusing to delete files or data for {unit_name}: could not verify state of container "
+            f"{cname!r} via {runtime_bin} ({err_txt or f'exit {proc.returncode}'})"
+        )
+      - "{{ ferrum_host_stop_container_info.runtime }}"
+      - "{{ ferrum_host_stop_container_info.name }}"
+      - "{{ ferrum_host_unit_name }}"
+      - "{{ (ferrum_host_stop_container_info.args | default([])) | to_json }}"
+      - "{{ (ferrum_host_stop_container_info.env | default({})) | to_json }}"
+  changed_when: false
+  check_mode: false
+  when:
+    - not ansible_check_mode
+    - ferrum_host_stop_container_info.check | default(false) | bool

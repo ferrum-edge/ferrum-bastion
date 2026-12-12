@@ -7,6 +7,7 @@
 Every target, provider, blueprint and profile carries one status: `qualified`, `partial`,
 `experimental`, `planned`, `unsupported` (catalog/providers.yaml, profiles/*/profile.yaml). A
 successful render is never evidence of a working deployment. Status upgrades require recorded
-evidence (CI job or benchmark record under docs/qualification/). The CLI refuses `planned` and
-`unsupported` targets and prints a warning for `experimental` ones. docs/STATUS.md is the single
-implementation-status document.
+evidence (a CI job, or a results file written by a test under `tests/` plus a dated record under
+docs/qualification/; `scripts/verify-catalog.py` refuses `partial`/`qualified` profiles without
+it). The CLI refuses `planned` and `unsupported` targets and prints a warning for `experimental`
+ones. docs/STATUS.md is the single implementation-status document.

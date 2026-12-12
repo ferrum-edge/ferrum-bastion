@@ -1,0 +1,32 @@
+# Flux source for YOUR deployment repo holding `ferrum-bastion render` output under
+# rendered/<stack>/<environment>/<target>/ (render contract section 1). These examples use stack
+# `acme`, environment `prod` and a Kubernetes target NAMED `kubernetes`; use your own names.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: ferrum-deploy
+  namespace: flux-system
+spec:
+  interval: 5m
+  url: https://git.example.com/platform/ferrum-deploy.git
+  # Production tracks a ref that moves only through your approved promotion (a release branch or a
+  # tag), never the branch everyone merges to: Flux applies whatever this ref points at, so moving
+  # it IS the production rollout. Pair it with `suspend: true` on the HelmReleases outside
+  # maintenance windows if your change policy requires it.
+  ref:
+    branch: release/prod
+  # secretRef: {name: ferrum-deploy-git}   # credentials for a private repo
+  ignore: |
+    /*
+    !/rendered/
+    /rendered/*
+    !/rendered/acme/
+    /rendered/acme/*
+    !/rendered/acme/prod/
+    /rendered/acme/prod/*
+    !/rendered/acme/prod/kubernetes/
+    !/clusters/
+    /clusters/*
+    !/clusters/prod/
+    /clusters/prod/*
+    !/clusters/prod/ferrum/

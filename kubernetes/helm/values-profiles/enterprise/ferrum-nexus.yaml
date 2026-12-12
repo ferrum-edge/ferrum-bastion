@@ -1,0 +1,41 @@
+# Profile: enterprise - release ferrum-nexus. REFERENCED managed PostgreSQL (Secret
+# ferrum-nexus-db). One active instance (upstream rule); a standby is an operator procedure.
+# Nexus publishes no image. Build it from the tagged commit (scripts/build-nexus-image.sh
+# --commit 40e21d0fc16af459f0edb4b773d891421b61129a --push <your registry>/ferrum-nexus) and put
+# YOUR registry repository and the printed digest here.
+image:
+  repository: registry.example.com/ferrum/ferrum-nexus
+  digest: ""   # REQUIRED: sha256:<digest printed by build-nexus-image.sh --push>
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+  namespace: ferrum
+  jwtAudience: ferrum-admin
+  gatewayPublicUrl: https://api.example.com
+publicUrl: https://portal.example.com
+trustedProxies: "1"
+database:
+  driver: postgres
+  existingSecret: ferrum-nexus-db
+existingSecret: ferrum-nexus-credentials
+smtp:
+  host: smtp.example.com
+  port: 587
+  user: portal
+  from: "Developer Portal <portal@example.com>"
+  passwordSecret: {name: ferrum-nexus-smtp, key: smtp-password}
+resources:
+  requests: {cpu: 250m, memory: 384Mi}
+  limits: {cpu: "2", memory: 1Gi}
+networkPolicy:
+  enabled: true
+  allowedNamespaceSelectors:
+    - matchLabels: {kubernetes.io/metadata.name: gateway-system}
+httpRoute:
+  enabled: true
+  parentRefs: [{name: public, namespace: gateway-system, sectionName: https}]
+  hostnames: [portal.example.com]
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: production
+  bastion.ferrumedge.com/ownership: managed

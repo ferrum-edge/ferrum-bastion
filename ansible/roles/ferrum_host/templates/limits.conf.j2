@@ -1,0 +1,7 @@
+# {{ ansible_managed }}
+# File descriptors for Ferrum services (ferrum-edge docs/infrastructure_sizing.md: ulimit -n 65536+).
+{{ ferrum_host_limits_user }} soft nofile {{ ferrum_host_nofile_limit }}
+{{ ferrum_host_limits_user }} hard nofile {{ ferrum_host_nofile_limit }}
+{% if ferrum_host_disable_core_dumps %}
+* hard core 0
+{% endif %}

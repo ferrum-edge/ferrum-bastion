@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 675" width="900" height="675" role="img" aria-labelledby="t d">
+  <title id="t">Ferrum Bastion</title>
+  <desc id="d">A fortified bastion tower split in copper and cyan, wired with circuit traces, above the wordmark FERRUM BASTION and the tagline Deploy anywhere. Orchestrate everything.</desc>
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="70%">
+      <stop offset="0" stop-color="#1a1410"/>
+      <stop offset="0.45" stop-color="#0d0f16"/>
+      <stop offset="1" stop-color="#05070c"/>
+    </radialGradient>
+    <linearGradient id="copper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6a35a"/>
+      <stop offset="0.5" stop-color="#e8701a"/>
+      <stop offset="1" stop-color="#9c4510"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9be7f5"/>
+      <stop offset="0.5" stop-color="#3fb4d6"/>
+      <stop offset="1" stop-color="#1d5e78"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8eef3"/>
+      <stop offset="0.55" stop-color="#9aa7b2"/>
+      <stop offset="1" stop-color="#4f5a64"/>
+    </linearGradient>
+    <linearGradient id="word-copper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffc58c"/>
+      <stop offset="0.5" stop-color="#f0843a"/>
+      <stop offset="1" stop-color="#c45d12"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="soft" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="2.2"/>
+    </filter>
+    <pattern id="hex" width="56" height="48.5" patternUnits="userSpaceOnUse" patternTransform="translate(6 4)">
+      <path d="M14 0h28l14 24.25-14 24.25H14L0 24.25z" fill="none" stroke="#2a2a30" stroke-width="1"/>
+    </pattern>
+    <clipPath id="tower">
+      <path d="M330 150h38v-26h34v26h28v-26h40v26h28v-26h34v26h38v40l-18 24v176l58 58H290l58-58V214l-18-24z"/>
+    </clipPath>
+  </defs>
+
+  <rect width="900" height="675" fill="url(#bg)"/>
+  <rect width="900" height="675" fill="url(#hex)" opacity="0.55"/>
+
+  <!-- circuit traces: copper to the left, cyan to the right -->
+  <g fill="none" stroke-width="3" stroke-linecap="round" filter="url(#glow)">
+    <g stroke="#e8701a" opacity="0.9">
+      <path d="M330 210H250l-22 22H120"/>
+      <path d="M330 260H210"/>
+      <path d="M330 310H262l-24 24H96"/>
+      <path d="M330 360H246l-20 20H146"/>
+      <path d="M318 410H176"/>
+    </g>
+    <g stroke="#3fb4d6" opacity="0.9">
+      <path d="M570 210h80l22 22h108"/>
+      <path d="M570 260h120"/>
+      <path d="M570 310h68l24 24h142"/>
+      <path d="M570 360h84l20 20h80"/>
+      <path d="M582 410h142"/>
+    </g>
+  </g>
+  <g stroke-width="3" fill="#0d0f16">
+    <g stroke="#f0843a">
+      <circle cx="114" cy="232" r="7"/><circle cx="204" cy="260" r="7"/><circle cx="90" cy="334" r="7"/>
+      <circle cx="140" cy="380" r="7"/><circle cx="170" cy="410" r="7"/>
+    </g>
+    <g stroke="#5fd0ec">
+      <circle cx="786" cy="232" r="7"/><circle cx="696" cy="260" r="7"/><circle cx="810" cy="334" r="7"/>
+      <circle cx="760" cy="380" r="7"/><circle cx="730" cy="410" r="7"/>
+    </g>
+  </g>
+
+  <!-- bastion tower: copper left half, cyan right half -->
+  <g clip-path="url(#tower)">
+    <rect x="280" y="110" width="170" height="370" fill="url(#copper)"/>
+    <rect x="450" y="110" width="170" height="370" fill="url(#cyan)"/>
+    <!-- masonry courses -->
+    <g stroke="#000" stroke-opacity="0.28" stroke-width="2">
+      <path d="M280 214h340M280 262h340M280 310h340M280 358h340M280 406h340"/>
+      <path d="M392 214v48M508 214v48M362 262v48M450 262v48M538 262v48M392 310v48M508 310v48M362 358v48M538 358v48"/>
+    </g>
+    <!-- light edge -->
+    <rect x="446" y="110" width="8" height="370" fill="#fff" opacity="0.18"/>
+  </g>
+  <path d="M330 150h38v-26h34v26h28v-26h40v26h28v-26h34v26h38v40l-18 24v176l58 58H290l58-58V214l-18-24z" fill="none" stroke="#1b1e25" stroke-width="5" stroke-linejoin="round"/>
+  <path d="M348 214h204" stroke="#1b1e25" stroke-width="5"/>
+
+  <!-- gate with circuit core -->
+  <path d="M410 448v-62a40 40 0 0 1 80 0v62z" fill="#0b0d13" stroke="#1b1e25" stroke-width="5"/>
+  <g fill="none" stroke-width="4" stroke-linecap="round" filter="url(#glow)">
+    <path d="M450 444v-46" stroke="#ffd2a6"/>
+    <path d="M450 398l-18-18v-38" stroke="#f0843a"/>
+    <path d="M450 398l18-18v-38" stroke="#7fe0f5"/>
+  </g>
+  <g stroke-width="4" fill="#0b0d13">
+    <circle cx="432" cy="336" r="9" stroke="#f0843a"/>
+    <circle cx="468" cy="336" r="9" stroke="#7fe0f5"/>
+    <circle cx="450" cy="398" r="7" stroke="#ffd2a6"/>
+  </g>
+
+  <!-- wordmark -->
+  <g font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-weight="900" font-size="78" letter-spacing="2" text-anchor="middle">
+    <text x="450" y="574" fill="#000" opacity="0.55" filter="url(#soft)">FERRUM BASTION</text>
+    <text x="450" y="570">
+      <tspan fill="url(#steel)">FERRUM </tspan><tspan fill="url(#word-copper)">BASTION</tspan>
+    </text>
+  </g>
+  <g font-family="'JetBrains Mono', Menlo, Consolas, monospace" font-size="21" letter-spacing="3" text-anchor="middle">
+    <path d="M30 616h70M800 616h70" stroke="#3a3f4a" stroke-width="2"/>
+    <text x="450" y="623"><tspan fill="#f0843a">Deploy anywhere.</tspan><tspan fill="#7fd3ea"> Orchestrate everything.</tspan></text>
+  </g>
+</svg>

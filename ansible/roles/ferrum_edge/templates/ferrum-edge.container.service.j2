@@ -1,0 +1,40 @@
+# {{ ansible_managed }}
+# Ferrum Edge from the digest-pinned container image (ferrum_edge_install_method=container).
+# Same contract as the canonical binary unit (vm/systemd/ferrum-edge.service): the same env files,
+# SIGHUP reload, a 110s stop budget and Restart=always. Values reach the container by name only
+# (--env NAME), never on the command line.
+{% set bin = ferrum_edge_runtime_bin %}
+[Unit]
+Description=Ferrum Edge gateway (container)
+Documentation=https://github.com/ferrum-edge/ferrum-edge
+Wants=network-online.target
+After=network-online.target{{ ' docker.service' if ferrum_edge_container_runtime == 'docker' else '' }}
+{% if ferrum_edge_container_runtime == 'docker' %}
+Requires=docker.service
+{% endif %}
+
+[Service]
+Type=simple
+EnvironmentFile={{ ferrum_edge_config_dir }}/ferrum-edge.env
+EnvironmentFile=-{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env
+ExecStartPre=-{{ bin }} rm -f {{ ferrum_edge_container_name }}
+ExecStart={{ bin }} run --rm --name {{ ferrum_edge_container_name }} --network host --pull missing \
+  --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges \
+  --user {{ ferrum_edge_uid }}:{{ ferrum_edge_gid }} --ulimit nofile=65536:65536 \
+  --volume {{ ferrum_edge_state_dir }}:{{ ferrum_edge_state_dir }} --workdir {{ ferrum_edge_state_dir }} \
+{% if ferrum_edge_mode == 'file' %}
+  --volume {{ ferrum_edge_resources_path }}:{{ ferrum_edge_resources_path }}:ro \
+{% endif %}
+{% for name in ferrum_edge_container_env_names %}
+  --env {{ name }} \
+{% endfor %}
+  {{ ferrum_edge_image }} run
+ExecReload={{ bin }} kill --signal HUP {{ ferrum_edge_container_name }}
+ExecStop={{ bin }} stop --time 100 {{ ferrum_edge_container_name }}
+KillSignal=SIGTERM
+TimeoutStopSec=110
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,174 @@
+- name: Validate Ferrum Edge inputs
+  ansible.builtin.assert:
+    that:
+      - ferrum_edge_arch != 'unsupported'
+      - ferrum_edge_namespace | length > 0
+      - ferrum_edge_install_method != 'binary' or ferrum_edge_expected_sha256 is match('^[0-9a-f]{64}$')
+      - ferrum_edge_install_method != 'binary' or (ferrum_edge_state_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '')) == '/var/lib/ferrum'
+      - ferrum_edge_install_method != 'container' or ferrum_edge_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
+      - ferrum_edge_mode != 'dp' or ferrum_edge_cp_grpc_urls | length > 0
+      - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - >-
+        ferrum_edge_env.keys()
+        | select('match', '^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$')
+        | list | length == 0
+      - ferrum_edge_env.keys() | intersect(ferrum_edge_reserved_env) | length == 0
+      - ferrum_edge_env.keys() | intersect(ferrum_edge_secret_env_names.keys()) | length == 0
+      - ferrum_edge_secret_refs.keys() | difference(ferrum_edge_secret_env_names.keys()) | length == 0
+      - ferrum_edge_secret_refs.values() | map('dict2items') | flatten | map(attribute='key')
+        | difference(['vault', 'aws', 'azure', 'gcp']) | length == 0
+    fail_msg: >-
+      Invalid ferrum_edge inputs: need a supported architecture (x86_64/aarch64, got {{ ansible_facts['architecture'] }}),
+      a 64-hex ferrum_edge_binary_sha256 for it (binary) or a repo@sha256 ferrum_edge_image (container),
+      ferrum_edge_cp_grpc_urls on dp hosts, upper-case ferrum_edge_env names that are neither role-owned
+      ({{ ferrum_edge_reserved_env | join(', ') }}), secret, nor container-runtime context overrides,
+      and ferrum_edge_secret_refs providers vault|aws|azure|gcp.
+    quiet: true
+
+# Lookups run on the controller (render contract section 4). Only names leave this task.
+- name: Find required secrets missing from the controller environment
+  ansible.builtin.set_fact:
+    ferrum_edge_missing_secrets: >-
+      {%- set missing = [] -%}
+      {%- for key in ferrum_edge_required_secrets_by_mode[ferrum_edge_mode] if key not in ferrum_edge_secret_refs -%}
+      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_edge_secret_env_names[key], default='') | length == 0 -%}
+      {%- set _ = missing.append('BASTION_SECRET_' ~ ferrum_edge_secret_env_names[key] ~ ' (' ~ key ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ missing }}
+  no_log: true
+
+- name: Require the secrets this mode cannot start without
+  ansible.builtin.assert:
+    that: ferrum_edge_missing_secrets | length == 0
+    fail_msg: >-
+      ferrum_edge_mode={{ ferrum_edge_mode }} needs {{ ferrum_edge_missing_secrets | join(', ') }} in the controller
+      environment, or a native reference in ferrum_edge_secret_refs.
+    quiet: true
+
+- name: Refuse deploying unrecorded Edge when unmanaged Edge artifacts or containers exist
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: check_unmanaged_product.yml
+  vars:
+    ferrum_host_check_product: edge
+    ferrum_host_check_unit: ferrum-edge.service
+    ferrum_host_check_files:
+      - /etc/systemd/system/ferrum-edge.service
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+      - "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+      - "{{ ferrum_edge_resources_path }}"
+      - "{{ ferrum_edge_binary_path }}"
+      - "{{ ferrum_edge_download_dir }}"
+    ferrum_host_check_container_backed: "{{ ferrum_edge_install_method == 'container' }}"
+    ferrum_host_check_runtime_bin: "{{ ferrum_edge_runtime_bin | default('/usr/bin/docker') }}"
+    ferrum_host_check_container_name: "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
+
+- name: Create the ferrum group
+  ansible.builtin.group:
+    name: "{{ ferrum_edge_group }}"
+    gid: "{{ ferrum_edge_gid }}"
+    system: true
+
+- name: Create the ferrum user
+  ansible.builtin.user:
+    name: "{{ ferrum_edge_user }}"
+    uid: "{{ ferrum_edge_uid }}"
+    group: "{{ ferrum_edge_group }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ ferrum_edge_state_dir }}"
+    create_home: false
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ ferrum_edge_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the state directory
+  ansible.builtin.file:
+    path: "{{ ferrum_edge_state_dir }}"
+    state: directory
+    owner: "{{ ferrum_edge_user }}"
+    group: "{{ ferrum_edge_group }}"
+    mode: "0750"
+
+- name: Record resolved Edge state directory identity in bastion.json
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_data_dir_binding.yml
+  vars:
+    ferrum_host_binding_product: edge
+    ferrum_host_binding_configured_dir: "{{ ferrum_edge_state_dir }}"
+    ferrum_host_binding_groups: "{{ (group_names | default([])) | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) }}"
+    ferrum_host_binding_container: >-
+      {{ {'runtime': (ferrum_edge_runtime_bin | default('/usr/bin/docker')),
+          'name': (ferrum_edge_container_name | default('ferrum-edge'))}
+         if (ferrum_edge_install_method == 'container') else {} }}
+
+- name: Install from the release binary
+  ansible.builtin.include_tasks: binary.yml
+  when: ferrum_edge_install_method == 'binary'
+
+- name: Install from the container image
+  ansible.builtin.include_tasks: container.yml
+  when: ferrum_edge_install_method == 'container'
+
+- name: Write non-secret settings
+  ansible.builtin.template:
+    src: ferrum-edge.env.j2
+    dest: "{{ ferrum_edge_config_dir }}/ferrum-edge.env"
+    owner: root
+    group: "{{ ferrum_edge_group }}"
+    mode: "0640"
+  notify: Restart ferrum-edge
+
+- name: Write secret settings
+  ansible.builtin.template:
+    src: ferrum-edge.secrets.env.j2
+    dest: "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
+    owner: root
+    group: "{{ ferrum_edge_group }}"
+    mode: "0640"
+  no_log: true
+  notify: Restart ferrum-edge
+
+# File mode: the candidate is checked with `ferrum-edge validate` before it replaces the live
+# document; a change is applied with SIGHUP (ferrum-edge src/modes/file.rs:3, src/cli.rs:92-143).
+- name: Install the resources document (validated before the swap)
+  ansible.builtin.copy:
+    src: "{{ ferrum_edge_config_src if ferrum_edge_config_src | length > 0 else 'resources.empty.yaml' }}"
+    dest: "{{ ferrum_edge_resources_path }}"
+    owner: root
+    group: "{{ ferrum_edge_group }}"
+    mode: "0640"
+    validate: "{{ ferrum_edge_validate_cmd }}"
+  environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
+  notify: Reload ferrum-edge
+  when: ferrum_edge_mode == 'file'
+
+# Handlers first: a fresh install starts once, after daemon-reload, with its final configuration.
+- name: Apply pending restarts and reloads
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start ferrum-edge
+  ansible.builtin.systemd_service:
+    name: ferrum-edge.service
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait until Ferrum Edge reports ready
+  ansible.builtin.uri:
+    url: "{{ ferrum_edge_health_url }}"
+    validate_certs: "{{ ferrum_edge_health_validate_certs }}"
+    return_content: true
+    status_code: 200
+  register: ferrum_edge_health
+  until: ferrum_edge_health.status == 200 and (ferrum_edge_health.json.ready | default(false))
+  retries: "{{ ferrum_edge_health_retries }}"
+  delay: "{{ ferrum_edge_health_delay }}"
+  when: not ansible_check_mode

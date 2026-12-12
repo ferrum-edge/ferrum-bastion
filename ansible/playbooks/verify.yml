@@ -1,0 +1,66 @@
+# Read-only verification: units enabled and active, health endpoints ready, binary digest,
+# env file permissions and the ownership record. Changes nothing (changed=0).
+#   cd ansible && ansible-playbook playbooks/verify.yml
+- name: Require at least one Ferrum host in the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Assert at least one Ferrum group has a host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get('ferrum_edge', [])
+             + groups.get('ferrum_cp', [])
+             + groups.get('ferrum_dp', [])
+             + groups.get('ferrum_foundry', [])
+             + groups.get('ferrum_nexus', [])) | length > 0
+        fail_msg: >-
+          The inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp,
+          ferrum_dp, ferrum_foundry, ferrum_nexus); refusing to treat a zero-host verification as
+          passed.
+        quiet: true
+
+- name: Verify host ownership
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  tasks:
+    - name: Verify the ownership record
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify.yml
+
+- name: Verify Ferrum Edge
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp
+  tasks:
+    - name: Verify ferrum_edge
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: verify.yml
+
+- name: Verify Ferrum Foundry
+  hosts: ferrum_foundry
+  tasks:
+    - name: Verify ferrum_foundry
+      ansible.builtin.include_role:
+        name: ferrum_foundry
+        tasks_from: verify.yml
+
+- name: Verify Ferrum Nexus
+  hosts: ferrum_nexus
+  tasks:
+    - name: Verify ferrum_nexus
+      ansible.builtin.include_role:
+        name: ferrum_nexus
+        tasks_from: verify.yml
+
+- name: Record completed Ferrum verify hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Emit completion marker for each verified host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PLAYBOOK_COMPLETE playbook=verify host={{ inventory_hostname }}
+          host_id={{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}

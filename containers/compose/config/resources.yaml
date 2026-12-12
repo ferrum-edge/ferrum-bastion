@@ -1,0 +1,14 @@
+# Default file-mode resources document: valid and empty (no proxies). Replace it with your own
+# document via FERRUM_EDGE_CONFIG_FILE. Gateway resources are customer content (ADR-0005);
+# Bastion only mounts this file. Format: ferrum-edge docs/configuration.md "File Mode".
+# Validate before use:  ferrum-edge validate --mode file --spec <path>
+version: "1"
+resource_counts:
+  proxies: 0
+  consumers: 0
+  plugin_configs: 0
+  upstreams: 0
+proxies: []
+consumers: []
+plugin_configs: []
+upstreams: []

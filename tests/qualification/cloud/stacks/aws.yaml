@@ -1,0 +1,49 @@
+# Cloud qualification stack for AWS (tests/qualification/cloud/run.sh fills in the placeholders).
+# Smallest fleet the blueprint allows: one Graviton instance, HTTP only, a created VPC with one NAT
+# gateway, an internet-facing NLB open to the runner's address only. Sizes are fixed here, not
+# workflow inputs, so a dispatch cannot enlarge the bill.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: "@RUN_LABEL@"
+  organization: ferrum-bastion-qualification
+  labels:
+    bastion-qualification: "@RUN_LABEL@"
+    bastion-expires: "@EXPIRES@"
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+  environments:
+    - name: qual
+      targets:
+        - name: fleet
+          type: vm
+          region: "@REGION@"
+          infrastructure:
+            provider: aws
+            ownership: managed
+            blueprint: aws-vm-fleet
+            tool: tofu
+            backend:
+              type: s3
+              config:
+                bucket: "@STATE_BUCKET@"
+                key: "bastion-qualification/@RUN_LABEL@.tfstate"
+                region: "@STATE_REGION@"
+                encrypt: true
+                use_lockfile: true
+            variables:
+              az_count: 2
+              nat_gateway_mode: single
+              flow_logs_enabled: false
+              lb_internal: false
+              proxy_ingress_cidrs: ["@CLIENT_CIDR@"]
+              enable_https_listener: false
+              instance_type: t4g.small
+              min_size: 1
+              max_size: 1
+              desired_capacity: 1
+              edge_mode: file

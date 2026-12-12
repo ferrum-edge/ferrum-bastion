@@ -1,0 +1,146 @@
+# Remove what Bastion installed on hosts whose /etc/ferrum/bastion.json records this stack and
+# environment as managed. Data (/var/lib/ferrum, /var/lib/ferrum-nexus) is kept unless
+# bastion_remove_data=true; kept data is marked as this stack's, and a later run with
+# bastion_remove_data=true removes it from a host that no longer has a record only when every data
+# directory there carries that marker and nothing else of a Ferrum installation is left
+# (roles/ferrum_host/tasks/verify_remove.yml). Images pulled by the container runtime and the
+# runtime itself are kept.
+#   cd ansible && ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>
+# Protected environments (bastion_environment_protected=true) also need -e bastion_remove_protected=true.
+- name: Require at least one Ferrum host in the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Assert at least one Ferrum group has a host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get('ferrum_edge', [])
+             + groups.get('ferrum_cp', [])
+             + groups.get('ferrum_dp', [])
+             + groups.get('ferrum_foundry', [])
+             + groups.get('ferrum_nexus', [])) | length > 0
+        fail_msg: >-
+          The inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp,
+          ferrum_dp, ferrum_foundry, ferrum_nexus); refusing to treat a zero-host removal as
+          succeeded.
+        quiet: true
+
+- name: Check removal preconditions
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  any_errors_fatal: true
+  tasks:
+    - name: Require host to be in bastion_allowed_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_hosts is not defined or (inventory_hostname in bastion_allowed_hosts)
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' is not in the expected bastion_allowed_hosts set;
+          refusing to act on an unexpected host.
+        quiet: true
+
+    - name: Verify host machine identity matches any recorded binding before removal
+      ansible.builtin.assert:
+        that:
+          - >-
+            inventory_hostname not in (bastion_expected_host_ids | default({}))
+            or (ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true))
+               == bastion_expected_host_ids[inventory_hostname]
+        fail_msg: >-
+          VM host '{{ inventory_hostname }}' reported machine identity
+          '{{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}',
+          expected '{{ (bastion_expected_host_ids | default({})).get(inventory_hostname, '') }}'.
+          Confirm the original machine is stopped and pass --accept-vm-host-id {{ inventory_hostname }}
+          (or remove the host and pass --retire-vm-host {{ inventory_hostname }}).
+        quiet: true
+
+    - name: Require explicit confirmation
+      ansible.builtin.assert:
+        that:
+          - bastion_remove_confirm | default('') == bastion_environment
+          - not (bastion_environment_protected | default(false) | bool) or (bastion_remove_protected | default(false) | bool)
+        fail_msg: >-
+          Refusing to remove {{ bastion_stack }}/{{ bastion_environment }}: pass -e bastion_remove_confirm={{ bastion_environment }}
+          (and -e bastion_remove_protected=true for a protected environment).
+        quiet: true
+
+    - name: Require the host, or the data it kept, to be this stack and environment's
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify_remove.yml
+
+    - name: Persist verified legacy data-directory bindings before removing units
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: persist_legacy_data_dirs.yml
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - ferrum_host_remove_record_stat.stat.exists | default(false)
+        - ferrum_host_needs_legacy_persist | default(false) | bool
+
+- name: Remove Ferrum Nexus
+  hosts: ferrum_nexus
+  tasks:
+    - name: Remove ferrum_nexus
+      ansible.builtin.include_role:
+        name: ferrum_nexus
+        tasks_from: remove.yml
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'nexus' in (ferrum_host_authorized_remove_products | default([]))"
+
+- name: Remove Ferrum Foundry
+  hosts: ferrum_foundry
+  tasks:
+    - name: Remove ferrum_foundry
+      ansible.builtin.include_role:
+        name: ferrum_foundry
+        tasks_from: remove.yml
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'foundry' in (ferrum_host_authorized_remove_products | default([]))"
+
+# Data planes before control planes.
+- name: Remove Ferrum Edge gateways and data planes
+  hosts: ferrum_edge:ferrum_dp:!ferrum_cp
+  tasks:
+    - name: Remove ferrum_edge
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: remove.yml
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'edge' in (ferrum_host_authorized_remove_products | default([]))"
+
+- name: Remove Ferrum Edge control planes
+  hosts: ferrum_cp
+  tasks:
+    - name: Remove ferrum_edge
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: remove.yml
+      when:
+        - ferrum_host_remove_runs | default(false) | bool
+        - "'edge' in (ferrum_host_authorized_remove_products | default([]))"
+
+- name: Remove host preparation and the ownership record
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  tasks:
+    - name: Remove ferrum_host
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: remove.yml
+      when: ferrum_host_remove_runs | default(false) | bool
+
+- name: Record completed Ferrum remove hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Emit completion marker for each removed host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PLAYBOOK_COMPLETE playbook=remove host={{ inventory_hostname }}
+          host_id={{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}

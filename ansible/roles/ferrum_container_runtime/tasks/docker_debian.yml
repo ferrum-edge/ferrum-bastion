@@ -1,0 +1,57 @@
+- name: Create the apt keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Download Docker's repository key (candidate)
+  ansible.builtin.get_url:
+    url: "{{ ferrum_container_runtime_docker_repo_base }}/{{ ansible_facts['distribution'] | lower }}/gpg"
+    dest: /etc/apt/keyrings/docker.asc.candidate
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Read the candidate key fingerprint
+  ansible.builtin.command:
+    argv: [gpg, --show-keys, --with-colons, /etc/apt/keyrings/docker.asc.candidate]
+  register: ferrum_container_runtime_key
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Require Docker's published fingerprint
+  ansible.builtin.assert:
+    that: >-
+      ansible_check_mode or ('fpr:::::::::' ~ ferrum_container_runtime_docker_debian_fingerprint ~ ':')
+      in ferrum_container_runtime_key.stdout_lines
+    fail_msg: The downloaded Docker repository key does not have the expected fingerprint; nothing was trusted.
+    quiet: true
+
+- name: Trust the verified key
+  ansible.builtin.copy:
+    src: /etc/apt/keyrings/docker.asc.candidate
+    dest: /etc/apt/keyrings/docker.asc
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: not ansible_check_mode
+
+- name: Add Docker's apt repository
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: [deb]
+    uris: "{{ ferrum_container_runtime_docker_repo_base }}/{{ ansible_facts['distribution'] | lower }}"
+    suites: ["{{ ansible_facts['distribution_release'] }}"]
+    components: [stable]
+    signed_by: /etc/apt/keyrings/docker.asc
+  register: ferrum_container_runtime_repo
+
+- name: Install Docker CE
+  ansible.builtin.apt:
+    name: "{{ ferrum_container_runtime_docker_packages }}"
+    state: present
+    update_cache: "{{ ferrum_container_runtime_repo is changed }}"

@@ -1,0 +1,18 @@
+ferrum_foundry_runtime_bin: "/usr/bin/{{ ferrum_foundry_container_runtime }}"
+ferrum_foundry_reserved_env:
+  [PORT, FERRUM_BIND_ADDRESS, FERRUM_ADMIN_URL, FERRUM_AUTH_MODE, FERRUM_ALLOW_INSECURE_STATIC_AUTH, FERRUM_JWT_NAMESPACES, FERRUM_SHUTDOWN_TIMEOUT]
+ferrum_foundry_role_env:
+  PORT: "{{ ferrum_foundry_port }}"
+  FERRUM_BIND_ADDRESS: "{{ ferrum_foundry_bind_address }}"
+  FERRUM_ADMIN_URL: "{{ ferrum_foundry_admin_url }}"
+  FERRUM_AUTH_MODE: "{{ ferrum_foundry_auth_mode }}"
+  FERRUM_ALLOW_INSECURE_STATIC_AUTH: "{{ ferrum_foundry_auth_mode == 'static' and ferrum_foundry_allow_insecure_static_auth }}"
+  FERRUM_JWT_NAMESPACES: "{{ ferrum_foundry_namespaces }}"
+  FERRUM_SHUTDOWN_TIMEOUT: "{{ ferrum_foundry_shutdown_timeout_ms }}"
+# Secrets used by the selected auth mode (config.ts:487-500).
+ferrum_foundry_secret_keys: >-
+  {{ ['FERRUM_JWT_SECRET']
+     + (['FERRUM_TRUSTED_PROXY_SECRET'] if ferrum_foundry_auth_mode == 'trusted-proxy' else ['FERRUM_BFF_AUTH_TOKEN']) }}
+ferrum_foundry_env_names: "{{ (((ferrum_foundry_env | combine(ferrum_foundry_role_env)).keys() | list) + ferrum_foundry_secret_keys) | sort }}"
+ferrum_foundry_probe_host: "{{ '127.0.0.1' if ferrum_foundry_bind_address in ['0.0.0.0', '::'] else ferrum_foundry_bind_address }}"
+ferrum_foundry_stop_seconds: "{{ (ferrum_foundry_shutdown_timeout_ms | int // 1000) + 5 }}"

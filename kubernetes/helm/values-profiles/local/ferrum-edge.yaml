@@ -1,0 +1,51 @@
+# Profile: local (Local Developer) - release ferrum-edge, chart kubernetes/helm/vendor/ferrum-gateway.
+# File mode, one replica, small sizing. Admin is exposed over TLS so the optional Foundry
+# (read-only against file mode) can connect. Replace the inline config with your routes.
+mode: file
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 1
+ferrumNamespace: ferrum
+# Admin API over TLS only, reachable in-cluster through the admin Service
+# <release>-ferrum-gateway-admin:9443. The computed probes switch to
+# `ferrum-edge health --tls --tls-no-verify` (verified in the kind e2e; see kubernetes/README.md).
+ports:
+  adminHttp: 0
+admin:
+  bindAddress: 0.0.0.0
+  service:
+    enabled: true
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+tls:
+  admin:
+    enabled: true
+    secretName: ferrum-edge-admin-tls
+file:
+  inlineConfig: |
+    version: "1"
+    proxies: []
+    consumers: []
+    plugin_configs: []
+env:
+  FERRUM_LOG_LEVEL: info
+resources:
+  requests: {cpu: 250m, memory: 64Mi}
+  limits: {cpu: "2", memory: 256Mi}
+networkPolicy:
+  enabled: true
+  # Admin (9443) only from Foundry and Nexus pods in this namespace; proxy ports stay open.
+  allowedPodSelectors:
+    - matchExpressions:
+        - key: app.kubernetes.io/instance
+          operator: In
+          values: [ferrum-foundry, ferrum-nexus]
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: dev
+  bastion.ferrumedge.com/ownership: managed

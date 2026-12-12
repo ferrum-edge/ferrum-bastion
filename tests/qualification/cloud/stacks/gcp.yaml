@@ -1,0 +1,40 @@
+# Cloud qualification stack for Google Cloud (tests/qualification/cloud/run.sh fills the
+# placeholders). Smallest fleet: one e2-small instance in a created subnetwork with Cloud NAT,
+# passthrough network load balancer open to the runner's address only, HTTP only.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: "@RUN_LABEL@"
+  organization: ferrum-bastion-qualification
+  labels:
+    bastion-qualification: "@RUN_LABEL@"
+    bastion-expires: "@EXPIRES@"
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+  environments:
+    - name: qual
+      targets:
+        - name: fleet
+          type: vm
+          region: "@REGION@"
+          infrastructure:
+            provider: gcp
+            ownership: managed
+            blueprint: gcp-mig-fleet
+            tool: tofu
+            backend:
+              type: gcs
+              config:
+                bucket: "@STATE_BUCKET@"
+                prefix: "bastion-qualification/@RUN_LABEL@"
+            variables:
+              project_id: "@PROJECT_ID@"
+              machine_type: e2-small
+              target_size: 1
+              proxy_ingress_cidrs: ["@CLIENT_CIDR@"]
+              enable_https_listener: false
+              mode: file

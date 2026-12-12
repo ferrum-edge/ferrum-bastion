@@ -15,20 +15,24 @@ spec:
       tier: 1
       status: partial
       tools: [docker]
-      evidence: tests/e2e/compose
+      evidence: >-
+        tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). Not
+        exercised: Nexus through the CLI, the production overlay (BST-3068)
     - id: kubernetes
       name: Generic Kubernetes (existing cluster, Helm)
       tier: 1
       status: partial
       tools: [helm, kubectl]
       minimumKubernetes: "1.29"
-      evidence: tests/e2e/kubernetes (kind)
+      evidence: >-
+        tests/e2e/kubernetes (bundle on kind); tests/e2e/cli/kind.sh (CLI deploy, verify, drift, destroy on
+        kind). Not exercised: managed clusters (EKS/AKS/GKE), cert-manager, Ingress
     - id: vm
       name: Linux virtual machines and bare metal (Ansible, systemd)
       tier: 1
-      status: experimental
+      status: partial
       tools: [ansible-playbook]
-      evidence: tests/integration/ansible
+      evidence: "tests/integration/ansible (role converge into a systemd container). The CLI VM path ran only against a fake runner"
   infrastructure:
     - id: aws
       name: Amazon Web Services

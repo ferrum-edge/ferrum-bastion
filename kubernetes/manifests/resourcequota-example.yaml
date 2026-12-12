@@ -1,0 +1,17 @@
+# EXAMPLE ONLY: a namespace quota sized for the api-management profile (Edge x2 small,
+# Foundry x2, Nexus x1, evaluation PostgreSQL) plus rolling-update surge headroom.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ferrum-quota
+  namespace: ferrum
+spec:
+  hard:
+    requests.cpu: "4"
+    requests.memory: 4Gi
+    limits.cpu: "16"
+    limits.memory: 8Gi
+    persistentvolumeclaims: "4"
+    requests.storage: 20Gi
+    services.loadbalancers: "2"
+    services.nodeports: "0"

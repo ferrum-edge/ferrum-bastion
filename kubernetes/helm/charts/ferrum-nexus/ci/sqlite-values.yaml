@@ -1,0 +1,12 @@
+image:
+  repository: registry.example.com/ferrum/nexus
+  digest: sha256:d13f41e698ea555b6c48e4f92862d04977e8a14aebddb2f6dd58c7b59407ee36
+edge:
+  adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443
+  caSecret: {name: ferrum-edge-admin-tls, key: ca.crt}
+publicUrl: http://127.0.0.1:8787
+existingSecret: ferrum-nexus-credentials
+ingress:
+  enabled: true
+  className: nginx
+  hosts: [portal.example.com]

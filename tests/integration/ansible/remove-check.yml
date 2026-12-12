@@ -1,0 +1,40 @@
+# Logic test of ferrum_host's removal check (roles/ferrum_host/tasks/verify_remove.yml, which
+# playbooks/remove.yml runs before it removes anything) on the controller: no target host, no
+# Docker, read-only. run.sh points the record, the data directories and the checked files at
+# fixtures under fixture_root and expects a refusal, a removal, or nothing to do per scenario.
+#   ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, remove-check.yml -e fixture_root=DIR
+- name: Check whether remove.yml may act on a fixture host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    bastion_stack: it
+    bastion_environment: ansible
+    ferrum_host_config_dir: "{{ fixture_root }}/etc-ferrum"
+    ferrum_edge_state_dir: "{{ fixture_root }}/var-lib-ferrum"
+    ferrum_nexus_data_dir: "{{ fixture_root }}/var-lib-ferrum-nexus/"
+    ferrum_host_edge_unit_path: "{{ fixture_root }}/etc-systemd/ferrum-edge.service"
+    ferrum_host_nexus_unit_path: "{{ fixture_root }}/etc-systemd/ferrum-nexus.service"
+    ferrum_host_data_dirs:
+      - "{{ ferrum_edge_state_dir }}"
+      - "{{ ferrum_nexus_data_dir }}"
+    ferrum_host_product_config_dirs:
+      - "{{ fixture_root }}/etc-ferrum"
+    ferrum_host_install_files:
+      - "{{ fixture_root }}/usr-local-bin/ferrum-edge"
+    ferrum_host_service_facts: "{{ fixture_services | default({}) }}"
+    # A name no real container on the controller has: containers are checked by name only.
+    ferrum_host_container_names: [bastion-it-no-such-container]
+  tasks:
+    - name: Run the removal check
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: verify_remove.yml
+
+    - name: Report the outcome
+      ansible.builtin.debug:
+        msg: >-
+          remove-check: runs={{ 'yes' if ferrum_host_remove_runs | bool else 'no' }}
+          dirs={{ ferrum_host_removable_data_dirs | map('basename') | join(',') }}
+          auth={{ ferrum_host_authorized_remove_products | default([]) | join(',') }}

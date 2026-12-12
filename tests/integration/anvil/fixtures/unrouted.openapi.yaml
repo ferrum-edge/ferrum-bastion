@@ -1,0 +1,16 @@
+# Negative fixture: a route the test gateway does not serve. Edge answers 404, which Anvil counts as
+# an application failure (HTTP >= 400), so run-acceptance.sh must exit 1.
+openapi: 3.0.3
+info:
+  title: Bastion Anvil integration unrouted path
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8000
+    description: gateway
+paths:
+  /not-a-configured-route:
+    get:
+      operationId: unrouted
+      summary: Path with no route
+      responses:
+        "200": {description: Never returned by the test gateway.}

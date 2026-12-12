@@ -1,0 +1,55 @@
+# Example inputs for azure-vmss-fleet: brownfield subnet, database mode, HTTP/3 off.
+# ferrum-bastion writes the common variables to bastion.auto.tfvars.json; set them here only when
+# running the blueprint by hand. Values are IDs and secret NAMES in Key Vault, never secret values.
+
+# --- Common variables (render contract section 5) ---
+stack_name          = "shop"
+environment         = "prod"
+region              = "westeurope"
+labels              = { team = "platform" }
+ferrum_edge_version = "1.0.1"
+ferrum_edge_binary_sha256 = { # catalog/products/edge.yaml
+  x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+  aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+}
+enable_http3 = false
+
+# --- Placement (existing resource group and subnet; no network resources are created) ---
+resource_group_name     = "rg-shop-prod-edge"
+existing_edge_subnet_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-shop/subnets/snet-edge"
+# The subnet needs outbound internet (NAT gateway or firewall) to download the release binary.
+
+# --- Edge runtime ---
+mode = "database"
+# Key Vault (RBAC permission model). The fleet identity gets "Key Vault Secrets User" on exactly
+# these secrets; a boot-time helper copies them to tmpfs and Edge reads <NAME>_FILE.
+key_vault_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-security/providers/Microsoft.KeyVault/vaults/kv-shop-prod"
+edge_secrets = {
+  FERRUM_DB_URL           = "ferrum-edge-db-url" # azure-postgres-flexible output database_url_secret_name
+  FERRUM_ADMIN_JWT_SECRET = "ferrum-admin-jwt"
+  # Frontend TLS (PEM) for the HTTPS listener; Edge reads <NAME>_FILE as inline PEM.
+  FERRUM_FRONTEND_TLS_CERT_SOURCE = "ferrum-edge-tls-cert"
+  FERRUM_FRONTEND_TLS_KEY_SOURCE  = "ferrum-edge-tls-key"
+}
+database_tls_mode = "verify-full"
+
+# --- Exposure ---
+# Only enabled listeners get an LB rule, an NSG port and a gateway endpoint. The HTTPS listener
+# needs the frontend TLS secrets above; set enable_https_listener = false for HTTP only.
+enable_http_listener  = true
+enable_https_listener = true
+load_balancer_type    = "public"
+proxy_ingress_cidrs   = ["0.0.0.0/0"] # deliberate: public gateway
+admin_ingress_cidrs   = []            # admin API stays on loopback
+ssh_ingress_cidrs     = []            # port 22 denied
+
+# --- Instances ---
+vm_sku               = "Standard_D2s_v5"
+instance_count       = 2
+zones                = ["1", "2", "3"]
+admin_ssh_public_key = "ssh-ed25519 AAAA... replace-with-your-public-key"
+
+# --- DNS (optional, existing public zone) ---
+# dns_zone_name                = "example.com"
+# dns_zone_resource_group_name = "rg-dns"
+# dns_record_name              = "api"

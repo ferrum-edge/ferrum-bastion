@@ -1,0 +1,30 @@
+# Existing-installation check for a host WITHOUT an ownership record (included from main.yml).
+# The host must not already hold a Ferrum install that Bastion did not make: recording it as
+# managed would let a later remove.yml with bastion_remove_data=true delete its data. What is
+# checked is listed in defaults/main.yml. Read-only, so it also runs in check mode.
+# tests/integration/ansible/existing-install.yml exercises it against fixture directories and
+# fixture unit states (ferrum_host_service_facts, which replaces the host's service facts there).
+- name: Scan for an existing Ferrum installation
+  ansible.builtin.include_tasks: existing_scan.yml
+
+- name: Refuse to record an existing Ferrum installation as managed
+  ansible.builtin.assert:
+    that:
+      - ferrum_host_found | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }} has no {{ ferrum_host_config_dir }}/bastion.json but already holds a Ferrum
+      installation that Bastion did not record: {{ ferrum_host_found[:10] | join(', ') }}{{ ' …' if ferrum_host_found | length > 10 else '' }}.
+      Refusing to take it over: recording it as managed would let a later remove.yml with
+      bastion_remove_data=true delete its data. If this stack should own it, re-run once with
+      -e bastion_adopt_host=true.
+    quiet: true
+  when: not (ferrum_host_adopt | bool)
+
+- name: Report the adopted installation
+  ansible.builtin.debug:
+    msg: >-
+      bastion_adopt_host=true: recording {{ inventory_hostname }} for {{ bastion_stack }}/{{ bastion_environment }}
+      with its existing installation ({{ ferrum_host_found[:10] | join(', ') }})
+  when:
+    - ferrum_host_adopt | bool
+    - ferrum_host_found | length > 0

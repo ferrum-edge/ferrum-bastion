@@ -1,0 +1,120 @@
+# Resolve a dict of {key: path} on the target host (read-only, runs in check mode too).
+# Sets fact ferrum_host_resolved_paths:
+#   {key: {configured, realpath, has_symlink_component, exists, isdir, islink, dev, ino, id, id_invalid, kept_marker}}.
+# Note: dev/ino are read-only in-memory facts used only when migrating pre-token {dev, ino}
+# records; Bastion never persists st_dev across runs (it uses durable .bastion-id tokens).
+# Both .bastion-id and .bastion-kept.json are read via dir_fd + O_NOFOLLOW (never following symlinks).
+- name: Resolve data directory paths and directory identity tokens on the host
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, re, stat, sys
+        paths = json.loads(sys.argv[1])
+        id_name = sys.argv[2]
+        kept_name = sys.argv[3]
+        out = {}
+        for k, raw in paths.items():
+            if not isinstance(raw, str) or not raw:
+                continue
+            norm_cfg = os.path.normpath(raw)
+            islink = os.path.islink(norm_cfg)
+            real = os.path.realpath(norm_cfg)
+            has_symlink_component = (norm_cfg != real)
+            parent_real = os.path.dirname(real)
+            parent_exists = False
+            parent_dev = None
+            parent_ino = None
+            if parent_real and os.path.exists(parent_real):
+                pst = os.lstat(parent_real)
+                if stat.S_ISDIR(pst.st_mode):
+                    parent_exists = True
+                    parent_dev = int(pst.st_dev)
+                    parent_ino = int(pst.st_ino)
+            exists = os.path.exists(real)
+            isdir = False
+            dev = None
+            ino = None
+            dir_id = None
+            id_invalid = False
+            kept_marker = None
+            entries = []
+            entry_count = 0
+            if exists:
+                st = os.lstat(real)
+                isdir = stat.S_ISDIR(st.st_mode)
+                dev = int(st.st_dev)
+                ino = int(st.st_ino)
+                if isdir:
+                    dfd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        names = sorted(os.listdir(dfd))
+                        entry_count = len(names)
+                        for ename in names[:20]:
+                            try:
+                                est = os.lstat(ename, dir_fd=dfd)
+                                entries.append({"name": ename, "isreg": stat.S_ISREG(est.st_mode)})
+                            except FileNotFoundError:
+                                pass
+                        try:
+                            ist = os.lstat(id_name, dir_fd=dfd)
+                        except FileNotFoundError:
+                            ist = None
+                        if ist is not None:
+                            if not stat.S_ISREG(ist.st_mode):
+                                id_invalid = True
+                            else:
+                                ifd = os.open(id_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                                try:
+                                    tok = os.fdopen(ifd, "r", encoding="utf-8").read().strip()
+                                except Exception:
+                                    id_invalid = True
+                                    tok = ""
+                                if re.fullmatch(r"[0-9a-f]{32}", tok):
+                                    dir_id = tok
+                                else:
+                                    id_invalid = True
+                        try:
+                            kst = os.lstat(kept_name, dir_fd=dfd)
+                        except FileNotFoundError:
+                            kst = None
+                        if kst is not None and stat.S_ISREG(kst.st_mode):
+                            kfd = os.open(kept_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+                            try:
+                                kdoc = json.loads(os.fdopen(kfd, "r", encoding="utf-8").read())
+                                if isinstance(kdoc, dict):
+                                    kept_marker = kdoc
+                            except Exception:
+                                kept_marker = None
+                    finally:
+                        os.close(dfd)
+            out[k] = {
+                "configured": norm_cfg,
+                "realpath": real,
+                "has_symlink_component": has_symlink_component,
+                "parent_exists": parent_exists,
+                "parent_dev": parent_dev,
+                "parent_ino": parent_ino,
+                "exists": exists,
+                "isdir": isdir,
+                "islink": islink,
+                "dev": dev,
+                "ino": ino,
+                "id": dir_id,
+                "id_invalid": id_invalid,
+                "kept_marker": kept_marker,
+                "entries": entries,
+                "entry_count": entry_count,
+            }
+        print(json.dumps(out, sort_keys=True))
+      - "{{ ferrum_host_paths_to_resolve | to_json }}"
+      - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
+      - "{{ ferrum_host_kept_marker | default('.bastion-kept.json') }}"
+  register: ferrum_host_resolve_paths_cmd
+  changed_when: false
+  check_mode: false
+
+- name: Parse resolved data directory paths
+  ansible.builtin.set_fact:
+    ferrum_host_resolved_paths: "{{ ferrum_host_resolve_paths_cmd.stdout | from_json }}"

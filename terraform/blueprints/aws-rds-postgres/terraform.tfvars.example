@@ -1,0 +1,19 @@
+# Example inputs for aws-rds-postgres: a database for Edge on an existing EKS cluster's VPC.
+# ferrum-bastion writes the common variables to bastion.auto.tfvars.json.
+
+stack_name  = "shop"
+environment = "prod"
+region      = "eu-west-1"
+labels      = { team = "platform" }
+
+vpc_id             = "vpc-0123456789abcdef0"
+private_subnet_ids = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0aaaaaaaaaaaaaaa2"]
+# db_subnet_group_name = "existing-db-subnets"   # instead of private_subnet_ids
+
+# EKS cluster security group (or node / pod security groups).
+allowed_security_group_ids = ["sg-0123456789abcdef0"]
+
+engine_version      = "16"
+instance_class      = "db.t4g.medium"
+multi_az            = true
+deletion_protection = true

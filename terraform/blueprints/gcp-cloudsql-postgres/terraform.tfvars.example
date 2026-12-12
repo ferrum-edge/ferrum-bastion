@@ -1,0 +1,29 @@
+# Example inputs for gcp-cloudsql-postgres: private-IP Cloud SQL in the existing Edge VPC.
+# The Edge password is generated, written only through write-only arguments and stored in
+# Secret Manager; never put secret values in this file.
+
+# --- Common variables (render contract section 5) ---
+stack_name          = "shop"
+environment         = "prod"
+region              = "europe-west1"
+labels              = { team = "platform" }
+ferrum_edge_version = "1.0.1" # unused here; part of the common interface
+
+project_id = "shop-prod-edge"
+
+# --- Network ---
+existing_network_self_link    = "projects/shop-prod-net/global/networks/shop"
+create_private_service_access = true # false when the VPC already peers with servicenetworking
+# allocated_ip_range          = "google-managed-services-shop"   # existing PSA range
+
+# --- Instance ---
+database_version    = "POSTGRES_16"
+tier                = "db-custom-2-7680"
+availability_type   = "REGIONAL"
+deletion_protection = true
+retained_backups    = 14
+
+# --- Edge user and URL secret ---
+create_edge_user       = true
+database_url_secret_id = "ferrum-edge-db-url"
+edge_password_version  = 1 # bump to rotate

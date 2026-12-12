@@ -1,0 +1,17 @@
+apiVersion: v2
+name: bastion-postgres
+description: >-
+  EVALUATION-ONLY single-instance PostgreSQL for Ferrum Edge and Ferrum Nexus on Kubernetes.
+  Not highly available, no backups, no TLS. Bastion refuses it in protected environments; use a
+  managed cloud database (referenced) for production.
+type: application
+version: 0.1.0
+appVersion: "16.16"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/ferrum-edge/ferrum-bastion
+sources:
+  - https://hub.docker.com/_/postgres
+keywords: [postgres, evaluation, ferrum]
+annotations:
+  bastion.ferrumedge.com/artifact: bridge-chart
+  bastion.ferrumedge.com/evaluation-only: "true"

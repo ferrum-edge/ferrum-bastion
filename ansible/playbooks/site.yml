@@ -1,0 +1,195 @@
+# Converge a Ferrum Bastion VM deployment (render contract section 4).
+#   cd ansible && ansible-playbook playbooks/site.yml
+# Secrets: export BASTION_SECRET_<NAME> in the controller environment first (see README.md).
+- name: Require at least one Ferrum host in the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Assert at least one Ferrum group has a host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get('ferrum_edge', [])
+             + groups.get('ferrum_cp', [])
+             + groups.get('ferrum_dp', [])
+             + groups.get('ferrum_foundry', [])
+             + groups.get('ferrum_nexus', [])) | length > 0
+        fail_msg: >-
+          The inventory defines no hosts in any Ferrum group (ferrum_edge, ferrum_cp,
+          ferrum_dp, ferrum_foundry, ferrum_nexus); refusing to treat a zero-host deploy as
+          succeeded.
+        quiet: true
+
+    - name: Assert every required Ferrum product group has an allowed host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get(item, [])
+             | intersect(bastion_allowed_hosts | default(groups.get(item, [])))
+             | length) > 0
+        fail_msg: >-
+          Required Ferrum product group '{{ item }}' has no allowed hosts in the inventory;
+          refusing to mutate hosts or treat a skipped product as succeeded.
+        quiet: true
+      loop: "{{ bastion_required_groups | default([]) }}"
+
+    - name: Assert ferrum_nexus membership matches bastion_allowed_nexus_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', [])
+                 | intersect(bastion_allowed_hosts | default(groups.get('ferrum_nexus', [])))
+                 | sort)
+                == (bastion_allowed_nexus_hosts | sort))
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', []) | difference(bastion_allowed_nexus_hosts) | length) == 0)
+        fail_msg: >-
+          Inventory group 'ferrum_nexus' ({{ groups.get('ferrum_nexus', []) | sort | join(', ') | default('(none)', true) }})
+          does not match preflight-approved bastion_allowed_nexus_hosts
+          ({{ (bastion_allowed_nexus_hosts | default([])) | sort | join(', ') | default('(none)', true) }});
+          refusing to mutate hosts or start an unapproved Nexus writer.
+        quiet: true
+
+- name: Prepare Ferrum hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Assert every required Ferrum product group has an allowed host
+      ansible.builtin.assert:
+        that:
+          - >-
+            (groups.get(item, [])
+             | intersect(bastion_allowed_hosts | default(groups.get(item, [])))
+             | length) > 0
+        fail_msg: >-
+          Required Ferrum product group '{{ item }}' has no allowed hosts in the inventory;
+          refusing to mutate hosts or treat a skipped product as succeeded.
+        quiet: true
+      loop: "{{ bastion_required_groups | default([]) }}"
+
+    - name: Assert ferrum_nexus membership matches bastion_allowed_nexus_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', [])
+                 | intersect(bastion_allowed_hosts | default(groups.get('ferrum_nexus', [])))
+                 | sort)
+                == (bastion_allowed_nexus_hosts | sort))
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((groups.get('ferrum_nexus', []) | difference(bastion_allowed_nexus_hosts) | length) == 0)
+        fail_msg: >-
+          Inventory group 'ferrum_nexus' ({{ groups.get('ferrum_nexus', []) | sort | join(', ') | default('(none)', true) }})
+          does not match preflight-approved bastion_allowed_nexus_hosts
+          ({{ (bastion_allowed_nexus_hosts | default([])) | sort | join(', ') | default('(none)', true) }});
+          refusing to mutate hosts or start an unapproved Nexus writer.
+        quiet: true
+
+    - name: Require host to be in bastion_allowed_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_hosts is not defined or (inventory_hostname in bastion_allowed_hosts)
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' is not in the recorded bastion_allowed_hosts set;
+          refusing to mutate an unrecorded host.
+        quiet: true
+
+    - name: Verify host machine identity matches any recorded binding before mutation
+      ansible.builtin.assert:
+        that:
+          - >-
+            inventory_hostname not in (bastion_expected_host_ids | default({}))
+            or (ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true))
+               == bastion_expected_host_ids[inventory_hostname]
+        fail_msg: >-
+          VM host '{{ inventory_hostname }}' reported machine identity
+          '{{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}',
+          expected '{{ (bastion_expected_host_ids | default({})).get(inventory_hostname, '') }}'.
+          Confirm the original machine is stopped and pass --accept-vm-host-id {{ inventory_hostname }}
+          before reusing its inventory alias.
+        quiet: true
+  roles:
+    - role: ferrum_host
+
+- name: Install the container runtime where a product runs from an image
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  tasks:
+    - name: Apply ferrum_container_runtime
+      ansible.builtin.include_role:
+        name: ferrum_container_runtime
+      when: >-
+        'ferrum_foundry' in group_names or 'ferrum_nexus' in group_names
+        or (ferrum_edge_install_method | default('binary')) == 'container'
+
+# Control planes first: data planes need a reachable CP to become ready.
+- name: Deploy Ferrum Edge control planes
+  hosts: ferrum_cp
+  pre_tasks:
+    - name: Require cp mode on ferrum_cp hosts
+      ansible.builtin.assert:
+        that: (ferrum_edge_mode | default('file')) == 'cp'
+        fail_msg: Hosts in ferrum_cp need ferrum_edge_mode=cp (set it in the group's vars).
+        quiet: true
+  roles:
+    - role: ferrum_edge
+
+- name: Deploy Ferrum Edge gateways and data planes
+  hosts: ferrum_edge:ferrum_dp:!ferrum_cp
+  pre_tasks:
+    - name: Require dp mode on ferrum_dp hosts
+      ansible.builtin.assert:
+        that: "'ferrum_dp' not in group_names or (ferrum_edge_mode | default('file')) == 'dp'"
+        fail_msg: Hosts in ferrum_dp need ferrum_edge_mode=dp (set it in the group's vars).
+        quiet: true
+  roles:
+    - role: ferrum_edge
+
+- name: Deploy Ferrum Foundry
+  hosts: ferrum_foundry
+  roles:
+    - role: ferrum_foundry
+  post_tasks:
+    - name: Emit completion marker for Foundry host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PRODUCT_COMPLETE playbook=site product=ferrum_foundry host={{ inventory_hostname }}
+
+- name: Deploy Ferrum Nexus
+  hosts: ferrum_nexus
+  pre_tasks:
+    - name: Require Nexus host to match bastion_allowed_nexus_hosts when constrained
+      ansible.builtin.assert:
+        that:
+          - bastion_allowed_nexus_hosts is not defined or (inventory_hostname in bastion_allowed_nexus_hosts)
+          - >-
+            bastion_allowed_nexus_hosts is not defined
+            or ((ansible_play_hosts_all | sort) == (bastion_allowed_nexus_hosts | sort))
+        fail_msg: >-
+          Host '{{ inventory_hostname }}' (play hosts: {{ ansible_play_hosts_all | sort | join(', ') }})
+          does not match preflight-approved bastion_allowed_nexus_hosts
+          ({{ (bastion_allowed_nexus_hosts | default([])) | sort | join(', ') | default('(none)', true) }});
+          refusing to deploy Nexus.
+        quiet: true
+  roles:
+    - role: ferrum_nexus
+  post_tasks:
+    - name: Emit completion marker for Nexus host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PRODUCT_COMPLETE playbook=site product=ferrum_nexus host={{ inventory_hostname }}
+
+- name: Record completed Ferrum deploy hosts
+  hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Emit completion marker for each converged host
+      ansible.builtin.debug:
+        msg: >-
+          BASTION_PLAYBOOK_COMPLETE playbook=site host={{ inventory_hostname }}
+          host_id={{ ansible_facts['machine_id'] | default(ansible_facts['product_uuid'] | default(''), true) }}

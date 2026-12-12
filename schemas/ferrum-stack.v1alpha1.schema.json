@@ -110,6 +110,7 @@
       "properties": {
         "mode": {"enum": ["disabled", "generated", "existing", "cert-manager"]},
         "kubernetesSecret": {"type": "string", "description": "existing kubernetes.io/tls Secret (kubernetes targets)"},
+        "caKubernetesSecret": {"type": "string", "minLength": 1, "description": "grpcTls only (kubernetes targets): CA-only Secret with key ca.crt and no private key, mounted by data-plane pods to trust the control plane. Required for mode cert-manager, and for mode existing when a kubernetes target runs the control plane, because the Edge chart mounts the whole trust Secret into data-plane pods."},
         "certFile": {"type": "string"},
         "keyFile": {"$ref": "#/$defs/secretRef"},
         "caFile": {"type": "string"},
@@ -161,7 +162,7 @@
             },
             "frontendTls": {"$ref": "#/$defs/tlsSource"},
             "grpcTls": {"$ref": "#/$defs/tlsSource"},
-            "backendAllowIps": {"enum": ["public", "private", "all"], "description": "FERRUM_BACKEND_ALLOW_IPS"},
+            "backendAllowIps": {"enum": ["public", "private", "both"], "description": "FERRUM_BACKEND_ALLOW_IPS (Edge default both)"},
             "env": {
               "type": "object",
               "description": "Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected.",
@@ -185,8 +186,11 @@
               "properties": {
                 "issuerUrl": {"$ref": "#/$defs/httpsUrl"},
                 "clientId": {"type": "string", "minLength": 1},
-                "emailDomains": {"type": "array", "items": {"type": "string"}},
-                "redirectUrl": {"$ref": "#/$defs/httpsUrl"}
+                "emailDomains": {"type": "array", "items": {"type": "string", "minLength": 1}, "description": "accepted e-mail domains; at least one on kubernetes targets (\"*\" accepts any authenticated user)"},
+                "redirectUrl": {"$ref": "#/$defs/httpsUrl", "description": "https://<public host>/oauth2/callback; required on kubernetes targets"},
+                "role": {"enum": ["viewer", "operator", "admin"], "default": "viewer", "description": "Foundry role (X-Ferrum-Role) of every signed-in user when roleClaim is not set"},
+                "roleClaim": {"type": "string", "minLength": 1, "description": "IdP claim carrying viewer, operator or admin; overrides role"},
+                "namespacesClaim": {"type": "string", "minLength": 1, "description": "IdP claim carrying the comma-separated Edge namespaces a user may manage (X-Ferrum-Namespaces); default: the Edge namespace (products.edge.namespace)"}
               }
             }
           }
@@ -202,6 +206,7 @@
             "image": {
               "type": "object",
               "additionalProperties": false,
+              "description": "digest-pinned Nexus image, locked once for the whole stack: environment overrides may not set it (BST-3026)",
               "required": ["reference"],
               "properties": {"reference": {"type": "string", "pattern": "^[^\\s@]+@sha256:[0-9a-f]{64}$"}}
             },
@@ -275,6 +280,7 @@
       "additionalProperties": false,
       "properties": {
         "edgeAdminJwt": {"$ref": "#/$defs/secretRef"},
+        "edgeAdminJwtViewer": {"$ref": "#/$defs/secretRef", "description": "FERRUM_ADMIN_JWT_VIEWER_SECRET: optional viewer-capped HS256 key for read-only clients such as GitForgeOps drift detection; must differ from edgeAdminJwt and edgeCpDpJwt"},
         "edgeCpDpJwt": {"$ref": "#/$defs/secretRef"},
         "edgeBasicAuthHmac": {"$ref": "#/$defs/secretRef"},
         "edgeMetricsBearer": {"$ref": "#/$defs/secretRef"},
@@ -308,6 +314,7 @@
     "backup": {
       "type": "object",
       "additionalProperties": false,
+      "description": "Reserved. Bastion does not run backups; validate refuses enabled: true (BST-3022, ADR-0011).",
       "properties": {
         "enabled": {"type": "boolean"},
         "schedule": {"type": "string"},
@@ -385,14 +392,26 @@
         "ownership": {"enum": ["managed", "existing"], "description": "managed: Bastion provisions through the blueprint; existing: infrastructure is referenced only"},
         "blueprint": {"type": "string", "pattern": "^[a-z0-9-]+$"},
         "tool": {"enum": ["tofu", "terraform"]},
-        "variables": {"type": "object", "description": "provider-native blueprint inputs, passed through unchanged"},
+        "variables": {"type": "object", "description": "provider-native blueprint inputs, passed through unchanged; never the common variables (render contract section 5) and, on a vm target whose blueprint installs Edge, Bastion sets the Edge mode variable from products.edge.mode (a different value is an error) and resources_yaml from the content of products.edge.configFile in file mode"},
         "backend": {
           "type": "object",
           "additionalProperties": false,
+          "description": "state backend (backend.tf); protected environments need a remote one (s3, azurerm or gcs)",
           "required": ["type"],
           "properties": {
             "type": {"enum": ["local", "s3", "azurerm", "gcs"]},
-            "config": {"type": "object", "additionalProperties": {"type": ["string", "boolean", "number"]}}
+            "config": {
+              "type": "object",
+              "description": "documented non-secret parameters of the backend type only (backend.tf is generated and shareable): credential parameters are refused (BST-3023) and so is any other unknown key (BST-3024); authenticate the backend natively",
+              "additionalProperties": {
+                "oneOf": [
+                  {"type": "string"},
+                  {"type": "boolean"},
+                  {"type": "number"},
+                  {"type": "array", "items": {"type": "string"}}
+                ]
+              }
+            }
           }
         }
       }
@@ -459,7 +478,7 @@
         "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}, "minItems": 1},
         "rollout": {"$ref": "#/$defs/rollout"},
         "maintenanceWindow": {"$ref": "#/$defs/maintenanceWindow"},
-        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose last successful lock digest must equal this one before deploy"}
+        "promotesFrom": {"$ref": "#/$defs/dnsLabel", "description": "environment whose every target must have been deployed and verified successfully with this lock digest before deploy"}
       }
     },
     "stackSpec": {

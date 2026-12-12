@@ -1,0 +1,280 @@
+# Real-cloud qualification of a VM-fleet blueprint (docs/qualification/README.md).
+#
+# This workflow creates BILLABLE cloud resources. It never runs on push, pull request or schedule:
+# only a manual dispatch from the default branch, with an exact authorization phrase, starts it.
+# The `qualify` job then waits for the required reviewers of the protected `cloud-qualification`
+# environment. Credentials are short-lived OIDC tokens; no long-lived cloud secret is stored.
+# Teardown runs in an if: always() step after deploy/probe (also on failure, timeout or
+# cancellation), and a separate dispatch with mode=teardown recovers a failed or interrupted run.
+# These timeouts are workflow step budgets, not cloud-enforced auto-termination: if teardown fails
+# or times out, billable resources remain and charges continue until deletion succeeds.
+#
+# Time budget (minutes): every step of the qualify job has its own timeout, and the job timeout
+# is their sum plus a margin, so however long the earlier steps take, teardown always gets its full
+# 45 minutes and fresh credentials:
+#   checkout 5 + toolchain 10 + build 20 + tools 5 + credentials 5 (one provider step runs)
+#   + prepare 10 + upload-prepare 5 + provision ttl + probe 20 + deploy 20 + teardown credentials 5
+#   + teardown 45 + record 5 + upload 5 = ttl + 160; the job allows ttl + 175 (15m overhead).
+name: Cloud qualification
+
+on:
+  workflow_dispatch:
+    # checkov:skip=CKV_GHA_7: Manual qualification run: provider, region, TTL and the authorization phrase are inputs by design; it builds no artifact.
+    inputs:
+      provider:
+        description: Cloud provider
+        type: choice
+        options: [aws, azure, gcp]
+        required: true
+      region:
+        description: Region (for example eu-west-1, westeurope, europe-west1)
+        type: string
+        required: true
+      ttl_minutes:
+        description: Workflow step timeout for deploy (minutes); charges continue if teardown fails until deleted
+        type: choice
+        options: ["30", "60", "90", "120"]
+        default: "60"
+      mode:
+        description: qualify (deploy, verify, teardown) or teardown (remove the run named by run_label)
+        type: choice
+        options: [qualify, teardown]
+        default: qualify
+      run_label:
+        description: For mode=teardown only, the label of the run to remove (bq-<run id>)
+        type: string
+        default: ""
+      source_run_id:
+        description: For mode=teardown only, the GitHub Actions run ID of the original qualify run (to verify backend locator from its prepare artifact)
+        type: string
+        default: ""
+      authorization:
+        description: "Exactly: I authorize billable <provider> resources in <region> for <ttl> minutes"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# One qualification per provider at a time; never cancel a run that may own resources.
+concurrency:
+  group: cloud-qualification-${{ inputs.provider }}
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    name: Check the authorization (no cloud access)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      label: ${{ steps.check.outputs.label }}
+      session_seconds: ${{ steps.check.outputs.session_seconds }}
+      job_timeout: ${{ steps.check.outputs.job_timeout }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        name: Check inputs, phrase and branch
+        env:
+          QUAL_PROVIDER: ${{ inputs.provider }}
+          QUAL_REGION: ${{ inputs.region }}
+          QUAL_TTL_MINUTES: ${{ inputs.ttl_minutes }}
+          QUAL_AUTHORIZATION: ${{ inputs.authorization }}
+          QUAL_MODE: ${{ inputs.mode }}
+          QUAL_TEARDOWN_LABEL: ${{ inputs.run_label }}
+          QUAL_SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "$DEFAULT_REF" ]; then
+            echo "::error::cloud qualification runs only from the default branch ($DEFAULT_REF), not $REF"
+            exit 1
+          fi
+          if [ "$QUAL_MODE" = teardown ]; then
+            if ! [[ "$QUAL_SOURCE_RUN_ID" =~ ^[0-9]{1,20}$ ]]; then
+              echo "::error::mode=teardown requires numeric source_run_id from the original qualify run so its prepare artifact can be verified"
+              exit 1
+            fi
+            expected_label="bq-$QUAL_SOURCE_RUN_ID"
+            expected_label="${expected_label:0:20}"
+            if [ "$QUAL_TEARDOWN_LABEL" != "$expected_label" ]; then
+              echo "::error::run_label ($QUAL_TEARDOWN_LABEL) does not match source_run_id ($QUAL_SOURCE_RUN_ID -> expected $expected_label)"
+              exit 1
+            fi
+            label="$QUAL_TEARDOWN_LABEL"
+          else
+            label="bq-$RUN_ID"
+            label="${label:0:20}"
+          fi
+          QUAL_RUN_LABEL="$label" tests/qualification/cloud/run.sh authorize
+          {
+            echo "label=$label"
+            # The first AWS session covers prepare (10), upload-prepare (5), provision (ttl), probe
+            # (20) and deploy/verify (20), plus margin (1 hour is sufficient for teardown-only runs);
+            # teardown gets a fresh one-hour session of its own. Job timeout sums every step (setup
+            # 45 + prepare 10 + upload-prepare 5 + provision ttl + probe 20 + deploy 20 + teardown
+            # creds 5 + teardown 45 + record 5 + upload 5 = ttl + 160) plus 15 minutes overhead.
+            if [ "$QUAL_MODE" = teardown ]; then
+              echo "session_seconds=3600"
+            else
+              echo "session_seconds=$(( (QUAL_TTL_MINUTES + 65) * 60 ))"
+            fi
+            echo "job_timeout=$(( QUAL_TTL_MINUTES + 175 ))"
+          } >>"$GITHUB_OUTPUT"
+
+  qualify:
+    name: ${{ inputs.mode }} ${{ inputs.provider }} ${{ inputs.region }}
+    needs: authorize
+    runs-on: ubuntu-26.04
+    # Protected environment: configure required reviewers and restrict it to the default branch
+    # (docs/qualification/README.md). Its variables name the OIDC identities and the state backend.
+    environment: cloud-qualification
+    timeout-minutes: ${{ fromJSON(needs.authorize.outputs.job_timeout) }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      QUAL_MODE: ${{ inputs.mode }}
+      QUAL_PROVIDER: ${{ inputs.provider }}
+      QUAL_REGION: ${{ inputs.region }}
+      QUAL_TTL_MINUTES: ${{ inputs.ttl_minutes }}
+      QUAL_AUTHORIZATION: ${{ inputs.authorization }}
+      QUAL_RUN_LABEL: ${{ needs.authorize.outputs.label }}
+      QUAL_BASTION: ${{ github.workspace }}/target/release/ferrum-bastion
+      CI: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch of 2026-03-27; upstream publishes no vX.Y.Z tags
+        timeout-minutes: 10
+      - name: Build ferrum-bastion at this commit
+        timeout-minutes: 20
+        run: make cli-build
+      - name: Install pinned tofu (sha256-verified)
+        timeout-minutes: 5
+        run: scripts/ci/install-tools.sh tofu
+
+      - name: AWS credentials (OIDC)
+        if: inputs.provider == 'aws'
+        timeout-minutes: 5
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.BASTION_QUAL_AWS_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.BASTION_QUAL_AWS_ACCOUNT_ID }}
+          aws-region: ${{ inputs.region }}
+          role-duration-seconds: ${{ needs.authorize.outputs.session_seconds }}
+          role-session-name: ${{ needs.authorize.outputs.label }}
+      - name: Google Cloud credentials (OIDC, workload identity federation)
+        if: inputs.provider == 'gcp'
+        timeout-minutes: 5
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.BASTION_QUAL_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.BASTION_QUAL_GCP_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.BASTION_QUAL_GCP_PROJECT_ID }}
+      - name: Azure credentials (OIDC through the azurerm provider and backend)
+        if: inputs.provider == 'azure'
+        timeout-minutes: 5
+        env:
+          CLIENT_ID: ${{ vars.BASTION_QUAL_AZURE_CLIENT_ID }}
+          TENANT_ID: ${{ vars.BASTION_QUAL_AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.BASTION_QUAL_AZURE_SUBSCRIPTION_ID }}
+        run: |
+          {
+            echo "ARM_USE_OIDC=true"
+            echo "ARM_CLIENT_ID=$CLIENT_ID"
+            echo "ARM_TENANT_ID=$TENANT_ID"
+            echo "ARM_SUBSCRIPTION_ID=$SUBSCRIPTION_ID"
+          } >>"$GITHUB_ENV"
+
+      - name: Prepare the stack
+        timeout-minutes: 10
+        env:
+          QUAL_STATE_BUCKET: ${{ inputs.provider == 'aws' && vars.BASTION_QUAL_AWS_STATE_BUCKET || vars.BASTION_QUAL_GCP_STATE_BUCKET }}
+          QUAL_STATE_REGION: ${{ vars.BASTION_QUAL_AWS_STATE_REGION }}
+          QUAL_STATE_RESOURCE_GROUP: ${{ vars.BASTION_QUAL_AZURE_STATE_RESOURCE_GROUP }}
+          QUAL_STATE_ACCOUNT: ${{ vars.BASTION_QUAL_AZURE_STATE_ACCOUNT }}
+          QUAL_STATE_CONTAINER: ${{ vars.BASTION_QUAL_AZURE_STATE_CONTAINER }}
+          QUAL_PROJECT_ID: ${{ vars.BASTION_QUAL_GCP_PROJECT_ID }}
+        run: tests/qualification/cloud/run.sh prepare
+      - name: Download original prepared backend locator (teardown recovery)
+        if: inputs.mode == 'teardown'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cloud-qualification-${{ needs.authorize.outputs.label }}-prepare
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/expected-prepare
+      - name: Upload prepared backend locator (before provision)
+        if: inputs.mode == 'qualify'
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-qualification-${{ needs.authorize.outputs.label }}-prepare
+          path: tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/prepare.json
+
+      - name: Provision infrastructure
+        if: inputs.mode == 'qualify'
+        timeout-minutes: ${{ fromJSON(inputs.ttl_minutes) }}
+        run: tests/qualification/cloud/run.sh provision
+      - name: Probe the gateway endpoint (wait for readiness)
+        if: inputs.mode == 'qualify'
+        timeout-minutes: 20
+        run: tests/qualification/cloud/run.sh probe
+      - name: Deploy and verify
+        if: inputs.mode == 'qualify'
+        timeout-minutes: 20
+        run: tests/qualification/cloud/run.sh deploy
+
+      # Fresh credentials for teardown, so a long deploy or probe cannot leave it with an expired
+      # session. GCP (workload identity federation) and Azure (ARM_USE_OIDC) mint new tokens from
+      # the job's OIDC token on demand and need no refresh step.
+      - name: AWS credentials for teardown (fresh OIDC session)
+        if: always() && inputs.provider == 'aws'
+        timeout-minutes: 5
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.BASTION_QUAL_AWS_ROLE_ARN }}
+          allowed-account-ids: ${{ vars.BASTION_QUAL_AWS_ACCOUNT_ID }}
+          aws-region: ${{ inputs.region }}
+          role-duration-seconds: 3600
+          role-session-name: ${{ needs.authorize.outputs.label }}-teardown
+      - name: Teardown (always)
+        if: always()
+        timeout-minutes: 45
+        run: |
+          if [ "$QUAL_MODE" = teardown ]; then
+            export QUAL_EXPECTED_PREPARE_JSON="tests/qualification/cloud/.work/$QUAL_RUN_LABEL/expected-prepare/prepare.json"
+          fi
+          tests/qualification/cloud/run.sh teardown
+      - name: Write the qualification record
+        if: always()
+        timeout-minutes: 5
+        run: tests/qualification/cloud/run.sh record
+      - name: Upload evidence (redacted CLI output, plan, record)
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloud-qualification-${{ needs.authorize.outputs.label }}
+          path: |
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/prepare.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/plan.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/provision.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/deploy.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/verify.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/destroy.json
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.md
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.txt
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/*.tsv
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/ferrum-stack.yaml
+            tests/qualification/cloud/.work/${{ needs.authorize.outputs.label }}/ferrum-stack.lock
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,182 @@
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ferrum-mesh-control-plane-{{ .Release.Name }}
+  labels:
+    app.kubernetes.io/name: ferrum-mesh-control-plane
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  {{- if .Values.controlPlane.rbac.gatewayApi }}
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses
+      - gateways
+      - httproutes
+      - grpcroutes
+      - tlsroutes
+      - tcproutes
+      - udproutes
+      - referencegrants
+      - backendtlspolicies
+      - backendlbpolicies
+      - listenersets
+    verbs: ["get", "list", "watch"]
+  # GEP-1619 session persistence. On the pinned v1.5.1 experimental channel
+  # `BackendLBPolicy` was replaced by `XBackendTrafficPolicy` in its own API
+  # group, so the grant above does not cover it. Without this rule the watcher
+  # this controller always starts is rejected 403 on every list and retries for
+  # the life of the process, which is watch pressure the reconciler pays for.
+  - apiGroups: ["gateway.networking.x-k8s.io"]
+    resources:
+      - xbackendtrafficpolicies
+    verbs: ["get", "list", "watch"]
+  # Ferrum-owned UDP response-amplification policy (issue #3836). Discovery
+  # skips when the CRD is absent; without this grant a present CRD 403-loops
+  # the watcher for the life of the process.
+  - apiGroups: ["gateway.ferrum.io"]
+    resources:
+      - udpresponseamplificationpolicies
+    verbs: ["get", "list", "watch"]
+  # GEP-1748: MCS ServiceImport backendRef targets (skipped when CRD absent).
+  - apiGroups: ["multicluster.x-k8s.io"]
+    resources:
+      - serviceimports
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources:
+      - namespaces
+      - services
+      - secrets
+      - configmaps
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources:
+      - endpointslices
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources:
+      - gatewayclasses/status
+      - gateways/status
+      - httproutes/status
+      - grpcroutes/status
+      - tlsroutes/status
+      - tcproutes/status
+      - udproutes/status
+      # BackendTLSPolicy status is a Gateway API PolicyStatus
+      # (`status.ancestors[]`). The writer reads live status first so
+      # third-party controllers' ancestors are preserved.
+      - backendtlspolicies/status
+      - backendlbpolicies/status
+      - listenersets/status
+    # The status writer reads live status before merge-patching so it can
+    # preserve non-Ferrum conditions. Newer kube-rs SSA paths may fall
+    # back to `update status` after a 409 conflict, and the Gateway API
+    # conformance docs reference both verbs. Granting both now keeps the
+    # chart stable if we move to server-side apply.
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["gateway.networking.x-k8s.io"]
+    resources:
+      - xbackendtrafficpolicies/status
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["gateway.ferrum.io"]
+    resources:
+      - udpresponseamplificationpolicies/status
+    verbs: ["get", "patch", "update"]
+  {{- end }}
+  {{- if .Values.controlPlane.rbac.istio }}
+  # VirtualService destination ports can be named, so Istio translation watches
+  # core Services even when Gateway API and native Pod discovery are disabled.
+  - apiGroups: [""]
+    resources:
+      - services
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.istio.io"]
+    resources:
+      - authorizationpolicies
+      - peerauthentications
+      - requestauthentications
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.istio.io"]
+    resources:
+      - virtualservices
+      - destinationrules
+      - serviceentries
+      - workloadentries
+      - sidecars
+      - proxyconfigs
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["telemetry.istio.io"]
+    resources:
+      - telemetries
+    verbs: ["get", "list", "watch"]
+  # T2-B: status sub-resource patching for the Istio CRDs where
+  # Ferrum surfaces translation outcome via `kubectl describe`. The
+  # CRDs ship `subresources.status: {}` in Istio's own manifests
+  # (including ProxyConfig / proxyconfigs.networking.istio.io), so a
+  # standard `istioctl install` already supports this. The writer reads
+  # live status before each merge patch so non-Ferrum conditions are
+  # preserved, hence `get` is required on the status subresources.
+  # `update` is granted alongside `patch` so newer kube-rs SSA paths that
+  # fall back to PUT after a 409 conflict keep working — mirrors the
+  # Gateway API block above.
+  - apiGroups: ["security.istio.io"]
+    resources:
+      - authorizationpolicies/status
+      - peerauthentications/status
+      - requestauthentications/status
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["networking.istio.io"]
+    resources:
+      - destinationrules/status
+      - virtualservices/status
+      - serviceentries/status
+      - workloadentries/status
+      - sidecars/status
+      - proxyconfigs/status
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["telemetry.istio.io"]
+    resources:
+      - telemetries/status
+    verbs: ["get", "patch", "update"]
+  {{- end }}
+  {{- if .Values.controlPlane.rbac.meshConfig }}
+  - apiGroups: [""]
+    resources:
+      - configmaps
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if .Values.controlPlane.rbac.podDiscovery }}
+  - apiGroups: [""]
+    resources:
+      - pods
+      - services
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources:
+      - endpointslices
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if .Values.controlPlane.rbac.nodeLocality }}
+  - apiGroups: [""]
+    resources:
+      - nodes
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ferrum-mesh-control-plane-{{ .Release.Name }}
+  labels:
+    app.kubernetes.io/name: ferrum-mesh-control-plane
+    app.kubernetes.io/instance: {{ .Release.Name }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ferrum-mesh-control-plane-{{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: ferrum-mesh-control-plane
+    namespace: {{ .Release.Namespace }}
+{{- end }}

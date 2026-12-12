@@ -1,0 +1,33 @@
+# {{ ansible_managed }}
+# Ferrum Nexus from a digest-pinned image. Exactly one instance may run against a database.
+# Values reach the container by name (--env NAME).
+{% set bin = ferrum_nexus_runtime_bin %}
+[Unit]
+Description=Ferrum Nexus (container)
+Documentation=https://github.com/ferrum-edge/ferrum-nexus
+Wants=network-online.target
+After=network-online.target{{ ' docker.service' if ferrum_nexus_container_runtime == 'docker' else '' }}
+{% if ferrum_nexus_container_runtime == 'docker' %}
+Requires=docker.service
+{% endif %}
+
+[Service]
+Type=simple
+EnvironmentFile={{ ferrum_nexus_config_dir }}/ferrum-nexus.env
+EnvironmentFile=-{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env
+ExecStartPre=-{{ bin }} rm -f {{ ferrum_nexus_container_name }}
+ExecStart={{ bin }} run --rm --name {{ ferrum_nexus_container_name }} --network host --pull missing \
+  --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges \
+  --user {{ ferrum_nexus_uid }}:{{ ferrum_nexus_gid_runtime }} \
+  --volume {{ ferrum_nexus_data_dir }}:/app/data \
+{% for name in ferrum_nexus_env_names %}
+  --env {{ name }} \
+{% endfor %}
+  {{ ferrum_nexus_image }}
+ExecStop={{ bin }} stop --time 25 {{ ferrum_nexus_container_name }}
+TimeoutStopSec=40
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

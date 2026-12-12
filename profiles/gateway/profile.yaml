@@ -4,13 +4,18 @@ kind: Profile
 metadata:
   id: gateway
   title: Gateway Only
-  status: supported
+  status: partial
 spec:
   summary: "A standalone Ferrum Edge gateway (file mode, or database mode with PostgreSQL) without supporting products."
   supportedTargets: [compose, kubernetes, vm]
   products: [edge]
   footprint: "2 gateway replicas (small: 250m CPU / 64Mi request each); database mode adds one PostgreSQL instance."
   costDrivers: "Gateway compute; load balancer; managed PostgreSQL in database mode."
+  evidence:
+    - "tests/e2e/compose/run.sh scenarios 1 and 6: the Compose bundle in file mode and with the HTTP/3 overlay (driven without the CLI)"
+    - "tests/e2e/kubernetes/run.sh: the gateway-http3 values profile on kind (helm, without the CLI)"
+    - "tests/integration/ansible: the ferrum_edge role converged into a systemd container"
+    - "not exercised end to end through the CLI with this profile id"
   limitations:
     - "File mode is read-only at the admin API; configuration changes ship as a new resources document (SIGHUP reload)."
     - "HTTP/3 needs UDP end to end; some L7 load balancers cannot carry it (see docs/providers)."

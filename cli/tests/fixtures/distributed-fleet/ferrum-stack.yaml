@@ -1,0 +1,54 @@
+# Distributed Edge: a control plane and its data planes in each regional cluster, all regions
+# sharing one referenced PostgreSQL database (the configuration source of truth). Data planes
+# pull configuration from their region's control plane over gRPC TLS (private CA generated per
+# cluster) and keep serving with the last configuration when it is unreachable (until
+# configStaleAction applies). Regions roll out one wave at a time.
+#
+#   ferrum-bastion lock
+#   ferrum-bastion plan --env production
+#   ferrum-bastion deploy --env production --confirm production
+#
+# CP and every DP must run the identical Edge build; upgrades go wave by wave.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: global-edge
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: distributed          # edge cp-dp, CP x2 (medium), DP x3, gRPC TLS generated
+  products:
+    edge:
+      admin:
+        tls: {mode: generated}
+      dataPlane: {replicas: 3, configStaleAction: fail_closed}
+      backendAllowIps: public
+  databases:
+    edge:
+      engine: postgres
+      ownership: referenced
+      url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-db-url}}
+  secrets:
+    # Synced by external-secrets into ferrum-edge-credentials in every cluster.
+    edgeAdminJwt: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-admin-jwt}}
+    edgeCpDpJwt: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-cp-dp-jwt}}
+    edgeMetricsBearer: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-metrics-bearer}}
+  observability:
+    prometheus: {enabled: true}
+  environments:
+    - name: production
+      protected: true
+      rollout: {waves: [[eu-west], [us-east, ap-south]], haltOnFailure: true, maxParallel: 2}
+      targets:
+        - name: eu-west
+          type: kubernetes
+          role: all
+          kubernetes: {context: prod-eu-west-1, namespace: ferrum-edge, serviceType: LoadBalancer}
+        - name: us-east
+          type: kubernetes
+          role: all
+          kubernetes: {context: prod-us-east-1, namespace: ferrum-edge, serviceType: LoadBalancer}
+        - name: ap-south
+          type: kubernetes
+          role: all
+          kubernetes: {context: prod-ap-south-1, namespace: ferrum-edge, serviceType: LoadBalancer}

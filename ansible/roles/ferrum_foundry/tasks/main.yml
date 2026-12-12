@@ -1,0 +1,148 @@
+- name: Validate Ferrum Foundry inputs
+  ansible.builtin.assert:
+    that:
+      - ferrum_foundry_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
+      - ferrum_foundry_auth_mode == 'trusted-proxy' or ferrum_foundry_allow_insecure_static_auth
+      - ferrum_foundry_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - >-
+        ferrum_foundry_env.keys()
+        | select('match', '^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$')
+        | list | length == 0
+      - ferrum_foundry_env.keys() | intersect(ferrum_foundry_reserved_env + (ferrum_foundry_secret_env_names.keys() | list)) | length == 0
+    fail_msg: >-
+      ferrum_foundry_image must be repo@sha256:<64 hex>; static auth is evaluation-only and needs
+      ferrum_foundry_allow_insecure_static_auth=true; ferrum_foundry_env may not set role-owned,
+      secret, or container-runtime context names (DOCKER_*, CONTAINER_*, CONTAINERS_*, PODMAN_*, HOME, PATH, XDG_*, TMPDIR).
+    quiet: true
+
+- name: Find required secrets missing from the controller environment
+  ansible.builtin.set_fact:
+    ferrum_foundry_missing_secrets: >-
+      {%- set missing = [] -%}
+      {%- for key in ferrum_foundry_secret_keys -%}
+      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_foundry_secret_env_names[key], default='') | length == 0 -%}
+      {%- set _ = missing.append('BASTION_SECRET_' ~ ferrum_foundry_secret_env_names[key] ~ ' (' ~ key ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ missing }}
+  no_log: true
+
+- name: Require Foundry's secrets
+  ansible.builtin.assert:
+    that: ferrum_foundry_missing_secrets | length == 0
+    fail_msg: "Ferrum Foundry needs {{ ferrum_foundry_missing_secrets | join(', ') }} in the controller environment."
+    quiet: true
+
+- name: Check the container runtime
+  ansible.builtin.stat:
+    path: "{{ ferrum_foundry_runtime_bin }}"
+  register: ferrum_foundry_runtime_stat
+
+- name: Require the container runtime (role ferrum_container_runtime)
+  ansible.builtin.assert:
+    that: ferrum_foundry_runtime_stat.stat.executable | default(false)
+    fail_msg: "{{ ferrum_foundry_runtime_bin }} not found; apply ferrum_container_runtime first."
+    quiet: true
+
+- name: Refuse deploying unrecorded Foundry when unmanaged Foundry artifacts or containers exist
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: check_unmanaged_product.yml
+  vars:
+    ferrum_host_check_product: foundry
+    ferrum_host_check_unit: ferrum-foundry.service
+    ferrum_host_check_files:
+      - /etc/systemd/system/ferrum-foundry.service
+      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
+      - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+    ferrum_host_check_container_backed: true
+    ferrum_host_check_runtime_bin: "{{ ferrum_foundry_runtime_bin }}"
+    ferrum_host_check_container_name: "{{ ferrum_foundry_container_name }}"
+
+- name: Create the ferrum group
+  ansible.builtin.group:
+    name: "{{ ferrum_foundry_group }}"
+    gid: "{{ ferrum_foundry_gid }}"
+    system: true
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ ferrum_foundry_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Look up the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_foundry_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_foundry_image }}"]
+  register: ferrum_foundry_image_inspect
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Pull the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_foundry_runtime_bin }}", pull, "{{ ferrum_foundry_image }}"]
+  when: ferrum_foundry_image_inspect.rc != 0
+  changed_when: true
+  notify: Restart ferrum-foundry
+
+- name: Record ferrum_foundry ownership in bastion.json before writing Foundry files
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_product_group.yml
+  vars:
+    ferrum_host_record_group: ferrum_foundry
+    ferrum_host_record_container:
+      product: foundry
+      runtime: "{{ ferrum_foundry_runtime_bin }}"
+      name: "{{ ferrum_foundry_container_name }}"
+
+- name: Write non-secret settings
+  ansible.builtin.template:
+    src: ferrum-foundry.env.j2
+    dest: "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
+    owner: root
+    group: "{{ ferrum_foundry_group }}"
+    mode: "0640"
+  notify: Restart ferrum-foundry
+
+- name: Write secret settings
+  ansible.builtin.template:
+    src: ferrum-foundry.secrets.env.j2
+    dest: "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+    owner: root
+    group: "{{ ferrum_foundry_group }}"
+    mode: "0640"
+  no_log: true
+  notify: Restart ferrum-foundry
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: ferrum-foundry.service.j2
+    dest: /etc/systemd/system/ferrum-foundry.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart ferrum-foundry
+
+- name: Apply pending restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start ferrum-foundry
+  ansible.builtin.systemd_service:
+    name: ferrum-foundry.service
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait until Foundry reports ready
+  ansible.builtin.uri:
+    url: "http://{{ ferrum_foundry_probe_host }}:{{ ferrum_foundry_port }}/api/health/ready"
+    status_code: 200
+  register: ferrum_foundry_health
+  until: ferrum_foundry_health.status == 200
+  retries: "{{ ferrum_foundry_health_retries }}"
+  delay: "{{ ferrum_foundry_health_delay }}"
+  when: not ansible_check_mode

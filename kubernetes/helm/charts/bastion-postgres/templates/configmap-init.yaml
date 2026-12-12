@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "bastion-postgres.fullname" . }}-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "bastion-postgres.labels" (dict "root" .) | nindent 4 }}
+data:
+  # Executed by the image entrypoint on first start (empty PGDATA) and by the startupProbe to
+  # reconcile newly added databases on existing volumes. Creates each database in
+  # BASTION_DATABASES (names validated by values.schema.json) if it does not exist.
+  10-bastion-databases.sh: |
+    #!/bin/sh
+    set -eu
+    for db in ${BASTION_DATABASES}; do
+      psql -v ON_ERROR_STOP=1 --username "${POSTGRES_USER}" --dbname postgres --set=db="${db}" <<'SQL'
+    SELECT format('CREATE DATABASE %I', :'db')
+    WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db')\gexec
+    SQL
+      echo "bastion-postgres: database ${db} ready"
+    done

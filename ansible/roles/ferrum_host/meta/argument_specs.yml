@@ -1,0 +1,102 @@
+argument_specs:
+  main:
+    short_description: Prepare a Linux host for Ferrum products
+    options:
+      bastion_stack:
+        type: str
+        required: true
+        description: Stack name (metadata.name); recorded in /etc/ferrum/bastion.json.
+      bastion_environment:
+        type: str
+        required: true
+        description: Environment name; recorded in /etc/ferrum/bastion.json.
+      ferrum_host_lock_digest:
+        type: str
+        description: sha256 of ferrum-stack.lock (from bastion_lock_digest); empty when deployed by hand.
+      ferrum_host_config_dir:
+        type: path
+      ferrum_host_adopt:
+        type: bool
+        description: >-
+          Take over a host whose /etc/ferrum/bastion.json records another stack, environment or a
+          non-managed ownership, or a host without a record that already holds a Ferrum installation
+          (from -e bastion_adopt_host=true; default false: such hosts are refused).
+      ferrum_host_edge_data_dir:
+        type: path
+        description: Canonicalized Edge state directory (defaults to ferrum_edge_state_dir or /var/lib/ferrum).
+      ferrum_host_nexus_data_dir:
+        type: path
+        description: Canonicalized Nexus data directory (defaults to ferrum_nexus_data_dir or /var/lib/ferrum-nexus).
+      ferrum_host_data_dirs:
+        type: list
+        elements: path
+        description: >-
+          Product data directories. On a host without a record, entries here are an existing
+          installation unless this stack's removal kept them (ferrum_host_kept_marker); remove.yml
+          writes that marker into the ones it keeps.
+      ferrum_host_edge_unit_path:
+        type: path
+        description: Path to the installed ferrum-edge.service unit used for legacy data-directory provenance.
+      ferrum_host_nexus_unit_path:
+        type: path
+        description: Path to the installed ferrum-nexus.service unit used for legacy data-directory provenance.
+      ferrum_host_product_config_dirs:
+        type: list
+        elements: path
+        description: >-
+          The product roles' configuration directories (ferrum_edge_config_dir,
+          ferrum_foundry_config_dir, ferrum_nexus_config_dir); part of ferrum_host_install_dirs.
+      ferrum_host_install_dirs:
+        type: list
+        elements: path
+        description: Directories whose entries count as an existing installation on a host without a record.
+      ferrum_host_install_files:
+        type: list
+        elements: path
+        description: >-
+          Files and directories outside ferrum_host_install_dirs that the product roles install,
+          replace or remove (binary, unit files, download cache); any of them that exists counts as
+          an existing installation on a host without a record.
+      ferrum_host_unit_names:
+        type: list
+        elements: str
+        description: >-
+          systemd units that count as an existing installation on a host without a record when they
+          run or are installed in any state (enabled, disabled, static, masked).
+      ferrum_host_service_facts:
+        type: dict
+        description: >-
+          Unit states to judge instead of the host's service facts (the controller-only integration
+          test sets it); default ansible_facts.services.
+      ferrum_host_container_names:
+        type: list
+        elements: str
+        description: Container names that count as an existing installation on a host without a record.
+      ferrum_host_kept_marker:
+        type: str
+        description: File name of the kept-data marker inside a data directory.
+      ferrum_host_dir_id_file:
+        type: str
+        description: File name of the per-directory random identity token inside a bound data directory.
+      ferrum_host_packages_debian:
+        type: list
+        elements: str
+      ferrum_host_packages_redhat:
+        type: list
+        elements: str
+      ferrum_host_sysctls:
+        type: dict
+      ferrum_host_apply_sysctls:
+        type: bool
+      ferrum_host_nofile_limit:
+        type: int
+      ferrum_host_limits_user:
+        type: str
+      ferrum_host_time_sync:
+        type: bool
+      ferrum_host_hardening_enabled:
+        type: bool
+      ferrum_host_hardening_sysctls:
+        type: dict
+      ferrum_host_disable_core_dumps:
+        type: bool

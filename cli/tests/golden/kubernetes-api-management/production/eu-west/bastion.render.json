@@ -1,0 +1,28 @@
+{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "environment": "production",
+  "generated": [
+    "README.md",
+    "deploy.sh",
+    "manifests/external-secrets.yaml",
+    "uninstall.sh",
+    "values/ferrum-edge.yaml",
+    "values/ferrum-foundry.yaml",
+    "values/ferrum-nexus.yaml"
+  ],
+  "generator": {
+    "name": "ferrum-bastion",
+    "version": "0.1.0"
+  },
+  "identity": {
+    "context": "prod-eu-west",
+    "namespace": "ferrum"
+  },
+  "kind": "RenderManifest",
+  "lockDigest": "<LOCK_DIGEST>",
+  "profile": "api-management",
+  "stack": "shop",
+  "suite": "2026.12.0",
+  "target": "eu-west",
+  "targetType": "kubernetes"
+}

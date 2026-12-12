@@ -1,0 +1,6 @@
+# Same toolchain Ferrum Alloy v1.0.0 pins and tests with (ferrum-alloy@v1.0.0
+# rust-toolchain.toml, docs/compatibility.json). The MSRV is 1.94 (Cargo.toml rust-version).
+[toolchain]
+channel = "1.98.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,278 @@
+- name: Validate Ferrum Nexus inputs
+  ansible.builtin.assert:
+    that:
+      - ferrum_nexus_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
+      - ferrum_nexus_public_url is match('^https?://[^/?#@]+/?$')
+      - (groups['ferrum_nexus'] | default([inventory_hostname])) | length == 1
+      - ferrum_nexus_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
+      - >-
+        ferrum_nexus_env.keys()
+        | select('match', '^((DOCKER|CONTAINER|CONTAINERS|PODMAN)_.*|HOME|PATH|XDG_RUNTIME_DIR|XDG_CONFIG_HOME|XDG_DATA_HOME|TMPDIR)$')
+        | list | length == 0
+      - ferrum_nexus_env.keys() | intersect(ferrum_nexus_reserved_env + (ferrum_nexus_secret_env_names.keys() | list)) | length == 0
+    fail_msg: >-
+      ferrum_nexus_image must be repo@sha256:<64 hex> (scripts/build-nexus-image.sh), ferrum_nexus_public_url an
+      origin, exactly one host may be in ferrum_nexus (one active writer), and ferrum_nexus_env may not set
+      role-owned, secret, or container-runtime context names (DOCKER_*, CONTAINER_*, CONTAINERS_*, PODMAN_*, HOME, PATH, XDG_*, TMPDIR).
+    quiet: true
+
+- name: Find required secrets missing from the controller environment
+  ansible.builtin.set_fact:
+    ferrum_nexus_missing_secrets: >-
+      {%- set missing = [] -%}
+      {%- for key in ferrum_nexus_required_secrets -%}
+      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_nexus_secret_env_names[key], default='') | length == 0 -%}
+      {%- set _ = missing.append('BASTION_SECRET_' ~ ferrum_nexus_secret_env_names[key] ~ ' (' ~ key ~ ')') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ missing }}
+  no_log: true
+
+- name: Require Nexus's secrets
+  ansible.builtin.assert:
+    that: ferrum_nexus_missing_secrets | length == 0
+    fail_msg: "Ferrum Nexus needs {{ ferrum_nexus_missing_secrets | join(', ') }} in the controller environment."
+    quiet: true
+
+- name: Measure NEXUS_SECRET_KEY length
+  ansible.builtin.set_fact:
+    ferrum_nexus_secret_key_length: >-
+      {{ lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_nexus_secret_env_names['NEXUS_SECRET_KEY'], default='') | length | int }}
+  no_log: true
+
+- name: Require NEXUS_SECRET_KEY to be at least 32 characters
+  ansible.builtin.assert:
+    that: (ferrum_nexus_secret_key_length | int) >= 32
+    fail_msg: >-
+      BASTION_SECRET_{{ ferrum_nexus_secret_env_names['NEXUS_SECRET_KEY'] }} (NEXUS_SECRET_KEY)
+      must be at least 32 characters long (got {{ ferrum_nexus_secret_key_length }}).
+    quiet: true
+
+- name: Check the container runtime
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_runtime_bin }}"
+  register: ferrum_nexus_runtime_stat
+
+- name: Require the container runtime (role ferrum_container_runtime)
+  ansible.builtin.assert:
+    that: ferrum_nexus_runtime_stat.stat.executable | default(false)
+    fail_msg: "{{ ferrum_nexus_runtime_bin }} not found; apply ferrum_container_runtime first."
+    quiet: true
+
+- name: Refuse deploying unrecorded Nexus when unmanaged Nexus artifacts or containers exist
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: check_unmanaged_product.yml
+  vars:
+    ferrum_host_check_product: nexus
+    ferrum_host_check_unit: ferrum-nexus.service
+    ferrum_host_check_files:
+      - /etc/systemd/system/ferrum-nexus.service
+      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+      - "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    ferrum_host_check_container_backed: true
+    ferrum_host_check_runtime_bin: "{{ ferrum_nexus_runtime_bin }}"
+    ferrum_host_check_container_name: "{{ ferrum_nexus_container_name }}"
+
+- name: Create the ferrum group
+  ansible.builtin.group:
+    name: "{{ ferrum_nexus_group }}"
+    gid: "{{ ferrum_nexus_gid }}"
+    system: true
+
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ ferrum_nexus_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the data directory
+  ansible.builtin.file:
+    path: "{{ ferrum_nexus_data_dir }}"
+    state: directory
+    owner: "{{ ferrum_nexus_uid }}"
+    group: "{{ ferrum_nexus_gid_runtime }}"
+    mode: "0750"
+
+- name: Record resolved Nexus data directory identity in bastion.json
+  ansible.builtin.include_role:
+    name: ferrum_host
+    tasks_from: record_data_dir_binding.yml
+  vars:
+    ferrum_host_binding_product: nexus
+    ferrum_host_binding_configured_dir: "{{ ferrum_nexus_data_dir }}"
+    ferrum_host_binding_groups: [ferrum_nexus]
+    ferrum_host_binding_container:
+      runtime: "{{ ferrum_nexus_runtime_bin }}"
+      name: "{{ ferrum_nexus_container_name }}"
+
+- name: Look up the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_nexus_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_nexus_image }}"]
+  register: ferrum_nexus_image_inspect
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Pull the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_nexus_runtime_bin }}", pull, "{{ ferrum_nexus_image }}"]
+  when: ferrum_nexus_image_inspect.rc != 0
+  changed_when: true
+  notify: Restart ferrum-nexus
+
+- name: Write non-secret settings
+  ansible.builtin.template:
+    src: ferrum-nexus.env.j2
+    dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+    owner: root
+    group: "{{ ferrum_nexus_group }}"
+    mode: "0640"
+  notify: Restart ferrum-nexus
+
+- name: Compute SHA-256 fingerprint of incoming NEXUS_SECRET_KEY
+  ansible.builtin.set_fact:
+    ferrum_nexus_incoming_key_sha256: >-
+      {{ lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_nexus_secret_env_names['NEXUS_SECRET_KEY'], default='') | hash('sha256') }}
+  no_log: true
+
+- name: Stat existing Nexus secret settings file
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+  register: ferrum_nexus_existing_secrets_stat
+
+- name: Stat retained Nexus key fingerprint marker
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_data_dir }}/.bastion-nexus-key.sha256"
+  register: ferrum_nexus_key_marker_stat
+
+- name: Stat Nexus data directory
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_data_dir }}"
+  register: ferrum_nexus_data_dir_stat
+
+- name: Check for existing Nexus data files in data directory
+  ansible.builtin.find:
+    paths: "{{ ferrum_nexus_data_dir }}"
+    file_type: any
+    hidden: false
+    recurse: false
+  register: ferrum_nexus_existing_data_files
+  when: ferrum_nexus_data_dir_stat.stat.exists
+
+- name: Read existing Nexus secret settings file to verify NEXUS_SECRET_KEY
+  ansible.builtin.slurp:
+    src: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+  register: ferrum_nexus_existing_secrets_raw
+  when: ferrum_nexus_existing_secrets_stat.stat.exists
+  no_log: true
+
+- name: Extract SHA-256 fingerprint of installed NEXUS_SECRET_KEY
+  ansible.builtin.set_fact:
+    ferrum_nexus_installed_key_sha256: >-
+      {%- set lines = (ferrum_nexus_existing_secrets_raw.content | b64decode).splitlines()
+        | select('match', '^NEXUS_SECRET_KEY=') | list -%}
+      {%- if lines | length > 0 -%}
+      {%- set raw = lines[0].split('=', 1)[1] | trim -%}
+      {%- if raw.startswith('"') and raw.endswith('"') -%}
+      {{ (raw | from_json) | hash('sha256') }}
+      {%- elif raw.startswith("'") and raw.endswith("'") -%}
+      {{ raw[1:-1] | hash('sha256') }}
+      {%- else -%}
+      {{ raw | hash('sha256') }}
+      {%- endif -%}
+      {%- else -%}
+      {{- '' -}}
+      {%- endif -%}
+  when: ferrum_nexus_existing_secrets_stat.stat.exists
+  no_log: true
+
+- name: Refuse replacing installed NEXUS_SECRET_KEY with a different value
+  ansible.builtin.assert:
+    that:
+      - ferrum_nexus_installed_key_sha256 | default('') | length > 0
+      - ferrum_nexus_installed_key_sha256 == ferrum_nexus_incoming_key_sha256
+    fail_msg: >-
+      Refusing to overwrite {{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env: incoming
+      NEXUS_SECRET_KEY does not match the installed master encryption key. Supply the original
+      NEXUS_SECRET_KEY value; replacing it makes existing Nexus encrypted settings unreadable.
+    quiet: true
+  when: ferrum_nexus_existing_secrets_stat.stat.exists
+
+- name: Read retained Nexus key fingerprint marker
+  ansible.builtin.slurp:
+    src: "{{ ferrum_nexus_data_dir }}/.bastion-nexus-key.sha256"
+  register: ferrum_nexus_key_marker_raw
+  when: ferrum_nexus_key_marker_stat.stat.exists
+
+- name: Refuse deploying NEXUS_SECRET_KEY that disagrees with retained data fingerprint
+  ansible.builtin.assert:
+    that:
+      - (ferrum_nexus_key_marker_raw.content | b64decode | trim) == ferrum_nexus_incoming_key_sha256
+    fail_msg: >-
+      Refusing to write {{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env: incoming
+      NEXUS_SECRET_KEY does not match the retained key fingerprint in
+      {{ ferrum_nexus_data_dir }}/.bastion-nexus-key.sha256. Supply the original NEXUS_SECRET_KEY
+      value to preserve existing Nexus data.
+    quiet: true
+  when: ferrum_nexus_key_marker_stat.stat.exists
+
+- name: Refuse deploying unverified NEXUS_SECRET_KEY against existing Nexus data directory
+  ansible.builtin.fail:
+    msg: >-
+      Refusing to write {{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env:
+      {{ ferrum_nexus_data_dir }} already holds Nexus data files without an installed secret file or
+      retained key fingerprint marker. Restore the original ferrum-nexus.secrets.env first.
+  when:
+    - not ferrum_nexus_existing_secrets_stat.stat.exists
+    - not ferrum_nexus_key_marker_stat.stat.exists
+    - (ferrum_nexus_existing_data_files.matched | default(0)) > 0
+
+- name: Persist non-secret NEXUS_SECRET_KEY SHA-256 fingerprint marker
+  ansible.builtin.copy:
+    content: "{{ ferrum_nexus_incoming_key_sha256 }}\n"
+    dest: "{{ ferrum_nexus_data_dir }}/.bastion-nexus-key.sha256"
+    owner: root
+    group: "{{ ferrum_nexus_group }}"
+    mode: "0640"
+
+- name: Write secret settings
+  ansible.builtin.template:
+    src: ferrum-nexus.secrets.env.j2
+    dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
+    owner: root
+    group: "{{ ferrum_nexus_group }}"
+    mode: "0640"
+  no_log: true
+  notify: Restart ferrum-nexus
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: ferrum-nexus.service.j2
+    dest: /etc/systemd/system/ferrum-nexus.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart ferrum-nexus
+
+- name: Apply pending restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start ferrum-nexus
+  ansible.builtin.systemd_service:
+    name: ferrum-nexus.service
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait until Nexus reports healthy
+  ansible.builtin.uri:
+    url: "http://{{ ferrum_nexus_probe_host }}:{{ ferrum_nexus_port }}/api/health"
+    status_code: 200
+  register: ferrum_nexus_health
+  until: ferrum_nexus_health.status == 200
+  retries: "{{ ferrum_nexus_health_retries }}"
+  delay: "{{ ferrum_nexus_health_delay }}"
+  when: not ansible_check_mode

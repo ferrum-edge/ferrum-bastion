@@ -1,0 +1,90 @@
+argument_specs:
+  main:
+    short_description: Ferrum Edge on a Linux host (systemd)
+    description:
+      - Binary method downloads the release asset for the host architecture, verifies its sha256 before installing it and runs
+        it with the canonical unit (vm/systemd/ferrum-edge.service).
+      - Container method runs the digest-pinned image from a systemd unit with the same env files and reload semantics.
+      - Secrets come only from BASTION_SECRET_<NAME> in the controller environment or native _VAULT/_AWS/_AZURE/_GCP references.
+    options:
+      ferrum_edge_version:
+        type: str
+        default: "1.0.1"
+        description: Ferrum Edge release (render contract section 4).
+      ferrum_edge_install_method:
+        type: str
+        choices: [binary, container]
+        default: binary
+      ferrum_edge_binary_url:
+        type: str
+        default: ""
+        description: Release asset URL, or a base URL ending in "/" to which ferrum-edge-linux-<arch> is appended.
+      ferrum_edge_binary_sha256:
+        type: dict
+        description: Expected sha256 per architecture (keys x86_64, aarch64).
+        options:
+          x86_64:
+            type: str
+          aarch64:
+            type: str
+      ferrum_edge_image:
+        type: str
+        description: Digest-pinned image (repo@sha256:...) for the container method.
+      ferrum_edge_mode:
+        type: str
+        choices: [file, database, cp, dp]
+        default: file
+      ferrum_edge_namespace:
+        type: str
+        default: ferrum
+      ferrum_edge_env:
+        type: dict
+        default: {}
+        description: Non-secret Edge settings (ferrum-edge docs/configuration.md). Role-owned and secret names are refused.
+      ferrum_edge_config_src:
+        type: str
+        default: ""
+        description: File mode resources document on the controller. Empty installs an empty, valid document.
+      ferrum_edge_cp_grpc_urls:
+        type: str
+        default: ""
+        description: Comma-separated control-plane gRPC URLs (required on dp hosts).
+      ferrum_edge_user:
+        type: str
+      ferrum_edge_group:
+        type: str
+      ferrum_edge_uid:
+        type: int
+      ferrum_edge_gid:
+        type: int
+      ferrum_edge_config_dir:
+        type: path
+      ferrum_edge_state_dir:
+        type: path
+      ferrum_edge_download_dir:
+        type: path
+      ferrum_edge_binary_path:
+        type: path
+      ferrum_edge_resources_path:
+        type: path
+      ferrum_edge_download_timeout:
+        type: int
+      ferrum_edge_secret_env_names:
+        type: dict
+        description: Edge variable -> BASTION_SECRET_ suffix read from the controller environment.
+      ferrum_edge_secret_refs:
+        type: dict
+        description: "Edge variable -> {vault|aws|azure|gcp: reference}; writes <NAME>_<PROVIDER> instead of a value."
+      ferrum_edge_health_url:
+        type: str
+      ferrum_edge_health_validate_certs:
+        type: bool
+      ferrum_edge_health_retries:
+        type: int
+      ferrum_edge_health_delay:
+        type: int
+      ferrum_edge_container_runtime:
+        type: str
+        choices: [docker, podman]
+      ferrum_edge_container_name:
+        type: str

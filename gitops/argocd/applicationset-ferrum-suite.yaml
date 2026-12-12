@@ -1,0 +1,190 @@
+# Argo CD ApplicationSet: one Application per Bastion-rendered release and environment, plus one
+# for the plain manifests (Namespace, NetworkPolicies, ExternalSecrets).
+#
+# Paths are rendered/<stack>/<environment>/<target>/ with stack `acme` and a Kubernetes target named
+# `kubernetes` (see application-ferrum-edge.yaml); replace both with your own names.
+#
+# Ownership boundary: identical to application-ferrum-edge.yaml. Argo CD syncs the rendered
+# application releases; GitForgeOps owns gateway resources; never let Argo CD and another deployer
+# (deploy.sh, ferrum-bastion deploy, Flux, plain helm) manage the same release.
+#
+# Ordering: Argo CD does not order separate Applications by default. Foundry and Nexus stay
+# NotReady (readiness checks the Edge admin API) until Edge is up and then converge on their own.
+#
+# Destinations: every environment has its own destination, copied from that environment's
+# Kubernetes target in the stack (`kubernetes.context` -> the cluster as registered in Argo CD,
+# `kubernetes.namespace` -> namespace). The releases have fixed names (render contract), so two
+# environments that share a cluster AND a namespace would manage the same Deployments and Secrets:
+# staging's automated sync would then overwrite production. tests/e2e/kubernetes/static.sh refuses
+# such a pair and checks that the AppProject admits each destination. The example stack
+# (examples/kubernetes-api-management) uses separate clusters with namespace `ferrum` in both.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: ferrum-suite
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  # Keep live workloads intact if an environment entry is removed or the ApplicationSet is deleted
+  # (for example during a GitOps handoff). To tear down Argo-managed workloads deliberately, detach
+  # or delete the ApplicationSet first, then remove the Argo-managed Kubernetes resources explicitly
+  # (handling persistent PVCs and Secrets separately); `ferrum-bastion destroy` applies only to
+  # deployments installed and tracked directly by the Bastion CLI (Argo CD renders Helm via
+  # `helm template` and creates no Helm release records).
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - matrix:
+        generators:
+          - list:
+              elements:
+                # Set `autoSync: true` explicitly only for non-protected environments; protected
+                # environments (prod, production, etc.) and newly added entries default to manual sync.
+                # Set `nexusSecretKeySecret` to a separately provisioned `immutable: true` Secret
+                # holding ONLY `secret-key` (never managed by ExternalSecrets) so hourly ESO refreshes
+                # of `ferrum-nexus-credentials` rotate JWT/bootstrap/SMTP credentials without ever
+                # changing Nexus's encryption master key. Replace the placeholder before first sync.
+                - environment: staging
+                  autoSync: true
+                  revision: main
+                  server: "https://staging.k8s.example.com"
+                  namespace: ferrum
+                  nexusSecretKeySecret: ferrum-nexus-key-replace-me
+                - environment: prod
+                  autoSync: false
+                  revision: main
+                  server: "https://prod.k8s.example.com"
+                  namespace: ferrum
+                  nexusSecretKeySecret: ferrum-nexus-key-replace-me
+          - list:
+              elements:
+                - {release: ferrum-edge, chart: helm/vendor/ferrum-gateway}
+                - {release: ferrum-foundry, chart: helm/charts/ferrum-foundry}
+                - {release: ferrum-nexus, chart: helm/charts/ferrum-nexus}
+  template:
+    metadata:
+      name: '{{.release}}-{{.environment}}'
+      labels:
+        bastion.ferrumedge.com/stack: acme
+        bastion.ferrumedge.com/environment: '{{.environment}}'
+    spec:
+      project: ferrum
+      source:
+        repoURL: https://git.example.com/platform/ferrum-deploy.git
+        targetRevision: '{{.revision}}'
+        path: 'rendered/acme/{{.environment}}/kubernetes/{{.chart}}'
+        helm:
+          releaseName: '{{.release}}'
+          valueFiles:
+            - '../../../values/{{.release}}.yaml'
+      destination:
+        server: '{{.server}}'
+        namespace: '{{.namespace}}'
+      syncPolicy:
+        syncOptions:
+          - CreateNamespace=false
+          - ServerSideApply=true
+  # Pin `ferrum-nexus` `NEXUS_SECRET_KEY` to the separately provisioned immutable Secret above
+  # (never falling back to ESO-refreshed `ferrum-nexus-credentials`), and enable automated sync
+  # only when a destination explicitly sets `autoSync: true`. Production (whether named `prod`,
+  # `production`, or anything else) and any newly added destination stay manual by default so a
+  # merge never rolls out to a protected environment without an operator choosing when.
+  # Note: the `ferrum-nexus` chart annotates its SQLite PVC with
+  # `argocd.argoproj.io/sync-options: Prune=false` alongside `helm.sh/resource-policy: keep`;
+  # existing Argo CD-managed SQLite claims must sync that annotation before switching Nexus to an
+  # external/managed database so automated pruning cannot delete the SQLite PVC.
+  templatePatch: |
+    {{- if or (eq .release "ferrum-nexus") (and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true")) }}
+    spec:
+      {{- if eq .release "ferrum-nexus" }}
+      source:
+        helm:
+          parameters:
+            - name: secretKeySecret
+              value: '{{.nexusSecretKeySecret}}'
+      {{- end }}
+      {{- if and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true") }}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+      {{- end }}
+    {{- end }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: ferrum-manifests
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  # Never cascade-delete a live Namespace (and its PVCs, Secrets, and customer workloads) when an
+  # environment entry is removed or this ApplicationSet is deleted.
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - list:
+        elements:
+          # Same destinations as ferrum-suite above (automated sync requires explicit `autoSync: true`).
+          - {environment: staging, autoSync: true, server: "https://staging.k8s.example.com", namespace: ferrum}
+          - {environment: prod, autoSync: false, server: "https://prod.k8s.example.com", namespace: ferrum}
+  template:
+    metadata:
+      name: 'ferrum-manifests-{{.environment}}'
+    spec:
+      project: ferrum
+      source:
+        repoURL: https://git.example.com/platform/ferrum-deploy.git
+        targetRevision: main
+        path: 'rendered/acme/{{.environment}}/kubernetes/manifests'
+        directory:
+          recurse: true
+      destination:
+        server: '{{.server}}'
+        namespace: '{{.namespace}}'
+  # As above: automated sync only when a destination explicitly sets `autoSync: true`. Never prune
+  # the Namespace or retained Secrets automatically.
+  templatePatch: |
+    {{- if and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true") }}
+    spec:
+      syncPolicy:
+        automated:
+          prune: false
+          selfHeal: true
+    {{- end }}
+---
+# Managed PostgreSQL for staging (matching examples/kubernetes-api-management where staging uses
+# managed PostgreSQL and production uses referenced external PostgreSQL). Omit this Application
+# when staging uses referenced databases, or add a matching Application per environment that
+# renders `helm/charts/bastion-postgres` and `values/ferrum-postgres.yaml`. Never prune automatically
+# so the database StatefulSet and PVC cannot be deleted by accident.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ferrum-postgres-staging
+  namespace: argocd
+  labels:
+    bastion.ferrumedge.com/stack: acme
+    bastion.ferrumedge.com/environment: staging
+spec:
+  project: ferrum
+  source:
+    repoURL: https://git.example.com/platform/ferrum-deploy.git
+    targetRevision: main
+    path: rendered/acme/staging/kubernetes/helm/charts/bastion-postgres
+    helm:
+      releaseName: ferrum-postgres
+      valueFiles:
+        - '../../../values/ferrum-postgres.yaml'
+  destination:
+    server: "https://staging.k8s.example.com"
+    namespace: ferrum
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=false
+      - ServerSideApply=true

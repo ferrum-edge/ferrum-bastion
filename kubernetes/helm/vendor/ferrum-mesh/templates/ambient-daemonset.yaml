@@ -1,0 +1,786 @@
+{{- if .Values.ambient.enabled }}
+{{- $ambientImageRepository := toString .Values.image.repository -}}
+{{- $ambientImageTag := include "ferrum-mesh.imageTag" . -}}
+{{- $ambientEnv := default dict .Values.ambient.env -}}
+{{- $ambientSpire := default dict .Values.ambient.spire -}}
+{{- $ambientSpireEnabled := eq (lower (toString (default false $ambientSpire.enabled))) "true" -}}
+{{- $ambientSpireSocketHostPath := toString (default "/run/spire/sockets" $ambientSpire.socketHostPath) -}}
+{{- $ambientSpireSocketMountPath := toString (default "/run/spire/sockets" $ambientSpire.socketMountPath) -}}
+{{- $ambientSpireSocketFileName := toString (default "agent.sock" $ambientSpire.socketFileName) -}}
+{{- $ambientSpireSocketPath := printf "%s/%s" (trimSuffix "/" $ambientSpireSocketMountPath) $ambientSpireSocketFileName -}}
+{{- $ambientSpireWorkloadSpiffeId := toString (default "" $ambientSpire.workloadSpiffeId) -}}
+{{- $ambientSpireProductionMode := true -}}
+{{- if hasKey $ambientSpire "productionMode" -}}
+{{- $ambientSpireProductionMode = $ambientSpire.productionMode -}}
+{{- end -}}
+{{- $ambientSpireUsesNodeName := contains "$(FERRUM_K8S_NODE_NAME)" $ambientSpireWorkloadSpiffeId -}}
+{{- $ambientTopology := replace "-" "_" (lower (trim (toString (index $ambientEnv "FERRUM_MESH_TOPOLOGY")))) -}}
+{{- if and (eq $ambientTopology "ambient") (not .Values.nodeAgent.enabled) -}}
+{{- fail "ambient topology requires nodeAgent.enabled=true: the UDP placement guard and registry must remain durable even while UDP capture is disabled" -}}
+{{- end -}}
+{{- $nodeWaypointRegistryEnabled := eq $ambientTopology "node_waypoint" -}}
+{{- /* NodeWaypoint UDP/DTLS Service-path steering shells out to
+       iptables/ip6tables/ip (`HostNamespaceSteerBackend`). Only `true`/`1`
+       enable it — matches `node_waypoint_udp_listeners_enabled_from_env`. */ -}}
+{{- $nodeWaypointUdpListeners := false -}}
+{{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED") -}}
+{{- $nodeWaypointUdpListeners = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED")))) (list "true" "1") -}}
+{{- end -}}
+{{- $nodeWaypointRegistryMountPath := toString .Values.nodeAgent.podRegistryDir -}}
+{{- if hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR" -}}
+{{- $nodeWaypointRegistryMountPath = toString (index $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR") -}}
+{{- end -}}
+{{- /* Ambient per-pod-netns UDP capture producer (#2013): when the Ambient
+       topology has UDP capture enabled, the proxy enters each enrolled pod's
+       netns (setns) to install UDP TPROXY rules + bind transparent sockets, so
+       it needs the SAME registry mount + host cgroup/proc access + setns/NET_ADMIN
+       capabilities the NodeWaypoint in-netns TCP path needs (but NOT bpffs/BPF —
+       the UDP producer touches no eBPF maps). */ -}}
+{{- /* Only `true`/`1` enable capture — matches the Rust parser (parse_bool_env,
+       which REJECTS `yes`/`on`). A looser predicate would mount privileges + set
+       the node-agent registry flag while the proxy rejects its env and fails
+       startup (codex). */ -}}
+{{- $ambientUdpCaptureEnabled := false -}}
+{{- if hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_ENABLED" -}}
+{{- $ambientUdpCaptureEnabled = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_CAPTURE_UDP_ENABLED")))) (list "true" "1") -}}
+{{- end -}}
+{{- /* Host-network UDP capture placement (issue #3288). The proxy already runs
+       in the host network namespace, so this placement installs its
+       interface-scoped mangle rules and binds its transparent socket there —
+       it needs NET_ADMIN (always granted below) but NOT SYS_ADMIN/SYS_PTRACE
+       the per-pod-netns producer requires. Kubernetes hostPID is a separate
+       PodSpec field (pod-scoped visibility, not a capability and not setns);
+       the settled-host placement deliberately does NOT render it, because the
+       one-shot preflight init container reads target PIDs through its own
+       read-only host `/proc` mount instead of the host PID namespace.
+       Same strict `true`/`1` predicate as the capture switch. */ -}}
+{{- $ambientUdpHostNetns := false -}}
+{{- if hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED" -}}
+{{- $ambientUdpHostNetns = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED")))) (list "true" "1") -}}
+{{- end -}}
+{{- /* Mirror the Rust fail-closed gate (`udp_capture_settings_from_env`): the
+       host placement is a choice of WHERE UDP capture runs, not a second feature
+       switch, so enabling it alone would render privileges and a registry mount
+       for a producer that never starts. */ -}}
+{{- if and $ambientUdpHostNetns (not $ambientUdpCaptureEnabled) -}}
+{{- fail "ambient FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true requires FERRUM_MESH_CAPTURE_UDP_ENABLED=true" -}}
+{{- end -}}
+{{- if and $ambientUdpHostNetns (ne $ambientTopology "ambient") -}}
+{{- fail "ambient FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true requires FERRUM_MESH_TOPOLOGY=ambient" -}}
+{{- end -}}
+{{- $ambientUdpMigrationPhase := "stable" -}}
+{{- if hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_MIGRATION_PHASE" -}}
+{{- $ambientUdpMigrationPhase = index $ambientEnv "FERRUM_MESH_CAPTURE_UDP_MIGRATION_PHASE" | toString | trim -}}
+{{- end -}}
+{{- $ambientUdpMigrationFrom := default "" (index $ambientEnv "FERRUM_MESH_CAPTURE_UDP_MIGRATION_FROM") | toString | trim -}}
+{{- $ambientUdpProducer := and (eq $ambientTopology "ambient") $ambientUdpCaptureEnabled -}}
+{{- /* Keep registry/cleanup wiring active for every Ambient node-agent pair,
+       even when captureMode=iptables. The node-agent must then hit the Rust
+       fail-closed gate instead of silently omitting the eBPF pod watcher that
+       disabled cleanup requires. */ -}}
+{{- $ambientUdpLifecycle := and (eq $ambientTopology "ambient") .Values.nodeAgent.enabled -}}
+{{- /* Ambient UDP capture requires the node-agent publisher: it publishes the
+       pod uid->cgroup registry the producer consumes (mirrors the NodeWaypoint
+       validations). Without it the producer polls an empty hostPath forever and
+       never captures. Require nodeAgent.enabled=true + eBPF capture (codex). */ -}}
+{{- if $ambientUdpProducer -}}
+{{- if not .Values.nodeAgent.enabled -}}
+{{- fail "ambient FERRUM_MESH_CAPTURE_UDP_ENABLED=true requires nodeAgent.enabled=true: the node-agent publishes the per-pod registry the Ambient UDP producer consumes" -}}
+{{- end -}}
+{{- if ne (lower (toString .Values.nodeAgent.captureMode)) "ebpf" -}}
+{{- fail "ambient FERRUM_MESH_CAPTURE_UDP_ENABLED=true requires nodeAgent.captureMode=ebpf so the node-agent enrolls pods and publishes the registry" -}}
+{{- end -}}
+{{- end -}}
+{{- /* Registry + host cgroup: needed by NodeWaypoint TCP, BOTH Ambient UDP
+       placements, and the disabled stale-rule cleanup. The host placement uses
+       the registry for the enrolled-pod set and each pod's published addresses;
+       it resolves the pod's host-side interface from an exact host route plus
+       host sysfs (`veth::discover_dedicated_veth_for_pod_ip`), never from the
+       cgroup mount or a pod's own /proc or sysfs view. The setns placements and
+       the cleanup still read cgroup.procs to find a live pod PID. The
+       node-agent DaemonSet needs neither hostPID nor SYS_ADMIN for any of this
+       (SYS_ADMIN only via the kernel 5.7 `dropCapSysAdmin=false` back-compat
+       grant): it publishes the registry from the API server and host cgroup
+       tree and never enters a pod netns. The tools-capable image is selected separately
+       below (`-ebpf-tools` for the Ambient UDP lifecycle and NodeWaypoint UDP
+       listeners, distroless `-ebpf` otherwise); do not conflate the two — they
+       have different security contracts. */ -}}
+{{- $ambientInNetnsCapture := or $nodeWaypointRegistryEnabled $ambientUdpLifecycle -}}
+{{- /* SYS_ADMIN + SYS_PTRACE are needed ONLY by the placements that enter
+       another namespace: NodeWaypoint's in-netns TCP listeners and the
+       per-pod-netns UDP producer. The host-network UDP placement deliberately
+       does not, which is most of its value — the running producer can capture
+       UDP without those capabilities. Keeping the gate narrow means enabling
+       host placement does not silently widen the DaemonSet's container
+       capabilities. Note the disabled-cleanup manager still enters pod netns
+       to reap predecessor rules, so the lifecycle term keeps them when UDP
+       capture is off. hostPID is not part of this capability gate: it is a
+       PodSpec field rendered ONLY when setns capture needs host PID
+       visibility. The settled host-netns preflight does not require it — its
+       init container mounts the host's own /proc read-only instead. */ -}}
+{{- /* Release-level attestation that the rendered placement was already
+       established by a COMPLETED earlier migration release (#3703). The
+       node-local durable record lives in the pod-registry hostPath, which on the
+       default `/run/...` path is tmpfs: a node reboot destroys it, and a node
+       that joins the cluster after the migration never had one. Without this
+       attestation such a node would refuse the host placement forever and never
+       publish readiness, so routine reboots and scale-out would each need their
+       own cleanup/finalize rollout.
+       It is derived ONLY from the INSTALLED placement ConfigMap and only when
+       that installed contract already recorded this exact target in a settled
+       phase, so the release performing a change can never attest itself. A
+       reboot also destroys every pod netns on the node, so an attested node has
+       provably no predecessor rules left to retire. The runtime consults it only
+       when its durable record is ABSENT; a present, conflicting record is still
+       a hard rejection. */ -}}
+{{- $ambientUdpTarget := "disabled" -}}
+{{- if $ambientUdpCaptureEnabled -}}
+{{- $ambientUdpTarget = ternary "host-netns" "pod-netns" $ambientUdpHostNetns -}}
+{{- end -}}
+{{- $ambientUdpEstablished := "" -}}
+{{- if and (eq $ambientTopology "ambient") (eq $ambientUdpMigrationPhase "stable") .Release.IsUpgrade -}}
+{{- $ambientUdpContractName := printf "ferrum-mesh-udp-placement-%s" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- $ambientUdpInstalled := lookup "v1" "ConfigMap" .Release.Namespace $ambientUdpContractName -}}
+{{- if $ambientUdpInstalled -}}
+{{- $ambientUdpInstalledData := default dict $ambientUdpInstalled.data -}}
+{{- if and (eq (toString (index $ambientUdpInstalledData "target")) $ambientUdpTarget) (has (toString (index $ambientUdpInstalledData "phase")) (list "stable" "finalize")) -}}
+{{- $ambientUdpEstablished = $ambientUdpTarget -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* Node-specific proof boundary (issue #3809). The installed ConfigMap above
+       is RELEASE desired state: it names no node, no node incarnation, and no
+       per-node cleanup result, so it cannot distinguish a fresh/rebooted node
+       from a pre-contract node that stayed booted with live workloads while it
+       missed the cleanup and finalize rollout. Adopting the host placement on
+       that evidence starts the host producer while those workloads' pod netns
+       still redirect UDP to the retired predecessor listener.
+
+       So the settled host placement additionally runs a PRIVILEGED one-shot
+       preflight INIT CONTAINER in THIS pod that enumerates and retires BOTH
+       predecessor placements (IPv4 and IPv6, host netns and every enrolled pod
+       netns) by exact Ferrum-owned name, then publishes a completion
+       attestation bound to this node's Kubernetes UID, its current boot id, the
+       incoming target, and the release's node-proof generation.
+
+       Same-pod placement is the SECURITY BOUNDARY, not a packaging choice.
+       Kubernetes guarantees init-before-container ordering only inside one pod;
+       between two DaemonSets it guarantees nothing. Both `.node-identity-v1.json`
+       and `.udp-node-cleanup-proof-v1.json` live on the shared registry hostPath
+       and survive a Node object being deleted and recreated under the SAME name
+       on the SAME boot, and the runtime accepts a published identity whose boot
+       id is current. A preflight in a separate DaemonSet could therefore be
+       scheduled AFTER a replacement proxy pod had already read that stale
+       old-UID pair and adopted the host placement. Because deleting a Node
+       object also deletes the pods bound to it, keeping the preflight in the
+       proxy pod means every replacement proxy carries its own init stage, which
+       retracts the leftover identity/proof and republishes only what it proved
+       against the API server BEFORE the steady-state container can start. Do
+       not split this into its own DaemonSet.
+
+       hostPID is NOT used for this. It is pod-scoped, so it would hand the
+       steady-state proxy host PID visibility for the whole pod lifetime. The
+       init container instead mounts the host's own /proc read-only at
+       /host/proc and is told to resolve TARGET pids there
+       (`--host-proc-root`); /proc/self/ns/net still comes from the container's
+       own procfs. Both the mount and SYS_ADMIN/SYS_PTRACE are declared on the
+       init container only, so they are gone before the proxy starts. A non-zero
+       init exit keeps the pod non-running and is retried fail-closed; a
+       successful exit runs once for this pod. Clusters that refuse the host
+       /proc mount or those init capabilities cannot use this default unchanged;
+       set ambient.udpNodePreflight.enabled=false and follow the documented
+       fail-closed operator recovery path. */ -}}
+{{- $ambientUdpNodeProofGeneration := include "ferrum-mesh.ambientUdpNodeProofGeneration" . -}}
+{{- $ambientUdpNodePreflight := default dict .Values.ambient.udpNodePreflight -}}
+{{- $ambientUdpNodePreflightEnabled := true -}}
+{{- if hasKey $ambientUdpNodePreflight "enabled" -}}
+{{- $ambientUdpNodePreflightEnabled = eq (lower (toString $ambientUdpNodePreflight.enabled)) "true" -}}
+{{- end -}}
+{{- $ambientUdpRunNodePreflight := and $ambientUdpLifecycle $ambientUdpHostNetns (eq $ambientUdpMigrationPhase "stable") $ambientUdpNodePreflightEnabled -}}
+{{- /* Where the host's own procfs is mounted for the preflight init container,
+       and the exact value passed to `ambient-udp-preflight --host-proc-root`.
+       Deliberately a chart constant, not a value: it is an internal contract
+       between one mount and one argument, and a mismatch would silently send
+       target-PID reads back at the container's own /proc. Never mounted on the
+       steady-state container. */ -}}
+{{- $ambientUdpHostProcMountPath := "/host/proc" -}}
+{{- $hasExplicitNodeUid := hasKey $ambientEnv "FERRUM_K8S_NODE_UID" -}}
+{{- if and $ambientUdpRunNodePreflight (hasKey $ambientEnv "FERRUM_K8S_NODE_NAME") -}}
+{{- fail "ambient.env.FERRUM_K8S_NODE_NAME is chart-managed when the settled host-netns UDP preflight is enabled; the chart injects spec.nodeName from the downward API so the preflight's read-only nodes:get stays bound to this pod" -}}
+{{- end -}}
+{{- if and $ambientUdpRunNodePreflight (not $ambientUdpNodeProofGeneration) (not (hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_NODE_PROOF_GENERATION")) -}}
+{{- fail "settled host-netns Ambient UDP placement requires an installed placement contract to derive FERRUM_MESH_CAPTURE_UDP_NODE_PROOF_GENERATION; run the explicit cleanup/finalize releases (a client-render pipeline must supply the value itself)" -}}
+{{- end -}}
+{{- $ambientUdpMigrationNeedsSetns := and (eq $ambientUdpMigrationPhase "cleanup") (has $ambientUdpMigrationFrom (list "pod-netns" "disabled")) -}}
+{{- $ambientSetnsCapture := or $nodeWaypointRegistryEnabled (and $ambientUdpLifecycle (or (not $ambientUdpHostNetns) $ambientUdpMigrationNeedsSetns)) -}}
+{{- $nodeAgentProxyMode := replace "-" "_" (lower (toString .Values.nodeAgent.proxyMode)) -}}
+{{- $nodeAgentCaptureMode := lower (toString .Values.nodeAgent.captureMode) -}}
+{{- $ambientAdminResolved := include "ferrum-mesh.resolveComponentAdmin" (dict "component" "ambient" "env" $ambientEnv "admin" (.Values.ambient.admin | default dict)) | fromYaml -}}
+{{- $ambientAdminPort := toString $ambientAdminResolved.port -}}
+{{- $ambientAdminBindAddress := toString $ambientAdminResolved.bind -}}
+{{- $ambientAdminProbeHost := $ambientAdminResolved.probeHost -}}
+{{- $nodeAgentAdminPort := toString .Values.nodeAgent.admin.port -}}
+{{- /* Preserve integer httpsPort=0; Sprig `default` would treat 0 as empty. */ -}}
+{{- $nodeAgentAdminHttpsPort := toString .Values.nodeAgent.admin.httpsPort -}}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.admin.enabled (ne $ambientAdminPort "0") (eq $ambientAdminPort $nodeAgentAdminPort) -}}
+{{- fail (printf "ambient and nodeAgent both use hostNetwork and FERRUM_ADMIN_HTTP_PORT=%s; set ambient.env.FERRUM_ADMIN_HTTP_PORT or nodeAgent.admin.port to distinct ports, or set one listener port to 0" $ambientAdminPort) -}}
+{{- end -}}
+{{- /* Compare only HTTPS surfaces that will actually bind. Ambient inherits the
+       binary default HTTPS port 9443, but without admin TLS material no HTTPS
+       socket is opened — do not invent a collision against node-agent HTTPS. */ -}}
+{{- $ambientAdminHttpsPort := toString $ambientAdminResolved.httpsPort -}}
+{{- $ambientAdminHttpsActive := include "ferrum-mesh.adminHttpsActive" (dict "resolved" $ambientAdminResolved) -}}
+{{- $nodeAgentAdminTls := .Values.nodeAgent.admin.tls | default dict -}}
+{{- $nodeAgentAdminTlsConfigured := include "ferrum-mesh.nodeAgentAdminTlsConfigured" $nodeAgentAdminTls -}}
+{{- $nodeAgentAdminHttpsActive := and (ne $nodeAgentAdminHttpsPort "0") $nodeAgentAdminTlsConfigured -}}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.admin.enabled $ambientAdminHttpsActive $nodeAgentAdminHttpsActive (eq $ambientAdminHttpsPort $nodeAgentAdminHttpsPort) -}}
+{{- fail (printf "ambient and nodeAgent both use hostNetwork and FERRUM_ADMIN_HTTPS_PORT=%s; set ambient.env.FERRUM_ADMIN_HTTPS_PORT or nodeAgent.admin.httpsPort to distinct ports, or set one listener port to 0" $ambientAdminHttpsPort) -}}
+{{- end -}}
+{{- /* Cross-protocol hostNetwork collisions: ambient HTTP vs node-agent HTTPS,
+       and ambient HTTPS vs node-agent HTTP, only when both surfaces bind. */ -}}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.admin.enabled (ne $ambientAdminPort "0") $nodeAgentAdminHttpsActive (eq $ambientAdminPort $nodeAgentAdminHttpsPort) -}}
+{{- fail (printf "ambient FERRUM_ADMIN_HTTP_PORT and nodeAgent.admin.httpsPort both use hostNetwork port %s; set distinct ports or disable one listener" $ambientAdminPort) -}}
+{{- end -}}
+{{- if and .Values.nodeAgent.enabled .Values.nodeAgent.admin.enabled $ambientAdminHttpsActive (ne $nodeAgentAdminPort "0") (eq $ambientAdminHttpsPort $nodeAgentAdminPort) -}}
+{{- fail (printf "ambient FERRUM_ADMIN_HTTPS_PORT and nodeAgent.admin.port both use hostNetwork port %s; set distinct ports or disable one listener" $ambientAdminHttpsPort) -}}
+{{- end -}}
+{{- if $nodeWaypointRegistryEnabled -}}
+{{- if hasKey $ambientEnv "FERRUM_K8S_NODE_NAME" -}}
+{{- fail "ambient.env.FERRUM_K8S_NODE_NAME is chart-managed for NodeWaypoint from downward API spec.nodeName" -}}
+{{- end -}}
+{{- /* The relay identity decides which cgroup the node-agent authorizes as the
+       UDP relay sender, so it must come from the kubelet's own view of this pod
+       and never from values. */ -}}
+{{- range $suffix := list "" "_FILE" "_VAULT" "_AWS" "_AZURE" "_GCP" -}}
+{{- if hasKey $ambientEnv (printf "FERRUM_MESH_NODE_WAYPOINT_RELAY_POD_UID%s" $suffix) -}}
+{{- fail "ambient.env.FERRUM_MESH_NODE_WAYPOINT_RELAY_POD_UID is chart-managed for NodeWaypoint from downward API metadata.uid; it selects the cgroup the node-agent trusts as the UDP relay sender and must not be operator-supplied" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $ambientAdminPort "0" -}}
+{{- fail "ambient FERRUM_MESH_TOPOLOGY=node_waypoint requires FERRUM_ADMIN_HTTP_PORT to stay enabled for the Kubernetes readiness probe" -}}
+{{- end -}}
+{{- if not .Values.nodeAgent.enabled -}}
+{{- fail "ambient FERRUM_MESH_TOPOLOGY=node_waypoint requires nodeAgent.enabled=true" -}}
+{{- end -}}
+{{- if ne $nodeAgentProxyMode "node_waypoint" -}}
+{{- fail "ambient FERRUM_MESH_TOPOLOGY=node_waypoint requires nodeAgent.proxyMode=node_waypoint" -}}
+{{- end -}}
+{{- if ne $nodeAgentCaptureMode "ebpf" -}}
+{{- fail "ambient FERRUM_MESH_TOPOLOGY=node_waypoint requires nodeAgent.captureMode=ebpf" -}}
+{{- end -}}
+{{- end -}}
+{{- if $ambientSpireEnabled -}}
+{{- if eq (trim $ambientSpireWorkloadSpiffeId) "" -}}
+{{- fail "ambient.spire.enabled=true requires ambient.spire.workloadSpiffeId" -}}
+{{- end -}}
+{{- if eq (trim $ambientSpireSocketHostPath) "" -}}
+{{- fail "ambient.spire.enabled=true requires ambient.spire.socketHostPath" -}}
+{{- end -}}
+{{- if eq (trim $ambientSpireSocketMountPath) "" -}}
+{{- fail "ambient.spire.enabled=true requires ambient.spire.socketMountPath" -}}
+{{- end -}}
+{{- if and $nodeWaypointRegistryEnabled (not $ambientSpireUsesNodeName) -}}
+{{- fail "ambient.spire.enabled=true with NodeWaypoint requires ambient.spire.workloadSpiffeId to include $(FERRUM_K8S_NODE_NAME) for per-node SPIFFE IDs" -}}
+{{- end -}}
+{{- range $baseName := list "FERRUM_K8S_NODE_NAME" "FERRUM_MESH_CA_BACKEND" "FERRUM_MESH_SPIRE_AGENT_SOCKET" "FERRUM_MESH_WORKLOAD_SPIFFE_ID" "FERRUM_MESH_PRODUCTION_MODE" "FERRUM_MESH_ALLOW_NO_CA" "FERRUM_GATEWAY_SPIFFE_ID" "FERRUM_GATEWAY_SVID_CERT_PATH" "FERRUM_GATEWAY_SVID_KEY_PATH" "FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH" "FERRUM_GATEWAY_SVID_CERT_SOURCE" "FERRUM_GATEWAY_SVID_KEY_SOURCE" "FERRUM_GATEWAY_SVID_TRUST_BUNDLE_SOURCE" -}}
+{{- range $suffix := list "" "_FILE" "_VAULT" "_AWS" "_AZURE" "_GCP" -}}
+{{- $name := printf "%s%s" $baseName $suffix -}}
+{{- if hasKey $ambientEnv $name -}}
+{{- fail (printf "ambient.env.%s is chart-managed when ambient.spire.enabled=true; set ambient.spire values instead" $name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* Two DIFFERENT published runtime variants, because they are two different
+       security contracts (#3705):
+
+       * "-ebpf"       — `Dockerfile` target `runtime-ebpf`. Still DISTROLESS: it
+                         adds the eBPF ELF and a staged `ip` closure but has NO
+                         `/bin/sh` and NO `iptables`/`ip6tables`. Selected for
+                         eBPF capture and TCP-only NodeWaypoint, which need
+                         `ip` (policy rule/route) but never a shell.
+       * "-ebpf-tools" — `Dockerfile` target `runtime-ebpf-tools`, a strict
+                         SUPERSET of the above that also ships `/bin/sh`,
+                         `iptables`, `ip6tables`, and the `*-save` helpers.
+
+       The Ambient UDP lifecycle (#2013) AND NodeWaypoint UDP/DTLS listeners
+       (issue #3286 Service-path steering) must select "-ebpf-tools", not
+       "-ebpf": both execute generated `sh -c` scripts calling
+       `ip`/`iptables`/`ip6tables`, which the distroless "-ebpf" image cannot
+       run at all (`Command::new("sh")` is ENOENT). Selecting "-ebpf" for a
+       NodeWaypoint that has UDP listeners enabled materializes the listener
+       (direct node-address probes work) but never installs steering, so
+       ClusterIP traffic is DNAT-ed by kube-proxy and dropped by the pod-veth
+       guard. TCP-only NodeWaypoint stays distroless. The node-agent never
+       receives this image. An operator tag that already names a variant is
+       left alone, and an explicit "-ebpf" tag is PROMOTED (not double-suffixed)
+       when tools are required. */ -}}
+{{- if or $ambientUdpLifecycle $nodeWaypointUdpListeners -}}
+{{- $ambientImageTag = include "ferrum-mesh.toolsImageTag" $ambientImageTag -}}
+{{- else if or (eq (lower (toString .Values.ambient.captureMode)) "ebpf") (eq $ambientTopology "node_waypoint") -}}
+{{- $ambientImageTag = include "ferrum-mesh.ebpfImageTag" $ambientImageTag -}}
+{{- end -}}
+{{- $ambientImage := printf "%s:%s" $ambientImageRepository $ambientImageTag -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ferrum-mesh-ambient
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: ferrum-mesh-ambient
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  {{- if ne $ambientUdpMigrationPhase "stable" }}
+  # Migration pods intentionally stay unready until cleanup/finalization proof.
+  # Permit the explicit migration rollout to reach every node instead of
+  # deadlocking behind the DaemonSet's default one-unavailable budget.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 100%
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ferrum-mesh-ambient
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ferrum-mesh-ambient
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: ferrum-mesh-ambient
+      {{- include "ferrum-mesh.imagePullSecrets" . }}
+      terminationGracePeriodSeconds: {{ .Values.ambient.terminationGracePeriodSeconds }}
+      {{- with .Values.ambient.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.ambient.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /* Disable kubelet's automatic pod token projection so the privileged
+             preflight init container is not given a bearer token by default.
+             The short-lived kube-api-access volume below is the replacement:
+             the steady-state proxy always mounts it (in-cluster Kubernetes
+             controller, pod discovery, and TLS/source identity), and the
+             preflight mounts it only when it must perform the bounded nodes:get
+             (no explicit FERRUM_K8S_NODE_UID). */}}
+      automountServiceAccountToken: false
+      hostNetwork: true
+      {{- if $ambientSetnsCapture }}
+      {{- /* PodSpec field: Kubernetes applies hostPID to every container in
+             this pod, so it is rendered ONLY for the setns capture modes whose
+             STEADY-STATE producer needs host PID visibility for its whole
+             lifetime. The settled host-netns preflight deliberately does not
+             use it: an init-only, read-only host /proc mount gives the one-shot
+             stage the same target-PID view without leaving the long-running
+             proxy in the host PID namespace. */}}
+      hostPID: true
+      {{- end }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- if $ambientUdpRunNodePreflight }}
+      {{- /* Same-pod init-before-container ordering is the fence (issue #3809).
+             Kubernetes runs this to completion before `ferrum-edge` starts and
+             never starts `ferrum-edge` at all while it keeps failing, so the
+             steady-state producer can only ever read an identity/proof pair
+             THIS pod's init stage just proved. A preflight in any other pod —
+             including its own DaemonSet — has no ordering against this
+             container and would let a same-boot, same-name Node recreation hand
+             the replacement proxy the previous Node object's leftover
+             `.node-identity-v1.json` + `.udp-node-cleanup-proof-v1.json` pair
+             from the shared hostPath. */}}
+      initContainers:
+        - name: ferrum-udp-node-preflight
+          image: {{ $ambientImage | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- /* `--host-proc-root` is what removes the pod-wide hostPID need:
+                 the stage resolves TARGET pids (cgroup membership, then
+                 <root>/<pid>/ns/net) through the read-only host procfs mounted
+                 below, while its own /proc/self/ns/net still comes from this
+                 container's own procfs. The mount is declared here only, so the
+                 steady-state container never receives it. */}}
+          args: ["ambient-udp-preflight", "--host-proc-root", {{ $ambientUdpHostProcMountPath | quote }}, "-v"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            {{- /* The one-shot stage runs as root with explicit capabilities, so
+                   it never needs to GAIN privileges, and it must not inherit the
+                   runtime's ambient/default set: dropping ALL first makes the
+                   four capabilities below the complete, declared privilege
+                   surface of this container. */}}
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_ADMIN
+                - NET_RAW
+                {{- /* setns(CLONE_NEWNET) + ptrace_may_access on
+                       <host-proc>/<pid>/ns/net, so predecessor rules can be
+                       retired inside every enrolled pod netns. These are granted
+                       to the INIT stage only; it exits before the steady-state
+                       container starts, so the host producer still runs without
+                       them. */}}
+                - SYS_ADMIN
+                - SYS_PTRACE
+          env:
+            - name: FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR
+              value: {{ $nodeWaypointRegistryMountPath | quote }}
+            {{- /* The preflight resolves this node's immutable Node.metadata.uid
+                   ITSELF, with one bounded read-only `get` bound to this exact
+                   node name, and never from the node-agent's published identity
+                   file. That file records the CURRENT boot id even when a
+                   PREVIOUS Kubernetes Node object wrote it, so no reader can
+                   tell a stale publication from a live one — and the node-agent
+                   DaemonSet has no startup ordering against this pod, so the
+                   replacement node-agent may not have retracted it yet. The
+                   downward API cannot supply the UID, only the node name, which
+                   is exactly the binding this lookup needs. */}}
+            {{- if not $hasExplicitNodeUid }}
+            - name: FERRUM_K8S_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            {{- if not (hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_NODE_PROOF_GENERATION") }}
+            - name: FERRUM_MESH_CAPTURE_UDP_NODE_PROOF_GENERATION
+              value: {{ $ambientUdpNodeProofGeneration | quote }}
+            {{- end }}
+            {{- range $name, $value := $ambientEnv }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: cgroup
+              mountPath: {{ .Values.nodeAgent.cgroupRoot }}
+              readOnly: true
+            - name: node-waypoint-pod-registry
+              mountPath: {{ $nodeWaypointRegistryMountPath }}
+            - name: preflight-host-proc
+              mountPath: {{ $ambientUdpHostProcMountPath }}
+              readOnly: true
+            {{- /* The init stage talks to the API only when it must resolve
+                   Node.metadata.uid itself. An explicit UID skips that GET, so
+                   this privileged container must not receive the bearer token
+                   on that path. */}}
+            {{- if not $hasExplicitNodeUid }}
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- end }}
+      {{- end }}
+      containers:
+        - name: ferrum-edge
+          image: {{ $ambientImage | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["run"]
+          {{- /* Ambient's container SecurityContext is assembled field by field, not
+                 `toYaml`-ed wholesale: `runAsUser`/`runAsGroup` are decided by the
+                 capture mode and the capability set is a datapath requirement. The
+                 schema therefore admits only the keys read here
+                 (`allowPrivilegeEscalation`, `readOnlyRootFilesystem`,
+                 `capabilities.drop`, `capabilities.add`) so a supported-looking key
+                 cannot be silently ignored. `allowPrivilegeEscalation` defaults to
+                 false (Restricted); an explicit true follows the chart's override
+                 convention. `capabilities.add` MERGES on top of the required set;
+                 it can never remove one. Normalized ALL (including CAP_ALL) is
+                 rejected in add so drop ALL is not undone. Required names are
+                 rendered unquoted so they match the established live/CI capability
+                 greps. */ -}}
+          {{- $ambientSc := .Values.ambient.securityContext | default dict -}}
+          {{- $ambientScCaps := $ambientSc.capabilities | default dict -}}
+          {{- /* Do not use Sprig `default` on drop: an explicit empty list is
+                 empty and would silently become [ALL]. Omit the key to take the
+                 chart default; `drop: []` fails because this contract requires ALL. */ -}}
+          {{- $ambientScDrop := list "ALL" -}}
+          {{- if hasKey $ambientScCaps "drop" -}}
+          {{- $ambientScDrop = $ambientScCaps.drop | default list -}}
+          {{- if eq (len $ambientScDrop) 0 -}}
+          {{- fail "ambient.securityContext.capabilities.drop is an empty list; this chart requires [\"ALL\"] so the rendered add list is the complete privilege surface. Omitting the key uses the default [ALL]; an explicit empty list is not silently rewritten." -}}
+          {{- end -}}
+          {{- end -}}
+          {{- /* Indexed only after the length check, so an empty list never
+                 evaluates `index ... 0`. */ -}}
+          {{- $ambientDropOk := false -}}
+          {{- $ambientDropNormalized := list -}}
+          {{- range $cap := $ambientScDrop -}}
+          {{- $ambientDropNormalized = append $ambientDropNormalized (include "ferrum-mesh.normalizedLinuxCapability" $cap | trim) -}}
+          {{- end -}}
+          {{- if eq (len $ambientDropNormalized) 1 -}}
+          {{- $ambientDropOk = eq (index $ambientDropNormalized 0) "ALL" -}}
+          {{- end -}}
+          {{- if not $ambientDropOk -}}
+          {{- fail (printf "ambient.securityContext.capabilities.drop must stay [\"ALL\"] (got %v): the rendered add list is the ambient datapath's complete privilege surface, and narrowing the drop would silently retain the container runtime's default capabilities" $ambientScDrop) -}}
+          {{- end -}}
+          {{- $ambientRequiredCaps := list -}}
+          {{- if $nodeWaypointRegistryEnabled -}}
+          {{- $ambientRequiredCaps = concat $ambientRequiredCaps (list "BPF" "PERFMON") -}}
+          {{- end -}}
+          {{- $ambientRequiredCaps = concat $ambientRequiredCaps (list "NET_ADMIN" "NET_RAW") -}}
+          {{- if $ambientSetnsCapture -}}
+          {{- /* setns(CLONE_NEWNET) + ptrace_may_access on /proc/pid/ns/net;
+                 shared by the NodeWaypoint TCP path and the per-pod-netns
+                 Ambient UDP producer. The host-network UDP placement enters
+                 no other namespace and so is deliberately excluded — the
+                 rendered container retains its baseline NET_ADMIN/NET_RAW
+                 pair. BPF/PERFMON stay NodeWaypoint-only (no eBPF here). */ -}}
+          {{- $ambientRequiredCaps = concat $ambientRequiredCaps (list "SYS_ADMIN" "SYS_PTRACE") -}}
+          {{- end -}}
+          {{- $ambientExtraCaps := list -}}
+          {{- range $cap := $ambientScCaps.add | default list -}}
+          {{- $normalized := include "ferrum-mesh.normalizedLinuxCapability" $cap | trim -}}
+          {{- if eq $normalized "ALL" -}}
+          {{- fail "ambient.securityContext.capabilities.add must not include ALL (including the CAP_ALL spelling): that re-grants the complete Linux capability set after drop ALL. Add only named extra capabilities." -}}
+          {{- end -}}
+          {{- if not (has $normalized $ambientRequiredCaps) -}}
+          {{- $ambientExtraCaps = append $ambientExtraCaps $normalized -}}
+          {{- end -}}
+          {{- /* Closes with `}}`, not `-}}`: every action above trims both sides,
+                 so a trailing trim here would splice `securityContext:` onto the
+                 preceding `args: ["run"]` line. */ -}}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: {{ $ambientSc.allowPrivilegeEscalation | default false }}
+            readOnlyRootFilesystem: {{ if hasKey $ambientSc "readOnlyRootFilesystem" }}{{ $ambientSc.readOnlyRootFilesystem }}{{ else }}true{{ end }}
+            {{- if $ambientInNetnsCapture }}
+            runAsUser: 0
+            runAsGroup: 0
+            {{- end }}
+            capabilities:
+              drop:
+                - {{ index $ambientDropNormalized 0 }}
+              add:
+                {{- range $cap := concat $ambientRequiredCaps (uniq $ambientExtraCaps) }}
+                - {{ $cap }}
+                {{- end }}
+          ports:
+            {{- range $listener := list (list "outbound" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" "127.0.0.1:15001") (list "inbound" "FERRUM_MESH_INBOUND_LISTEN_ADDR" "0.0.0.0:15006") (list "hbone" "FERRUM_MESH_HBONE_LISTEN_ADDR" "0.0.0.0:15008") }}
+            {{- with (include "ferrum-mesh.ambientListenPort" (dict "env" $ambientEnv "name" (index $listener 1) "default" (index $listener 2))) }}
+            - name: {{ index $listener 0 }}
+              containerPort: {{ . }}
+            {{- end }}
+            {{- end }}
+            {{- if ne $ambientAdminPort "0" }}
+            - name: admin-http
+              containerPort: {{ $ambientAdminPort }}
+              protocol: TCP
+            {{- end }}
+            {{- with (include "ferrum-mesh.adminHttpsPort" (dict "resolved" $ambientAdminResolved)) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          env:
+            {{- include "ferrum-mesh.adminEnv" (dict "env" $ambientEnv "resolved" $ambientAdminResolved) | nindent 12 }}
+            {{- include "ferrum-mesh.shutdownEnv" .Values.ambient | nindent 12 }}
+            {{- include "ferrum-mesh.metricsEnv" . | nindent 12 }}
+            - name: FERRUM_MESH_CAPTURE_MODE
+              value: {{ .Values.ambient.captureMode | quote }}
+            {{- if and $ambientInNetnsCapture (not (hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR")) }}
+            - name: FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR
+              value: {{ .Values.nodeAgent.podRegistryDir | quote }}
+            {{- end }}
+            {{- /* Chart-managed: derived from the installed placement contract,
+                   never from values. An explicit ambient.env entry still wins so
+                   a GitOps/client-render pipeline can supply its own equivalent
+                   cluster-state attestation.
+
+                   This is DESIRED STATE, not authorization (issue #3809). On its
+                   own it can no longer admit a recordless node: the runtime also
+                   requires node-specific proof bound to this node's Kubernetes
+                   UID and current boot id, which the init stage above publishes
+                   in this same pod before this container can start.
+                   A bare `FERRUM_MESH_CAPTURE_UDP_PLACEMENT_ESTABLISHED`
+                   supplied by a client-render pipeline is therefore held to the
+                   same boundary as the Helm-rendered one. */ -}}
+            {{- if and $ambientUdpEstablished (not (hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_PLACEMENT_ESTABLISHED")) }}
+            - name: FERRUM_MESH_CAPTURE_UDP_PLACEMENT_ESTABLISHED
+              value: {{ $ambientUdpEstablished | quote }}
+            {{- end }}
+            {{- if and $ambientUdpNodeProofGeneration (not (hasKey $ambientEnv "FERRUM_MESH_CAPTURE_UDP_NODE_PROOF_GENERATION")) }}
+            - name: FERRUM_MESH_CAPTURE_UDP_NODE_PROOF_GENERATION
+              value: {{ $ambientUdpNodeProofGeneration | quote }}
+            {{- end }}
+            {{- /* The tc ingress redirect preserves the packet's original
+                   destination instead of NAT-ing it, so the proxy answers it on
+                   a dedicated TRANSPARENT INBOUND CAPTURE listener (bound on
+                   FERRUM_MESH_INBOUND_LISTEN_ADDR) — deliberately NOT the HBONE
+                   listener, which terminates authenticated H2 CONNECT over mesh
+                   mTLS and cannot consume raw application bytes. The proxy
+                   emits that listener only when it sees the SAME operator
+                   variable the node-agent does (no IPC), so the chart must
+                   render it into both pods — otherwise the redirect delivers
+                   SYNs nothing is listening for. Mirrors the registry-dir
+                   pattern: an explicit ambient.env entry wins. */ -}}
+            {{- if and $nodeWaypointRegistryEnabled .Values.nodeAgent.ingressRedirectIfaces (not (hasKey $ambientEnv "FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES")) }}
+            - name: FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES
+              value: {{ .Values.nodeAgent.ingressRedirectIfaces | quote }}
+            {{- end }}
+            {{- if or $nodeWaypointRegistryEnabled (and $ambientSpireEnabled $ambientSpireUsesNodeName) }}
+            - name: FERRUM_K8S_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            {{- /* This pod's own UID, published on the reply-source channel so
+                   the node-agent can resolve THIS relay's cgroup-v2 subtree and
+                   write the non-forgeable sender proof the tc UDP guard
+                   requires (issues #3956, #3957).
+
+                   Chart-managed and downward-API only. A values-supplied string
+                   would be an operator-chosen pod name, and the whole point of
+                   the field is that the relay cannot choose which cgroup it is
+                   resolved to. The node-agent still refuses any UID naming an
+                   enrolled workload, so this is a name rather than a
+                   credential; without it every NodeWaypoint UDP/DTLS
+                   authorization fails closed at the pod-veth guard. */ -}}
+            {{- if $nodeWaypointRegistryEnabled }}
+            - name: FERRUM_MESH_NODE_WAYPOINT_RELAY_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
+            {{- if $ambientSpireEnabled }}
+            - name: FERRUM_MESH_CA_BACKEND
+              value: "spire_agent"
+            - name: FERRUM_MESH_SPIRE_AGENT_SOCKET
+              value: {{ $ambientSpireSocketPath | quote }}
+            - name: FERRUM_MESH_WORKLOAD_SPIFFE_ID
+              value: {{ $ambientSpireWorkloadSpiffeId | quote }}
+            - name: FERRUM_MESH_PRODUCTION_MODE
+              value: {{ $ambientSpireProductionMode | quote }}
+            {{- end }}
+            {{- /* The four admin keys are rendered once, above, by
+                   `ferrum-mesh.adminEnv` from the resolved (and bracket-
+                   normalized) admin target, which already honors an explicit
+                   `ambient.env` entry. Re-emitting them here would duplicate the
+                   variable in this container's env list. */ -}}
+            {{- range $name, $value := $ambientEnv }}
+            {{- if not (has $name (list "FERRUM_ADMIN_HTTP_PORT" "FERRUM_ADMIN_HTTPS_PORT" "FERRUM_ADMIN_BIND_ADDRESS" "FERRUM_ALLOW_INSECURE_ADMIN_HTTP" "FERRUM_ADMIN_ALLOWED_CIDRS")) }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+          volumeMounts:
+            {{- /* Always mount the projected in-cluster credentials. Pod-level
+                   automountServiceAccountToken is false, so omitting this would
+                   regress the proxy's Kubernetes-backed controller, discovery,
+                   and TLS/source identity defaults. */}}
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- with (include "ferrum-mesh.adminTlsVolumeMount" (dict "resolved" $ambientAdminResolved)) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- if $nodeWaypointRegistryEnabled }}
+            {{- /* Fixed in-container mount: the orig-dst bridge opens the
+                   node-agent's pins at constant /sys/fs/bpf/ferrum paths.
+                   nodeAgent.bpfFsPath only selects the host bpffs. */}}
+            - name: bpf-fs
+              mountPath: /sys/fs/bpf
+              readOnly: true
+            {{- end }}
+            {{- if $ambientInNetnsCapture }}
+            - name: cgroup
+              mountPath: {{ .Values.nodeAgent.cgroupRoot }}
+              readOnly: true
+            - name: node-waypoint-pod-registry
+              mountPath: {{ $nodeWaypointRegistryMountPath }}
+            {{- end }}
+            {{- if $ambientSpireEnabled }}
+            - name: spire-agent-socket
+              mountPath: {{ $ambientSpireSocketMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.ambient.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+          {{- /* Admin-backed probes when the listener is enabled. NodeWaypoint
+                 still requires a non-zero admin port (validated above). Ordinary
+                 ambient also probes admin when available so rollouts wait for
+                 /health. Liveness uses --live so a degraded mesh stays alive.
+                 An enabled computed probe with no handler fails closed (admin
+                 HTTP port 0) instead of omitting the probe. */ -}}
+          {{- $ambientHandlers := dict "live" (dict) "ready" (dict) -}}
+          {{- if ne $ambientAdminPort "0" -}}
+          {{- $ambientHandlers = include "ferrum-mesh.adminHealthHandlers" (dict "port" $ambientAdminPort "probeHost" $ambientAdminProbeHost) | fromYaml -}}
+          {{- end -}}
+          {{- $ambientLiveHandler := .Values.ambient.probes.liveness.override | default dict -}}
+          {{- if not $ambientLiveHandler }}{{- $ambientLiveHandler = $ambientHandlers.live | default dict -}}{{- end -}}
+          {{- $ambientReadyHandler := .Values.ambient.probes.readiness.override | default dict -}}
+          {{- if not $ambientReadyHandler }}{{- $ambientReadyHandler = $ambientHandlers.ready | default dict -}}{{- end -}}
+          {{- $ambientStartupHandler := .Values.ambient.probes.startup.override | default dict -}}
+          {{- if not $ambientStartupHandler }}{{- $ambientStartupHandler = $ambientLiveHandler -}}{{- end -}}
+          {{- include "ferrum-mesh.validateComputedProbeHandlers" (dict "component" "ambient" "probes" .Values.ambient.probes "startupHandler" $ambientStartupHandler "liveHandler" $ambientLiveHandler "readyHandler" $ambientReadyHandler) -}}
+          {{- include "ferrum-mesh.renderProbes" (dict "probes" .Values.ambient.probes "startupHandler" $ambientStartupHandler "liveHandler" $ambientLiveHandler "readyHandler" $ambientReadyHandler) }}
+          {{- include "ferrum-mesh.preStopLifecycle" .Values.ambient | nindent 10 }}
+          {{- with .Values.ambient.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- /* Always rendered, including when no cgroup/SPIRE/preflight
+               hostPath volumes exist. automountServiceAccountToken is false, so
+               this is the only in-cluster credential surface. expirationSeconds
+               3607 matches kubelet's default projected-token TTL (1h+7s). */}}
+        - name: kube-api-access
+          projected:
+            defaultMode: 420
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3607
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
+                      path: namespace
+        {{- with (include "ferrum-mesh.adminTlsVolume" (dict "resolved" $ambientAdminResolved)) }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- if $nodeWaypointRegistryEnabled }}
+        - name: bpf-fs
+          hostPath:
+            path: {{ .Values.nodeAgent.bpfFsPath }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if $ambientInNetnsCapture }}
+        - name: cgroup
+          hostPath:
+            path: {{ .Values.nodeAgent.cgroupRoot }}
+            type: Directory
+        - name: node-waypoint-pod-registry
+          hostPath:
+            path: {{ .Values.nodeAgent.podRegistryDir }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if $ambientUdpRunNodePreflight }}
+        {{- /* The host's own procfs, mounted read-only and consumed ONLY by the
+               preflight init container's volumeMounts above. This replaces the
+               pod-scoped hostPID the settled host placement used to need: it
+               gives the one-shot stage the host's target-PID view without
+               putting the long-running proxy in the host PID namespace. */}}
+        - name: preflight-host-proc
+          hostPath:
+            path: /proc
+            type: Directory
+        {{- end }}
+        {{- if $ambientSpireEnabled }}
+        - name: spire-agent-socket
+          hostPath:
+            path: {{ $ambientSpireSocketHostPath }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- with .Values.ambient.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

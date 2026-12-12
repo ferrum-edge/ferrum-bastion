@@ -4,13 +4,18 @@ kind: Profile
 metadata:
   id: local
   title: Local Developer
-  status: supported
+  status: partial
 spec:
   summary: "Evaluate Ferrum Edge (optionally Foundry and Nexus) on one workstation with Docker. No cloud account needed."
   supportedTargets: [compose, kubernetes]
   products: [edge, foundry, nexus]
   footprint: "1 host; ~2 vCPU and 2 GiB RAM with all three products; ~1.5 GiB of images (Nexus is built locally from its tagged source)."
   costDrivers: "None beyond the workstation."
+  evidence:
+    - >-
+      tests/e2e/cli/compose.sh: CLI validate, lock, plan, deploy, verify, drift and destroy on Docker Compose
+      (Edge database + PostgreSQL + Foundry; Edge file mode + HTTP/3)
+    - "kubernetes target with this profile: not exercised"
   limitations:
     - "Binds every port to 127.0.0.1 by default."
     - "Foundry uses static (token) authentication and plaintext admin HTTP on the private compose network; refused in protected environments."

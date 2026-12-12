@@ -1,0 +1,19 @@
+# Dynamic inventory example: azure.azcollection.azure_rm (ansible-galaxy collection install azure.azcollection).
+# The file name must end in azure_rm.yml. Credentials come from az login, a managed identity or
+# AZURE_* variables. Grouping uses a "ferrum-ansible-group" tag (example convention).
+plugin: azure.azcollection.azure_rm
+include_vm_resource_groups: [rg-shop-prod]
+auth_source: auto
+conditional_groups:
+  ferrum_edge: "tags.get('ferrum-ansible-group', '') in ['ferrum_edge', 'ferrum_cp', 'ferrum_dp']"
+  ferrum_cp: "tags.get('ferrum-ansible-group', '') == 'ferrum_cp'"
+  ferrum_dp: "tags.get('ferrum-ansible-group', '') == 'ferrum_dp'"
+  ferrum_foundry: "tags.get('ferrum-ansible-group', '') == 'ferrum_foundry'"
+  ferrum_nexus: "tags.get('ferrum-ansible-group', '') == 'ferrum_nexus'"
+exclude_host_filters:
+  - tags.get('managed-by', '') != 'ferrum-bastion'
+  - tags.get('bastion-stack', '') != 'shop'
+  - tags.get('bastion-environment', '') != 'prod'
+  - powerstate != 'running'
+hostvar_expressions:
+  ansible_host: private_ipv4_addresses | first

@@ -4,13 +4,15 @@ kind: Profile
 metadata:
   id: hybrid
   title: Hybrid Cloud
-  status: supported
+  status: experimental
 spec:
   summary: "Control planes in one environment (cloud or data center) and data planes split across cloud Kubernetes and on-prem VMs."
   supportedTargets: [kubernetes, vm]
   products: [edge, foundry]
   footprint: "As distributed, with at least one kubernetes target and one vm target in the same environment."
   costDrivers: "As distributed plus private connectivity (VPN/interconnect) between sites."
+  evidence:
+    - "static render only; never deployed"
   limitations:
     - "CP gRPC (50051) must be reachable from every data plane site over TLS; plaintext is refused in protected environments."
   defaults:

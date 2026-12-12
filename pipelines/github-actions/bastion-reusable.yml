@@ -1,0 +1,264 @@
+# Ferrum Bastion reusable workflow (template).
+#
+# Copy this file to .github/workflows/bastion-reusable.yml in the repository that holds your
+# ferrum-stack.yaml and ferrum-stack.lock, copy pipelines/scripts/*.sh to ci/ferrum-bastion/ in that
+# repository, and call the workflow from your own workflow (example-caller.yml). GitHub only runs
+# reusable workflows from .github/workflows/.
+#
+# deploy: false -> validate, lock --check, plan; plan.json is uploaded as an artifact. No environment.
+# deploy: true  -> the same plan job, then a deploy job bound to the GitHub Environment named by
+#                  `environment`: its required reviewers approve before the job starts, and the job
+#                  refuses to deploy if a fresh plan differs from the approved plan.json.
+#
+# The plan job never logs in to a cloud and has no `id-token` permission: `ferrum-bastion plan`
+# renders and orders steps locally and calls no cloud or cluster API, so a pull request's own
+# scripts never run with cloud credentials. Cloud access (OpenID Connect only; no long-lived cloud
+# key is read) happens only in the deploy job, after the GitHub Environment's approval; `deploy` and
+# `deploy-cloud` are separate jobs so `id-token: write` is granted only where a token is requested.
+# Bastion never writes gateway resources (ADR-0005): gateway configuration changes go through
+# GitForgeOps' own workflows, not this one.
+#
+# ferrum-bastion commands follow docs/architecture/render-contract.md and ADR-0004/0005; check them
+# against `ferrum-bastion --help` of the CLI version you pin.
+name: ferrum-bastion
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Stack environment name; also the GitHub Environment name used for deploy approval.
+        type: string
+        required: true
+      promotes-from:
+        description: >-
+          Source environment whose Bastion history artifact is restored before deploy when
+          bastion-state-dir is unset (caller releases must be serialized; job reruns are refused
+          in artifact mode).
+        type: string
+        default: ""
+      bastion-state-dir:
+        description: >-
+          Optional shared Bastion --state-dir path (authoritative journal across jobs; skips
+          per-run history artifact transfer).
+        type: string
+        default: ""
+      deploy:
+        description: Run the approval-gated deploy job after the plan.
+        type: boolean
+        default: false
+      stack-dir:
+        description: Directory (relative to the repository root) holding ferrum-stack.yaml and ferrum-stack.lock.
+        type: string
+        default: "."
+      cloud:
+        description: Cloud the deploy job logs in to with OIDC (none, aws, azure, gcp). The plan job never logs in.
+        type: string
+        default: none
+      bastion-version:
+        description: Pinned ferrum-bastion release tag (required; no default on purpose).
+        type: string
+        required: true
+      bastion-asset:
+        description: Release asset file name for linux x86_64 (raw executable, or .tar.gz containing ferrum-bastion).
+        type: string
+        required: true
+      bastion-sha256:
+        description: Expected sha256 of the release asset (required).
+        type: string
+        required: true
+      aws-role-to-assume:
+        description: IAM role ARN whose trust policy admits this repository's OIDC subject (cloud=aws).
+        type: string
+        default: ""
+      aws-region:
+        type: string
+        default: ""
+      azure-client-id:
+        description: Entra application (client) ID with a federated credential (cloud=azure). Not a secret.
+        type: string
+        default: ""
+      azure-tenant-id:
+        type: string
+        default: ""
+      azure-subscription-id:
+        type: string
+        default: ""
+      gcp-workload-identity-provider:
+        description: projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider> (cloud=gcp).
+        type: string
+        default: ""
+      gcp-service-account:
+        type: string
+        default: ""
+      cluster-login:
+        description: Build a kubeconfig context for kubernetes targets (none, eks, aks).
+        type: string
+        default: none
+      cluster-name:
+        type: string
+        default: ""
+      cluster-location:
+        description: EKS region or AKS resource group.
+        type: string
+        default: ""
+      kube-context:
+        description: Context name; must equal the stack target's kubernetes.context.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  STACK_DIR: ${{ inputs.stack-dir }}
+  BASTION_ENV: ${{ inputs.environment }}
+  BASTION_STATE_DIR: ${{ inputs.bastion-state-dir }}
+  BASTION_VERSION: ${{ inputs.bastion-version }}
+  BASTION_ASSET: ${{ inputs.bastion-asset }}
+  BASTION_SHA256: ${{ inputs.bastion-sha256 }}
+  CLUSTER_LOGIN: ${{ inputs.cluster-login }}
+  CLUSTER_NAME: ${{ inputs.cluster-name }}
+  CLUSTER_LOCATION: ${{ inputs.cluster-location }}
+  KUBE_CONTEXT: ${{ inputs.kube-context }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ferrum-bastion (pinned, sha256-verified)
+        run: bash ci/ferrum-bastion/install-ferrum-bastion.sh
+      - name: Validate, check lock, plan
+        run: bash ci/ferrum-bastion/bastion-plan.sh plan.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bastion-plan-${{ inputs.environment }}
+          path: plan.json
+          retention-days: 30
+
+  deploy:
+    if: ${{ inputs.deploy && inputs.cloud == 'none' }}
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: ferrum-bastion-deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ferrum-bastion (pinned, sha256-verified)
+        run: bash ci/ferrum-bastion/install-ferrum-bastion.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: bastion-plan-${{ inputs.environment }}
+          path: approved
+      - name: Refuse rerun against frozen promotion history
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' && github.run_attempt != '1' }}
+        run: |
+          echo "Refusing job rerun (attempt $GITHUB_RUN_ATTEMPT) against a frozen staging history" \
+            "artifact; start a new run so staging is re-verified, or set bastion-state-dir." >&2
+          exit 1
+      - name: Restore promotion history
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: bastion-history-${{ inputs.promotes-from }}
+          path: ${{ inputs.stack-dir }}/.bastion/history
+      - name: Deploy the approved plan, then verify
+        run: bash ci/ferrum-bastion/bastion-deploy.sh approved/plan.json
+      - name: Stage promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bastion-history"
+          if [ -d "$STACK_DIR/.bastion/history" ]; then
+            cp -R "$STACK_DIR/.bastion/history/." "$RUNNER_TEMP/bastion-history/"
+          fi
+      - name: Publish promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bastion-history-${{ inputs.environment }}
+          path: ${{ runner.temp }}/bastion-history
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deploy-cloud:
+    if: ${{ inputs.deploy && inputs.cloud != 'none' }}
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: ferrum-bastion-deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install ferrum-bastion (pinned, sha256-verified)
+        run: bash ci/ferrum-bastion/install-ferrum-bastion.sh
+      - if: ${{ inputs.cloud == 'aws' }}
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e  # v6.3.2
+        with:
+          role-to-assume: ${{ inputs.aws-role-to-assume }}
+          aws-region: ${{ inputs.aws-region }}
+      - if: ${{ inputs.cloud == 'azure' }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
+        with:
+          client-id: ${{ inputs.azure-client-id }}
+          tenant-id: ${{ inputs.azure-tenant-id }}
+          subscription-id: ${{ inputs.azure-subscription-id }}
+      - if: ${{ inputs.cloud == 'gcp' }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
+          service_account: ${{ inputs.gcp-service-account }}
+      - name: Cluster access
+        if: ${{ inputs.cluster-login != 'none' }}
+        run: bash ci/ferrum-bastion/cluster-login.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: bastion-plan-${{ inputs.environment }}
+          path: approved
+      - name: Refuse rerun against frozen promotion history
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' && github.run_attempt != '1' }}
+        run: |
+          echo "Refusing job rerun (attempt $GITHUB_RUN_ATTEMPT) against a frozen staging history" \
+            "artifact; start a new run so staging is re-verified, or set bastion-state-dir." >&2
+          exit 1
+      - name: Restore promotion history
+        if: ${{ inputs.promotes-from != '' && inputs.bastion-state-dir == '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: bastion-history-${{ inputs.promotes-from }}
+          path: ${{ inputs.stack-dir }}/.bastion/history
+      - name: Deploy the approved plan, then verify
+        run: bash ci/ferrum-bastion/bastion-deploy.sh approved/plan.json
+      - name: Stage promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/bastion-history"
+          if [ -d "$STACK_DIR/.bastion/history" ]; then
+            cp -R "$STACK_DIR/.bastion/history/." "$RUNNER_TEMP/bastion-history/"
+          fi
+      - name: Publish promotion history
+        if: ${{ inputs.bastion-state-dir == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bastion-history-${{ inputs.environment }}
+          path: ${{ runner.temp }}/bastion-history
+          if-no-files-found: ignore
+          retention-days: 30

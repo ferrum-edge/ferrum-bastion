@@ -1,0 +1,1355 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "ferrum-mesh values",
+  "description": "Values for the ferrum-mesh chart (control plane, injector, ambient, east-west, CA, observability, node-agent). Core gateway database/file/cp/dp modes belong in the ferrum-gateway chart.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tag": {
+          "type": "string",
+          "description": "Container image tag. Defaults to Chart.appVersion when empty; that tag must exist in the registry. Override with a published tag (for example --set image.tag=<tag>). The latest tag is a moving development build of main, not a release; pin a published version or digest."
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "IfNotPresent",
+            "Never"
+          ]
+        },
+        "pullSecrets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Names of imagePullSecrets to attach to the pod. Each entry is the name of an existing Secret of type kubernetes.io/dockerconfigjson in the release namespace."
+        }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "minAvailable": {
+          "description": "Set to null to clear the default and select maxUnavailable instead.",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+%$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "maxUnavailable": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+%$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "crds": {
+      "type": "object",
+      "description": "Ferrum-owned CRD lifecycle. UDPResponseAmplificationPolicy is rendered from templates/ so helm upgrade applies schema changes. Helm's crds/ directory is install-once and is not used for this CRD.",
+      "additionalProperties": false,
+      "properties": {
+        "install": {
+          "type": "boolean",
+          "description": "Render the Ferrum-owned UDPResponseAmplificationPolicy CRD so helm upgrade can update it. Default true."
+        },
+        "skipInstallAcknowledged": {
+          "type": "boolean",
+          "description": "Required when install=false. Confirms the operator applied the CRD out of band and accepts that helm upgrade will not update it."
+        },
+        "udpResponseAmplificationPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schemaVersion": {
+              "type": "string",
+              "const": "v1alpha1-1",
+              "description": "Chart-owned schema marker stamped on the CRD as gateway.ferrum.io/crd-schema-version. Compare the live CRD annotation to this value."
+            }
+          }
+        }
+      }
+    },
+    "gatewayClass": {
+      "type": "object",
+      "description": "Cluster-scoped GatewayClass Ferrum owns. Create is the install-time authority object; Ferrum never infers ownership from the class name spelling. Independent releases in one cluster must use unique names; Helm will not import another release's GatewayClass.",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "controllerName": {
+          "type": "string",
+          "const": "ferrum.io/gateway-controller"
+        }
+      }
+    },
+    "controlPlane": {
+      "type": "object",
+      "description": "Mesh control-plane Deployment (Ferrum binary in cp mode). Distinct from ferrum-gateway mode=cp installs.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "grpcPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "rbac": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": {
+              "type": "boolean"
+            },
+            "gatewayApi": {
+              "type": "boolean"
+            },
+            "istio": {
+              "type": "boolean"
+            },
+            "meshConfig": {
+              "type": "boolean"
+            },
+            "podDiscovery": {
+              "type": "boolean"
+            },
+            "nodeLocality": {
+              "type": "boolean"
+            }
+          }
+        },
+        "env": {
+          "type": "object",
+          "description": "Free-form control-plane env map. Reserved DB/JWT keys must use controlPlane.database or controlPlane.credentials.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "",
+                "sqlite",
+                "postgres",
+                "mysql",
+                "mongodb"
+              ]
+            },
+            "url": {
+              "type": "string"
+            },
+            "urlFrom": {
+              "type": "object",
+              "description": "Free-form Kubernetes EnvVarSource for FERRUM_DB_URL.",
+              "additionalProperties": true
+            },
+            "existingSecret": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "urlKey": {
+                  "type": "string"
+                }
+              }
+            },
+            "sqlite": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "",
+                    "ro",
+                    "rw",
+                    "rwc",
+                    "memory"
+                  ]
+                }
+              }
+            },
+            "host": {
+              "type": "string"
+            },
+            "port": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 65535
+            },
+            "name": {
+              "type": "string"
+            },
+            "username": {
+              "type": "string"
+            },
+            "usernameFrom": {
+              "type": "object",
+              "description": "Rejected at render: structured Secret-backed username cannot be safely percent-encoded. Use existingSecret or urlFrom with a fully encoded URL Secret.",
+              "additionalProperties": true
+            },
+            "password": {
+              "type": "string"
+            },
+            "passwordFrom": {
+              "type": "object",
+              "description": "Rejected at render: structured Secret-backed password cannot be safely percent-encoded. Use existingSecret or urlFrom with a fully encoded URL Secret.",
+              "additionalProperties": true
+            },
+            "existingCredentialsSecret": {
+              "type": "object",
+              "description": "Rejected at render: structured Secret-backed username/password cannot be safely percent-encoded. Use existingSecret or urlFrom with a fully encoded URL Secret.",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "usernameKey": {
+                  "type": "string"
+                },
+                "passwordKey": {
+                  "type": "string"
+                }
+              }
+            },
+            "params": {
+              "type": "object",
+              "description": "Free-form query-parameter map for structured database URLs.",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "integer",
+                  "boolean"
+                ]
+              }
+            }
+          }
+        },
+        "credentials": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "adminJwtSecret": {
+              "$ref": "#/definitions/secretSource"
+            },
+            "cpDpGrpcJwtSecret": {
+              "$ref": "#/definitions/secretSource"
+            }
+          }
+        },
+        "probes": {
+          "$ref": "#/definitions/workloadProbes"
+        },
+        "admin": {
+          "$ref": "#/definitions/workloadAdmin"
+        },
+        "shutdownDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "shutdownPreStopSeconds": {
+          "$ref": "#/definitions/shutdownSeconds",
+          "description": "Seconds of native lifecycle.preStop.sleep before SIGTERM. Requires Kubernetes 1.29+; 0 omits the hook. Counts against terminationGracePeriodSeconds."
+        },
+        "shutdownPreDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds",
+          "description": "FERRUM_SHUTDOWN_PREDRAIN_SECONDS. Counts against terminationGracePeriodSeconds."
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "podSecurityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes PodSecurityContext, rendered verbatim.",
+          "additionalProperties": true
+        },
+        "securityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes container SecurityContext, rendered verbatim.",
+          "additionalProperties": true
+        },
+        "resources": {
+          "$ref": "#/definitions/workloadResources"
+        },
+        "priorityClassName": {
+          "type": "string"
+        },
+        "extraVolumes": {
+          "type": "array",
+          "description": "Free-form extra control-plane pod volumes (Kubernetes Volume objects). A multi-namespace CP (FERRUM_CP_NAMESPACES=* or a CSV set) must mount a real file at FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH (advisory GHSA-3f2j-wwqw-grmg).",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "extraVolumeMounts": {
+          "type": "array",
+          "description": "Free-form extra control-plane container volume mounts (Kubernetes VolumeMount objects), e.g. the CP/DP trust bundle at FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "topologySpreadConstraints": {
+          "type": "array",
+          "description": "Optional Kubernetes TopologySpreadConstraint list. When unset and replicas >= 2, the chart spreads pods across kubernetes.io/hostname. An explicit empty list disables the default.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "injector": {
+      "type": "object",
+      "description": "Sidecar injector webhook (Ferrum binary in injector mode). Not available in ferrum-gateway.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "listenPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "requireAnnotation": {
+          "type": "boolean",
+          "description": "Require a per-pod opt-in annotation/label before injecting. Independent of this gate, pods with spec.hostNetwork: true are never injected -- they share the node's network namespace, so capture rules would rewrite the node's own iptables and sidecar listeners would bind node-wide; such pods are admitted unmodified and logged."
+        },
+        "failurePolicy": {
+          "type": "string",
+          "enum": [
+            "Fail",
+            "Ignore"
+          ]
+        },
+        "caBundle": {
+          "type": "string",
+          "description": "Base64-encoded PEM CA that validates the injector webhook serving certificate. Mutually exclusive with certManager.injectCaFrom. Required (exactly one trust source) when injector.enabled=true."
+        },
+        "certManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "injectCaFrom": {
+              "type": "string",
+              "description": "cert-manager.io/inject-ca-from value (namespace/certificate-name). Mutually exclusive with caBundle. Empty disables the annotation."
+            }
+          }
+        },
+        "namespaceSelector": {
+          "type": "object",
+          "description": "Additional Kubernetes LabelSelector matchExpressions for the mutating webhook. The chart always appends a NotIn rule for the Helm release namespace at render time; see charts/ferrum-mesh/README.md.",
+          "additionalProperties": true
+        },
+        "podSecurityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes PodSecurityContext, rendered verbatim.",
+          "additionalProperties": true
+        },
+        "securityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes container SecurityContext, rendered verbatim.",
+          "additionalProperties": true
+        },
+        "resources": {
+          "type": "object",
+          "description": "Free-form Kubernetes ResourceRequirements.",
+          "additionalProperties": true
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "secretName": {
+              "type": "string"
+            },
+            "certPath": {
+              "type": "string"
+            },
+            "keyPath": {
+              "type": "string"
+            }
+          }
+        },
+        "env": {
+          "type": "object",
+          "description": "Free-form injector env map.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "probes": {
+          "$ref": "#/definitions/workloadProbes"
+        },
+        "shutdownDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds",
+          "description": "FERRUM_SHUTDOWN_DRAIN_SECONDS for injector mode: seconds the webhook waits for in-flight admission connections after SIGTERM. Counts against terminationGracePeriodSeconds."
+        },
+        "shutdownPreStopSeconds": {
+          "$ref": "#/definitions/shutdownSeconds",
+          "description": "Seconds of native lifecycle.preStop.sleep before SIGTERM, covering kube-proxy endpoint removal for the failurePolicy=Fail webhook. Requires Kubernetes 1.29+ (already the injector floor); 0 omits the hook. Counts against terminationGracePeriodSeconds."
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Must be at least shutdownPreStopSeconds + shutdownDrainSeconds + 5s process-exit slack. Injector mode runs none of the serving shutdown stages, so the additive serving budget does not apply."
+        },
+        "topologySpreadConstraints": {
+          "type": "array",
+          "description": "Optional Kubernetes TopologySpreadConstraint list. When unset and replicas >= 2, the chart spreads pods across kubernetes.io/hostname. An explicit empty list disables the default.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "ambient": {
+      "type": "object",
+      "description": "Ambient mesh DaemonSet (Ferrum binary in mesh mode with ambient topology). Not available in ferrum-gateway.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "captureMode": {
+          "type": "string"
+        },
+        "extraVolumes": {
+          "type": "array",
+          "description": "Free-form extra ambient/NodeWaypoint pod volumes (Kubernetes Volume objects), e.g. the frontend DTLS cert/key a NodeWaypoint UDP/DTLS service listener terminates with.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "extraVolumeMounts": {
+          "type": "array",
+          "description": "Free-form extra ambient/NodeWaypoint container volume mounts (Kubernetes VolumeMount objects), e.g. the DTLS material at FERRUM_DTLS_CERT_PATH / FERRUM_DTLS_KEY_PATH.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "udpNodePreflight": {
+          "type": "object",
+          "description": "Privileged one-shot Ambient UDP node preflight init container for the settled host-netns placement. It runs in the ambient pod itself so Kubernetes orders it before the steady-state proxy container, and reads target pids through a read-only host /proc mount instead of pod-scoped hostPID. The ambient pod disables automatic ServiceAccount token projection and mounts a short-lived kube-api-access volume into the proxy always and into this init container only when no explicit FERRUM_K8S_NODE_UID is set. Disabling it never relaxes the runtime proof boundary.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "tlsSecretRefs": {
+          "type": "array",
+          "description": "Kubernetes Secrets the Ambient proxy may read for k8s:// TLS sources. Empty by default, which grants the Ambient ServiceAccount no Secret access. Each entry renders a namespaced Role restricted by resourceNames with get/list/watch.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "namespace",
+              "name"
+            ],
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                "maxLength": 63
+              },
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                "maxLength": 253
+              }
+            }
+          }
+        },
+        "spire": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "socketHostPath": {
+              "type": "string"
+            },
+            "socketMountPath": {
+              "type": "string"
+            },
+            "socketFileName": {
+              "type": "string"
+            },
+            "workloadSpiffeId": {
+              "type": "string"
+            },
+            "productionMode": {
+              "type": "boolean"
+            }
+          }
+        },
+        "env": {
+          "type": "object",
+          "description": "Free-form ambient mesh env map.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "probes": {
+          "$ref": "#/definitions/workloadProbes"
+        },
+        "admin": {
+          "$ref": "#/definitions/workloadAdmin"
+        },
+        "shutdownDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "shutdownPreStopSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "shutdownPreDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "podSecurityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes PodSecurityContext, rendered verbatim. hostNetwork and the container capability set are decided by the datapath, not here.",
+          "additionalProperties": true
+        },
+        "securityContext": {
+          "$ref": "#/definitions/ambientSecurityContext"
+        },
+        "resources": {
+          "$ref": "#/definitions/workloadResources"
+        },
+        "priorityClassName": {
+          "type": "string"
+        }
+      }
+    },
+    "eastWest": {
+      "type": "object",
+      "description": "East-west gateway Deployment (Ferrum binary in mesh mode with east_west_gateway topology). Not available in ferrum-gateway.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "replicas": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "listenPort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "env": {
+          "type": "object",
+          "description": "Free-form east-west gateway env map.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "probes": {
+          "$ref": "#/definitions/workloadProbes"
+        },
+        "admin": {
+          "$ref": "#/definitions/workloadAdmin"
+        },
+        "shutdownDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "shutdownPreStopSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "shutdownPreDrainSeconds": {
+          "$ref": "#/definitions/shutdownSeconds"
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "podSecurityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes PodSecurityContext, rendered verbatim.",
+          "additionalProperties": true
+        },
+        "securityContext": {
+          "type": "object",
+          "description": "Free-form Kubernetes container SecurityContext, rendered verbatim.",
+          "additionalProperties": true
+        },
+        "resources": {
+          "$ref": "#/definitions/workloadResources"
+        },
+        "priorityClassName": {
+          "type": "string"
+        },
+        "topologySpreadConstraints": {
+          "type": "array",
+          "description": "Optional Kubernetes TopologySpreadConstraint list. When unset and replicas >= 2, the chart spreads pods across kubernetes.io/hostname. An explicit empty list disables the default.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "observability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allowedCidrs": {
+              "type": "string"
+            },
+            "bearerToken": {
+              "$ref": "#/definitions/secretSource"
+            },
+            "serviceMonitor": {
+              "$ref": "#/definitions/prometheusMonitor"
+            },
+            "podMonitor": {
+              "$ref": "#/definitions/prometheusMonitor"
+            }
+          }
+        },
+        "dashboards": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "sidecarLabel": {
+              "type": "string"
+            },
+            "sidecarLabelValue": {
+              "type": "string"
+            },
+            "labels": {
+              "type": "object",
+              "description": "Free-form extra labels on the dashboard ConfigMap.",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "integer",
+                  "boolean"
+                ]
+              }
+            },
+            "annotations": {
+              "type": "object",
+              "description": "Free-form annotations on the dashboard ConfigMap.",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "integer",
+                  "boolean"
+                ]
+              }
+            },
+            "configMapName": {
+              "type": "string"
+            }
+          }
+        },
+        "alerts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "certExpiringSeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "svidExpiringCriticalSeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cpStaleConfigSeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "policyDenyRatePerSecond": {
+              "type": "number",
+              "minimum": 0
+            },
+            "mtlsHandshakeFailureRatePerSecond": {
+              "type": "number",
+              "minimum": 0
+            },
+            "injectorFailureRatePerSecond": {
+              "type": "number",
+              "minimum": 0
+            },
+            "federationBundleStaleSeconds": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "nodeAgent": {
+      "type": "object",
+      "description": "Node-agent DaemonSet (Ferrum binary in node_agent mode). Not available in ferrum-gateway.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "SIGTERM-to-SIGKILL floor for the node-agent DaemonSet. node_agent mode has no drain stage and the DaemonSet sits behind no Service, so there is deliberately no shutdownDrainSeconds and no preStop here."
+        },
+        "env": {
+          "type": "object",
+          "description": "Free-form node-agent env map.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            }
+          }
+        },
+        "captureMode": {
+          "type": "string"
+        },
+        "proxyMode": {
+          "type": "string"
+        },
+        "proxyUid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ingressRedirectIfaces": {
+          "type": "string",
+          "description": "Comma-separated explicit host interfaces for the optional NodeWaypoint tc ingress redirect (maximum 16); empty disables it. The node agent never auto-selects or broadens this set and keeps readiness false unless the exact set completely covers supported per-family remote PodCIDR/InternalIP route evidence. Complete evidence contributes regardless of peer Ready health; incomplete non-Ready joining/rebooting/draining Nodes are ignored, while incomplete Ready=True evidence fails closed. Single-node/no-remote-evidence and alternate-policy-routing topologies are unsupported; leave empty when there is no off-node path."
+        },
+        "trustedKubeletProbeSourceIps": {
+          "type": "string"
+        },
+        "podRegistryDir": {
+          "type": "string"
+        },
+        "cgroupRoot": {
+          "type": "string"
+        },
+        "bpfFsPath": {
+          "type": "string"
+        },
+        "admin": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "bindAddress": {
+              "type": "string"
+            },
+            "port": {
+              "description": "Admin HTTP listen port. Accepts an integer or canonical 0\u201365535 numeric string so Helm --set-string (used by Cross-frozen live automation) still validates.",
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
+                }
+              ]
+            },
+            "httpsPort": {
+              "description": "Admin HTTPS listen port. Default 0 disables HTTPS until admin.tls is configured. Accepts integer or numeric string.",
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]{1,5}$"
+                }
+              ]
+            },
+            "tls": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "secretName": {
+                  "type": "string"
+                },
+                "mountPath": {
+                  "type": "string"
+                },
+                "certKey": {
+                  "type": "string"
+                },
+                "keyKey": {
+                  "type": "string"
+                },
+                "clientCaKey": {
+                  "type": "string"
+                },
+                "crlKey": {
+                  "type": "string"
+                }
+              }
+            },
+            "metricsScrape": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "fallbackMode": {
+          "type": "string"
+        },
+        "capture": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "includeCidrs": {
+              "type": "string"
+            },
+            "excludeCidrs": {
+              "type": "string"
+            },
+            "excludePorts": {
+              "type": "string"
+            }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "description": "Free-form Kubernetes ResourceRequirements.",
+          "additionalProperties": true
+        },
+        "security": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "readOnlyRootFilesystem": {
+              "type": "boolean"
+            },
+            "allowPrivilegeEscalation": {
+              "type": "boolean"
+            },
+            "addCapPerfmon": {
+              "type": "boolean"
+            },
+            "dropCapSysAdmin": {
+              "type": "boolean"
+            },
+            "seccompProfile": {
+              "type": "object",
+              "description": "Free-form Kubernetes SeccompProfile passed through verbatim.",
+              "additionalProperties": true
+            }
+          }
+        },
+        "cni": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "chainedWith": {
+              "type": "string"
+            },
+            "hostBinDir": {
+              "type": "string"
+            },
+            "hostConfDir": {
+              "type": "string"
+            },
+            "confFileName": {
+              "type": "string"
+            },
+            "hostSocketDir": {
+              "type": "string"
+            },
+            "socketFileName": {
+              "type": "string"
+            },
+            "rollback": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "readyTimeoutSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                },
+                "publishTimeoutSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                },
+                "pollIntervalSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 300
+                }
+              }
+            },
+            "uninstall": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "timeoutSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 3600
+                },
+                "tolerations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                },
+                "resources": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        },
+        "priorityClassName": {
+          "type": "string"
+        },
+        "probes": {
+          "$ref": "#/definitions/workloadProbes"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "ambient": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          }
+        },
+        "required": [
+          "ambient"
+        ]
+      },
+      "then": {
+        "properties": {
+          "nodeAgent": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            },
+            "required": [
+              "enabled"
+            ]
+          }
+        },
+        "required": [
+          "nodeAgent"
+        ]
+      }
+    }
+  ],
+  "definitions": {
+    "secretSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "value": {
+          "type": "string"
+        },
+        "existingSecret": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          }
+        },
+        "valueFrom": {
+          "type": "object",
+          "description": "Free-form Kubernetes EnvVarSource.",
+          "additionalProperties": true
+        }
+      }
+    },
+    "shutdownSeconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "workloadAdmin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bindAddress": {
+          "type": "string"
+        },
+        "httpPort": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "allowInsecureHttp": {
+          "type": "boolean"
+        },
+        "allowedCidrs": {
+          "type": "string"
+        },
+        "httpsPort": {
+          "description": "Admin HTTPS listen port. Default 0 disables HTTPS until admin.tls is configured. Accepts integer or numeric string so Helm --set-string still validates.",
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]{1,5}$"
+            }
+          ]
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secretName": {
+              "type": "string"
+            },
+            "mountPath": {
+              "type": "string"
+            },
+            "certKey": {
+              "type": "string"
+            },
+            "keyKey": {
+              "type": "string"
+            },
+            "clientCaKey": {
+              "type": "string"
+            },
+            "crlKey": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ambientSecurityContext": {
+      "type": "object",
+      "description": "Explicit ambient container SecurityContext. Only the keys listed here are read by the template, so unknown keys are REJECTED rather than silently ignored: runAsUser/runAsGroup are decided by the capture mode, allowPrivilegeEscalation defaults to false for Restricted (an explicit true is an operator override), and the capability set is a datapath requirement. capabilities.drop must stay [ALL] (omit the key for the default; an explicit empty list is rejected). capabilities.add merges on top of the required NET_ADMIN/NET_RAW (plus BPF/PERFMON for NodeWaypoint and SYS_ADMIN/SYS_PTRACE for in-netns capture) set and can never remove one. ALL and CAP_ALL are rejected in add: they would re-grant the complete Linux capability set after drop ALL. Required capability names are rendered unquoted.",
+      "additionalProperties": false,
+      "properties": {
+        "allowPrivilegeEscalation": {
+          "type": "boolean"
+        },
+        "readOnlyRootFilesystem": {
+          "type": "boolean"
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "drop": {
+              "type": "array",
+              "description": "Must remain [\"ALL\"] (omit the key for that default). An explicit empty list is rejected rather than rewritten. The rendered add list is the complete privilege surface.",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^(CAP_)?[A-Z][A-Z0-9_]*$"
+              }
+            },
+            "add": {
+              "type": "array",
+              "description": "Extra named capabilities merged on top of the datapath minimum. Required capabilities are always rendered regardless of this list. Names must match ^(CAP_)?[A-Z][A-Z0-9_]*$; empty strings and YAML punctuation are rejected. ALL and CAP_ALL are rejected: they would re-grant the complete Linux capability set after drop ALL.",
+              "items": {
+                "type": "string",
+                "pattern": "^(CAP_)?[A-Z][A-Z0-9_]*$",
+                "minLength": 1,
+                "not": {
+                  "enum": ["ALL", "CAP_ALL"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "workloadResources": {
+      "type": "object",
+      "description": "Kubernetes ResourceRequirements. Serving workloads require non-empty requests.cpu and requests.memory.",
+      "additionalProperties": true
+    },
+    "prometheusMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "interval": {
+          "type": "string"
+        },
+        "scrapeTimeout": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "tlsConfig": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "workloadProbes": {
+      "type": "object",
+      "description": "Per-workload health probes. Where an admin listener exists, liveness/startup use `ferrum-edge health --live` (GET /live) and readiness uses `ferrum-edge health` (GET /health). East-west uses the same drain-aware admin health pair. Injector defaults use a TCP probe on the webhook port. Overrides are per-probe (startup/liveness/readiness) so handlers cannot be silently coupled; when startup.override is unset, templates may still fall back to the liveness handler for backward compatibility.",
+      "additionalProperties": false,
+      "properties": {
+        "startup": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "failureThreshold": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "periodSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "override": {
+              "type": "object",
+              "description": "Custom startup handler (exec/httpGet/tcpSocket) replacing the computed default. When unset, the rendered startup probe falls back to the liveness handler (including any liveness.override) unless a workload template classifies startup independently."
+            }
+          }
+        },
+        "liveness": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "initialDelaySeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "periodSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "override": {
+              "type": "object",
+              "description": "Custom liveness handler (exec/httpGet/tcpSocket) replacing the computed default. Also used by startup when startup.override is unset (backward-compatible fallback)."
+            }
+          }
+        },
+        "readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "initialDelaySeconds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "periodSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "failureThreshold": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "override": {
+              "type": "object",
+              "description": "Custom readiness handler (exec/httpGet/tcpSocket) replacing the computed default."
+            }
+          }
+        }
+      }
+    }
+  }
+}

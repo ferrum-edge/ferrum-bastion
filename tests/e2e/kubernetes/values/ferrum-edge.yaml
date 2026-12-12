@@ -1,0 +1,15 @@
+# kind e2e overrides, layered on kubernetes/helm/values-profiles/api-management/ferrum-edge.yaml.
+# Everything else (database mode, admin TLS on 9443 only, 2 replicas, NetworkPolicy, probes) is the
+# profile under test.
+service:
+  type: ClusterIP   # kind has no LoadBalancer implementation
+env:
+  # The e2e test backend is an in-cluster Service (private IP); the profile's `public` would refuse it.
+  # FERRUM_BACKEND_ALLOW_IPS: docs/configuration.md:1084 (default `both`).
+  FERRUM_BACKEND_ALLOW_IPS: both
+  # Faster propagation of the test proxy to the second replica (default 30, minimum 1).
+  # FERRUM_DB_POLL_INTERVAL: docs/configuration.md:242.
+  FERRUM_DB_POLL_INTERVAL: "5"
+  FERRUM_LOG_LEVEL: info
+commonLabels:
+  bastion.ferrumedge.com/environment: e2e

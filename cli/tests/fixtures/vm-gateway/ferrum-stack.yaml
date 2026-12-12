@@ -1,0 +1,51 @@
+# A standalone Ferrum Edge gateway on Linux hosts you already run (Ansible + systemd), file mode:
+# the resources document below is yours (or GitForgeOps'); Bastion only ships it to the hosts.
+#
+#   export FERRUM_EDGE_ADMIN_JWT=... FERRUM_EDGE_BASIC_AUTH_HMAC=... FERRUM_EDGE_METRICS_BEARER=...
+#   ferrum-bastion lock && ferrum-bastion deploy --env staging
+#
+# Secret values reach ansible-playbook only through its environment (BASTION_SECRET_*), and the
+# hosts only as /etc/ferrum/ferrum-edge.secrets.env (0640 root:ferrum).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: edge-gw
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: gateway             # edge file mode, 2 replicas
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+      backendAllowIps: public
+  secrets:
+    edgeAdminJwt: {env: FERRUM_EDGE_ADMIN_JWT}
+    edgeBasicAuthHmac: {env: FERRUM_EDGE_BASIC_AUTH_HMAC}
+    edgeMetricsBearer: {env: FERRUM_EDGE_METRICS_BEARER}
+  environments:
+    - name: staging
+      targets:
+        - name: dc1
+          type: vm
+          vm:
+            installMethod: binary   # sha256-verified release binary under the canonical unit
+            hosts:
+              - {name: gw-1, address: 10.20.0.11, user: ubuntu}
+              - {name: gw-2, address: 10.20.0.12, user: ubuntu}
+    - name: production
+      protected: true
+      promotesFrom: staging
+      rollout: {waves: [[dc1], [dc2]], haltOnFailure: true}
+      targets:
+        - name: dc1
+          type: vm
+          vm:
+            hosts:
+              - {name: gw-a1, address: 10.30.0.11, user: ubuntu}
+              - {name: gw-a2, address: 10.30.0.12, user: ubuntu}
+        - name: dc2
+          type: vm
+          vm:
+            hosts:
+              - {name: gw-b1, address: 10.40.0.11, user: ubuntu}
+              - {name: gw-b2, address: 10.40.0.12, user: ubuntu}

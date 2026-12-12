@@ -1,0 +1,34 @@
+- name: Check the container runtime
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_runtime_bin }}"
+  register: ferrum_edge_runtime_stat
+
+- name: Require the container runtime (role ferrum_container_runtime)
+  ansible.builtin.assert:
+    that: ferrum_edge_runtime_stat.stat.executable | default(false)
+    fail_msg: "{{ ferrum_edge_runtime_bin }} not found; apply ferrum_container_runtime first."
+    quiet: true
+
+- name: Look up the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_edge_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_edge_image }}"]
+  register: ferrum_edge_image_inspect
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Pull the pinned image
+  ansible.builtin.command:
+    argv: ["{{ ferrum_edge_runtime_bin }}", pull, "{{ ferrum_edge_image }}"]
+  when: ferrum_edge_image_inspect.rc != 0
+  changed_when: true
+  notify: Restart ferrum-edge
+
+- name: Install the container systemd unit
+  ansible.builtin.template:
+    src: ferrum-edge.container.service.j2
+    dest: /etc/systemd/system/ferrum-edge.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart ferrum-edge

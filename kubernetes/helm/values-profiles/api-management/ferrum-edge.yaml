@@ -1,0 +1,59 @@
+# Profile: api-management - release ferrum-edge. Database mode (PostgreSQL), 2 replicas, small.
+mode: database
+image:
+  repository: docker.io/ferrumedge/ferrum-edge
+  # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
+  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  pullPolicy: IfNotPresent
+replicaCount: 2
+ferrumNamespace: ferrum
+# Admin API over TLS only, reachable in-cluster through the admin Service
+# <release>-ferrum-gateway-admin:9443. The computed probes switch to
+# `ferrum-edge health --tls --tls-no-verify` (verified in the kind e2e; see kubernetes/README.md).
+ports:
+  adminHttp: 0
+admin:
+  bindAddress: 0.0.0.0
+  service:
+    enabled: true
+  jwtSecret:
+    existingSecret:
+      name: ferrum-edge-credentials
+      key: admin-jwt-secret
+tls:
+  admin:
+    enabled: true
+    secretName: ferrum-edge-admin-tls
+database:
+  type: postgres
+  existingSecret:
+    name: ferrum-edge-db
+    urlKey: url
+env:
+  FERRUM_LOG_LEVEL: warn
+  # Nexus requires public-only backend egress unless NEXUS_ALLOW_PRIVATE_UPSTREAMS=true.
+  FERRUM_BACKEND_ALLOW_IPS: public
+extraEnv:
+  # Required before any basic_auth API is published (Nexus publishes basic_auth APIs).
+  - name: FERRUM_BASIC_AUTH_HMAC_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: ferrum-edge-credentials
+        key: basic-auth-hmac-secret
+resources:
+  requests: {cpu: 250m, memory: 64Mi}
+  limits: {cpu: "2", memory: 256Mi}
+service:
+  type: LoadBalancer
+networkPolicy:
+  enabled: true
+  # Admin (9443) only from Foundry and Nexus pods in this namespace; proxy ports stay open.
+  allowedPodSelectors:
+    - matchExpressions:
+        - key: app.kubernetes.io/instance
+          operator: In
+          values: [ferrum-foundry, ferrum-nexus]
+commonLabels:
+  bastion.ferrumedge.com/stack: example
+  bastion.ferrumedge.com/environment: staging
+  bastion.ferrumedge.com/ownership: managed

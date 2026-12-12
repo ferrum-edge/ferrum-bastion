@@ -1,0 +1,47 @@
+# Argo CD Application: deploy the Bastion-rendered ferrum-edge release from YOUR deployment repo.
+#
+# Ownership boundary (ADR-0005):
+#   - Argo CD owns the SYNC of the Bastion-rendered application releases (ferrum-edge, ferrum-foundry,
+#     ferrum-nexus) once you hand them to it. Do not also run `deploy.sh`, `ferrum-bastion deploy`
+#     or `helm upgrade` against the same release: never point two tools at one release.
+#   - GitForgeOps (or you) owns gateway RESOURCES (proxies, consumers, upstreams, plugin configs)
+#     through the Edge admin API or file-mode documents. Argo CD must never manage those.
+#   - Secrets are not in Git: they come from the Bastion CLI or from ExternalSecrets
+#     (kubernetes/manifests/externalsecrets/), applied before these Applications sync.
+#
+# Repo layout assumed: `ferrum-bastion render` output committed under
+# rendered/<stack>/<environment>/<target>/ (render contract section 1). The examples use stack
+# `acme`, environment `prod` and a Kubernetes target NAMED `kubernetes`; use your target's name, i.e.
+#   rendered/acme/prod/kubernetes/helm/vendor/ferrum-gateway/   (chart, verbatim)
+#   rendered/acme/prod/kubernetes/values/ferrum-edge.yaml       (generated values)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ferrum-edge-prod
+  namespace: argocd
+  labels:
+    bastion.ferrumedge.com/stack: acme
+    bastion.ferrumedge.com/environment: prod
+  # No resources-finalizer: deleting this Application leaves the release running. Add
+  # resources-finalizer.argocd.argoproj.io only if deleting the Application should delete Edge.
+spec:
+  project: ferrum
+  source:
+    repoURL: https://git.example.com/platform/ferrum-deploy.git
+    targetRevision: main
+    path: rendered/acme/prod/kubernetes/helm/vendor/ferrum-gateway
+    helm:
+      releaseName: ferrum-edge          # fixed by the render contract
+      valueFiles:
+        - ../../../values/ferrum-edge.yaml
+  destination:
+    server: https://prod.k8s.example.com   # the production cluster as registered in Argo CD
+    namespace: ferrum
+  # Production is synced MANUALLY (no `automated` block): a merge to the deployment repo must not
+  # roll out to a protected environment without an operator choosing when (approval, maintenance
+  # window, wave order). Add `automated: {prune: true, selfHeal: true}` only for non-protected
+  # environments, or pair it with AppProject syncWindows that match your maintenance windows.
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=false           # the namespace comes from manifests/ (PSA labels)
+      - ServerSideApply=true

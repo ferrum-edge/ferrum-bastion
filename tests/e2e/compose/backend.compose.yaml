@@ -1,0 +1,38 @@
+# Test fixture only (not part of the bundle): a tiny HTTP backend on the bundle's private network,
+# answering 200 {"backend":"ok"} on :8081. Uses the catalog-pinned nginx image
+# (catalog/dependencies.yaml) so the test needs no extra third-party image.
+services:
+  backend:
+    image: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    profiles: [edge]
+    configs:
+      - source: e2e-backend-conf
+        target: /etc/nginx/conf.d/default.conf
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+      start_interval: 1s
+    networks:
+      - bastion
+    labels:
+      com.ferrumedge.bastion.stack: ${BASTION_STACK}
+      com.ferrumedge.bastion.environment: ${BASTION_ENVIRONMENT}
+      com.ferrumedge.bastion.ownership: managed
+  edge:
+    depends_on:
+      backend:
+        condition: service_healthy
+
+configs:
+  e2e-backend-conf:
+    content: |
+      server {
+        listen 8081;
+        location / {
+          default_type application/json;
+          return 200 '{"backend":"ok","path":"$$uri"}';
+        }
+      }

@@ -1,0 +1,38 @@
+# Local evaluation on one workstation with Docker Compose: Ferrum Edge in database mode backed by
+# the evaluation PostgreSQL service, plus Ferrum Foundry (static token auth, evaluation only).
+#
+#   ferrum-bastion validate
+#   ferrum-bastion lock
+#   ferrum-bastion deploy --env dev     # renders, writes 0600 secret files, docker compose up --wait
+#   ferrum-bastion status --env dev
+#   ferrum-bastion destroy --env dev --confirm dev [--delete-data]
+#
+# Every published port binds to 127.0.0.1; the Edge admin port always does. Generated secrets
+# live in .bastion/secrets/<stack>/<env>/ (mode 0600), never in rendered/.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: demo
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: local
+  products:
+    edge:
+      enabled: true
+      mode: database          # file mode (the profile default) needs no database
+      database: edge
+    foundry:
+      enabled: true           # static auth: refused in protected environments
+    # nexus:
+    #   enabled: true         # Nexus publishes no image: `ferrum-bastion build nexus` first
+  databases:
+    edge: {engine: postgres, ownership: managed, version: "16"}   # compose `postgres` service
+  environments:
+    - name: dev
+      targets:
+        - name: local
+          type: compose
+          compose:
+            bindAddress: 127.0.0.1
+            ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000, foundry: 3000}

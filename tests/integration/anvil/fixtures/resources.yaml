@@ -1,0 +1,23 @@
+# Ferrum Edge file-mode resources for the Anvil integration test (test content only; Bastion never
+# writes gateway resources for customers, ADR-0005). The backend is a busybox httpd container named
+# bastion-anvil-it-backend on the test's user-defined Docker network.
+version: "1"
+proxies:
+  - id: acceptance-backend
+    name: acceptance-backend
+    listen_path: /acceptance
+    backend_scheme: http
+    backend_host: bastion-anvil-it-backend
+    backend_port: 8080
+    strip_listen_path: true
+  - id: hosted-backend
+    name: hosted-backend
+    hosts: [example.com]
+    listen_path: /hosted
+    backend_scheme: http
+    backend_host: bastion-anvil-it-backend
+    backend_port: 8080
+    strip_listen_path: true
+consumers: []
+upstreams: []
+plugin_configs: []

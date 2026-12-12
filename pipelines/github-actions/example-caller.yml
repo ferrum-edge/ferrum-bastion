@@ -1,0 +1,98 @@
+# Example caller for bastion-reusable.yml (copy both to .github/workflows/ in your stack repository).
+#
+# Pull requests: validate + lock --check + plan for staging and production (no deploy, no approval,
+#                no cloud identity: the plan jobs get `contents: read` only and the reusable plan job
+#                never logs in to a cloud).
+# Push to main:  plan + approval-gated deploy to staging, then production. Approvals come from the
+#                GitHub Environments `staging` and `production` (Settings > Environments: required
+#                reviewers, "Prevent self-review", deployment branch rule = main). Only the deploy job
+#                requests an OIDC token, after approval; restrict the deploy role's trust policy to
+#                this repository's environments (subject `repo:<owner>/<repo>:environment:<name>`).
+#
+# Non-secret identifiers come from repository or environment variables (vars.*). No cloud key or
+# token is stored as a GitHub secret: cloud access is OIDC; ferrum-bastion resolves secret references
+# itself at deploy time (ADR-0006).
+name: ferrum-stack
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["ferrum-stack.yaml", "ferrum-stack.lock", "gateway/**", "ci/ferrum-bastion/**", ".github/workflows/*bastion*"]
+  push:
+    branches: [main]
+    paths: ["ferrum-stack.yaml", "ferrum-stack.lock", "gateway/**", "ci/ferrum-bastion/**", ".github/workflows/*bastion*"]
+
+permissions: {}
+
+# Serialize push-to-main releases so a newer staging deploy cannot supersede staging promotion
+# evidence while an earlier run is waiting for production approval.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'ferrum-bastion-release' || format('ferrum-bastion-pr-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: false
+
+jobs:
+  plan-staging:
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: staging
+      deploy: false
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}
+
+  plan-production:
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: production
+      deploy: false
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}
+
+  deploy-staging:
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: staging
+      deploy: true
+      cloud: aws
+      aws-role-to-assume: ${{ vars.BASTION_AWS_DEPLOY_ROLE_ARN }}
+      aws-region: ${{ vars.BASTION_AWS_REGION }}
+      cluster-login: eks
+      cluster-name: ${{ vars.BASTION_STAGING_EKS_CLUSTER }}
+      cluster-location: ${{ vars.BASTION_AWS_REGION }}
+      kube-context: staging-eks
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}
+
+  deploy-production:
+    needs: [deploy-staging]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/bastion-reusable.yml
+    with:
+      environment: production
+      promotes-from: staging
+      deploy: true
+      cloud: aws
+      aws-role-to-assume: ${{ vars.BASTION_AWS_DEPLOY_ROLE_ARN }}
+      aws-region: ${{ vars.BASTION_AWS_REGION }}
+      cluster-login: eks
+      cluster-name: ${{ vars.BASTION_PRODUCTION_EKS_CLUSTER }}
+      cluster-location: ${{ vars.BASTION_AWS_REGION }}
+      kube-context: production-eks
+      bastion-version: ${{ vars.BASTION_VERSION }}
+      bastion-asset: ${{ vars.BASTION_ASSET }}
+      bastion-sha256: ${{ vars.BASTION_SHA256 }}

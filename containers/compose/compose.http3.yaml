@@ -1,0 +1,23 @@
+# HTTP/3 overlay for the Compose bundle (render contract section 2: FERRUM_EDGE_ENABLE_HTTP3=true).
+#
+# Compose cannot add a port conditionally, so the UDP publish lives in this overlay. Enable HTTP/3 by
+# setting BOTH in bastion.env:
+#   FERRUM_EDGE_ENABLE_HTTP3=true
+#   COMPOSE_FILE=compose.yaml:compose.http3.yaml
+# (or pass `-f compose.yaml -f compose.http3.yaml`). The overlay also forces FERRUM_ENABLE_HTTP3=true.
+#
+# The QUIC listener starts only with frontend TLS material (ferrum-edge docs/http3.md:32-50), e.g.
+# FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE in edge.env (inline PEM or a
+# vault:// aws:// azure:// gcp:// reference; docs/configuration.md:132-135). The image does not
+# EXPOSE UDP (Dockerfile.release:34), hence the explicit /udp publish. Every network hop between
+# clients and this host must carry UDP on the HTTPS port.
+#
+# The UDP port is published N:N like the TCP ports in compose.yaml: Edge advertises
+# `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (docs/http3.md:41-45) and compose.yaml sets
+# FERRUM_PROXY_HTTPS_PORT to FERRUM_EDGE_HTTPS_PORT, so the advertised port is the published one.
+services:
+  edge:
+    environment:
+      FERRUM_ENABLE_HTTP3: "true"
+    ports:
+      - "${BASTION_BIND_ADDRESS:-127.0.0.1}:${FERRUM_EDGE_HTTPS_PORT:-8443}:${FERRUM_EDGE_HTTPS_PORT:-8443}/udp"

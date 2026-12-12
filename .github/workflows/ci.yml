@@ -1,0 +1,213 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  STRICT: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  catalog:
+    name: Catalog and profiles
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - name: Verify catalog, releases, profiles, examples and vendored charts
+        run: make catalog
+
+  cli:
+    name: CLI (fmt, clippy, test, deny)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch of 2026-03-27; upstream publishes no vX.Y.Z tags
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: cargo-deny
+      - run: make cli-test
+
+  lint:
+    name: Lint (YAML, shell, Helm, Ansible, OpenTofu)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: shellcheck
+      - name: Install pinned helm, tofu, kubectl, kubeconform and actionlint (sha256-verified)
+        run: scripts/ci/install-tools.sh helm tofu kubectl kubeconform actionlint
+      - run: make lint
+
+  security:
+    name: Secret and IaC scanning
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - name: Install pinned gitleaks (sha256-verified)
+        run: scripts/ci/install-tools.sh gitleaks
+      - run: make security
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: zizmor
+      - name: Audit GitHub Actions workflows
+        run: zizmor --offline --min-severity medium .github/workflows pipelines/github-actions
+
+  unit:
+    name: Repository invariants and suite-release tool
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - run: make test-unit
+
+  terraform:
+    name: Terraform blueprints (mocked providers, policy scans)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: shellcheck,trivy
+      - name: Install pinned tofu (sha256-verified)
+        run: scripts/ci/install-tools.sh tofu
+      - run: make test-terraform
+
+  ansible:
+    name: Ansible against a systemd container
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install pinned Python tools and collections
+        run: |
+          python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+          ansible-galaxy collection install -r scripts/ci/requirements-ansible.yml -p "$RUNNER_TEMP/collections"
+      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2.90.2
+        with:
+          tool: shellcheck
+      - name: Converge, drift, upgrade, remove and cloud-init
+        env:
+          BASTION_IT_COLLECTIONS_PATH: ${{ runner.temp }}/collections
+        run: make test-ansible
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ansible-evidence
+          path: tests/integration/ansible/.work/evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e-compose:
+    name: E2E Docker Compose (real containers)
+    needs: [catalog, cli]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch of 2026-03-27; upstream publishes no vX.Y.Z tags
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+      - run: make cli-build
+      - run: make e2e-compose
+      - name: Upload deployment summary and redacted logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-compose-evidence
+          path: tests/e2e/compose/.work/evidence/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  e2e-kind:
+    name: E2E Kubernetes (kind)
+    needs: [catalog, cli]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable branch of 2026-03-27; upstream publishes no vX.Y.Z tags
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+      - name: Install pinned kind, kubectl and helm (sha256-verified)
+        run: scripts/ci/install-tools.sh kind kubectl helm
+      - run: make cli-build
+      - run: make e2e-kind
+      - name: Upload deployment summary and redacted logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-kind-evidence
+          path: tests/e2e/kubernetes/.work/evidence/
+          if-no-files-found: ignore
+          retention-days: 14

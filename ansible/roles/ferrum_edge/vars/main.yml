@@ -1,0 +1,48 @@
+# Derived values (not inputs).
+ferrum_edge_arch_map:
+  x86_64: x86_64
+  amd64: x86_64
+  aarch64: aarch64
+  arm64: aarch64
+ferrum_edge_arch: "{{ ferrum_edge_arch_map[ansible_facts['architecture']] | default('unsupported') }}"
+ferrum_edge_asset_name: "ferrum-edge-linux-{{ ferrum_edge_arch }}"
+ferrum_edge_release_base: "https://github.com/ferrum-edge/ferrum-edge/releases/download/v{{ ferrum_edge_version }}/"
+ferrum_edge_asset_url: >-
+  {{ (ferrum_edge_binary_url | default('', true) or ferrum_edge_release_base) ~
+     (ferrum_edge_asset_name if (ferrum_edge_binary_url | default('', true) or ferrum_edge_release_base) is match('.*/$') else '') }}
+ferrum_edge_expected_sha256: "{{ ferrum_edge_binary_sha256[ferrum_edge_arch] | default('') }}"
+ferrum_edge_staged_binary: "{{ ferrum_edge_download_dir }}/ferrum-edge-{{ ferrum_edge_version }}-linux-{{ ferrum_edge_arch }}"
+# Variables the role owns in ferrum-edge.env (refused in ferrum_edge_env).
+ferrum_edge_reserved_env: [FERRUM_MODE, FERRUM_NAMESPACE, FERRUM_FILE_CONFIG_PATH, FERRUM_DP_CP_GRPC_URLS]
+ferrum_edge_role_env: >-
+  {{ {'FERRUM_MODE': ferrum_edge_mode, 'FERRUM_NAMESPACE': ferrum_edge_namespace}
+     | combine({'FERRUM_FILE_CONFIG_PATH': ferrum_edge_resources_path} if ferrum_edge_mode == 'file' else {})
+     | combine({'FERRUM_DP_CP_GRPC_URLS': ferrum_edge_cp_grpc_urls} if ferrum_edge_mode == 'dp' else {}) }}
+# Secrets each mode cannot start without (ferrum-edge docs/configuration.md:145-176,240-251,493-534).
+ferrum_edge_required_secrets_by_mode:
+  file: []
+  database: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL]
+  cp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_CP_DP_GRPC_JWT_SECRET]
+  dp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_CP_DP_GRPC_JWT_SECRET]
+ferrum_edge_runtime_bin: "/usr/bin/{{ ferrum_edge_container_runtime }}"
+# Every name the container may receive (unset ones are not passed by the runtime).
+ferrum_edge_container_env_names: >-
+  {{ (((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | list)
+      + (ferrum_edge_secret_env_names.keys() | list)
+      + ferrum_edge_ref_env_names) | unique | sort }}
+ferrum_edge_ref_env_names: >-
+  {%- set names = [] -%}
+  {%- for name, refs in ferrum_edge_secret_refs | dictsort -%}
+  {%- for provider in refs | sort -%}
+  {%- set _ = names.append(name ~ '_' ~ (provider | upper)) -%}
+  {%- endfor -%}
+  {%- endfor -%}
+  {{ names }}
+# `ferrum-edge validate` of a candidate document (%s) with the deployment's non-secret settings.
+ferrum_edge_validate_cmd: >-
+  {{ (ferrum_edge_binary_path ~ ' validate --mode file --spec %s')
+     if ferrum_edge_install_method == 'binary' else
+     ([ferrum_edge_runtime_bin, 'run --rm --network none --read-only --cap-drop ALL --user 0:0']
+      + ((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | sort | map('regex_replace', '^', '--env ') | list)
+      + ['--volume %s:/tmp/resources.yaml:ro', ferrum_edge_image, 'validate --mode file --spec /tmp/resources.yaml'])
+     | join(' ') }}

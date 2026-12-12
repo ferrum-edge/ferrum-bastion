@@ -1,0 +1,33 @@
+# Inputs for cloud-native/azure/render.sh. Values are setting names and Key Vault secret NAMES only;
+# never put a secret value here.
+
+# Release and checksums: catalog/products/edge.yaml (spec.versions[].binaries).
+ferrum_edge_version = "1.0.1"
+binary_sha256 = {
+  aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+  x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+}
+
+stack_name  = "demo"
+environment = "dev"
+
+# file | database | dp
+mode = "database"
+
+# Non-secret settings (ferrum-edge docs/configuration.md).
+env = {
+  FERRUM_DB_TYPE     = "postgres"    # docs/configuration.md:240
+  FERRUM_DB_TLS_MODE = "verify-full" # docs/configuration.md:372
+}
+
+# Key Vault (RBAC model) and the secrets the VM may read. Pass the same names to main.bicep as
+# secretNames; the helper writes /run/ferrum-secrets/<SETTING> and Edge reads <SETTING>_FILE.
+key_vault_uri = "https://kv-demo-dev.vault.azure.net"
+edge_secrets = {
+  FERRUM_DB_URL                   = "ferrum-edge-db-url"
+  FERRUM_ADMIN_JWT_SECRET         = "ferrum-admin-jwt"
+  FERRUM_FRONTEND_TLS_CERT_SOURCE = "edge-tls-cert"
+  FERRUM_FRONTEND_TLS_KEY_SOURCE  = "edge-tls-key"
+}
+
+enable_http3 = false

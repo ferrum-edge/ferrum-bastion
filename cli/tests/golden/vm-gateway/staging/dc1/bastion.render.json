@@ -1,0 +1,21 @@
+{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "environment": "staging",
+  "generated": [
+    "README.md",
+    "group_vars/all/bastion.yml",
+    "inventory.yml"
+  ],
+  "generator": {
+    "name": "ferrum-bastion",
+    "version": "0.1.0"
+  },
+  "identity": {},
+  "kind": "RenderManifest",
+  "lockDigest": "<LOCK_DIGEST>",
+  "profile": "gateway",
+  "stack": "edge-gw",
+  "suite": "2026.12.0",
+  "target": "dc1",
+  "targetType": "vm"
+}

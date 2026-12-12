@@ -1,0 +1,29 @@
+# Test fixture for tests/integration/anvil/run.sh: a customer-style suite passed to
+# integrations/anvil/run-acceptance.sh through BASTION_ANVIL_OPENAPI. It names two routes that the
+# test's file-mode Edge serves (fixtures are rendered by run.sh into .work/). The server URL is a
+# placeholder that run-acceptance.sh replaces with --base-url.
+openapi: 3.0.3
+info:
+  title: Bastion Anvil integration sample routes
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8000
+    description: gateway
+paths:
+  /acceptance/:
+    get:
+      operationId: sampleRoute
+      summary: Sample route through Edge to the test backend
+      responses:
+        "200": {description: Backend answered through the gateway.}
+  /hosted/:
+    get:
+      operationId: hostScopedRoute
+      summary: Host-scoped route (Host header from an OpenAPI header parameter)
+      parameters:
+        - name: Host
+          in: header
+          required: true
+          schema: {type: string, example: example.com}
+      responses:
+        "200": {description: Routed because the Host header matched the proxy's hosts.}

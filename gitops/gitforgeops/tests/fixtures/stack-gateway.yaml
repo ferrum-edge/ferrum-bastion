@@ -1,0 +1,21 @@
+# Test fixture: gateway profile, no Nexus anywhere.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: acme-gw-plain
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: gateway
+  products:
+    gitforgeops:
+      enabled: true
+      repository:
+        owner: acme-platform
+        name: acme-gw-plain-config
+      environments: [prod]
+  environments:
+    - name: prod
+      targets:
+        - name: local
+          type: compose

@@ -1,0 +1,4 @@
+ferrum_host_in_container: >-
+  {{ ansible_facts['virtualization_role'] | default('') == 'guest'
+     and ansible_facts['virtualization_type'] | default('') in ['docker', 'podman', 'container', 'containerd', 'lxc', 'systemd-nspawn'] }}
+ferrum_host_groups: "{{ group_names | select('match', '^ferrum_') | sort }}"

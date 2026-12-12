@@ -1,0 +1,82 @@
+{{- if .Values.oauth2Proxy.enabled }}
+{{- $o := .Values.oauth2Proxy -}}
+{{- $upstream := printf "http://127.0.0.1:%s" (include "ferrum-foundry.httpPort" .) -}}
+{{- if eq $o.topology "deployment" -}}
+{{- $upstream = printf "http://%s.%s.svc:%v" (include "ferrum-foundry.fullname" .) .Release.Namespace .Values.service.port -}}
+{{- end -}}
+# oauth2-proxy alpha configuration (https://oauth2-proxy.github.io/oauth2-proxy/configuration/alpha-config).
+# It replaces the upstream starter's nginx identity glue (ferrum-foundry deploy/starter/nginx):
+# oauth2-proxy itself injects the four identity headers Foundry's trusted-proxy mode reads
+# (ferrum-foundry server/auth.ts:88-207). Client-supplied copies are replaced
+# (preserveRequestValue: false). ${...} values are substituted from the container environment,
+# which receives them from Secrets; no secret value is rendered here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ferrum-foundry.proxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" . "component" "identity-proxy") | nindent 4 }}
+data:
+  alpha-config.yaml: |
+    server:
+      bindAddress: "0.0.0.0:{{ include "ferrum-foundry.proxyPort" . }}"
+    upstreamConfig:
+      upstreams:
+        - id: foundry
+          path: /
+          uri: {{ $upstream | quote }}
+          passHostHeader: true
+          # Long Foundry operations (ACME finalize) need >= 610s (ferrum-foundry docs/deployment.md:780-786).
+          timeout: 620s
+    providers:
+      - id: oidc
+        provider: oidc
+        clientID: ${FOUNDRY_OAUTH2_CLIENT_ID}
+        clientSecret: ${FOUNDRY_OAUTH2_CLIENT_SECRET}
+        scope: {{ $o.scope | quote }}
+        code_challenge_method: S256
+        {{- with $o.allowedGroups }}
+        allowedGroups:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+        oidcConfig:
+          issuerURL: {{ $o.issuerUrl | quote }}
+          emailClaim: email
+          groupsClaim: groups
+          audienceClaims:
+            - aud
+    injectRequestHeaders:
+      - name: X-Ferrum-Auth-Secret
+        preserveRequestValue: false
+        values:
+          - secretSource:
+              fromEnv: FERRUM_TRUSTED_PROXY_SECRET
+      - name: X-Forwarded-User
+        preserveRequestValue: false
+        values:
+          - claimSource:
+              claim: {{ $o.userClaim | quote }}
+      - name: X-Ferrum-Role
+        preserveRequestValue: false
+        values:
+          {{- if $o.roleClaim }}
+          - claimSource:
+              claim: {{ $o.roleClaim | quote }}
+          {{- else }}
+          - secretSource:
+              value: {{ $o.role | b64enc | quote }}
+          {{- end }}
+      {{- if or $o.namespacesClaim $o.namespaces }}
+      - name: X-Ferrum-Namespaces
+        preserveRequestValue: false
+        values:
+          {{- if $o.namespacesClaim }}
+          - claimSource:
+              claim: {{ $o.namespacesClaim | quote }}
+          {{- else }}
+          - secretSource:
+              value: {{ $o.namespaces | b64enc | quote }}
+          {{- end }}
+      {{- end }}
+{{- end }}

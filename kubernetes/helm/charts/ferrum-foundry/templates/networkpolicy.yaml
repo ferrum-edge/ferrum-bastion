@@ -1,0 +1,66 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy -}}
+{{- $nsSel := $np.allowedNamespaceSelectors | default list -}}
+{{- $podSel := $np.allowedPodSelectors | default list -}}
+{{- $hasPeers := or (gt (len $nsSel) 0) (gt (len $podSel) 0) -}}
+{{- $proxyDeployment := include "ferrum-foundry.proxyDeployment" . -}}
+{{- $sidecar := include "ferrum-foundry.sidecar" . -}}
+{{- /* Ingress-only policies. Egress stays unrestricted here (Foundry needs DNS + the Edge admin
+     port; oauth2-proxy needs the OIDC issuer); restrict it in kubernetes/manifests if required.
+     FAIL-CLOSED: with no peers configured no ingress rule is rendered and the entry port is
+     unreachable in-cluster (a rule with an empty `from` would admit every source). */ -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ferrum-foundry.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ferrum-foundry.selectorLabels" (dict "root" .) | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if $proxyDeployment }}
+    # Only the chart's oauth2-proxy pods may reach the BFF.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "ferrum-foundry.selectorLabels" (dict "root" . "component" "identity-proxy") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "ferrum-foundry.httpPort" . }}
+    {{- else if $hasPeers }}
+    - from:
+        {{- include "ferrum-foundry.npPeers" (dict "ns" $nsSel "pods" $podSel) | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ ternary (include "ferrum-foundry.proxyPort" .) (include "ferrum-foundry.httpPort" .) (not (empty $sidecar)) }}
+    {{- end }}
+{{- if $proxyDeployment }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "ferrum-foundry.proxyName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ferrum-foundry.labels" (dict "root" . "component" "identity-proxy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ferrum-foundry.selectorLabels" (dict "root" . "component" "identity-proxy") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- if $hasPeers }}
+    - from:
+        {{- include "ferrum-foundry.npPeers" (dict "ns" $nsSel "pods" $podSel) | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "ferrum-foundry.proxyPort" . }}
+    {{- end }}
+{{- end }}
+{{- end }}

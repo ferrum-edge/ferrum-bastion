@@ -1,0 +1,458 @@
+//! End-to-end CLI tests through the real binary (assert_cmd): exit codes and JSON documents.
+//! None of these invoke Docker, Helm, kubectl, Ansible or tofu.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use assert_cmd::Command;
+use common::{Fixture, examples_dir};
+use serde_json::Value;
+
+const API: &str = "bastion.ferrumedge.com/v1alpha1";
+
+fn bin() -> Command {
+    let mut c = Command::cargo_bin("ferrum-bastion").unwrap();
+    c.env_remove("CI").env("NO_COLOR", "1");
+    c
+}
+
+/// Run with `-o json` in a fixture; returns (exit code, document).
+fn json(f: &Fixture, args: &[&str]) -> (i32, Value) {
+    let out = bin()
+        .arg("--stack")
+        .arg(f.stack())
+        .arg("--state-dir")
+        .arg(f.state())
+        .args(["--non-interactive", "-o", "json"])
+        .args(args)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+        panic!(
+            "not one JSON document ({e}): {text}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert_eq!(doc["apiVersion"], API, "{doc:#}");
+    (out.status.code().unwrap(), doc)
+}
+
+#[test]
+fn help_documents_exit_codes() {
+    let out = bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    for needle in [
+        "Exit codes:",
+        "0  success",
+        "2  usage or validation error",
+        "3  compatibility error",
+        "4  partial failure",
+        "5  safety policy",
+        "6  missing dependency",
+    ] {
+        assert!(text.contains(needle), "--help lacks {needle:?}");
+    }
+    for cmd in [
+        "init",
+        "validate",
+        "lock",
+        "render",
+        "plan",
+        "provision",
+        "deploy",
+        "apply",
+        "status",
+        "verify",
+        "diff",
+        "drift",
+        "destroy",
+        "doctor",
+        "inventory",
+        "catalog",
+        "history",
+        "build",
+    ] {
+        assert!(text.contains(cmd), "--help lacks command {cmd}");
+    }
+    // Lifecycle commands deliberately not offered yet.
+    for absent in [
+        "upgrade", "rollback", "backup", "restore", "migrate", "adopt", "scale",
+    ] {
+        let out = bin().arg(absent).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{absent} should not exist");
+    }
+}
+
+#[test]
+fn every_example_validates() {
+    for name in [
+        "local-compose",
+        "kubernetes-api-management",
+        "vm-gateway",
+        "aws-vm-fleet",
+        "distributed-fleet",
+    ] {
+        let stack = examples_dir().join(name).join("ferrum-stack.yaml");
+        let out = bin()
+            .arg("--stack")
+            .arg(&stack)
+            .args(["validate", "-o", "json"])
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{name}: {doc:#}");
+        assert_eq!(doc["kind"], "ValidationReport");
+        assert_eq!(doc["valid"], true, "{name}: {doc:#}");
+    }
+}
+
+#[test]
+fn fixtures_match_examples() {
+    // The polished examples and the test fixtures are the same stacks.
+    for name in [
+        "local-compose",
+        "kubernetes-api-management",
+        "vm-gateway",
+        "aws-vm-fleet",
+        "distributed-fleet",
+    ] {
+        let a =
+            std::fs::read_to_string(examples_dir().join(name).join("ferrum-stack.yaml")).unwrap();
+        let b =
+            std::fs::read_to_string(common::fixtures_dir().join(name).join("ferrum-stack.yaml"))
+                .unwrap();
+        assert_eq!(a, b, "{name}: examples/ and tests/fixtures/ diverged");
+    }
+}
+
+#[test]
+fn validate_exit_codes() {
+    let (code, doc) = json(&Fixture::new("local-compose"), &["validate"]);
+    assert_eq!(code, 0);
+    assert_eq!(doc["kind"], "ValidationReport");
+
+    let (code, doc) = json(&Fixture::new("invalid-schema"), &["validate"]);
+    assert_eq!(code, 2, "{doc:#}");
+    assert_eq!(doc["valid"], false);
+    let codes = doc.to_string();
+    assert!(codes.contains("BST-1001"), "{doc:#}");
+
+    let (code, doc) = json(&Fixture::new("semantic-error"), &["validate"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let text = doc.to_string();
+    assert!(text.contains("BST-3064"), "{doc:#}");
+
+    // Missing stack file: usage error with an Error document.
+    let out = bin()
+        .args([
+            "--stack",
+            "/nonexistent/ferrum-stack.yaml",
+            "validate",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["kind"], "Error");
+    assert_eq!(doc["apiVersion"], API);
+}
+
+#[test]
+fn lock_check_and_staleness() {
+    let f = Fixture::new("local-compose");
+    let (code, doc) = json(&f, &["lock", "--check"]);
+    assert_eq!(
+        code, 3,
+        "missing lock must be a compatibility error: {doc:#}"
+    );
+    let (code, doc) = json(&f, &["lock"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "LockResult");
+    let first = std::fs::read(f.dir.join("ferrum-stack.lock")).unwrap();
+    // Locking again is byte-identical (deterministic, sorted keys).
+    let (code, _) = json(&f, &["lock"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        first,
+        std::fs::read(f.dir.join("ferrum-stack.lock")).unwrap()
+    );
+    let (code, _) = json(&f, &["lock", "--check"]);
+    assert_eq!(code, 0);
+    // Editing the stack makes the lock stale: render refuses without --update-lock.
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    std::fs::write(f.stack(), stack.replace("name: demo", "name: demo2")).unwrap();
+    let (code, doc) = json(&f, &["lock", "--check"]);
+    assert_eq!(code, 3, "{doc:#}");
+    let (code, doc) = json(&f, &["render", "--env", "dev"]);
+    assert_eq!(code, 3, "{doc:#}");
+    assert_eq!(doc["kind"], "Error");
+    let (code, doc) = json(&f, &["render", "--env", "dev", "--update-lock"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "RenderResult");
+}
+
+#[test]
+fn protected_environments_refuse_update_lock_even_with_a_current_lock() {
+    let f = Fixture::new("kubernetes-api-management");
+    json(&f, &["lock"]);
+    let before = std::fs::read(f.dir.join("ferrum-stack.lock")).unwrap();
+    for cmd in ["render", "plan"] {
+        let (code, doc) = json(&f, &[cmd, "--env", "production", "--update-lock"]);
+        assert_eq!(code, 5, "{cmd}: {doc:#}");
+        assert!(doc.to_string().contains("BST-4003"), "{cmd}: {doc:#}");
+    }
+    assert_eq!(
+        before,
+        std::fs::read(f.dir.join("ferrum-stack.lock")).unwrap()
+    );
+    // The same flag is accepted outside protected environments.
+    let (code, doc) = json(&f, &["render", "--env", "staging", "--update-lock"]);
+    assert_eq!(code, 0, "{doc:#}");
+}
+
+#[test]
+fn render_and_plan_documents() {
+    let f = Fixture::new("kubernetes-api-management");
+    json(&f, &["lock"]);
+    let (code, doc) = json(&f, &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "RenderResult");
+    assert_eq!(doc["targets"][0]["type"], "kubernetes");
+
+    let (code, plan) = json(&f, &["plan", "--env", "staging"]);
+    assert_eq!(code, 0, "{plan:#}");
+    assert_eq!(plan["kind"], "Plan");
+    for s in plan["steps"].as_array().unwrap() {
+        for k in [
+            "id",
+            "target",
+            "action",
+            "tool",
+            "command",
+            "dependsOn",
+            "ownership",
+            "destructive",
+        ] {
+            assert!(s.get(k).is_some(), "step lacks {k}: {s:#}");
+        }
+    }
+    // Plans carry commands, never secret values.
+    let text = plan.to_string();
+    assert!(!text.contains("BEGIN"), "{text}");
+}
+
+#[test]
+fn missing_env_and_unknown_target_are_usage_errors() {
+    let f = Fixture::new("kubernetes-api-management");
+    json(&f, &["lock"]);
+    let (code, doc) = json(&f, &["plan"]);
+    assert_eq!(code, 2);
+    assert_eq!(doc["kind"], "Error");
+    assert!(doc.to_string().contains("BST-1020"), "{doc:#}");
+    let (code, doc) = json(&f, &["plan", "--env", "nope"]);
+    assert_eq!(code, 2, "{doc:#}");
+    let (code, doc) = json(&f, &["plan", "--env", "staging", "--target", "nope"]);
+    assert_eq!(code, 2);
+    assert!(doc.to_string().contains("BST-1021"), "{doc:#}");
+}
+
+#[test]
+fn init_writes_starter_and_refuses_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stack = tmp.path().join("ferrum-stack.yaml");
+    let out = bin()
+        .arg("--stack")
+        .arg(&stack)
+        .args([
+            "init",
+            "--profile",
+            "gateway",
+            "--name",
+            "edge",
+            "--target",
+            "kubernetes",
+            "-o",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["kind"], "InitResult");
+    assert!(stack.is_file());
+    assert!(tmp.path().join("gateway/resources.yaml").is_file());
+    // The starter validates as written.
+    bin()
+        .arg("--stack")
+        .arg(&stack)
+        .arg("validate")
+        .assert()
+        .success();
+    // Second init refuses to overwrite.
+    let out = bin()
+        .arg("--stack")
+        .arg(&stack)
+        .args(["init", "-o", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["kind"], "Error");
+    assert!(doc.to_string().contains("BST-8001"));
+}
+
+#[test]
+fn catalog_inventory_history_documents() {
+    let f = Fixture::new("distributed-fleet");
+    let (code, doc) = json(&f, &["catalog"]);
+    assert_eq!(code, 0);
+    assert_eq!(doc["kind"], "Catalog");
+    let (code, doc) = json(&f, &["inventory"]);
+    assert_eq!(code, 0);
+    assert_eq!(doc["kind"], "Inventory");
+    assert!(doc.to_string().contains("ap-south"));
+    let (code, doc) = json(&f, &["history", "--env", "production"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "History");
+}
+
+#[test]
+fn destroy_refusals() {
+    // Protected environment without --allow-protected: policy refusal (5), before any tool runs.
+    let f = Fixture::new("distributed-fleet");
+    json(&f, &["lock"]);
+    let (code, doc) = json(
+        &f,
+        &["destroy", "--env", "production", "--confirm", "production"],
+    );
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5201"), "{doc:#}");
+    // Non-interactive without --confirm: refused (5).
+    let f = Fixture::new("local-compose");
+    json(&f, &["lock"]);
+    let (code, doc) = json(&f, &["destroy", "--env", "dev"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5202"), "{doc:#}");
+    // Wrong confirmation value: refused.
+    let (code, _) = json(&f, &["destroy", "--env", "dev", "--confirm", "prod"]);
+    assert_eq!(code, 5);
+}
+
+#[test]
+fn protected_deploy_needs_confirmation() {
+    let f = Fixture::new("distributed-fleet");
+    json(&f, &["lock"]);
+    let (code, doc) = json(&f, &["deploy", "--env", "production"]);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(doc.to_string().contains("BST-5101"), "{doc:#}");
+}
+
+fn step_ids(plan: &Value) -> Vec<String> {
+    plan["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn plan_is_portable_and_pins_the_render() {
+    // The same stack in two checkouts plans identically (pipelines compare an approved plan with
+    // a fresh one made elsewhere), with no absolute path of the checkout in it.
+    let (a, b) = (Fixture::new("local-compose"), Fixture::new("local-compose"));
+    json(&a, &["lock"]);
+    json(&b, &["lock"]);
+    let (code, pa) = json(&a, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{pa:#}");
+    let (_, pb) = json(&b, &["plan", "--env", "dev"]);
+    assert_eq!(pa, pb);
+    let text = pa.to_string();
+    assert!(!text.contains(a.dir.to_str().unwrap()), "{pa:#}");
+    let digest = pa["renderDigest"].as_str().unwrap();
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 71,
+        "{digest}"
+    );
+    // A change to the mounted resources document changes the digest (lock unchanged).
+    let res = b.dir.join("gateway/resources.yaml");
+    let mut body = std::fs::read_to_string(&res).unwrap();
+    body.push_str("# reviewed change\n");
+    std::fs::write(&res, body).unwrap();
+    let (code, pb) = json(&b, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{pb:#}");
+    assert_eq!(pa["lockDigest"], pb["lockDigest"]);
+    assert_ne!(pa["renderDigest"], pb["renderDigest"]);
+}
+
+#[test]
+fn plan_orders_steps_by_contract_and_waves() {
+    // One cluster: ownership preflight (read-only) -> namespace -> lease -> secrets -> database
+    // -> edge -> foundry -> nexus -> verify, each step depending on the previous one.
+    let f = Fixture::new("kubernetes-api-management");
+    json(&f, &["lock"]);
+    let (code, plan) = json(&f, &["plan", "--env", "staging"]);
+    assert_eq!(code, 0, "{plan:#}");
+    let ids = step_ids(&plan);
+    assert_eq!(
+        ids,
+        [
+            "eu-west/preflight",
+            "eu-west/namespace",
+            "eu-west/lease",
+            "eu-west/secrets",
+            "eu-west/database",
+            "eu-west/edge",
+            "eu-west/foundry",
+            "eu-west/nexus",
+            "eu-west/verify"
+        ]
+    );
+    for (i, s) in plan["steps"].as_array().unwrap().iter().enumerate().skip(1) {
+        assert_eq!(s["dependsOn"], serde_json::json!([ids[i - 1]]), "{s:#}");
+    }
+
+    // Fleet: wave 0 (eu-west) completes and verifies before wave 1 (us-east, ap-south) starts;
+    // within a cluster the control plane precedes the data plane.
+    let f = Fixture::new("distributed-fleet");
+    json(&f, &["lock"]);
+    let (code, plan) = json(&f, &["plan", "--env", "production"]);
+    assert_eq!(code, 0, "{plan:#}");
+    let ids = step_ids(&plan);
+    let pos = |id: &str| {
+        ids.iter()
+            .position(|x| x == id)
+            .unwrap_or_else(|| panic!("{id} missing: {ids:?}"))
+    };
+    for t in ["us-east", "ap-south"] {
+        assert!(pos("eu-west/verify") < pos(&format!("{t}/preflight")));
+        assert!(pos(&format!("{t}/preflight")) < pos(&format!("{t}/namespace")));
+        assert!(pos(&format!("{t}/edge-cp")) < pos(&format!("{t}/edge-dp")));
+        let first = plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == format!("{t}/preflight"))
+            .unwrap();
+        assert_eq!(first["dependsOn"], serde_json::json!(["eu-west/verify"]));
+        assert_eq!(first["wave"], 1);
+    }
+    assert!(pos("eu-west/edge-cp") < pos("eu-west/edge-dp"));
+    // Plans never contain destructive steps for a deployment.
+    assert!(
+        plan["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["destructive"] == false)
+    );
+}
