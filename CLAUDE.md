@@ -54,3 +54,24 @@ make lint         # yamllint, shellcheck, helm lint, ansible-lint, tofu validate
 make e2e-compose  # real containers (Docker required)
 make e2e-kind     # real kind cluster (kind, kubectl, helm required)
 ```
+
+## Agent-dispatch skills
+
+`.agents/skills/` holds skills that dispatch external CLI coding agents as workers on isolated git
+worktrees; `.claude/skills/` holds the Claude Code entry points for them. The set mirrors
+[ferrum-edge](https://github.com/ferrum-edge/ferrum-edge)'s `.agents/skills`, adapted to this
+repository. Each skill's `scripts/dispatch-agent.sh` pins the worker model, and
+`references/agent-brief.md` and `references/continuation-brief.md` are the worker briefs. The shared
+binary resolver is `.agents/skills/_lib/resolve-agent-bin.sh`.
+
+| Skill | Worker model | CLI |
+| --- | --- | --- |
+| `astra-agents`, `sol-agents` | `gpt-6.3-astra`, `gpt-6.2-sol` | `codex` |
+| `opus-agents` | `claude-opus-5-5[1m]` | `claude` |
+| `muse-agents` | `muse-wonder-full-1.0` | `muse` |
+| `antigravity-neon-agents` | `gemini-4-neon` | `agy` |
+| `deepseek-flash-agents`, `qwen-agents` | opencode models pinned per launcher | `opencode` |
+
+"Astra xhigh" or "opus high" means: use that skill as the orchestrator and dispatch a worker at that
+reasoning effort. Workers follow the validation section of their brief, never merge, and never
+dispatch nested workers.
