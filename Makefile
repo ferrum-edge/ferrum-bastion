@@ -11,7 +11,7 @@ CARGO ?= cargo
 STRICT ?= 0
 CLI_MANIFEST := Cargo.toml
 
-SHELL_SCRIPTS := $(shell git ls-files '*.sh' 2>/dev/null | grep -v '^kubernetes/helm/vendor/')
+SHELL_SCRIPTS := $(shell git ls-files '*.sh' 2>/dev/null | grep -vE '^(kubernetes/helm/vendor|\.agents|\.claude)/')
 TF_ROOTS := $(sort $(dir $(shell git ls-files 'terraform/**/*.tf' 2>/dev/null)))
 BASTION_CHARTS := $(sort $(wildcard kubernetes/helm/charts/*))
 

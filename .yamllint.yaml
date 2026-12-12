@@ -4,6 +4,8 @@ extends: default
 
 ignore: |
   kubernetes/helm/vendor/
+  .agents/
+  .claude/
   **/templates/
   target/
   cli/target/
