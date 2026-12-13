@@ -152,8 +152,9 @@ mod tests {
         assert_eq!(value(seq), ca_key_id.as_slice());
     }
 
-    /// The same check through OpenSSL itself, when it is installed (`-x509_strict` is the flag
-    /// Python 3.13+ sets). Skipped without an `openssl` binary.
+    /// The same check through OpenSSL itself (`-x509_strict` is the flag Python 3.13+ sets).
+    /// Skipped unless `openssl` is OpenSSL 3 or later: LibreSSL (macOS `/usr/bin/openssl`) lacks
+    /// `-verify_hostname`, and neither it nor OpenSSL 1.1 checks the AKI in strict mode.
     #[test]
     fn openssl_strict_verify_accepts_generated_pair() {
         let Ok(v) = std::process::Command::new("openssl")
@@ -163,8 +164,13 @@ mod tests {
             eprintln!("skip: openssl not installed");
             return;
         };
-        if !v.status.success() {
-            eprintln!("skip: openssl not usable");
+        let version = String::from_utf8_lossy(&v.stdout);
+        let major = version
+            .strip_prefix("OpenSSL ")
+            .and_then(|r| r.split('.').next())
+            .and_then(|m| m.parse::<u32>().ok());
+        if !v.status.success() || major.is_none_or(|m| m < 3) {
+            eprintln!("skip: needs OpenSSL 3 or later, found {}", version.trim());
             return;
         }
         let t = generate("strict", &service_sans("gateway-admin", "demo")).unwrap();
