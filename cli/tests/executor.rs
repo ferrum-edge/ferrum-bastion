@@ -5923,6 +5923,107 @@ const DEMO_NETWORKS: &str =
     "bridge\t\t\t\t\t\ndemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
 const DEMO_VOLUMES: &str = "demo_dev_postgres-data\tdemo_dev\tdemo\tdev\tmanaged\tlocal\nother_postgres-data\tother\t\t\t\t\ndemo_dev2_postgres-data\tdemo_dev2\t\t\t\t\n";
 
+/// Issue #5: a port collision during `docker compose up` can leave a container that Docker
+/// created but detached from every network; Compose keeps it on the next `up` (its configuration
+/// did not change) and it never reaches PostgreSQL. Deploy removes exactly such owned containers
+/// before `up` so Compose creates them again, and touches nothing else.
+#[test]
+fn compose_up_recreates_only_containers_left_without_a_network() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let listing = &["docker", "container", "ls", "--all", "--filter"];
+    let rm = |fake: &FakeRunner| -> Vec<Vec<String>> {
+        find(&fake.calls(), &["docker", "rm"])
+            .iter()
+            .map(|c| c.argv())
+            .collect()
+    };
+
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(
+        listing,
+        "demo_dev-edge-1\t\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+         demo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+         demo_dev-edge-init-1\tnone\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+         demo_dev-foundry-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        rm(&fake),
+        vec![vec![
+            "docker".to_string(),
+            "rm".into(),
+            "--force".into(),
+            "demo_dev-edge-1".into()
+        ]],
+        "{:#?}",
+        fake.lines()
+    );
+    let calls = fake.calls();
+    let pos = |tokens: &[&str]| {
+        calls
+            .iter()
+            .position(|c| {
+                let argv = c.argv();
+                tokens.iter().all(|t| argv.iter().any(|a| a == t))
+            })
+            .unwrap()
+    };
+    let up = pos(&["up", "-d", "--wait"]);
+    assert!(pos(&["docker", "ps", "--all", "--filter"]) < pos(&["rm", "--force"]));
+    assert!(pos(&["rm", "--force"]) < up);
+    // The listing is scoped to the project and reads names, networks and labels only.
+    let l = find(&calls, listing);
+    assert_eq!(l.len(), 1);
+    let argv = l[0].argv();
+    assert!(
+        argv.iter()
+            .any(|a| a == "label=com.docker.compose.project=demo_dev"),
+        "{argv:?}"
+    );
+    let format = after(&argv, "--format", 1);
+    assert!(
+        format.contains("{{.Networks}}") && format.contains("com.ferrumedge.bastion.target"),
+        "{format}"
+    );
+    // No volume, network or project-wide removal, and no forced recreation of the rest.
+    assert!(find(&calls, &["down"]).is_empty());
+    assert!(find(&calls, &["volume", "rm"]).is_empty());
+    assert!(find(&calls, &["network", "rm"]).is_empty());
+    assert!(find(&calls, &["--force-recreate"]).is_empty());
+    assert!(
+        doc.to_string().contains("recreated demo_dev-edge-1"),
+        "{doc:#}"
+    );
+
+    // A healthy project (every container attached): a normal deploy removes nothing.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(
+        listing,
+        "demo_dev-edge-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+         demo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(rm(&fake).is_empty(), "{:#?}", fake.lines());
+
+    // A listing that cannot be read is not taken as "nothing detached": deploy stops before `up`.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(listing, "<html>proxy error</html>");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
+    assert!(find(&fake.calls(), &["up", "-d", "--wait"]).is_empty());
+    assert!(rm(&fake).is_empty());
+}
+
 /// `docker compose up` and `down` act on the whole project: both run only when every container,
 /// network and volume of the project (or a same-named network or volume Compose would use)
 /// carries this stack environment's ownership labels.

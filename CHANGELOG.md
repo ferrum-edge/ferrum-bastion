@@ -231,6 +231,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Compose: after a port collision during `up` (`port is already allocated`), Docker left Edge
+  created but attached to no network, and every `deploy --resume` kept that container (Compose saw no
+  configuration change), so Edge restarted without name resolution and Foundry never became ready.
+  Before `up`, `deploy` now removes the project's containers that carry this target's ownership
+  labels and are attached to no network, so Compose creates them again; it reports them as
+  `recreated <container>` and leaves volumes and every other container alone. CLI Compose e2e
+  scenario 7 blocks and releases the proxy port, resumes, and checks Edge, Foundry, the unchanged
+  PostgreSQL container and volume, and that a second deploy recreates nothing.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

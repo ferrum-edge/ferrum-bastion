@@ -770,6 +770,58 @@ pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
+/// The `docker` listing (argv after `docker`) of Compose project `project`'s containers with the
+/// networks each is attached to: name, networks (comma-separated, empty when none) and
+/// [`COMPOSE_LABEL_FIELDS`], tab-separated. Read by [`parse_detached_containers`].
+pub fn compose_network_listing(project: &str) -> Vec<String> {
+    vec![
+        "container".into(),
+        "ls".into(),
+        "--all".into(),
+        "--filter".into(),
+        format!("label=com.docker.compose.project={project}"),
+        "--format".into(),
+        format!("{{{{.Names}}}}\t{{{{.Networks}}}}{COMPOSE_LABEL_FIELDS}"),
+    ]
+}
+
+/// The containers of Compose project `project` in a [`compose_network_listing`] output that carry
+/// this target's ownership labels and are attached to no network at all. Compose attaches every
+/// container it creates to its networks (a `network_mode: none` or `host` service is listed as
+/// `none` / `host`), so an empty list means Docker dropped the attachment, as it does when
+/// publishing a port fails during start. `docker compose up` keeps such a container (its
+/// configuration did not change) and it can never reach the project's other services again.
+/// A line that is not seven tab-separated fields is an error (BST-6013).
+pub fn parse_detached_containers(
+    eff: &crate::model::Effective,
+    target_name: &str,
+    project: &str,
+    text: &str,
+) -> Result<Vec<String>> {
+    let mut detached = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [name, networks, proj, stack, env, own, target] = f[..] else {
+            return Err(BastionError::failure(
+                "BST-6013",
+                format!(
+                    "cannot read the container networks of Compose project {project}: unexpected line '{}'",
+                    line.chars().take(120).collect::<String>()
+                ),
+            ));
+        };
+        let owned = proj == project
+            && stack == eff.stack()
+            && env == eff.env.name
+            && own == "managed"
+            && target == target_name;
+        if owned && networks.trim().is_empty() {
+            detached.push(name.trim().to_string());
+        }
+    }
+    Ok(detached)
+}
+
 /// The objects of Compose project `project` in a [`compose_listings`] output of `kind`: how
 /// many there are, those without this target's ownership labels (as `kind name (detail)`), and
 /// whether any legacy object carried matching stack/environment/ownership labels without a
@@ -1532,6 +1584,7 @@ impl<'a> Executor<'a> {
             StepKind::ComposeSecrets => self.compose_secrets(tc),
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
+                let recreated = self.compose_remove_detached(tc)?;
                 self.run(&tc.compose_up())?;
                 let daemon_id = self.docker_daemon_id()?;
                 let uses_pg = compose::profiles(self.ctx.eff).contains(&"postgres");
@@ -1551,10 +1604,15 @@ impl<'a> Executor<'a> {
                     }
                     rec.save(self.ctx.state)?;
                 }
-                Ok(format!(
-                    "compose project {} is up",
-                    compose::project_name(self.ctx.eff, &tc.target)
-                ))
+                let project = compose::project_name(self.ctx.eff, &tc.target);
+                Ok(if recreated.is_empty() {
+                    format!("compose project {project} is up")
+                } else {
+                    format!(
+                        "compose project {project} is up (recreated {}: attached to no network after an earlier failed start)",
+                        recreated.join(", ")
+                    )
+                })
             }
             StepKind::K8sPreflight => self.k8s_preflight(tc),
             StepKind::K8sNamespace => self.k8s_namespace(tc),
@@ -2994,6 +3052,28 @@ impl<'a> Executor<'a> {
             }
         }
         Ok(found)
+    }
+
+    /// Remove the containers of this target's Compose project that are attached to no network
+    /// ([`parse_detached_containers`]) so that the following `docker compose up` creates them
+    /// again with their networks. Only containers carrying this target's ownership labels are
+    /// touched (and [`Self::compose_ownership`] has already refused a project holding anything
+    /// else); volumes, networks and every attached container are left alone. Returns the names
+    /// removed.
+    fn compose_remove_detached(&self, tc: &TargetCtx) -> Result<Vec<String>> {
+        let project = compose::project_name(self.ctx.eff, &tc.target);
+        let spec = CommandSpec::new("docker", compose_network_listing(&project))
+            .timeout(COMPOSE_LISTING_TIMEOUT);
+        let out = self.run_read(&spec)?;
+        let detached =
+            parse_detached_containers(self.ctx.eff, &tc.target.name, &project, &out.stdout)?;
+        for name in &detached {
+            self.run(
+                &CommandSpec::new("docker", ["rm", "--force", name.as_str()])
+                    .timeout(COMPOSE_LISTING_TIMEOUT),
+            )?;
+        }
+        Ok(detached)
     }
 
     // --- kubernetes --------------------------------------------------------------------------
