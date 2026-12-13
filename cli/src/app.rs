@@ -1475,9 +1475,7 @@ fn record_attempts(
         let this_attempt_nexus = mode != Mode::Provision
             && p.eff.nexus_enabled()
             && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
-        let prior_unresolved = previous.as_ref().is_some_and(|r| {
-            r.nexus_unresolved || (r.pending_run.is_some() && r.nexus_attempted == Some(true))
-        });
+        let prior_unresolved = previous.as_ref().is_some_and(has_unresolved_nexus);
         let nexus_attempted = if mode == Mode::Provision {
             previous.as_ref().and_then(|r| r.nexus_attempted)
         } else {
@@ -1676,6 +1674,17 @@ fn merged_vm_verified_host_ids(
 /// directory with the candidate embedded `ansible.cfg` so `.bastion/deployed` is never modified on
 /// failure, and returns per-target required product groups so execution re-verifies them and
 /// requires `BASTION_PRODUCT_COMPLETE` evidence from `site.yml`.
+/// Whether `rec` carries an unresolved Nexus application attempt — either recorded explicitly via
+/// `nexus_unresolved` or inferred from a legacy record whose positive `nexus_attempted` coexists
+/// with an unfinished `pending_run`, a never-completed first deploy (`app_never_deployed`), or a
+/// failed redeploy after keep-data teardown (`data_kept_by`) even if a subsequent `provision`
+/// cleared `pending_run`.
+fn has_unresolved_nexus(rec: &state::DeploymentRecord) -> bool {
+    rec.nexus_unresolved
+        || (rec.nexus_attempted == Some(true)
+            && (rec.pending_run.is_some() || rec.app_never_deployed || rec.data_kept_by.is_some()))
+}
+
 /// VM hostnames that would deploy `ferrum_nexus` for target `t` in this run.
 fn vm_target_nexus_hosts(
     eff: &crate::model::Effective,
@@ -1948,12 +1957,35 @@ fn validate_external_vm_product_groups(
                 &tc.target.name,
             )?
         {
-            let prior_nexus: Vec<String> = rec
-                .vm_nexus_hosts
-                .iter()
-                .filter(|h| !retire_vm_host.contains(*h) && !current_nexus.contains(*h))
-                .cloned()
-                .collect();
+            let prior_nexus: Vec<String> = if !rec.vm_nexus_hosts.is_empty() {
+                rec.vm_nexus_hosts
+                    .iter()
+                    .filter(|h| !retire_vm_host.contains(*h) && !current_nexus.contains(*h))
+                    .cloned()
+                    .collect()
+            } else {
+                let legacy_live_nexus = rec.data_kept_by.is_none()
+                    && (rec.nexus_attempted == Some(true)
+                        || rec.nexus_key_fingerprint.is_some()
+                        || rec
+                            .nexus_storages
+                            .iter()
+                            .any(|s| s == "referenced" || s == "unknown-legacy"));
+                let unretired: Vec<String> = rec
+                    .vm_hosts
+                    .iter()
+                    .filter(|h| !retire_vm_host.contains(*h))
+                    .cloned()
+                    .collect();
+                if legacy_live_nexus
+                    && !unretired.is_empty()
+                    && !unretired.iter().any(|h| current_nexus.contains(h))
+                {
+                    unretired
+                } else {
+                    Vec::new()
+                }
+            };
             if !prior_nexus.is_empty() {
                 return Err(BastionError::failure(
                     "BST-3076",
@@ -2008,8 +2040,7 @@ fn validate_external_vm_product_groups(
                 else {
                     continue;
                 };
-                let unresolved_nexus = rec.nexus_unresolved
-                    || (rec.pending_run.is_some() && rec.nexus_attempted == Some(true));
+                let unresolved_nexus = has_unresolved_nexus(&rec);
                 // Provision-only targets have never run an application deploy; cleanly torn-down
                 // targets (`data_kept_by` with no unfinished `pending_run`) and records without
                 // any completed or unresolved application attempt cannot hold a running Nexus writer.
@@ -2036,6 +2067,13 @@ fn validate_external_vm_product_groups(
                                 .iter()
                                 .any(|s| s == "referenced" || s == "unknown-legacy");
                     k8s_completed_shared || unresolved_nexus
+                } else if rec.nexus_attempted == Some(false)
+                    && !unresolved_nexus
+                    && rec.vm_nexus_hosts.is_empty()
+                {
+                    // Confirmed clean teardown (or fresh Edge-only deploy) with no live Nexus
+                    // writer, even if historical key/storage metadata is retained for recovery.
+                    false
                 } else {
                     let non_k8s_shared_or_unknown = if rec.nexus_storages.is_empty() {
                         rec.nexus_key_fingerprint.is_some()
@@ -2341,15 +2379,19 @@ fn record_deployments(
         record.nexus_storages = nexus_storages;
         record.compose_postgres_created = compose_postgres_created;
         record.compose_daemon_id = compose_daemon_id;
-        let prior_unresolved = previous.as_ref().is_some_and(|r| {
-            r.nexus_unresolved || (r.pending_run.is_some() && r.nexus_attempted == Some(true))
-        });
+        // `record_attempts` already resolved any legacy unresolved attempt before setting this
+        // run's `pending_run`, so read the persisted `nexus_unresolved` directly here instead of
+        // misinterpreting a `provision` run's own `pending_run` as a failed Nexus rollout.
+        let prior_unresolved = previous.as_ref().is_some_and(|r| r.nexus_unresolved);
         let deployed_nexus = mode != Mode::Provision
             && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
+        let prior_live_nexus = previous
+            .as_ref()
+            .is_some_and(|r| r.nexus_attempted == Some(true));
         record.nexus_attempted = if mode == Mode::Provision {
             previous.as_ref().and_then(|r| r.nexus_attempted)
         } else {
-            Some(deployed_nexus)
+            Some(deployed_nexus || prior_live_nexus)
         };
         record.nexus_unresolved = if deployed_nexus {
             false

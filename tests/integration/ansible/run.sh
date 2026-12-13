@@ -1422,8 +1422,8 @@ in_target sh -c 'mkdir -p /etc/systemd/system/ferrum-foundry.service.d && printf
   ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-dropin-ctx.log" 2>&1 \
   && die "site.yml did not refuse systemd drop-in overriding DOCKER_HOST"
 grep -q 'systemd drop-in overrides container runtime' "$work/site-foundry-dropin-ctx.log" || { tail -30 "$work/site-foundry-dropin-ctx.log" >&2; die "expected drop-in runtime context refusal"; }
-# Astra R1 F5 (deploy): wildcard optional EnvironmentFile= in a drop-in must be expanded and refused.
-in_target sh -c 'mkdir -p /etc/ferrum/runtime.d && printf "DOCKER_HOST=unix:///run/wild.sock\n" > /etc/ferrum/runtime.d/10-ctx.env && printf "[Service]\nEnvironmentFile=-/etc/ferrum/runtime.d/*.env\n" > /etc/systemd/system/ferrum-foundry.service.d/ctx.conf && systemctl daemon-reload'
+# Astra R1 F5 & R2 F3 (deploy): spaced systemd directive + wildcard optional EnvironmentFile= in a drop-in.
+in_target sh -c 'mkdir -p /etc/ferrum/runtime.d && printf "DOCKER_HOST=unix:///run/wild.sock\n" > /etc/ferrum/runtime.d/10-ctx.env && printf "[Service]\nEnvironmentFile = -/etc/ferrum/runtime.d/*.env\n" > /etc/systemd/system/ferrum-foundry.service.d/ctx.conf && systemctl daemon-reload'
 (cd "$bundle" && BASTION_SECRET_FOUNDRY_TRUSTED_PROXY=test-proxy-secret BASTION_SECRET_FOUNDRY_BFF_TOKEN=test-bff-token \
   ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-dropin-wildcard.log" 2>&1 \
   && die "site.yml did not refuse wildcard EnvironmentFile drop-in overriding DOCKER_HOST"
@@ -1632,13 +1632,14 @@ import json
 r = json.load(open("/etc/ferrum/bastion.json"))
 assert r.get("containers", {}).get("foundry", {}).get("env", {}).get("DOCKER_HOST") == "unix:///run/dedicated-live-restore.sock", r
 ' || die "stop_and_disable_unit.yml did not persist unit DOCKER_HOST into bastion.json for retries"
-# Astra R1 F5 (remove): wildcard optional EnvironmentFile= in drop-in must also be expanded.
+# Astra R1 F5, R2 F3, R2 F4 & R2 F5 (remove): spaced wildcard optional EnvironmentFile=,
+# UnsetEnvironment= precedence, and retry after optional wildcard disappears while unit remains.
 in_target sh -c 'rm -f /etc/ferrum/ferrum-foundry.env && mkdir -p /etc/ferrum/remove-wild.d && printf "DOCKER_HOST=unix:///run/dedicated-live-restore.sock\n" > /etc/ferrum/remove-wild.d/10-sock.env && cat >/etc/systemd/system/ferrum-foundry.service <<"UNIT"
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/fake-docker run --rm --name ferrum-foundry img
 UNIT
-printf "[Service]\nEnvironmentFile=-/etc/ferrum/remove-wild.d/*.env\n" > /etc/systemd/system/ferrum-foundry.service.d/override.conf
+printf "[Service]\nEnvironmentFile = -/etc/ferrum/remove-wild.d/*.env\n" > /etc/systemd/system/ferrum-foundry.service.d/override.conf
 systemctl daemon-reload'
 in_target python3 -c '
 import json
@@ -1649,8 +1650,54 @@ open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
 '
 (cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
   >"$work/remove-container-wildcard-host-down.log" 2>&1 \
-  && die "remove.yml ignored wildcard optional EnvironmentFile= DOCKER_HOST!"
+  && die "remove.yml ignored spaced wildcard optional EnvironmentFile= DOCKER_HOST!"
 grep -q 'dedicated-live-restore.sock' "$work/remove-container-wildcard-host-down.log" || { tail -30 "$work/remove-container-wildcard-host-down.log" >&2; die "expected wildcard dedicated DOCKER_HOST refusal"; }
+# Astra R2 F5: if the optional wildcard file disappears before retry while the unit remains,
+# remove.yml MUST still verify the persisted dedicated socket instead of overwriting it.
+in_target rm -f /etc/ferrum/remove-wild.d/10-sock.env
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
+  >"$work/remove-container-wildcard-vanished-retry.log" 2>&1 \
+  && die "remove.yml overwrote persisted DOCKER_HOST when optional wildcard file disappeared!"
+grep -q 'dedicated-live-restore.sock' "$work/remove-container-wildcard-vanished-retry.log" || { tail -30 "$work/remove-container-wildcard-vanished-retry.log" >&2; die "expected persisted dedicated DOCKER_HOST refusal after optional file vanished"; }
+# Astra R2 F4: UnsetEnvironment=DOCKER_HOST applies last (even after EnvironmentFile=),
+# so a running container on the default daemon is detected instead of probing dedicated socket.
+in_target python3 -c '
+import json, os
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r.pop("containers", None)
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+open("/usr/local/bin/fake-docker", "w").write(
+    "#!/usr/bin/python3\nimport os, sys\n"
+    "if os.environ.get(\"DOCKER_HOST\"):\n"
+    "    sys.stderr.write(\"Error: No such container: ferrum-foundry\\n\")\n"
+    "    sys.exit(1)\n"
+    "print(\"true\")\nsys.exit(0)\n"
+)
+os.chmod("/usr/local/bin/fake-docker", 0o755)
+'
+in_target sh -c 'printf "DOCKER_HOST=unix:///run/dedicated-live-restore.sock\n" > /etc/ferrum/remove-wild.d/10-sock.env && printf "[Service]\nEnvironmentFile = -/etc/ferrum/remove-wild.d/*.env\nUnsetEnvironment = DOCKER_HOST\n" > /etc/systemd/system/ferrum-foundry.service.d/override.conf && systemctl daemon-reload'
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
+  >"$work/remove-container-unset-env-running.log" 2>&1 \
+  && die "remove.yml ignored UnsetEnvironment=DOCKER_HOST and missed running container on default daemon!"
+grep -q 'is still running' "$work/remove-container-unset-env-running.log" || { tail -30 "$work/remove-container-unset-env-running.log" >&2; die "expected still-running refusal after UnsetEnvironment=DOCKER_HOST"; }
+# Restore dedicated-socket-down fake-docker and persisted context for the subsequent unit-deleted retry test.
+in_target python3 -c '
+import json, os
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["containers"] = {"foundry": {"runtime": "/usr/local/bin/fake-docker", "name": "ferrum-foundry", "env": {"DOCKER_HOST": "unix:///run/dedicated-live-restore.sock"}}}
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+open("/usr/local/bin/fake-docker", "w").write(
+    "#!/usr/bin/python3\nimport os, sys\n"
+    "if os.environ.get(\"DOCKER_HOST\") == \"unix:///run/dedicated-live-restore.sock\":\n"
+    "    sys.stderr.write(\"Cannot connect to the Docker daemon at unix:///run/dedicated-live-restore.sock\\n\")\n"
+    "    sys.exit(1)\n"
+    "sys.stderr.write(\"Error: No such container: ferrum-foundry\\n\")\n"
+    "sys.exit(1)\n"
+)
+os.chmod("/usr/local/bin/fake-docker", 0o755)
+'
 in_target sh -c 'rm -rf /etc/systemd/system/ferrum-foundry.service /etc/systemd/system/ferrum-foundry.service.d /etc/ferrum/remove-wild.d && systemctl daemon-reload'
 (cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
   >"$work/remove-container-dedicated-host-retry.log" 2>&1 \

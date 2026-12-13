@@ -177,6 +177,7 @@
             exec_stops = []
             unit_inline_env = {}
             unit_env_files = []
+            unit_unset_envs = []
             for idx_src, path in enumerate(([unit_file] if os.path.isfile(unit_file) else []) + info["dropins"]):
                 is_dropin = idx_src > 0 or (not os.path.isfile(unit_file))
                 try:
@@ -186,31 +187,33 @@
                 joined = re.sub(r"\\\n\s*", " ", txt)
                 for line in joined.splitlines():
                     s = line.strip()
-                    if s.startswith("ExecStart="):
-                        val = s.split("=", 1)[1].strip()
-                        if not val:
+                    if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                        continue
+                    dkey, dval = s.split("=", 1)
+                    dkey = dkey.strip()
+                    dval = dval.strip()
+                    if dkey == "ExecStart":
+                        if not dval:
                             exec_starts = []
                         else:
-                            exec_starts.append(val)
+                            exec_starts.append(dval)
                         if is_dropin:
                             info["dropin_ctx_overrides"].append(f"{path}: ExecStart")
-                    elif s.startswith("ExecStartPre=") and is_dropin:
+                    elif dkey == "ExecStartPre" and is_dropin:
                         info["dropin_ctx_overrides"].append(f"{path}: ExecStartPre")
-                    elif s.startswith("ExecStop="):
-                        val = s.split("=", 1)[1].strip()
-                        if not val:
+                    elif dkey == "ExecStop":
+                        if not dval:
                             exec_stops = []
                         else:
-                            exec_stops.append(val)
+                            exec_stops.append(dval)
                         if is_dropin:
                             info["dropin_ctx_overrides"].append(f"{path}: ExecStop")
-                    elif s.startswith("Environment="):
-                        raw_env = s.split("=", 1)[1].strip()
+                    elif dkey == "Environment":
                         if is_dropin:
-                            if not raw_env:
+                            if not dval:
                                 continue
                             try:
-                                assigns = shlex.split(raw_env)
+                                assigns = shlex.split(dval)
                             except ValueError:
                                 info["dropin_ctx_overrides"].append(f"{path}: Environment (unparseable)")
                                 continue
@@ -218,11 +221,11 @@
                                 if "=" in a and CTX_ENV_RE.match(a.split("=", 1)[0]):
                                     info["dropin_ctx_overrides"].append(f"{path}: Environment {a.split('=', 1)[0]}")
                         else:
-                            if not raw_env:
+                            if not dval:
                                 unit_inline_env.clear()
                                 continue
                             try:
-                                assigns = shlex.split(raw_env)
+                                assigns = shlex.split(dval)
                             except ValueError:
                                 info["unit_ctx_ambiguous"].append(f"{path}: Environment (unparseable)")
                                 continue
@@ -231,12 +234,11 @@
                                     k, v = a.split("=", 1)
                                     if CTX_ENV_RE.match(k):
                                         unit_inline_env[k] = v
-                    elif s.startswith("EnvironmentFile="):
-                        raw_ef = s.split("=", 1)[1].strip()
+                    elif dkey == "EnvironmentFile":
                         if is_dropin:
-                            if not raw_ef:
+                            if not dval:
                                 continue
-                            ef_path, optional = parse_env_file_directive(raw_ef)
+                            ef_path, optional = parse_env_file_directive(dval)
                             if not ef_path:
                                 continue
                             if "%" in ef_path:
@@ -262,12 +264,33 @@
                             elif not optional:
                                 info["dropin_ctx_overrides"].append(f"{path}: missing required EnvironmentFile {ef_path}")
                         else:
-                            if not raw_ef:
+                            if not dval:
                                 unit_env_files.clear()
                                 continue
-                            ef_path, optional = parse_env_file_directive(raw_ef)
+                            ef_path, optional = parse_env_file_directive(dval)
                             if ef_path:
                                 unit_env_files.append((ef_path, optional))
+                    elif dkey == "UnsetEnvironment":
+                        if is_dropin:
+                            if not dval:
+                                continue
+                            try:
+                                items = shlex.split(dval)
+                            except ValueError:
+                                info["dropin_ctx_overrides"].append(f"{path}: UnsetEnvironment (unparseable)")
+                                continue
+                            for item in items:
+                                uk = item.split("=", 1)[0]
+                                if CTX_ENV_RE.match(uk):
+                                    info["dropin_ctx_overrides"].append(f"{path}: UnsetEnvironment {uk}")
+                        else:
+                            if not dval:
+                                unit_unset_envs.clear()
+                                continue
+                            try:
+                                unit_unset_envs.extend(shlex.split(dval))
+                            except ValueError:
+                                info["unit_ctx_ambiguous"].append(f"{path}: UnsetEnvironment (unparseable)")
             unit_ctx_env = dict(unit_inline_env)
             for ef_path, optional in unit_env_files:
                 if "%" in ef_path:
@@ -289,6 +312,13 @@
                         sys.exit(f"Refusing to deploy {product}: could not read {ef_path}: {exc}")
                 elif not optional:
                     info["unit_ctx_ambiguous"].append(f"{unit_file}: missing required EnvironmentFile {ef_path}")
+            for item in unit_unset_envs:
+                if "=" in item:
+                    uk, uv = item.split("=", 1)
+                    if CTX_ENV_RE.match(uk) and unit_ctx_env.get(uk) == uv:
+                        unit_ctx_env.pop(uk, None)
+                elif CTX_ENV_RE.match(item):
+                    unit_ctx_env.pop(item, None)
             info["unit_ctx_env"] = unit_ctx_env
             for cmd in reversed(exec_starts):
                 parsed = parse_exec_container(cmd)

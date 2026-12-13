@@ -2204,6 +2204,9 @@ impl<'a> Executor<'a> {
                             rec.add_nexus_storage(st);
                         }
                     }
+                    if observed_vm_fp.is_some() {
+                        rec.nexus_attempted = Some(true);
+                    }
                     rec.save(self.ctx.state)?;
                 }
                 for (k, v) in vm_env {

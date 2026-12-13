@@ -204,6 +204,7 @@
         exec_stops = []
         inline_env = {}
         env_files = []
+        unset_envs = []
         for path in src_files:
             try:
                 txt = open(path, "r", encoding="utf-8", errors="replace").read()
@@ -212,25 +213,27 @@
             joined = re.sub(r"\\\n\s*", " ", txt)
             for line in joined.splitlines():
                 s = line.strip()
-                if s.startswith("ExecStart="):
-                    val = s.split("=", 1)[1].strip()
-                    if not val:
+                if not s or s.startswith("#") or s.startswith(";") or "=" not in s:
+                    continue
+                dkey, dval = s.split("=", 1)
+                dkey = dkey.strip()
+                dval = dval.strip()
+                if dkey == "ExecStart":
+                    if not dval:
                         exec_starts = []
                     else:
-                        exec_starts.append(val)
-                elif s.startswith("ExecStop="):
-                    val = s.split("=", 1)[1].strip()
-                    if not val:
+                        exec_starts.append(dval)
+                elif dkey == "ExecStop":
+                    if not dval:
                         exec_stops = []
                     else:
-                        exec_stops.append(val)
-                elif s.startswith("Environment="):
-                    raw_env = s.split("=", 1)[1].strip()
-                    if not raw_env:
+                        exec_stops.append(dval)
+                elif dkey == "Environment":
+                    if not dval:
                         inline_env.clear()
                         continue
                     try:
-                        assigns = shlex.split(raw_env)
+                        assigns = shlex.split(dval)
                     except ValueError as exc:
                         sys.exit(f"Refusing removal of {unit_name}: could not parse Environment= in {path!r}: {exc}")
                     for a in assigns:
@@ -243,20 +246,34 @@
                                         f"{path!r} contains unexpanded variable reference"
                                     )
                                 inline_env[k] = v
-                elif s.startswith("EnvironmentFile="):
-                    raw_ef = s.split("=", 1)[1].strip()
-                    if not raw_ef:
+                elif dkey == "EnvironmentFile":
+                    if not dval:
                         env_files.clear()
                         continue
-                    ef_path, optional = parse_env_file_directive(raw_ef)
+                    ef_path, optional = parse_env_file_directive(dval)
                     if ef_path:
                         env_files.append((ef_path, optional))
+                elif dkey == "UnsetEnvironment":
+                    if not dval:
+                        unset_envs.clear()
+                        continue
+                    try:
+                        unset_envs.extend(shlex.split(dval))
+                    except ValueError as exc:
+                        sys.exit(f"Refusing removal of {unit_name}: could not parse UnsetEnvironment= in {path!r}: {exc}")
 
         # Per systemd.exec(5), EnvironmentFile= takes precedence over Environment= regardless of
-        # directive order, and empty resets apply independently to each directive list.
+        # directive order, empty resets apply independently, and UnsetEnvironment= applies last.
         ctx_env = dict(inline_env)
         for ef_path, optional in env_files:
             ctx_env.update(read_env_file_ctx(ef_path, optional))
+        for item in unset_envs:
+            if "=" in item:
+                uk, uv = item.split("=", 1)
+                if CTX_ENV_RE.match(uk) and ctx_env.get(uk) == uv:
+                    ctx_env.pop(uk, None)
+            elif CTX_ENV_RE.match(item):
+                ctx_env.pop(item, None)
 
         parsed = None
         for cmd in reversed(exec_starts):
@@ -269,7 +286,15 @@
                 if parsed:
                     break
 
-        res = {"check": False, "runtime": "", "name": "", "args": [], "env": {}, "strict": False}
+        def normalize_target(entry):
+            return {
+                "runtime": entry.get("runtime", ""),
+                "name": entry.get("name", ""),
+                "args": entry.get("args") if isinstance(entry.get("args"), list) else [],
+                "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
+            }
+
+        res = {"check": False, "targets": [], "strict": False}
         if parsed:
             rbin, cname, rargs = parsed
             for tok in rargs:
@@ -278,26 +303,41 @@
                         f"Refusing removal of {unit_name}: container runtime option {tok!r} contains "
                         f"unresolved variable/specifier"
                     )
-            res = {
-                "check": True,
-                "runtime": rbin,
-                "name": cname,
-                "args": rargs,
-                "env": ctx_env,
-                "strict": True,
-            }
+            new_entry = {"runtime": rbin, "name": cname}
+            if rargs:
+                new_entry["args"] = rargs
+            if ctx_env:
+                new_entry["env"] = ctx_env
+            targets = [normalize_target(new_entry)]
             # Persist effective runtime context into bastion.json BEFORE stopping/removing the unit
-            # so retries after unit deletion still probe the exact same daemon/endpoint.
-            if (not check_mode) and rec_path and product and os.path.isfile(rec_path):
-                with open(rec_path, "r", encoding="utf-8") as fh:
-                    rec = json.load(fh)
+            # so retries after unit deletion still probe the exact same daemon/endpoint. If a prior
+            # persisted context differs (e.g., an optional wildcard env file disappeared before a
+            # retry), keep the prior persisted entry intact and verify BOTH contexts.
+            if rec_path and product and os.path.isfile(rec_path):
+                try:
+                    with open(rec_path, "r", encoding="utf-8") as fh:
+                        rec = json.load(fh)
+                except Exception as exc:
+                    sys.exit(f"Refusing removal of {unit_name}: could not read {rec_path!r}: {exc}")
                 containers = dict(rec.get("containers")) if isinstance(rec.get("containers"), dict) else {}
-                new_entry = {"runtime": rbin, "name": cname}
-                if rargs:
-                    new_entry["args"] = rargs
-                if ctx_env:
-                    new_entry["env"] = ctx_env
-                if containers.get(product) != new_entry:
+                prev_raw = containers.get(product)
+                prev_valid = (
+                    isinstance(prev_raw, dict)
+                    and bool(prev_raw.get("runtime"))
+                    and bool(prev_raw.get("name"))
+                )
+                prev_norm = normalize_target(prev_raw) if prev_valid else None
+                new_norm = normalize_target(new_entry)
+                if prev_norm and prev_norm != new_norm:
+                    targets = [prev_norm, new_norm]
+                # Only update bastion.json when no richer prior context would be lost (i.e., absent
+                # prior entry, or prior entry had no custom args/env while unit adds custom args/env).
+                prev_had_ctx = bool(prev_norm and (prev_norm["args"] or prev_norm["env"]))
+                new_has_ctx = bool(new_norm["args"] or new_norm["env"])
+                should_persist = (not check_mode) and (
+                    (not prev_valid) or (not prev_had_ctx and new_has_ctx)
+                )
+                if should_persist and prev_raw != new_entry:
                     containers[product] = new_entry
                     rec["containers"] = containers
                     tmp_path = rec_path + ".tmp"
@@ -313,6 +353,7 @@
                         os.fsync(rdfd)
                     finally:
                         os.close(rdfd)
+            res = {"check": True, "targets": targets, "strict": True}
         elif rec_path and product and os.path.isfile(rec_path):
             try:
                 rec = json.load(open(rec_path, "r", encoding="utf-8"))
@@ -320,17 +361,18 @@
                 if isinstance(cinfo, dict) and cinfo.get("runtime") and cinfo.get("name"):
                     res = {
                         "check": True,
-                        "runtime": cinfo["runtime"],
-                        "name": cinfo["name"],
-                        "args": cinfo.get("args") if isinstance(cinfo.get("args"), list) else [],
-                        "env": cinfo.get("env") if isinstance(cinfo.get("env"), dict) else {},
+                        "targets": [normalize_target(cinfo)],
                         "strict": True,
                     }
             except Exception as exc:
                 sys.exit(f"Refusing removal of {unit_name}: could not read {rec_path!r}: {exc}")
         if not res["check"] and cfg_backed and cfg_bin and cfg_name and not src_files and load_state == "not-found":
             if os.path.isfile(cfg_bin) and os.access(cfg_bin, os.X_OK):
-                res = {"check": True, "runtime": cfg_bin, "name": cfg_name, "args": [], "env": {}, "strict": False}
+                res = {
+                    "check": True,
+                    "targets": [{"runtime": cfg_bin, "name": cfg_name, "args": [], "env": {}}],
+                    "strict": False,
+                }
         print(json.dumps(res, sort_keys=True))
       - "{{ ferrum_host_unit_name }}"
       - "/etc/systemd/system/{{ ferrum_host_unit_name }}"
@@ -411,54 +453,58 @@
       - -c
       - |
         import json, os, re, subprocess, sys
-        runtime_bin, cname, unit_name = sys.argv[1], sys.argv[2], sys.argv[3]
-        rargs = json.loads(sys.argv[4])
-        renv = json.loads(sys.argv[5])
-        if not runtime_bin or not os.path.isfile(runtime_bin) or not os.access(runtime_bin, os.X_OK):
-            sys.exit(
-                f"Refusing to delete files or data for {unit_name}: container runtime {runtime_bin!r} "
-                f"is unavailable; cannot confirm container {cname!r} is stopped"
-            )
-        probe_env = {
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "LANG": "C",
-            "LC_ALL": "C",
-        }
-        if isinstance(renv, dict):
+        unit_name = sys.argv[1]
+        targets = json.loads(sys.argv[2])
+        if not isinstance(targets, list) or not targets:
+            sys.exit(f"Refusing to delete files or data for {unit_name}: no container probe target")
+        fmt = "{" + "{.State.Running}" + "}"
+        statuses = []
+        for tgt in targets:
+            runtime_bin = tgt.get("runtime", "") if isinstance(tgt, dict) else ""
+            cname = tgt.get("name", "") if isinstance(tgt, dict) else ""
+            rargs = tgt.get("args") if isinstance(tgt, dict) and isinstance(tgt.get("args"), list) else []
+            renv = tgt.get("env") if isinstance(tgt, dict) and isinstance(tgt.get("env"), dict) else {}
+            if not runtime_bin or not os.path.isfile(runtime_bin) or not os.access(runtime_bin, os.X_OK):
+                sys.exit(
+                    f"Refusing to delete files or data for {unit_name}: container runtime {runtime_bin!r} "
+                    f"is unavailable; cannot confirm container {cname!r} is stopped"
+                )
+            probe_env = {
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG": "C",
+                "LC_ALL": "C",
+            }
             for k, v in renv.items():
                 if isinstance(k, str) and isinstance(v, str):
                     probe_env[k] = v
-        fmt = "{" + "{.State.Running}" + "}"
-        cmd = [runtime_bin] + (rargs if isinstance(rargs, list) else []) + ["container", "inspect", "--format", fmt, cname]
-        proc = subprocess.run(
-            cmd,
-            env=probe_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            state = proc.stdout.strip().lower()
-            if state == "false":
-                print("STOPPED")
-                sys.exit(0)
-            sys.exit(
-                f"Refusing to delete files or data for {unit_name}: container {cname!r} in "
-                f"{runtime_bin} is still running (State.Running={state!r})"
+            cmd = [runtime_bin] + rargs + ["container", "inspect", "--format", fmt, cname]
+            proc = subprocess.run(
+                cmd,
+                env=probe_env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-        err_txt = (proc.stderr or proc.stdout or "").strip()
-        if re.search(r"no such (container|object)", err_txt, re.IGNORECASE):
-            print("ABSENT")
-            sys.exit(0)
-        sys.exit(
-            f"Refusing to delete files or data for {unit_name}: could not verify state of container "
-            f"{cname!r} via {runtime_bin} ({err_txt or f'exit {proc.returncode}'})"
-        )
-      - "{{ ferrum_host_stop_container_info.runtime }}"
-      - "{{ ferrum_host_stop_container_info.name }}"
+            if proc.returncode == 0:
+                state = proc.stdout.strip().lower()
+                if state == "false":
+                    statuses.append("STOPPED")
+                    continue
+                sys.exit(
+                    f"Refusing to delete files or data for {unit_name}: container {cname!r} in "
+                    f"{runtime_bin} is still running (State.Running={state!r})"
+                )
+            err_txt = (proc.stderr or proc.stdout or "").strip()
+            if re.search(r"no such (container|object)", err_txt, re.IGNORECASE):
+                statuses.append("ABSENT")
+                continue
+            sys.exit(
+                f"Refusing to delete files or data for {unit_name}: could not verify state of container "
+                f"{cname!r} via {runtime_bin} ({err_txt or f'exit {proc.returncode}'})"
+            )
+        print(",".join(statuses))
       - "{{ ferrum_host_unit_name }}"
-      - "{{ (ferrum_host_stop_container_info.args | default([])) | to_json }}"
-      - "{{ (ferrum_host_stop_container_info.env | default({})) | to_json }}"
+      - "{{ (ferrum_host_stop_container_info.targets | default([])) | to_json }}"
   changed_when: false
   check_mode: false
   when:
