@@ -771,17 +771,18 @@ pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
 }
 
 /// The `docker` listing (argv after `docker`) of Compose project `project`'s containers with the
-/// networks each is attached to: name, networks (comma-separated, empty when none) and
-/// [`COMPOSE_LABEL_FIELDS`], tab-separated. Read by [`parse_detached_containers`].
+/// networks each is attached to: full container ID, name, networks (comma-separated, empty when
+/// none) and [`COMPOSE_LABEL_FIELDS`], tab-separated. Read by [`parse_detached_containers`].
 pub fn compose_network_listing(project: &str) -> Vec<String> {
     vec![
         "container".into(),
         "ls".into(),
         "--all".into(),
+        "--no-trunc".into(),
         "--filter".into(),
         format!("label=com.docker.compose.project={project}"),
         "--format".into(),
-        format!("{{{{.Names}}}}\t{{{{.Networks}}}}{COMPOSE_LABEL_FIELDS}"),
+        format!("{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Networks}}}}{COMPOSE_LABEL_FIELDS}"),
     ]
 }
 
@@ -791,17 +792,19 @@ pub fn compose_network_listing(project: &str) -> Vec<String> {
 /// `none` / `host`), so an empty list means Docker dropped the attachment, as it does when
 /// publishing a port fails during start. `docker compose up` keeps such a container (its
 /// configuration did not change) and it can never reach the project's other services again.
-/// A line that is not seven tab-separated fields is an error (BST-6013).
+/// Returns (container ID, name) pairs; the ID is what gets removed, so a container created under
+/// the same name after the listing is never touched. A line that is not eight tab-separated
+/// fields, or has no container ID, is an error (BST-6013).
 pub fn parse_detached_containers(
     eff: &crate::model::Effective,
     target_name: &str,
     project: &str,
     text: &str,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, String)>> {
     let mut detached = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
-        let [name, networks, proj, stack, env, own, target] = f[..] else {
+        let [id, name, networks, proj, stack, env, own, target] = f[..] else {
             return Err(BastionError::failure(
                 "BST-6013",
                 format!(
@@ -816,7 +819,17 @@ pub fn parse_detached_containers(
             && own == "managed"
             && target == target_name;
         if owned && networks.trim().is_empty() {
-            detached.push(name.trim().to_string());
+            let id = id.trim();
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(BastionError::failure(
+                    "BST-6013",
+                    format!(
+                        "cannot read the container networks of Compose project {project}: no container ID for {}",
+                        name.trim()
+                    ),
+                ));
+            }
+            detached.push((id.to_string(), name.trim().to_string()));
         }
     }
     Ok(detached)
@@ -3058,8 +3071,8 @@ impl<'a> Executor<'a> {
     /// ([`parse_detached_containers`]) so that the following `docker compose up` creates them
     /// again with their networks. Only containers carrying this target's ownership labels are
     /// touched (and [`Self::compose_ownership`] has already refused a project holding anything
-    /// else); volumes, networks and every attached container are left alone. Returns the names
-    /// removed.
+    /// else); volumes, networks and every attached container are left alone. Containers are
+    /// removed by the full ID read in the listing, never by name. Returns the names removed.
     fn compose_remove_detached(&self, tc: &TargetCtx) -> Result<Vec<String>> {
         let project = compose::project_name(self.ctx.eff, &tc.target);
         let spec = CommandSpec::new("docker", compose_network_listing(&project))
@@ -3067,13 +3080,13 @@ impl<'a> Executor<'a> {
         let out = self.run_read(&spec)?;
         let detached =
             parse_detached_containers(self.ctx.eff, &tc.target.name, &project, &out.stdout)?;
-        for name in &detached {
+        for (id, _) in &detached {
             self.run(
-                &CommandSpec::new("docker", ["rm", "--force", name.as_str()])
+                &CommandSpec::new("docker", ["rm", "--force", id.as_str()])
                     .timeout(COMPOSE_LISTING_TIMEOUT),
             )?;
         }
-        Ok(detached)
+        Ok(detached.into_iter().map(|(_, name)| name).collect())
     }
 
     // --- kubernetes --------------------------------------------------------------------------

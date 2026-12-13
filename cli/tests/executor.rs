@@ -5923,6 +5923,15 @@ const DEMO_NETWORKS: &str =
     "bridge\t\t\t\t\t\ndemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
 const DEMO_VOLUMES: &str = "demo_dev_postgres-data\tdemo_dev\tdemo\tdev\tmanaged\tlocal\nother_postgres-data\tother\t\t\t\t\ndemo_dev2_postgres-data\tdemo_dev2\t\t\t\t\n";
 
+const EDGE_ID: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60";
+const PG_ID: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
+/// A project listing ([`ferrum_bastion::exec::compose_network_listing`]) after a failed start:
+/// Edge attached to no network, the `network_mode: none` init container and the others attached.
+const DETACHED_EDGE: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60\tdemo_dev-edge-1\t\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9\tdemo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+1111111111111111111111111111111111111111111111111111111111111111\tdemo_dev-edge-init-1\tnone\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+2222222222222222222222222222222222222222222222222222222222222222\tdemo_dev-foundry-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
+
 /// Issue #5: a port collision during `docker compose up` can leave a container that Docker
 /// created but detached from every network; Compose keeps it on the next `up` (its configuration
 /// did not change) and it never reaches PostgreSQL. Deploy removes exactly such owned containers
@@ -5942,13 +5951,7 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     let fake = FakeRunner::new();
     fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
     compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
-    fake.ok(
-        listing,
-        "demo_dev-edge-1\t\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-         demo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-         demo_dev-edge-init-1\tnone\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-         demo_dev-foundry-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n",
-    );
+    fake.ok(listing, DETACHED_EDGE);
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(
@@ -5957,7 +5960,7 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
             "docker".to_string(),
             "rm".into(),
             "--force".into(),
-            "demo_dev-edge-1".into()
+            EDGE_ID.into()
         ]],
         "{:#?}",
         fake.lines()
@@ -5986,7 +5989,9 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     );
     let format = after(&argv, "--format", 1);
     assert!(
-        format.contains("{{.Networks}}") && format.contains("com.ferrumedge.bastion.target"),
+        format.contains("{{.ID}}")
+            && format.contains("{{.Networks}}")
+            && format.contains("com.ferrumedge.bastion.target"),
         "{format}"
     );
     // No volume, network or project-wide removal, and no forced recreation of the rest.
@@ -6005,8 +6010,10 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
     fake.ok(
         listing,
-        "demo_dev-edge-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-         demo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n",
+        &format!(
+            "{EDGE_ID}\tdemo_dev-edge-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+             {PG_ID}\tdemo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n"
+        ),
     );
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -6022,6 +6029,36 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
     assert!(find(&fake.calls(), &["up", "-d", "--wait"]).is_empty());
     assert!(rm(&fake).is_empty());
+
+    // The issue's path: `up` fails on the port collision, then the printed `--resume` (with the
+    // port free again) finds Edge detached and removes it before `up`.
+    let fake = FakeRunner::new();
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.fail(
+        &["up", "-d", "--wait"],
+        1,
+        "Bind for 127.0.0.1:8000 failed: port is already allocated",
+    );
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{out}{err}");
+    let hint = out
+        .lines()
+        .find(|l| l.starts_with("resume with: "))
+        .unwrap_or_else(|| panic!("{out}{err}"));
+    let run_id = hint.rsplit(' ').next().unwrap().to_string();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(listing, DETACHED_EDGE);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev", "--resume", &run_id]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["runId"], run_id.as_str());
+    assert_eq!(rm(&fake).len(), 1, "{:#?}", fake.lines());
+    assert_eq!(rm(&fake)[0].last().map(String::as_str), Some(EDGE_ID));
+    assert!(
+        doc.to_string().contains("recreated demo_dev-edge-1"),
+        "{doc:#}"
+    );
 }
 
 /// `docker compose up` and `down` act on the whole project: both run only when every container,
