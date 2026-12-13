@@ -3072,7 +3072,9 @@ impl<'a> Executor<'a> {
     /// again with their networks. Only containers carrying this target's ownership labels are
     /// touched (and [`Self::compose_ownership`] has already refused a project holding anything
     /// else); volumes, networks and every attached container are left alone. Containers are
-    /// removed by the full ID read in the listing, never by name. Returns the names removed.
+    /// addressed by the full ID read in the listing, never by name, and stopped with `docker stop`
+    /// first, so a running one gets its configured stop grace period (`stop_grace_period`) rather
+    /// than a kill. Returns the names removed.
     fn compose_remove_detached(&self, tc: &TargetCtx) -> Result<Vec<String>> {
         let project = compose::project_name(self.ctx.eff, &tc.target);
         let spec = CommandSpec::new("docker", compose_network_listing(&project))
@@ -3081,9 +3083,11 @@ impl<'a> Executor<'a> {
         let detached =
             parse_detached_containers(self.ctx.eff, &tc.target.name, &project, &out.stdout)?;
         for (id, _) in &detached {
+            // `docker stop` waits the container's own stop timeout (Compose sets it from
+            // stop_grace_period) before it kills; bound the command by the deploy timeout.
+            self.run(&CommandSpec::new("docker", ["stop", id.as_str()]).timeout(tc.timeout))?;
             self.run(
-                &CommandSpec::new("docker", ["rm", "--force", id.as_str()])
-                    .timeout(COMPOSE_LISTING_TIMEOUT),
+                &CommandSpec::new("docker", ["rm", id.as_str()]).timeout(COMPOSE_LISTING_TIMEOUT),
             )?;
         }
         Ok(detached.into_iter().map(|(_, name)| name).collect())

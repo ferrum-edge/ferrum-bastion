@@ -418,13 +418,16 @@ docker rm -f "$holder" >/dev/null
 holder=""
 run c-resume 0 deploy --env dev --resume "$rid" --non-interactive
 c_result=PASS
+c_repair="detached Edge replaced (new container ID)"
 if [ "$edge_nets" = 0 ]; then
   # The state of issue #5: the resume must have replaced exactly that container.
   grep -q "recreated $project-edge-1" "$work/out/c-resume.out" "$work/out/c-resume.err" \
     || fail "resume did not report recreating the detached Edge container"
   [ "$(docker inspect --format '{{.Id}}' "$project-edge-1")" != "$edge_id" ] || fail "resume kept the detached Edge container"
 else
-  c_result="PASS (detached-Edge precondition not reproduced: Edge had '$edge_nets' networks after the failed deploy)"
+  # This Docker kept Edge attached (or did not create it): the repair itself was not exercised.
+  c_result="PASS (repair check SKIPPED)"
+  c_repair="repair check SKIPPED: Edge had '$edge_nets' networks after the failed deploy, so Docker did not leave it detached"
 fi
 [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$project-edge-1")" = 1 ] || fail "Edge is not attached to its network after resume"
 [ "$(docker inspect --format '{{.Id}}' "$project-postgres-1")" = "$pg_id" ] || fail "resume recreated the PostgreSQL container"
@@ -440,7 +443,7 @@ run c-destroy 0 destroy --env dev --confirm dev --delete-data --non-interactive
 [ -z "$(ids "$project")" ] || fail "stack C containers left after destroy"
 t1="$(now)"
 record 7 "stack C: resume after a released port collision on $c_port" "$c_result" "$(elapsed "$t0" "$t1")" \
-  "first deploy exit 1 (port allocated; Edge networks after it: $edge_nets); resume exit 0, detached Edge replaced, Edge on 1 network; PostgreSQL container and volume unchanged; Foundry ready 200; Edge admin /health 200; second deploy same container IDs; destroy clean"
+  "first deploy exit 1 (port allocated; Edge networks after it: $edge_nets); resume exit 0; $c_repair; Edge on 1 network; PostgreSQL container and volume unchanged; Foundry ready 200; Edge admin /health 200; second deploy same container IDs; destroy clean"
 
 finish
 log "all scenarios passed (results: $results_file)"

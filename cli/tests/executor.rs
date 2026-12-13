@@ -5956,15 +5956,16 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(
         rm(&fake),
-        vec![vec![
-            "docker".to_string(),
-            "rm".into(),
-            "--force".into(),
-            EDGE_ID.into()
-        ]],
+        vec![vec!["docker".to_string(), "rm".into(), EDGE_ID.into()]],
         "{:#?}",
         fake.lines()
     );
+    // Stopped first (its stop grace period applies), never killed with `rm --force`.
+    let all = fake.calls();
+    let stop = find(&all, &["docker", "stop"]);
+    assert_eq!(stop.len(), 1, "{:#?}", fake.lines());
+    assert_eq!(stop[0].argv(), vec!["docker", "stop", EDGE_ID]);
+    assert!(find(&fake.calls(), &["--force"]).is_empty());
     let calls = fake.calls();
     let pos = |tokens: &[&str]| {
         calls
@@ -5976,8 +5977,9 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
             .unwrap()
     };
     let up = pos(&["up", "-d", "--wait"]);
-    assert!(pos(&["docker", "ps", "--all", "--filter"]) < pos(&["rm", "--force"]));
-    assert!(pos(&["rm", "--force"]) < up);
+    assert!(pos(&["docker", "ps", "--all", "--filter"]) < pos(&["docker", "stop"]));
+    assert!(pos(&["docker", "stop"]) < pos(&["docker", "rm"]));
+    assert!(pos(&["docker", "rm"]) < up);
     // The listing is scoped to the project and reads names, networks and labels only.
     let l = find(&calls, listing);
     assert_eq!(l.len(), 1);
