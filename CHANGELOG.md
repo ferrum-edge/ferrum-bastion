@@ -231,6 +231,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- VM cp-dp: `products.edge.dataPlane.configMaxStaleSeconds` and `configStaleAction` reach the data
+  planes as `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION` in
+  `group_vars/ferrum_dp/bastion.yml` (on top of the common `ferrum_edge_env`), as they already did
+  on Kubernetes; the VM render accepted and silently dropped them.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

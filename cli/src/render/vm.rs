@@ -511,11 +511,12 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         )?);
     }
     let gv = group_vars_dir(&vm);
+    let all = group_vars(ctx, t, &mut diags)?;
     files.push(yaml_file(
         ctx,
         &t.name,
         &format!("{gv}/all/bastion.yml"),
-        &group_vars(ctx, t, &mut diags)?,
+        &all,
     )?);
     if eff.products.edge.mode() == EdgeMode::CpDp {
         files.push(yaml_file(
@@ -533,6 +534,11 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
             && let Some(o) = dp.as_object_mut()
         {
             o.insert("ferrum_edge_cp_grpc_urls".into(), json!(urls.join(",")));
+        }
+        if let Some(env) = dp_edge_env(eff, &all)
+            && let Some(o) = dp.as_object_mut()
+        {
+            o.insert("ferrum_edge_env".into(), env);
         }
         files.push(yaml_file(
             ctx,
@@ -575,6 +581,35 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.\n\n## Apply without Bastion\n\n```sh\nexport BASTION_SECRET_EDGE_ADMIN_JWT=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
     ));
     Ok((files, diags, r))
+}
+
+/// The data planes' `ferrum_edge_env` when `products.edge.dataPlane` sets a stale-configuration
+/// option (Edge `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION`, as the
+/// Kubernetes renderer passes them to the chart): the common environment of
+/// `group_vars/all/bastion.yml` plus those variables, because a group's variable replaces the
+/// one in `all` instead of merging with it. `None` when neither is set.
+fn dp_edge_env(eff: &Effective, all: &Value) -> Option<Value> {
+    let dp = eff.products.edge.data_plane.as_ref()?;
+    let mut extra = Map::new();
+    if let Some(s) = dp.config_max_stale_seconds {
+        extra.insert(
+            "FERRUM_DP_CONFIG_MAX_STALE_SECONDS".into(),
+            json!(s.to_string()),
+        );
+    }
+    if let Some(a) = &dp.config_stale_action {
+        extra.insert("FERRUM_DP_CONFIG_STALE_ACTION".into(), json!(a));
+    }
+    if extra.is_empty() {
+        return None;
+    }
+    let mut env = all
+        .get("ferrum_edge_env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    env.extend(extra);
+    Some(Value::Object(env))
 }
 
 /// `BASTION_SECRET_*` variables the playbook needs for this environment (contract section 4).

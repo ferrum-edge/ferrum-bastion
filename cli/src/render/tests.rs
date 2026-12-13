@@ -86,14 +86,29 @@ fn data_planes_never_mount_the_control_plane_key() {
 
 /// `group_vars/ferrum_dp/bastion.yml` of the first target of a cp-dp stack with `targets`.
 fn vm_dp_group_vars(targets: Value) -> String {
+    vm_group_vars_file(
+        "distributed",
+        json!({}),
+        targets,
+        "group_vars/ferrum_dp/bastion.yml",
+    )
+}
+
+/// The rendered `file` of the first target of a cp-dp stack of `profile` with `targets`, whose
+/// `products.edge` is extended with the fields of `edge`.
+fn vm_group_vars_file(profile: &str, edge: Value, targets: Value, file: &str) -> String {
+    let mut product = json!({"mode": "cp-dp", "database": "edge", "grpcTls": {"mode": "disabled"}});
+    if let (Some(p), Some(extra)) = (product.as_object_mut(), edge.as_object()) {
+        p.extend(extra.clone());
+    }
     let doc = json!({
         "apiVersion": "bastion.ferrumedge.com/v1alpha1",
         "kind": "FerrumStack",
         "metadata": {"name": "demo", "organization": "acme"},
         "spec": {
             "suite": "2026.12.0",
-            "profile": "distributed",
-            "products": {"edge": {"mode": "cp-dp", "database": "edge", "grpcTls": {"mode": "disabled"}}},
+            "profile": profile,
+            "products": {"edge": product},
             "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
             "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}},
             "environments": [{"name": "dev", "targets": targets}]
@@ -116,11 +131,11 @@ fn vm_dp_group_vars(targets: Value) -> String {
         portable_state_display: false,
     };
     let (files, _, _) = super::vm::render(&ctx, &eff.env.targets[0]).unwrap();
-    let file = files
+    let found = files
         .iter()
-        .find(|f| f.path.ends_with("group_vars/ferrum_dp/bastion.yml"))
-        .unwrap_or_else(|| panic!("no ferrum_dp group vars"));
-    String::from_utf8(file.contents.clone()).unwrap()
+        .find(|f| f.path.ends_with(file))
+        .unwrap_or_else(|| panic!("no {file}"));
+    String::from_utf8(found.contents.clone()).unwrap()
 }
 
 /// Bastion writes the data planes' CP gRPC URLs only when it can derive them from inline
@@ -144,4 +159,118 @@ fn vm_data_planes_get_cp_urls_only_when_bastion_can_derive_them() {
     ]));
     assert!(external.contains("ferrum_edge_mode: dp"), "{external}");
     assert!(!external.contains("ferrum_edge_cp_grpc_urls"), "{external}");
+}
+
+/// `products.edge.dataPlane.configMaxStaleSeconds` / `configStaleAction` reach the VM data planes'
+/// environment (as the Kubernetes renderer passes them to the chart), merged over the common
+/// `ferrum_edge_env` (group variables replace, they do not merge), and never the control planes'.
+#[test]
+fn vm_data_planes_get_the_data_plane_stale_settings() {
+    let targets = json!([
+        {"name": "fleet", "type": "vm", "role": "all", "vm": {"hosts": [
+            {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+            {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+        ]}}
+    ]);
+    let edge = json!({
+        "logLevel": "info",
+        "backendAllowIps": "both",
+        "dataPlane": {"configMaxStaleSeconds": 7200, "configStaleAction": "readiness_only"}
+    });
+    let dp = vm_group_vars_file(
+        "distributed",
+        edge.clone(),
+        targets.clone(),
+        "group_vars/ferrum_dp/bastion.yml",
+    );
+    let dp: Value = serde_norway::from_str(&dp).unwrap();
+    let env = &dp["ferrum_edge_env"];
+    assert_eq!(
+        env["FERRUM_DP_CONFIG_MAX_STALE_SECONDS"],
+        json!("7200"),
+        "{dp}"
+    );
+    assert_eq!(
+        env["FERRUM_DP_CONFIG_STALE_ACTION"],
+        json!("readiness_only"),
+        "{dp}"
+    );
+    // The common environment stays: the DP group's ferrum_edge_env replaces the one in all.
+    let all = vm_group_vars_file(
+        "distributed",
+        edge.clone(),
+        targets.clone(),
+        "group_vars/all/bastion.yml",
+    );
+    let all: Value = serde_norway::from_str(&all).unwrap();
+    for (k, v) in all["ferrum_edge_env"].as_object().unwrap() {
+        assert_eq!(&env[k], v, "{k} missing from the DP environment: {dp}");
+    }
+    assert_eq!(env["FERRUM_LOG_LEVEL"], json!("info"), "{dp}");
+    assert!(
+        all["ferrum_edge_env"]
+            .get("FERRUM_DP_CONFIG_MAX_STALE_SECONDS")
+            .is_none(),
+        "{all}"
+    );
+    let cp = vm_group_vars_file(
+        "distributed",
+        edge,
+        targets.clone(),
+        "group_vars/ferrum_cp/bastion.yml",
+    );
+    assert!(!cp.contains("FERRUM_DP_CONFIG"), "{cp}");
+
+    // Only the time limit set in the stack.
+    let only_limit = json!({"dataPlane": {"configMaxStaleSeconds": 1200}});
+    let dp = vm_group_vars_file(
+        "distributed",
+        only_limit,
+        targets.clone(),
+        "group_vars/ferrum_dp/bastion.yml",
+    );
+    let dp: Value = serde_norway::from_str(&dp).unwrap();
+    assert_eq!(
+        dp["ferrum_edge_env"]["FERRUM_DP_CONFIG_MAX_STALE_SECONDS"],
+        json!("1200"),
+        "{dp}"
+    );
+    // The distributed profile's default action (Edge's own default) is passed as on Kubernetes.
+    assert_eq!(
+        dp["ferrum_edge_env"]["FERRUM_DP_CONFIG_STALE_ACTION"],
+        json!("fail_closed"),
+        "{dp}"
+    );
+
+    // Neither set (the hybrid profile has no default; or only replicas): the DP group does not
+    // override the common environment, so Edge keeps its defaults.
+    for edge in [json!({}), json!({"dataPlane": {"replicas": 2}})] {
+        let dp = vm_group_vars_file(
+            "hybrid",
+            edge,
+            targets.clone(),
+            "group_vars/ferrum_dp/bastion.yml",
+        );
+        assert!(!dp.contains("ferrum_edge_env"), "{dp}");
+        assert!(!dp.contains("FERRUM_DP_CONFIG"), "{dp}");
+    }
+    // Only the action, on a profile without defaults.
+    let dp = vm_group_vars_file(
+        "hybrid",
+        json!({"dataPlane": {"configStaleAction": "readiness_only"}}),
+        targets,
+        "group_vars/ferrum_dp/bastion.yml",
+    );
+    let dp: Value = serde_norway::from_str(&dp).unwrap();
+    assert_eq!(
+        dp["ferrum_edge_env"]["FERRUM_DP_CONFIG_STALE_ACTION"],
+        json!("readiness_only"),
+        "{dp}"
+    );
+    assert!(
+        dp["ferrum_edge_env"]
+            .get("FERRUM_DP_CONFIG_MAX_STALE_SECONDS")
+            .is_none(),
+        "{dp}"
+    );
 }
