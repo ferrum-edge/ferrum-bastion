@@ -12,7 +12,6 @@
   <a href="https://github.com/ferrum-edge/ferrum-bastion/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust" alt="Rust 1.89 or later" />
   <img src="https://img.shields.io/badge/edition-2024-orange" alt="Rust edition 2024" />
-  <a href="catalog/releases/2026.12.0.yaml"><img src="https://img.shields.io/badge/suite-2026.12.0-green" alt="Current suite release: 2026.12.0" /></a>
   <img src="https://img.shields.io/badge/deploys%20with-Compose%20%7C%20Helm%20%7C%20Ansible%20%7C%20OpenTofu-blueviolet" alt="Deploys with Docker Compose, Helm, Ansible and OpenTofu/Terraform" />
 </p>
 

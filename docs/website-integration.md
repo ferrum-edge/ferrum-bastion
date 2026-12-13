@@ -21,13 +21,15 @@ step with this one through a reviewed pull request there.
 
 ## When to update the site
 
-- **First tagged release**: change the page's status fact, hero chip and status notice to the release tag and
-  where its artifacts are published, set the `TOOLS` status to the tag, and replace the build-from-source quick start
-  with the published install path.
-- **A target changes status**: update the targets table and the facts on the page in the same week; the page shows
-  the status word next to every target and cloud.
-- **A new suite release becomes current**: update the "Deploys" fact and the status notice, which name the suite and
-  the product versions it pins.
+- **First tagged release**: change the page's status fact, the "Build from source" hero chip and the status notice
+  to the release tag and where its artifacts are published, set the `TOOLS` status to the tag, update the why-ferrum
+  suite card, the licensing row and the install-overview note, and replace the build-from-source quick start with the
+  published install path.
+- **A target changes status, or new deployment evidence is recorded**: update the targets table, the "Targets" and
+  "Clouds" facts, and the status notice (which says no target is qualified and no cloud provider has been applied for
+  real), plus the why-ferrum suite card; the page shows the status word next to every target and cloud.
+- **A new suite release becomes current**: update the "Suite" hero chip, the "Deploys" fact and the status notice,
+  which name the suite and the product versions it pins.
 
 ## Claims to avoid
 
