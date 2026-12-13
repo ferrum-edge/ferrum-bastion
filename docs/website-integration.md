@@ -26,8 +26,10 @@ step with this one through a reviewed pull request there.
   suite card, the licensing row and the install-overview note, and replace the build-from-source quick start with the
   published install path.
 - **A target changes status, or new deployment evidence is recorded**: update the targets table, the "Targets" and
-  "Clouds" facts, and the status notice (which says no target is qualified and no cloud provider has been applied for
-  real), plus the why-ferrum suite card; the page shows the status word next to every target and cloud.
+  "Clouds" facts, the status notice (which says no target is qualified and no cloud provider has been applied for
+  real), the "Built With" entries that name targets (the OpenTofu / Terraform entry labels all three cloud providers
+  experimental together), plus the why-ferrum suite card. The page shows the status word next to every target and
+  cloud; when targets or providers that share a label reach different statuses, give each its own label.
 - **A new suite release becomes current**: update the "Suite" hero chip, the "Deploys" fact and the status notice,
   which name the suite and the product versions it pins.
 
