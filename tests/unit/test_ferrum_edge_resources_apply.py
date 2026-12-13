@@ -94,10 +94,13 @@ class StaleContainerMount(unittest.TestCase):
         start = next(i for i, t in enumerate(tasks) if t.get("name") == STALE_TASKS)
         selected = tasks[start : start + 3]
         self.assertEqual(selected[0]["ansible.builtin.command"]["argv"][1], "inspect")
-        selected[0]["ansible.builtin.command"]["argv"] = ["echo", self.PID]
-        proc = selected[1]["loop"][0]
-        self.assertTrue(proc.startswith("/proc/"), proc)
-        selected[1]["loop"][0] = f"{self.tmp}{proc}"
+        self.inspect = selected[0]["ansible.builtin.command"]
+        self.inspect["argv"] = ["echo", self.PID]
+        for i in (0, 1):
+            proc = selected[1]["loop"][i]
+            self.assertTrue(proc.startswith("/proc/"), proc)
+            selected[1]["loop"][i] = f"{self.tmp}{proc}"
+        self.selected = selected
         playbook = [
             {
                 "hosts": "localhost",
@@ -112,16 +115,20 @@ class StaleContainerMount(unittest.TestCase):
                 "handlers": [{"name": "Restart ferrum-edge", "ansible.builtin.debug": {"msg": "RESTART-HANDLER"}}],
             }
         ]
+        self.playbook_data = playbook
         self.playbook = self.tmp / "playbook.yml"
-        self.playbook.write_text(yaml.safe_dump(playbook, sort_keys=False), encoding="utf-8")
 
-    def restarts(self, install_method: str = "container") -> bool:
+    def run_playbook(self, install_method: str):
+        self.playbook.write_text(yaml.safe_dump(self.playbook_data, sort_keys=False), encoding="utf-8")
         env = dict(os.environ, ANSIBLE_LOCAL_TEMP=str(self.tmp / ".ansible"), ANSIBLE_NOCOLOR="1")
-        out = subprocess.run(
+        return subprocess.run(
             ["ansible-playbook", "-i", "localhost,", "-c", "local", str(self.playbook),
              "-e", f"ferrum_edge_install_method={install_method}"],
             capture_output=True, text=True, env=env, timeout=300, check=False,
         )
+
+    def restarts(self, install_method: str = "container") -> bool:
+        out = self.run_playbook(install_method)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         return "RESTART-HANDLER" in out.stdout
 
@@ -136,8 +143,24 @@ class StaleContainerMount(unittest.TestCase):
         os.replace(swap, self.live)  # what ansible.builtin.copy does
         self.assertTrue(self.restarts())
 
+    def test_running_container_without_the_document_mounted_restarts(self) -> None:
+        # For example the resources path changed and the run that changed it never restarted.
+        self.assertTrue(self.restarts())
+
     def test_no_running_container_does_not_restart(self) -> None:
+        self.inspect["argv"] = ["echo", "0"]  # a stopped container
         self.assertFalse(self.restarts())
+        self.inspect["argv"] = ["sh", "-c", "echo 'Error: No such container: ferrum-edge' >&2; exit 1"]
+        self.assertFalse(self.restarts())
+        shutil.rmtree(self.tmp / "proc")  # a pid without a mount namespace to look into
+        self.inspect["argv"] = ["echo", self.PID]
+        self.assertFalse(self.restarts())
+
+    def test_other_inspect_errors_fail_the_run(self) -> None:
+        self.inspect["argv"] = ["sh", "-c", "echo 'Cannot connect to the Docker daemon' >&2; exit 1"]
+        out = self.run_playbook("container")
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertNotIn("RESTART-HANDLER", out.stdout)
 
     def test_binary_method_skips_the_check(self) -> None:
         self.assertFalse(self.restarts("binary"))

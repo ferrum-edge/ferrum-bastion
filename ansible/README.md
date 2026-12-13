@@ -114,7 +114,9 @@ A secret that is unset on a later run is removed from the secrets file (the file
   file, and the validated swap replaces it with a new file that a running container never sees,
   so a SIGHUP alone would keep serving the previous document. Every run also restarts a running
   container whose mounted document is not the live file (for example after an earlier run that
-  only sent SIGHUP, or one interrupted before its handlers ran). An invalid document fails the run
+  only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` has no `serial`, so a
+  document change restarts every container-method gateway of the run at once; use
+  `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document fails the run
   and leaves the live file (and the running service) untouched.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`).
