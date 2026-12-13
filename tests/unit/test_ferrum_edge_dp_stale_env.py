@@ -11,8 +11,15 @@ Run: python -m unittest discover -s tests/unit -p 'test_*.py'
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 ROLE = REPO / "ansible" / "roles" / "ferrum_edge"
@@ -86,11 +93,85 @@ class DataPlaneStaleEnv(unittest.TestCase):
             self.assertNotIn("FERRUM_DP_CONFIG_MAX_STALE_SECONDS", env, mode)
             self.assertNotIn("FERRUM_DP_CONFIG_STALE_ACTION", env, mode)
 
-    def test_role_owns_the_names(self) -> None:
-        loader = DataLoader()
-        reserved = loader.load_from_file(str(ROLE / "vars" / "main.yml"))["ferrum_edge_reserved_env"]
-        self.assertIn("FERRUM_DP_CONFIG_MAX_STALE_SECONDS", reserved)
-        self.assertIn("FERRUM_DP_CONFIG_STALE_ACTION", reserved)
+    def test_set_variables_win_over_ferrum_edge_env_and_empty_ones_keep_it(self) -> None:
+        legacy = {"FERRUM_DP_CONFIG_MAX_STALE_SECONDS": "600", "FERRUM_DP_CONFIG_STALE_ACTION": "readiness_only"}
+        env, _ = self.role_env(ferrum_edge_mode="dp", ferrum_edge_env=legacy)
+        self.assertEqual(env["FERRUM_DP_CONFIG_MAX_STALE_SECONDS"], "600")
+        self.assertEqual(env["FERRUM_DP_CONFIG_STALE_ACTION"], "readiness_only")
+        env, _ = self.role_env(
+            ferrum_edge_mode="dp",
+            ferrum_edge_env=legacy,
+            ferrum_edge_dp_config_max_stale_seconds=7200,
+            ferrum_edge_dp_config_stale_action="fail_closed",
+        )
+        self.assertEqual(env["FERRUM_DP_CONFIG_MAX_STALE_SECONDS"], "7200")
+        self.assertEqual(env["FERRUM_DP_CONFIG_STALE_ACTION"], "fail_closed")
+
+
+@unittest.skipIf(shutil.which("ansible-playbook") is None, "ansible-playbook is not installed")
+class DataPlaneStaleEnvFile(unittest.TestCase):
+    """Renders the role's own ferrum-edge.env template (the EnvironmentFile of both units) with
+    ansible-playbook on the controller, as the role's "Write non-secret settings" task does."""
+
+    def render(self, mode: str, **extra) -> dict:
+        with tempfile.TemporaryDirectory(prefix="bastion-edge-env-") as tmp:
+            out = Path(tmp) / "ferrum-edge.env"
+            play = [
+                {
+                    "hosts": "localhost",
+                    "gather_facts": False,
+                    "vars_files": [str(ROLE / "defaults" / "main.yml"), str(ROLE / "vars" / "main.yml")],
+                    "tasks": [
+                        {
+                            "ansible.builtin.template": {
+                                "src": str(ROLE / "templates" / "ferrum-edge.env.j2"),
+                                "dest": str(out),
+                                "mode": "0600",
+                            }
+                        }
+                    ],
+                }
+            ]
+            playbook = Path(tmp) / "playbook.yml"
+            playbook.write_text(yaml.safe_dump(play, sort_keys=False), encoding="utf-8")
+            # Extra vars: above vars_files, as inventory/group variables are above role defaults.
+            overrides = Path(tmp) / "vars.json"
+            overrides.write_text(
+                json.dumps(
+                    {
+                        "ansible_facts": {"architecture": "x86_64"},
+                        "ferrum_edge_mode": mode,
+                        "ferrum_edge_cp_grpc_urls": "http://cp:50051",
+                        "ferrum_edge_env": {"FERRUM_LOG_LEVEL": "info"},
+                        **extra,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = dict(os.environ, ANSIBLE_LOCAL_TEMP=str(Path(tmp) / ".ansible"), ANSIBLE_NOCOLOR="1")
+            run = subprocess.run(
+                ["ansible-playbook", "-i", "localhost,", "-c", "local", str(playbook), "-e", f"@{overrides}"],
+                capture_output=True, text=True, env=env, timeout=300, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            lines = [ln for ln in out.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+        return dict(ln.split("=", 1) for ln in lines)
+
+    def test_dp_env_file_carries_the_settings(self) -> None:
+        env = self.render(
+            "dp", ferrum_edge_dp_config_max_stale_seconds=7200, ferrum_edge_dp_config_stale_action="readiness_only"
+        )
+        self.assertIn("7200", env["FERRUM_DP_CONFIG_MAX_STALE_SECONDS"])
+        self.assertIn("readiness_only", env["FERRUM_DP_CONFIG_STALE_ACTION"])
+        self.assertIn("info", env["FERRUM_LOG_LEVEL"])
+        self.assertEqual(env["FERRUM_MODE"].strip("'\""), "dp")
+
+    def test_cp_env_file_does_not(self) -> None:
+        env = self.render(
+            "cp", ferrum_edge_dp_config_max_stale_seconds=7200, ferrum_edge_dp_config_stale_action="readiness_only"
+        )
+        self.assertNotIn("FERRUM_DP_CONFIG_MAX_STALE_SECONDS", env)
+        self.assertNotIn("FERRUM_DP_CONFIG_STALE_ACTION", env)
 
 
 if __name__ == "__main__":

@@ -236,8 +236,8 @@ All notable changes to this project are documented here. The format follows
   already did on Kubernetes; the VM render accepted and silently dropped them. The CLI writes them
   to `group_vars/ferrum_dp/bastion.yml` as the new `ferrum_edge` role variables
   `ferrum_edge_dp_config_max_stale_seconds` / `ferrum_edge_dp_config_stale_action`, which the role
-  adds to the environment of dp hosts only. Both names are now role-owned: `ferrum_edge_env` may
-  no longer set them.
+  adds to the environment of dp hosts only (over the same names in `ferrum_edge_env`, which
+  hand-written inventories may still use).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

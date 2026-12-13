@@ -13,13 +13,10 @@ ferrum_edge_asset_url: >-
 ferrum_edge_expected_sha256: "{{ ferrum_edge_binary_sha256[ferrum_edge_arch] | default('') }}"
 ferrum_edge_staged_binary: "{{ ferrum_edge_download_dir }}/ferrum-edge-{{ ferrum_edge_version }}-linux-{{ ferrum_edge_arch }}"
 # Variables the role owns in ferrum-edge.env (refused in ferrum_edge_env).
-ferrum_edge_reserved_env:
-  - FERRUM_MODE
-  - FERRUM_NAMESPACE
-  - FERRUM_FILE_CONFIG_PATH
-  - FERRUM_DP_CP_GRPC_URLS
-  - FERRUM_DP_CONFIG_MAX_STALE_SECONDS
-  - FERRUM_DP_CONFIG_STALE_ACTION
+ferrum_edge_reserved_env: [FERRUM_MODE, FERRUM_NAMESPACE, FERRUM_FILE_CONFIG_PATH, FERRUM_DP_CP_GRPC_URLS]
+# dp hosts: FERRUM_DP_CONFIG_* from the dedicated variables, only those that are set. They take
+# precedence over the same names in ferrum_edge_env, which an inventory written before these
+# variables existed may still carry (so it keeps working when they are empty).
 ferrum_edge_dp_stale_env: >-
   {{ ({'FERRUM_DP_CONFIG_MAX_STALE_SECONDS': ferrum_edge_dp_config_max_stale_seconds | string}
       if (ferrum_edge_dp_config_max_stale_seconds | string | length > 0) else {})
