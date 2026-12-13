@@ -167,6 +167,10 @@ All notable changes to this project are documented here. The format follows
   generated write-only passwords once per version and read them back via `ephemeral` secret
   resources so DB user/server and `database_url` always share the same password across partial
   apply retries.
+- `tests/integration/foundry-oidc/run.sh` (`make test-foundry-oidc`): signs in through the
+  `ferrum-foundry` chart's rendered oauth2-proxy configuration with the catalog-pinned oauth2-proxy
+  image and a test OIDC provider, and checks the identity headers Foundry receives (one case per
+  file under `cases/`).
 
 ### Changed
 
@@ -369,6 +373,11 @@ All notable changes to this project are documented here. The format follows
   persists a terminal `succeeded` status on disk before apply.
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
+- Foundry on Kubernetes: the fixed `role` and `namespaces` of `foundry.oidc` reached Foundry
+  base64-encoded (`dmlld2Vy` for `viewer`), so every sign-in without `roleClaim` ended in HTTP 401
+  from `/api/auth/session`. oauth2-proxy v7 forwards `secretSource.value` bytes as written; the chart
+  now passes the fixed values as plain `FOUNDRY_IDENTITY_ROLE` / `FOUNDRY_IDENTITY_NAMESPACES`
+  environment variables of the oauth2-proxy container and injects them with `fromEnv` (#12).
 
 ### Security
 
