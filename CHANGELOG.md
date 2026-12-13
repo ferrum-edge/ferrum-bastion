@@ -231,6 +231,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `scripts/suite-release.py new` regenerates the generated docs after writing a candidate suite, so
+  `make catalog` (CI) no longer fails on an out-of-date `docs/matrices/compatibility.md` until
+  `make docs` is run by hand. A failing generator fails the command.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
