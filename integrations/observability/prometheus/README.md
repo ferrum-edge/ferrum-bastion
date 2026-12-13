@@ -49,8 +49,13 @@ data planes and standalone gateways included, because the ServiceMonitor scrapes
 Service. That needs admin TLS (`products.edge.admin.tls`): without it the ServiceMonitor is disabled
 with warning BST-4106, since Bastion exposes a plaintext admin listener only to Foundry and Nexus and
 the chart never sends the bearer token over plaintext. The Edge NetworkPolicy still admits the admin
-port only from Foundry, Nexus and data-plane pods (BST-4107): allow your Prometheus namespace in
-`networkPolicy.allowedNamespaceSelectors` or a NetworkPolicy of your own. `ferrum-gateway-metrics.values.yaml` shows a complete, render-checked combination
+port only from Foundry, Nexus and data-plane pods (BST-4107): add a NetworkPolicy of your own that
+admits your Prometheus pods to the admin port (9443 with admin TLS); NetworkPolicies add up.
+Setting `networkPolicy.allowedNamespaceSelectors` instead does not work for a release that admits
+Foundry, Nexus or data planes: the chart combines namespace and pod selectors (AND), so those pods,
+in the release's own namespace, would lose the admin and CP gRPC ports.
+
+`ferrum-gateway-metrics.values.yaml` shows a complete, render-checked combination
 for applying the chart without Bastion: TLS-only admin (`ports.adminHttp: 0`, because database and cp
 modes refuse a non-loopback plaintext admin listener), bearer token from the
 `ferrum-edge-credentials` Secret, CA from `ferrum-edge-admin-tls`, and a NetworkPolicy limiting the

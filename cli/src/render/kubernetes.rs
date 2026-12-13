@@ -731,7 +731,7 @@ fn edge_values(
         m["dashboards"] = json!({"enabled": p.dashboards.unwrap_or(false)});
         v["metrics"] = m;
         diags.push(
-            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus/data-plane pods; add your Prometheus namespace to networkPolicy.allowedNamespaceSelectors by hand if it scrapes from another namespace")
+            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus/data-plane pods; for Prometheus scrapes add a NetworkPolicy of your own that admits your Prometheus pods to the admin port (networkPolicy.allowedNamespaceSelectors would also confine the Foundry/Nexus/data-plane selectors to those namespaces)")
                 .target(&t.name),
         );
     }

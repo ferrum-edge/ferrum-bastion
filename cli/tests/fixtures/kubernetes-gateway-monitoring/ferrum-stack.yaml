@@ -4,8 +4,8 @@
 #
 #   ferrum-bastion lock && ferrum-bastion deploy --env dev
 #
-# The Edge NetworkPolicy still admits the admin port from no namespace: allow your Prometheus
-# namespace yourself (BST-4107, integrations/observability/prometheus/README.md).
+# The Edge NetworkPolicy still admits the admin port from no pod: add a NetworkPolicy that admits
+# your Prometheus (BST-4107, integrations/observability/prometheus/README.md).
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:
