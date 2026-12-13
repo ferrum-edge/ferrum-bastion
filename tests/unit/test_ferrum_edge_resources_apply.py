@@ -3,7 +3,9 @@
 The container unit bind-mounts the single resources file, and the validated swap
 (ansible.builtin.copy) renames a new file over it, so a running container keeps the replaced
 inode: a SIGHUP re-reads the previous document. The container method must restart; the binary
-method reads the path again and keeps the hot reload.
+method reads the path again and keeps the hot reload. A host an earlier run left with a stale
+mount (the file already current, so the copy changes nothing) is detected by comparing the inode
+the running container has mounted (/proc/<pid>/root/<path>) with the live file.
 
 Needs ansible-core (scripts/ci/requirements.txt); skipped without it.
 Run: python -m unittest discover -s tests/unit -p 'test_*.py'
@@ -11,6 +13,10 @@ Run: python -m unittest discover -s tests/unit -p 'test_*.py'
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -62,6 +68,79 @@ class ResourcesDocumentApply(unittest.TestCase):
 
     def test_the_swap_is_still_validated_first(self) -> None:
         self.assertEqual(self.task["ansible.builtin.copy"]["validate"], "{{ ferrum_edge_validate_cmd }}")
+
+
+STALE_TASKS = "Find the running Edge container's process"
+
+
+@unittest.skipIf(shutil.which("ansible-playbook") is None, "ansible-playbook is not installed")
+class StaleContainerMount(unittest.TestCase):
+    """Runs the role's own detection tasks on the controller with stand-in files: the container's
+    /proc/<pid>/root is a directory under a temporary root, and the runtime's `inspect` prints a
+    fixed pid."""
+
+    PID = "4242"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="bastion-edge-stale-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.live = self.tmp / "etc" / "ferrum" / "resources.yaml"
+        self.live.parent.mkdir(parents=True)
+        self.live.write_text("version: '1'\n", encoding="utf-8")
+        # What the role stats: /proc/<pid>/root + the live path, under the temporary root.
+        self.mounted = Path(f"{self.tmp}/proc/{self.PID}/root{self.live}")
+        self.mounted.parent.mkdir(parents=True)
+        tasks = _load(ROLE / "tasks" / "main.yml")
+        start = next(i for i, t in enumerate(tasks) if t.get("name") == STALE_TASKS)
+        selected = tasks[start : start + 3]
+        self.assertEqual(selected[0]["ansible.builtin.command"]["argv"][1], "inspect")
+        selected[0]["ansible.builtin.command"]["argv"] = ["echo", self.PID]
+        proc = selected[1]["loop"][0]
+        self.assertTrue(proc.startswith("/proc/"), proc)
+        selected[1]["loop"][0] = f"{self.tmp}{proc}"
+        playbook = [
+            {
+                "hosts": "localhost",
+                "gather_facts": False,
+                "vars": {
+                    "ferrum_edge_mode": "file",
+                    "ferrum_edge_runtime_bin": "/usr/bin/docker",
+                    "ferrum_edge_container_name": "ferrum-edge",
+                    "ferrum_edge_resources_path": str(self.live),
+                },
+                "tasks": selected,
+                "handlers": [{"name": "Restart ferrum-edge", "ansible.builtin.debug": {"msg": "RESTART-HANDLER"}}],
+            }
+        ]
+        self.playbook = self.tmp / "playbook.yml"
+        self.playbook.write_text(yaml.safe_dump(playbook, sort_keys=False), encoding="utf-8")
+
+    def restarts(self, install_method: str = "container") -> bool:
+        env = dict(os.environ, ANSIBLE_LOCAL_TEMP=str(self.tmp / ".ansible"), ANSIBLE_NOCOLOR="1")
+        out = subprocess.run(
+            ["ansible-playbook", "-i", "localhost,", "-c", "local", str(self.playbook),
+             "-e", f"ferrum_edge_install_method={install_method}"],
+            capture_output=True, text=True, env=env, timeout=300, check=False,
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return "RESTART-HANDLER" in out.stdout
+
+    def test_current_mount_does_not_restart(self) -> None:
+        os.link(self.live, self.mounted)
+        self.assertFalse(self.restarts())
+
+    def test_replaced_document_still_mounted_restarts(self) -> None:
+        os.link(self.live, self.mounted)
+        swap = self.live.with_name(".resources.tmp")
+        swap.write_text("version: '1'\nproxies: []\n", encoding="utf-8")
+        os.replace(swap, self.live)  # what ansible.builtin.copy does
+        self.assertTrue(self.restarts())
+
+    def test_no_running_container_does_not_restart(self) -> None:
+        self.assertFalse(self.restarts())
+
+    def test_binary_method_skips_the_check(self) -> None:
+        self.assertFalse(self.restarts("binary"))
 
 
 if __name__ == "__main__":

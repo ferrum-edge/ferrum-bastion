@@ -153,6 +153,45 @@
   notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
   when: ferrum_edge_mode == 'file'
 
+# Container method: also restart a running container whose mounted document is not the live file
+# (another inode). That covers a host where an earlier run swapped the file but only sent SIGHUP,
+# or was interrupted before its handlers ran: the file is unchanged now, so the copy above does not
+# notify, yet the container still serves the replaced document.
+- name: Find the running Edge container's process
+  ansible.builtin.command:
+    argv: ["{{ ferrum_edge_runtime_bin }}", inspect, --type, container, --format, "{{ '{{.State.Pid}}' }}", "{{ ferrum_edge_container_name }}"]
+  register: ferrum_edge_container_pid
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: ferrum_edge_mode == 'file' and ferrum_edge_install_method == 'container'
+
+- name: Compare the resources document the container has mounted with the live file
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop:
+    - "/proc/{{ ferrum_edge_container_pid.stdout | trim }}/root{{ ferrum_edge_resources_path }}"
+    - "{{ ferrum_edge_resources_path }}"
+  register: ferrum_edge_resources_mounts
+  when:
+    - ferrum_edge_container_pid.rc | default(1) == 0
+    - (ferrum_edge_container_pid.stdout | default('') | trim) is match('^[1-9][0-9]*$')
+
+- name: Restart a container that still has a replaced resources document mounted
+  ansible.builtin.debug:
+    msg: "{{ ferrum_edge_container_name }} has a replaced {{ ferrum_edge_resources_path }} mounted; restarting it"
+  changed_when: true
+  notify: Restart ferrum-edge
+  when:
+    - ferrum_edge_resources_mounts.results is defined
+    - ferrum_edge_resources_mounts.results | map(attribute='stat.exists', default=false) is all
+    - >-
+      (ferrum_edge_resources_mounts.results[0].stat.dev, ferrum_edge_resources_mounts.results[0].stat.inode)
+      != (ferrum_edge_resources_mounts.results[1].stat.dev, ferrum_edge_resources_mounts.results[1].stat.inode)
+
 # Handlers first: a fresh install starts once, after daemon-reload, with its final configuration.
 - name: Apply pending restarts and reloads
   ansible.builtin.meta: flush_handlers
