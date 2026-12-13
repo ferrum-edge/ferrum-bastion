@@ -157,10 +157,24 @@
 # (another inode, or nothing at that path). That covers a host where an earlier run swapped the file
 # but only sent SIGHUP, or was interrupted before its handlers ran: the file is unchanged now, so the
 # copy above does not notify, yet the container still serves the replaced document. "No such
-# container" (not started yet) skips the check; any other inspect error fails the run.
+# container" (not started yet) skips the check; any other inspect error fails the run. A clean
+# environment, as in ferrum_host's ownership check: DOCKER_HOST and the like must not point the
+# lookup at another daemon than the one the unit uses.
 - name: Find the running Edge container's process
   ansible.builtin.command:
-    argv: ["{{ ferrum_edge_runtime_bin }}", inspect, --type, container, --format, "{{ '{{.State.Pid}}' }}", "{{ ferrum_edge_container_name }}"]
+    argv:
+      - /usr/bin/env
+      - -i
+      - PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      - LANG=C
+      - LC_ALL=C
+      - "{{ ferrum_edge_runtime_bin }}"
+      - inspect
+      - --type
+      - container
+      - --format
+      - "{{ '{{.State.Pid}}' }}"
+      - "{{ ferrum_edge_container_name }}"
   register: ferrum_edge_container_pid
   changed_when: false
   failed_when:

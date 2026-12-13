@@ -93,8 +93,11 @@ class StaleContainerMount(unittest.TestCase):
         tasks = _load(ROLE / "tasks" / "main.yml")
         start = next(i for i, t in enumerate(tasks) if t.get("name") == STALE_TASKS)
         selected = tasks[start : start + 3]
-        self.assertEqual(selected[0]["ansible.builtin.command"]["argv"][1], "inspect")
         self.inspect = selected[0]["ansible.builtin.command"]
+        argv = self.inspect["argv"]
+        # Clean environment (no DOCKER_HOST/CONTAINER_HOST from the host's), then the runtime.
+        self.assertEqual(argv[:2], ["/usr/bin/env", "-i"], argv)
+        self.assertEqual(argv[argv.index("{{ ferrum_edge_runtime_bin }}") + 1], "inspect", argv)
         self.inspect["argv"] = ["echo", self.PID]
         for i in (0, 1):
             proc = selected[1]["loop"][i]
