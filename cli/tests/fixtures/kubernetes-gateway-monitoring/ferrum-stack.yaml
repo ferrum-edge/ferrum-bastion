@@ -1,0 +1,29 @@
+# A standalone Ferrum Edge gateway on Kubernetes (file mode, no Foundry or Nexus) scraped by the
+# Prometheus Operator: the ServiceMonitor reaches /metrics through the admin ClusterIP Service,
+# which Bastion enables for the monitor (admin over TLS only, bearer token, CA-verified scrape).
+#
+#   ferrum-bastion lock && ferrum-bastion deploy --env dev
+#
+# The Edge NetworkPolicy still admits the admin port from no namespace: allow your Prometheus
+# namespace yourself (BST-4107, integrations/observability/prometheus/README.md).
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: edge-monitored
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: gateway             # edge file mode, 2 replicas
+  products:
+    edge:
+      configFile: gateway/resources.yaml
+      admin:
+        tls: {mode: generated}
+  observability:
+    prometheus: {enabled: true, serviceMonitor: true}
+  environments:
+    - name: dev
+      targets:
+        - name: cluster
+          type: kubernetes
+          kubernetes: {context: kind-ferrum, namespace: ferrum}

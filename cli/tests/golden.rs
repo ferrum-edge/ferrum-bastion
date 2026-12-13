@@ -131,6 +131,18 @@ fn golden_distributed_fleet() {
     check_golden("distributed-fleet", "production");
 }
 
+/// ServiceMonitor on Edge releases without Foundry/Nexus (issue #11): the admin Service is
+/// enabled for the monitor. tests/e2e/kubernetes/static.sh renders these values with Helm.
+#[test]
+fn golden_kubernetes_gateway_monitoring() {
+    check_golden("kubernetes-gateway-monitoring", "dev");
+}
+
+#[test]
+fn golden_distributed_monitoring() {
+    check_golden("distributed-monitoring", "production");
+}
+
 /// Rendering twice (different output directories) yields byte-identical trees, bundle copies
 /// included.
 #[test]
@@ -219,6 +231,62 @@ fn kubernetes_http3_publishes_the_listener_port() {
     assert_eq!(v["tls"]["frontend"]["secretName"], "shop-edge-tls");
     // Admin TLS keeps its own ports entry.
     assert_eq!(v["ports"]["adminHttp"], 0, "{text}");
+}
+
+/// Render the gateway-monitoring fixture with `edit` applied to its stack: (render document,
+/// parsed `values/ferrum-edge.yaml`).
+fn gateway_monitoring_values(edit: impl Fn(&str) -> String) -> (Value, Value) {
+    let f = Fixture::new("kubernetes-gateway-monitoring");
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let edited = edit(&stack);
+    assert_ne!(stack, edited, "the edit must change the stack");
+    std::fs::write(f.stack(), edited).unwrap();
+    f.lock();
+    let out = f.root().join("rendered");
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "render",
+            "--env",
+            "dev",
+            "--out",
+            &out.display().to_string(),
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let dir = PathBuf::from(doc["targets"][0]["dir"].as_str().unwrap());
+    let text = std::fs::read_to_string(dir.join("values/ferrum-edge.yaml")).unwrap();
+    (doc, serde_norway::from_str(&text).unwrap())
+}
+
+/// Issue #11: the admin Service is enabled for a ServiceMonitor only. Without a requested monitor
+/// the standalone gateway keeps its loopback admin listener and no admin Service.
+#[test]
+fn standalone_edge_exposes_admin_only_for_a_requested_service_monitor() {
+    let (doc, v) = gateway_monitoring_values(|s| {
+        s.replace(
+            "{enabled: true, serviceMonitor: true}",
+            "{enabled: true, serviceMonitor: false}",
+        )
+    });
+    assert_eq!(v["metrics"]["serviceMonitor"]["enabled"], false, "{v:#}");
+    assert!(v["admin"].get("service").is_none(), "{v:#}");
+    assert!(v["admin"].get("bindAddress").is_none(), "{v:#}");
+    assert!(!doc.to_string().contains("BST-4106"), "{doc:#}");
+}
+
+/// Without admin TLS a standalone Edge never exposes its plaintext admin listener for a monitor:
+/// the ServiceMonitor is disabled with BST-4106 rather than rendered into values Helm refuses.
+#[test]
+fn standalone_edge_without_admin_tls_disables_the_service_monitor() {
+    let (doc, v) = gateway_monitoring_values(|s| {
+        s.replace("      admin:\n        tls: {mode: generated}\n", "")
+    });
+    assert_eq!(v["metrics"]["serviceMonitor"]["enabled"], false, "{v:#}");
+    assert!(v["admin"].get("service").is_none(), "{v:#}");
+    assert!(v["admin"].get("bindAddress").is_none(), "{v:#}");
+    assert!(v["admin"].get("allowInsecureHttp").is_none(), "{v:#}");
+    assert!(doc.to_string().contains("BST-4106"), "{doc:#}");
 }
 
 /// Every `bastion.env` key a compose target renders is read by the bundle (`${KEY` in a compose
