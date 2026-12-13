@@ -1,63 +1,36 @@
-# Website integration proposal (ferrumedge.com)
+# Website integration (ferrumedge.com)
 
-This is a proposal for the `ferrum-edge/ferrumedge` repository. Bastion does not change that
-repository; the change should be a separate, reviewed pull request there, opened **after** Bastion's
-first tagged release, and its claims must match `docs/STATUS.md` at that release.
+Bastion has a product page on [ferrumedge.com/bastion](https://ferrumedge.com/bastion), added in
+[ferrum-edge/ferrumedge#161](https://github.com/ferrum-edge/ferrumedge/pull/161) before Bastion's first tagged release.
+The page lives in the `ferrum-edge/ferrumedge` repository; Bastion does not change that repository, so keep it in
+step with this one through a reviewed pull request there.
 
-Verified against `ferrumedge@0bd34378` (2026-12-06).
+## What the site shows
 
-## 1. Register Bastion as a Ferrum Family tool
+- `bastion.html`, a Ferrum Family tool page with the shared layout (`tests/tool-pages.test.js` in the site
+  repository enforces the section order). Its claims follow [`STATUS.md`](STATUS.md),
+  [`catalog/providers.yaml`](../catalog/providers.yaml) and this README at `main` commit
+  `e9823e5734f3ae31af8e1512620bb803ba00bb81`: Bastion is built from source with no published release; Compose,
+  Kubernetes and VM targets are `partial`; AWS, Azure and Google Cloud are `experimental`; no target is `qualified`;
+  and suite `2026.12.0` pins the 1.0 product releases.
+- A `TOOLS` entry in `assets/js/components.js` (Products menu, footer and family strip) with the status
+  `Build from source`, a "Deploy" card in the why-ferrum suite grid, rows on the licensing and security pages, and a
+  "Deploying the whole suite?" note on the install overview.
+- Brand assets `assets/images/brand/bastion-logo.jpg` (from [`ferrum_bastion.png`](ferrum_bastion.png)) and
+  `assets/images/brand/bastion-mark.png` (the keep, cropped square).
 
-`assets/js/components.js` drives the navigation, footer and tool-family grid from one `TOOLS` array
-(name and role follow each product's README). Add one entry after `migration`:
+## When to update the site
 
-```js
-{ slug: 'bastion', name: 'Bastion', role: 'Deployment orchestrator', mark: 'assets/images/brand/bastion-mark.png', status: 'v0.1.0' },
-```
+- **First tagged release**: change the page's status fact, hero chip and status notice to the release tag and
+  where its artifacts are published, set the `TOOLS` status to the tag, and replace the build-from-source quick start
+  with the published install path.
+- **A target changes status**: update the targets table and the facts on the page in the same week; the page shows
+  the status word next to every target and cloud.
+- **A new suite release becomes current**: update the "Deploys" fact and the status notice, which name the suite and
+  the product versions it pins.
 
-and the route in the active-section map:
-
-```js
-'/bastion': 'tools',
-```
-
-`status` must be the released tag, never `main` or an unreleased version.
-
-## 2. Add `bastion.html`
-
-Every tool page shares one layout, enforced by `tests/tool-pages.test.js` (section order
-`tool-hero`, `tool-facts`, "On this page", `tool-showcase`, `#features`, `#how-it-works`, `#stack`,
-`#quick-start`, `#tool-family`, `#license`; `<h1>Ferrum Bastion</h1>`; no inline `<style>`; sized,
-captioned images). Proposed content, all taken from this repository:
-
-| Section | Content source |
-|---|---|
-| Hero | "Ferrum Bastion — Deploy anywhere. Orchestrate everything." Logo from `docs/ferrum_bastion.png`. |
-| Facts | Targets and their qualification status from `catalog/providers.yaml` (show the status word, not just a checkmark); suite release `2026.12.0`; license PolyForm Noncommercial. |
-| Showcase | A terminal capture of `ferrum-bastion plan` and the deployment summary from a recorded e2e run. |
-| Features | One declarative `ferrum-stack.yaml`; suite releases and lockfile; native tools (Compose, Helm, Ansible, OpenTofu); fleet waves with approvals; brownfield adoption with ownership classes; no agent, no telemetry. |
-| How it works | The pipeline diagram from `docs/architecture/overview.md` (validate → lock → render → plan → execute → verify). |
-| Stack | Rust CLI (edition 2024); OpenTofu/Terraform; Helm; Ansible; Docker Compose. |
-| Quick start | The local walkthrough (`docs/getting-started/local.md`), verbatim commands. |
-| License | Same text as the other tool pages. |
-
-Add `data-*-claim`-style markers only if the site later grows a Bastion claim checker like Anvil's.
-
-## 3. Register the page and assets for publication
-
-`scripts/stage_pages.py` publishes only listed files. Add `bastion.html`,
-`assets/images/brand/bastion-logo.jpg` (from `docs/ferrum_bastion.png`) and
-`assets/images/brand/bastion-mark.png` (the tower alone, square, transparent background), and add
-Bastion to the `TOOLS` list in `tests/tool-pages.test.js`.
-
-## 4. Cross-link from install pages
-
-`install/docker.html`, `install/kubernetes.html` and `install/linux.html` describe manual
-installation of Ferrum Edge. Each can gain one short "Deploying the whole suite?" callout linking to
-`bastion.html`, without changing the manual instructions, which stay the reference for Edge alone.
-
-## 5. Claims to avoid
+## Claims to avoid
 
 - No compliance certifications (SOC 2, HIPAA, PCI DSS, FedRAMP).
 - No "supports AWS/Azure/GCP" without the qualification status next to it.
-- No performance or footprint figures that are not in `docs/benchmarks.md` with their environment.
+- No performance or footprint figures that are not in [`benchmarks.md`](benchmarks.md) with their environment.
