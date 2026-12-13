@@ -1,5 +1,7 @@
-# Role and namespaces from custom identity-provider claims (#13).
-HELM_ARGS=(--set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespacesClaim=qa_namespaces)
-IDP_CLAIMS='{"qa_access": "operator", "qa_namespaces": "ferrum"}'
-EXPECT_ROLE=operator
-EXPECT_NAMESPACES=ferrum
+# Role and namespaces from custom identity-provider claims (#13). The fixed fallbacks (admin, no
+# namespaces) differ from the claim values, so only the claims can produce the expected headers.
+HELM_ARGS=(--set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespacesClaim=qa_namespaces
+  --set oauth2Proxy.role=admin --set oauth2Proxy.namespaces=)
+IDP_CLAIMS='{"qa_access": "viewer", "qa_namespaces": "payments"}'
+EXPECT_ROLE=viewer
+EXPECT_NAMESPACES=payments

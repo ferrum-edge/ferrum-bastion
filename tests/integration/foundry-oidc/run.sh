@@ -84,7 +84,7 @@ stub_container() {  # stub_container <name> <files dir> <docker run options...> 
   chmod 0755 "$files"
   docker create --name "$name" "${opts[@]}" --read-only --cap-drop ALL \
     --security-opt no-new-privileges --user 65532:65532 -v "$files:/stub:ro" "$STUB_IMAGE" \
-    python3 -I /stub/stub.py "$@" >/dev/null
+    python3 -I /stub/stub.py "$@" >/dev/null || return 1
 }
 
 run_case() {  # run_case <case file>
@@ -97,14 +97,22 @@ run_case() {  # run_case <case file>
   mkdir -p "$dir/cfg"
   docker rm -f "$FOUNDRY" "$PROXY" "$ISSUER" >/dev/null 2>&1 || true
 
-  helm template t "$chart" -f "$chart/ci/oauth2-sidecar-values.yaml" \
-    --set "oauth2Proxy.issuerUrl=https://$ISSUER_HOST:$ISSUER_PORT_IN" "${HELM_ARGS[@]}" >"$dir/rendered.yaml"
+  # run_case runs in an `||` list, where errexit is off: every step checks its own status.
+  if ! helm template t "$chart" -f "$chart/ci/oauth2-sidecar-values.yaml" \
+      --set "oauth2Proxy.issuerUrl=https://$ISSUER_HOST:$ISSUER_PORT_IN" "${HELM_ARGS[@]}" \
+      >"$dir/rendered.yaml" 2>"$dir/render.err"; then
+    note "FAIL $name: helm template failed: $(head -3 "$dir/render.err" | tr '\n' ' ')"
+    return 1
+  fi
   local cm='select(.kind == "ConfigMap" and .metadata.name == "t-ferrum-foundry-oauth2-proxy")'
-  yq "$cm | .data[\"alpha-config.yaml\"]" "$dir/rendered.yaml" >"$dir/cfg/alpha-config.yaml"
+  yq "$cm | .data[\"alpha-config.yaml\"]" "$dir/rendered.yaml" >"$dir/cfg/alpha-config.yaml" \
+    && [ -s "$dir/cfg/alpha-config.yaml" ] \
+    || { note "FAIL $name: no oauth2-proxy alpha config in the render"; return 1; }
   local c='select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "oauth2-proxy")'
   local args=() envs=() line
   while IFS= read -r line; do [ -n "$line" ] && [ "$line" != "---" ] && args+=("$line"); done \
     < <(yq "$c | .args[]" "$dir/rendered.yaml")
+  [ "${#args[@]}" -gt 0 ] || { note "FAIL $name: no oauth2-proxy container in the render"; return 1; }
   # Literal env values are used as rendered; Secret-backed ones get throwaway test values.
   local cookie_secret trusted_secret
   cookie_secret="$(openssl rand -hex 16)"
@@ -128,8 +136,9 @@ run_case() {  # run_case <case file>
   cp "$pki/issuer.crt" "$pki/issuer.key" "$pki/signing.der" "$dir/issuer/"
   stub_container "$ISSUER" "$dir/issuer" --network "$NET" --network-alias "$ISSUER_HOST" \
     -p "127.0.0.1:$ISSUER_PORT:$ISSUER_PORT_IN" -- issuer "https://$ISSUER_HOST:$ISSUER_PORT_IN" \
-    "$ISSUER_PORT_IN" /stub/issuer.crt /stub/issuer.key /stub/signing.der "$IDP_CLAIMS"
-  docker start "$ISSUER" >/dev/null
+    "$ISSUER_PORT_IN" /stub/issuer.crt /stub/issuer.key /stub/signing.der "$IDP_CLAIMS" \
+    || { note "FAIL $name: could not create $ISSUER"; return 1; }
+  docker start "$ISSUER" >/dev/null || { note "FAIL $name: could not start $ISSUER"; return 1; }
   local i
   for i in $(seq 1 30); do
     python3 -I -c 'import ssl,sys,urllib.request; urllib.request.urlopen(sys.argv[1], context=ssl.create_default_context(cafile=sys.argv[2]), timeout=2)' \
@@ -145,10 +154,12 @@ run_case() {  # run_case <case file>
   docker create --name "$PROXY" --network "$NET" -p "127.0.0.1:$PROXY_PORT:4180" \
     --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v "$dir/cfg:/etc/oauth2-proxy:ro" -v "$dir/ca:/etc/oauth2-proxy-ca:ro" \
-    -e SSL_CERT_FILE=/etc/oauth2-proxy-ca/ca.crt "${envs[@]}" "$PROXY_IMAGE" "${args[@]}" >/dev/null
-  docker start "$PROXY" >/dev/null
-  stub_container "$FOUNDRY" "$dir/foundry" --network "container:$PROXY" -- upstream 8080
-  docker start "$FOUNDRY" >/dev/null
+    -e SSL_CERT_FILE=/etc/oauth2-proxy-ca/ca.crt "${envs[@]}" "$PROXY_IMAGE" "${args[@]}" >/dev/null \
+    || { note "FAIL $name: could not create $PROXY"; return 1; }
+  docker start "$PROXY" >/dev/null || { note "FAIL $name: could not start $PROXY"; return 1; }
+  stub_container "$FOUNDRY" "$dir/foundry" --network "container:$PROXY" -- upstream 8080 \
+    || { note "FAIL $name: could not create $FOUNDRY"; return 1; }
+  docker start "$FOUNDRY" >/dev/null || { note "FAIL $name: could not start $FOUNDRY"; return 1; }
 
   local expect rc=0
   expect="$(python3 -I -c 'import json,sys; print(json.dumps({"user": sys.argv[1], "role": sys.argv[2], "namespaces": sys.argv[3] or None}))' \
