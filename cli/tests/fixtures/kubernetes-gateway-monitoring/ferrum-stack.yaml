@@ -26,4 +26,4 @@ spec:
       targets:
         - name: cluster
           type: kubernetes
-          kubernetes: {context: kind-ferrum, namespace: ferrum}
+          kubernetes: {context: staging-eu-west, namespace: ferrum}

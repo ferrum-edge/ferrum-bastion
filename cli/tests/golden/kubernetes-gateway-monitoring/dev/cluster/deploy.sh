@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CONTEXT="${KUBE_CONTEXT:-}"
-[ -n "$CONTEXT" ] || CONTEXT=kind-ferrum
+[ -n "$CONTEXT" ] || CONTEXT=staging-eu-west
 NAMESPACE=ferrum
 HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
 KUBECTL_TIMEOUT="${KUBECTL_TIMEOUT:-30s}"

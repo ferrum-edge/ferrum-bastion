@@ -13,7 +13,7 @@
     "version": "0.1.0"
   },
   "identity": {
-    "context": "kind-ferrum",
+    "context": "staging-eu-west",
     "namespace": "ferrum"
   },
   "kind": "RenderManifest",
