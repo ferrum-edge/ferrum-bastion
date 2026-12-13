@@ -5926,11 +5926,13 @@ const DEMO_VOLUMES: &str = "demo_dev_postgres-data\tdemo_dev\tdemo\tdev\tmanaged
 const EDGE_ID: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60";
 const PG_ID: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
 /// A project listing ([`ferrum_bastion::exec::compose_network_listing`]) after a failed start:
-/// Edge attached to no network, the `network_mode: none` init container and the others attached.
-const DETACHED_EDGE: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60\tdemo_dev-edge-1\t\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9\tdemo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-1111111111111111111111111111111111111111111111111111111111111111\tdemo_dev-edge-init-1\tnone\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-2222222222222222222222222222222222222222222222222222222222222222\tdemo_dev-foundry-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
+/// Edge attached to no network, the `network_mode: none` init container and the others attached,
+/// and a detached `docker compose run` one-off, which `up` does not manage and must be kept.
+const DETACHED_EDGE: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60\tdemo_dev-edge-1\t\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9\tdemo_dev-postgres-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+1111111111111111111111111111111111111111111111111111111111111111\tdemo_dev-edge-init-1\tnone\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+2222222222222222222222222222222222222222222222222222222222222222\tdemo_dev-foundry-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+3333333333333333333333333333333333333333333333333333333333333333\tdemo_dev-edge-run-1a2b\t\tTrue\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
 
 /// Issue #5: a port collision during `docker compose up` can leave a container that Docker
 /// created but detached from every network; Compose keeps it on the next `up` (its configuration
@@ -5980,6 +5982,20 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     assert!(pos(&["docker", "ps", "--all", "--filter"]) < pos(&["docker", "stop"]));
     assert!(pos(&["docker", "stop"]) < pos(&["docker", "rm"]));
     assert!(pos(&["docker", "rm"]) < up);
+    // Ownership is checked again after the removal, before `up`.
+    let ownership: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            let argv = c.argv();
+            ["docker", "ps", "--all", "--filter"]
+                .iter()
+                .all(|t| argv.iter().any(|a| a == t))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(ownership.len(), 2, "{:#?}", fake.lines());
+    assert!(pos(&["docker", "rm"]) < ownership[1] && ownership[1] < up);
     // The listing is scoped to the project and reads names, networks and labels only.
     let l = find(&calls, listing);
     assert_eq!(l.len(), 1);
@@ -5993,6 +6009,7 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     assert!(
         format.contains("{{.ID}}")
             && format.contains("{{.Networks}}")
+            && format.contains("com.docker.compose.oneoff")
             && format.contains("com.ferrumedge.bastion.target"),
         "{format}"
     );
@@ -6013,8 +6030,8 @@ fn compose_up_recreates_only_containers_left_without_a_network() {
     fake.ok(
         listing,
         &format!(
-            "{EDGE_ID}\tdemo_dev-edge-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
-             {PG_ID}\tdemo_dev-postgres-1\tdemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n"
+            "{EDGE_ID}\tdemo_dev-edge-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+             {PG_ID}\tdemo_dev-postgres-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n"
         ),
     );
     let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);

@@ -772,7 +772,8 @@ pub fn compose_listings(project: &str) -> Vec<(&'static str, Vec<String>)> {
 
 /// The `docker` listing (argv after `docker`) of Compose project `project`'s containers with the
 /// networks each is attached to: full container ID, name, networks (comma-separated, empty when
-/// none) and [`COMPOSE_LABEL_FIELDS`], tab-separated. Read by [`parse_detached_containers`].
+/// none), the Compose one-off label and [`COMPOSE_LABEL_FIELDS`], tab-separated. Read by
+/// [`parse_detached_containers`].
 pub fn compose_network_listing(project: &str) -> Vec<String> {
     vec![
         "container".into(),
@@ -782,7 +783,9 @@ pub fn compose_network_listing(project: &str) -> Vec<String> {
         "--filter".into(),
         format!("label=com.docker.compose.project={project}"),
         "--format".into(),
-        format!("{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Networks}}}}{COMPOSE_LABEL_FIELDS}"),
+        format!(
+            "{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Networks}}}}\t{{{{.Label \"com.docker.compose.oneoff\"}}}}{COMPOSE_LABEL_FIELDS}"
+        ),
     ]
 }
 
@@ -792,9 +795,10 @@ pub fn compose_network_listing(project: &str) -> Vec<String> {
 /// `none` / `host`), so an empty list means Docker dropped the attachment, as it does when
 /// publishing a port fails during start. `docker compose up` keeps such a container (its
 /// configuration did not change) and it can never reach the project's other services again.
-/// Returns (container ID, name) pairs; the ID is what gets removed, so a container created under
-/// the same name after the listing is never touched. A line that is not eight tab-separated
-/// fields, or has no container ID, is an error (BST-6013).
+/// `docker compose run` one-off containers (`com.docker.compose.oneoff=True`) are never picked:
+/// `up` does not manage or recreate them. Returns (container ID, name) pairs; the ID is what gets
+/// removed, so a container created under the same name after the listing is never touched. A
+/// line that is not nine tab-separated fields, or has no container ID, is an error (BST-6013).
 pub fn parse_detached_containers(
     eff: &crate::model::Effective,
     target_name: &str,
@@ -804,7 +808,7 @@ pub fn parse_detached_containers(
     let mut detached = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = line.split('\t').collect();
-        let [id, name, networks, proj, stack, env, own, target] = f[..] else {
+        let [id, name, networks, oneoff, proj, stack, env, own, target] = f[..] else {
             return Err(BastionError::failure(
                 "BST-6013",
                 format!(
@@ -813,7 +817,8 @@ pub fn parse_detached_containers(
                 ),
             ));
         };
-        let owned = proj == project
+        let owned = !oneoff.trim().eq_ignore_ascii_case("true")
+            && proj == project
             && stack == eff.stack()
             && env == eff.env.name
             && own == "managed"
@@ -1598,6 +1603,11 @@ impl<'a> Executor<'a> {
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
                 let recreated = self.compose_remove_detached(tc)?;
+                if !recreated.is_empty() {
+                    // Removal can take a stop grace period: check again that the project holds
+                    // only this target's objects before `up --remove-orphans` acts on all of it.
+                    self.compose_ownership(tc)?;
+                }
                 self.run(&tc.compose_up())?;
                 let daemon_id = self.docker_daemon_id()?;
                 let uses_pg = compose::profiles(self.ctx.eff).contains(&"postgres");
