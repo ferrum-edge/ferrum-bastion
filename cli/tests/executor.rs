@@ -29775,7 +29775,7 @@ fn astra_r1_nexus_single_writer_and_edge_only_vm_guards() {
     )
     .unwrap();
     let nexus_key_file = f.dir.join("nexus-secret-key.txt");
-    let nexus_key_val = "0123456789abcdef0123456789abcdef01234567";
+    let nexus_key_val = "a".repeat(40);
     std::fs::write(&nexus_key_file, format!("{nexus_key_val}\n")).unwrap();
     let gen_nexus_fp = format!(
         "sha256:{}",
@@ -30329,5 +30329,53 @@ spec:
     assert!(
         rec_prov.get("nexusUnresolved").is_none(),
         "provision on completed SQLite target must not set nexusUnresolved: {rec_prov}"
+    );
+
+    // R3 F2: A failed `provision` on a completed SQLite target followed by a successful `provision`
+    // retry must NOT mark `nexusUnresolved: true`.
+    let r_prov_fail = FakeRunner::new();
+    r_prov_fail.fail(&["tofu", "init"], 1, "transient provider timeout");
+    let (cpfail, _, _) = f.run(
+        &r_prov_fail,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--target",
+            "k8s-a",
+            "--yes",
+            "-o",
+            "json",
+        ],
+    );
+    assert_ne!(cpfail, 0, "tofu init failure should fail provision");
+    let r_prov_retry = FakeRunner::new();
+    r_prov_retry.ok(&["tofu", "init"], "");
+    r_prov_retry.ok(&["tofu", "plan"], "No changes.");
+    r_prov_retry.ok(&["tofu", "show", "-json"], r#"{"resource_changes":[]}"#);
+    r_prov_retry.ok(&["tofu", "apply"], "Apply complete!");
+    let (cpretry, opretry, epretry) = f.run(
+        &r_prov_retry,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--target",
+            "k8s-a",
+            "--yes",
+            "-o",
+            "json",
+        ],
+    );
+    assert_eq!(
+        cpretry, 0,
+        "provision retry should succeed: out={opretry} err={epretry}"
+    );
+    let rec_prov_retry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dep_dir.join("k8s-a.json")).unwrap())
+            .unwrap();
+    assert!(
+        rec_prov_retry.get("nexusUnresolved").is_none(),
+        "retry after failed provision on completed SQLite target must not set nexusUnresolved: {rec_prov_retry}"
     );
 }

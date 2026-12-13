@@ -294,6 +294,19 @@
                 "env": entry.get("env") if isinstance(entry.get("env"), dict) else {},
             }
 
+        def collect_saved_targets(entry):
+            out = []
+            if isinstance(entry, dict) and entry.get("runtime") and entry.get("name"):
+                out.append(normalize_target(entry))
+                prev_list = entry.get("previous")
+                if isinstance(prev_list, list):
+                    for item in prev_list:
+                        if isinstance(item, dict) and item.get("runtime") and item.get("name"):
+                            norm = normalize_target(item)
+                            if norm not in out:
+                                out.append(norm)
+            return out
+
         res = {"check": False, "targets": [], "strict": False}
         if parsed:
             rbin, cname, rargs = parsed
@@ -308,11 +321,12 @@
                 new_entry["args"] = rargs
             if ctx_env:
                 new_entry["env"] = ctx_env
-            targets = [normalize_target(new_entry)]
+            new_norm = normalize_target(new_entry)
+            targets = [new_norm]
             # Persist effective runtime context into bastion.json BEFORE stopping/removing the unit
-            # so retries after unit deletion still probe the exact same daemon/endpoint. If a prior
-            # persisted context differs (e.g., an optional wildcard env file disappeared before a
-            # retry), keep the prior persisted entry intact and verify BOTH contexts.
+            # so retries after unit deletion still probe the exact same daemon/endpoint. Whenever a
+            # previously persisted context differs from the parsed unit context (whether richer or
+            # default-daemon), keep BOTH targets durable under `previous` and verify all of them.
             if rec_path and product and os.path.isfile(rec_path):
                 try:
                     with open(rec_path, "r", encoding="utf-8") as fh:
@@ -321,24 +335,29 @@
                     sys.exit(f"Refusing removal of {unit_name}: could not read {rec_path!r}: {exc}")
                 containers = dict(rec.get("containers")) if isinstance(rec.get("containers"), dict) else {}
                 prev_raw = containers.get(product)
-                prev_valid = (
-                    isinstance(prev_raw, dict)
-                    and bool(prev_raw.get("runtime"))
-                    and bool(prev_raw.get("name"))
-                )
-                prev_norm = normalize_target(prev_raw) if prev_valid else None
-                new_norm = normalize_target(new_entry)
-                if prev_norm and prev_norm != new_norm:
-                    targets = [prev_norm, new_norm]
-                # Only update bastion.json when no richer prior context would be lost (i.e., absent
-                # prior entry, or prior entry had no custom args/env while unit adds custom args/env).
+                saved_targets = collect_saved_targets(prev_raw)
+                prior_others = [t for t in saved_targets if t != new_norm]
+                targets = prior_others + [new_norm]
+                # Keep the primary persisted entry pointing at the richer context (or new_entry
+                # when absent/new adds context) while durably retaining all distinct prior targets
+                # in `previous` so repeated retries never forget either daemon.
+                prev_norm = saved_targets[0] if saved_targets else None
                 prev_had_ctx = bool(prev_norm and (prev_norm["args"] or prev_norm["env"]))
                 new_has_ctx = bool(new_norm["args"] or new_norm["env"])
-                should_persist = (not check_mode) and (
-                    (not prev_valid) or (not prev_had_ctx and new_has_ctx)
-                )
-                if should_persist and prev_raw != new_entry:
-                    containers[product] = new_entry
+                if prev_norm and prev_had_ctx and not new_has_ctx:
+                    persisted = {"runtime": prev_norm["runtime"], "name": prev_norm["name"]}
+                    if prev_norm["args"]:
+                        persisted["args"] = prev_norm["args"]
+                    if prev_norm["env"]:
+                        persisted["env"] = prev_norm["env"]
+                    alts = [t for t in targets if t != prev_norm]
+                else:
+                    persisted = dict(new_entry)
+                    alts = prior_others
+                if alts:
+                    persisted["previous"] = alts
+                if (not check_mode) and prev_raw != persisted:
+                    containers[product] = persisted
                     rec["containers"] = containers
                     tmp_path = rec_path + ".tmp"
                     with open(tmp_path, "w", encoding="utf-8") as fh:
@@ -358,10 +377,11 @@
             try:
                 rec = json.load(open(rec_path, "r", encoding="utf-8"))
                 cinfo = (rec.get("containers") or {}).get(product)
-                if isinstance(cinfo, dict) and cinfo.get("runtime") and cinfo.get("name"):
+                saved_targets = collect_saved_targets(cinfo)
+                if saved_targets:
                     res = {
                         "check": True,
-                        "targets": [normalize_target(cinfo)],
+                        "targets": saved_targets,
                         "strict": True,
                     }
             except Exception as exc:

@@ -1472,19 +1472,29 @@ fn record_attempts(
             !never_deployed(prev) && !prev.infra_only && !prev.app_never_deployed
         });
         let app_never_deployed = !prior_app_completed;
+        let retired_all_vm_nexus = previous.as_ref().is_some_and(|r| {
+            !r.vm_nexus_hosts.is_empty()
+                && r.vm_nexus_hosts.iter().all(|h| retire_vm_host.contains(h))
+        });
         let this_attempt_nexus = mode != Mode::Provision
             && p.eff.nexus_enabled()
             && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
-        let prior_unresolved = previous.as_ref().is_some_and(has_unresolved_nexus);
+        let prior_unresolved = !retired_all_vm_nexus
+            && previous
+                .as_ref()
+                .is_some_and(|r| has_unresolved_nexus(&p.state, r));
+        let prior_live_nexus = !retired_all_vm_nexus
+            && previous
+                .as_ref()
+                .is_some_and(|r| r.nexus_attempted == Some(true));
         let nexus_attempted = if mode == Mode::Provision {
-            previous.as_ref().and_then(|r| r.nexus_attempted)
+            if retired_all_vm_nexus {
+                Some(false)
+            } else {
+                previous.as_ref().and_then(|r| r.nexus_attempted)
+            }
         } else {
-            Some(
-                this_attempt_nexus
-                    || previous
-                        .as_ref()
-                        .is_some_and(|r| r.nexus_attempted == Some(true)),
-            )
+            Some(this_attempt_nexus || prior_live_nexus)
         };
         let nexus_unresolved = this_attempt_nexus || prior_unresolved;
         let vm_nexus_hosts = merged_vm_nexus_hosts(
@@ -1676,13 +1686,22 @@ fn merged_vm_verified_host_ids(
 /// requires `BASTION_PRODUCT_COMPLETE` evidence from `site.yml`.
 /// Whether `rec` carries an unresolved Nexus application attempt — either recorded explicitly via
 /// `nexus_unresolved` or inferred from a legacy record whose positive `nexus_attempted` coexists
-/// with an unfinished `pending_run`, a never-completed first deploy (`app_never_deployed`), or a
-/// failed redeploy after keep-data teardown (`data_kept_by`) even if a subsequent `provision`
-/// cleared `pending_run`.
-fn has_unresolved_nexus(rec: &state::DeploymentRecord) -> bool {
-    rec.nexus_unresolved
-        || (rec.nexus_attempted == Some(true)
-            && (rec.pending_run.is_some() || rec.app_never_deployed || rec.data_kept_by.is_some()))
+/// with an unfinished non-`provision` `pending_run`, a never-completed first deploy
+/// (`app_never_deployed`), or a failed redeploy after keep-data teardown (`data_kept_by`) even if
+/// a subsequent `provision` cleared `pending_run`.
+fn has_unresolved_nexus(state: &state::StateDir, rec: &state::DeploymentRecord) -> bool {
+    if rec.nexus_unresolved {
+        return true;
+    }
+    if rec.nexus_attempted != Some(true) {
+        return false;
+    }
+    let pending_app_run = rec.pending_run.as_deref().is_some_and(|run_id| {
+        state::RunRecord::load(state, run_id)
+            .map(|run| run.command != "provision")
+            .unwrap_or(true)
+    });
+    pending_app_run || rec.app_never_deployed || rec.data_kept_by.is_some()
 }
 
 /// VM hostnames that would deploy `ferrum_nexus` for target `t` in this run.
@@ -1965,6 +1984,7 @@ fn validate_external_vm_product_groups(
                     .collect()
             } else {
                 let legacy_live_nexus = rec.data_kept_by.is_none()
+                    && rec.nexus_attempted != Some(false)
                     && (rec.nexus_attempted == Some(true)
                         || rec.nexus_key_fingerprint.is_some()
                         || rec
@@ -2040,7 +2060,7 @@ fn validate_external_vm_product_groups(
                 else {
                     continue;
                 };
-                let unresolved_nexus = has_unresolved_nexus(&rec);
+                let unresolved_nexus = has_unresolved_nexus(ex.ctx.state, &rec);
                 // Provision-only targets have never run an application deploy; cleanly torn-down
                 // targets (`data_kept_by` with no unfinished `pending_run`) and records without
                 // any completed or unresolved application attempt cannot hold a running Nexus writer.
@@ -2053,7 +2073,18 @@ fn validate_external_vm_product_groups(
                 {
                     continue;
                 }
-                let has_active_nexus = if let Some(k) = rec.kubernetes.as_ref() {
+                let confirmed_no_live_nexus = rec.nexus_attempted == Some(false)
+                    && !unresolved_nexus
+                    && rec.vm_nexus_hosts.is_empty()
+                    && rec
+                        .kubernetes
+                        .as_ref()
+                        .is_none_or(|k| !k.helm_releases.iter().any(|r| r.name == "ferrum-nexus"));
+                let has_active_nexus = if confirmed_no_live_nexus {
+                    // Confirmed clean teardown (or fresh Edge-only deploy) with no live Nexus
+                    // writer, even if historical key/storage metadata is retained for recovery.
+                    false
+                } else if let Some(k) = rec.kubernetes.as_ref() {
                     let storages = k.all_nexus_storages();
                     let has_shared_or_unknown = storages.is_empty()
                         || k.nexus_storage_pending
@@ -2067,13 +2098,6 @@ fn validate_external_vm_product_groups(
                                 .iter()
                                 .any(|s| s == "referenced" || s == "unknown-legacy");
                     k8s_completed_shared || unresolved_nexus
-                } else if rec.nexus_attempted == Some(false)
-                    && !unresolved_nexus
-                    && rec.vm_nexus_hosts.is_empty()
-                {
-                    // Confirmed clean teardown (or fresh Edge-only deploy) with no live Nexus
-                    // writer, even if historical key/storage metadata is retained for recovery.
-                    false
                 } else {
                     let non_k8s_shared_or_unknown = if rec.nexus_storages.is_empty() {
                         rec.nexus_key_fingerprint.is_some()
@@ -2379,17 +2403,27 @@ fn record_deployments(
         record.nexus_storages = nexus_storages;
         record.compose_postgres_created = compose_postgres_created;
         record.compose_daemon_id = compose_daemon_id;
-        // `record_attempts` already resolved any legacy unresolved attempt before setting this
-        // run's `pending_run`, so read the persisted `nexus_unresolved` directly here instead of
-        // misinterpreting a `provision` run's own `pending_run` as a failed Nexus rollout.
-        let prior_unresolved = previous.as_ref().is_some_and(|r| r.nexus_unresolved);
+        // `record_attempts` already resolved any legacy unresolved attempt (and cleared prior
+        // writer state if `--retire-vm-host` retired every recorded VM Nexus host) before setting
+        // this run's `pending_run`, so read the persisted flags directly here.
+        let retired_all_vm_nexus = previous.as_ref().is_some_and(|r| {
+            !r.vm_nexus_hosts.is_empty()
+                && r.vm_nexus_hosts.iter().all(|h| retire_vm_host.contains(h))
+        });
+        let prior_unresolved =
+            !retired_all_vm_nexus && previous.as_ref().is_some_and(|r| r.nexus_unresolved);
         let deployed_nexus = mode != Mode::Provision
             && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
-        let prior_live_nexus = previous
-            .as_ref()
-            .is_some_and(|r| r.nexus_attempted == Some(true));
+        let prior_live_nexus = !retired_all_vm_nexus
+            && previous
+                .as_ref()
+                .is_some_and(|r| r.nexus_attempted == Some(true));
         record.nexus_attempted = if mode == Mode::Provision {
-            previous.as_ref().and_then(|r| r.nexus_attempted)
+            if retired_all_vm_nexus {
+                Some(false)
+            } else {
+                previous.as_ref().and_then(|r| r.nexus_attempted)
+            }
         } else {
             Some(deployed_nexus || prior_live_nexus)
         };
