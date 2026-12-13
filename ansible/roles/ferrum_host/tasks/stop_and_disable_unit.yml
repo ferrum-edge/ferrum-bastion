@@ -26,7 +26,7 @@
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, re, shlex, subprocess, sys
+        import glob, json, os, re, shlex, subprocess, sys
         unit_name, unit_path, rec_path, product = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
         cfg_backed = sys.argv[5].lower() == "true"
         cfg_bin, cfg_name = sys.argv[6], sys.argv[7]
@@ -49,19 +49,13 @@
                 return v[1:-1]
             return v
 
-        def read_env_file_ctx(path, optional):
-            if "%" in path:
-                sys.exit(
-                    f"Refusing removal of {unit_name}: EnvironmentFile {path!r} uses unresolved "
-                    f"systemd specifier; cannot establish container runtime context"
-                )
-            if not os.path.lexists(path):
-                if optional:
-                    return {}
-                sys.exit(
-                    f"Refusing removal of {unit_name}: required EnvironmentFile {path!r} is missing; "
-                    f"cannot establish container runtime context"
-                )
+        def parse_env_file_directive(raw_ef):
+            v = unquote_systemd_env_val(raw_ef)
+            optional = v.startswith("-")
+            ef_path = unquote_systemd_env_val(v[1:]) if optional else v
+            return ef_path, optional
+
+        def read_single_env_file_ctx(path):
             try:
                 fh = open(path, "r", encoding="utf-8", errors="replace")
             except OSError as exc:
@@ -85,6 +79,34 @@
                             )
                         out[k] = val
             return out
+
+        def read_env_file_ctx(path, optional):
+            if "%" in path:
+                sys.exit(
+                    f"Refusing removal of {unit_name}: EnvironmentFile {path!r} uses unresolved "
+                    f"systemd specifier; cannot establish container runtime context"
+                )
+            if glob.has_magic(path):
+                matches = sorted(glob.glob(path))
+                if not matches:
+                    if optional:
+                        return {}
+                    sys.exit(
+                        f"Refusing removal of {unit_name}: required EnvironmentFile pattern "
+                        f"{path!r} matched no files; cannot establish container runtime context"
+                    )
+                out = {}
+                for m in matches:
+                    out.update(read_single_env_file_ctx(m))
+                return out
+            if not os.path.lexists(path):
+                if optional:
+                    return {}
+                sys.exit(
+                    f"Refusing removal of {unit_name}: required EnvironmentFile {path!r} is missing; "
+                    f"cannot establish container runtime context"
+                )
+            return read_single_env_file_ctx(path)
 
         def parse_exec_container(cmd):
             cmd = cmd.strip().lstrip("-@+!:")
@@ -180,7 +202,8 @@
 
         exec_starts = []
         exec_stops = []
-        ctx_env = {}
+        inline_env = {}
+        env_files = []
         for path in src_files:
             try:
                 txt = open(path, "r", encoding="utf-8", errors="replace").read()
@@ -204,7 +227,7 @@
                 elif s.startswith("Environment="):
                     raw_env = s.split("=", 1)[1].strip()
                     if not raw_env:
-                        ctx_env.clear()
+                        inline_env.clear()
                         continue
                     try:
                         assigns = shlex.split(raw_env)
@@ -219,14 +242,21 @@
                                         f"Refusing removal of {unit_name}: runtime context variable {k} in "
                                         f"{path!r} contains unexpanded variable reference"
                                     )
-                                ctx_env[k] = v
+                                inline_env[k] = v
                 elif s.startswith("EnvironmentFile="):
                     raw_ef = s.split("=", 1)[1].strip()
                     if not raw_ef:
+                        env_files.clear()
                         continue
-                    optional = raw_ef.startswith("-")
-                    ef_path = raw_ef[1:] if optional else raw_ef
-                    ctx_env.update(read_env_file_ctx(ef_path, optional))
+                    ef_path, optional = parse_env_file_directive(raw_ef)
+                    if ef_path:
+                        env_files.append((ef_path, optional))
+
+        # Per systemd.exec(5), EnvironmentFile= takes precedence over Environment= regardless of
+        # directive order, and empty resets apply independently to each directive list.
+        ctx_env = dict(inline_env)
+        for ef_path, optional in env_files:
+            ctx_env.update(read_env_file_ctx(ef_path, optional))
 
         parsed = None
         for cmd in reversed(exec_starts):

@@ -22,7 +22,7 @@
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
       - |
-        import json, os, re, shlex, subprocess, sys
+        import glob, json, os, re, shlex, subprocess, sys
         rec_path, product, unit_name = sys.argv[1], sys.argv[2], sys.argv[3]
         files = json.loads(sys.argv[4])
         container_backed = sys.argv[5].lower() == "true"
@@ -47,6 +47,18 @@
             "--network-config-dir", "--runtime", "--tmpdir", "--log-level", "-l",
         }
         BOOL_FLAGS = {"-D", "--debug", "--tls", "--tlsverify", "--remote", "--syslog", "--noout"}
+
+        def unquote_systemd_val(v):
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                return v[1:-1]
+            return v
+
+        def parse_env_file_directive(raw_ef):
+            v = unquote_systemd_val(raw_ef)
+            optional = v.startswith("-")
+            ef_path = unquote_systemd_val(v[1:]) if optional else v
+            return ef_path, optional
 
         def parse_env_file_ctx(path):
             out = {}
@@ -119,6 +131,8 @@
                 "unit_runtime": "",
                 "unit_name": "",
                 "unit_args": [],
+                "unit_ctx_env": {},
+                "unit_ctx_ambiguous": [],
                 "dropin_ctx_overrides": [],
             }
             if not uname:
@@ -161,6 +175,8 @@
             unit_file = info["fragment"] or f"/etc/systemd/system/{uname}"
             exec_starts = []
             exec_stops = []
+            unit_inline_env = {}
+            unit_env_files = []
             for idx_src, path in enumerate(([unit_file] if os.path.isfile(unit_file) else []) + info["dropins"]):
                 is_dropin = idx_src > 0 or (not os.path.isfile(unit_file))
                 try:
@@ -188,28 +204,92 @@
                             exec_stops.append(val)
                         if is_dropin:
                             info["dropin_ctx_overrides"].append(f"{path}: ExecStop")
-                    elif s.startswith("Environment=") and is_dropin:
+                    elif s.startswith("Environment="):
                         raw_env = s.split("=", 1)[1].strip()
-                        try:
-                            assigns = shlex.split(raw_env)
-                        except ValueError:
-                            assigns = raw_env.split()
-                        for a in assigns:
-                            if "=" in a and CTX_ENV_RE.match(a.split("=", 1)[0]):
-                                info["dropin_ctx_overrides"].append(f"{path}: Environment {a.split('=', 1)[0]}")
-                    elif s.startswith("EnvironmentFile=") and is_dropin:
-                        raw_ef = s.split("=", 1)[1].strip().lstrip("-")
-                        if not raw_ef:
-                            continue
-                        if "%" in raw_ef:
-                            info["dropin_ctx_overrides"].append(f"{path}: EnvironmentFile {raw_ef}")
-                        elif os.path.lexists(raw_ef):
+                        if is_dropin:
+                            if not raw_env:
+                                continue
                             try:
-                                ctx_vars = parse_env_file_ctx(raw_ef)
-                            except OSError as exc:
-                                sys.exit(f"Refusing to deploy {product}: could not read {raw_ef}: {exc}")
-                            for k in sorted(ctx_vars):
-                                info["dropin_ctx_overrides"].append(f"{path} ({raw_ef}): {k}")
+                                assigns = shlex.split(raw_env)
+                            except ValueError:
+                                info["dropin_ctx_overrides"].append(f"{path}: Environment (unparseable)")
+                                continue
+                            for a in assigns:
+                                if "=" in a and CTX_ENV_RE.match(a.split("=", 1)[0]):
+                                    info["dropin_ctx_overrides"].append(f"{path}: Environment {a.split('=', 1)[0]}")
+                        else:
+                            if not raw_env:
+                                unit_inline_env.clear()
+                                continue
+                            try:
+                                assigns = shlex.split(raw_env)
+                            except ValueError:
+                                info["unit_ctx_ambiguous"].append(f"{path}: Environment (unparseable)")
+                                continue
+                            for a in assigns:
+                                if "=" in a:
+                                    k, v = a.split("=", 1)
+                                    if CTX_ENV_RE.match(k):
+                                        unit_inline_env[k] = v
+                    elif s.startswith("EnvironmentFile="):
+                        raw_ef = s.split("=", 1)[1].strip()
+                        if is_dropin:
+                            if not raw_ef:
+                                continue
+                            ef_path, optional = parse_env_file_directive(raw_ef)
+                            if not ef_path:
+                                continue
+                            if "%" in ef_path:
+                                info["dropin_ctx_overrides"].append(f"{path}: EnvironmentFile {ef_path}")
+                            elif glob.has_magic(ef_path):
+                                matches = sorted(glob.glob(ef_path))
+                                if not matches and not optional:
+                                    info["dropin_ctx_overrides"].append(f"{path}: EnvironmentFile {ef_path} (no match)")
+                                for m in matches:
+                                    try:
+                                        ctx_vars = parse_env_file_ctx(m)
+                                    except OSError as exc:
+                                        sys.exit(f"Refusing to deploy {product}: could not read {m}: {exc}")
+                                    for k in sorted(ctx_vars):
+                                        info["dropin_ctx_overrides"].append(f"{path} ({m}): {k}")
+                            elif os.path.lexists(ef_path):
+                                try:
+                                    ctx_vars = parse_env_file_ctx(ef_path)
+                                except OSError as exc:
+                                    sys.exit(f"Refusing to deploy {product}: could not read {ef_path}: {exc}")
+                                for k in sorted(ctx_vars):
+                                    info["dropin_ctx_overrides"].append(f"{path} ({ef_path}): {k}")
+                            elif not optional:
+                                info["dropin_ctx_overrides"].append(f"{path}: missing required EnvironmentFile {ef_path}")
+                        else:
+                            if not raw_ef:
+                                unit_env_files.clear()
+                                continue
+                            ef_path, optional = parse_env_file_directive(raw_ef)
+                            if ef_path:
+                                unit_env_files.append((ef_path, optional))
+            unit_ctx_env = dict(unit_inline_env)
+            for ef_path, optional in unit_env_files:
+                if "%" in ef_path:
+                    info["unit_ctx_ambiguous"].append(f"{unit_file}: EnvironmentFile {ef_path}")
+                    continue
+                if glob.has_magic(ef_path):
+                    matches = sorted(glob.glob(ef_path))
+                    if not matches and not optional:
+                        info["unit_ctx_ambiguous"].append(f"{unit_file}: EnvironmentFile {ef_path} (no match)")
+                    for m in matches:
+                        try:
+                            unit_ctx_env.update(parse_env_file_ctx(m))
+                        except OSError as exc:
+                            sys.exit(f"Refusing to deploy {product}: could not read {m}: {exc}")
+                elif os.path.lexists(ef_path):
+                    try:
+                        unit_ctx_env.update(parse_env_file_ctx(ef_path))
+                    except OSError as exc:
+                        sys.exit(f"Refusing to deploy {product}: could not read {ef_path}: {exc}")
+                elif not optional:
+                    info["unit_ctx_ambiguous"].append(f"{unit_file}: missing required EnvironmentFile {ef_path}")
+            info["unit_ctx_env"] = unit_ctx_env
             for cmd in reversed(exec_starts):
                 parsed = parse_exec_container(cmd)
                 if parsed:
@@ -268,6 +348,32 @@
                 f"Refusing to deploy {product}: systemd drop-in overrides container runtime "
                 f"context or Exec directives ({', '.join(uinfo['dropin_ctx_overrides'][:10])}); "
                 f"remove the drop-in before deploying so collision and stop guards match the unit."
+            )
+
+        # Refuse redeploying an already-owned container-backed unit whose installed primary unit
+        # or EnvironmentFile targets a non-default or ambiguous container runtime context (e.g.,
+        # a legacy DOCKER_HOST entry in ferrum-foundry.env) until the existing workload is removed,
+        # so an endpoint change cannot orphan the old container or remove an unrelated container on
+        # the host default daemon.
+        if already_owned and container_backed and (
+            uinfo["unit_ctx_env"]
+            or uinfo["unit_args"]
+            or uinfo["unit_ctx_ambiguous"]
+            or uinfo["unit_runtime"] == "unparseable"
+        ):
+            details = []
+            if uinfo["unit_ctx_env"]:
+                details.append("env=" + ",".join(sorted(uinfo["unit_ctx_env"])))
+            if uinfo["unit_args"]:
+                details.append("args=" + " ".join(uinfo["unit_args"]))
+            if uinfo["unit_ctx_ambiguous"]:
+                details.append("; ".join(uinfo["unit_ctx_ambiguous"][:5]))
+            if uinfo["unit_runtime"] == "unparseable":
+                details.append("unparseable Exec command")
+            sys.exit(
+                f"Refusing to deploy {product}: installed unit {unit_name} uses a non-default or "
+                f"ambiguous container runtime context ({'; '.join(details)}); stop and remove the "
+                f"existing workload before redeploying onto the host default runtime."
             )
 
         found = []

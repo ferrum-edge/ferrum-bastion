@@ -1422,7 +1422,34 @@ in_target sh -c 'mkdir -p /etc/systemd/system/ferrum-foundry.service.d && printf
   ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-dropin-ctx.log" 2>&1 \
   && die "site.yml did not refuse systemd drop-in overriding DOCKER_HOST"
 grep -q 'systemd drop-in overrides container runtime' "$work/site-foundry-dropin-ctx.log" || { tail -30 "$work/site-foundry-dropin-ctx.log" >&2; die "expected drop-in runtime context refusal"; }
-in_target sh -c 'rm -rf /etc/systemd/system/ferrum-foundry.service.d && systemctl daemon-reload'
+# Astra R1 F5 (deploy): wildcard optional EnvironmentFile= in a drop-in must be expanded and refused.
+in_target sh -c 'mkdir -p /etc/ferrum/runtime.d && printf "DOCKER_HOST=unix:///run/wild.sock\n" > /etc/ferrum/runtime.d/10-ctx.env && printf "[Service]\nEnvironmentFile=-/etc/ferrum/runtime.d/*.env\n" > /etc/systemd/system/ferrum-foundry.service.d/ctx.conf && systemctl daemon-reload'
+(cd "$bundle" && BASTION_SECRET_FOUNDRY_TRUSTED_PROXY=test-proxy-secret BASTION_SECRET_FOUNDRY_BFF_TOKEN=test-bff-token \
+  ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-dropin-wildcard.log" 2>&1 \
+  && die "site.yml did not refuse wildcard EnvironmentFile drop-in overriding DOCKER_HOST"
+grep -q 'systemd drop-in overrides container runtime' "$work/site-foundry-dropin-wildcard.log" || { tail -30 "$work/site-foundry-dropin-wildcard.log" >&2; die "expected wildcard drop-in runtime context refusal"; }
+in_target sh -c 'rm -rf /etc/systemd/system/ferrum-foundry.service.d /etc/ferrum/runtime.d && systemctl daemon-reload'
+# Astra R1 F3: already-owned legacy Foundry whose primary EnvironmentFile sets DOCKER_HOST
+# (with no args/env recorded in bastion.json) must refuse redeploy onto the default daemon.
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r["groups"] = sorted(set(r.get("groups", [])) | {"ferrum_foundry"})
+r["containers"] = {"foundry": {"runtime": "/usr/bin/podman", "name": "ferrum-foundry"}}
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+in_target sh -c 'mkdir -p /etc/ferrum-foundry && printf "DOCKER_HOST=unix:///run/legacy-dedicated.sock\n" > /etc/ferrum-foundry/ferrum-foundry.env && cat >/etc/systemd/system/ferrum-foundry.service <<"UNIT"
+[Service]
+EnvironmentFile=/etc/ferrum-foundry/ferrum-foundry.env
+ExecStart=/usr/bin/podman run --rm --name ferrum-foundry img
+UNIT
+systemctl daemon-reload'
+(cd "$bundle" && BASTION_SECRET_FOUNDRY_TRUSTED_PROXY=test-proxy-secret BASTION_SECRET_FOUNDRY_BFF_TOKEN=test-bff-token \
+  ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/site.yml) >"$work/site-foundry-legacy-primary-env.log" 2>&1 \
+  && die "site.yml allowed legacy primary-env DOCKER_HOST Foundry to redeploy onto default daemon"
+grep -q 'non-default or ambiguous container runtime context' "$work/site-foundry-legacy-primary-env.log" || { tail -30 "$work/site-foundry-legacy-primary-env.log" >&2; die "expected legacy primary-env runtime context refusal"; }
+in_target sh -c 'rm -rf /etc/ferrum-foundry /etc/systemd/system/ferrum-foundry.service && systemctl daemon-reload'
 # Round-60 Sol F6: already-owned Docker Foundry switching to Podman must refuse existing Podman container.
 in_target python3 -c '
 import json, os
@@ -1591,18 +1618,40 @@ EnvironmentFile=/etc/ferrum/ferrum-foundry.env
 ExecStart=/usr/local/bin/fake-docker run --rm --name ferrum-foundry img
 ExecStop=/usr/local/bin/fake-docker stop --time 5 ferrum-foundry
 UNIT
+mkdir -p /etc/systemd/system/ferrum-foundry.service.d
+printf "[Service]\nEnvironment=DOCKER_HOST=unix:///run/docker.sock\n" > /etc/systemd/system/ferrum-foundry.service.d/override.conf
 systemctl daemon-reload
 printf "DOCKER_HOST=unix:///run/dedicated-live-restore.sock\n" > /etc/ferrum/ferrum-foundry.env'
+# Astra R1 F4: EnvironmentFile= in primary unit MUST beat later drop-in Environment= (systemd.exec(5)).
 (cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
   >"$work/remove-container-dedicated-host-down.log" 2>&1 \
-  && die "remove.yml inspected default socket instead of unit DOCKER_HOST!"
+  && die "remove.yml let drop-in Environment= override primary EnvironmentFile= DOCKER_HOST!"
 grep -q 'dedicated-live-restore.sock' "$work/remove-container-dedicated-host-down.log" || { tail -30 "$work/remove-container-dedicated-host-down.log" >&2; die "expected dedicated DOCKER_HOST refusal"; }
 in_target python3 -c '
 import json
 r = json.load(open("/etc/ferrum/bastion.json"))
 assert r.get("containers", {}).get("foundry", {}).get("env", {}).get("DOCKER_HOST") == "unix:///run/dedicated-live-restore.sock", r
 ' || die "stop_and_disable_unit.yml did not persist unit DOCKER_HOST into bastion.json for retries"
-in_target sh -c 'rm -f /etc/systemd/system/ferrum-foundry.service && systemctl daemon-reload'
+# Astra R1 F5 (remove): wildcard optional EnvironmentFile= in drop-in must also be expanded.
+in_target sh -c 'rm -f /etc/ferrum/ferrum-foundry.env && mkdir -p /etc/ferrum/remove-wild.d && printf "DOCKER_HOST=unix:///run/dedicated-live-restore.sock\n" > /etc/ferrum/remove-wild.d/10-sock.env && cat >/etc/systemd/system/ferrum-foundry.service <<"UNIT"
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/fake-docker run --rm --name ferrum-foundry img
+UNIT
+printf "[Service]\nEnvironmentFile=-/etc/ferrum/remove-wild.d/*.env\n" > /etc/systemd/system/ferrum-foundry.service.d/override.conf
+systemctl daemon-reload'
+in_target python3 -c '
+import json
+p = "/etc/ferrum/bastion.json"
+r = json.load(open(p))
+r.pop("containers", None)
+open(p, "w").write(json.dumps(r, indent=2, sort_keys=True) + "\n")
+'
+(cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
+  >"$work/remove-container-wildcard-host-down.log" 2>&1 \
+  && die "remove.yml ignored wildcard optional EnvironmentFile= DOCKER_HOST!"
+grep -q 'dedicated-live-restore.sock' "$work/remove-container-wildcard-host-down.log" || { tail -30 "$work/remove-container-wildcard-host-down.log" >&2; die "expected wildcard dedicated DOCKER_HOST refusal"; }
+in_target sh -c 'rm -rf /etc/systemd/system/ferrum-foundry.service /etc/systemd/system/ferrum-foundry.service.d /etc/ferrum/remove-wild.d && systemctl daemon-reload'
 (cd "$bundle" && ansible-playbook -i "$work/edge-plus-foundry-inv.yml" playbooks/remove.yml -e bastion_remove_confirm=ansible) \
   >"$work/remove-container-dedicated-host-retry.log" 2>&1 \
   && die "remove.yml retry after unit removal dropped persisted DOCKER_HOST context!"

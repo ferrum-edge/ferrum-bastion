@@ -1822,6 +1822,7 @@ impl<'a> Executor<'a> {
                     .unwrap_or_default();
                 let allowed_nexus_hosts: Option<Vec<String>> =
                     self.allowed_vm_nexus_hosts.get(&tc.target.name).cloned();
+                let mut live_nexus_hosts: Vec<String> = Vec::new();
                 let allowed_hosts: BTreeSet<String> = if is_external {
                     let (resolved, resolved_members) =
                         self.resolve_external_vm_group_members(tc, false)?;
@@ -1841,21 +1842,21 @@ impl<'a> Executor<'a> {
                             )));
                         }
                     }
+                    live_nexus_hosts = resolved_members
+                        .get("ferrum_nexus")
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
                     if let Some(approved) = &allowed_nexus_hosts {
-                        let live_nexus: Vec<String> = resolved_members
-                            .get("ferrum_nexus")
-                            .map(|s| s.iter().cloned().collect())
-                            .unwrap_or_default();
                         let mut sorted_approved = approved.clone();
                         sorted_approved.sort();
                         sorted_approved.dedup();
-                        if live_nexus != sorted_approved {
+                        if live_nexus_hosts != sorted_approved {
                             return Err(BastionError::failure(
                                 "BST-3076",
                                 format!(
                                     "external VM target {} changed `ferrum_nexus` membership after preflight (live: [{}], approved: [{}]); refusing to start an unapproved Nexus writer",
                                     tc.target.name,
-                                    live_nexus.join(", "),
+                                    live_nexus_hosts.join(", "),
                                     sorted_approved.join(", ")
                                 ),
                             )
@@ -1874,16 +1875,41 @@ impl<'a> Executor<'a> {
                             }
                         }
                         rec.vm_hosts.sort();
+                        if self.ctx.eff.nexus_enabled() && tc.target.runs_cp() {
+                            for h in &live_nexus_hosts {
+                                if !rec.vm_nexus_hosts.contains(h) {
+                                    rec.vm_nexus_hosts.push(h.clone());
+                                }
+                            }
+                            rec.vm_nexus_hosts.sort();
+                        }
                         rec.save(self.ctx.state)?;
                     }
                     resolved
                 } else {
+                    if let Some(v) = tc.target.vm.as_ref() {
+                        live_nexus_hosts = v
+                            .hosts
+                            .iter()
+                            .filter(|h| {
+                                render::vm::host_groups(self.ctx.eff, &tc.target, &h.groups)
+                                    .iter()
+                                    .any(|g| g == "ferrum_nexus")
+                            })
+                            .map(|h| h.name.clone())
+                            .collect();
+                        live_nexus_hosts.sort();
+                        live_nexus_hosts.dedup();
+                    }
                     tc.target
                         .vm
                         .as_ref()
                         .map(|v| v.hosts.iter().map(|h| h.name.clone()).collect())
                         .unwrap_or_default()
                 };
+                let vm_runs_nexus = self.ctx.eff.nexus_enabled()
+                    && tc.target.runs_cp()
+                    && !live_nexus_hosts.is_empty();
                 let limit = is_external
                     .then(|| allowed_hosts.iter().cloned().collect::<Vec<_>>().join(","));
                 let accept_list: Vec<String> = self.accept_vm_host_ids.iter().cloned().collect();
@@ -2038,8 +2064,16 @@ impl<'a> Executor<'a> {
                     limit.as_deref(),
                 );
                 let vm_env = self.vm_env()?;
-                let vm_nexus_fp = self.verify_vm_nexus_secret_key(tc, &vm_env)?;
-                let vm_nexus_st = non_k8s_nexus_storage_mode(self.ctx.eff, &tc.target);
+                let vm_nexus_fp = if vm_runs_nexus {
+                    self.verify_vm_nexus_secret_key(tc, &vm_env)?
+                } else {
+                    None
+                };
+                let vm_nexus_st = if vm_runs_nexus {
+                    non_k8s_nexus_storage_mode(self.ctx.eff, &tc.target)
+                } else {
+                    None
+                };
                 // Verify incoming NEXUS_SECRET_KEY against any read-only host-side state reported
                 // by `identify.yml` BEFORE mutating `DeploymentRecord` or running `site.yml`, so a
                 // key that Ansible would reject on a legacy VM can never poison the CLI record.
