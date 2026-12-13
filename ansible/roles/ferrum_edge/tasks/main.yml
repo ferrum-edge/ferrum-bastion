@@ -138,6 +138,9 @@
 
 # File mode: the candidate is checked with `ferrum-edge validate` before it replaces the live
 # document; a change is applied with SIGHUP (ferrum-edge src/modes/file.rs:3, src/cli.rs:92-143).
+# The container method restarts instead: the unit bind-mounts the single file, and the swap below
+# is a rename, so a running container keeps the replaced inode and a SIGHUP re-reads the old
+# document. A restart creates the container again, which mounts the new file.
 - name: Install the resources document (validated before the swap)
   ansible.builtin.copy:
     src: "{{ ferrum_edge_config_src if ferrum_edge_config_src | length > 0 else 'resources.empty.yaml' }}"
@@ -147,7 +150,7 @@
     mode: "0640"
     validate: "{{ ferrum_edge_validate_cmd }}"
   environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
-  notify: Reload ferrum-edge
+  notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
   when: ferrum_edge_mode == 'file'
 
 # Handlers first: a fresh install starts once, after daemon-reload, with its final configuration.

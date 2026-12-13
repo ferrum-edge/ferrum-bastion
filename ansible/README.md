@@ -108,8 +108,12 @@ A secret that is unset on a later run is removed from the secrets file (the file
 
 - **Resources (file mode).** Change the document behind `ferrum_edge_config_src` and run
   `site.yml`. The candidate is checked with `ferrum-edge validate --mode file --spec` before it
-  replaces `/etc/ferrum/resources.yaml`; the change is applied with SIGHUP (`systemctl reload`),
-  without a restart. An invalid document fails the run and leaves the live file untouched.
+  replaces `/etc/ferrum/resources.yaml`. With the binary method the change is applied with SIGHUP
+  (`systemctl reload`), without a restart. With the container method the service restarts
+  (a brief interruption, Edge drains as on any restart): the container bind-mounts that single
+  file, and the validated swap replaces it with a new file that a running container never sees,
+  so a SIGHUP alone would keep serving the previous document. An invalid document fails the run
+  and leaves the live file (and the running service) untouched.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`).
 - **Upgrade.** Change versions/digests, then `ansible-playbook playbooks/upgrade.yml`. Edge in
