@@ -13,11 +13,23 @@ ferrum_edge_asset_url: >-
 ferrum_edge_expected_sha256: "{{ ferrum_edge_binary_sha256[ferrum_edge_arch] | default('') }}"
 ferrum_edge_staged_binary: "{{ ferrum_edge_download_dir }}/ferrum-edge-{{ ferrum_edge_version }}-linux-{{ ferrum_edge_arch }}"
 # Variables the role owns in ferrum-edge.env (refused in ferrum_edge_env).
-ferrum_edge_reserved_env: [FERRUM_MODE, FERRUM_NAMESPACE, FERRUM_FILE_CONFIG_PATH, FERRUM_DP_CP_GRPC_URLS]
+ferrum_edge_reserved_env:
+  - FERRUM_MODE
+  - FERRUM_NAMESPACE
+  - FERRUM_FILE_CONFIG_PATH
+  - FERRUM_DP_CP_GRPC_URLS
+  - FERRUM_DP_CONFIG_MAX_STALE_SECONDS
+  - FERRUM_DP_CONFIG_STALE_ACTION
+ferrum_edge_dp_stale_env: >-
+  {{ ({'FERRUM_DP_CONFIG_MAX_STALE_SECONDS': ferrum_edge_dp_config_max_stale_seconds | string}
+      if (ferrum_edge_dp_config_max_stale_seconds | string | length > 0) else {})
+     | combine({'FERRUM_DP_CONFIG_STALE_ACTION': ferrum_edge_dp_config_stale_action}
+               if (ferrum_edge_dp_config_stale_action | length > 0) else {}) }}
 ferrum_edge_role_env: >-
   {{ {'FERRUM_MODE': ferrum_edge_mode, 'FERRUM_NAMESPACE': ferrum_edge_namespace}
      | combine({'FERRUM_FILE_CONFIG_PATH': ferrum_edge_resources_path} if ferrum_edge_mode == 'file' else {})
-     | combine({'FERRUM_DP_CP_GRPC_URLS': ferrum_edge_cp_grpc_urls} if ferrum_edge_mode == 'dp' else {}) }}
+     | combine({'FERRUM_DP_CP_GRPC_URLS': ferrum_edge_cp_grpc_urls} if ferrum_edge_mode == 'dp' else {})
+     | combine(ferrum_edge_dp_stale_env if ferrum_edge_mode == 'dp' else {}) }}
 # Secrets each mode cannot start without (ferrum-edge docs/configuration.md:145-176,240-251,493-534).
 ferrum_edge_required_secrets_by_mode:
   file: []

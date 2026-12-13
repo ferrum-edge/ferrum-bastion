@@ -65,6 +65,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | `ferrum_edge_env` | `{}` | Further non-secret Edge settings (names from ferrum-edge `docs/configuration.md`) |
 | `ferrum_edge_config_src` | empty document | File mode: resources document on the controller |
 | `ferrum_edge_cp_grpc_urls` | — | dp hosts: `FERRUM_DP_CP_GRPC_URLS` |
+| `ferrum_edge_dp_config_max_stale_seconds`, `ferrum_edge_dp_config_stale_action` | Edge defaults | dp hosts: `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, `FERRUM_DP_CONFIG_STALE_ACTION` (`fail_closed` or `readiness_only`); written to `group_vars/ferrum_dp/` from `products.edge.dataPlane` |
 | `ferrum_foundry_image` | catalog digest | Foundry image |
 | `ferrum_nexus_image` | — (required) | Nexus image; Nexus publishes none |
 | `bastion_lock_digest` | — | Optional: recorded as `lockDigest` in `bastion.json` |

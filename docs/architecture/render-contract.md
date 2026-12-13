@@ -267,10 +267,10 @@ no `inventory.yml` and the group variables go to `playbooks/group_vars/` instead
 `group_vars/` next to the inventory source or next to the playbook, and the external inventory
 lives elsewhere. `group_vars/ferrum_dp/` carries `ferrum_edge_cp_grpc_urls` only when Bastion derives
 it from inline control-plane `vm.hosts`; otherwise the external inventory sets it (an empty
-generated value would override it). When `products.edge.dataPlane` sets `configMaxStaleSeconds` or
-`configStaleAction`, `group_vars/ferrum_dp/` also carries `ferrum_edge_env`: the common environment
-of `group_vars/all/` plus `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION`
-(a group's variable replaces the one in `all`, so the common settings are repeated there).
+generated value would override it). `products.edge.dataPlane.configMaxStaleSeconds` and
+`configStaleAction`, when set, go to `group_vars/ferrum_dp/` as `ferrum_edge_dp_config_max_stale_seconds`
+and `ferrum_edge_dp_config_stale_action`; the `ferrum_edge` role turns them into
+`FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION` on dp hosts only.
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:

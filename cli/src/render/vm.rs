@@ -511,12 +511,11 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         )?);
     }
     let gv = group_vars_dir(&vm);
-    let all = group_vars(ctx, t, &mut diags)?;
     files.push(yaml_file(
         ctx,
         &t.name,
         &format!("{gv}/all/bastion.yml"),
-        &all,
+        &group_vars(ctx, t, &mut diags)?,
     )?);
     if eff.products.edge.mode() == EdgeMode::CpDp {
         files.push(yaml_file(
@@ -535,10 +534,8 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         {
             o.insert("ferrum_edge_cp_grpc_urls".into(), json!(urls.join(",")));
         }
-        if let Some(env) = dp_edge_env(eff, &all)
-            && let Some(o) = dp.as_object_mut()
-        {
-            o.insert("ferrum_edge_env".into(), env);
+        if let Some(o) = dp.as_object_mut() {
+            o.extend(dp_role_vars(eff));
         }
         files.push(yaml_file(
             ctx,
@@ -583,33 +580,22 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
     Ok((files, diags, r))
 }
 
-/// The data planes' `ferrum_edge_env` when `products.edge.dataPlane` sets a stale-configuration
-/// option (Edge `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION`, as the
-/// Kubernetes renderer passes them to the chart): the common environment of
-/// `group_vars/all/bastion.yml` plus those variables, because a group's variable replaces the
-/// one in `all` instead of merging with it. `None` when neither is set.
-fn dp_edge_env(eff: &Effective, all: &Value) -> Option<Value> {
-    let dp = eff.products.edge.data_plane.as_ref()?;
-    let mut extra = Map::new();
-    if let Some(s) = dp.config_max_stale_seconds {
-        extra.insert(
-            "FERRUM_DP_CONFIG_MAX_STALE_SECONDS".into(),
-            json!(s.to_string()),
-        );
+/// Data-plane role variables from `products.edge.dataPlane` (Edge
+/// `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION`, which the Kubernetes
+/// renderer passes to the chart). The `ferrum_edge` role adds them to the environment of dp hosts
+/// only. Dedicated variables, not `ferrum_edge_env`: a group's `ferrum_edge_env` would replace the
+/// common one and any `ferrum_edge_env` an external inventory sets for its data planes.
+fn dp_role_vars(eff: &Effective) -> Map<String, Value> {
+    let mut vars = Map::new();
+    if let Some(dp) = eff.products.edge.data_plane.as_ref() {
+        if let Some(s) = dp.config_max_stale_seconds {
+            vars.insert("ferrum_edge_dp_config_max_stale_seconds".into(), json!(s));
+        }
+        if let Some(a) = &dp.config_stale_action {
+            vars.insert("ferrum_edge_dp_config_stale_action".into(), json!(a));
+        }
     }
-    if let Some(a) = &dp.config_stale_action {
-        extra.insert("FERRUM_DP_CONFIG_STALE_ACTION".into(), json!(a));
-    }
-    if extra.is_empty() {
-        return None;
-    }
-    let mut env = all
-        .get("ferrum_edge_env")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    env.extend(extra);
-    Some(Value::Object(env))
+    vars
 }
 
 /// `BASTION_SECRET_*` variables the playbook needs for this environment (contract section 4).

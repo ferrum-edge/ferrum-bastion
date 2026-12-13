@@ -7,6 +7,8 @@
       - ferrum_edge_install_method != 'binary' or (ferrum_edge_state_dir | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '')) == '/var/lib/ferrum'
       - ferrum_edge_install_method != 'container' or ferrum_edge_image is match('^[^@\s]+@sha256:[0-9a-f]{64}$')
       - ferrum_edge_mode != 'dp' or ferrum_edge_cp_grpc_urls | length > 0
+      - ferrum_edge_dp_config_max_stale_seconds | string is match('^[0-9]*$')
+      - ferrum_edge_dp_config_stale_action in ['', 'fail_closed', 'readiness_only']
       - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
       - >-
         ferrum_edge_env.keys()
@@ -20,7 +22,8 @@
     fail_msg: >-
       Invalid ferrum_edge inputs: need a supported architecture (x86_64/aarch64, got {{ ansible_facts['architecture'] }}),
       a 64-hex ferrum_edge_binary_sha256 for it (binary) or a repo@sha256 ferrum_edge_image (container),
-      ferrum_edge_cp_grpc_urls on dp hosts, upper-case ferrum_edge_env names that are neither role-owned
+      ferrum_edge_cp_grpc_urls on dp hosts, a whole number of seconds for ferrum_edge_dp_config_max_stale_seconds
+      and fail_closed|readiness_only for ferrum_edge_dp_config_stale_action (or empty), upper-case ferrum_edge_env names that are neither role-owned
       ({{ ferrum_edge_reserved_env | join(', ') }}), secret, nor container-runtime context overrides,
       and ferrum_edge_secret_refs providers vault|aws|azure|gcp.
     quiet: true
