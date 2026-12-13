@@ -1,0 +1,5 @@
+# Role and namespaces from custom identity-provider claims (#13).
+HELM_ARGS=(--set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespacesClaim=qa_namespaces)
+IDP_CLAIMS='{"qa_access": "operator", "qa_namespaces": "ferrum"}'
+EXPECT_ROLE=operator
+EXPECT_NAMESPACES=ferrum

@@ -1,0 +1,5 @@
+# Role from a custom claim, no namespace list: X-Ferrum-Namespaces is not injected (#13).
+HELM_ARGS=(--set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespaces=)
+IDP_CLAIMS='{"qa_access": "admin"}'
+EXPECT_ROLE=admin
+EXPECT_NAMESPACES=

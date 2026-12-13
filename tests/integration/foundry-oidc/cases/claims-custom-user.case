@@ -1,0 +1,6 @@
+# X-Forwarded-User from a custom claim next to a role claim (#13).
+HELM_ARGS=(--set oauth2Proxy.userClaim=qa_login --set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespaces=)
+IDP_CLAIMS='{"qa_login": "alice.qa", "qa_access": "admin"}'
+EXPECT_USER=alice.qa
+EXPECT_ROLE=admin
+EXPECT_NAMESPACES=

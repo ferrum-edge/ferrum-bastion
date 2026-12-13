@@ -236,6 +236,10 @@ All notable changes to this project are documented here. The format follows
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
   control-plane hosts, so an external inventory's value is kept, and `validate` reports BST-3072
   for a data plane that would get no control-plane URL.
+- Foundry on Kubernetes: `foundry.oidc.roleClaim` and `namespacesClaim` (and a custom `userClaim`)
+  never reached Foundry, because oauth2-proxy v7 keeps only the claims named in a provider's
+  `additionalClaims` in the session; sign-in ended in HTTP 401. The chart lists every custom claim
+  name there (#13).
 - Cloud qualification bounds its checkout, toolchain and credential steps; the job timeout is
   `ttl_minutes + 145`, so setup cannot consume the teardown's 45 minutes.
 - The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
