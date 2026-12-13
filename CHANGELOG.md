@@ -231,6 +231,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Generated TLS server certificates (admin API, frontend, cp-dp gRPC) carry an Authority Key
+  Identifier, so clients that verify in X.509 strict mode accept them. Python 3.13 and later enable
+  that mode in `ssl.create_default_context()` and rejected the generated chain with `Missing
+  Authority Key Identifier`. Certificates generated before this change are not re-issued
+  automatically; see `docs/security/secrets.md` (#14).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
