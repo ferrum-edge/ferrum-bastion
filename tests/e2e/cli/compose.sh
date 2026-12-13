@@ -355,15 +355,9 @@ elif [ -n "$anvil" ]; then
     --url "https://127.0.0.1:$h3_port/h3/api/health/ready" --http-version http3 --json \
     >"$work/out/anvil-h3.json" 2>"$work/out/anvil-h3.err" || rc=$?
   [ "$rc" = 0 ] || { sed 's/^/  | /' "$work/out/anvil-h3.err" | tail -20 >&2; fail "anvil send over HTTP/3 exited $rc"; }
-  python3 - "$work/out/anvil-h3.json" <<'PY' || fail "Anvil record does not show an HTTP/3 200"
-import json, sys
-rec = json.load(open(sys.argv[1]))
-out = rec.get("outcome", {})
-proto = str(out.get("protocol_status", {}).get("protocol", ""))
-codes = [str(a.get("response", {}).get("status", "")) for a in rec.get("attempts", [])]
-print("transport:", out.get("transport"), "| protocol:", proto, "| status:", codes)
-sys.exit(0 if out.get("transport") != "failed" and "3" in proto and "200" in codes else 1)
-PY
+  # A completed transport, response HTTP/3 200 and an h3 attempt with status 200 (offline fixtures:
+  # tests/unit/test_anvil_h3_check.py).
+  python3 "$here/anvil_h3_check.py" "$work/out/anvil-h3.json" || fail "Anvil record does not show an HTTP/3 200"
   h3_check="real HTTP/3 GET with Anvil (--http-version http3, CA = generated chain): 200"
 else
   result="PASS (host HTTP/3 request SKIPPED)"

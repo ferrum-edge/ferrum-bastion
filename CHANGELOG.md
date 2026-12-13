@@ -231,6 +231,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- CLI Compose e2e (scenario 6): the Anvil HTTP/3 check read `outcome.protocol_status.protocol` (the
+  protocol family, `http`) and a per-attempt `response.status` that Anvil records do not have, so it
+  failed every successful HTTP/3 200. It now requires a completed transport, `response.http_version`
+  `HTTP/3` with status 200 and an `h3` attempt with `response_status` 200
+  (`tests/e2e/cli/anvil_h3_check.py`), tested offline in `make test-unit` against reduced records.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
