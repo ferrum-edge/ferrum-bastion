@@ -1101,7 +1101,7 @@ fn cmd_deploy(
     validate_retire_vm_hosts(&exec, &tcs, &flags.retire_vm_host, false)?;
     validate_accept_vm_host_ids(&selected_targets, &flags.accept_vm_host_id)?;
     let (required_vm_groups, allowed_vm_nexus_hosts) =
-        validate_external_vm_product_groups(&exec, &tcs, &p.eff, mode)?;
+        validate_external_vm_product_groups(&exec, &tcs, &p.eff, mode, &flags.retire_vm_host)?;
     exec.required_vm_groups = required_vm_groups;
     exec.allowed_vm_nexus_hosts = allowed_vm_nexus_hosts;
     let all = plan::build(&ctx, &tcs, &s.g().targets, mode != Mode::Deploy);
@@ -1472,11 +1472,39 @@ fn record_attempts(
             !never_deployed(prev) && !prev.infra_only && !prev.app_never_deployed
         });
         let app_never_deployed = !prior_app_completed;
+        let retired_all_vm_nexus = previous.as_ref().is_some_and(|r| {
+            !r.vm_nexus_hosts.is_empty()
+                && r.vm_nexus_hosts.iter().all(|h| retire_vm_host.contains(h))
+        });
         let this_attempt_nexus = mode != Mode::Provision
             && p.eff.nexus_enabled()
             && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
-        let nexus_attempted =
-            this_attempt_nexus || previous.as_ref().is_some_and(|r| r.nexus_attempted);
+        let prior_unresolved = !retired_all_vm_nexus
+            && previous
+                .as_ref()
+                .is_some_and(|r| has_unresolved_nexus(&p.state, r));
+        let prior_live_nexus = !retired_all_vm_nexus
+            && previous
+                .as_ref()
+                .is_some_and(|r| r.nexus_attempted == Some(true));
+        let nexus_attempted = if mode == Mode::Provision {
+            if retired_all_vm_nexus {
+                Some(false)
+            } else {
+                previous.as_ref().and_then(|r| r.nexus_attempted)
+            }
+        } else {
+            Some(this_attempt_nexus || prior_live_nexus)
+        };
+        let nexus_unresolved = this_attempt_nexus || prior_unresolved;
+        let vm_nexus_hosts = merged_vm_nexus_hosts(
+            &p.eff,
+            t,
+            previous.as_ref(),
+            &ex.allowed_vm_nexus_hosts,
+            retire_vm_host,
+            mode,
+        );
         let mut record = match previous {
             Some(prev) if !never_deployed(&prev) => state::DeploymentRecord {
                 identity,
@@ -1491,6 +1519,8 @@ fn record_attempts(
                 app_never_deployed,
                 compose_daemon_id,
                 nexus_attempted,
+                nexus_unresolved,
+                vm_nexus_hosts,
                 ..prev
             },
             _ => {
@@ -1506,6 +1536,8 @@ fn record_attempts(
                 r.app_never_deployed = app_never_deployed;
                 r.compose_daemon_id = compose_daemon_id;
                 r.nexus_attempted = nexus_attempted;
+                r.nexus_unresolved = nexus_unresolved;
+                r.vm_nexus_hosts = vm_nexus_hosts;
                 r
             }
         };
@@ -1652,6 +1684,88 @@ fn merged_vm_verified_host_ids(
 /// directory with the candidate embedded `ansible.cfg` so `.bastion/deployed` is never modified on
 /// failure, and returns per-target required product groups so execution re-verifies them and
 /// requires `BASTION_PRODUCT_COMPLETE` evidence from `site.yml`.
+/// Whether `rec` carries an unresolved Nexus application attempt — either recorded explicitly via
+/// `nexus_unresolved` or inferred from a legacy record whose positive `nexus_attempted` coexists
+/// with an unfinished non-`provision` `pending_run`, a never-completed first deploy
+/// (`app_never_deployed`), or a failed redeploy after keep-data teardown (`data_kept_by`) even if
+/// a subsequent `provision` cleared `pending_run`.
+fn has_unresolved_nexus(state: &state::StateDir, rec: &state::DeploymentRecord) -> bool {
+    if rec.nexus_unresolved {
+        return true;
+    }
+    if rec.nexus_attempted != Some(true) {
+        return false;
+    }
+    let pending_app_run = rec.pending_run.as_deref().is_some_and(|run_id| {
+        state::RunRecord::load(state, run_id)
+            .map(|run| run.command != "provision")
+            .unwrap_or(true)
+    });
+    pending_app_run || rec.app_never_deployed || rec.data_kept_by.is_some()
+}
+
+/// VM hostnames that would deploy `ferrum_nexus` for target `t` in this run.
+fn vm_target_nexus_hosts(
+    eff: &crate::model::Effective,
+    t: &Target,
+    allowed_vm_nexus_hosts: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    if !eff.nexus_enabled()
+        || !t.runs_cp()
+        || t.kind != TargetType::Vm
+        || render::vm::blueprint_installed(t)
+    {
+        return Vec::new();
+    }
+    if let Some(approved) = allowed_vm_nexus_hosts.get(&t.name) {
+        return approved.clone();
+    }
+    t.vm.as_ref()
+        .map(|v| {
+            if v.inventory_file.is_some() {
+                return Vec::new();
+            }
+            let mut hs: Vec<String> = v
+                .hosts
+                .iter()
+                .filter(|h| {
+                    render::vm::host_groups(eff, t, &h.groups)
+                        .iter()
+                        .any(|g| g == "ferrum_nexus")
+                })
+                .map(|h| h.name.clone())
+                .collect();
+            hs.sort();
+            hs.dedup();
+            hs
+        })
+        .unwrap_or_default()
+}
+
+/// Union of previously recorded VM Nexus hostnames (minus any explicitly retired via
+/// `--retire-vm-host`) and the Nexus hostnames of this run (when not `Mode::Provision`).
+fn merged_vm_nexus_hosts(
+    eff: &crate::model::Effective,
+    t: &Target,
+    previous: Option<&state::DeploymentRecord>,
+    allowed_vm_nexus_hosts: &BTreeMap<String, Vec<String>>,
+    retire_vm_host: &[String],
+    mode: Mode,
+) -> Vec<String> {
+    let mut set: std::collections::BTreeSet<String> = previous
+        .map(|r| r.vm_nexus_hosts.iter().cloned().collect())
+        .unwrap_or_default();
+    for h in retire_vm_host {
+        set.remove(h);
+    }
+    if mode != Mode::Provision {
+        for h in vm_target_nexus_hosts(eff, t, allowed_vm_nexus_hosts) {
+            set.insert(h);
+        }
+    }
+    set.into_iter().collect()
+}
+
 /// Whether `t` would deploy Nexus in this environment given preflight-resolved VM Nexus hosts.
 fn target_may_deploy_nexus(
     eff: &crate::model::Effective,
@@ -1663,22 +1777,7 @@ fn target_may_deploy_nexus(
     }
     match t.kind {
         TargetType::Compose | TargetType::Kubernetes => true,
-        TargetType::Vm => {
-            if render::vm::blueprint_installed(t) {
-                return false;
-            }
-            if let Some(approved) = allowed_vm_nexus_hosts.get(&t.name) {
-                return !approved.is_empty();
-            }
-            t.vm.as_ref().is_some_and(|v| {
-                v.inventory_file.is_none()
-                    && v.hosts.iter().any(|h| {
-                        render::vm::host_groups(eff, t, &h.groups)
-                            .iter()
-                            .any(|g| g == "ferrum_nexus")
-                    })
-            })
-        }
+        TargetType::Vm => !vm_target_nexus_hosts(eff, t, allowed_vm_nexus_hosts).is_empty(),
     }
 }
 
@@ -1693,6 +1792,7 @@ fn validate_external_vm_product_groups(
     tcs: &[TargetCtx],
     eff: &crate::model::Effective,
     mode: Mode,
+    retire_vm_host: &[String],
 ) -> Result<(BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>)> {
     if mode == Mode::Provision {
         return Ok((BTreeMap::new(), BTreeMap::new()));
@@ -1863,11 +1963,70 @@ fn validate_external_vm_product_groups(
             )));
         }
     }
+    // Single-writer guard for VM targets moving `ferrum_nexus` from one host to another within
+    // the same target: `site.yml` only runs on current `ferrum_nexus` members and never stops an
+    // earlier writer host whose group changed.
+    for tc in tcs {
+        let current_nexus = vm_target_nexus_hosts(eff, &tc.target, &allowed_nexus_by_target);
+        if !current_nexus.is_empty()
+            && let Some(rec) = state::DeploymentRecord::load(
+                ex.ctx.state,
+                ex.ctx.stack(),
+                ex.ctx.env(),
+                &tc.target.name,
+            )?
+        {
+            let prior_nexus: Vec<String> = if !rec.vm_nexus_hosts.is_empty() {
+                rec.vm_nexus_hosts
+                    .iter()
+                    .filter(|h| !retire_vm_host.contains(*h) && !current_nexus.contains(*h))
+                    .cloned()
+                    .collect()
+            } else {
+                let legacy_live_nexus = rec.data_kept_by.is_none()
+                    && rec.nexus_attempted != Some(false)
+                    && (rec.nexus_attempted == Some(true)
+                        || rec.nexus_key_fingerprint.is_some()
+                        || rec
+                            .nexus_storages
+                            .iter()
+                            .any(|s| s == "referenced" || s == "unknown-legacy"));
+                let unretired: Vec<String> = rec
+                    .vm_hosts
+                    .iter()
+                    .filter(|h| !retire_vm_host.contains(*h))
+                    .cloned()
+                    .collect();
+                if legacy_live_nexus
+                    && !unretired.is_empty()
+                    && !unretired.iter().any(|h| current_nexus.contains(h))
+                {
+                    unretired
+                } else {
+                    Vec::new()
+                }
+            };
+            if !prior_nexus.is_empty() {
+                return Err(BastionError::failure(
+                    "BST-3076",
+                    format!(
+                        "Nexus allows only one active writer, but VM target '{}' previously deployed or attempted Nexus on host(s) {} and would now start Nexus on {}",
+                        tc.target.name,
+                        prior_nexus.join(", "),
+                        current_nexus.join(", ")
+                    ),
+                )
+                .with_hint(
+                    "destroy the target or remove the previous Nexus host from inventory and pass --retire-vm-host <host> after stopping Nexus on it before moving `ferrum_nexus` to another host",
+                ));
+            }
+        }
+    }
     // Single-writer guard for shared external (`ownership: referenced`, non-SQLite) Nexus
     // databases: reject any deployment that would run >1 active Nexus instance across selected
     // targets, mixed target types (including probed external VM inventories), or live/pending
     // sibling targets (including failed first attempts or failed redeploys after keep-data
-    // teardown that may have started Nexus).
+    // teardown or subsequent infrastructure-only provisions that may have left Nexus running).
     if let Some(db_name) = nexus_referenced_db {
         let mut selected_nexus: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
@@ -1889,7 +2048,7 @@ fn validate_external_vm_product_groups(
                 }
             }
             for rec_target in state::recorded_targets(ex.ctx.state, ex.ctx.stack(), ex.ctx.env())? {
-                if selected_names.contains(rec_target.as_str()) {
+                if selected_nexus.contains(rec_target.as_str()) {
                     continue;
                 }
                 let Some(rec) = state::DeploymentRecord::load(
@@ -1901,59 +2060,79 @@ fn validate_external_vm_product_groups(
                 else {
                     continue;
                 };
+                let unresolved_nexus = has_unresolved_nexus(ex.ctx.state, &rec);
                 // Provision-only targets have never run an application deploy; cleanly torn-down
                 // targets (`data_kept_by` with no unfinished `pending_run`) and records without
-                // any completed or pending application attempt cannot hold a running Nexus writer.
-                if rec.infra_only {
+                // any completed or unresolved application attempt cannot hold a running Nexus writer.
+                if rec.infra_only && !unresolved_nexus {
                     continue;
                 }
                 if rec.pending_run.is_none()
+                    && !unresolved_nexus
                     && (rec.data_kept_by.is_some() || rec.app_never_deployed)
                 {
                     continue;
                 }
-                let k8s_nexus = rec.kubernetes.as_ref().is_some_and(|k| {
+                let confirmed_no_live_nexus = rec.nexus_attempted == Some(false)
+                    && !unresolved_nexus
+                    && rec.vm_nexus_hosts.is_empty()
+                    && rec
+                        .kubernetes
+                        .as_ref()
+                        .is_none_or(|k| !k.helm_releases.iter().any(|r| r.name == "ferrum-nexus"));
+                let has_active_nexus = if confirmed_no_live_nexus {
+                    // Confirmed clean teardown (or fresh Edge-only deploy) with no live Nexus
+                    // writer, even if historical key/storage metadata is retained for recovery.
+                    false
+                } else if let Some(k) = rec.kubernetes.as_ref() {
                     let storages = k.all_nexus_storages();
                     let has_shared_or_unknown = storages.is_empty()
                         || k.nexus_storage_pending
                         || storages
                             .iter()
                             .any(|s| s == "referenced" || s == "unknown-legacy");
-                    (k.helm_releases.iter().any(|r| r.name == "ferrum-nexus")
-                        && has_shared_or_unknown)
-                        || storages
+                    let k8s_completed_shared =
+                        (k.helm_releases.iter().any(|r| r.name == "ferrum-nexus")
+                            && has_shared_or_unknown)
+                            || storages
+                                .iter()
+                                .any(|s| s == "referenced" || s == "unknown-legacy");
+                    k8s_completed_shared || unresolved_nexus
+                } else {
+                    let non_k8s_shared_or_unknown = if rec.nexus_storages.is_empty() {
+                        rec.nexus_key_fingerprint.is_some()
+                    } else {
+                        rec.nexus_storages
                             .iter()
                             .any(|s| s == "referenced" || s == "unknown-legacy")
-                });
-                let non_k8s_nexus = rec.nexus_key_fingerprint.is_some()
-                    || rec
-                        .nexus_storages
-                        .iter()
-                        .any(|s| s == "referenced" || s == "unknown-legacy")
-                    || rec.nexus_attempted;
-                let pending_render_nexus =
-                    if rec.pending_run.is_some() && !k8s_nexus && !non_k8s_nexus {
-                        let deployed = ex
-                            .ctx
-                            .state
-                            .deployed_dir(ex.ctx.stack(), ex.ctx.env())
-                            .join(&rec_target);
-                        let compose_env = deployed.join("bastion.env");
-                        let vm_vars = deployed.join("group_vars/all/bastion.yml");
-                        let ext_vm_vars = deployed.join("playbooks/group_vars/all/bastion.yml");
-                        std::fs::read_to_string(&compose_env)
-                            .ok()
-                            .is_some_and(|s| s.contains("FERRUM_NEXUS_IMAGE="))
-                            || std::fs::read_to_string(&vm_vars)
-                                .ok()
-                                .is_some_and(|s| s.contains("ferrum_nexus_image:"))
-                            || std::fs::read_to_string(&ext_vm_vars)
-                                .ok()
-                                .is_some_and(|s| s.contains("ferrum_nexus_image:"))
-                    } else {
-                        false
                     };
-                if k8s_nexus || non_k8s_nexus || pending_render_nexus {
+                    non_k8s_shared_or_unknown || unresolved_nexus
+                };
+                let pending_render_nexus = if rec.pending_run.is_some()
+                    && !has_active_nexus
+                    && rec.nexus_attempted.is_none()
+                {
+                    let deployed = ex
+                        .ctx
+                        .state
+                        .deployed_dir(ex.ctx.stack(), ex.ctx.env())
+                        .join(&rec_target);
+                    let compose_env = deployed.join("bastion.env");
+                    let vm_vars = deployed.join("group_vars/all/bastion.yml");
+                    let ext_vm_vars = deployed.join("playbooks/group_vars/all/bastion.yml");
+                    std::fs::read_to_string(&compose_env)
+                        .ok()
+                        .is_some_and(|s| s.contains("FERRUM_NEXUS_IMAGE="))
+                        || std::fs::read_to_string(&vm_vars)
+                            .ok()
+                            .is_some_and(|s| s.contains("ferrum_nexus_image:"))
+                        || std::fs::read_to_string(&ext_vm_vars)
+                            .ok()
+                            .is_some_and(|s| s.contains("ferrum_nexus_image:"))
+                } else {
+                    false
+                };
+                if has_active_nexus || pending_render_nexus {
                     active_nexus.insert(rec_target);
                 }
             }
@@ -2224,11 +2403,43 @@ fn record_deployments(
         record.nexus_storages = nexus_storages;
         record.compose_postgres_created = compose_postgres_created;
         record.compose_daemon_id = compose_daemon_id;
+        // `record_attempts` already resolved any legacy unresolved attempt (and cleared prior
+        // writer state if `--retire-vm-host` retired every recorded VM Nexus host) before setting
+        // this run's `pending_run`, so read the persisted flags directly here.
+        let retired_all_vm_nexus = previous.as_ref().is_some_and(|r| {
+            !r.vm_nexus_hosts.is_empty()
+                && r.vm_nexus_hosts.iter().all(|h| retire_vm_host.contains(h))
+        });
+        let prior_unresolved =
+            !retired_all_vm_nexus && previous.as_ref().is_some_and(|r| r.nexus_unresolved);
+        let deployed_nexus = mode != Mode::Provision
+            && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
+        let prior_live_nexus = !retired_all_vm_nexus
+            && previous
+                .as_ref()
+                .is_some_and(|r| r.nexus_attempted == Some(true));
         record.nexus_attempted = if mode == Mode::Provision {
-            previous.as_ref().is_some_and(|r| r.nexus_attempted)
+            if retired_all_vm_nexus {
+                Some(false)
+            } else {
+                previous.as_ref().and_then(|r| r.nexus_attempted)
+            }
         } else {
-            target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts)
+            Some(deployed_nexus || prior_live_nexus)
         };
+        record.nexus_unresolved = if deployed_nexus {
+            false
+        } else {
+            prior_unresolved
+        };
+        record.vm_nexus_hosts = merged_vm_nexus_hosts(
+            &p.eff,
+            t,
+            previous.as_ref(),
+            &ex.allowed_vm_nexus_hosts,
+            retire_vm_host,
+            mode,
+        );
         record.vm_hosts_retired = if mode == Mode::Provision {
             previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
         } else {
@@ -4288,7 +4499,9 @@ fn record_kept_data(
     record.data_kept_by = Some(run.run_id.clone());
     // What a failed attempt created went with this destroy, apart from the data it keeps.
     record.pending_run = None;
-    record.nexus_attempted = false;
+    record.nexus_attempted = Some(false);
+    record.nexus_unresolved = false;
+    record.vm_nexus_hosts.clear();
     record.save(&p.state)
 }
 

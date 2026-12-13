@@ -514,12 +514,24 @@ pub struct DeploymentRecord {
     /// even if `DOCKER_HOST` or the active Docker context changes (BST-5307).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose_daemon_id: Option<String>,
-    /// True when an application deploy/apply attempt on this target included Nexus (set before
-    /// the first step and cleared on clean keep-data destroy or a succeeding deploy without
-    /// Nexus), so BST-3076's single-writer guard still counts a failed pending Compose/VM/K8s
-    /// rollout that may have started Nexus before failing health verification.
+    /// Explicit per-target record of whether this target attempted/deployed Nexus (`Some(true)`),
+    /// is known NOT to have attempted Nexus (`Some(false)`, preventing environment-wide renders
+    /// from triggering false BST-3076 blocks on Edge-only VMs), or came from a legacy record
+    /// predating this field (`None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nexus_attempted: Option<bool>,
+    /// True when an unfinished/failed application deploy/apply attempt included Nexus and has not
+    /// yet been resolved by a succeeding application deploy/apply or clean teardown (`destroy`).
+    /// Preserved across infrastructure-only `provision` runs so a no-change provision can never
+    /// hide an active writer left behind by an earlier failed application rollout (BST-3076).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub nexus_attempted: bool,
+    pub nexus_unresolved: bool,
+    /// VM hostname(s) that have deployed or attempted `ferrum_nexus` on this target (persisted
+    /// before rollout and retained across failed attempts and `provision` runs until cleanly
+    /// destroyed or explicitly retired via `--retire-vm-host`), preventing a single VM target
+    /// from moving `ferrum_nexus` to another host while the prior writer is still running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vm_nexus_hosts: Vec<String>,
 }
 
 /// What the deployments of a Kubernetes target installed since the record began. A deployment
@@ -819,7 +831,9 @@ impl DeploymentRecord {
             infra_only: false,
             app_never_deployed: false,
             compose_daemon_id: None,
-            nexus_attempted: false,
+            nexus_attempted: None,
+            nexus_unresolved: false,
+            vm_nexus_hosts: Vec::new(),
         }
     }
 

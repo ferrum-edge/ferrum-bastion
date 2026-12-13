@@ -29758,3 +29758,624 @@ spec:
         r_dyn.lines()
     );
 }
+
+#[test]
+fn astra_r1_nexus_single_writer_and_edge_only_vm_guards() {
+    let f = Fixture::new("local-compose");
+    let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    std::fs::write(
+        f.dir.join("resources.yaml"),
+        "version: \"1\"\nproxies: []\n",
+    )
+    .unwrap();
+    let db_url_file = f.dir.join("nexus-db-url.txt");
+    std::fs::write(
+        &db_url_file,
+        "postgres://user:pass@pg.example.com:5432/nexus\n",
+    )
+    .unwrap();
+    let nexus_key_file = f.dir.join("nexus-secret-key.txt");
+    let nexus_key_val = "a".repeat(40);
+    std::fs::write(&nexus_key_file, format!("{nexus_key_val}\n")).unwrap();
+    let gen_nexus_fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(nexus_key_val.as_bytes())
+    );
+
+    // F1: Moving `ferrum_nexus` from vm1 to vm2 within one external VM target must be refused
+    // with BST-3076 when vm1 was previously recorded in `vmNexusHosts` (even if both vm1 and vm2
+    // remain in `ferrum_edge` with matching machine IDs).
+    let ext_inv = f.dir.join("ext-f1-inv.ini");
+    std::fs::write(&ext_inv, "[ferrum_edge]\nvm1\nvm2\n[ferrum_nexus]\nvm2\n").unwrap();
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxastra
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{file: {}}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: vm-ext
+          type: vm
+          vm:
+            inventoryFile: {}
+"#,
+            db_url_file.display(),
+            ext_inv.display()
+        ),
+    )
+    .unwrap();
+    let (le, _, lerr) = f.run(&FakeRunner::new(), &["lock"]);
+    assert_eq!(le, 0, "lock failed: {lerr}");
+    let dep_dir = f.state().join("deployments/nxastra/staging");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+    std::fs::write(
+        dep_dir.join("vm-ext.json"),
+        format!(
+            r#"{{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxastra",
+  "environment": "staging",
+  "target": "vm-ext",
+  "runId": "run-prev",
+  "command": "deploy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-12T00:00:00Z",
+  "identity": {{"inventoryFile": "{}"}},
+  "vmHosts": ["vm1", "vm2"],
+  "vmHostIds": {{"vm1": "id-vm1", "vm2": "id-vm2"}},
+  "vmNexusHosts": ["vm1"],
+  "nexusStorages": ["referenced"],
+  "nexusAttempted": true
+}}"#,
+            ext_inv.display()
+        ),
+    )
+    .unwrap();
+    let r_f1 = FakeRunner::new();
+    r_f1.ok(
+        &["ansible-inventory", "--list"],
+        r#"{"ferrum_edge":{"hosts":["vm1","vm2"]},"ferrum_nexus":{"hosts":["vm2"]}}"#,
+    );
+    let (cf1, of1, ef1) = f.run(&r_f1, &["deploy", "--env", "staging", "-o", "json"]);
+    assert_ne!(cf1, 0, "moving ferrum_nexus from vm1 to vm2 must fail");
+    assert!(
+        of1.contains("BST-3076") || ef1.contains("BST-3076"),
+        "expected BST-3076 on VM Nexus writer host move: out={of1} err={ef1}"
+    );
+    assert!(
+        !r_f1.lines().iter().any(|c| c.contains("site.yml")),
+        "must not invoke site.yml when moving Nexus writer host: {:?}",
+        r_f1.lines()
+    );
+    let _ = std::fs::remove_file(dep_dir.join("vm-ext.json"));
+
+    // F2, F6, F7: Configure a stack with an Edge-only external VM target and a sole K8s Nexus
+    // target on referenced PostgreSQL.
+    let edge_inv = f.dir.join("ext-edge-only-inv.ini");
+    std::fs::write(&edge_inv, "[ferrum_edge]\nedge-1\n").unwrap();
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxastra
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{file: {}}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{file: {}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: vm-edge
+          type: vm
+          vm:
+            inventoryFile: {}
+        - name: k8s-b
+          type: kubernetes
+          kubernetes:
+            context: ctx-b
+            namespace: ferrum-b
+"#,
+            db_url_file.display(),
+            nexus_key_file.display(),
+            edge_inv.display()
+        ),
+    )
+    .unwrap();
+    let (le2, _, lerr2) = f.run(&FakeRunner::new(), &["lock"]);
+    assert_eq!(le2, 0, "lock failed: {lerr2}");
+
+    // F2: Sibling `vm-a` had a failed first Nexus deploy followed by a successful `provision`
+    // (clearing `pendingRun` while keeping `appNeverDeployed: true` and `nexusUnresolved: true`).
+    // Deploying `k8s-b` alone must STILL fail with BST-3076.
+    std::fs::write(
+        dep_dir.join("vm-a.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxastra",
+  "environment": "staging",
+  "target": "vm-a",
+  "runId": "run-prov-after-fail",
+  "command": "provision",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-12T00:00:00Z",
+  "identity": {"inventoryFile": "a.ini"},
+  "appNeverDeployed": true,
+  "nexusAttempted": true,
+  "nexusUnresolved": true,
+  "vmNexusHosts": ["vm-a-1"]
+}"#,
+    )
+    .unwrap();
+    let r_f2 = FakeRunner::new();
+    r_f2.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    let (cf2, of2, ef2) = f.run(
+        &r_f2,
+        &[
+            "deploy", "--env", "staging", "--target", "k8s-b", "-o", "json",
+        ],
+    );
+    assert_ne!(
+        cf2, 0,
+        "unresolved Nexus attempt preserved across provision must still block sibling deploy"
+    );
+    assert!(
+        of2.contains("BST-3076") || ef2.contains("BST-3076"),
+        "expected BST-3076 for unresolved post-provision Nexus writer: out={of2} err={ef2}"
+    );
+    let _ = std::fs::remove_file(dep_dir.join("vm-a.json"));
+
+    // F7: Completed SQLite-only Kubernetes target `k8s-a` with `nexusAttempted: true` and
+    // `nexusUnresolved: false` must NOT trigger BST-3076 when deploying `k8s-b` against
+    // referenced PostgreSQL.
+    std::fs::write(
+        dep_dir.join("k8s-a.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxastra",
+  "environment": "staging",
+  "target": "k8s-a",
+  "runId": "run-sqlite-ok",
+  "command": "deploy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-12T00:00:00Z",
+  "identity": {"context": "ctx-a", "namespace": "ferrum-a"},
+  "nexusAttempted": true,
+  "kubernetes": {
+    "helmReleases": [{"name": "ferrum-nexus", "namespace": "ferrum-a", "product": "nexus"}],
+    "nexusStorages": ["sqlite"]
+  }
+}"#,
+    )
+    .unwrap();
+    let r_f7 = FakeRunner::new();
+    r_f7.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    r_f7.fail(&["helm", "upgrade"], 1, "stopped-after-bst3076-passed");
+    let (_, of7, ef7) = f.run(
+        &r_f7,
+        &[
+            "deploy", "--env", "staging", "--target", "k8s-b", "-o", "json",
+        ],
+    );
+    assert!(
+        !of7.contains("BST-3076") && !ef7.contains("BST-3076"),
+        "completed SQLite K8s target must not trigger BST-3076: out={of7} err={ef7}"
+    );
+    let _ = std::fs::remove_file(dep_dir.join("k8s-a.json"));
+
+    // F6: Deploy Edge-only VM `vm-edge` and let `identify.yml` fail -> record persists explicit
+    // `nexusAttempted: false` and `nexusUnresolved: false`, so deploying `k8s-b` is NOT blocked
+    // by BST-3076 despite `ferrum_nexus_image:` in rendered `group_vars/all/bastion.yml`.
+    let r_f6_vm_fail = FakeRunner::new();
+    r_f6_vm_fail.ok(
+        &["ansible-inventory", "--list"],
+        r#"{"ferrum_edge":{"hosts":["edge-1"]}}"#,
+    );
+    r_f6_vm_fail.fail(&["ansible-playbook"], 2, "ssh unreachable during identify");
+    let (cf6_fail, _, _) = f.run(
+        &r_f6_vm_fail,
+        &[
+            "deploy", "--env", "staging", "--target", "vm-edge", "-o", "json",
+        ],
+    );
+    assert_ne!(cf6_fail, 0, "identify failure should fail vm-edge deploy");
+    let rec_fail: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dep_dir.join("vm-edge.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        rec_fail.get("nexusAttempted"),
+        Some(&serde_json::Value::Bool(false)),
+        "failed Edge-only VM must persist explicit nexusAttempted=false: {rec_fail}"
+    );
+    let r_f6_k8s1 = FakeRunner::new();
+    r_f6_k8s1.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    r_f6_k8s1.fail(&["helm", "upgrade"], 1, "stopped-after-bst3076-passed");
+    let (_, of6a, ef6a) = f.run(
+        &r_f6_k8s1,
+        &[
+            "deploy", "--env", "staging", "--target", "k8s-b", "-o", "json",
+        ],
+    );
+    assert!(
+        !of6a.contains("BST-3076") && !ef6a.contains("BST-3076"),
+        "failed Edge-only VM must not block sole K8s Nexus writer with BST-3076: out={of6a} err={ef6a}"
+    );
+
+    // F6 part 2: Succeeding Edge-only VM deploy must NOT record nexusKeyFingerprint or
+    // nexusStorages, so `k8s-b` remains unblocked afterward too.
+    let r_f6_vm_ok = FakeRunner::new();
+    r_f6_vm_ok.ok(
+        &["ansible-inventory", "--list"],
+        r#"{"ferrum_edge":{"hosts":["edge-1"]}}"#,
+    );
+    r_f6_vm_ok.ok(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        "ok: [edge-1] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=edge-1 host_id=id-edge-1\"}\nPLAY RECAP\nedge-1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    r_f6_vm_ok.ok(
+        &["ansible-playbook", "playbooks/site.yml"],
+        "ok: [edge-1] => {\"msg\": \"BASTION_PRODUCT_COMPLETE playbook=site host=edge-1 group=ferrum_edge\"}\nok: [edge-1] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=site host=edge-1 host_id=id-edge-1\"}\nPLAY RECAP\nedge-1 : ok=5 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    r_f6_vm_ok.ok(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        "ok: [edge-1] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=verify host=edge-1 host_id=id-edge-1\"}\nPLAY RECAP\nedge-1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    let (cf6_ok, of6_ok, ef6_ok) = f.run(
+        &r_f6_vm_ok,
+        &[
+            "deploy", "--env", "staging", "--target", "vm-edge", "-o", "json",
+        ],
+    );
+    assert_eq!(
+        cf6_ok, 0,
+        "Edge-only VM deploy should succeed: out={of6_ok} err={ef6_ok}"
+    );
+    let rec_ok: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dep_dir.join("vm-edge.json")).unwrap())
+            .unwrap();
+    assert!(
+        rec_ok.get("nexusKeyFingerprint").is_none(),
+        "Edge-only VM must not record nexusKeyFingerprint: {rec_ok}"
+    );
+    assert!(
+        rec_ok.get("nexusStorages").is_none(),
+        "Edge-only VM must not record nexusStorages: {rec_ok}"
+    );
+    let r_f6_k8s2 = FakeRunner::new();
+    r_f6_k8s2.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    r_f6_k8s2.fail(&["helm", "upgrade"], 1, "stopped-after-bst3076-passed");
+    let (_, of6b, ef6b) = f.run(
+        &r_f6_k8s2,
+        &[
+            "deploy", "--env", "staging", "--target", "k8s-b", "-o", "json",
+        ],
+    );
+    assert!(
+        !of6b.contains("BST-3076") && !ef6b.contains("BST-3076"),
+        "succeeded Edge-only VM must not block sole K8s Nexus writer with BST-3076: out={of6b} err={ef6b}"
+    );
+
+    // R2 F2: Pre-upgrade record with `appNeverDeployed: true` + `nexusAttempted: true` and NO
+    // `nexusUnresolved` or `pendingRun` (after an earlier provision) must STILL block `k8s-b`.
+    std::fs::write(
+        dep_dir.join("vm-legacy-prov.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxastra",
+  "environment": "staging",
+  "target": "vm-legacy-prov",
+  "runId": "run-prov-old",
+  "command": "provision",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-12T00:00:00Z",
+  "identity": {"inventoryFile": "old.ini"},
+  "appNeverDeployed": true,
+  "nexusAttempted": true
+}"#,
+    )
+    .unwrap();
+    let r_r2f2 = FakeRunner::new();
+    r_r2f2.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    let (cr2f2, or2f2, er2f2) = f.run(
+        &r_r2f2,
+        &[
+            "deploy", "--env", "staging", "--target", "k8s-b", "-o", "json",
+        ],
+    );
+    assert_ne!(
+        cr2f2, 0,
+        "pre-upgrade post-provision failed Nexus attempt must still block sibling"
+    );
+    assert!(
+        or2f2.contains("BST-3076") || er2f2.contains("BST-3076"),
+        "expected BST-3076 for pre-upgrade post-provision record: out={or2f2} err={er2f2}"
+    );
+    let _ = std::fs::remove_file(dep_dir.join("vm-legacy-prov.json"));
+
+    // R2 F6: Clean keep-data destroy of a VM target that ran referenced PG Nexus followed by a
+    // successful Edge-only redeploy retains historical `nexusStorages: ["referenced"]` for key
+    // recovery while keeping `nexusAttempted: false` and empty `vmNexusHosts` — must NOT block
+    // `k8s-b` with BST-3076.
+    std::fs::write(
+        dep_dir.join("vm-edge.json"),
+        format!(
+            r#"{{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxastra",
+  "environment": "staging",
+  "target": "vm-edge",
+  "runId": "run-destroy-keep",
+  "command": "destroy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-12T00:00:00Z",
+  "identity": {{"inventoryFile": "{}"}},
+  "dataKeptBy": "run-destroy-keep",
+  "nexusKeyFingerprint": "{}",
+  "nexusStorages": ["referenced"],
+  "nexusAttempted": false
+}}"#,
+            edge_inv.display(),
+            gen_nexus_fp
+        ),
+    )
+    .unwrap();
+    let r_r2f6_vm = FakeRunner::new();
+    r_r2f6_vm.ok(
+        &["ansible-inventory", "--list"],
+        r#"{"ferrum_edge":{"hosts":["edge-1"]}}"#,
+    );
+    r_r2f6_vm.ok(
+        &["ansible-playbook", "playbooks/identify.yml"],
+        "ok: [edge-1] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=identify host=edge-1 host_id=id-edge-1\"}\nPLAY RECAP\nedge-1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    r_r2f6_vm.ok(
+        &["ansible-playbook", "playbooks/site.yml"],
+        "ok: [edge-1] => {\"msg\": \"BASTION_PRODUCT_COMPLETE playbook=site host=edge-1 group=ferrum_edge\"}\nok: [edge-1] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=site host=edge-1 host_id=id-edge-1\"}\nPLAY RECAP\nedge-1 : ok=5 changed=1 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    r_r2f6_vm.ok(
+        &["ansible-playbook", "playbooks/verify.yml"],
+        "ok: [edge-1] => {\"msg\": \"BASTION_PLAYBOOK_COMPLETE playbook=verify host=edge-1 host_id=id-edge-1\"}\nPLAY RECAP\nedge-1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0\n",
+    );
+    let (cr2f6_vm, or2f6_vm, er2f6_vm) = f.run(
+        &r_r2f6_vm,
+        &[
+            "deploy", "--env", "staging", "--target", "vm-edge", "-o", "json",
+        ],
+    );
+    assert_eq!(
+        cr2f6_vm, 0,
+        "Edge-only redeploy after keep-data destroy should succeed: out={or2f6_vm} err={er2f6_vm}"
+    );
+    let r_r2f6_k8s = FakeRunner::new();
+    r_r2f6_k8s.ok(&["kubectl", "get", "namespace", "kube-system"], "uid-ctx-b");
+    r_r2f6_k8s.fail(&["helm", "upgrade"], 1, "stopped-after-bst3076-passed");
+    let (_, or2f6_k8s, er2f6_k8s) = f.run(
+        &r_r2f6_k8s,
+        &[
+            "deploy", "--env", "staging", "--target", "k8s-b", "-o", "json",
+        ],
+    );
+    assert!(
+        !or2f6_k8s.contains("BST-3076") && !er2f6_k8s.contains("BST-3076"),
+        "destroyed then Edge-only redeployed VM must not revive BST-3076 block: out={or2f6_k8s} err={er2f6_k8s}"
+    );
+
+    // R2 F7: Running `provision` on a completed SQLite Kubernetes target (`nexusAttempted: true`,
+    // `nexusUnresolved: false`) must NOT set `nexusUnresolved: true` on finalization.
+    std::fs::write(
+        f.stack(),
+        format!(
+            r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: nxastra
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: custom
+  products:
+    edge:
+      enabled: true
+      mode: file
+      configFile: resources.yaml
+      backendAllowIps: public
+    nexus:
+      enabled: true
+      database: nexus-pg
+      publicUrl: https://portal.example.com
+      image:
+        reference: registry.example.com/ferrum/ferrum-nexus@{digest}
+  databases:
+    nexus-pg:
+      engine: postgres
+      ownership: referenced
+      url: {{file: {}}}
+  secrets:
+    edgeAdminJwt: {{generate: {{}}}}
+    edgeBasicAuthHmac: {{generate: {{}}}}
+    edgeMetricsBearer: {{generate: {{}}}}
+    nexusSecretKey: {{generate: {{}}}}
+    nexusBootstrapToken: {{generate: {{}}}}
+  environments:
+    - name: staging
+      targets:
+        - name: k8s-a
+          type: kubernetes
+          region: us-east-1
+          infrastructure:
+            provider: aws
+            ownership: managed
+            blueprint: aws-rds-postgres
+            tool: tofu
+            backend:
+              type: local
+            variables:
+              vpc_id: vpc-0123456789abcdef0
+          kubernetes:
+            context: ctx-a
+            namespace: ferrum-a
+"#,
+            db_url_file.display()
+        ),
+    )
+    .unwrap();
+    let (le3, _, lerr3) = f.run(&FakeRunner::new(), &["lock"]);
+    assert_eq!(le3, 0, "lock failed: {lerr3}");
+    std::fs::write(
+        dep_dir.join("k8s-a.json"),
+        r#"{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "kind": "DeploymentRecord",
+  "stack": "nxastra",
+  "environment": "staging",
+  "target": "k8s-a",
+  "runId": "run-sqlite-ok",
+  "command": "deploy",
+  "lockDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "recordedAt": "2026-12-12T00:00:00Z",
+  "identity": {"context": "ctx-a", "namespace": "ferrum-a", "infrastructure": {"provider": "aws", "blueprint": "aws-rds-postgres"}},
+  "nexusAttempted": true,
+  "kubernetes": {
+    "helmReleases": [{"name": "ferrum-nexus", "namespace": "ferrum-a", "product": "nexus"}],
+    "nexusStorages": ["sqlite"]
+  }
+}"#,
+    )
+    .unwrap();
+    let r_prov = FakeRunner::new();
+    r_prov.ok(&["tofu", "init"], "");
+    r_prov.ok(&["tofu", "plan"], "No changes.");
+    r_prov.ok(&["tofu", "show", "-json"], r#"{"resource_changes":[]}"#);
+    r_prov.ok(&["tofu", "apply"], "Apply complete!");
+    let (cprov, oprov, eprov) = f.run(
+        &r_prov,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--target",
+            "k8s-a",
+            "--yes",
+            "-o",
+            "json",
+        ],
+    );
+    assert_eq!(
+        cprov, 0,
+        "no-change provision on k8s-a should succeed: out={oprov} err={eprov}"
+    );
+    let rec_prov: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dep_dir.join("k8s-a.json")).unwrap())
+            .unwrap();
+    assert!(
+        rec_prov.get("nexusUnresolved").is_none(),
+        "provision on completed SQLite target must not set nexusUnresolved: {rec_prov}"
+    );
+
+    // R3 F2: A failed `provision` on a completed SQLite target followed by a successful `provision`
+    // retry must NOT mark `nexusUnresolved: true`.
+    let r_prov_fail = FakeRunner::new();
+    r_prov_fail.fail(&["tofu", "init"], 1, "transient provider timeout");
+    let (cpfail, _, _) = f.run(
+        &r_prov_fail,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--target",
+            "k8s-a",
+            "--yes",
+            "-o",
+            "json",
+        ],
+    );
+    assert_ne!(cpfail, 0, "tofu init failure should fail provision");
+    let r_prov_retry = FakeRunner::new();
+    r_prov_retry.ok(&["tofu", "init"], "");
+    r_prov_retry.ok(&["tofu", "plan"], "No changes.");
+    r_prov_retry.ok(&["tofu", "show", "-json"], r#"{"resource_changes":[]}"#);
+    r_prov_retry.ok(&["tofu", "apply"], "Apply complete!");
+    let (cpretry, opretry, epretry) = f.run(
+        &r_prov_retry,
+        &[
+            "provision",
+            "--env",
+            "staging",
+            "--target",
+            "k8s-a",
+            "--yes",
+            "-o",
+            "json",
+        ],
+    );
+    assert_eq!(
+        cpretry, 0,
+        "provision retry should succeed: out={opretry} err={epretry}"
+    );
+    let rec_prov_retry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dep_dir.join("k8s-a.json")).unwrap())
+            .unwrap();
+    assert!(
+        rec_prov_retry.get("nexusUnresolved").is_none(),
+        "retry after failed provision on completed SQLite target must not set nexusUnresolved: {rec_prov_retry}"
+    );
+}
