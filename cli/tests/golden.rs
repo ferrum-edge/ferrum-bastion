@@ -289,6 +289,33 @@ fn standalone_edge_without_admin_tls_disables_the_service_monitor() {
     assert!(doc.to_string().contains("BST-4106"), "{doc:#}");
 }
 
+/// The same without a metrics bearer token (the custom profile generates none; Prometheus is
+/// authorized by `allowedCidrs`): the chart would scrape plaintext admin, which a standalone Edge
+/// never exposes for a monitor, so the ServiceMonitor is disabled with BST-4106, not rendered
+/// without the admin Service it needs.
+#[test]
+fn standalone_edge_without_admin_tls_or_bearer_disables_the_service_monitor() {
+    let (doc, v) = gateway_monitoring_values(|s| {
+        s.replace("profile: gateway ", "profile: custom  ")
+            .replace(
+                "    edge:\n      configFile:",
+                "    edge:\n      enabled: true\n      mode: file\n      configFile:",
+            )
+            .replace("      admin:\n        tls: {mode: generated}\n", "")
+            .replace(
+                "{enabled: true, serviceMonitor: true}",
+                "{enabled: true, serviceMonitor: true, allowedCidrs: [10.0.0.0/8]}",
+            )
+    });
+    assert!(v["metrics"].get("bearerToken").is_none(), "{v:#}");
+    assert_eq!(v["metrics"]["allowedCidrs"], "10.0.0.0/8", "{v:#}");
+    assert_eq!(v["metrics"]["serviceMonitor"]["enabled"], false, "{v:#}");
+    assert!(v["admin"].get("service").is_none(), "{v:#}");
+    assert!(v["admin"].get("bindAddress").is_none(), "{v:#}");
+    assert!(v["admin"].get("allowInsecureHttp").is_none(), "{v:#}");
+    assert!(doc.to_string().contains("BST-4106"), "{doc:#}");
+}
+
 /// Every `bastion.env` key a compose target renders is read by the bundle (`${KEY` in a compose
 /// file), except Compose's own `COMPOSE_*` settings: a setting the bundle ignored would be accepted
 /// by validation and silently not applied.
