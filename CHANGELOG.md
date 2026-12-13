@@ -170,6 +170,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- README header: the new Ferrum Bastion logo (`docs/ferrum_bastion.png`; the old `docs/ferrum_bastion.svg` source is
+  removed), a bold tagline, status, edition and native-tool badges, quick links, and a Related projects
+  section, matching the other Ferrum repositories. `docs/website-integration.md` now describes the published
+  ferrumedge.com/bastion page and when to update it.
 - The lock's `catalogSha256` is replaced by `suiteCatalogSha256`, a digest of the selected suite
   file, the pinned entry of each member product, `dependencies.yaml` and `providers.yaml`. Adding
   suites or product versions no longer makes other locks stale. Locks written before this change

@@ -1,15 +1,25 @@
 <p align="center">
-  <img src="docs/ferrum_bastion.png" alt="Ferrum Bastion" width="300" />
+  <img src="docs/ferrum_bastion.png" alt="Ferrum Bastion" width="400" />
 </p>
 
 <h1 align="center">Ferrum Bastion</h1>
 
-<p align="center"><em>Deploy anywhere. Orchestrate everything.</em></p>
+<p align="center"><b>Deploy anywhere. Orchestrate everything.</b></p>
 
 <p align="center">
+  <a href="#status"><img src="https://img.shields.io/badge/status-build%20from%20source-orange" alt="Status: build from source, no published release" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-bastion/actions/workflows/ci.yml"><img src="https://github.com/ferrum-edge/ferrum-bastion/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-bastion/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
-  <img src="https://img.shields.io/badge/rust-1.89%2B-orange" alt="Rust 1.89 or later" />
+  <img src="https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust" alt="Rust 1.89 or later" />
+  <img src="https://img.shields.io/badge/edition-2024-orange" alt="Rust edition 2024" />
+  <img src="https://img.shields.io/badge/deploys%20with-Compose%20%7C%20Helm%20%7C%20Ansible%20%7C%20OpenTofu-blueviolet" alt="Deploys with Docker Compose, Helm, Ansible and OpenTofu/Terraform" />
+</p>
+
+<p align="center">
+  <a href="https://ferrumedge.com/bastion">Website</a> &middot;
+  <a href="#quick-start-docker-compose">Quick start</a> &middot;
+  <a href="docs/STATUS.md">Implementation status</a> &middot;
+  <a href="cli/README.md">CLI reference</a>
 </p>
 
 Ferrum Bastion deploys the Ferrum product suite on infrastructure you already run, with tools you
@@ -270,6 +280,18 @@ Contributing:
 - [Adding a provider or target](docs/guides/adding-a-provider.md)
 - [Adding a Ferrum product](docs/guides/adding-a-product.md)
 - [Changelog](CHANGELOG.md)
+
+## Related projects
+
+Bastion is part of the [Ferrum Family](https://ferrumedge.com/why-ferrum#suite):
+
+- [Ferrum Edge](https://github.com/ferrum-edge/ferrum-edge): the gateway Bastion deploys
+- [Ferrum Foundry](https://github.com/ferrum-edge/ferrum-foundry) and
+  [Ferrum Nexus](https://github.com/ferrum-edge/ferrum-nexus): the admin panel and developer portal Bastion deploys beside it
+- [Ferrum Edge GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops): owns the gateway resources Bastion never writes
+- [Ferrum Migration](https://github.com/ferrum-edge/ferrum-migration): converts existing gateway configuration
+- [Ferrum Homebrew Tap](https://github.com/ferrum-edge/homebrew-tap): installs Ferrum Edge and its CLIs on a single machine
+- [Ferrum Contracts](https://github.com/ferrum-edge/ferrum-contracts): the shared wire contracts pinned in the lockfile
 
 ## Security
 
