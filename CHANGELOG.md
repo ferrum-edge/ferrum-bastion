@@ -247,6 +247,10 @@ All notable changes to this project are documented here. The format follows
   before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
   Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
   container-method Edge stopped at "Add Docker's apt repository".
+- `doctor` checks the Docker Compose version: it runs `version --short` on the detected
+  `docker compose` plugin or `docker-compose` binary and reports a `compose` row against the new
+  `compose` minimum (2.24) in `catalog/dependencies.yaml`, failing (exit 6) when a stack with a
+  Compose target finds an older Compose. It only printed which Compose program it found.
 - Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
   every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
   path was never requested, and it left out refused placeholders, so their required 503 was never

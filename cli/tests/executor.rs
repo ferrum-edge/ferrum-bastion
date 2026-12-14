@@ -4852,6 +4852,7 @@ fn doctor_compares_tool_versions_with_the_catalog_minimums() {
     // An Engine at or above the minimum passes; helm is not required by this stack.
     let fake = FakeRunner::new();
     fake.ok(&["docker", "version", "--format"], "29.5.2\n");
+    fake.ok(&["docker", "compose", "version", "--short"], "2.29.1\n");
     fake.missing("helm");
     let (code, doc) = f.json(&fake, &["doctor"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -4870,6 +4871,100 @@ fn doctor_compares_tool_versions_with_the_catalog_minimums() {
     let (code, doc) = f.json(&fake, &["doctor"]);
     assert_eq!(code, 6, "{doc:#}");
     assert_eq!(row(&doc, "docker")["ok"], false, "{doc:#}");
+}
+
+#[test]
+fn doctor_compares_the_compose_version_with_the_catalog_minimum() {
+    // Issue #47: doctor detected Compose but never compared its version with the 2.24 minimum.
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let compose_row = |doc: &Value| -> Value {
+        doc["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tool"] == "compose")
+            .cloned()
+            .unwrap_or_else(|| panic!("no compose row: {doc:#}"))
+    };
+    let engine = |fake: &FakeRunner| {
+        fake.ok(&["docker", "version", "--format"], "29.5.2\n");
+    };
+    // A Compose plugin older than the minimum fails a stack with a Compose target.
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.ok(&["docker", "compose", "version", "--short"], "2.23.3\n");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    let c = compose_row(&doc);
+    assert_eq!(c["program"], "docker compose", "{doc:#}");
+    assert_eq!(c["version"], "2.23.3", "{doc:#}");
+    assert_eq!(c["minimum"], "2.24", "{doc:#}");
+    assert_eq!(c["required"], true, "{doc:#}");
+    assert_eq!(c["ok"], false, "{doc:#}");
+    let (_, human, _) = f.run(&fake, &["doctor"]);
+    assert!(
+        human
+            .lines()
+            .any(|l| l.starts_with("OLD") && l.contains("compose") && l.contains("2.23.3")),
+        "{human}"
+    );
+    // A current plugin (with or without the `v` prefix) passes.
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.ok(&["docker", "compose", "version", "--short"], "v2.29.1\n");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(compose_row(&doc)["version"], "2.29.1", "{doc:#}");
+    assert_eq!(compose_row(&doc)["ok"], true, "{doc:#}");
+    // Without the plugin, the standalone binary's version is checked the same way.
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.fail(&["docker", "compose"], 1, "unknown command: docker compose");
+    fake.ok(&["docker-compose", "version", "--short"], "1.29.2\n");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    let c = compose_row(&doc);
+    assert_eq!(c["program"], "docker-compose", "{doc:#}");
+    assert_eq!(c["version"], "1.29.2", "{doc:#}");
+    assert_eq!(c["ok"], false, "{doc:#}");
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.fail(&["docker", "compose"], 1, "unknown command: docker compose");
+    fake.ok(&["docker-compose", "version", "--short"], "5.5.1\n");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(compose_row(&doc)["ok"], true, "{doc:#}");
+    // A Compose whose version cannot be read fails closed.
+    for answer in ["", "garbage\n"] {
+        let fake = FakeRunner::new();
+        engine(&fake);
+        fake.ok(&["docker", "compose", "version", "--short"], answer);
+        let (code, doc) = f.json(&fake, &["doctor"]);
+        assert_eq!(code, 6, "{doc:#}");
+        assert_eq!(compose_row(&doc)["version"], Value::Null, "{doc:#}");
+        assert_eq!(compose_row(&doc)["ok"], false, "{doc:#}");
+    }
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.fail(
+        &["docker", "compose", "version", "--short"],
+        1,
+        "unknown flag: --short",
+    );
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    assert_eq!(compose_row(&doc)["ok"], false, "{doc:#}");
+    // No Compose at all: a missing required row.
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.fail(&["docker", "compose"], 1, "unknown command: docker compose");
+    fake.missing("docker-compose");
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    let c = compose_row(&doc);
+    assert_eq!(c["found"], false, "{doc:#}");
+    assert_eq!(c["ok"], false, "{doc:#}");
 }
 
 /// The kubernetes-api-management fixture with controller-written Secrets in staging: the Edge
