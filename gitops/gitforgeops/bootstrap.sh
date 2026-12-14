@@ -517,10 +517,17 @@ step1_create_repository() {
   gh repo create "$slug" "--$visibility" --source . --push
   python3 .github/scripts/template_update.py detect-baseline --write
   git add .gitforgeops/baseline.json
-  if ! git diff --cached --quiet; then
-    git commit --quiet -m "Record upstream template baseline"
-    git push --quiet
-  fi
+  # `git diff --quiet` exits 1 for staged changes; any other non-zero status is an error, not "changed".
+  local staged=0
+  git diff --cached --quiet || staged=$?
+  case "$staged" in
+    0) ;;
+    1)
+      git commit --quiet -m "Record upstream template baseline"
+      git push --quiet
+      ;;
+    *) return "$staged" ;;
+  esac
 }
 run_step "step 1 (repository creation)" step1_create_repository
 

@@ -217,6 +217,7 @@ case "\$1" in
   clone) mkdir -p "\${@: -1}" ;;
   -C) [ "\$3" = rev-parse ] && echo $GFO_SHA ;;
   push) [ "\$FAIL_AT" = push ] && { echo "push rejected" >&2; exit 1; } ;;
+  diff) [ "\$FAIL_AT" = diff ] && { echo "fatal: bad index" >&2; exit 128; } ;;
 esac
 exit 0
 STUB
@@ -268,6 +269,10 @@ check "T8 failed settings plan exits 5" 5 "$rc"
 expect_true "T8 failed settings plan names step 3" has_err t8plan "step 3 (bootstrap_repo_settings.py) failed"
 expect_true "T8 failed settings plan: no --apply, secrets or pull request" \
   bash -c "! grep -E -- '--apply|secret set|pr create' '$work/t8plan.calls'"
+run_x t8diff diff
+check "T8 failing staged-baseline check (git diff exit 128) exits 5" 5 "$rc"
+expect_true "T8 failing staged-baseline check: no baseline commit, settings or pull request" \
+  bash -c "! grep -E 'Record upstream template baseline|bootstrap_repo_settings|pr create' '$work/t8diff.calls'"
 run_x t8push push
 check "T8 failed configuration branch push exits 5" 5 "$rc"
 expect_true "T8 failed configuration branch push: no pull request" bash -c "! grep -F 'gh pr create' '$work/t8push.calls'"
