@@ -231,13 +231,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- VM cp-dp: `products.edge.dataPlane.configMaxStaleSeconds` and `configStaleAction` reach the data
-  planes as `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`, as they
-  already did on Kubernetes; the VM render accepted and silently dropped them. The CLI writes them
-  to `group_vars/ferrum_dp/bastion.yml` as the new `ferrum_edge` role variables
-  `ferrum_edge_dp_config_max_stale_seconds` / `ferrum_edge_dp_config_stale_action`, which the role
-  adds to the environment of dp hosts only (over the same names in `ferrum_edge_env`, which
-  hand-written inventories may still use).
+- Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
+  Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
+  values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
+  admin.service.enabled=true`), so `deploy` failed after creating Certificates and ExternalSecrets.
+  With admin TLS the admin ClusterIP Service is now enabled for the monitor; without admin TLS the
+  ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
+  listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
+  rendered through Helm by `tests/e2e/kubernetes/static.sh`.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
@@ -324,6 +325,13 @@ All notable changes to this project are documented here. The format follows
 - In cp-dp mode a VM target with inline hosts is validated by what its hosts' groups run, so a
   `role: all` target whose hosts are all data planes needs a reachable control plane (BST-3070,
   BST-3072) and rollout waves order it as a data plane.
+- VM cp-dp: `products.edge.dataPlane.configMaxStaleSeconds` and `configStaleAction` reach the data
+  planes as `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`, as they
+  already did on Kubernetes; the VM render accepted and silently dropped them. The CLI writes them
+  to `group_vars/ferrum_dp/bastion.yml` as the new `ferrum_edge` role variables
+  `ferrum_edge_dp_config_max_stale_seconds` / `ferrum_edge_dp_config_stale_action`, which the role
+  adds to the environment of dp hosts only (over the same names in `ferrum_edge_env`, which
+  hand-written inventories may still use).
 - `kubernetes.createNamespace: false` stops `destroy --delete-data` from deleting a namespace an
   earlier deployment created (reported `skipped`), as documented.
 - Destroy keeps an ExternalSecret or Certificate whose output Secret cannot be read, so a later
@@ -376,6 +384,12 @@ All notable changes to this project are documented here. The format follows
   persists a terminal `succeeded` status on disk before apply.
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
+- `ferrum_edge` container method, file mode: a changed resources document restarts the service
+  instead of sending SIGHUP. The unit bind-mounts the single file and the validated swap renames a
+  new file over it, so the running container kept the previous document and `apply`/`verify`
+  reported success while the old routes were still served. Every run also restarts a running
+  container whose mounted document is not the live file (another inode), which repairs hosts an
+  earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
 
 ### Security
 
