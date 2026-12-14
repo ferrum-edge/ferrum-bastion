@@ -760,6 +760,26 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             ),
             TargetType::Vm => {
                 let vm = t.vm.clone().unwrap_or_default();
+                // The VM renderer refuses these (render::vm::render); refusing them here too makes
+                // `validate` fail at the same step as the other target compatibility errors.
+                for (key, product) in secretplan::used_databases(eff) {
+                    if eff
+                        .databases
+                        .get(&key)
+                        .is_some_and(|d| d.ownership == Ownership::Managed)
+                    {
+                        push(
+                            Diagnostic::error(
+                                "BST-3069",
+                                Category::Compatibility,
+                                format!("{product} uses managed database '{key}', but VM targets have no Bastion-managed database"),
+                            )
+                            .target(&t.name)
+                            .path(format!("/spec/databases/{key}/ownership"))
+                            .hint("reference an existing database (ownership: referenced with a url secretRef) or provision one with an infrastructure blueprint"),
+                        );
+                    }
+                }
                 if crate::render::vm::blueprint_installed(t) {
                     push(
                         Diagnostic::warning("BST-3073", "this vm target has no hosts: its infrastructure blueprint creates the instances and installs Edge itself; Bastion provisions it and does not run Ansible or deliver spec.secrets to the instances")

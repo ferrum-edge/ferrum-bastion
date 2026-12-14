@@ -30857,3 +30857,32 @@ fn site_playbook_timeout_covers_every_host_of_the_rolling_deploy() {
     // dc1 has two hosts, dc2 one.
     assert_eq!(site, vec![(false, 30), (true, 60)]);
 }
+
+#[test]
+fn destroy_is_not_blocked_by_a_managed_database_on_a_vm_target() {
+    // Issue #46: `validate` now refuses a managed database on a VM target (BST-3069), which
+    // `provision` (infrastructure only) never rendered against. Destroy must still reach its
+    // ownership checks for such a stack instead of failing validation.
+    let f = Fixture::new("vm-gateway");
+    edit_stack(
+        &f,
+        "      configFile: gateway/resources.yaml\n",
+        "      mode: database\n      database: edge\n",
+    );
+    edit_stack(
+        &f,
+        "  secrets:\n",
+        "  databases:\n    edge: {engine: postgres, ownership: managed}\n  secrets:\n    postgresPassword: {generate: {}}\n",
+    );
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["validate"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3069"), "{doc:#}");
+    let (_, doc) = f.json(
+        &fake,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    let text = doc.to_string();
+    assert!(!text.contains("BST-3069"), "{doc:#}");
+    assert!(!text.contains("is not valid for environment"), "{doc:#}");
+}

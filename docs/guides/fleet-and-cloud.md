@@ -162,8 +162,8 @@ Limits worth knowing before you plan a fleet:
   plane yet. Data planes a blueprint installs get no Bastion-rendered settings: put
   `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true` in the blueprint's `edge_env` with the CP URLs. `destroy`
   still accepts a stack BST-3088 refuses, so an earlier deployment of it can be removed.
-- VM targets have no Bastion-managed database (BST-3069). Database mode needs a referenced
-  database with a `url` secret reference.
+- VM targets have no Bastion-managed database (BST-3069, from `validate`). Database mode needs a
+  referenced database with a `url` secret reference.
 - Only the binary install method in file mode on Ubuntu 24.04 is converge-tested; the container
   method, Foundry, Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are
   lint- and syntax-checked only (`ansible/README.md`).

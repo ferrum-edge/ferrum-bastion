@@ -311,6 +311,102 @@ fn init_writes_starter_and_refuses_overwrite() {
 }
 
 #[test]
+fn init_starters_validate_or_say_they_are_not_ready() {
+    // Issue #46: for every profile/target pair init accepts, the starter either passes validate
+    // (init exits 0 and says `next: ferrum-bastion validate ...`) or init says it is not ready,
+    // lists the errors and exits as validate does. A managed database on a VM target is refused
+    // by validate (BST-3069), not first by render.
+    let profiles = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../profiles");
+    let mut pairs = Vec::new();
+    for entry in std::fs::read_dir(&profiles).unwrap() {
+        let file = entry.unwrap().path().join("profile.yaml");
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let doc: Value = serde_norway::from_str(&text).unwrap();
+        if doc["metadata"]["status"] == "planned" {
+            continue;
+        }
+        let id = doc["metadata"]["id"].as_str().unwrap().to_string();
+        for t in doc["spec"]["supportedTargets"].as_array().unwrap() {
+            pairs.push((id.clone(), t.as_str().unwrap().to_string()));
+        }
+    }
+    assert!(pairs.len() > 10, "{pairs:?}");
+    let mut not_ready = Vec::new();
+    for (profile, target) in &pairs {
+        let tmp = tempfile::tempdir().unwrap();
+        let stack = tmp.path().join("ferrum-stack.yaml");
+        let init = |format: &str| {
+            bin()
+                .arg("--stack")
+                .arg(&stack)
+                .args([
+                    "init",
+                    "--profile",
+                    profile,
+                    "--target",
+                    target,
+                    "-o",
+                    format,
+                ])
+                .output()
+                .unwrap()
+        };
+        let out = init("json");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["kind"], "InitResult", "{profile}/{target}: {doc:#}");
+        let validate = bin()
+            .arg("--stack")
+            .arg(&stack)
+            .args(["validate", "-o", "json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&validate.stdout).unwrap();
+        let ready = doc["ready"].as_bool().unwrap();
+        assert_eq!(
+            ready,
+            report["valid"] == true,
+            "{profile}/{target}: {doc:#}\n{report:#}"
+        );
+        assert_eq!(
+            out.status.code(),
+            validate.status.code(),
+            "{profile}/{target}: init and validate disagree\n{doc:#}\n{report:#}"
+        );
+        // The human output only points at validate when it would pass.
+        std::fs::remove_file(&stack).unwrap();
+        let human = String::from_utf8(init("human").stdout).unwrap();
+        assert_eq!(
+            human.contains("next: ferrum-bastion validate"),
+            ready,
+            "{profile}/{target}: {human}"
+        );
+        assert_eq!(
+            human.contains("not ready:"),
+            !ready,
+            "{profile}/{target}: {human}"
+        );
+        if !ready {
+            not_ready.push(format!("{profile}/{target}"));
+        }
+        if profile == "ai-gateway" && target == "vm" {
+            assert!(!ready, "{doc:#}");
+            assert!(doc.to_string().contains("BST-3069"), "{doc:#}");
+        }
+    }
+    // Pairs the issue showed working keep working.
+    for ok in [
+        "local/compose",
+        "gateway/compose",
+        "gateway/kubernetes",
+        "gateway/vm",
+    ] {
+        assert!(!not_ready.iter().any(|p| p == ok), "{ok}: {not_ready:?}");
+    }
+}
+
+#[test]
 fn catalog_inventory_history_documents() {
     let f = Fixture::new("distributed-fleet");
     let (code, doc) = json(&f, &["catalog"]);

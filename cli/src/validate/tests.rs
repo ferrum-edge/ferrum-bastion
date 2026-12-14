@@ -248,8 +248,13 @@ fn sqlite_rules() {
     let vm_env = json!([{"name": "dev", "targets": [
         {"name": "h", "type": "vm", "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]}}
     ]}]);
+    // VM targets have no Bastion-managed database (BST-3069, the VM renderer's refusal): a single
+    // SQLite Edge there is referenced.
     let mut single = sqlite(1, "database");
     single["spec"]["environments"] = vm_env.clone();
+    assert_eq!(errors(single.clone()), ["BST-3069"]);
+    single["spec"]["databases"]["edge"] =
+        json!({"engine": "sqlite", "ownership": "referenced", "url": {"env": "EDGE_DB_URL"}});
     ok(single);
     // compose runs Edge database mode on PostgreSQL only
     assert!(has(&errors(sqlite(1, "database")), "BST-3067"));
