@@ -314,6 +314,12 @@ through the CLI on Compose is not part of the recorded CLI end-to-end runs. The 
 itself ran Edge, PostgreSQL, Foundry and Nexus together in `tests/e2e/compose` (scenario 3),
 driven without the CLI.
 
+Nexus builds the links in its e-mails and other absolute URLs from its public origin
+(`NEXUS_PUBLIC_URL`). On Compose it defaults to `http://127.0.0.1:<port>`, where `<port>` is
+`compose.ports.nexus` (default 8787), so moving Nexus to another host port moves the origin with
+it. Behind a reverse proxy or on another host name, set `products.nexus.publicUrl` (or
+`products.nexus.hostname`, which gives `https://<hostname>`).
+
 ## 11. Tear down
 
 ```bash

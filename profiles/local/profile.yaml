@@ -24,7 +24,7 @@ spec:
     products:
       edge: {enabled: true, mode: file, replicas: 1, size: small, logLevel: info, configFile: gateway/resources.yaml}
       foundry: {enabled: false, authMode: static, replicas: 1}
-      nexus: {enabled: false, database: nexus, publicUrl: "http://127.0.0.1:8787", allowPrivateUpstreams: true}
+      nexus: {enabled: false, database: nexus, allowPrivateUpstreams: true}
       anvil: {acceptance: false}
     databases:
       nexus: {engine: sqlite, ownership: managed}
