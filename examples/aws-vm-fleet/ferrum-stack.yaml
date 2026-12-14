@@ -57,7 +57,8 @@ spec:
               # enable_https_listener defaults to true, and the blueprint refuses to plan it without
               # frontend TLS: Edge loads the certificate and key from Secrets Manager (aws:// sources,
               # ferrum-edge docs/configuration.md). Replace the account, the secret names and their
-              # suffixes with yours, or set enable_https_listener: false for an HTTP-only fleet.
+              # suffixes with yours. For an HTTP-only fleet instead, set enable_https_listener: false
+              # and remove both TLS sources and the edge-tls ARN from secret_arns.
               edge_env:
                 FERRUM_FRONTEND_TLS_CERT_SOURCE: aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#cert
                 FERRUM_FRONTEND_TLS_KEY_SOURCE: aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#key
