@@ -82,7 +82,9 @@ deployment. The helper fails closed (Edge does not start) if a secret is missing
 
 Upgrading means rendering with the new `ferrum_edge_version` and checksums and redeploying.
 Azure applies custom data only at provisioning, so **replace** the VM (delete it and redeploy) or
-use Bastion's Ansible upgrade playbook. Redeploying in place does not re-run cloud-init.
+use Bastion's Ansible upgrade playbook, which moves the VM to the Ansible role: carry the custom
+data inputs forward first (`ansible/README.md`, "Hosts installed by cloud-init"). Redeploying in
+place does not re-run cloud-init.
 
 ## Scanner results
 

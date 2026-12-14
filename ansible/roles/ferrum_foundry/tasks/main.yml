@@ -59,10 +59,19 @@
     ferrum_host_check_runtime_bin: "{{ ferrum_foundry_runtime_bin }}"
     ferrum_host_check_container_name: "{{ ferrum_foundry_container_name }}"
 
+# The group is shared with Edge: an existing one keeps its GID (see ferrum_edge, issue #31).
+- name: Read the existing ferrum group
+  ansible.builtin.command:
+    argv: [getent, group, "{{ ferrum_foundry_group }}"]
+  register: ferrum_foundry_group_entry
+  changed_when: false
+  failed_when: ferrum_foundry_group_entry.rc not in [0, 2]
+  check_mode: false
+
 - name: Create the ferrum group
   ansible.builtin.group:
     name: "{{ ferrum_foundry_group }}"
-    gid: "{{ ferrum_foundry_gid }}"
+    gid: "{{ omit if ferrum_foundry_group_entry.rc == 0 else ferrum_foundry_gid }}"
     system: true
 
 - name: Create the configuration directory
