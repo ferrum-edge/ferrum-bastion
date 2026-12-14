@@ -64,8 +64,10 @@ argument_specs:
         type: str
       ferrum_edge_uid:
         type: int
+        description: UID of a ferrum user the role creates, and the container's user. An existing account keeps its UID.
       ferrum_edge_gid:
         type: int
+        description: GID of a ferrum group the role creates, and the container's group. An existing group keeps its GID.
       ferrum_edge_config_dir:
         type: path
       ferrum_edge_state_dir:

@@ -115,6 +115,27 @@ from the environment only (no `_FILE` or reference support upstream).
 
 A secret that is unset on a later run is removed from the secrets file (the file is declarative).
 
+### Hosts installed by cloud-init
+
+`upgrade.yml` (or `site.yml`) on a host that `terraform/modules/common/edge-cloud-init` installed
+(the AWS, Azure and GCP fleet modules, `cloud-native/azure`) moves the host to this role: the role
+rewrites `/etc/ferrum/ferrum-edge.env`, the secrets file and the unit from the inventory, and in
+file mode serves `/etc/ferrum/resources.yaml` from `ferrum_edge_config_src` instead of the
+module's `/etc/ferrum/config.yaml`. Carry the module's inputs forward before the first run: the
+stack and environment names (`bastion_stack`, `bastion_environment`, recorded in
+`/etc/ferrum/bastion.json`), `mode` and `namespace` (`ferrum_edge_mode`, `ferrum_edge_namespace`),
+`env` and `enable_http3` (`ferrum_edge_env`, `FERRUM_ENABLE_HTTP3`), `secret_env` references
+(`ferrum_edge_secret_refs`) and `resources_yaml` (`ferrum_edge_config_src`). The role also rewrites
+`/etc/ferrum/ferrum-edge.secrets.env` from `BASTION_SECRET_*` only. The role cannot carry forward
+two things, so replace (reimage) such hosts instead of upgrading them in place: provider credentials
+you delivered in that file for the module (for example `VAULT_TOKEN` or `AZURE_CLIENT_SECRET` behind
+`_VAULT`/`_AZURE` references), and the Azure scale set's Key Vault helper
+(`terraform/modules/azure/edge-vmss-fleet` with `edge_secrets`), which hands Edge its secrets as
+`_FILE` settings that the role's required-secret check does not accept. Compare the result with the
+host's current `/etc/ferrum/ferrum-edge.env` and secrets file (names only) before running. The
+`ferrum` account keeps the IDs cloud-init gave it (see Security notes). After that, use one
+installer per host: re-rendered user data no longer applies to it.
+
 ## Operations
 
 - **Resources (file mode).** Change the document behind `ferrum_edge_config_src` and run
@@ -180,7 +201,14 @@ A secret that is unset on a later run is removed from the secrets file (the file
 
 ## Security notes
 
-- Edge runs as `ferrum` (UID/GID 65532, the image's runtime UID) under the hardened canonical unit.
+- Edge runs as `ferrum` under the hardened canonical unit. The role creates that account with
+  UID/GID 65532 (`ferrum_edge_uid`/`ferrum_edge_gid`, the image's runtime UID). An existing `ferrum`
+  account keeps its IDs: another installer may have created it (the `edge-cloud-init` module
+  allocates system IDs when 65532 is taken), and renumbering a running service's account fails
+  half way and leaves files the next start cannot read. Foundry and Nexus likewise keep an existing
+  `ferrum` group's GID. The container method runs Edge as `ferrum_edge_uid:ferrum_edge_gid`, so it
+  refuses an existing account with other IDs before changing anything; set both to that account's
+  IDs, or migrate the account yourself with Edge stopped.
 - Foundry binds `127.0.0.1:8080` and Nexus `127.0.0.1:8787` by default; publish them through an
   identity-aware TLS proxy (Foundry trusted-proxy mode needs one: for example the upstream
   oauth2-proxy + nginx starter). The roles do not install that proxy.
