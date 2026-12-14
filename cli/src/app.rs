@@ -8249,10 +8249,12 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             _ => (None, None),
         };
         let found = program.is_some();
+        // Fail closed: a Compose whose version cannot be read is not known to meet the minimum.
         let ok = found
             && match (&version, &minimum) {
                 (Some(v), Some(m)) => crate::util::version_at_least(v, m),
-                _ => true,
+                (None, Some(_)) => false,
+                (_, None) => true,
             };
         if required && !ok {
             fail = true;

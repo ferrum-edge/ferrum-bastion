@@ -4852,6 +4852,7 @@ fn doctor_compares_tool_versions_with_the_catalog_minimums() {
     // An Engine at or above the minimum passes; helm is not required by this stack.
     let fake = FakeRunner::new();
     fake.ok(&["docker", "version", "--format"], "29.5.2\n");
+    fake.ok(&["docker", "compose", "version", "--short"], "2.29.1\n");
     fake.missing("helm");
     let (code, doc) = f.json(&fake, &["doctor"]);
     assert_eq!(code, 0, "{doc:#}");
@@ -4934,6 +4935,26 @@ fn doctor_compares_the_compose_version_with_the_catalog_minimum() {
     let (code, doc) = f.json(&fake, &["doctor"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(compose_row(&doc)["ok"], true, "{doc:#}");
+    // A Compose whose version cannot be read fails closed.
+    for answer in ["", "garbage\n"] {
+        let fake = FakeRunner::new();
+        engine(&fake);
+        fake.ok(&["docker", "compose", "version", "--short"], answer);
+        let (code, doc) = f.json(&fake, &["doctor"]);
+        assert_eq!(code, 6, "{doc:#}");
+        assert_eq!(compose_row(&doc)["version"], Value::Null, "{doc:#}");
+        assert_eq!(compose_row(&doc)["ok"], false, "{doc:#}");
+    }
+    let fake = FakeRunner::new();
+    engine(&fake);
+    fake.fail(
+        &["docker", "compose", "version", "--short"],
+        1,
+        "unknown flag: --short",
+    );
+    let (code, doc) = f.json(&fake, &["doctor"]);
+    assert_eq!(code, 6, "{doc:#}");
+    assert_eq!(compose_row(&doc)["ok"], false, "{doc:#}");
     // No Compose at all: a missing required row.
     let fake = FakeRunner::new();
     engine(&fake);
