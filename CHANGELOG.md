@@ -559,6 +559,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
+  `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
+  `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),
+  the header was not listed in `injectRequestHeaders`, so oauth2-proxy forwarded a copy the client
+  sent and a signed-in viewer or operator could choose its own Foundry namespace grant. The entry is
+  now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
+  is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
+  affected.
 - VM data planes no longer receive the Edge database URL. The `ferrum_edge` role leaves
   `FERRUM_DB_URL` (value and native reference) out of a `dp` host's settings files and container
   environment, and the CLI resolves `BASTION_SECRET_EDGE_DB_URL` (and renders its native

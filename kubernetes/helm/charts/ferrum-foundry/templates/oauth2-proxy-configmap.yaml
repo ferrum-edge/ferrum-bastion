@@ -80,9 +80,12 @@ data:
           - secretSource:
               fromEnv: FOUNDRY_IDENTITY_ROLE
           {{- end }}
-      {{- if or $o.namespacesClaim $o.namespaces }}
+      # Always listed, so oauth2-proxy strips a client-supplied copy even when no namespace source is
+      # configured. Without a source the entry injects nothing: Foundry then sees no grant (global
+      # for admin, refused for viewer/operator) instead of a namespace list the client chose.
       - name: X-Ferrum-Namespaces
         preserveRequestValue: false
+        {{- if or $o.namespacesClaim $o.namespaces }}
         values:
           {{- if $o.namespacesClaim }}
           - claimSource:
@@ -91,5 +94,7 @@ data:
           - secretSource:
               fromEnv: FOUNDRY_IDENTITY_NAMESPACES
           {{- end }}
-      {{- end }}
+        {{- else }}
+        values: []
+        {{- end }}
 {{- end }}
