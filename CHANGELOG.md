@@ -262,6 +262,11 @@ All notable changes to this project are documented here. The format follows
   `http://127.0.0.1:8787`, which won over the port-derived default, so Nexus on another host port
   built e-mail links to a port nothing listened on (and `products.nexus.hostname` was ignored).
   The `local` profile on Kubernetes keeps `http://127.0.0.1:8787` when the stack sets neither.
+- A stack with Edge in database or CP/DP mode (or Edge disabled) no longer needs the resources
+  document its profile names. The `local` profile supplies `configFile: gateway/resources.yaml`, which
+  only file mode mounts, yet `plan`, `deploy` and the comparison with the last deployment read and
+  hashed it: a database-mode stack copied without `gateway/` failed with BST-9001, and editing the
+  unused file changed the render digest and invalidated an approved plan.
 - Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
   every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
   path was never requested, and it left out refused placeholders, so their required 503 was never

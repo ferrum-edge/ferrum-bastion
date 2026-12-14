@@ -466,6 +466,10 @@ fn plan_is_portable_and_pins_the_render() {
     // The same stack in two checkouts plans identically (pipelines compare an approved plan with
     // a fresh one made elsewhere), with no absolute path of the checkout in it.
     let (a, b) = (Fixture::new("local-compose"), Fixture::new("local-compose"));
+    // File mode: the resources document is mounted, so it is part of the render.
+    for f in [&a, &b] {
+        edit(f, LOCAL_COMPOSE_DATABASE_MODE, "      mode: file\n");
+    }
     json(&a, &["lock"]);
     json(&b, &["lock"]);
     let (code, pa) = json(&a, &["plan", "--env", "dev"]);
@@ -488,6 +492,42 @@ fn plan_is_portable_and_pins_the_render() {
     assert_eq!(code, 0, "{pb:#}");
     assert_eq!(pa["lockDigest"], pb["lockDigest"]);
     assert_ne!(pa["renderDigest"], pb["renderDigest"]);
+}
+
+const LOCAL_COMPOSE_DATABASE_MODE: &str = "      mode: database          # file mode (the profile default) needs no database\n      database: edge\n";
+
+fn edit(f: &Fixture, from: &str, to: &str) {
+    let text = std::fs::read_to_string(f.stack()).unwrap();
+    assert!(text.contains(from), "{from} not in the stack");
+    std::fs::write(f.stack(), text.replacen(from, to, 1)).unwrap();
+}
+
+/// Issue #32: the `local` profile supplies `configFile: gateway/resources.yaml`, which a database
+/// mode stack never mounts. Its plan neither reads nor hashes that file: identical with the file
+/// present, changed or absent.
+#[test]
+fn database_mode_plan_ignores_the_profiles_resources_document() {
+    let f = Fixture::new("local-compose");
+    assert!(
+        std::fs::read_to_string(f.stack())
+            .unwrap()
+            .contains(LOCAL_COMPOSE_DATABASE_MODE)
+    );
+    json(&f, &["lock"]);
+    let (code, before) = json(&f, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{before:#}");
+    let res = f.dir.join("gateway/resources.yaml");
+    let mut body = std::fs::read_to_string(&res).unwrap();
+    body.push_str("# reviewed change\n");
+    std::fs::write(&res, body).unwrap();
+    let (code, changed) = json(&f, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{changed:#}");
+    assert_eq!(before, changed);
+    std::fs::remove_dir_all(f.dir.join("gateway")).unwrap();
+    let (code, absent) = json(&f, &["plan", "--env", "dev"]);
+    assert_eq!(code, 0, "{absent:#}");
+    assert_eq!(before, absent);
+    assert!(!absent.to_string().contains("BST-9001"), "{absent:#}");
 }
 
 #[test]
