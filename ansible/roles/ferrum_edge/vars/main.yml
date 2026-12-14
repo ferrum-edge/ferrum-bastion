@@ -33,6 +33,8 @@ ferrum_edge_runtime_bin: "/usr/bin/{{ ferrum_edge_container_runtime }}"
 # SELinux the mounts and the unit are unchanged.
 ferrum_edge_selinux_enabled: "{{ ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled' }}"
 ferrum_edge_mount_relabel: "{{ 'Z' if ferrum_edge_selinux_enabled | bool else '' }}"
+# Mount table read before relabeling the state directory (tasks/selinux_paths.yml).
+ferrum_edge_mountinfo_path: /proc/self/mountinfo
 # Every name the container may receive (unset ones are not passed by the runtime).
 ferrum_edge_container_env_names: >-
   {{ (((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | list)

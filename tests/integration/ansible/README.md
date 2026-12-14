@@ -36,6 +36,10 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    validation command and unit for five SELinux fact shapes: enforcing and permissive hosts mount
    the validation candidate, the resources document and the state directory with a private label
    (`Z`) and nothing else; disabled, library-less and fact-less hosts keep the unlabeled mounts.
+   `selinux-paths.yml` runs the role's check before that relabeling against fixture paths and a
+   fixture mount table: a symlinked state directory, a mount nested in it and a resources path that
+   is a directory (trailing slash, directory, symlink to one) are refused; a fresh host, an existing
+   document, a volume mounted at the state directory itself and non-file modes pass.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,

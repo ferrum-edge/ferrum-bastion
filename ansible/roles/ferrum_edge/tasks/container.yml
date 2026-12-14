@@ -9,6 +9,10 @@
     fail_msg: "{{ ferrum_edge_runtime_bin }} not found; apply ferrum_container_runtime first."
     quiet: true
 
+- name: Check the paths the container mounts relabel on SELinux hosts
+  ansible.builtin.include_tasks: selinux_paths.yml
+  when: ferrum_edge_mount_relabel | length > 0
+
 - name: Look up the pinned image
   ansible.builtin.command:
     argv: ["{{ ferrum_edge_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_edge_image }}"]

@@ -1,0 +1,68 @@
+# SELinux hosts only (ferrum_edge_mount_relabel): the container mounts relabel the resources
+# document and, recursively, the state directory with a private label (`Z`). Refuse paths where
+# that relabeling would reach beyond what Edge owns alone, before the unit is installed.
+- name: Inspect the state directory the container relabels
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_state_dir }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: ferrum_edge_relabel_state_stat
+
+# follow: a symlink to a directory is a directory destination for ansible.builtin.copy too.
+- name: Inspect the resources document the container relabels
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_resources_path }}"
+    follow: true
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: ferrum_edge_relabel_resources_stat
+  when: ferrum_edge_mode == 'file'
+
+- name: Resolve the state directory
+  ansible.builtin.command:
+    argv: [readlink, -f, "{{ ferrum_edge_state_dir }}"]
+  register: ferrum_edge_relabel_state_real
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Read the mount table
+  ansible.builtin.slurp:
+    src: "{{ ferrum_edge_mountinfo_path }}"
+  register: ferrum_edge_relabel_mountinfo
+
+# Mount points in mountinfo escape space, tab, newline and backslash as octal; compare escaped.
+- name: Find mounts nested in the state directory
+  ansible.builtin.set_fact:
+    ferrum_edge_relabel_nested_mounts: >-
+      {%- set real = ferrum_edge_relabel_state_real.stdout | default('', true) or ferrum_edge_state_dir -%}
+      {%- set root = real | regex_replace('/+$', '') | replace('\\', '\\134') | replace(' ', '\\040')
+                     | replace('\t', '\\011') | replace('\n', '\\012') -%}
+      {%- set found = [] -%}
+      {%- for line in (ferrum_edge_relabel_mountinfo.content | b64decode).splitlines() -%}
+      {%- set fields = line.split(' ') -%}
+      {%- if fields | length > 4 and fields[4].startswith(root ~ '/') -%}
+      {%- set _ = found.append(fields[4]) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ found | unique | sort }}
+
+- name: Refuse relabeling paths Edge does not own alone
+  ansible.builtin.assert:
+    that:
+      - not ferrum_edge_relabel_state_stat.stat.exists
+        or (ferrum_edge_relabel_state_stat.stat.isdir and not ferrum_edge_relabel_state_stat.stat.islnk)
+      - ferrum_edge_relabel_nested_mounts | length == 0
+      - ferrum_edge_mode != 'file' or not ferrum_edge_resources_path.endswith('/')
+      - ferrum_edge_mode != 'file' or not (ferrum_edge_relabel_resources_stat.stat.isdir | default(false))
+    fail_msg: >-
+      SELinux is enabled on {{ inventory_hostname }}, so the Edge container relabels
+      ferrum_edge_state_dir ({{ ferrum_edge_state_dir }}) recursively and ferrum_edge_resources_path
+      ({{ ferrum_edge_resources_path }}) with a private label. Refusing: the state directory must be a
+      real directory (not a symlink) without nested mounts
+      ({{ ferrum_edge_relabel_nested_mounts | join(', ') | default('none', true) }}), and the resources
+      path must name a file, not a directory.
+    quiet: true

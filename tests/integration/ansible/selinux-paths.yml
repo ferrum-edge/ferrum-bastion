@@ -1,0 +1,23 @@
+# Logic test of ferrum_edge's SELinux path check (roles/ferrum_edge/tasks/selinux_paths.yml) on the
+# controller: no target host, no runtime, read-only. run.sh points the state directory, the
+# resources document and the mount table at fixtures under fixture_root and expects success or a
+# refusal per scenario.
+#   ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, selinux-paths.yml \
+#     -e fixture_root=DIR -e ferrum_edge_state_dir=... -e ferrum_edge_resources_path=... \
+#     -e ferrum_edge_mountinfo_path=...
+- name: Check fixture paths before SELinux relabeling
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    ferrum_edge_mode: file
+  tasks:
+    - name: Run the SELinux path check
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: selinux_paths.yml
+
+    - name: Report the outcome
+      ansible.builtin.debug:
+        msg: "selinux-paths: pass"
