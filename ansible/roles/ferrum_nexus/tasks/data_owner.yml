@@ -1,0 +1,96 @@
+# Move a data directory created for another runtime owner (the image's UID 1000 before) to the
+# Nexus account (identity.yml decides; an unfinished earlier move is finished). Everything that can
+# refuse without Nexus stopped runs first (data_owner_walk.yml in scan mode: links, mounts, hard links,
+# directories open to others, a container runtime that cannot be reached), so a refused deploy
+# leaves a running Nexus running. Then Nexus is
+# stopped, unit and container, so nothing writes as the old owner during the move; the unit change
+# restarts it. Runtime commands run in the clean environment of the systemd unit (env -i, as
+# ferrum_host's collision check does), so an inherited DOCKER_HOST, DOCKER_CONTEXT or CONTAINER_HOST
+# cannot point them at another daemon.
+- name: Check the data directory before Nexus stops
+  ansible.builtin.include_tasks: data_owner_walk.yml
+  vars:
+    ferrum_nexus_data_owner_mode: scan
+
+# The runtime as the unit reaches it: a container in any state, or none, is fine here; a runtime
+# that cannot be reached refuses before Nexus stops.
+- name: Check the container runtime before Nexus stops
+  ansible.builtin.command:
+    argv: [env, -i, "{{ ferrum_nexus_clean_path }}", LANG=C, LC_ALL=C,
+           "{{ ferrum_nexus_runtime_bin }}", container, inspect, --format, "{{ '{{.State.Running}}' }}",
+           "{{ ferrum_nexus_container_name }}"]
+  register: ferrum_nexus_owner_runtime_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse a data directory move the container runtime cannot check
+  ansible.builtin.assert:
+    that: >-
+      ferrum_nexus_owner_runtime_probe.rc == 0
+      or (ferrum_nexus_owner_runtime_probe.stderr | lower) is search('no such (container|object)')
+    fail_msg: >-
+      {{ ferrum_nexus_runtime_bin }} cannot be reached in the unit's environment
+      ({{ ferrum_nexus_owner_runtime_probe.stderr | default('') | trim }}), so the role cannot verify that
+      container {{ ferrum_nexus_container_name }} stops before its data directory changes owner.
+      {{ 'An earlier run left the move unfinished, so Nexus is stopped and stays stopped until the
+      deploy completes.' if ferrum_nexus_data_owner_record_stat.stat.exists
+      else 'Nothing was changed and Nexus was not stopped.' }}
+    quiet: true
+
+- name: Stat the installed Nexus unit
+  ansible.builtin.stat:
+    path: /etc/systemd/system/ferrum-nexus.service
+  register: ferrum_nexus_owner_unit_stat
+
+- name: Stop Nexus before its data directory changes owner
+  ansible.builtin.systemd_service:
+    name: ferrum-nexus.service
+    state: stopped
+  when: ferrum_nexus_owner_unit_stat.stat.exists
+
+# A stopped unit does not prove a stopped container (Docker live-restore keeps containers running).
+- name: Stop a Nexus container that outlived its unit
+  ansible.builtin.command:
+    argv: [env, -i, "{{ ferrum_nexus_clean_path }}", LANG=C, LC_ALL=C,
+           "{{ ferrum_nexus_runtime_bin }}", stop, --time, "25", "{{ ferrum_nexus_container_name }}"]
+  register: ferrum_nexus_owner_container_stop
+  changed_when: ferrum_nexus_owner_container_stop.rc == 0
+  # Whatever happened, the next check decides, with a message that says Nexus is stopped.
+  failed_when: false
+
+- name: Check that no Nexus container is running
+  ansible.builtin.command:
+    argv: [env, -i, "{{ ferrum_nexus_clean_path }}", LANG=C, LC_ALL=C,
+           "{{ ferrum_nexus_runtime_bin }}", container, inspect, --format, "{{ '{{.State.Running}}' }}",
+           "{{ ferrum_nexus_container_name }}"]
+  register: ferrum_nexus_owner_container_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse changing the data directory owner while Nexus runs
+  ansible.builtin.assert:
+    that: >-
+      (ferrum_nexus_owner_container_probe.rc == 0 and (ferrum_nexus_owner_container_probe.stdout | trim) == 'false')
+      or (ferrum_nexus_owner_container_probe.rc != 0
+          and (ferrum_nexus_owner_container_probe.stderr | lower) is search('no such (container|object)'))
+    fail_msg: >-
+      Container {{ ferrum_nexus_container_name }} still runs or could not be checked
+      ({{ ferrum_nexus_owner_container_stop.stderr | default('') | trim }}
+      {{ ferrum_nexus_owner_container_probe.stderr | default('') | trim }}), so its data directory keeps
+      its owner. The ferrum-nexus unit was stopped for the move and is not started again.
+      {{ 'An earlier run left the move unfinished (the data directory is owned by root until it completes):
+      stop the container and run the deploy again.' if ferrum_nexus_data_owner_record_stat.stat.exists
+      else 'Nothing else changed: stop the container and run the deploy again, or start Nexus as it was
+      with "systemctl start ferrum-nexus.service".' }}
+    quiet: true
+  when: not ansible_check_mode
+
+# The scan again with Nexus stopped, then the move (data_owner_walk.yml). A refusal there says whether
+# anything changed and how Nexus comes back.
+- name: Give the data directory to the Nexus account
+  ansible.builtin.include_tasks: data_owner_walk.yml
+  vars:
+    ferrum_nexus_data_owner_mode: move
+  when: not ansible_check_mode

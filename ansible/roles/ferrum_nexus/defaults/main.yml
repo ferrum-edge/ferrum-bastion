@@ -11,9 +11,14 @@ ferrum_nexus_group: ferrum # group of the env files (shared with ferrum_edge)
 ferrum_nexus_gid: 65532
 # Data directory mounted at /app/data (SQLite database; docs/operations.md:1646-1647).
 ferrum_nexus_data_dir: /var/lib/ferrum-nexus
-# Runtime user of the image (`USER node` of node:22-bookworm-slim = 1000:1000).
-ferrum_nexus_uid: 1000
-ferrum_nexus_gid_runtime: 1000
+# Runtime identity: a system account and group the role creates for Nexus alone (no login shell),
+# which owns the data directory. Not the image's `USER node` (1000:1000): without user-namespace
+# remapping that is host UID 1000, usually the first login account, which would then own the
+# portal database. The role refuses a UID or GID that already belongs to another account or group.
+ferrum_nexus_user: ferrum-nexus
+ferrum_nexus_runtime_group: ferrum-nexus
+ferrum_nexus_uid: 65531
+ferrum_nexus_gid_runtime: 65531
 ferrum_nexus_host: 127.0.0.1 # NEXUS_HOST; a reverse proxy on the host terminates TLS
 ferrum_nexus_port: 8787 # NEXUS_PORT
 ferrum_nexus_public_url: "" # NEXUS_PUBLIC_URL, required in production (public https origin)

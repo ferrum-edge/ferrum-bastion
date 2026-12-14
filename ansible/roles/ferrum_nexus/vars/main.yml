@@ -32,3 +32,7 @@ ferrum_nexus_dir_id_file: "{{ ferrum_host_dir_id_file | default('.bastion-id') }
 ferrum_nexus_data_dir_resolved: >-
   {{ ((ferrum_nexus_relabel | default({})).data_real | default('', true)
       or ferrum_nexus_data_dir) | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
+# Root's record of an unfinished owner move, inside the data directory (data_owner_walk.yml).
+ferrum_nexus_data_owner_record: .bastion-nexus-owner-move.json
+# The PATH of the generated systemd unit, for runtime commands run with env -i (data_owner.yml).
+ferrum_nexus_clean_path: "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
