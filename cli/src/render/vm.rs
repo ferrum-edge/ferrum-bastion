@@ -373,6 +373,13 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
             }
         }
     }
+    if edge.mode() == EdgeMode::CpDp && edge.grpc_tls_mode() == TlsMode::Disabled {
+        // Edge refuses plaintext CP/DP gRPC on a non-loopback address (the CP listener binds
+        // 0.0.0.0:50051, DP URLs name the CP hosts) unless this opt-in is set, on both sides
+        // (ferrum-edge docs/configuration.md). The Kubernetes renderer sets the chart's
+        // grpc.allowPlaintext for the same case; protected environments refuse it (BST-3033).
+        env.insert("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT".into(), json!("true"));
+    }
     for (k, val) in &edge.env {
         env.insert(k.clone(), json!(val));
     }
@@ -450,9 +457,10 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         }
         v["ferrum_nexus_env"] = Value::Object(nenv);
     }
-    if edge.admin_tls_mode() != TlsMode::Disabled || edge.grpc_tls_mode() != TlsMode::Disabled {
+    // gRPC TLS with a VM control plane is refused by validate (BST-3079).
+    if edge.admin_tls_mode() != TlsMode::Disabled {
         diags.push(
-            Diagnostic::warning("BST-4109", "admin/gRPC TLS material for VM hosts is not rendered by the CLI; provision it with the Ansible role variables (ansible/README)")
+            Diagnostic::warning("BST-4109", "admin TLS material is not delivered to VM hosts: neither the CLI nor the ferrum_edge role installs a certificate or sets FERRUM_ADMIN_TLS_*")
                 .target(&t.name),
         );
     }

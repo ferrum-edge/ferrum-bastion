@@ -926,6 +926,28 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                     .hint("set products.edge.grpcTls.mode: generated (or existing / cert-manager)"),
                 );
             }
+            // Bastion delivers no CP gRPC server certificate (nor a CA) to VM hosts, and Edge refuses
+            // to start a control plane that would serve CP/DP gRPC on a non-loopback address
+            // without TLS or the plaintext opt-in, which Bastion sets only when grpcTls is disabled.
+            if edge.grpc_tls_mode() != TlsMode::Disabled {
+                for t in eff
+                    .env
+                    .targets
+                    .iter()
+                    .filter(|t| t.kind == TargetType::Vm && roles(t).0)
+                {
+                    push(
+                        Diagnostic::error(
+                            "BST-3079",
+                            Category::Validation,
+                            "CP/DP gRPC TLS is not available on VM control planes: Bastion installs no gRPC server certificate on VM hosts, so the control plane would refuse to start",
+                        )
+                        .target(&t.name)
+                        .path(format!("{pp}/grpcTls"))
+                        .hint("run the control plane on a Kubernetes target, or (non-protected environments only) set products.edge.grpcTls.mode: disabled, for which Bastion sets FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT on the VM hosts"),
+                    );
+                }
+            }
             // DP reachability of a CP (cross-cluster CP endpoints are not expressible in v1alpha1).
             // Bastion derives CP gRPC URLs from inline `vm.hosts` only: the hosts of a
             // `vm.inventoryFile` are read by Ansible, never by Bastion.

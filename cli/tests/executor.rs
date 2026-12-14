@@ -12271,9 +12271,8 @@ spec:
       backendAllowIps: public
       admin:
         tls: {mode: disabled}
-      grpcTls:
-        mode: existing
-        kubernetesSecret: cp-grpc-ca
+      # VM control planes run CP/DP gRPC in plaintext only (BST-3079).
+      grpcTls: {mode: disabled}
     foundry:
       enabled: true
       replicas: 1

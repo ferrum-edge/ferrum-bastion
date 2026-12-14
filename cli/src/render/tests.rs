@@ -145,3 +145,63 @@ fn vm_data_planes_get_cp_urls_only_when_bastion_can_derive_them() {
     assert!(external.contains("ferrum_edge_mode: dp"), "{external}");
     assert!(!external.contains("ferrum_edge_cp_grpc_urls"), "{external}");
 }
+
+/// `group_vars/all/bastion.yml` of a VM target (one control-plane host, one data-plane host) of
+/// a stack whose Edge runs in `mode` with `grpcTls.mode: disabled`.
+fn vm_all_group_vars(mode: &str) -> String {
+    let edge = json!({"mode": mode, "database": "edge", "grpcTls": {"mode": "disabled"}});
+    let doc = json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "demo", "organization": "acme"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": "distributed",
+            "products": {"edge": edge},
+            "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
+            "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}},
+            "environments": [{"name": "dev", "targets": [
+                {"name": "fleet", "type": "vm", "role": "all", "vm": {"hosts": [
+                    {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+                    {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+                ]}}
+            ]}]
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrum-stack.yaml");
+    let loaded = parse_document(&serde_norway::to_string(&doc).unwrap(), &path).unwrap();
+    let catalog = Catalog::load().unwrap();
+    let eff = effective(&loaded, &catalog, "dev").unwrap();
+    let lock = crate::lock::compute(&loaded, &catalog).unwrap();
+    let state = crate::state::StateDir::new(dir.path().join(".state"));
+    let ctx = super::Context {
+        loaded: &loaded,
+        catalog: &catalog,
+        eff: &eff,
+        lock: &lock,
+        state: &state,
+        portable_state_display: false,
+    };
+    let (files, _, _) = super::vm::render(&ctx, &eff.env.targets[0]).unwrap();
+    let file = files
+        .iter()
+        .find(|f| f.path.ends_with("group_vars/all/bastion.yml"))
+        .unwrap_or_else(|| panic!("no group_vars/all"));
+    String::from_utf8(file.contents.clone()).unwrap()
+}
+
+/// Edge refuses plaintext CP/DP gRPC on non-loopback addresses without
+/// FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT on both sides; with gRPC TLS disabled (non-protected only,
+/// BST-3033) Bastion sets it for VM hosts, as the Kubernetes path sets grpc.allowPlaintext. #34.
+#[test]
+fn vm_cp_dp_without_grpc_tls_opts_in_to_plaintext() {
+    let cpdp = vm_all_group_vars("cp-dp");
+    assert!(
+        cpdp.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: 'true'")
+            || cpdp.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: \"true\""),
+        "{cpdp}"
+    );
+    let db = vm_all_group_vars("database");
+    assert!(!db.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT"), "{db}");
+}

@@ -239,6 +239,12 @@ All notable changes to this project are documented here. The format follows
   ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
   listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
   rendered through Helm by `tests/e2e/kubernetes/static.sh`.
+- VM cp-dp control planes started on no path: Edge refuses plaintext CP/DP gRPC on a non-loopback
+  address without `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT`, and Bastion delivers no gRPC certificate to VM
+  hosts. With `grpcTls.mode: disabled` (non-protected environments) the VM render now sets
+  `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true`, as the Kubernetes path sets `grpc.allowPlaintext`; `validate`
+  refuses gRPC TLS for a VM target that runs a control plane (BST-3079) instead of a render warning
+  that pointed at Ansible role variables that do not exist. BST-4109 now covers admin TLS only (#34).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
