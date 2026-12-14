@@ -6005,6 +6005,101 @@ fn kubernetes_rendered_deploy_script_never_takes_over_releases_or_the_config_map
     assert!(!log.contains("upgrade --install"), "{log}");
 }
 
+/// A resources document changed after render (issue #15): the standalone `deploy.sh` hashes the
+/// one copy it puts into the ConfigMap and hands that digest to Helm as the Edge pods'
+/// `config-sha256` annotation, so the pods roll to the new routes; an unchanged document keeps the
+/// rendered digest. A document that cannot be read stops the script before any change.
+#[test]
+fn kubernetes_rendered_deploy_script_rolls_edge_for_a_changed_resources_document() {
+    use sha2::{Digest, Sha256};
+    let f = k8s_file_mode_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let values = common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.contains("staging") && p.ends_with("values/ferrum-edge.yaml"))
+        .map(|p| std::fs::read_to_string(f.dir.join(p)).unwrap())
+        .unwrap();
+    let digest = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let original = std::fs::read(f.dir.join("gateway/resources.yaml")).unwrap();
+    assert!(
+        values.contains(&format!(
+            "bastion.ferrumedge.com/config-sha256: {}",
+            digest(original.as_slice())
+        )),
+        "{values}"
+    );
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"# changed after render\n");
+
+    let work = tempfile::tempdir().unwrap();
+    let supplied = work.path().join("routes.yaml");
+    let supplied = supplied.to_str().unwrap();
+    let cm = "ferrum-edge-resources";
+    let owned_cm = format!("{cm}|shop/staging/managed");
+    let objects = [
+        (
+            "configmap",
+            "ferrum-bastion-target",
+            "ferrum-bastion-target|shop/staging/managed|eu-west".to_string(),
+        ),
+        (
+            "helm-release",
+            "ferrum-edge",
+            "bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop".to_string(),
+        ),
+        ("configmap", cm, owned_cm.clone()),
+    ];
+    let creates = [("edge-resources.yaml", "configmap", cm, owned_cm)];
+    for bytes in [original, changed] {
+        std::fs::write(supplied, &bytes).unwrap();
+        let (ok, err, log) = run_rendered_deploy(
+            &script,
+            &objects,
+            &creates,
+            &[("FERRUM_EDGE_CONFIG_FILE", supplied)],
+        );
+        assert!(ok, "{err}\n{log}");
+        let upgrade = log
+            .lines()
+            .find(|l| l.contains("upgrade --install ferrum-edge"))
+            .unwrap_or_else(|| panic!("no Edge upgrade: {log}"));
+        assert!(
+            upgrade.contains(&format!(
+                " --set-string podAnnotations.bastion\\.ferrumedge\\.com/config-sha256={} ",
+                digest(bytes.as_slice())
+            )),
+            "{log}"
+        );
+        // The ConfigMap is built from the copy that was hashed, not read again from the path.
+        let create = log
+            .lines()
+            .find(|l| l.contains("create configmap ferrum-edge-resources"))
+            .unwrap_or_else(|| panic!("no ConfigMap: {log}"));
+        assert!(
+            create.contains("/config.yaml --dry-run=client") && !create.contains(supplied),
+            "{create}"
+        );
+    }
+
+    let missing = work.path().join("missing.yaml");
+    let (ok, err, log) = run_rendered_deploy(
+        &script,
+        &objects,
+        &creates,
+        &[("FERRUM_EDGE_CONFIG_FILE", missing.to_str().unwrap())],
+    );
+    assert!(!ok, "{log}");
+    assert!(
+        !log.lines().any(|l| l.contains("upgrade --install")
+            || l.contains("create -f")
+            || l.contains("apply ")
+            || l.contains("create configmap")),
+        "{err}\n{log}"
+    );
+}
+
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
 /// project: name, Compose project, Bastion stack, environment and ownership labels.
 fn compose_objects(fake: &FakeRunner, containers: &str, networks: &str, volumes: &str) {

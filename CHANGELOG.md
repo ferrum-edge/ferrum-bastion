@@ -237,6 +237,11 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- The rendered Kubernetes `deploy.sh` now rolls the Edge pods when `FERRUM_EDGE_CONFIG_FILE`
+  changed after `render`. It updated the resources ConfigMap but passed Helm the render-time
+  `bastion.ferrumedge.com/config-sha256` annotation, so Edge kept serving the old routes (exit 0)
+  until a pod restarted. The script now copies the document once, before any change, builds the
+  ConfigMap from that copy and passes its digest to Helm (`--set-string`).
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)

@@ -339,6 +339,24 @@ cleanup() {
   [ -n "$CONFIG_DIR" ] && rm -rf "$CONFIG_DIR"
 }
 trap cleanup EXIT
+# One copy of FERRUM_EDGE_CONFIG_FILE feeds the resources ConfigMap and the Edge pods'
+# config-sha256 annotation, so a document changed since render still rolls the Edge pods.
+config_sha256() {
+  local d
+  if command -v sha256sum >/dev/null 2>&1; then
+    d=$(sha256sum <"$1") || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    d=$(shasum -a 256 <"$1") || return 1
+  else
+    refuse "sha256sum or shasum is required to hash FERRUM_EDGE_CONFIG_FILE"
+  fi
+  d=${d%% *}
+  [[ "$d" =~ ^[0-9a-f]{64}$ ]] || refuse "could not hash FERRUM_EDGE_CONFIG_FILE"
+  printf '%s' "$d"
+}
+CONFIG_DIR=$(mktemp -d)
+cp -- "$FERRUM_EDGE_CONFIG_FILE" "$CONFIG_DIR/config.yaml"
+EDGE_CONFIG_SHA256=$(config_sha256 "$CONFIG_DIR/config.yaml")
 list_legacy_crd() {
   local kind=$1 out err_file err_msg rc=0
   err_file=$(mktemp)
@@ -471,11 +489,10 @@ check_target_binding present
 reconcile_namespace
 # The resources ConfigMap, with the ownership labels: created when absent, checked again, then
 # updated.
-CONFIG_DIR=$(mktemp -d)
-kubectl -n "$NAMESPACE" create configmap ferrum-edge-resources --from-file=config.yaml="$FERRUM_EDGE_CONFIG_FILE" --dry-run=client -o yaml |
+kubectl -n "$NAMESPACE" create configmap ferrum-edge-resources --from-file=config.yaml="$CONFIG_DIR/config.yaml" --dry-run=client -o yaml |
   kubectl label --local -f - bastion.ferrumedge.com/environment=dev bastion.ferrumedge.com/ownership=managed bastion.ferrumedge.com/stack=edge-monitored -o yaml >"$CONFIG_DIR/edge-resources.yaml"
 run_under_lease create_absent "$CONFIG_DIR/edge-resources.yaml"
 check_object ConfigMap configmap ferrum-edge-resources BST-5304 present
 run_under_lease apply -f "$CONFIG_DIR/edge-resources.yaml"
 check_release ferrum-edge '^(ferrum-edge)$'
-run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=dev,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=edge-monitored --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --set-string "podAnnotations.bastion\.ferrumedge\.com/config-sha256=$EDGE_CONFIG_SHA256" --labels bastion.ferrumedge.com/environment=dev,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=edge-monitored --wait --timeout "$HELM_TIMEOUT"
