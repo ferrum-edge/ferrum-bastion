@@ -257,6 +257,11 @@ All notable changes to this project are documented here. The format follows
   `make lint`) left in `terraform/`; they are also git-ignored.
 - `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
   is unchanged) and the byte-exact golden render outputs under `cli/tests/golden/` are no longer linted.
+- Kubernetes `ferrum-nexus` chart: the retained SQLite `PersistentVolumeClaim` also carries
+  `argocd.argoproj.io/compare-options: IgnoreExtraneous` (merged with any custom compare options),
+  so after switching Nexus from SQLite to PostgreSQL the kept claim no longer holds the Argo CD
+  Application `OutOfSync` and blocks `argocd app wait --sync --health`. `Prune=false` and
+  `helm.sh/resource-policy: keep` are unchanged. Sync this chart revision before switching storage.
 - CLI: blueprint-installed VM fleets (aws-vm-fleet, azure-vmss-fleet, gcp-mig-fleet) silently dropped
   the Edge file-mode resources document: `resources_yaml` is now the content of
   `products.edge.configFile`, and the blueprint's Edge mode variable (`edge_mode` / `mode`) is set
