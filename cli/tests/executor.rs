@@ -2841,6 +2841,145 @@ fn kubernetes_destroy_stops_when_an_uninstall_fails() {
     assert!(c.lease.is_none());
 }
 
+/// Drift after an ESO-backed Nexus deploy (issue #26): the deploy pins `NEXUS_SECRET_KEY` with
+/// `--set secretKeySecret=ferrum-nexus-key-<fp12>`, so Helm's live values carry that reference.
+/// Drift expects it: the unchanged release is in sync, and a different reference still drifts.
+#[test]
+fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
+    use base64::Engine as _;
+
+    let f = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          nexus:
+            engine: sqlite
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f, "    - name: staging\n", eso_override);
+    f.lock();
+
+    let key = "issue26-cli-eso-pinned-key-32-chars!";
+    let fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(key.as_bytes())
+    );
+    let pinned = ferrum_bastion::exec::nexus_pinned_key_secret_name(&fp).unwrap();
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let cluster = Shared::default();
+    {
+        let mut c = cluster.lock().unwrap();
+        c.eso_auto_sync.insert(
+            "ferrum-nexus-credentials".into(),
+            json!({
+                "secret-key": b64(key),
+                "admin-jwt-secret": b64("jwt-secret-32-chars-minimum-value"),
+                "bootstrap-token": b64("bootstrap-token-value-1234567890"),
+            }),
+        );
+        c.eso_auto_sync.insert(
+            "ferrum-edge-credentials".into(),
+            json!({"admin-jwt-secret": b64("jwt-secret-32-chars-minimum-value")}),
+        );
+    }
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let rendered = common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.contains("staging") && p.ends_with("values/ferrum-nexus.yaml"))
+        .map(|p| std::fs::read_to_string(f.dir.join(p)).unwrap())
+        .unwrap();
+    let rendered = ferrum_bastion::util::parse_yaml(&rendered, "ferrum-nexus.yaml").unwrap();
+    assert!(rendered.get("secretKeySecret").is_none(), "{rendered:#}");
+    let nexus_release = |secret: &str| {
+        let mut live = rendered.clone();
+        live["secretKeySecret"] = json!(secret);
+        let fake = k8s_fake_on(&cluster);
+        fake.ok(
+            &["helm", "get", "values", "ferrum-nexus"],
+            &live.to_string(),
+        );
+        let (_, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+        doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["resource"] == "release ferrum-nexus")
+            .cloned()
+            .unwrap_or_else(|| panic!("{doc:#}"))
+    };
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "in-sync", "{item:#}");
+    let item = nexus_release("ferrum-nexus-key-000000000000");
+    assert_eq!(item["status"], "drifted", "{item:#}");
+    assert_eq!(
+        item["detail"], "live Helm values differ from the deployed render",
+        "{item:#}"
+    );
+
+    // A record whose fingerprint is not from an ESO deploy (no ESO mapping recorded: a `file:` key
+    // deploys without a pin) is not used; ConfigMap ferrum-bastion-target's nexusEsoFingerprint
+    // still names the pin.
+    let st = ferrum_bastion::state::StateDir::new(f.state());
+    let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    let k = rec.kubernetes.as_mut().unwrap();
+    assert!(k.external_nexus_key_fingerprint.is_some(), "{k:#?}");
+    k.external_nexus_eso_ref = None;
+    rec.save(&st).unwrap();
+    let set_binding_fingerprint = |value: &str| {
+        let mut c = cluster.lock().unwrap();
+        assert!(!c.target_binding_data.is_empty());
+        for data in c.target_binding_data.values_mut() {
+            data["nexusEsoFingerprint"] = json!(value);
+        }
+    };
+    set_binding_fingerprint(&fp);
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "in-sync", "{item:#}");
+    let item = nexus_release("ferrum-nexus-key-000000000000");
+    assert_eq!(item["status"], "drifted", "{item:#}");
+
+    // Neither an ESO record nor a target binding names it: the pin cannot be known, so the release
+    // is not checked (and --fail-on-drift fails) instead of compared against a pin never deployed.
+    set_binding_fingerprint("");
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "not-checked", "{item:#}");
+
+    // No fingerprint anywhere (a legacy record and target binding): not checked either.
+    let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    rec.kubernetes
+        .as_mut()
+        .unwrap()
+        .external_nexus_key_fingerprint = None;
+    rec.save(&st).unwrap();
+    cluster.lock().unwrap().target_binding_data.clear();
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "not-checked", "{item:#}");
+}
+
 #[test]
 fn kubernetes_drift_names_hand_edited_workloads() {
     let f = k8s_fixture();

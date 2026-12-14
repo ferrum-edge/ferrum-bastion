@@ -355,6 +355,13 @@ All notable changes to this project are documented here. The format follows
   ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
   listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
   rendered through Helm by `tests/e2e/kubernetes/static.sh`.
+- `drift` no longer reports a clean ESO-backed Nexus release as changed. The deploy pins
+  `NEXUS_SECRET_KEY` with `--set secretKeySecret=ferrum-nexus-key-<fp12>`, which drift compared
+  against the rendered values without it, so `drift --fail-on-drift` exited 1 after every such
+  apply. Drift now expects the pinned Secret named from the recorded key fingerprint (the
+  deployment record of an ESO deploy, else `ConfigMap/ferrum-bastion-target`); a different
+  reference still drifts, and with no fingerprint the release is reported `not-checked`.
+
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
