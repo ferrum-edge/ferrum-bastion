@@ -12428,7 +12428,7 @@ spec:
       backendAllowIps: public
       admin:
         tls: {mode: disabled}
-      # VM control planes run CP/DP gRPC in plaintext only (BST-3079).
+      # VM control planes run CP/DP gRPC in plaintext only (BST-3088).
       grpcTls: {mode: disabled}
     foundry:
       enabled: true
@@ -30536,10 +30536,10 @@ spec:
     );
 }
 
-/// #34: BST-3079 refuses gRPC TLS on a VM control plane, but a stack an earlier release deployed
+/// #34: BST-3088 refuses gRPC TLS on a VM control plane, but a stack an earlier release deployed
 /// that way must still be removable with `destroy` (only deploy-time rules are lifted there).
 #[test]
-fn destroy_of_vm_control_plane_with_grpc_tls_is_not_blocked_by_bst_3079() {
+fn destroy_of_vm_control_plane_with_grpc_tls_is_not_blocked_by_bst_3088() {
     let f = Fixture::new("vm-gateway");
     std::fs::write(
         f.dir.join("edge-db-url.txt"),
@@ -30601,7 +30601,7 @@ spec:
     );
     let (code, doc) = f.json(&vm_fake(), &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
-    assert!(doc.to_string().contains("BST-3079"), "{doc:#}");
+    assert!(doc.to_string().contains("BST-3088"), "{doc:#}");
 
     let fake = vm_fake();
     let (code, doc) = f.json(
@@ -30609,7 +30609,7 @@ spec:
         &["destroy", "--env", "staging", "--confirm", "staging"],
     );
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
-    assert!(!doc.to_string().contains("BST-3079"), "{doc:#}");
+    assert!(!doc.to_string().contains("BST-3088"), "{doc:#}");
     assert_eq!(
         find(&fake.calls(), &["ansible-playbook", "playbooks/remove.yml"]).len(),
         2,

@@ -252,7 +252,7 @@ The CLI cannot copy the CA for the other modes, so `ferrum-dp` mounts a Secret t
 | `generated` | `ferrum-cp-grpc-tls` | `ferrum-cp-grpc-ca` |
 | `cert-manager` | `ferrum-cp-grpc-tls` (the Certificate's Secret, which holds `tls.key`) | `caKubernetesSecret` (required) |
 | `existing`, a Kubernetes target runs the control plane | `kubernetesSecret` | `caKubernetesSecret` (required) |
-| `existing`, data planes of VM control planes only | none | `kubernetesSecret` (holds the CP CA, BST-3074), or `caKubernetesSecret`. Currently unreachable: `validate` refuses gRPC TLS on VM control planes (BST-3079) |
+| `existing`, data planes of VM control planes only | none | `kubernetesSecret` (holds the CP CA, BST-3074), or `caKubernetesSecret`. Currently unreachable: `validate` refuses gRPC TLS on VM control planes (BST-3088) |
 
 `validate` refuses a missing trust or server Secret (BST-3077) and a `caKubernetesSecret` that names
 the server Secret, is set in `generated` mode or on another TLS source (BST-3078); `render` refuses
@@ -277,7 +277,7 @@ environments, BST-3033) `ferrum_edge_env` carries `FERRUM_CP_DP_GRPC_ALLOW_PLAIN
 requires on both the control plane and the data planes for plaintext CP/DP gRPC on a non-loopback
 address (the Kubernetes path sets the chart's `grpc.allowPlaintext` instead). The CLI and the
 `ferrum_edge` role install no gRPC server certificate or CA on VM hosts, so `validate` refuses any other
-`grpcTls` mode for a VM target that runs a control plane (BST-3079).
+`grpcTls` mode for a VM target that runs a control plane (BST-3088).
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:

@@ -461,7 +461,7 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         }
         v["ferrum_nexus_env"] = Value::Object(nenv);
     }
-    // gRPC TLS with a VM control plane is refused by validate (BST-3079).
+    // gRPC TLS with a VM control plane is refused by validate (BST-3088).
     if edge.admin_tls_mode() != TlsMode::Disabled {
         diags.push(
             Diagnostic::warning("BST-4109", "admin TLS material is not delivered to VM hosts: neither the CLI nor the ferrum_edge role installs a certificate or sets FERRUM_ADMIN_TLS_*")

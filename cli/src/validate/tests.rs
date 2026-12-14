@@ -592,18 +592,31 @@ fn cp_dp_grpc_tls_is_refused_on_vm_control_planes() {
     for mode in ["generated", "existing", "cert-manager"] {
         for protected in [true, false] {
             let e = errors(cpdp(protected, mode));
-            assert!(has(&e, "BST-3079"), "{mode} protected={protected}: {e:?}");
+            assert!(has(&e, "BST-3088"), "{mode} protected={protected}: {e:?}");
         }
     }
-    // A Kubernetes control plane gets its certificate from the chart: no BST-3079.
+    // Hybrid stack (VM CP + Kubernetes DP) with generated/cert-manager gRPC TLS emits BST-3088
+    // without BST-3074 (whose hint to use grpcTls.mode: existing would contradict BST-3088).
+    for mode in ["generated", "cert-manager"] {
+        let mut hybrid = cpdp(false, mode);
+        hybrid["spec"]["profile"] = json!("distributed");
+        hybrid["spec"]["environments"][0]["targets"] = json!([
+            {"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}},
+            {"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}}
+        ]);
+        let e = errors(hybrid);
+        assert!(has(&e, "BST-3088"), "hybrid {mode}: {e:?}");
+        assert!(!has(&e, "BST-3074"), "hybrid {mode}: {e:?}");
+    }
+    // A Kubernetes control plane gets its certificate from the chart: no BST-3088.
     let mut p = cpdp(true, "generated");
     p["spec"]["profile"] = json!("distributed");
     p["spec"]["environments"][0]["targets"] = json!([
         {"name": "fleet", "type": "kubernetes", "kubernetes": {"context": "a", "namespace": "ferrum"}}
     ]);
-    assert!(!has(&errors(p), "BST-3079"));
+    assert!(!has(&errors(p), "BST-3088"));
     // Plaintext stays available where policy allows it.
-    assert!(!has(&errors(cpdp(false, "disabled")), "BST-3079"));
+    assert!(!has(&errors(cpdp(false, "disabled")), "BST-3088"));
 }
 
 #[test]

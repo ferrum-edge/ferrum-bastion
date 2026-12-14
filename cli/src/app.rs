@@ -141,9 +141,9 @@ impl Session<'_> {
         let diags = validate::validate_stack(&loaded, &catalog, Some(&env));
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076) and gRPC TLS on a
-        // VM control plane (BST-3079, refused since no release could deliver it).
+        // VM control plane (BST-3088, refused since no release could deliver it).
         let blocking = diags.iter().any(|d| {
-            d.is_error() && !(for_destroy && matches!(d.code.as_ref(), "BST-3076" | "BST-3079"))
+            d.is_error() && !(for_destroy && matches!(d.code.as_ref(), "BST-3076" | "BST-3088"))
         });
         if blocking {
             return Err(BastionError::from_diagnostics(
@@ -3908,7 +3908,7 @@ fn cmd_destroy(
 ) -> Result<Report> {
     // Allow ownership-checked teardown of existing stacks that violate BST-3076 so operators can
     // destroy duplicate Nexus writers without first editing the stack or bypassing identity checks,
-    // and of VM control planes deployed with gRPC TLS before BST-3079 refused that stack.
+    // and of VM control planes deployed with gRPC TLS before BST-3088 refused that stack.
     let p = s.prepare_with_opts(false, false, true)?;
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack().to_string(), ctx.env().to_string());
