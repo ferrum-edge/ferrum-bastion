@@ -142,14 +142,16 @@ impl Session<'_> {
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076), Foundry/Nexus
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
-        // since no release could deliver it), and a managed database on a VM target (BST-3069,
-        // whose infrastructure `provision` may have created before `validate` refused it).
+        // since no release could deliver it), a managed database on a VM target (BST-3069,
+        // whose infrastructure `provision` may have created before `validate` refused it), and
+        // admin.allowedCidrs on a Compose target (BST-3110, accepted and ignored by earlier
+        // releases).
         let blocking = diags.iter().any(|d| {
             d.is_error()
                 && !(for_destroy
                     && matches!(
                         d.code.as_ref(),
-                        "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069"
+                        "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069" | "BST-3110"
                     ))
         });
         if blocking {
@@ -197,13 +199,15 @@ impl Session<'_> {
             .collect()
     }
 
+    /// Per-command timeout of this run's targets ([`plan::command_timeout`]): `--timeout` when
+    /// given, else the environment's `rollout.healthTimeoutSeconds`, else the default.
     fn timeout(&self, eff: &Effective) -> Duration {
         let rollout = eff
             .env
             .rollout
             .as_ref()
             .and_then(|r| r.health_timeout_seconds);
-        Duration::from_secs(rollout.unwrap_or(self.g().timeout).max(10))
+        plan::command_timeout(self.g().timeout, rollout)
     }
 
     fn compose_cmd(&self, eff: &Effective, required: bool) -> Result<Vec<String>> {
@@ -234,10 +238,11 @@ impl Session<'_> {
         compose: &[String],
     ) -> Result<Vec<TargetCtx>> {
         let timeout = self.timeout(&p.eff);
+        let infra_timeout = plan::infra_timeout(self.g().timeout, timeout);
         self.selected(&p.eff)
             .into_iter()
             .map(|t| {
-                let mut tc = plan::target_ctx(ctx, t, root, compose, timeout)?;
+                let mut tc = plan::target_ctx(ctx, t, root, compose, timeout, infra_timeout)?;
                 tc.had_prior_state = has_prior_app_state(&p.state, &p.eff, t, &tc.dir)?;
                 Ok(tc)
             })
@@ -8612,7 +8617,8 @@ fn cmd_build_nexus(
         std::iter::once(path.display().to_string()).chain(args),
     )
     .env("GIT_TERMINAL_PROMPT", "0")
-    .timeout(Duration::from_secs(s.g().timeout.max(3600)));
+    // An explicit --timeout is exact; the build's own default is an hour.
+    .timeout(Duration::from_secs(s.g().timeout.unwrap_or(3600)));
     let res = s.runner.run(&spec);
     let _ = std::fs::remove_dir_all(&dir);
     let out = res.map_err(|e| match e {

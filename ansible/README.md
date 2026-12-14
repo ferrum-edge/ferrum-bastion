@@ -223,7 +223,8 @@ installer per host: re-rendered user data no longer applies to it.
   way (`ferrum_edge_state_dir`, the one recorded in `/etc/ferrum/bastion.json` or named by an
   installed `ferrum-edge.service`; compared after resolving symlinks, by path inside the filesystem
   per the mount table (the visible mount, and binds inside the Edge directory), and by device and
-  inode, so bind mounts count); `ferrum_host` already refuses a symlinked one. The unit also refuses
+  inode, so bind mounts count), and a `ferrum_host_dir_id_file` that is not a plain file name, before
+  `ferrum_host` writes it; `ferrum_host` already refuses a symlinked data directory. The unit also refuses
   to start (`ExecStartPre`) unless the data directory still resolves to the path the role checked
   and holds the identity file (`ferrum_host_dir_id_file`, `.bastion-id` by default) recorded for it
   in `bastion.json` (compared by SHA-256; another filesystem mounted there, or a data volume that

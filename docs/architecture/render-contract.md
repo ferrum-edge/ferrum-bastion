@@ -68,10 +68,17 @@ bundle README for manual use):
 
 | File | Keys |
 |---|---|
-| `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode) |
+| `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode); `FERRUM_ADMIN_READ_ONLY` when `products.edge.admin.readOnly` is set and `FERRUM_ADMIN_JWT_AUDIENCE` when `admin.jwtAudience` is set |
 | `postgres.env` | `POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `NEXUS_DB_NAME`, `NEXUS_DB_PASSWORD` |
-| `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth) |
-| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres) |
+| `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth), `FERRUM_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
+| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres), `FERRUM_ADMIN_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
+
+The admin settings are not secret; they live in the env files because the bundle sets none of them
+in `environment`, where a blank or default entry would override a value kept in the file. The
+generated `README.md` lists them with their values (`FERRUM_ADMIN_READ_ONLY=true`), so a bundle
+applied without Bastion keeps them.
+`products.edge.admin.allowedCidrs` is refused on compose targets (BST-3110): the bundle fixes the
+admin allowlist to loopback and the private network.
 
 Service names (stable, used by `status`/`verify`): `edge`, `postgres`, `foundry`, `nexus`
 (plus one-shot helpers suffixed `-init`). Health checks: Edge `ferrum-edge health`, Foundry
