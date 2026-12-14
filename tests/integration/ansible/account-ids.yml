@@ -1,0 +1,19 @@
+# Logic test of ferrum_edge's service account IDs (roles/ferrum_edge/tasks/account_ids.yml) on the
+# controller: no target host, read-only. run.sh puts a fixture `getent` first on PATH, which answers
+# from fixture group and passwd files, and expects the resolved IDs or a refusal per scenario.
+#   PATH=<fixture getent dir>:$PATH ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, account-ids.yml
+- name: Resolve the ferrum account IDs on a fixture host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  tasks:
+    - name: Run the account ID resolution
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: account_ids.yml
+
+    - name: Report the outcome
+      ansible.builtin.debug:
+        msg: "account-ids: {{ ferrum_edge_account_uid }}:{{ ferrum_edge_account_gid }}"
