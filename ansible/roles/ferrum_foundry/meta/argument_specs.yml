@@ -20,6 +20,7 @@ argument_specs:
         type: str
       ferrum_foundry_gid:
         type: int
+        description: GID of the shared ferrum group when the role creates it. An existing group keeps its GID.
       ferrum_foundry_bind_address:
         type: str
       ferrum_foundry_port:

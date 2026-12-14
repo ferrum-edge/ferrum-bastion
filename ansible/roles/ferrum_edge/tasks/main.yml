@@ -67,16 +67,19 @@
     ferrum_host_check_runtime_bin: "{{ ferrum_edge_runtime_bin | default('/usr/bin/docker') }}"
     ferrum_host_check_container_name: "{{ ferrum_edge_container_name | default('ferrum-edge') }}"
 
+- name: Resolve the service account IDs before changing anything
+  ansible.builtin.include_tasks: account_ids.yml
+
 - name: Create the ferrum group
   ansible.builtin.group:
     name: "{{ ferrum_edge_group }}"
-    gid: "{{ ferrum_edge_gid }}"
+    gid: "{{ ferrum_edge_account_gid }}"
     system: true
 
 - name: Create the ferrum user
   ansible.builtin.user:
     name: "{{ ferrum_edge_user }}"
-    uid: "{{ ferrum_edge_uid }}"
+    uid: "{{ ferrum_edge_account_uid }}"
     group: "{{ ferrum_edge_group }}"
     system: true
     shell: /usr/sbin/nologin

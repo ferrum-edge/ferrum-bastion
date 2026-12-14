@@ -237,12 +237,14 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
-- `drift` no longer reports a clean ESO-backed Nexus release as changed. The deploy pins
-  `NEXUS_SECRET_KEY` with `--set secretKeySecret=ferrum-nexus-key-<fp12>`, which drift compared
-  against the rendered values without it, so `drift --fail-on-drift` exited 1 after every such
-  apply. Drift now expects the pinned Secret named from the recorded key fingerprint (the
-  deployment record of an ESO deploy, else `ConfigMap/ferrum-bastion-target`); a different
-  reference still drifts, and with no fingerprint the release is reported `not-checked`.
+- The Ansible roles no longer renumber an existing `ferrum` account. On a host the
+  `edge-cloud-init` module installed (system IDs), `upgrade.yml` changed the group to 65532, then
+  failed to change the UID under the running Edge, and the next restart could not read the
+  configuration. An existing account and group now keep their IDs (`ferrum_edge_uid`/`gid`,
+  `ferrum_foundry_gid` and `ferrum_nexus_gid` apply when the role creates them); the container
+  method, which runs as those IDs, refuses an account with other IDs before any change. The
+  cloud-init installer now uses 65532 when free, and the docs say which module inputs to carry
+  forward when an Ansible upgrade takes over a cloud-init host.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
@@ -259,6 +261,13 @@ All notable changes to this project are documented here. The format follows
   before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
   Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
   container-method Edge stopped at "Add Docker's apt repository".
+- `drift` no longer reports a clean ESO-backed Nexus release as changed. The deploy pins
+  `NEXUS_SECRET_KEY` with `--set secretKeySecret=ferrum-nexus-key-<fp12>`, which drift compared
+  against the rendered values without it, so `drift --fail-on-drift` exited 1 after every such
+  apply. Drift now expects the pinned Secret named from the recorded key fingerprint (the
+  deployment record of an ESO deploy, else `ConfigMap/ferrum-bastion-target`); a different
+  reference still drifts, and with no fingerprint the release is reported `not-checked`.
+
 - `doctor` checks the Docker Compose version: it runs `version --short` on the detected
   `docker compose` plugin or `docker-compose` binary and reports a `compose` row against the new
   `compose` minimum (2.24) in `catalog/dependencies.yaml`, failing (exit 6) when a stack with a
@@ -565,6 +574,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
+  `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
+  `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),
+  the header was not listed in `injectRequestHeaders`, so oauth2-proxy forwarded a copy the client
+  sent and a signed-in viewer or operator could choose its own Foundry namespace grant. The entry is
+  now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
+  is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
+  affected.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
