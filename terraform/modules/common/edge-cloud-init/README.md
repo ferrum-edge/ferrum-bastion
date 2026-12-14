@@ -22,7 +22,7 @@ Status: **experimental** (ADR-0009) — static tests only (`tests/terraform/comm
    `sysctl -w net.ipv4.ip_unprivileged_port_start=<lowest port>` early on every boot.
 2. `runcmd` runs the install script, which fails the boot step (non-zero) on any error:
    - refuses unknown architectures and glibc older than 2.34 (release binaries are glibc-only);
-   - creates the `ferrum` system group/user (no login shell);
+   - creates the `ferrum` system group/user (no login shell), with UID/GID 65532 when they are free;
    - downloads `<binary_url_base>ferrum-edge-linux-<x86_64|aarch64>` over HTTPS only (10 attempts,
      linear back-off, 900 s per attempt), **verifies the pinned sha256 before installing** and
      refuses to install on mismatch; an already-installed binary with the right digest is kept;
@@ -121,4 +121,8 @@ URIs directly and support live reload (`docs/configuration.md`, TLS Material Sou
   attributes or the Terraform state, and to every process on the host through the metadata service.
 - Changing any input changes the user data; fleet modules roll instances to apply it.
 - Ansible (`ansible/roles/ferrum_edge`) and this module both write `/etc/ferrum/ferrum-edge.env`;
-  use one installer per host.
+  use one installer per host. An in-place `ansible/playbooks/upgrade.yml` moves the host to the
+  role: carry this module's inputs forward first (`ansible/README.md`, "Hosts installed by
+  cloud-init"). The role keeps the `ferrum` account's IDs. This script creates the account with
+  UID/GID 65532 when they are free (as the role, `vm/cloud-init` and the Edge image do) and with
+  system IDs otherwise; an existing account keeps its IDs.

@@ -237,12 +237,14 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
-- `examples/aws-vm-fleet` plans again: the blueprint's HTTPS listener is on by default and needs
-  frontend TLS, which the example did not supply, so the first `provision` plan failed with
-  `enable_https_listener needs frontend TLS`. The example now passes placeholder
-  `FERRUM_FRONTEND_TLS_CERT_SOURCE` / `FERRUM_FRONTEND_TLS_KEY_SOURCE` Secrets Manager references
-  and lists that secret in `secret_arns`, and `tests/terraform/aws/run.sh` plans and applies the
-  blueprint (mocked provider) with the example's rendered inputs.
+- The Ansible roles no longer renumber an existing `ferrum` account. On a host the
+  `edge-cloud-init` module installed (system IDs), `upgrade.yml` changed the group to 65532, then
+  failed to change the UID under the running Edge, and the next restart could not read the
+  configuration. An existing account and group now keep their IDs (`ferrum_edge_uid`/`gid`,
+  `ferrum_foundry_gid` and `ferrum_nexus_gid` apply when the role creates them); the container
+  method, which runs as those IDs, refuses an account with other IDs before any change. The
+  cloud-init installer now uses 65532 when free, and the docs say which module inputs to carry
+  forward when an Ansible upgrade takes over a cloud-init host.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
@@ -298,6 +300,13 @@ All notable changes to this project are documented here. The format follows
   it by hand) with `max_fail_percentage: 0`; the role's `/health` ready wait gates each host. A large
   fleet converges more slowly, and the first failed host stops the run. `deploy` allows `site.yml`
   the command timeout (`--timeout` or `rollout.healthTimeoutSeconds`) once per host of the target.
+- `examples/aws-vm-fleet` plans again: the blueprint's HTTPS listener is on by default and needs
+  frontend TLS, which the example did not supply, so the first `provision` plan failed with
+  `enable_https_listener needs frontend TLS`. The example now passes placeholder
+  `FERRUM_FRONTEND_TLS_CERT_SOURCE` / `FERRUM_FRONTEND_TLS_KEY_SOURCE` Secrets Manager references
+  and lists that secret in `secret_arns`, and `tests/terraform/aws/run.sh` plans and applies the
+  blueprint (mocked provider) with the example's rendered inputs.
+
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
@@ -565,6 +574,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
+  `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
+  `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),
+  the header was not listed in `injectRequestHeaders`, so oauth2-proxy forwarded a copy the client
+  sent and a signed-in viewer or operator could choose its own Foundry namespace grant. The entry is
+  now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
+  is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
+  affected.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
