@@ -237,6 +237,11 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- Edge rendered by the CLI for the `enterprise` (and `air-gapped`, "as enterprise") profile on
+  Kubernetes now gets the profile's disruption budget and zone spread: `minAvailable` of one less
+  than the replicas (2 for the default 3) and a soft `topology.kubernetes.io/zone` spread, as in
+  `kubernetes/helm/values-profiles/enterprise/ferrum-edge.yaml`. Before, the chart default
+  (`minAvailable: 1`) let two of three replicas be evicted at once.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
