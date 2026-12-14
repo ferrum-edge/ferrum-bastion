@@ -1421,3 +1421,78 @@ fn blueprint_installed_edge_takes_mode_and_resources_from_the_stack() {
     );
     assert!(!has(&e, "BST-3019") && !has(&e, "BST-3021"), "{e:?}");
 }
+
+/// Docker refuses overlapping bridge pools, so Compose targets of one stack need distinct
+/// private networks (issue #45).
+#[test]
+fn compose_targets_need_distinct_networks() {
+    // Two environments, default subnets: derived from distinct project names, no finding.
+    let mut p = json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "local", "type": "compose"}]},
+        {"name": "qa", "targets": [{"name": "local", "type": "compose",
+            "compose": {"ports": {"proxyHttp": 18000, "proxyHttps": 18443, "admin": 19000}}}]}
+    ]}});
+    assert!(!has(&errors(p.clone()), "BST-3084"));
+    assert!(!has(&warnings(p.clone()), "BST-3085"));
+    // The same explicit subnet in two environments: a warning (they may use different daemons).
+    p["spec"]["environments"][0]["targets"][0]["compose"] =
+        json!({"networkSubnet": "10.240.0.0/24"});
+    p["spec"]["environments"][1]["targets"][0]["compose"]["networkSubnet"] =
+        json!("10.240.0.128/25");
+    assert!(has(&warnings(p.clone()), "BST-3085"));
+    assert!(!has(&errors(p), "BST-3084"));
+    // The same explicit project name in two environments derives the same subnet: a warning.
+    let p = json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "local", "type": "compose", "compose": {"projectName": "shop"}}]},
+        {"name": "qa", "targets": [{"name": "local", "type": "compose", "compose": {"projectName": "shop",
+            "ports": {"proxyHttp": 18000, "proxyHttps": 18443, "admin": 19000}}}]}
+    ]}});
+    assert!(has(&warnings(p), "BST-3085"));
+    // Two targets of one environment (distinct projects) on overlapping networks: an error.
+    let mut p = json!({"spec": {"environments": [{"name": "dev", "targets": [
+        {"name": "a", "type": "compose", "compose": {"projectName": "a", "networkSubnet": "10.231.0.0/16"}},
+        {"name": "b", "type": "compose", "compose": {"projectName": "b",
+            "ports": {"proxyHttp": 18000, "proxyHttps": 18443, "admin": 19000}}}
+    ]}]}});
+    let e = errors(p.clone());
+    assert!(has(&e, "BST-3084"), "{e:?}");
+    // Validating another environment only (deploy, status, destroy) is not blocked by it.
+    let mut q = p.clone();
+    q["spec"]["environments"].as_array_mut().unwrap().push(
+        json!({"name": "prod", "targets": [{"name": "local", "type": "compose",
+            "compose": {"networkSubnet": "10.250.0.0/24",
+                "ports": {"proxyHttp": 28000, "proxyHttps": 28443, "admin": 29000}}}]}),
+    );
+    let f = fixture(q);
+    let c = Catalog::load().unwrap();
+    let only = |env: &str| -> Vec<String> {
+        validate_stack(&f.loaded, &c, Some(env))
+            .into_iter()
+            .filter(Diagnostic::is_error)
+            .map(|d| d.code)
+            .collect()
+    };
+    assert!(!has(&only("prod"), "BST-3084"));
+    assert!(has(&only("dev"), "BST-3084"));
+    p["spec"]["environments"][0]["targets"][0]["compose"]["networkSubnet"] = json!("10.232.0.0/24");
+    let e = errors(p);
+    assert!(!has(&e, "BST-3084"), "{e:?}");
+}
+
+#[test]
+fn cidr_overlap() {
+    assert!(cidrs_overlap("10.231.0.0/24", "10.231.0.0/24"));
+    assert!(cidrs_overlap("10.231.0.0/16", "10.231.56.0/24"));
+    assert!(cidrs_overlap("10.231.56.128/25", "10.231.56.0/24"));
+    assert!(!cidrs_overlap("10.231.56.0/24", "10.231.57.0/24"));
+    assert!(cidrs_overlap("0.0.0.0/0", "192.168.0.0/16"));
+    assert!(cidrs_overlap("fd00::/64", "fd00::/64"));
+    assert!(!cidrs_overlap("fd00::/64", "fd01::/64"));
+    assert!(cidrs_overlap("fd00::/48", "fd00:0:0:1::/64"));
+    assert!(!cidrs_overlap("fd00::/48", "fd00:1::/64"));
+    assert!(!cidrs_overlap("0.0.0.0/0", "::/0"));
+    assert!(cidrs_equal("FD00:0:0:0:0:0:0:0/64", "fd00::/64"));
+    assert!(cidrs_equal("10.231.0.0/24", "10.231.0.0/24"));
+    assert!(!cidrs_equal("10.231.0.0/24", "10.231.0.0/16"));
+    assert!(!cidrs_equal("10.231.0.0/24", "10.231.56.0/24"));
+}

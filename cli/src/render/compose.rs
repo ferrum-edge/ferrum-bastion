@@ -19,6 +19,30 @@ pub fn project_name(eff: &Effective, t: &Target) -> String {
         .unwrap_or_else(|| format!("{}_{}", eff.stack(), eff.env.name))
 }
 
+/// The private network subnet of a Compose target: `compose.networkSubnet`, or a default derived
+/// from the Compose project name. Docker refuses a bridge network whose pool overlaps another one,
+/// so a single fixed default would let only one Bastion Compose project run per Docker host.
+pub fn network_subnet(eff: &Effective, t: &Target) -> String {
+    t.compose
+        .as_ref()
+        .and_then(|c| c.network_subnet.clone())
+        .unwrap_or_else(|| default_network_subnet(&project_name(eff, t)))
+}
+
+/// `10.231.<n>.0/24`, `n` from the 32-bit FNV-1a hash of the project name, xor-folded to 8 bits
+/// (stable across builds and platforms). Distinct projects can still collide (1 in 256 per pair):
+/// `validate` reports collisions between targets of one stack (BST-3084 / BST-3085) and `deploy`
+/// names `compose.networkSubnet` when Docker reports an overlapping pool.
+pub fn default_network_subnet(project: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in project.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let n = (h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 0xff;
+    format!("10.231.{n}.0/24")
+}
+
 fn uses_managed_postgres(eff: &Effective) -> bool {
     crate::secretplan::needs_managed_postgres(eff)
 }
@@ -161,12 +185,7 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
         "BASTION_BIND_ADDRESS",
         c.bind_address.clone().unwrap_or_else(|| "127.0.0.1".into()),
     );
-    set(
-        "BASTION_NETWORK_SUBNET",
-        c.network_subnet
-            .clone()
-            .unwrap_or_else(|| "10.231.0.0/24".into()),
-    );
+    set("BASTION_NETWORK_SUBNET", network_subnet(eff, t));
     if eff.edge_enabled() {
         set("FERRUM_EDGE_IMAGE", ctx.edge_image()?.pinned());
         set(
@@ -333,4 +352,26 @@ pub fn is_managed_postgres(eff: &Effective, db_key: &str) -> bool {
     eff.databases
         .get(db_key)
         .is_some_and(|d| d.ownership == Ownership::Managed && d.engine == DbEngine::Postgres)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_network_subnet;
+
+    #[test]
+    fn default_subnet_is_derived_from_the_project_name() {
+        // Stable values: a change here moves every existing deployment to a new network.
+        assert_eq!(default_network_subnet("demo_dev"), "10.231.56.0/24");
+        assert_eq!(default_network_subnet("h3demo_dev"), "10.231.173.0/24");
+        assert_eq!(default_network_subnet("demo_qa"), "10.231.228.0/24");
+        // The getting-started guide's two stacks (and two environments of one stack) differ.
+        assert_ne!(
+            default_network_subnet("demo_dev"),
+            default_network_subnet("h3demo_dev")
+        );
+        assert_ne!(
+            default_network_subnet("demo_dev"),
+            default_network_subnet("demo_qa")
+        );
+    }
 }

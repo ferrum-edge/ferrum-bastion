@@ -30618,6 +30618,96 @@ spec:
     );
 }
 
+/// Docker refuses a Compose network whose pool overlaps another network's (issue #45): the
+/// failed deploy names the project's subnet and `compose.networkSubnet`.
+#[test]
+fn an_overlapping_compose_network_points_at_network_subnet() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "up"],
+        1,
+        " Network demo_dev_bastion  Error\nError response from daemon: invalid pool request: Pool overlaps with other one on this address space",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("compose.networkSubnet") && text.contains("10.231.56.0/24"),
+        "{doc:#}"
+    );
+}
+
+/// An existing project network on another subnet than the rendered one (a deployment from before
+/// the per-project default, issue #45) is refused before `docker compose up`, which could reuse it.
+#[test]
+fn a_compose_network_on_another_subnet_is_refused_before_up() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.ok(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        "10.231.0.0/24 \n",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-6016") && text.contains("compose.networkSubnet: 10.231.0.0/24"),
+        "{doc:#}"
+    );
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| c.argv().iter().any(|a| a == "up")),
+        "compose up must not run"
+    );
+    // A Docker error other than "not found" stops the deploy too; "not found" lets it go on.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        1,
+        "Cannot connect to the Docker daemon",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6016"), "{doc:#}");
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        1,
+        "Error response from daemon: network demo_dev_bastion not found",
+    );
+    let (_, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert!(!doc.to_string().contains("BST-6016"), "{doc:#}");
+    // An unrelated "not found" (a proxy's 404) does not count as an absent network.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        1,
+        "error during connect: 404 page not found",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6016"), "{doc:#}");
+    // The rendered subnet is accepted.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.ok(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        "10.231.56.0/24 \n",
+    );
+    let (_, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert!(!doc.to_string().contains("BST-6016"), "{doc:#}");
+}
+
 /// A VM stack that puts Foundry on a host without Edge is refused (BST-3079, issue #44), but
 /// `destroy` still runs for it, so what an earlier deploy installed can be torn down.
 #[test]

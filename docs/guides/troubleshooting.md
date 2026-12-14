@@ -397,6 +397,31 @@ an earlier build): check it and delete it yourself.
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
 
+## Docker Compose networks
+
+### `invalid pool request: Pool overlaps with other one on this address space` (BST-6004), BST-3084 or BST-3085
+
+Each Compose project gets a private bridge network, and Docker refuses to create one whose address
+range overlaps an existing network. Bastion gives each project its own default range,
+`10.231.<n>.0/24` with `n` derived from the Compose project name, so different stacks and
+environments normally differ; two names can still map to the same range (1 in 256), and a network
+created outside Bastion can use it. `validate` reports overlapping targets of one stack (BST-3084
+within an environment, BST-3085 across environments). In every case set
+`compose.networkSubnet` on one target to a range nothing else on that Docker host uses (for example
+`10.232.0.0/24`; `docker network inspect $(docker network ls -q) --format '{{.Name}}
+{{range .IPAM.Config}}{{.Subnet}}{{end}}'` lists what is taken), re-lock and deploy again. A failed
+`up` may leave the project's volumes behind; `ferrum-bastion destroy` removes what Bastion owns.
+
+### BST-6016: the project network has another subnet
+
+The project's network already exists on another range than the one rendered for it: it was created
+before Bastion derived a range per project (all projects used `10.231.0.0/24`), or
+`compose.networkSubnet` changed. Docker Compose can keep using the existing network while Edge would
+allow its admin API from the new range, so `deploy` stops before `docker compose up`. To keep the
+network, set `compose.networkSubnet` to the subnet the error names (for example `10.231.0.0/24`),
+re-lock and deploy. To move to the new range, run `ferrum-bastion destroy` for the target (volumes
+are kept unless you pass `--delete-data`), then deploy again.
+
 ## Docker Compose ownership
 
 ### `Compose project <project> holds objects not created by Bastion` (BST-5307)
