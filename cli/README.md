@@ -206,7 +206,7 @@ With `-o json` every command prints exactly one JSON object to stdout with
 | `DiffReport` | diff |
 | `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items) |
 | `DestroyResult` | destroy (`actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
-| `InitResult` | init |
+| `InitResult` | init (`ready`: whether the starter validates as written; `false` exits non-zero with the errors in `diagnostics`) |
 | `DoctorReport` | doctor |
 | `Inventory` | inventory |
 | `Catalog` | catalog |

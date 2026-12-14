@@ -231,6 +231,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `init` no longer tells you to run `validate && lock && render` when its own starter does not
+  validate. For profile/target pairs that need inputs a starter cannot supply (api-management on
+  Compose, enterprise, distributed, hybrid and air-gapped on their non-Compose targets, ai-gateway
+  on VMs), it still writes the files but lists the errors, says what to edit, reports
+  `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
+  a managed database on a VM target (BST-3069), which only `render` refused before.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)

@@ -8840,16 +8840,33 @@ fn cmd_init(
     }
     let loaded = load::parse_document(&text, &path)?;
     let diags = validate::validate_stack(&loaded, &catalog, None);
-    let mut human = format!(
-        "wrote {}\nnext: ferrum-bastion validate && ferrum-bastion lock && ferrum-bastion render --env dev\n",
-        written.join(", ")
-    );
+    let errors = diags.iter().filter(|d| d.is_error()).count();
+    // Some profile/target pairs need inputs a starter cannot invent (a database to reference, a
+    // Foundry auth mode the target can run): the files stay written, but init says what to edit
+    // instead of pointing at a `validate` that fails, and exits as `validate` would.
+    let ready = errors == 0;
+    let mut human = format!("wrote {}\n", written.join(", "));
     human.push_str(&diag_lines(&diags));
+    if ready {
+        human.push_str(
+            "next: ferrum-bastion validate && ferrum-bastion lock && ferrum-bastion render --env dev\n",
+        );
+    } else {
+        human.push_str(&format!(
+            "not ready: the {profile} starter for {tname} targets needs edits before it validates ({errors} error{}); fix the fields above in {}, then run ferrum-bastion validate\n",
+            if errors == 1 { "" } else { "s" },
+            path.display()
+        ));
+    }
     Ok(report(
         "InitResult",
-        json!({"stack": name, "profile": profile, "target": tname, "suite": suite, "files": written, "diagnostics": diags}),
+        json!({"stack": name, "profile": profile, "target": tname, "suite": suite, "files": written, "ready": ready, "diagnostics": diags}),
         human,
-        Exit::Success,
+        if ready {
+            Exit::Success
+        } else {
+            exit_for(&diags)
+        },
     ))
 }
 

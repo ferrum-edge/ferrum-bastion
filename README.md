@@ -198,7 +198,7 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 
 | Command | What it does |
 |---|---|
-| `init` | Writes a commented starter `ferrum-stack.yaml` and `gateway/resources.yaml`. Never overwrites a file |
+| `init` | Writes a commented starter `ferrum-stack.yaml` and `gateway/resources.yaml`. Never overwrites a file. When the starter needs edits before it validates, says which and exits non-zero |
 | `validate` | Checks the stack: JSON Schema, profile and environment merge, semantic rules |
 | `lock` | Writes `ferrum-stack.lock`; `--check` exits 3 when it is missing or stale |
 | `render` | Writes the parameter files of an environment to `rendered/` |
