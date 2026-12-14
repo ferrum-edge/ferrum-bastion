@@ -293,6 +293,11 @@ print(f"{header}.{payload}.{signature}")
 PY
 }
 
+auth_header() { # <token> -> path of a 0600 curl header file, so the token stays out of argv
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$1" > "$work/auth-header" )
+  printf '%s' "$work/auth-header"
+}
+
 assert_labels() { # <project> <service>
   local id
   id="$(docker ps -q --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2")"
@@ -404,16 +409,16 @@ migrations="$(compose_p "$s2" "$backend_fixture" -- exec -T postgres sh -c 'psql
 printf 'FERRUM_ADMIN_JWT_AUDIENCE=bastion-e2e-admin\nFERRUM_ADMIN_READ_ONLY=true\n' >> "$s2/secrets/edge.env"
 compose_p "$s2" "$backend_fixture" -- up -d --wait --wait-timeout 240 >&2 || { compose_p "$s2" "$backend_fixture" -- logs --no-color edge >&2 || true; fail "scenario 2 up with admin restrictions"; }
 readonly_body='{"id":"e2e-db-readonly","listen_path":"/db-readonly","backend_scheme":"http","backend_host":"backend","backend_port":8081}'
-token="$(mint_admin_jwt "$s2/secrets/edge.env")"
-code="$(http_status "http://127.0.0.1:$admin_port/proxies" -X POST -H "Authorization: Bearer $token" \
+hdr="$(auth_header "$(mint_admin_jwt "$s2/secrets/edge.env")")"
+code="$(http_status "http://127.0.0.1:$admin_port/proxies" -X POST -H "@$hdr" \
   -H 'Content-Type: application/json' -H 'X-Ferrum-Namespace: ferrum' -d "$readonly_body")"
 [ "$code" = 401 ] || fail "POST /proxies without the admin audience returned $code, expected 401"
-token="$(mint_admin_jwt "$s2/secrets/edge.env" bastion-e2e-admin)"
-code="$(http_status "http://127.0.0.1:$admin_port/proxies" -X POST -H "Authorization: Bearer $token" \
+hdr="$(auth_header "$(mint_admin_jwt "$s2/secrets/edge.env" bastion-e2e-admin)")"
+code="$(http_status "http://127.0.0.1:$admin_port/proxies" -X POST -H "@$hdr" \
   -H 'Content-Type: application/json' -H 'X-Ferrum-Namespace: ferrum' -d "$readonly_body")"
 [ "$code" = 403 ] || fail "POST /proxies in read-only mode returned $code, expected 403"
-expect_status 200 "http://127.0.0.1:$admin_port/proxies/e2e-db-backend" -H "Authorization: Bearer $token" \
-  -H 'X-Ferrum-Namespace: ferrum'
+expect_status 200 "http://127.0.0.1:$admin_port/proxies/e2e-db-backend" -H "@$hdr" -H 'X-Ferrum-Namespace: ferrum'
+rm -f -- "$hdr"
 assert_labels "$p2" edge
 assert_labels "$p2" postgres
 capture_evidence "$s2" "$p2" scenario-2-database "$backend_fixture"

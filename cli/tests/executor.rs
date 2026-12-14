@@ -16867,6 +16867,18 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
         assert!(!text.contains("AUDIENCE"), "{text}");
     }
 
+    // A value Compose would interpolate is quoted in the env files and in the README alike.
+    let (_, readme, _, edge_env, _, _) =
+        deploy("      admin:\n        jwtAudience: admin-$TENANT\n");
+    assert!(has_line(
+        &edge_env,
+        "FERRUM_ADMIN_JWT_AUDIENCE='admin-$TENANT'"
+    ));
+    assert!(
+        readme.contains("`FERRUM_ADMIN_JWT_AUDIENCE='admin-$TENANT'`"),
+        "{readme}"
+    );
+
     // Without an admin block nothing is written and Edge keeps its defaults.
     let (_, _, _, edge_env, foundry_env, nexus_env) = deploy("");
     assert!(!edge_env.contains("FERRUM_ADMIN_READ_ONLY"));

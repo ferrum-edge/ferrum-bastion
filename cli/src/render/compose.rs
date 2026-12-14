@@ -354,10 +354,15 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         r.push_str(&format!(
             "| `{f}` | {} |\n",
             keys.iter()
-                // Non-secret settings carry their value, so a hand-applied bundle keeps them.
-                .map(|k| match edge_admin_setting(eff, f, k) {
-                    Some(v) => format!("`{k}={v}`"),
-                    None => format!("`{k}`"),
+                // Non-secret settings carry their value, quoted as the CLI writes it, so a
+                // hand-applied bundle keeps them.
+                .map(|k| {
+                    match edge_admin_setting(eff, f, k)
+                        .and_then(|v| crate::secrets::env_file_line(k, &v).ok())
+                    {
+                        Some(line) => format!("`{}`", line.trim_end()),
+                        None => format!("`{k}`"),
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
