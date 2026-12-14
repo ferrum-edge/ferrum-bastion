@@ -5,8 +5,9 @@
     daemon_reload: true
   register: ferrum_edge_restarted
 
-# SIGHUP re-reads the file-mode document (canonical unit ExecReload). Skipped when the
-# service was just restarted, because the restart already loaded it.
+# SIGHUP re-reads the file-mode document (canonical unit ExecReload; binary method only, the
+# container method restarts on a document change). Skipped when the service was just restarted,
+# because the restart already loaded it.
 - name: Reload ferrum-edge
   ansible.builtin.systemd_service:
     name: ferrum-edge.service
