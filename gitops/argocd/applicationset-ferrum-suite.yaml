@@ -91,9 +91,11 @@ spec:
   # `production`, or anything else) and any newly added destination stay manual by default so a
   # merge never rolls out to a protected environment without an operator choosing when.
   # Note: the `ferrum-nexus` chart annotates its SQLite PVC with
-  # `argocd.argoproj.io/sync-options: Prune=false` alongside `helm.sh/resource-policy: keep`;
-  # existing Argo CD-managed SQLite claims must sync that annotation before switching Nexus to an
-  # external/managed database so automated pruning cannot delete the SQLite PVC.
+  # `argocd.argoproj.io/sync-options: Prune=false` and
+  # `argocd.argoproj.io/compare-options: IgnoreExtraneous` alongside `helm.sh/resource-policy: keep`;
+  # existing Argo CD-managed SQLite claims must sync those annotations before switching Nexus to an
+  # external/managed database so automated pruning cannot delete the SQLite PVC and the retained
+  # claim does not keep the Application OutOfSync.
   templatePatch: |
     {{- if or (eq .release "ferrum-nexus") (and (hasKey . "autoSync") (eq (printf "%v" .autoSync) "true")) }}
     spec:

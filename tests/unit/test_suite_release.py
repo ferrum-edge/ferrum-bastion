@@ -379,6 +379,11 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertIn('suite: "2026.12.0"', self.read("examples/local-compose/ferrum-stack.yaml"))
         verify = self.script("verify-catalog.py")
         self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        # the candidate alone keeps the generated docs current (CI runs gen-docs.py --check)
+        gen = self.script("gen-docs.py", "--check")
+        self.assertEqual(gen.returncode, 0, gen.stdout + gen.stderr)
+        self.assertIn("2027.01.0", self.read("docs/matrices/compatibility.md"))
+        self.assertIn('suite: "2026.12.0"', self.read("examples/local-compose/ferrum-stack.yaml"))
 
         code, out = self.tool("promote", "2027.01.0")
         self.assertEqual(code, 0, out)
@@ -406,6 +411,22 @@ class ReleaseFlowTest(CheckoutCase):
         for rel, text in before.items():
             self.assertEqual(self.read(rel), text, rel)
         self.assertNotIn("c86003cf", self.read("kubernetes/helm/values-profiles/local/ferrum-edge.yaml"))
+
+    def test_new_candidate_keeps_generated_docs_current(self):
+        code, out = self.tool("new", "2026.12.4", "--from", "2026.12.0")
+        self.assertEqual(code, 0, out)
+        gen = self.script("gen-docs.py", "--check")
+        self.assertEqual(gen.returncode, 0, gen.stdout + gen.stderr)
+        matrix = self.read("docs/matrices/compatibility.md")
+        self.assertIn("2026.12.4", matrix)
+        self.assertIn("Current suite: `2026.12.0`", matrix)
+        self.assertEqual(self.tool("sync", "--check")[0], 0)
+
+    def test_new_fails_when_the_docs_generator_fails(self):
+        (self.root / "scripts/gen-docs.py").write_text("import sys\nsys.exit('generator broke')\n", encoding="utf-8")
+        code, out = self.tool("new", "2026.12.4", "--from", "2026.12.0")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("scripts/gen-docs.py failed: generator broke", out)
 
     def test_sync_check_reports_a_pin_left_on_an_older_suite(self):
         self.adopt_everything()

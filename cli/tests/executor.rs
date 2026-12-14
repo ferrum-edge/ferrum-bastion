@@ -5923,6 +5923,163 @@ const DEMO_NETWORKS: &str =
     "bridge\t\t\t\t\t\ndemo_dev_bastion\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
 const DEMO_VOLUMES: &str = "demo_dev_postgres-data\tdemo_dev\tdemo\tdev\tmanaged\tlocal\nother_postgres-data\tother\t\t\t\t\ndemo_dev2_postgres-data\tdemo_dev2\t\t\t\t\n";
 
+const EDGE_ID: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60";
+const PG_ID: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9";
+/// A project listing ([`ferrum_bastion::exec::compose_network_listing`]) after a failed start:
+/// Edge attached to no network, the `network_mode: none` init container and the others attached,
+/// and a detached `docker compose run` one-off, which `up` does not manage and must be kept.
+const DETACHED_EDGE: &str = "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60\tdemo_dev-edge-1\t\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9\tdemo_dev-postgres-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+1111111111111111111111111111111111111111111111111111111111111111\tdemo_dev-edge-init-1\tnone\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+2222222222222222222222222222222222222222222222222222222222222222\tdemo_dev-foundry-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+3333333333333333333333333333333333333333333333333333333333333333\tdemo_dev-edge-run-1a2b\t\tTrue\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n";
+
+/// Issue #5: a port collision during `docker compose up` can leave a container that Docker
+/// created but detached from every network; Compose keeps it on the next `up` (its configuration
+/// did not change) and it never reaches PostgreSQL. Deploy removes exactly such owned containers
+/// before `up` so Compose creates them again, and touches nothing else.
+#[test]
+fn compose_up_recreates_only_containers_left_without_a_network() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let listing = &["docker", "container", "ls", "--all", "--filter"];
+    let rm = |fake: &FakeRunner| -> Vec<Vec<String>> {
+        find(&fake.calls(), &["docker", "rm"])
+            .iter()
+            .map(|c| c.argv())
+            .collect()
+    };
+
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(listing, DETACHED_EDGE);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        rm(&fake),
+        vec![vec!["docker".to_string(), "rm".into(), EDGE_ID.into()]],
+        "{:#?}",
+        fake.lines()
+    );
+    // Stopped first (its stop grace period applies), never killed with `rm --force`.
+    let all = fake.calls();
+    let stop = find(&all, &["docker", "stop"]);
+    assert_eq!(stop.len(), 1, "{:#?}", fake.lines());
+    assert_eq!(stop[0].argv(), vec!["docker", "stop", EDGE_ID]);
+    assert!(find(&fake.calls(), &["--force"]).is_empty());
+    let calls = fake.calls();
+    let pos = |tokens: &[&str]| {
+        calls
+            .iter()
+            .position(|c| {
+                let argv = c.argv();
+                tokens.iter().all(|t| argv.iter().any(|a| a == t))
+            })
+            .unwrap()
+    };
+    let up = pos(&["up", "-d", "--wait"]);
+    assert!(pos(&["docker", "ps", "--all", "--filter"]) < pos(&["docker", "stop"]));
+    assert!(pos(&["docker", "stop"]) < pos(&["docker", "rm"]));
+    assert!(pos(&["docker", "rm"]) < up);
+    // Ownership is checked again after the removal, before `up`.
+    let ownership: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            let argv = c.argv();
+            ["docker", "ps", "--all", "--filter"]
+                .iter()
+                .all(|t| argv.iter().any(|a| a == t))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(ownership.len(), 2, "{:#?}", fake.lines());
+    assert!(pos(&["docker", "rm"]) < ownership[1] && ownership[1] < up);
+    // The listing is scoped to the project and reads names, networks and labels only.
+    let l = find(&calls, listing);
+    assert_eq!(l.len(), 1);
+    let argv = l[0].argv();
+    assert!(
+        argv.iter()
+            .any(|a| a == "label=com.docker.compose.project=demo_dev"),
+        "{argv:?}"
+    );
+    let format = after(&argv, "--format", 1);
+    assert!(
+        format.contains("{{.ID}}")
+            && format.contains("{{.Networks}}")
+            && format.contains("com.docker.compose.oneoff")
+            && format.contains("com.ferrumedge.bastion.target"),
+        "{format}"
+    );
+    // No volume, network or project-wide removal, and no forced recreation of the rest.
+    assert!(find(&calls, &["down"]).is_empty());
+    assert!(find(&calls, &["volume", "rm"]).is_empty());
+    assert!(find(&calls, &["network", "rm"]).is_empty());
+    assert!(find(&calls, &["--force-recreate"]).is_empty());
+    assert!(
+        doc.to_string().contains("recreated demo_dev-edge-1"),
+        "{doc:#}"
+    );
+
+    // A healthy project (every container attached): a normal deploy removes nothing.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(
+        listing,
+        &format!(
+            "{EDGE_ID}\tdemo_dev-edge-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n\
+             {PG_ID}\tdemo_dev-postgres-1\tdemo_dev_bastion\tFalse\tdemo_dev\tdemo\tdev\tmanaged\tlocal\n"
+        ),
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(rm(&fake).is_empty(), "{:#?}", fake.lines());
+
+    // A listing that cannot be read is not taken as "nothing detached": deploy stops before `up`.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(listing, "<html>proxy error</html>");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6013"), "{doc:#}");
+    assert!(find(&fake.calls(), &["up", "-d", "--wait"]).is_empty());
+    assert!(rm(&fake).is_empty());
+
+    // The issue's path: `up` fails on the port collision, then the printed `--resume` (with the
+    // port free again) finds Edge detached and removes it before `up`.
+    let fake = FakeRunner::new();
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.fail(
+        &["up", "-d", "--wait"],
+        1,
+        "Bind for 127.0.0.1:8000 failed: port is already allocated",
+    );
+    let (code, out, err) = f.run(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{out}{err}");
+    let hint = out
+        .lines()
+        .find(|l| l.starts_with("resume with: "))
+        .unwrap_or_else(|| panic!("{out}{err}"));
+    let run_id = hint.rsplit(' ').next().unwrap().to_string();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    compose_objects(&fake, DEMO_CONTAINERS, DEMO_NETWORKS, DEMO_VOLUMES);
+    fake.ok(listing, DETACHED_EDGE);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev", "--resume", &run_id]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["runId"], run_id.as_str());
+    assert_eq!(rm(&fake).len(), 1, "{:#?}", fake.lines());
+    assert_eq!(rm(&fake)[0].last().map(String::as_str), Some(EDGE_ID));
+    assert!(
+        doc.to_string().contains("recreated demo_dev-edge-1"),
+        "{doc:#}"
+    );
+}
+
 /// `docker compose up` and `down` act on the whole project: both run only when every container,
 /// network and volume of the project (or a same-named network or volume Compose would use)
 /// carries this stack environment's ownership labels.

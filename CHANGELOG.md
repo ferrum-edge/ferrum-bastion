@@ -231,12 +231,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- `validate` refuses an inline VM host in `ferrum_foundry` or `ferrum_nexus` that is not also in
-  `ferrum_edge` (`ferrum_cp` in cp-dp mode) (BST-3079). Foundry and Nexus reach the Edge admin API on
-  their own host's loopback and Bastion exposes it nowhere else, so such a split inventory passed
-  `validate`, `lock` and `render` and then always failed `deploy` at Foundry's readiness gate. The
-  check applies whether or not the product is enabled, since `site.yml` runs the role on every host in
-  the group; `destroy` still runs for such a stack so an earlier deploy can be torn down.
+- Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
+  every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
+  path was never requested, and it left out refused placeholders, so their required 503 was never
+  checked (and a run with only placeholders failed on an empty suite). Routes the suite cannot carry
+  are now probed per route with curl, Anvil is not run on an empty suite, and a suite route without
+  its own result in the Anvil report fails acceptance (#40, #41). The curl route probes now ignore
+  proxy environment variables and fail a route whose transfer breaks after the status line.
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
@@ -256,6 +257,11 @@ All notable changes to this project are documented here. The format follows
   `make lint`) left in `terraform/`; they are also git-ignored.
 - `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
   is unchanged) and the byte-exact golden render outputs under `cli/tests/golden/` are no longer linted.
+- Kubernetes `ferrum-nexus` chart: the retained SQLite `PersistentVolumeClaim` also carries
+  `argocd.argoproj.io/compare-options: IgnoreExtraneous` (merged with any custom compare options),
+  so after switching Nexus from SQLite to PostgreSQL the kept claim no longer holds the Argo CD
+  Application `OutOfSync` and blocks `argocd app wait --sync --health`. `Prune=false` and
+  `helm.sh/resource-policy: keep` are unchanged. Sync this chart revision before switching storage.
 - CLI: blueprint-installed VM fleets (aws-vm-fleet, azure-vmss-fleet, gcp-mig-fleet) silently dropped
   the Edge file-mode resources document: `resources_yaml` is now the content of
   `products.edge.configFile`, and the blueprint's Edge mode variable (`edge_mode` / `mode`) is set
@@ -273,6 +279,14 @@ All notable changes to this project are documented here. The format follows
   key) with `grpcTls.mode` cert-manager or existing: the new `grpcTls.caKubernetesSecret` names a
   CA-only Secret (BST-3077, BST-3078; render BST-4112). `existing` without `kubernetesSecret` on a
   Kubernetes control plane no longer renders plaintext gRPC.
+- Compose: after a port collision during `up` (`port is already allocated`), Docker left Edge
+  created but attached to no network, and every `deploy --resume` kept that container (Compose saw no
+  configuration change), so Edge restarted without name resolution and Foundry never became ready.
+  Before `up`, `deploy` now removes the project's containers that carry this target's ownership
+  labels and are attached to no network, so Compose creates them again; it reports them as
+  `recreated <container>` and leaves volumes and every other container alone. CLI Compose e2e
+  scenario 7 blocks and releases the proxy port, resumes, and checks Edge, Foundry, the unchanged
+  PostgreSQL container and volume, and that a second deploy recreates nothing.
 - Foundry OIDC on Kubernetes renders values the bridge chart accepts (`oauth2Proxy.role`,
   `namespaces`); new `foundry.oidc.role`, `roleClaim` and `namespacesClaim`. Validation checks the
   callback URL and `emailDomains` (BST-3086) and the oauth2-proxy cookie secret length (BST-3087,
@@ -285,6 +299,15 @@ All notable changes to this project are documented here. The format follows
   `ClusterIssuer`, the schema defaults (was `SecretStore` / `Issuer`).
 - `validate` reports `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104) instead of
   leaving it to `render`.
+- `tests/integration/foundry-oidc/run.sh` (`make test-foundry-oidc`): signs in through the
+  `ferrum-foundry` chart's rendered oauth2-proxy configuration with the catalog-pinned oauth2-proxy
+  image and a test OIDC provider, and checks the identity headers Foundry receives (one case per
+  file under `cases/`).
+- Foundry on Kubernetes: the fixed `role` and `namespaces` of `foundry.oidc` reached Foundry
+  base64-encoded (`dmlld2Vy` for `viewer`), so every sign-in without `roleClaim` ended in HTTP 401
+  from `/api/auth/session`. oauth2-proxy v7 forwards `secretSource.value` bytes as written; the chart
+  now passes the fixed values as plain `FOUNDRY_IDENTITY_ROLE` / `FOUNDRY_IDENTITY_NAMESPACES`
+  environment variables of the oauth2-proxy container and injects them with `fromEnv` (#12).
 - `--resume` plans and gates infrastructure again before applying, and every run uses its own plan
   file (`bastion-<run-id>.tfplan`), so a resumed run never applies a plan that was not gated.
   Resuming a provision whose apply had failed now reaches apply.
@@ -299,6 +322,11 @@ All notable changes to this project are documented here. The format follows
   (`FERRUM_EDGE_BACKEND_ALLOW_IPS`, `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` in `bastion.env`), and
   BST-3009/BST-3012 cover Compose (where an unset `allowPrivateUpstreams` keeps the bundle's
   default, `true`).
+- Generated TLS server certificates (admin API, frontend, cp-dp gRPC) carry an Authority Key
+  Identifier, so clients that verify in X.509 strict mode accept them. Python 3.13 and later enable
+  that mode in `ssl.create_default_context()` and rejected the generated chain with `Missing
+  Authority Key Identifier`. Certificates generated before this change are not re-issued
+  automatically; see `docs/security/secrets.md` (#14).
 - Argo CD staging and production use separate destinations; a static check
   (`check-gitops-destinations.py`, run by `tests/e2e/kubernetes/static.sh`) rejects a destination
   shared by two environments.
@@ -314,6 +342,9 @@ All notable changes to this project are documented here. The format follows
   uninstall fails.
 - The Kubernetes Lease is released only at the resourceVersion that run read; a Lease another run
   took over is left in place.
+- `scripts/suite-release.py new` regenerates the generated docs after writing a candidate suite, so
+  `make catalog` (CI) no longer fails on an out-of-date `docs/matrices/compatibility.md` until
+  `make docs` is run by hand. A failing generator fails the command.
 - `destroy --delete-data` checks every namespaced type the API server can list (RBAC objects,
   NetworkPolicies, custom resources) before deleting a namespace, and keeps it when discovery or a
   listing fails.
@@ -331,6 +362,13 @@ All notable changes to this project are documented here. The format follows
 - In cp-dp mode a VM target with inline hosts is validated by what its hosts' groups run, so a
   `role: all` target whose hosts are all data planes needs a reachable control plane (BST-3070,
   BST-3072) and rollout waves order it as a data plane.
+- VM cp-dp: `products.edge.dataPlane.configMaxStaleSeconds` and `configStaleAction` reach the data
+  planes as `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`, as they
+  already did on Kubernetes; the VM render accepted and silently dropped them. The CLI writes them
+  to `group_vars/ferrum_dp/bastion.yml` as the new `ferrum_edge` role variables
+  `ferrum_edge_dp_config_max_stale_seconds` / `ferrum_edge_dp_config_stale_action`, which the role
+  adds to the environment of dp hosts only (over the same names in `ferrum_edge_env`, which
+  hand-written inventories may still use).
 - `kubernetes.createNamespace: false` stops `destroy --delete-data` from deleting a namespace an
   earlier deployment created (reported `skipped`), as documented.
 - Destroy keeps an ExternalSecret or Certificate whose output Secret cannot be read, so a later
@@ -371,6 +409,12 @@ All notable changes to this project are documented here. The format follows
 - `deploy`, `apply`, `provision` and `destroy` re-check deployment identity (and `destroy`
   re-checks deployment evidence) after acquiring the deployment lock, preventing an interactive
   destroy paused at confirmation from acting on stale state.
+- `validate` refuses an inline VM host in `ferrum_foundry` or `ferrum_nexus` that is not also in
+  `ferrum_edge` (`ferrum_cp` in cp-dp mode) (BST-3079). Foundry and Nexus reach the Edge admin API on
+  their own host's loopback and Bastion exposes it nowhere else, so such a split inventory passed
+  `validate`, `lock` and `render` and then always failed `deploy` at Foundry's readiness gate. The
+  check applies whether or not the product is enabled, since `site.yml` runs the role on every host in
+  the group; `destroy` still runs for such a stack so an earlier deploy can be torn down.
 - `destroy` checks Kubernetes cluster/namespace aliasing (BST-5210) before any removal, including
   for an unrecorded target selected with `--target`.
 - Legacy Kubernetes state without per-attempt records reads the preserved deployed render's
