@@ -231,6 +231,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The sample `kubernetes/manifests/resourcequota-example.yaml` refused the api-management gateway
+  Service: it allowed two LoadBalancers but `services.nodeports: "0"`, and a LoadBalancer Service is
+  also allocated a NodePort per port. It now allows six (two LoadBalancers with http, https and
+  https-quic), `kubernetes/README.md` explains the sizing, and `tests/e2e/kubernetes/static.sh` checks
+  the quota against the profile's rendered Services (#36).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

@@ -230,7 +230,9 @@ or use ExternalSecrets.
 - `networkpolicy-baseline.yaml`: default-deny ingress for the namespace; the charts add their own
   allow rules. `networkpolicy-egress-example.yaml`: optional egress lockdown for Foundry.
 - `resourcequota-example.yaml`, `limitrange-example.yaml`: starting points, sized for the
-  api-management profile.
+  api-management profile. A `LoadBalancer` Service also takes one NodePort per port from
+  `services.nodeports` (the gateway Service has one port, two with frontend TLS, three with HTTP/3);
+  the example allows two load balancers with three ports each. Raise both values for more Services.
 - `rbac/edge-k8s-secret-sources.yaml`: only for `k8s://` secret sources; no product uses Leases.
 - `externalsecrets/`: External Secrets Operator (`external-secrets.io/v1`) stores for AWS Secrets
   Manager, Azure Key Vault, Google Secret Manager and Vault/OpenBao (all named `bastion-secrets`),
