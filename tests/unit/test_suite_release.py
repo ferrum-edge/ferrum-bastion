@@ -169,7 +169,8 @@ class FakeUpstream(sr.Upstream):
             ("ferrum-edge/ferrum-nexus", "contracts/ferrum-contracts/PIN"): "tag contracts-edge-1.1.0\ncommit abc\n" + h("x") + "  fixtures/a.json\n",
             ("ferrum-edge/ferrum-edge-git-forge-ops", "contracts/ferrum-contracts/PIN"): "tag contracts-edge-1.1.0\ncommit abc\nedge_version v1.1.0\n",
             ("ferrum-edge/ferrum-anvil", "contracts/ferrum-contracts/PIN"): "tag contracts-edge-1.1.0\ncommit abc\n",
-            ("ferrum-edge/ferrum-anvil", "crates/anvil-diagnostics/tests/fixtures/alloy/PIN"): f"commit {commit('ferrum-edge/ferrum-alloy', 'v1.1.0')}\nrun 1\n",
+            # As at anvil-v1.1.0: the fixture's producer is the historical Alloy 1.0.0 (#35).
+            ("ferrum-edge/ferrum-anvil", "crates/anvil-diagnostics/tests/fixtures/alloy/PIN"): f"commit {self.catalog.entry('alloy', '1.0.0')['commit']}\nrun 1\n",
         }
         if (repo, ref) not in self.known:
             return None
@@ -427,6 +428,40 @@ class ReleaseFlowTest(CheckoutCase):
         code, out = self.tool("new", "2026.12.4", "--from", "2026.12.0")
         self.assertNotEqual(code, 0, out)
         self.assertIn("scripts/gen-docs.py failed: generator broke", out)
+
+    def test_anvil_alloy_fixture_pin_is_provenance_not_a_requirement(self):
+        """#35: Anvil 1.1.0's diagnostic fixture was produced by Alloy 1.0.0. That is test
+        provenance, not a pairing Anvil declares: the 1.1.0 family must form a candidate, with
+        the pairing left to verify by hand."""
+        sets = ["--set", "contracts=contracts-edge-1.1.0", "--set", "edge=1.1.0", "--set", "foundry=1.1.0",
+                "--set", "nexus=1.1.0", "--set", "gitforgeops=1.1.0", "--set", "migration=1.0.2",
+                "--set", "anvil=1.1.0"]
+        # Alloy left at 1.0.0 is still refused: Alloy 1.0.0 declares Edge 1.0.1 and its contracts.
+        code, out = self.tool("new", "2027.01.0", *sets)
+        self.assertEqual(code, 2, out)
+        self.assertIn("alloy 1.0.0 requires edge 1.0.1, the suite would pin 1.1.0", out)
+        self.assertNotIn("requires alloy", out)
+        # Migration declares its Edge pairing in prose only: the maintainer confirms it by hand.
+        path = self.root / "catalog/products/migration.yaml"
+        head, sep, rest = path.read_text(encoding="utf-8").partition("    - version: 1.0.2\n")
+        path.write_text(head + sep + rest.replace("edge: 1.0.1", "edge: 1.1.0", 1), encoding="utf-8")
+        code, out = self.tool("new", "2027.01.0", *sets, "--set", "alloy=1.1.0")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("requires alloy", out)
+        # the Anvil entry was added by the refused run; the candidate's checklist still names the pairing
+        self.assertIn("anvil 1.1.0: declares no Alloy pairing", out)
+        self.assertIn("from Alloy 1.1.0 into it before promoting", out)
+        d = sr.derive(sr.Catalog.load(self.root), self.up, "anvil", "1.1.0")
+        self.assertNotIn("alloy", d.entry["requires"])
+        self.assertTrue(any("produced by Alloy 1.0.0" in v for v in d.verify), d.verify)
+        anvil = next(v for v in yaml.safe_load(self.read("catalog/products/anvil.yaml"))["spec"]["versions"] if v["version"] == "1.1.0")
+        self.assertNotIn("alloy", anvil["requires"])
+        self.assertNotIn("crates/anvil-diagnostics/tests/fixtures/alloy/PIN", anvil.get("declaredIn") or [])
+        suite = yaml.safe_load(self.read("catalog/releases/2027.01.0.yaml"))
+        self.assertEqual(suite["spec"]["products"]["anvil"], "1.1.0")
+        self.assertEqual(suite["spec"]["products"]["alloy"], "1.1.0")
+        verify = self.script("verify-catalog.py")
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
 
     def test_sync_check_reports_a_pin_left_on_an_older_suite(self):
         self.adopt_everything()
