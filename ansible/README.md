@@ -214,6 +214,46 @@ installer per host: re-rendered user data no longer applies to it.
   `ferrum` group's GID. The container method runs Edge as `ferrum_edge_uid:ferrum_edge_gid`, so it
   refuses an existing account with other IDs before changing anything; set both to that account's
   IDs, or migrate the account yourself with Edge stopped.
+- Nexus runs as `ferrum-nexus` (UID/GID 65531, `ferrum_nexus_uid` / `ferrum_nexus_gid_runtime`), a
+  system account without a login shell that the role creates and that owns `ferrum_nexus_data_dir`
+  (mode 0750) and so the SQLite database. The role refuses IDs another account or group already
+  holds, and an existing `ferrum-nexus` account or group with other IDs (it never renumbers one).
+  An inventory that pins `ferrum_nexus_uid: 1000` (the image's former runtime UID) is refused where
+  a login account holds that UID: drop the override or choose unused IDs. The account and group are
+  created early in the role, before its `NEXUS_SECRET_KEY` checks; a deploy those checks refuse
+  keeps them (and the `ferrum` group, the configuration directory and the data directory's identity
+  record), and leaves a running Nexus, its settings files and its data as they were.
+- **Upgrading a host where Nexus ran as UID 1000.** The first run after the upgrade moves the data
+  directory an earlier version created for UID 1000 to `ferrum-nexus`, and Nexus is down while it
+  does: from the stop of its unit and container until the new unit starts it at the end of the
+  role. Before stopping anything the role walks the directory read-only and refuses (Nexus keeps
+  running) a mount below it, a file of the old owner with more than one hard link, a subdirectory
+  that is neither the old owner's nor root's (or root's but writable by others or with an ACL), a
+  container runtime it cannot reach in the unit's clean environment, and processes whose open
+  files it cannot inspect. With Nexus stopped it refuses a container that still runs and a
+  process of another account (not root) that has a file below the directory open; those messages
+  say that Nexus is stopped and how to start it again. The move itself changes ownership without
+  following links (each directory is opened relative to its parent, and changes owner before it is
+  read), stays on the data directory's filesystem, gives only the old owner's entries to
+  `ferrum-nexus` (root's `.bastion-id` and key marker stay root's), removes POSIX ACLs from the
+  directory and every moved entry, and clears their group and other write bits. While it runs the
+  directory belongs to root (mode 0700), holding root's record of the move
+  (`.bastion-nexus-owner-move.json`), and it gets `ferrum-nexus` last. A move that is interrupted,
+  or refused after it has started, therefore leaves a directory only root can enter, and the next
+  run finishes it (with the same `ferrum_nexus_uid` and `ferrum_nexus_gid_runtime`: the role refuses
+  to finish it with other IDs). Until then Nexus stays stopped, and its old unit, still enabled,
+  cannot use the moved files, so a reboot in between leaves it failing to start. The same holds
+  when the run fails after the move but before the new unit is installed. A refusal with Nexus
+  stopped but before the move starts changes nothing else: the old unit stays enabled, so a reboot
+  or `systemctl start ferrum-nexus.service` starts Nexus as it was.
+  To resolve a hard-link refusal, find the file's other names on its own filesystem
+  (`find "$(findmnt -n -o TARGET -T FILE)" -xdev -samefile FILE`) and remove those outside the data
+  directory, and any second name inside it; Nexus's files need only one name. Descriptors a
+  process opened before the move keep the access they had; the role refuses such processes while
+  it can see them, and a reboot after the upgrade ends any it cannot. Change
+  `ferrum_nexus_container_name` or `ferrum_nexus_container_runtime` in a later run, not in the run
+  that moves the directory: the role stops the old unit but checks only the configured container.
+  `bastion_remove_data=true` removes the account and group only when they carry these IDs.
 - Foundry binds `127.0.0.1:8080` and Nexus `127.0.0.1:8787` by default; publish them through an
   identity-aware TLS proxy (Foundry trusted-proxy mode needs one: for example the upstream
   oauth2-proxy + nginx starter). The roles do not install that proxy.

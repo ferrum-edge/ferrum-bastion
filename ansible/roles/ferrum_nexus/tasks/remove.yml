@@ -129,3 +129,43 @@
     ferrum_host_remove_product: nexus
     ferrum_host_remove_configured_dir: "{{ ferrum_nexus_data_dir }}"
   when: bastion_remove_data | default(false) | bool
+
+# Only the account and group the role creates (these names with these IDs): an installation from
+# before the dedicated account, or an unrelated account of the same name, is left alone.
+- name: Look up the Nexus runtime account before removal
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ ferrum_nexus_user }}"
+    fail_key: false
+  register: ferrum_nexus_remove_user_getent
+  when: bastion_remove_data | default(false) | bool
+
+- name: Remove the Nexus runtime user (bastion_remove_data=true only)
+  ansible.builtin.user:
+    name: "{{ ferrum_nexus_user }}"
+    state: absent
+  when:
+    - bastion_remove_data | default(false) | bool
+    - ferrum_nexus_remove_user | default([], true) | length > 0
+    - ferrum_nexus_remove_user[1:3] == [ferrum_nexus_uid | string, ferrum_nexus_gid_runtime | string]
+  vars:
+    ferrum_nexus_remove_user: "{{ ferrum_nexus_remove_user_getent.ansible_facts.getent_passwd[ferrum_nexus_user] }}"
+
+- name: Look up the Nexus runtime group before removal
+  ansible.builtin.getent:
+    database: group
+    key: "{{ ferrum_nexus_runtime_group }}"
+    fail_key: false
+  register: ferrum_nexus_remove_group_getent
+  when: bastion_remove_data | default(false) | bool
+
+- name: Remove the Nexus runtime group (bastion_remove_data=true only)
+  ansible.builtin.group:
+    name: "{{ ferrum_nexus_runtime_group }}"
+    state: absent
+  when:
+    - bastion_remove_data | default(false) | bool
+    - ferrum_nexus_remove_group | default([], true) | length > 0
+    - ferrum_nexus_remove_group[1] == (ferrum_nexus_gid_runtime | string)
+  vars:
+    ferrum_nexus_remove_group: "{{ ferrum_nexus_remove_group_getent.ansible_facts.getent_group[ferrum_nexus_runtime_group] }}"

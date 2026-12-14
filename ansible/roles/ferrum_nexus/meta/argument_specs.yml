@@ -23,10 +23,18 @@ argument_specs:
         description: GID of the shared ferrum group when the role creates it. An existing group keeps its GID.
       ferrum_nexus_data_dir:
         type: path
+      ferrum_nexus_user:
+        type: str
+        description: System account Nexus runs as and that owns ferrum_nexus_data_dir (created by the role).
+      ferrum_nexus_runtime_group:
+        type: str
+        description: Primary group of ferrum_nexus_user (created by the role).
       ferrum_nexus_uid:
         type: int
+        description: UID of ferrum_nexus_user; refused when another account holds it, or 0.
       ferrum_nexus_gid_runtime:
         type: int
+        description: GID of ferrum_nexus_runtime_group; refused when another group holds it, or 0.
       ferrum_nexus_host:
         type: str
       ferrum_nexus_port:

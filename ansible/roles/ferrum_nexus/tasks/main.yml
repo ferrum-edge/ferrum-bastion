@@ -93,6 +93,9 @@
     gid: "{{ omit if ferrum_nexus_group_entry.rc == 0 else ferrum_nexus_gid }}"
     system: true
 
+- name: Set up the Nexus runtime account
+  ansible.builtin.include_tasks: identity.yml
+
 - name: Create the configuration directory
   ansible.builtin.file:
     path: "{{ ferrum_nexus_config_dir }}"
@@ -105,8 +108,9 @@
   ansible.builtin.file:
     path: "{{ ferrum_nexus_data_dir }}"
     state: directory
-    owner: "{{ ferrum_nexus_uid }}"
-    group: "{{ ferrum_nexus_gid_runtime }}"
+    # The previous owner until data_owner.yml moves the directory (after the refusal checks below).
+    owner: "{{ ferrum_nexus_data_owner_stat.stat.uid if ferrum_nexus_data_owner_moves | bool else ferrum_nexus_uid }}"
+    group: "{{ ferrum_nexus_data_owner_stat.stat.gid if ferrum_nexus_data_owner_moves | bool else ferrum_nexus_gid_runtime }}"
     mode: "0750"
 
 - name: Record resolved Nexus data directory identity in bastion.json
@@ -170,15 +174,6 @@
     argv: ["{{ ferrum_nexus_runtime_bin }}", pull, "{{ ferrum_nexus_image }}"]
   when: ferrum_nexus_image_inspect.rc != 0
   changed_when: true
-  notify: Restart ferrum-nexus
-
-- name: Write non-secret settings
-  ansible.builtin.template:
-    src: ferrum-nexus.env.j2
-    dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
-    owner: root
-    group: "{{ ferrum_nexus_group }}"
-    mode: "0640"
   notify: Restart ferrum-nexus
 
 - name: Compute SHA-256 fingerprint of incoming NEXUS_SECRET_KEY
@@ -278,6 +273,21 @@
     - not ferrum_nexus_existing_secrets_stat.stat.exists
     - not ferrum_nexus_key_marker_stat.stat.exists
     - (ferrum_nexus_existing_data_files.matched | default(0)) > 0
+
+- name: Move the data directory to the Nexus runtime account
+  ansible.builtin.include_tasks: data_owner.yml
+  when: ferrum_nexus_data_owner_moves | bool
+
+# After the refusal checks and the move, so a deploy they refuse leaves the settings a stopped Nexus
+# would start with as they were.
+- name: Write non-secret settings
+  ansible.builtin.template:
+    src: ferrum-nexus.env.j2
+    dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.env"
+    owner: root
+    group: "{{ ferrum_nexus_group }}"
+    mode: "0640"
+  notify: Restart ferrum-nexus
 
 - name: Persist non-secret NEXUS_SECRET_KEY SHA-256 fingerprint marker
   ansible.builtin.copy:

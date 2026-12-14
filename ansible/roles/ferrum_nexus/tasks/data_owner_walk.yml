@@ -1,0 +1,487 @@
+# The ownership move of data_owner.yml, as one helper (ferrum_nexus_data_owner_mode):
+#   scan  read-only: refuses what the move would refuse and reports what it would change. Runs before
+#         Nexus stops, so a refused deploy leaves a running Nexus running.
+#   move  with Nexus stopped: scans again, then writes a move record (root's, inside the directory,
+#         ferrum_nexus_data_owner_record) and closes the directory to every account but root (0700)
+#         before anything else changes. The directory itself gets the Nexus account last and the record
+#         goes after it, so a move that is refused or interrupted half way leaves a directory only root
+#         can enter, and the next run (identity.yml sees the record) finishes it.
+# The walk never resolves a path again: every directory is opened relative to its parent's descriptor
+# with O_NOFOLLOW and compared (device and inode) with what was listed; owners, modes and ACLs change
+# through descriptors, or through fchownat(AT_SYMLINK_NOFOLLOW) for a symbolic link. It stays on the data
+# directory's filesystem and mount (st_dev and the descriptor's mount ID), and refuses mounts below it.
+# A directory is closed (new owner, no ACL, no group or other write) before it is listed, so the
+# previous owner can no longer add, rename or link entries in a directory once it has been read; a
+# directory of root or another account must already be closed. Only entries the previous owner holds
+# change hands (root's .bastion-id and key marker stay root's). Each moved entry loses its POSIX ACLs
+# and its group and other write bits. Refused: a moved regular file with another hard link (the
+# operator removes the other names), and, once Nexus is stopped, a non-root process that holds files
+# below the directory open (or as its working or root directory, or mapped). Memory grows with the
+# number of entries only by one inode number each (for that check).
+# Runs with python -I from / (ferrum_host's helpers use the same interpreter), so the working directory
+# and PYTHON* variables cannot change what it imports.
+- name: Run the Nexus data directory owner helper
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
+      - -c
+      - |
+        import errno, json, os, re, stat, sys
+
+        mode, configured, record_name = sys.argv[1], sys.argv[2], sys.argv[3]
+        arg_old_uid, new_uid, new_gid = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
+        if mode not in ("scan", "move") or "/" in record_name or record_name in ("", ".", ".."):
+            sys.exit("bad arguments")
+        moving = mode == "move"
+        # Root in the role; the caller itself when tests run the helper without root.
+        LOCK_UID, LOCK_GID = os.geteuid(), os.getegid()
+        ACCESS_ACL, DEFAULT_ACL = "system.posix_acl_access", "system.posix_acl_default"
+        GO_WRITE = stat.S_IWGRP | stat.S_IWOTH
+        NO_ACL = (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP)
+        SHOWN = 20
+        state = {"changed": False, "resuming": False}
+
+
+        class Sample(object):
+            # A count and the first SHOWN items, so memory does not grow with the tree.
+            def __init__(self):
+                self.n, self.items = 0, []
+
+            def add(self, item):
+                self.n += 1
+                if len(self.items) < SHOWN:
+                    self.items.append(item)
+
+            def text(self):
+                more = " and %d more" % (self.n - len(self.items)) if self.n > len(self.items) else ""
+                return ", ".join(self.items) + more
+
+
+        acl_removed, write_cleared = Sample(), Sample()
+
+
+        def q(path):
+            # Quoted, with control characters and undecodable bytes escaped.
+            return json.dumps(path)
+
+
+        def refuse(msg):
+            if state["changed"] or state["resuming"]:
+                # This run changed something, or an earlier one did (the directory is root's by then).
+                tail = ("Nexus is stopped and the move is unfinished (recorded in %s inside the directory, "
+                        "which only root can enter until the move completes): Nexus stays stopped until this "
+                        "is resolved and the deploy runs again, which finishes the move, installs the new unit "
+                        "and starts Nexus." % q(record_name))
+            elif not moving:
+                tail = "Nothing was changed and Nexus was not stopped."
+            else:
+                tail = ("Nexus was stopped for the move and nothing else was changed: resolve this and run "
+                        "the deploy again, or start Nexus as it was with 'systemctl start ferrum-nexus.service'.")
+            sys.exit("Refusing to give %s to the Nexus account: %s %s" % (q(configured), msg, tail))
+
+
+        def fd_mnt_id(fd):
+            try:
+                with open("/proc/self/fdinfo/%d" % fd, encoding="ascii", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("mnt_id:"):
+                            return int(line.split()[1])
+            except FileNotFoundError:
+                return None
+            return None
+
+
+        def has_acl(target):
+            try:
+                os.getxattr(target, ACCESS_ACL)
+                return True
+            except OSError as e:
+                if e.errno in NO_ACL:
+                    return False
+                raise
+
+
+        def drop_acls(target, path, is_dir):
+            # Filesystems without ACL support answer ENOTSUP: nothing to remove there.
+            for name in (ACCESS_ACL, DEFAULT_ACL) if is_dir else (ACCESS_ACL,):
+                try:
+                    os.removexattr(target, name)
+                    acl_removed.add(path)
+                except OSError as e:
+                    if e.errno not in NO_ACL:
+                        raise
+
+
+        def close_mode(target, path):
+            current = stat.S_IMODE(os.stat(target).st_mode)
+            if current & GO_WRITE:
+                os.chmod(target, current & ~GO_WRITE)
+                write_cleared.add(path)
+
+
+        def mounts_below(top_real):
+            prefix = top_real.rstrip("/") + "/"
+            found = set()
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as fh:
+                for line in fh:
+                    fields = line.split(" ")
+                    if len(fields) > 4:
+                        point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+                        if point.startswith(prefix):
+                            found.add(point)
+            return sorted(found)
+
+
+        def holders(inodes, dev):
+            # Non-root processes with a file below the directory open, as cwd or root, or mapped.
+            found = Sample()
+            me = os.getpid()
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit() or int(pid) == me:
+                    continue
+                base = "/proc/" + pid
+                try:
+                    with open(base + "/status", encoding="utf-8", errors="replace") as fh:
+                        uids = [line.split()[1:] for line in fh if line.startswith("Uid:")]
+                    with open(base + "/comm", encoding="utf-8", errors="replace") as fh:
+                        comm = fh.read().strip()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if not uids or not any(int(u) for u in uids[0]):
+                    continue
+                targets, unreadable, hit = [base + "/cwd", base + "/root"], False, False
+                for sub in ("fd", "map_files"):
+                    try:
+                        targets.extend("%s/%s/%s" % (base, sub, n) for n in os.listdir(base + "/" + sub))
+                    except PermissionError:
+                        unreadable = True
+                    except OSError:
+                        pass
+                for target in targets:
+                    try:
+                        st = os.stat(target)
+                    except PermissionError:
+                        unreadable = True
+                        continue
+                    except OSError:
+                        continue
+                    if st.st_dev == dev and st.st_ino in inodes:
+                        hit = True
+                        break
+                # Without root only the caller's own processes can be read (tests); as root an
+                # unreadable process is refused rather than assumed harmless.
+                if hit or (unreadable and os.geteuid() == 0):
+                    found.add("PID %s (%s, UID %s%s)" % (pid, q(comm), uids[0][1], "" if hit else ", not readable"))
+            return found
+
+
+        def open_top():
+            real = os.path.realpath(configured)
+            parent, base = os.path.split(real)
+            if not base:
+                refuse("it resolves to %s." % q(real))
+            pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                top = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
+            except OSError as e:
+                refuse("%s cannot be opened as a directory without following a link (%s)." % (q(real), e.strerror))
+            finally:
+                os.close(pfd)
+            return real, top
+
+
+        def read_record(top):
+            # ((old UID, new UID, new GID) or None, whether the name exists). Only a single-link
+            # regular file of LOCK_UID counts: the previous owner may have put anything there while it
+            # owned the directory.
+            try:
+                st = os.lstat(record_name, dir_fd=top)
+            except FileNotFoundError:
+                return None, False
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != LOCK_UID or st.st_nlink != 1:
+                return None, True
+            fd = os.open(record_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=top)
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                fst = os.fstat(fh.fileno())
+                if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                    return None, True
+                try:
+                    data = json.loads(fh.read(4096))
+                    rec = (int(data["uid"]), int(data["new_uid"]), int(data["new_gid"]))
+                except (ValueError, KeyError, TypeError):
+                    return None, True
+            return (rec if rec[0] != 0 else None), True
+
+
+        def write_record(top, old_uid, old_gid):
+            # Whatever holds the name goes: a directory is renamed aside (it is then walked like any
+            # other entry), anything else unlinked (a hard link loses only this name).
+            try:
+                st = os.lstat(record_name, dir_fd=top)
+                if stat.S_ISDIR(st.st_mode):
+                    os.rename(record_name, "%s.%d.aside" % (record_name, st.st_ino), src_dir_fd=top, dst_dir_fd=top)
+                else:
+                    os.unlink(record_name, dir_fd=top)
+            except FileNotFoundError:
+                pass
+            fd = os.open(record_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                         dir_fd=top)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"uid": old_uid, "gid": old_gid, "new_uid": new_uid, "new_gid": new_gid}, fh)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.fsync(top)
+
+
+        def closed_problem(fd, st):
+            # A directory of root or another account must be one the previous owner cannot change.
+            if st.st_uid not in (0, LOCK_UID):
+                return "owned by UID %d" % st.st_uid
+            if st.st_mode & stat.S_IWOTH or (st.st_mode & stat.S_IWGRP and st.st_gid not in (0, LOCK_GID)):
+                return "writable by others"
+            if has_acl(fd):
+                return "carries an ACL"
+            return None
+
+
+        def walk(top, real, root_mnt, on_dir, on_entry):
+            # Depth first; on_dir runs on each directory below the top before it is listed (the move
+            # closes it there). Returns the inode numbers seen, for the open-file check.
+            root_dev = os.fstat(top).st_dev
+            inodes = set([os.fstat(top).st_ino])
+
+            def open_same(dfd, name, path, st, flags):
+                try:
+                    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                except FileNotFoundError:
+                    if not moving:
+                        return None, None
+                    refuse("%s disappeared while it was moved." % q(path))
+                except OSError as e:
+                    refuse("%s changed while it was read (%s)." % (q(path), e.strerror))
+                fst = os.fstat(fd)
+                if ((fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+                        or stat.S_IFMT(fst.st_mode) != stat.S_IFMT(st.st_mode)):
+                    os.close(fd)
+                    refuse("%s changed while it was read." % q(path))
+                if fd_mnt_id(fd) != root_mnt:
+                    os.close(fd)
+                    refuse("%s is on another mount." % q(path))
+                return fd, fst
+
+            stack = [(top, real, iter(sorted(os.listdir(top))))]
+            try:
+                while stack:
+                    dfd, dpath, names = stack[-1]
+                    name = next(names, None)
+                    if name is None:
+                        stack.pop()
+                        if dfd != top:
+                            os.close(dfd)
+                        continue
+                    if dfd == top and name == record_name:
+                        continue
+                    path = dpath + "/" + name
+                    try:
+                        st = os.lstat(name, dir_fd=dfd)
+                    except FileNotFoundError:
+                        # A running Nexus (the scan) creates and deletes journal files; Nexus is stopped
+                        # and every directory closed before the move lists it, so there it is refused.
+                        if not moving:
+                            continue
+                        raise
+                    if st.st_dev != root_dev:
+                        refuse("%s is on another filesystem." % q(path))
+                    inodes.add(st.st_ino)
+                    if stat.S_ISDIR(st.st_mode):
+                        cfd, cst = open_same(dfd, name, path, st, os.O_RDONLY | os.O_DIRECTORY)
+                        if cfd is None:
+                            continue
+                        stack.append((cfd, path, iter(())))
+                        on_dir(cfd, path, cst)
+                        stack[-1] = (cfd, path, iter(sorted(os.listdir(cfd))))
+                    elif stat.S_ISLNK(st.st_mode):
+                        on_entry(dfd, name, path, st, None, None)
+                    else:
+                        efd, est = open_same(dfd, name, path, st, os.O_PATH)
+                        if efd is None:
+                            continue
+                        try:
+                            on_entry(dfd, name, path, st, efd, est)
+                        finally:
+                            os.close(efd)
+            finally:
+                for dfd, _, _ in stack:
+                    if dfd != top:
+                        os.close(dfd)
+            return root_dev, inodes
+
+
+        try:
+            if not os.path.isdir("/proc/self/fd") or not os.path.isfile("/proc/self/mountinfo"):
+                refuse("/proc is not available to check descriptors and mounts.")
+            real, top = open_top()
+            tst = os.fstat(top)
+            root_mnt = fd_mnt_id(top)
+            if root_mnt is None:
+                refuse("the mount of %s cannot be determined." % q(real))
+
+            # A move this helper started has closed the directory (LOCK_UID, or the Nexus account once
+            # it completed) and left its record; otherwise the directory still has its previous owner.
+            rec, rec_present = read_record(top)
+            resuming = rec is not None and tst.st_uid in (LOCK_UID, rec[1], new_uid)
+            if resuming:
+                old_uid = rec[0]
+                state["resuming"] = True
+                if rec[1:] != (new_uid, new_gid):
+                    refuse("the unfinished move gives UID %d's entries to %d:%d, not %d:%d. Finish it with "
+                           "those IDs (ferrum_nexus_uid and ferrum_nexus_gid_runtime), then change them in a later run."
+                           % (rec[0], rec[1], rec[2], new_uid, new_gid))
+            elif tst.st_uid == arg_old_uid and tst.st_uid != 0:
+                old_uid = tst.st_uid
+            elif rec_present and tst.st_uid in (LOCK_UID, new_uid):
+                refuse("%s in it is not a move record this role wrote; delete it once the directory's "
+                       "owners are checked by hand." % q(record_name))
+            else:
+                refuse("its owner changed to UID %d during the deploy." % tst.st_uid)
+            if not resuming and rec_present and stat.S_ISDIR(os.lstat(record_name, dir_fd=top).st_mode):
+                refuse("%s in it is a directory; the role writes its move record under that name: remove it "
+                       "and run again." % q(record_name))
+            below = mounts_below(real)
+            if below:
+                refuse("filesystems are mounted below it (%s). The role does not change owners across mounts: "
+                       "with Nexus stopped, give the entries the previous owner holds to %d:%d yourself (and "
+                       "remove their ACLs), then the directory itself, and run again."
+                       % (", ".join(q(p) for p in below[:SHOWN]), new_uid, new_gid))
+
+            to_move, linked, still_open = Sample(), Sample(), Sample()
+
+            def scan_dir(fd, path, st):
+                if st.st_uid == old_uid:
+                    to_move.add(path)
+                elif st.st_uid != new_uid:  # the move closes the Nexus account's directories too
+                    problem = closed_problem(fd, st)
+                    if problem:
+                        still_open.add("%s (%s)" % (q(path), problem))
+
+            def scan_entry(dfd, name, path, st, efd, est):
+                if st.st_uid == old_uid:
+                    to_move.add(path)
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                        linked.add(q(path))
+
+            if not resuming:
+                to_move.add(real)
+            dev, inodes = walk(top, real, root_mnt, scan_dir, scan_entry)
+            if linked.n:
+                refuse("files owned by UID %d have other hard links: %s. Nexus's files must have a single "
+                       "name; find the other names with 'find \"$(findmnt -n -o TARGET -T FILE)\" -xdev -samefile "
+                       "FILE' (the file's own filesystem), remove those outside the data directory and any "
+                       "second name inside it, and run again."
+                       % (old_uid, linked.text()))
+            if still_open.n:
+                refuse("directories below it that are not UID %d's must be root's, without write bits for "
+                       "others and without ACLs: %s. Give them to root and close them, or remove them, and "
+                       "run again." % (old_uid, still_open.text()))
+            report = {"mode": mode, "count": to_move.n, "entries": to_move.items}
+            if not moving:
+                # The open-file check needs Nexus stopped; whether it can read every process does not.
+                unreadable = holders(set(), dev)
+                if unreadable.n:
+                    refuse("the open-file check the move makes once Nexus is stopped cannot read these "
+                           "processes: %s." % unreadable.text())
+
+            if moving:
+                held = holders(inodes, dev)
+                inodes = None
+                if held.n:
+                    refuse("processes of other accounts hold files below it: %s. End them (or reboot the host) "
+                           "and run again." % held.text())
+                if not resuming:
+                    write_record(top, old_uid, tst.st_gid)
+                # Closed to every account but root before anything below changes; the Nexus account
+                # gets the directory last.
+                os.chown(top, LOCK_UID, LOCK_GID)
+                state["changed"] = True
+                drop_acls(top, real, True)
+                os.chmod(top, 0o700)
+                if read_record(top)[0] != (old_uid, new_uid, new_gid):
+                    write_record(top, old_uid, tst.st_gid)
+                moved = Sample()
+
+                def fix(target, path, is_dir):
+                    # Owner first, so the previous owner can no longer change ACLs or modes afterwards.
+                    os.chown(target, new_uid, new_gid)
+                    moved.add(path)
+                    drop_acls(target, path, is_dir)
+                    close_mode(target, path)
+
+                def move_dir(fd, path, st):
+                    if st.st_uid == old_uid:
+                        fix(fd, path, True)
+                    elif st.st_uid == new_uid:
+                        # Moved by an interrupted run, perhaps before its ACLs and modes were closed.
+                        drop_acls(fd, path, True)
+                        close_mode(fd, path)
+                    else:
+                        problem = closed_problem(fd, st)
+                        if problem:
+                            refuse("%s is %s; it must be root's, without write bits for others and without "
+                                   "ACLs." % (q(path), problem))
+
+                def move_entry(dfd, name, path, st, efd, est):
+                    if st.st_uid != old_uid:
+                        return
+                    if stat.S_ISLNK(st.st_mode):
+                        # A link's own owner; the directory holding it is closed, so the name is stable.
+                        os.chown(name, new_uid, new_gid, dir_fd=dfd, follow_symlinks=False)
+                        moved.add(path)
+                        after = os.lstat(name, dir_fd=dfd)
+                        if (after.st_dev, after.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISLNK(after.st_mode):
+                            refuse("%s changed while it was moved." % q(path))
+                        return
+                    if est.st_uid != old_uid:
+                        return
+                    if stat.S_ISREG(est.st_mode) and est.st_nlink > 1:
+                        refuse("%s has another hard link; remove the other names and run again." % q(path))
+                    # An O_PATH descriptor opens no content; /proc/self/fd/N reaches exactly that inode.
+                    fix("/proc/self/fd/%d" % efd, path, False)
+                    if stat.S_ISREG(est.st_mode) and os.fstat(efd).st_nlink > 1:
+                        refuse("%s gained another hard link while it was moved; remove the other names and "
+                               "run again." % q(path))
+
+                dev, inodes = walk(top, real, root_mnt, move_dir, move_entry)
+                held = holders(inodes, dev)
+                inodes = None
+                if held.n:
+                    refuse("processes of other accounts hold files below it: %s. End them (or reboot the host) "
+                           "and run again." % held.text())
+                # The directory last, then the record: an interruption in between leaves the record, and
+                # the next run finds nothing left to move and finishes.
+                os.chown(top, new_uid, new_gid)
+                drop_acls(top, real, True)
+                os.chmod(top, 0o750)
+                moved.add(real)
+                os.unlink(record_name, dir_fd=top)
+                os.fsync(top)
+                report = {"mode": mode, "count": moved.n, "entries": moved.items}
+            report["acl_removed"] = acl_removed.items
+            report["write_cleared"] = write_cleared.items
+            report["changed"] = state["changed"]
+            print(json.dumps(report, sort_keys=True))
+        except OSError as e:
+            refuse("%s (%s)." % (e.strerror or e, q(e.filename) if e.filename else "no path"))
+      - "{{ ferrum_nexus_data_owner_mode }}"
+      - "{{ ferrum_nexus_data_dir }}"
+      - "{{ ferrum_nexus_data_owner_record }}"
+      - "{{ ferrum_nexus_data_owner_stat.stat.uid }}"
+      - "{{ ferrum_nexus_uid }}"
+      - "{{ ferrum_nexus_gid_runtime }}"
+    chdir: /
+  register: ferrum_nexus_data_owner_result
+  changed_when: >-
+    ferrum_nexus_data_owner_result.stdout is search('"changed": true')
+  check_mode: false
+  notify: Restart ferrum-nexus

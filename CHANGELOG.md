@@ -720,6 +720,20 @@ All notable changes to this project are documented here. The format follows
   provider that returns a new ID token on refresh (chart and Compose READMEs). Compose: recreate
   the `proxy` container after updating the bundle (nginx reads `config/nginx/` only at start); with
   the old nginx configuration the refreshed cookie never reaches the browser.
+- VM Nexus (`ferrum_nexus` role) runs as `ferrum-nexus` (UID/GID 65531), a system account without
+  a login shell that the role creates, instead of the image's UID 1000, which on most hosts is the
+  first login account and so owned the portal's SQLite database. The role refuses a UID or GID
+  another account or group holds, so an inventory that sets `ferrum_nexus_uid: 1000` is now refused
+  where a login account holds that UID. On the first run after the upgrade Nexus is briefly down:
+  the role stops it and moves the existing data directory's UID 1000 entries to `ferrum-nexus`,
+  changing ownership without following links and on the directory's filesystem only, removing
+  their POSIX ACLs and group and other write bits, and starts it again with the new unit. Checks
+  that do not need Nexus stopped (mounts below the directory, hard-linked files of the old owner,
+  subdirectories others may write to, a container runtime that cannot be reached) refuse before it
+  stops; a process of another account with files below the directory open refuses the move once it
+  has. A move interrupted, or refused after it has started, leaves the directory to root alone and
+  is finished by the next run; Nexus stays stopped until then. See the upgrade note in `ansible/README.md` (a reboot
+  after the upgrade is recommended).
 - Compose deploy and destroy refuse a project holding containers, networks or volumes without this
   stack environment's ownership labels (BST-5307).
 - Each target's last successful deployment is recorded in
