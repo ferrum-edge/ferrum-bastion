@@ -16732,6 +16732,136 @@ fn external_secret_nexus_db_switch_records_storage_before_applying_manifest() {
     );
 }
 
+/// Issue #63: Compose applies `products.edge.admin.readOnly` and `jwtAudience`. They go to the
+/// runtime env files (Edge `FERRUM_ADMIN_READ_ONLY` / `FERRUM_ADMIN_JWT_AUDIENCE`, Foundry
+/// `FERRUM_JWT_AUDIENCE`, Nexus `FERRUM_ADMIN_JWT_AUDIENCE`) and the bundle sets none of them in
+/// `environment`, so a blank entry never overrides them; unset, none is written. VM targets apply
+/// `readOnly` too.
+#[test]
+fn compose_and_vm_apply_the_edge_admin_restrictions() {
+    let deploy = |admin: &str| {
+        let f = Fixture::new("local-compose");
+        let key_file = f.dir.join("nexus-key.txt");
+        std::fs::write(&key_file, "compose-nexus-master-key-32-characters!!\n").unwrap();
+        let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        edit_stack(
+            &f,
+            "      database: edge\n    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+            &format!(
+                "      database: edge\n{admin}    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      publicUrl: https://portal.example.com\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n  secrets:\n    nexusSecretKey:\n      file: {}\n",
+                key_file.display()
+            ),
+        );
+        f.lock();
+        let fake = FakeRunner::new();
+        fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+        fake.ok(
+            &["ps", "--all", "--format", "json"],
+            r#"{"Service":"edge","State":"running","Health":"healthy"}
+{"Service":"postgres","State":"running","Health":"healthy"}
+{"Service":"foundry","State":"running","Health":"healthy"}
+{"Service":"nexus","State":"running","Health":"healthy"}
+"#,
+        );
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        assert_eq!(code, 0, "{doc:#}");
+        let read = |rel: &str| std::fs::read_to_string(f.state().join(rel)).unwrap();
+        (
+            read("deployed/demo/dev/local/bastion.env"),
+            read("deployed/demo/dev/local/compose.yaml"),
+            read("secrets/demo/dev/edge.env"),
+            read("secrets/demo/dev/foundry.env"),
+            read("secrets/demo/dev/nexus.env"),
+        )
+    };
+    let has_line = |text: &str, line: &str| text.lines().any(|l| l == line);
+
+    let (bastion_env, compose, edge_env, foundry_env, nexus_env) =
+        deploy("      admin:\n        readOnly: true\n        jwtAudience: ferrum-admin\n");
+    for (file, text, line) in [
+        ("edge.env", &edge_env, "FERRUM_ADMIN_READ_ONLY=true"),
+        (
+            "edge.env",
+            &edge_env,
+            "FERRUM_ADMIN_JWT_AUDIENCE=ferrum-admin",
+        ),
+        (
+            "foundry.env",
+            &foundry_env,
+            "FERRUM_JWT_AUDIENCE=ferrum-admin",
+        ),
+        (
+            "nexus.env",
+            &nexus_env,
+            "FERRUM_ADMIN_JWT_AUDIENCE=ferrum-admin",
+        ),
+    ] {
+        assert!(has_line(text, line), "{line:?} not in {file}");
+    }
+    assert!(
+        !bastion_env.contains("READ_ONLY") && !bastion_env.contains("AUDIENCE"),
+        "{bastion_env}"
+    );
+    // The bundle never sets them in `environment`, so the env files are their only source.
+    for key in [
+        "FERRUM_ADMIN_READ_ONLY:",
+        "FERRUM_ADMIN_JWT_AUDIENCE:",
+        "FERRUM_JWT_AUDIENCE:",
+    ] {
+        assert!(
+            !compose.contains(key),
+            "the bundle's compose.yaml sets {key}"
+        );
+    }
+
+    // An explicit readOnly: false is written as such; no audience, no audience keys.
+    let (_, _, edge_env, foundry_env, nexus_env) =
+        deploy("      admin:\n        readOnly: false\n");
+    assert!(has_line(&edge_env, "FERRUM_ADMIN_READ_ONLY=false"));
+    for text in [&edge_env, &foundry_env, &nexus_env] {
+        assert!(!text.contains("AUDIENCE"), "{text}");
+    }
+
+    // Without an admin block nothing is written and Edge keeps its defaults.
+    let (_, _, edge_env, foundry_env, nexus_env) = deploy("");
+    assert!(!edge_env.contains("FERRUM_ADMIN_READ_ONLY"));
+    for text in [&edge_env, &foundry_env, &nexus_env] {
+        assert!(!text.contains("AUDIENCE"), "{text}");
+    }
+
+    // VM: readOnly reaches ferrum_edge_env next to the audience and allowlist it already carried.
+    let f = Fixture::new("vm-gateway");
+    edit_stack(
+        &f,
+        "      backendAllowIps: public\n",
+        "      backendAllowIps: public\n      admin: {readOnly: true, jwtAudience: ferrum-admin, allowedCidrs: [192.0.2.0/24]}\n",
+    );
+    f.lock();
+    let out = f.root().join("rendered");
+    let (code, doc) = f.json(
+        &FakeRunner::new(),
+        &[
+            "render",
+            "--env",
+            "staging",
+            "--out",
+            &out.display().to_string(),
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let dir = std::path::PathBuf::from(doc["targets"][0]["dir"].as_str().unwrap());
+    let rel = common::files_under(&dir)
+        .into_iter()
+        .find(|p| p.ends_with("group_vars/all/bastion.yml"))
+        .unwrap();
+    let vars: Value =
+        serde_norway::from_str(&std::fs::read_to_string(dir.join(rel)).unwrap()).unwrap();
+    let env = &vars["ferrum_edge_env"];
+    assert_eq!(env["FERRUM_ADMIN_READ_ONLY"], "true", "{env:#}");
+    assert_eq!(env["FERRUM_ADMIN_JWT_AUDIENCE"], "ferrum-admin", "{env:#}");
+    assert_eq!(env["FERRUM_ADMIN_ALLOWED_CIDRS"], "192.0.2.0/24", "{env:#}");
+}
+
 /// Round-27 Sol F2: Compose and VM deploys MUST NOT silently replace an installed `NEXUS_SECRET_KEY`
 /// with a mismatched key or write an unverified generated key against an existing Compose Nexus
 /// data volume on a fresh state directory.

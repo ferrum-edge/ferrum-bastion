@@ -88,6 +88,28 @@ pub fn frontend_tls(eff: &Effective) -> Option<&crate::model::TlsSource> {
         .filter(|f| matches!(f.mode, TlsMode::Generated | TlsMode::Existing))
 }
 
+/// Non-secret env-file value of a `products.edge.admin` setting: `FERRUM_ADMIN_READ_ONLY` (Edge) and
+/// the admin JWT audience (`FERRUM_ADMIN_JWT_AUDIENCE` for Edge and Nexus, `FERRUM_JWT_AUDIENCE` for
+/// Foundry, which mint their admin tokens with it), as on VM and Kubernetes targets. `None` when the
+/// setting is absent or for any other key.
+pub fn edge_admin_setting(eff: &Effective, file: &str, key: &str) -> Option<String> {
+    let edge = &eff.products.edge;
+    let audience = Some(edge.jwt_audience())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string);
+    match (file, key) {
+        ("edge.env", "FERRUM_ADMIN_READ_ONLY") => edge
+            .admin
+            .as_ref()
+            .and_then(|a| a.read_only)
+            .map(|ro| ro.to_string()),
+        ("edge.env", "FERRUM_ADMIN_JWT_AUDIENCE")
+        | ("foundry.env", "FERRUM_JWT_AUDIENCE")
+        | ("nexus.env", "FERRUM_ADMIN_JWT_AUDIENCE") => audience,
+        _ => None,
+    }
+}
+
 pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str>> {
     let used = crate::secretplan::used_secrets(eff);
     let mut m: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
@@ -113,6 +135,13 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
             k.push("FERRUM_FRONTEND_TLS_CERT_SOURCE");
             k.push("FERRUM_FRONTEND_TLS_KEY_SOURCE");
         }
+        // Admin API restrictions go to the env files, not bastion.env: a blank or default
+        // `environment` entry in the bundle would override a value kept in a hand-written file.
+        for key in ["FERRUM_ADMIN_READ_ONLY", "FERRUM_ADMIN_JWT_AUDIENCE"] {
+            if edge_admin_setting(eff, "edge.env", key).is_some() {
+                k.push(key);
+            }
+        }
         m.insert("edge.env", k);
     }
     if uses_managed_postgres(eff) {
@@ -137,6 +166,9 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         {
             k.push("FERRUM_TRUSTED_PROXY_SECRET");
         }
+        if edge_admin_setting(eff, "foundry.env", "FERRUM_JWT_AUDIENCE").is_some() {
+            k.push("FERRUM_JWT_AUDIENCE");
+        }
         m.insert("foundry.env", k);
     }
     if eff.nexus_enabled() {
@@ -146,6 +178,9 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         }
         if nexus_driver(eff) == "postgres" {
             k.push("NEXUS_DB_URL");
+        }
+        if edge_admin_setting(eff, "nexus.env", "FERRUM_ADMIN_JWT_AUDIENCE").is_some() {
+            k.push("FERRUM_ADMIN_JWT_AUDIENCE");
         }
         m.insert("nexus.env", k);
     }

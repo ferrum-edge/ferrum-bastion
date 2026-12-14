@@ -98,6 +98,8 @@ services:
       FERRUM_ADMIN_AUDIT_SPOOL_DIR: /var/lib/ferrum/audit-spool
     # Secrets: FERRUM_ADMIN_JWT_SECRET, FERRUM_BASIC_AUTH_HMAC_SECRET, FERRUM_METRICS_BEARER_TOKEN,
     # FERRUM_DB_URL (database mode). Never shared with Foundry: both read FERRUM_ALLOW_INSECURE_ADMIN_HTTP.
+    # Optional admin restrictions (products.edge.admin), also from edge.env and never set above, so a
+    # blank entry cannot override them: FERRUM_ADMIN_READ_ONLY, FERRUM_ADMIN_JWT_AUDIENCE.
     env_file:
       - path: ${BASTION_SECRETS_DIR:?set BASTION_SECRETS_DIR (absolute path) in bastion.env}/edge.env
         required: true
@@ -218,7 +220,8 @@ services:
       FERRUM_SECURE_COOKIES: "false"
       FERRUM_ENABLE_HSTS: "false"
       FERRUM_SHUTDOWN_TIMEOUT: "10000"
-    # FERRUM_JWT_SECRET (= Edge FERRUM_ADMIN_JWT_SECRET), FERRUM_BFF_AUTH_TOKEN.
+    # FERRUM_JWT_SECRET (= Edge FERRUM_ADMIN_JWT_SECRET), FERRUM_BFF_AUTH_TOKEN, and
+    # FERRUM_JWT_AUDIENCE (= Edge FERRUM_ADMIN_JWT_AUDIENCE) when Edge requires an admin audience.
     env_file:
       - path: ${BASTION_SECRETS_DIR}/foundry.env
         required: true
@@ -273,7 +276,8 @@ services:
       # with false, Nexus publishes only while Edge allows public backends only
       # (FERRUM_EDGE_BACKEND_ALLOW_IPS=public). The production overlay defaults to false.
       NEXUS_ALLOW_PRIVATE_UPSTREAMS: ${FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS:-true}
-    # NEXUS_SECRET_KEY, FERRUM_ADMIN_JWT_SECRET (= Edge's), NEXUS_BOOTSTRAP_TOKEN, NEXUS_DB_URL (postgres).
+    # NEXUS_SECRET_KEY, FERRUM_ADMIN_JWT_SECRET (= Edge's), NEXUS_BOOTSTRAP_TOKEN, NEXUS_DB_URL (postgres),
+    # and FERRUM_ADMIN_JWT_AUDIENCE (= Edge's) when Edge requires an admin audience.
     env_file:
       - path: ${BASTION_SECRETS_DIR}/nexus.env
         required: true
