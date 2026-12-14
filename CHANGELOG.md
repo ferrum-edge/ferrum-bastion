@@ -231,6 +231,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `gitops/gitforgeops/bootstrap.sh --execute`: a failing command inside step 1 (for example
+  `template_update.py detect-baseline --write`), step 3 (the settings plan before `--apply`) or step 4 no
+  longer goes unnoticed. Those steps ran as `( ... ) || step_fail`, where Bash ignores errexit, so only each
+  group's last command counted and the run could apply settings, set `FERRUM_GATEWAY_URL`, open the
+  configuration pull request and exit 0. Each step now runs with errexit in force and exits 5 at the first
+  failure. The test suite covers this with stubbed tools (T8).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

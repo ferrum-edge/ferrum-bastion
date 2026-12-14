@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests for gitops/gitforgeops/bootstrap.sh. DRY RUN ONLY: this suite never passes --execute (by design,
-# nothing here may create a repository or change GitHub settings), so the --execute path is untested.
+# Tests for gitops/gitforgeops/bootstrap.sh. Nothing here may create a repository or change GitHub settings:
+# the dry-run cases run the real script, and T8 runs --execute only with a PATH that holds stubs instead of
+# gh, git, docker, python3 and tar (no real networked tool is reachable), to check step-failure handling.
 #
 #   gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>
 #
@@ -51,7 +52,7 @@ run_bs() { # run_bs LABEL ARGS... ; sets rc, output in $work/LABEL.out / .err
 has() { grep -qF -- "$2" "$work/$1.out"; }
 has_err() { grep -qF -- "$2" "$work/$1.err"; }
 
-record "bootstrap.sh tests (dry run only), $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+record "bootstrap.sh tests (dry run, plus --execute with stubbed tools), $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 record "docker: $(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')"
 docker image inspect "$GFO_IMAGE" >/dev/null 2>&1 || docker pull --quiet "$GFO_IMAGE" >/dev/null
 record "gitforgeops image: $GFO_IMAGE ($(docker run --rm --network none "$GFO_IMAGE" version 2>/dev/null | head -n 1))"
@@ -191,6 +192,84 @@ bad "--validate-config without --out" 2 "${base[@]}" --environments prod --gatew
 bad "acknowledgement flag without --execute is refused" 3 "${base[@]}" --environments prod --gateway-url https://a.example --i-understand-this-modifies-github
 bad "unknown flag" 2 "${base[@]}" --environments prod --gateway-url https://a.example --template
 
-record "NOT RUN: --execute (by instruction this suite never runs it; the GitHub-modifying path is untested)"
+# --- T8: --execute stops at the first failing command of a step (stubbed tools only) ----------------------
+# Every networked tool is a stub that logs its argv; FAIL_AT picks the command that fails. A failure in the
+# middle of a step must exit 5 before any later settings write, secret, push or pull request.
+xbox="$work/xtoolbox"
+mkdir -p "$xbox"
+for tool in bash sed grep tr sort paste find head cat dirname mkdir id printf env tee wc; do
+  path="$(command -v "$tool")" && ln -s "$path" "$xbox/$tool"
+done
+cat >"$xbox/gh" <<'STUB'
+#!/bin/bash
+echo "gh $*" >>"$CALLS"
+case "$1 $2" in
+  "api repos/"*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "auth token") echo stub-token ;;
+  "secret set") cat >/dev/null ;;
+esac
+exit 0
+STUB
+cat >"$xbox/git" <<STUB
+#!/bin/bash
+echo "git \$*" >>"\$CALLS"
+case "\$1" in
+  clone) mkdir -p "\${@: -1}" ;;
+  -C) [ "\$3" = rev-parse ] && echo $GFO_SHA ;;
+  push) [ "\$FAIL_AT" = push ] && { echo "push rejected" >&2; exit 1; } ;;
+esac
+exit 0
+STUB
+cat >"$xbox/tar" <<'STUB'
+#!/bin/bash
+cat >/dev/null
+exit 0
+STUB
+cat >"$xbox/docker" <<'STUB'
+#!/bin/bash
+echo "docker $*" >>"$CALLS"
+for a in "$@"; do [ "$a" = envs ] && { echo '["production","staging"]'; exit 0; }; done
+exit 0
+STUB
+cat >"$xbox/python3" <<'STUB'
+#!/bin/bash
+echo "python3 $*" >>"$CALLS"
+case "$*" in
+  *"detect-baseline"*) [ "$FAIL_AT" = baseline ] && { echo "could not resolve upstream main" >&2; exit 1; } ;;
+  *"bootstrap_repo_settings.py"*"--apply"*)
+    echo "  CREATE    environment staging — stub"; echo "  CREATE    environment production — stub" ;;
+  *"bootstrap_repo_settings.py"*) [ "$FAIL_AT" = plan ] && { echo "HTTP 503" >&2; exit 1; } ;;
+esac
+exit 0
+STUB
+chmod +x "$xbox"/gh "$xbox"/git "$xbox"/tar "$xbox"/docker "$xbox"/python3
+run_x() { # run_x LABEL FAIL_AT ; sets rc, argv log in $work/LABEL.calls
+  local label="$1"
+  : >"$work/$label.calls"
+  set +e
+  (cd "$work" && PATH="$xbox" CALLS="$work/$label.calls" FAIL_AT="$2" "$bootstrap" --execute \
+    --i-understand-this-modifies-github --owner example-org --repo gateway-config \
+    --environments staging,production --gateway-url https://admin.example.com:9443 --reviewer octocat \
+    --state-writer-app-id 99 --workdir "$work/$label-wd") >"$work/$label.out" 2>"$work/$label.err"
+  rc=$?
+  set -e
+}
+called() { grep -qF -- "$2" "$work/$1.calls"; }
+run_x t8ok none
+check "T8 stubbed --execute control run exits 0" 0 "$rc"
+expect_true "T8 control run opens the configuration pull request" called t8ok "gh pr create"
+run_x t8baseline baseline
+check "T8 failed detect-baseline exits 5" 5 "$rc"
+expect_true "T8 failed detect-baseline names step 1" has_err t8baseline "step 1 (repository creation) failed"
+expect_true "T8 failed detect-baseline: no settings, secrets or pull request" \
+  bash -c "! grep -E 'bootstrap_repo_settings|secret set|pr create|^git push' '$work/t8baseline.calls'"
+run_x t8plan plan
+check "T8 failed settings plan exits 5" 5 "$rc"
+expect_true "T8 failed settings plan names step 3" has_err t8plan "step 3 (bootstrap_repo_settings.py) failed"
+expect_true "T8 failed settings plan: no --apply, secrets or pull request" \
+  bash -c "! grep -E -- '--apply|secret set|pr create' '$work/t8plan.calls'"
+run_x t8push push
+check "T8 failed configuration branch push exits 5" 5 "$rc"
+expect_true "T8 failed configuration branch push: no pull request" bash -c "! grep -F 'gh pr create' '$work/t8push.calls'"
 record "failures: $failures"
 [ "$failures" -eq 0 ]

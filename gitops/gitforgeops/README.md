@@ -173,11 +173,16 @@ the `[run]` steps of the plan in this order:
 
 It requires `--state-writer-app-id`, at least one reviewer, and `git tar gh python3 docker`.
 
+Every command of a step must succeed: the first failure (for example `detect-baseline --write` or the
+settings plan) stops the run with exit 5 before any later settings write, secret, push or pull request.
+
 These stay manual: installing the App on the new repository, every other secret, the organization ruleset,
 and merging the pull request.
 
-**This path has never been run.** By instruction, nothing in this repository's tests creates repositories or
-changes GitHub settings. Treat the first use as a supervised run, ideally against a throwaway repository.
+**This path has never been run against GitHub.** By instruction, nothing in this repository's tests creates
+repositories or changes GitHub settings; the test suite runs it only with stubbed `gh git docker python3 tar`
+(T8) to check that a failing step exits 5. Treat the first use as a supervised run, ideally against a
+throwaway repository.
 
 ## Bastion stack ↔ GitForgeOps checklist
 
@@ -201,5 +206,5 @@ changes GitHub settings. Treat the first use as a supervised run, ideally agains
 
 ## Tests
 
-`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>` runs dry runs
-only. Results: [tests/RESULTS.md](tests/RESULTS.md).
+`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>` runs dry runs,
+plus `--execute` with stubbed tools only (T8). Results: [tests/RESULTS.md](tests/RESULTS.md).

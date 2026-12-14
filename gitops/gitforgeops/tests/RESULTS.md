@@ -1,7 +1,8 @@
 # bootstrap.sh tests: results
 
-Real run of [`run.sh`](run.sh). The suite runs **dry runs only**: by instruction nothing here creates a
-repository or changes GitHub settings, so `--execute` has never been run.
+Real run of [`run.sh`](run.sh). Nothing here creates a repository or changes GitHub settings: the suite runs
+dry runs, and T8 runs `--execute` only with `PATH` holding stubs instead of `gh git docker python3 tar`, so
+`--execute` has never been run against GitHub.
 
 | | |
 |---|---|
@@ -14,7 +15,8 @@ PYTHON_YAML=<python with PyYAML> PYTHON_JSONSCHEMA=<python with jsonschema + PyY
   gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>
 ```
 
-Result: **exit 0, 60 PASS, `failures: 0`**, about 3.4 s. Validation containers ran with `--rm`; none
+Result: **exit 0, 60 PASS, `failures: 0`**, about 3.4 s. Re-run 2026-12-14 with T8 added (same
+GitForgeOps checkout and image, Docker 29.5.2 linux/arm64): **exit 0, 70 PASS, `failures: 0`**. Validation containers ran with `--rm`; none
 were left.
 
 | Case | What | Result |
@@ -33,6 +35,7 @@ were left.
 | T6e | `--owner` contradicting the stack | refused, exit 2 |
 | T6 | The 4 stack fixtures against `schemas/ferrum-stack.v1alpha1.schema.json` | all valid |
 | T7 | Input validation (17 cases) | exit 2 for: `Release`, `settings-audit`, `staging-monitor`, `prod,PROD`, a name with a space, `http://`, a URL with credentials, query or fragment, an environment with no URL, a URL for an undeclared environment, an invalid owner, namespace `Bad`, a non-empty `--out`, `--validate-config` without `--out`, an unknown flag. Exit 3 for `--i-understand-this-modifies-github` without `--execute` |
+| T8 | `--execute` with `PATH` restricted to coreutils plus stubs for `gh git docker python3 tar` that log their argv (2026-12-14: 10 checks, run on GNU Bash 5 and 3.2.57) | control run exits 0 and opens the configuration pull request; a failing `template_update.py detect-baseline` (not the last command of step 1), a failing settings plan (before `--apply`) and a failing configuration-branch push each exit 5, with no later `bootstrap_repo_settings.py`/`--apply`, `gh secret set` or `gh pr create` |
 
 The configuration was validated by GitForgeOps' own parser (`src/config/repo_config.rs`, strict) through the
 pinned image, and by the upstream bootstrap script's line reader. **No upstream JSON schema exists for
@@ -44,9 +47,9 @@ development).
 
 ## Not tested
 
-- `--execute` with `--i-understand-this-modifies-github`. The whole GitHub-modifying path is unexercised:
+- `--execute` with `--i-understand-this-modifies-github` against GitHub. Only the stubbed T8 runs it; real
   repository creation, `bootstrap_repo_settings.py --apply`, `gh secret set FERRUM_GATEWAY_URL`, and the
-  configuration pull request.
+  configuration pull request are unexercised.
 - `--execute` without the acknowledgement flag. It is refused before any other check (exit 3, first
   statements after argument parsing), but it was not run, because the instruction was never to run the
   script with `--execute`.
