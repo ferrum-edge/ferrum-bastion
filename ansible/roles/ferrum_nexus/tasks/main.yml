@@ -112,6 +112,40 @@
       runtime: "{{ ferrum_nexus_runtime_bin }}"
       name: "{{ ferrum_nexus_container_name }}"
 
+# SELinux hosts: the unit checks at every start that the data directory still holds this identity
+# (its .bastion-id, compared by SHA-256) before the container relabels it, so another filesystem
+# mounted there later, or a missing data volume, is refused instead of relabeled.
+- name: Stat the ownership record for the data directory identity
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_host_record_path }}"
+  register: ferrum_nexus_record_stat
+  when: ferrum_nexus_mount_relabel | length > 0
+
+- name: Read the data directory identity from the ownership record
+  ansible.builtin.slurp:
+    src: "{{ ferrum_nexus_host_record_path }}"
+  register: ferrum_nexus_record_raw
+  when:
+    - ferrum_nexus_mount_relabel | length > 0
+    - ferrum_nexus_record_stat.stat.exists | default(false)
+
+- name: Keep the data directory identity
+  ansible.builtin.set_fact:
+    ferrum_nexus_data_dir_id: >-
+      {{ (((ferrum_nexus_record_raw.content | b64decode | from_json).dataDirBindings | default({})).nexus
+          | default({})).id | default('', true) }}
+  when: ferrum_nexus_record_raw.content is defined
+  no_log: true
+
+- name: Require the data directory identity on SELinux hosts
+  ansible.builtin.assert:
+    that: ansible_check_mode or (ferrum_nexus_data_dir_id | default('')) is match('^[0-9a-f]{32}\Z')
+    fail_msg: >-
+      {{ ferrum_nexus_host_record_path }} records no identity for the Nexus data directory; the unit
+      checks it before relabeling.
+    quiet: true
+  when: ferrum_nexus_mount_relabel | length > 0
+
 - name: Look up the pinned image
   ansible.builtin.command:
     argv: ["{{ ferrum_nexus_runtime_bin }}", image, inspect, --format, "{{ '{{.Id}}' }}", "{{ ferrum_nexus_image }}"]

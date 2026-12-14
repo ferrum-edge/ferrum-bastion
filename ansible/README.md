@@ -179,10 +179,12 @@ A secret that is unset on a later run is removed from the secrets file (the file
   the role refuse a data directory named with characters other than letters, digits and `._/-`, one
   with another filesystem mounted inside it, and one that overlaps an Edge state directory either way
   (`ferrum_edge_state_dir`, the one recorded in `/etc/ferrum/bastion.json` or named by an installed
-  `ferrum-edge.service`; compared after resolving symlinks and by device and inode, so a bind-mount
-  alias counts); `ferrum_host` already refuses a symlinked one. The unit also refuses to start
-  (`ExecStartPre`) unless the data directory still resolves to the path the role checked, and while a
-  filesystem is mounted inside it. Controller checks: `tests/integration/ansible/nexus-selinux-mounts.yml`
+  `ferrum-edge.service`; compared after resolving symlinks, by path inside the filesystem per the
+  mount table, and by device and inode, so bind mounts count); `ferrum_host` already refuses a
+  symlinked one. The unit also refuses to start (`ExecStartPre`) unless the data directory still
+  resolves to the path the role checked and holds the `.bastion-id` recorded for it in
+  `bastion.json` (compared by SHA-256; another filesystem mounted there, or a data volume that did
+  not mount, is refused), and while a filesystem is mounted inside it. Controller checks: `tests/integration/ansible/nexus-selinux-mounts.yml`
   and `nexus-selinux-paths.yml`; a deploy with Podman on AlmaLinux 9 (enforcing) was run by hand,
   not in CI.
 

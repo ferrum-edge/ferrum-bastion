@@ -439,9 +439,11 @@ All notable changes to this project are documented here. The format follows
   Hosts without SELinux keep the unlabeled mount and an unchanged unit. Before any product changes,
   `site.yml` and `upgrade.yml` (and the role) refuse a data directory whose name needs escaping, has
   a filesystem mounted inside it, or overlaps an Edge state directory (configured, recorded in
-  `bastion.json` or named by an installed Edge unit; by resolved path and by device and inode); the
-  unit itself refuses to start unless the data directory still resolves to the checked path, and
-  while a filesystem is mounted inside it.
+  `bastion.json` or named by an installed Edge unit; by resolved path, by path inside the filesystem
+  per the mount table, so bind mounts count, and by device and inode); the unit itself refuses to
+  start unless the data directory still resolves to the checked path and holds the `.bastion-id`
+  recorded for it (another filesystem mounted there, or a missing data volume), and while a
+  filesystem is mounted inside it.
 
 ### Security
 

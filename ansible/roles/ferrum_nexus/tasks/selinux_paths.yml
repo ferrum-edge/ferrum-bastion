@@ -13,9 +13,10 @@
 
 # Resolves the data directory and every Edge state directory this host knows of (configured, recorded
 # in bastion.json, named by an installed ferrum-edge.service) with realpath, which resolves existing
-# components and keeps missing ones, and reports an overlap either way by path or by filesystem
-# identity: a (device, inode) shared with an ancestor catches bind-mount aliases of one directory.
-# Read-only; a failure (an unreadable record, say) stops the run instead of skipping the check.
+# components and keeps missing ones, and reports an overlap either way: by path; by the path inside
+# its filesystem (the mount table's device and root of the mount holding it), which catches bind
+# mounts of a directory or of any directory above or below it; and by (device, inode) of existing
+# ancestors. Read-only; a failure (an unreadable record, say) stops the run instead of skipping it.
 - name: Resolve the data directory and the Edge state directories
   ansible.builtin.command:
     argv:
@@ -23,7 +24,25 @@
       - -c
       - |
         import json, os, re, sys
-        data_cfg, edge_cfg, record_path, edge_unit_path = sys.argv[1:5]
+        data_cfg, edge_cfg, record_path, edge_unit_path, mountinfo_path = sys.argv[1:6]
+        with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
+            mounts = []
+            for line in f:
+                fields = line.split(" ")
+                if len(fields) > 4:
+                    unesc = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in fields[3:5]]
+                    mounts.append((fields[2], unesc[0], unesc[1]))
+
+        def underlying(real):
+            best = None
+            for dev, root, mp in mounts:
+                if real == mp or (real + "/").startswith("/" if mp == "/" else mp + "/"):
+                    if best is None or len(mp) >= len(best[2]):
+                        best = (dev, root, mp)
+            if best is None:
+                return None
+            rel = real[len(best[2]):].lstrip("/") if best[2] != "/" else real.lstrip("/")
+            return best[0], norm(os.path.normpath(os.path.join(best[1], rel)))
 
         def ids(real):
             own, anc, p = None, set(), real
@@ -63,6 +82,7 @@
             if m:
                 candidates.append((edge_unit_path, m[0]))
         data_own, data_anc = ids(data)
+        data_fs = underlying(data)
         edge, overlaps = [], []
         for source, path in candidates:
             real = norm(os.path.realpath(path))
@@ -71,7 +91,10 @@
                 continue
             edge.append(entry)
             own, anc = ids(real)
+            fs = underlying(real)
             if (inside(data, real) or inside(real, data)
+                    or (fs is not None and data_fs is not None and fs[0] == data_fs[0]
+                        and (inside(fs[1], data_fs[1]) or inside(data_fs[1], fs[1])))
                     or (own is not None and own in data_anc)
                     or (data_own is not None and data_own in anc)):
                 overlaps.append(entry)
@@ -80,6 +103,7 @@
       - "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
       - "{{ ferrum_nexus_host_record_path }}"
       - "{{ ferrum_nexus_edge_unit_path }}"
+      - "{{ ferrum_nexus_mountinfo_path }}"
   register: ferrum_nexus_relabel_inspect
   changed_when: false
   check_mode: false
@@ -111,8 +135,9 @@
 - name: Refuse relabeling paths Nexus does not own alone
   ansible.builtin.assert:
     that:
-      - ferrum_nexus_data_dir is match('^/[A-Za-z0-9._/-]+$')
-      - ferrum_nexus_data_dir_resolved is match('^/[A-Za-z0-9._/-]+$')
+      # \Z, not $: a trailing newline would split the unit's command lines.
+      - ferrum_nexus_data_dir is match('^/[A-Za-z0-9._/-]+\Z')
+      - ferrum_nexus_data_dir_resolved is match('^/[A-Za-z0-9._/-]+\Z')
       - ferrum_nexus_data_dir_resolved != '/'
       # Edge's state inside the Nexus data directory, or Nexus's inside it, would receive Nexus's
       # private label.

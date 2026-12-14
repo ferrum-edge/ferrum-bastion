@@ -41,6 +41,8 @@
         ferrum_container_runtime_engine: podman
         ferrum_nexus_container_runtime: podman
         ferrum_nexus_image: registry.example/nexus@sha256:{{ '0' * 64 }}
+        # The data directory identity tasks/main.yml reads from bastion.json.
+        ferrum_nexus_data_dir_id: 0123456789abcdef0123456789abcdef
 
     - name: Render the unit per scenario
       ansible.builtin.set_fact:
@@ -63,7 +65,8 @@
             != item.value.label
           # Every start refuses unless the data directory still resolves to the checked path, and
           # while a filesystem is mounted inside it.
-          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus\n"))
+          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus "
+               ~ ('0123456789abcdef0123456789abcdef' | hash('sha256')) ~ "\n"))
             == item.value.label
           - (item.value.unit is search("\nExecStartPre=/usr/bin/awk .* /var/lib/ferrum-nexus /proc/self/mountinfo\n"))
             == item.value.label
@@ -74,7 +77,7 @@
           # Without the SELinux lines and the label, the labeled unit is the unlabeled one.
           - >-
             (item.value.unit
-             | regex_replace('(?m)^(# SELinux: |# resolves to |# \(the role checks|ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
+             | regex_replace('(?m)^(# SELinux: |# resolves to |# by SHA-256\), |ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
              | replace(':/app/data:Z ', ':/app/data ')) == rendered['disabled'].unit
         fail_msg: "nexus-selinux-mounts {{ item.key }}: {{ item.value.unit | regex_findall('(?:--volume|ExecStartPre=)\\S+') }}"
         quiet: true

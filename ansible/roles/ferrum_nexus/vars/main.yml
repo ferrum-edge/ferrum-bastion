@@ -23,8 +23,8 @@ ferrum_nexus_mount_relabel: "{{ 'Z' if ferrum_nexus_selinux_enabled | bool else 
 # Read before relabeling the data directory (tasks/selinux_paths.yml): the mount table, and the
 # ownership record and Edge unit that may name an Edge state directory the inventory no longer does.
 ferrum_nexus_mountinfo_path: /proc/self/mountinfo
-ferrum_nexus_host_record_path: /etc/ferrum/bastion.json
-ferrum_nexus_edge_unit_path: /etc/systemd/system/ferrum-edge.service
+ferrum_nexus_host_record_path: "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+ferrum_nexus_edge_unit_path: "{{ ferrum_host_edge_unit_path | default('/etc/systemd/system/ferrum-edge.service') }}"
 # The data directory as the mount table names it: resolved on the host by tasks/selinux_paths.yml
 # (symlinked parents, repeated slashes), else the configured path without repeated or trailing slashes.
 ferrum_nexus_data_dir_resolved: >-
