@@ -178,6 +178,20 @@ else
   bad "ferrum-nexus: the bootstrap-token secretKeyRef is not optional (pods fail without the key)"
 fi
 
+# 3d. Foundry's fixed identity headers reach oauth2-proxy as plain values (#12): oauth2-proxy v7 does
+# not base64-decode secretSource.value, so fixed values come from env (fromEnv). The sign-in itself is
+# covered by tests/integration/foundry-oidc/run.sh.
+foundry_identity="$OUT/rendered-foundry-identity.yaml"
+if helm template t "$K8S/helm/charts/ferrum-foundry" -f "$K8S/helm/charts/ferrum-foundry/ci/oauth2-sidecar-values.yaml" \
+    --namespace ferrum --kube-version "$KUBE_VERSION" >"$foundry_identity" 2>/dev/null \
+    && ! grep -A1 -- '- secretSource:' "$foundry_identity" | grep -q 'value:' \
+    && grep -A1 -- '- name: FOUNDRY_IDENTITY_ROLE$' "$foundry_identity" | grep -q 'value: "operator"' \
+    && grep -A1 -- '- name: FOUNDRY_IDENTITY_NAMESPACES$' "$foundry_identity" | grep -q 'value: "ferrum"'; then
+  ok "ferrum-foundry: fixed role and namespaces are injected unencoded (fromEnv)"
+else
+  bad "ferrum-foundry: fixed role/namespaces are not injected as plain fromEnv values"
+fi
+
 # 4. Negative renders: each must FAIL with the expected message --------------------------------------
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"
 NEXUS="$K8S/helm/charts/ferrum-nexus"
@@ -259,16 +273,19 @@ else
   sed 's/^/      /' "$OUT/gitops-destinations.log" | head -20
 fi
 # Nexus SQLite PVC must carry both helm keep and Argo CD Prune=false so automated pruning cannot delete data,
-# and custom persistence.annotations sync-options must merge cleanly without duplicate keys or losing Prune=false.
+# plus Argo CD IgnoreExtraneous so the retained claim does not hold the Application OutOfSync after a switch
+# to PostgreSQL, and custom persistence.annotations options must merge cleanly without duplicate keys.
 if grep -q 'helm.sh/resource-policy: keep' "$OUT/rendered/local-ferrum-nexus.yaml" \
-    && grep -q 'argocd.argoproj.io/sync-options: Prune=false' "$OUT/rendered/local-ferrum-nexus.yaml"; then
-  ok "ferrum-nexus SQLite PVC carries helm keep and Argo CD Prune=false annotations"
+    && grep -q 'argocd.argoproj.io/sync-options: Prune=false' "$OUT/rendered/local-ferrum-nexus.yaml" \
+    && grep -q 'argocd.argoproj.io/compare-options: IgnoreExtraneous' "$OUT/rendered/local-ferrum-nexus.yaml"; then
+  ok "ferrum-nexus SQLite PVC carries helm keep, Argo CD Prune=false and IgnoreExtraneous annotations"
 else
-  bad "ferrum-nexus SQLite PVC missing helm keep or argocd.argoproj.io/sync-options: Prune=false"
+  bad "ferrum-nexus SQLite PVC missing helm keep, sync-options: Prune=false or compare-options: IgnoreExtraneous"
 fi
 if helm template ferrum-nexus "$K8S/helm/charts/ferrum-nexus" --namespace ferrum --kube-version "$KUBE_VERSION" \
     -f "$K8S/helm/values-profiles/local/ferrum-nexus.yaml" --set-string "image.digest=$PLACEHOLDER_DIGEST" \
     --set-string 'persistence.annotations.argocd\.argoproj\.io/sync-options=Delete=false\,Prune=true' \
+    --set-string 'persistence.annotations.argocd\.argoproj\.io/compare-options=IgnoreExtraneous\, ServerSideDiff=true' \
     >"$OUT/rendered/local-ferrum-nexus-custom-sync.yaml" 2>"$OUT/rendered/local-ferrum-nexus-custom-sync.err" \
     && "${PYTHON:-python3}" - "$OUT/rendered/local-ferrum-nexus-custom-sync.yaml" <<'PY'
 import sys, yaml
@@ -279,14 +296,17 @@ ann = pvcs[0]["metadata"]["annotations"]
 assert ann.get("helm.sh/resource-policy") == "keep", ann
 opts = [o.strip() for o in ann.get("argocd.argoproj.io/sync-options", "").split(",") if o.strip()]
 assert "Delete=false" in opts and "Prune=false" in opts and "Prune=true" not in opts, opts
+cmp = [o.strip() for o in ann.get("argocd.argoproj.io/compare-options", "").split(",") if o.strip()]
+assert cmp == ["ServerSideDiff=true", "IgnoreExtraneous"], cmp
 # Ensure no duplicate key lines in the PVC block.
 raw = open(sys.argv[1]).read()
 assert raw.count("argocd.argoproj.io/sync-options:") == 1, raw
+assert raw.count("argocd.argoproj.io/compare-options:") == 1, raw
 PY
 then
-  ok "ferrum-nexus SQLite PVC merges custom Argo CD sync-options while preserving Prune=false"
+  ok "ferrum-nexus SQLite PVC merges custom Argo CD sync/compare-options while preserving Prune=false and IgnoreExtraneous"
 else
-  bad "ferrum-nexus SQLite PVC failed custom Argo CD sync-options merge check"
+  bad "ferrum-nexus SQLite PVC failed custom Argo CD sync/compare-options merge check"
 fi
 
 echo

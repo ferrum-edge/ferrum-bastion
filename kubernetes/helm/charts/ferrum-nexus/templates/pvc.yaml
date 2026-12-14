@@ -9,8 +9,11 @@ metadata:
   annotations:
     {{- /*
       Merge customer persistence.annotations into a single YAML map so duplicate keys can never
-      discard `helm.sh/resource-policy: keep` or `argocd.argoproj.io/sync-options: Prune=false`.
-      Existing Argo CD Applications must sync this annotation before switching Nexus off SQLite.
+      discard `helm.sh/resource-policy: keep`, `argocd.argoproj.io/sync-options: Prune=false` or
+      `argocd.argoproj.io/compare-options: IgnoreExtraneous`. Prune=false alone keeps the claim but
+      leaves the Application OutOfSync once Nexus leaves SQLite (the retained claim still "requires
+      pruning"); IgnoreExtraneous excludes it from the sync status only while it is extraneous.
+      Existing Argo CD Applications must sync these annotations before switching Nexus off SQLite.
     */ -}}
     {{- $ann := deepCopy (default dict .Values.persistence.annotations) -}}
     {{- $syncKey := "argocd.argoproj.io/sync-options" -}}
@@ -23,8 +26,19 @@ metadata:
       {{- end -}}
     {{- end -}}
     {{- $syncOpts = append $syncOpts "Prune=false" -}}
+    {{- $cmpKey := "argocd.argoproj.io/compare-options" -}}
+    {{- $cmpRaw := toString (default "" (index $ann $cmpKey)) -}}
+    {{- $cmpOpts := list -}}
+    {{- range (splitList "," $cmpRaw) -}}
+      {{- $opt := trim . -}}
+      {{- if and $opt (ne $opt "IgnoreExtraneous") -}}
+        {{- $cmpOpts = append $cmpOpts $opt -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $cmpOpts = append $cmpOpts "IgnoreExtraneous" -}}
     {{- $_ := set $ann "helm.sh/resource-policy" "keep" -}}
     {{- $_ := set $ann $syncKey (join "," $syncOpts) -}}
+    {{- $_ := set $ann $cmpKey (join "," $cmpOpts) -}}
     {{- toYaml $ann | nindent 4 }}
 spec:
   accessModes:

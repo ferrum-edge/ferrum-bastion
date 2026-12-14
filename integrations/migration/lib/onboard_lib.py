@@ -301,34 +301,42 @@ def hosts_for_san(resources_path: str) -> None:
     print("\n".join(seen[:100]))
 
 
-def openapi(resources_path: str, out_path: str) -> None:
-    """OpenAPI 3.0 document with one GET per probe-able non-refused route (for Anvil import-spec).
+def anvil_suite_routes(rs: list[dict]) -> list[dict]:
+    """Routes the generated Anvil suite can carry, one request each, unambiguously.
+
+    Only probe-able routes that must answer non-5xx, and only when no other such route shares the
+    probe path: OpenAPI has one GET per path, so a path served on several hosts cannot hold one request
+    per host. Every other probe-able route (refused placeholders that must answer exactly 503, routes
+    on a shared path) is probed per route with curl by onboard.sh step 6.
+    """
+    eligible = [r for r in rs if not r["skip"] and r["expect"] == "non-5xx"]
+    per_path: dict[str, int] = {}
+    for r in eligible:
+        per_path[r["probe_path"]] = per_path.get(r["probe_path"], 0) + 1
+    return [r for r in eligible if per_path[r["probe_path"]] == 1]
+
+
+def openapi(resources_path: str, out_path: str, ids_path: str) -> None:
+    """OpenAPI 3.0 document with one GET per route of `anvil_suite_routes` (for Anvil import-spec).
 
     Document-level servers only, every parameter with an example; `Host` header parameters carry the
-    route host (integrations/anvil/README.md, verified with Anvil 1.0.0).
+    route host (integrations/anvil/README.md, verified with Anvil 1.0.0). The summary starts with the
+    route id (Anvil names the step after it); `ids_path` receives the route ids, one per line, so
+    onboard.sh can require a result for each of them.
     """
     paths: dict = {}
-    n = 0
-    for r in routes(resources_path):
-        if r["skip"] or r["expect"] != "non-5xx":
-            continue
-        n += 1
+    suite = anvil_suite_routes(routes(resources_path))
+    for n, r in enumerate(suite, 1):
         op = {
             "operationId": f"route{n:03d}",
-            "summary": f"{r['id']} ({r['status']}, {r['kind']} {r['listen_path']})"[:200],
+            "summary": r["id"] + f" ({r['status']}, {r['kind']} {r['listen_path']})"[:200],
             "tags": ["migrated-routes"],
             "responses": {"default": {"description": "any non-5xx answer passes"}},
         }
         if r["host"]:
             op["parameters"] = [{"name": "Host", "in": "header", "required": True,
                                  "schema": {"type": "string"}, "example": r["host"]}]
-        # Several routes can share a probe path on different hosts; disambiguate with a query string
-        # would change routing semantics, so keep the first and record the rest in the description.
-        item = paths.setdefault(r["probe_path"], {})
-        if "get" in item:
-            item["get"]["description"] = (item["get"].get("description", "") + f" also: {r['id']}").strip()
-            continue
-        item["get"] = op
+        paths[r["probe_path"]] = {"get": op}
     doc = {
         "openapi": "3.0.3",
         "info": {"title": "Ferrum migration evaluation: migrated routes", "version": "1"},
@@ -337,6 +345,8 @@ def openapi(resources_path: str, out_path: str) -> None:
     }
     with open(out_path, "w", encoding="utf-8") as fh:
         yaml.safe_dump(doc, fh, sort_keys=False)
+    with open(ids_path, "w", encoding="utf-8") as fh:
+        fh.write("".join(r["id"] + "\n" for r in suite))
 
 
 # --------------------------------------------------------------------------- report
@@ -463,15 +473,34 @@ def expressible(conf_path: str) -> None:
 
 # --------------------------------------------------------------------------- anvil report
 
-def anvil_statuses(report_path: str) -> None:
-    """Print `<step name>\t<http_status>` for every step of an `anvil run --json` RunReport."""
+def anvil_steps(report_path: str) -> list[tuple[str, str]]:
+    """`(step name, http status)` for every step of an `anvil run --json` RunReport ("000": none)."""
     with open(report_path, encoding="utf-8") as fh:
         rep = json.load(fh)
+    out = []
     for it in rep.get("iterations") or []:
         for st in it.get("steps") or []:
             name = str(st.get("name") or st.get("request_name") or st.get("request_id") or "?")
             status = st.get("http_status")
-            print(f"{name}\t{status if status is not None else '000'}")
+            code = str(status) if isinstance(status, int) and 100 <= status <= 999 else "000"
+            out.append((name, code))
+    return out
+
+
+def anvil_results(report_path: str, ids_path: str) -> None:
+    """Print `<route id>\t<http status>` for every route of the generated suite.
+
+    A step belongs to a route when its name is the route id or starts with "<id> (" (the operation
+    summary written by `openapi`). A route without any step gets "-" so that onboard.sh fails it;
+    of several steps the first 5xx or missing status wins.
+    """
+    with open(ids_path, encoding="utf-8") as fh:
+        ids = [line.rstrip("\n") for line in fh if line.strip()]
+    steps = anvil_steps(report_path)
+    for rid in ids:
+        codes = [code for name, code in steps if name == rid or name.startswith(rid + " (")]
+        bad = [c for c in codes if not 100 <= int(c) < 500]
+        print(f"{rid}\t{(bad or codes or ['-'])[0]}")
 
 
 # --------------------------------------------------------------------------- misc
@@ -505,7 +534,7 @@ def main(argv: list[str]) -> None:
         elif cmd == "san-hosts":
             hosts_for_san(args[0])
         elif cmd == "openapi":
-            openapi(args[0], args[1])
+            openapi(args[0], args[1], args[2])
         elif cmd == "report-summary":
             report_summary(args[0])
         elif cmd == "catalog-image":
@@ -514,8 +543,8 @@ def main(argv: list[str]) -> None:
             write_stack(args)
         elif cmd == "expressible":
             expressible(args[0])
-        elif cmd == "anvil-statuses":
-            anvil_statuses(args[0])
+        elif cmd == "anvil-results":
+            anvil_results(args[0], args[1])
         elif cmd == "sha256":
             sha256(args[0])
         elif cmd == "retry-proxies":

@@ -124,6 +124,10 @@ test-unit: ## Fast repository invariants, offline helper tests and the suite-rel
 test-ansible: ## Converge, drift, upgrade and remove against a systemd container (Docker required)
 	tests/integration/ansible/run.sh
 
+.PHONY: test-foundry-oidc
+test-foundry-oidc: ## Sign in through the Foundry chart's oauth2-proxy config with a test OIDC provider (Docker required)
+	tests/integration/foundry-oidc/run.sh
+
 .PHONY: e2e-compose
 e2e-compose: ## Deploy, verify and destroy a real stack with Docker Compose
 	tests/e2e/compose/run.sh

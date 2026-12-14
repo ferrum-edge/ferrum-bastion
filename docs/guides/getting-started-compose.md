@@ -129,7 +129,8 @@ For this target `deploy`:
    and `destroy` work from);
 3. checks that every container, network and volume of the project `demo_dev` carries Bastion's
    ownership labels for `demo`/`dev` (anything else in the project refuses the run, BST-5307,
-   because `up` would recreate or adopt it), then runs
+   because `up` would recreate or adopt it), removes any of its containers that an earlier failed
+   start left attached to no network, then runs
    `docker compose ... up -d --wait --remove-orphans` with that project name;
 4. checks `compose ps` health and runs `ferrum-edge health` inside the Edge container.
 
