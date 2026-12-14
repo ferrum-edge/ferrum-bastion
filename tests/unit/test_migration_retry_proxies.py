@@ -41,6 +41,13 @@ class RetryProxiesTest(unittest.TestCase):
         ])
         self.assertEqual(got, ["kong-orders-api"])
 
+    def test_empty_retry_mapping_is_detected(self) -> None:
+        got = self.ids([
+            {"id": "default-retry", "listen_path": "/default", "retry": {}},
+            {"id": "no-retry", "listen_path": "/plain", "retry": None},
+        ])
+        self.assertEqual(got, ["default-retry"])
+
     def test_no_proxies(self) -> None:
         self.assertEqual(self.ids([]), [])
 

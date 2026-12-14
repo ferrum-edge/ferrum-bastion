@@ -381,7 +381,7 @@ def retry_proxies(resources_path: str) -> list[str]:
     (GitForgeOps issue #800, fixed after v1.0.1). The cutover plan names these proxies.
     """
     doc = load_resources(resources_path)
-    return [str(p.get("id", "")) for p in doc.get("proxies") or [] if isinstance(p, dict) and p.get("retry")]
+    return [str(p.get("id", "")) for p in doc.get("proxies") or [] if isinstance(p, dict) and p.get("retry") is not None]
 
 
 # --------------------------------------------------------------------------- catalog / stack
