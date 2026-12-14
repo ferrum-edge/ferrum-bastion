@@ -219,8 +219,9 @@ by Edge. Ansible detects SELinux through `libselinux` itself; `python3-libselinu
 installs the unit, a state directory that is a symlink, is named with characters other than
 letters, digits and `._/-`, has another filesystem mounted inside it, or overlaps a Nexus data
 directory (configured, recorded in `bastion.json` or mounted by an installed
-`ferrum-nexus.service`; compared through symlinks, bind mounts and overmounts), and a resources
-path that names a directory or lies in a Nexus data directory; `site.yml` and `upgrade.yml` run the
+`ferrum-nexus.service`; compared through symlinks, bind mounts and overmounts; the configured one
+only on Nexus hosts), a resources path that names a directory or lies in a Nexus data directory,
+and a `ferrum_host_dir_id_file` that is not a plain file name; `site.yml` and `upgrade.yml` run the
 same check in their preflight plays, before any product changes. The unit also refuses to start
 (`ExecStartPre` checks) unless the state directory still resolves to the checked path and holds the
 `.bastion-id` recorded for Edge, while a filesystem is mounted inside it, or unless the resources

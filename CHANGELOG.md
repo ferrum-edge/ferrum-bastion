@@ -499,8 +499,10 @@ All notable changes to this project are documented here. The format follows
   falls back to the configured state directory when it cannot resolve it (a failure stops the run),
   and it now compares the state directory with every Nexus data directory the host knows of
   (configured, recorded in `bastion.json`, or mounted by an installed `ferrum-nexus.service`)
-  through symlinks, bind mounts and overmounts, and refuses a resources document inside one. It
-  runs before the state directory is created and in the `site.yml` and `upgrade.yml` preflights,
+  through symlinks, bind mounts and overmounts, and refuses a resources document inside one (also
+  where a symlink at the resources path would be replaced by the document) and an identity file
+  name (`ferrum_host_dir_id_file`) that is not a plain name. The configured Nexus directory counts
+  only on Nexus hosts. It runs before the state directory is created and in the `site.yml` and `upgrade.yml` preflights,
   before any product changes. The unit also refuses to start unless the state directory still
   resolves to the checked path and holds the `.bastion-id` recorded for Edge, or when the resources
   document is a symlink. `ansible/README.md` no longer claims `python3-libselinux` is needed for

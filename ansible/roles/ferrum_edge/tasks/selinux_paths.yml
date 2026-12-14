@@ -102,8 +102,12 @@
             return (a + "/").startswith("/" if b == "/" else b + "/")
 
         state = norm(os.path.realpath(state_cfg))
-        resources = norm(os.path.realpath(resources_cfg)) if resources_cfg else ""
-        candidates = [("ferrum_nexus_data_dir", nexus_cfg)]
+        # The resources document is checked both where it resolves now and where Ansible's copy
+        # writes it (a symlink at the configured path is replaced by a regular file there).
+        resources_paths = sorted({norm(os.path.realpath(resources_cfg)),
+                                  norm(os.path.join(os.path.realpath(os.path.dirname(resources_cfg)),
+                                                    os.path.basename(resources_cfg)))}) if resources_cfg else []
+        candidates = [("ferrum_nexus_data_dir", nexus_cfg)] if nexus_cfg else []
         if os.path.isfile(record_path):
             with open(record_path, encoding="utf-8") as f:
                 rec = json.load(f)
@@ -120,7 +124,7 @@
                 candidates.append((nexus_unit_path, m[0]))
         state_own, state_anc = ids(state)
         state_fs = underlying(state)
-        resources_fs = underlying(resources) if resources else None
+        resources_fs = [(r, underlying(r), ids(r)[1]) for r in resources_paths]
         nexus, overlaps = [], []
         for source, path in candidates:
             real = norm(os.path.realpath(path))
@@ -139,14 +143,20 @@
                     or (own is not None and own in state_anc)
                     or (state_own is not None and state_own in anc)):
                 overlaps.append(entry)
-            elif resources and (inside(resources, real) or fs_overlap(resources_fs, real_fs)
-                                or (own is not None and own in ids(resources)[1])):
-                overlaps.append(f"{entry}, holding the resources document {resources}")
-        print(json.dumps({"state_real": state, "resources_real": resources,
+            else:
+                for r, r_fs, r_anc in resources_fs:
+                    if (inside(r, real) or fs_overlap(r_fs, real_fs)
+                            or any(fs_overlap(b, r_fs) for b in below)
+                            or (own is not None and own in r_anc)):
+                        overlaps.append(f"{entry}, holding the resources document {r}")
+                        break
+        print(json.dumps({"state_real": state, "resources": resources_paths,
                           "nexus": nexus, "overlaps": overlaps}))
       - "{{ ferrum_edge_state_dir }}"
       - "{{ ferrum_edge_resources_path if ferrum_edge_mode == 'file' else '' }}"
-      - "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
+      # The configured Nexus directory only where Nexus runs on this host; recorded and installed
+      # ones count everywhere.
+      - "{{ (ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus')) if 'ferrum_nexus' in (group_names | default([])) else '' }}"
       - "{{ ferrum_edge_host_record_path }}"
       - "{{ ferrum_edge_nexus_unit_path }}"
       - "{{ ferrum_edge_mountinfo_path }}"
@@ -191,6 +201,9 @@
       - not ferrum_edge_relabel_state_stat.stat.exists
         or (ferrum_edge_relabel_state_stat.stat.isdir and not ferrum_edge_relabel_state_stat.stat.islnk)
       - ferrum_edge_relabel_nested_mounts | length == 0
+      # Written into the unit's start check: a plain file name only.
+      - ferrum_edge_dir_id_file is match('^[A-Za-z0-9._-]+\Z')
+      - ferrum_edge_dir_id_file not in ['.', '..']
       - ferrum_edge_mode != 'file' or not ferrum_edge_resources_path.endswith('/')
       - ferrum_edge_mode != 'file' or not (ferrum_edge_relabel_resources_stat.stat.isdir | default(false))
     fail_msg: >-
@@ -201,6 +214,7 @@
       and . _ / - only, without nested mounts
       ({{ ferrum_edge_relabel_nested_mounts | join(', ') | default('none', true) }}), apart from the Nexus
       data directory (overlapping: {{ ferrum_edge_relabel.overlaps | join('; ') | default('none', true) }};
-      checked: {{ ferrum_edge_relabel.nexus | join(', ') }}), and the resources path must name a file,
-      not a directory.
+      checked: {{ ferrum_edge_relabel.nexus | join(', ') | default('none', true) }}), and the resources
+      path must name a file, not a directory; ferrum_host_dir_id_file ({{ ferrum_edge_dir_id_file }}),
+      which the unit checks at start, must be a plain file name.
     quiet: true

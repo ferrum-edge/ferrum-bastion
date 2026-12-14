@@ -797,10 +797,14 @@ record "ferrum_edge container mounts: private SELinux label on the validation ca
 # checkout's own path may contain characters the check refuses.
 t0=$(now)
 sp=$(mktemp -d "${TMPDIR:-/tmp}/bastion-selinux-paths.XXXXXX")
-selinux_paths() { # selinux_paths <name> <pass|refuse> [ansible-playbook args...]
+# The configured Nexus data directory counts only where Nexus runs: localhost is a Nexus host here
+# unless a scenario sets sp_inv to the Edge-only inventory.
+printf '[ferrum_edge]\nlocalhost\n[ferrum_nexus]\nlocalhost\n' >"$sp/inv-nexus.ini"
+printf '[ferrum_edge]\nlocalhost\n' >"$sp/inv-edge.ini"
+selinux_paths() { # selinux_paths <name> <pass|refuse|fail> [ansible-playbook args...]
   local name=$1 expect=$2 rc=0 log="$work/selinux-paths-$1.log"
   shift 2
-  ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/selinux-paths.yml" \
+  ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i "${sp_inv:-$sp/inv-nexus.ini}" "$here/selinux-paths.yml" \
     -e "ferrum_edge_state_dir=$sp/var-lib-ferrum" -e "ferrum_edge_resources_path=$sp/etc-ferrum/resources.yaml" \
     -e "ferrum_edge_mountinfo_path=$sp/mountinfo" -e "ferrum_edge_host_record_path=$sp/bastion.json" \
     -e "ferrum_edge_nexus_unit_path=$sp/ferrum-nexus.service" "$@" >"$log" 2>&1 || rc=$?
@@ -840,6 +844,19 @@ ln -s "$sp/var-lib-ferrum" "$sp/state-parent-link"
 selinux_paths nexus-overlap-via-symlinked-parent refuse -e "ferrum_nexus_data_dir=$sp_real/state-parent-link/nexus"
 selinux_paths resources-in-nexus-data refuse -e "ferrum_nexus_data_dir=$sp_real/etc-ferrum"
 selinux_paths resources-in-nexus-data-not-file-mode pass -e "ferrum_nexus_data_dir=$sp_real/etc-ferrum" -e ferrum_edge_mode=database
+# Nexus configured for other hosts only: not compared on an Edge-only host.
+sp_inv="$sp/inv-edge.ini" selinux_paths resources-in-nexus-data-of-other-host pass -e "ferrum_nexus_data_dir=$sp_real/etc-ferrum"
+sp_inv="$sp/inv-edge.ini" selinux_paths state-dir-in-nexus-data-of-other-host pass -e "ferrum_nexus_data_dir=$sp_real"
+# A symlink at the resources path is replaced by a regular file where it stands, inside Nexus here.
+mkdir "$sp/nexus-cfg" && touch "$sp/outside.yaml" && ln -s "$sp_real/outside.yaml" "$sp/nexus-cfg/resources.yaml"
+selinux_paths resources-symlink-out-of-nexus-data refuse -e "ferrum_nexus_data_dir=$sp_real/nexus-cfg" -e "ferrum_edge_resources_path=$sp_real/nexus-cfg/resources.yaml"
+touch "$sp/nexus-cfg/real.yaml" && ln -s "$sp_real/nexus-cfg/real.yaml" "$sp/etc-ferrum/link.yaml"
+selinux_paths resources-symlink-into-nexus-data refuse -e "ferrum_nexus_data_dir=$sp_real/nexus-cfg" -e "ferrum_edge_resources_path=$sp_real/etc-ferrum/link.yaml"
+rm -f "$sp/etc-ferrum/link.yaml"
+# The identity file name goes into the unit's start check: refused before ferrum_host writes it.
+selinux_paths id-file-with-space refuse -e '{"ferrum_host_dir_id_file": "bastion id"}'
+selinux_paths id-file-dot-dot refuse -e ferrum_host_dir_id_file=..
+selinux_paths id-file-custom pass -e ferrum_host_dir_id_file=.custom-id
 # Nexus data the inventory no longer names: recorded in bastion.json or mounted by an installed unit.
 printf '{"dataDirs": {"nexus": "%s/var-lib-ferrum/nexus"}}\n' "$sp_real" >"$sp/bastion.json"
 selinux_paths recorded-nexus-in-state-dir refuse
@@ -867,6 +884,9 @@ printf '%s\n40 22 253:0 %s/var-lib-ferrum/sub %s/var-lib-ferrum-nexus/edge rw sh
 selinux_paths state-subdir-bound-inside-nexus refuse -e "ferrum_nexus_data_dir=$sp_real/var-lib-ferrum-nexus"
 printf '%s\n40 22 253:0 %s/shared %s/var-lib-ferrum-nexus/other rw shared:4 - xfs /dev/vda3 rw\n' "$sp_root" "$sp_real" "$sp_real" >"$sp/mountinfo"
 selinux_paths other-dir-bound-inside-nexus pass -e "ferrum_nexus_data_dir=$sp_real/var-lib-ferrum-nexus"
+printf '%s\n40 22 253:0 %s/etc-ferrum %s/var-lib-ferrum-nexus/config rw shared:4 - xfs /dev/vda3 rw\n' "$sp_root" "$sp_real" "$sp_real" >"$sp/mountinfo"
+selinux_paths resources-dir-bound-inside-nexus refuse -e "ferrum_nexus_data_dir=$sp_real/var-lib-ferrum-nexus"
+grep -qF 'holding the resources document' "$work/selinux-paths-resources-dir-bound-inside-nexus.log" || die "the refusal does not name the resources document"
 # An overmount: a bind over the state directory's parent hides the volume listed at the state
 # directory, so the state directory is what the bind shows (here, inside the Nexus data directory).
 overmount() { # overmount <bind root>
@@ -880,7 +900,7 @@ overmount /bastion-fixture-other
 selinux_paths state-dir-under-other-overmount pass -e ferrum_nexus_data_dir=/bastion-fixture-nexus
 printf '%s\n' "$sp_root" >"$sp/mountinfo"
 rm -rf -- "$sp"
-record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, one whose name needs escaping, a mount nested in it, an overlap with the Nexus data directory (either way), and a resources path that is a directory (trailing slash, directory, symlink to one); a fresh host, an existing document, a volume mounted at the state directory, a sibling Nexus directory and non-file modes pass (14 scenarios on the controller)" \
+record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in it, an overlap with a Nexus data directory configured on a Nexus host, recorded in bastion.json or mounted by ferrum-nexus.service (by path, symlinked parent, bind of either into or onto the other, overmount), a resources path that is a directory (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound into one, or a symlink where it stands or to a file there), and an identity file name that is not a plain name; an unreadable record stops the check; a fresh host, an existing document, a volume at the state directory, sibling Nexus directories, Nexus configured for other hosts, other binds and overmounts, a custom identity file name and non-file modes pass (39 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
