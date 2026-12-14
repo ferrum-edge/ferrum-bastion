@@ -263,6 +263,11 @@ All notable changes to this project are documented here. The format follows
   `03-config/ferrum.conf`, which adds private certificate paths for the evaluation certificate in that
   case (`02-convert/ferrum.conf` is unchanged), and refuses a `ferrum.conf` that sets only one of the
   two paths.
+- Ansible `ferrum_nexus` on SELinux hosts checked that `ferrum_host_dir_id_file` is a plain file
+  name only after `ferrum_host` had written that file into the data directory and recorded it in
+  `bastion.json`. The check now runs with the other relabeling checks in `selinux_paths.yml` (the
+  `site.yml` and `upgrade.yml` preflights and the start of the role), before anything is written,
+  as it does for Edge.
 - The Ansible bundle's container runtime role installs `python3-debian` on Ubuntu and Debian hosts
   before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
   Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
