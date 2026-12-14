@@ -2936,9 +2936,22 @@ fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
         "{item:#}"
     );
 
-    // No fingerprint anywhere (a legacy record and target binding): the pin cannot be known, so
-    // the release is not checked (and --fail-on-drift fails) instead of compared without it.
+    // A record whose fingerprint is not from an ESO deploy (no ESO mapping recorded: a `file:` key
+    // deploys without a pin) and no target binding: the pin cannot be known, so the release is not
+    // checked (and --fail-on-drift fails) instead of compared against a pin never deployed.
     let st = ferrum_bastion::state::StateDir::new(f.state());
+    let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    let k = rec.kubernetes.as_mut().unwrap();
+    assert!(k.external_nexus_key_fingerprint.is_some(), "{k:#?}");
+    k.external_nexus_eso_ref = None;
+    rec.save(&st).unwrap();
+    cluster.lock().unwrap().target_binding_data.clear();
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "not-checked", "{item:#}");
+
+    // No fingerprint anywhere (a legacy record and target binding): not checked either.
     let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
         .unwrap()
         .unwrap();
@@ -2947,7 +2960,6 @@ fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
         .unwrap()
         .external_nexus_key_fingerprint = None;
     rec.save(&st).unwrap();
-    cluster.lock().unwrap().target_binding_data.clear();
     let item = nexus_release(&pinned);
     assert_eq!(item["status"], "not-checked", "{item:#}");
 }

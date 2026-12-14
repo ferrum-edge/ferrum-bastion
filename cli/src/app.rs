@@ -3796,8 +3796,10 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         // An ESO-backed Nexus deploy pins NEXUS_SECRET_KEY to the immutable Secret
                         // named after the verified key's fingerprint (`--set secretKeySecret=...`):
                         // that value is part of what was deployed, so expect it (issue #26). A
-                        // different live reference still differs. Without a fingerprint (deployment
-                        // record, else ConfigMap ferrum-bastion-target) the release is not checked.
+                        // different live reference still differs. Without a fingerprint (a deployment
+                        // record of an ESO deploy, else ConfigMap ferrum-bastion-target) the release
+                        // is not checked. A record without its ESO mapping proves no pin: a `file:`
+                        // or `env:` Nexus key records a fingerprint too, and deploys without one.
                         let mut unknown_pin: Option<String> = None;
                         if r.product == "nexus"
                             && exec::nexus_eso_ref(&p.eff).is_some()
@@ -3810,6 +3812,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                                 &t.name,
                             )?
                             .and_then(|rec| rec.kubernetes)
+                            .filter(|k| k.external_nexus_eso_ref.is_some())
                             .and_then(|k| k.external_nexus_key_fingerprint);
                             let fingerprint = match recorded {
                                 Some(fp) => Ok(Some(fp)),
