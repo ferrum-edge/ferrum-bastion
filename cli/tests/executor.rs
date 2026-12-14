@@ -16732,26 +16732,20 @@ fn external_secret_nexus_db_switch_records_storage_before_applying_manifest() {
     );
 }
 
-/// Issue #51: Compose applies `products.nexus.smtp`. The relay, port, mode, user and sender go to
-/// `bastion.env` (read by the bundle's Nexus service), the password only to `nexus.env`; a stack
-/// without SMTP renders none of them.
+/// Issue #51: Compose applies `products.nexus.smtp`. The relay, port, mode, user, password and
+/// sender go to `nexus.env` (the bundle sets none of them in `environment`, so a relay an operator
+/// keeps in `nexus.env` is not overridden by a blank); the password is resolved only for a relay
+/// with a username, and a stack without SMTP writes none of them.
 #[test]
 fn compose_renders_the_nexus_mail_relay() {
-    let deploy = |smtp: &str| {
+    let deploy = |smtp: &str, pw_secret: &str| {
         let f = Fixture::new("local-compose");
         let key_file = f.dir.join("nexus-key.txt");
         std::fs::write(&key_file, "compose-nexus-master-key-32-characters!!\n").unwrap();
         let pw_file = f.dir.join("smtp-password.txt");
         std::fs::write(&pw_file, "smtp-relay-password-value\n").unwrap();
         let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-        let pw_secret = if smtp.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "    nexusSmtpPassword:\n      file: {}\n",
-                pw_file.display()
-            )
-        };
+        let pw_secret = pw_secret.replace("PW_FILE", &pw_file.display().to_string());
         edit_stack(
             &f,
             "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
@@ -16782,47 +16776,79 @@ fn compose_renders_the_nexus_mail_relay() {
                 .unwrap();
         (bastion_env, nexus_env, compose)
     };
+    let pw_file_secret = "    nexusSmtpPassword:\n      file: PW_FILE\n";
+    // A declared password whose source is unset: resolving it would fail the deploy (BST-6103).
+    let pw_unset_secret =
+        "    nexusSmtpPassword:\n      env: BASTION_TEST_UNSET_NEXUS_SMTP_PASSWORD_51\n";
+    let smtp_keys = [
+        "NEXUS_SMTP_HOST",
+        "NEXUS_SMTP_PORT",
+        "NEXUS_SMTP_SECURE",
+        "NEXUS_SMTP_USER",
+        "NEXUS_SMTP_PASSWORD",
+        "NEXUS_EMAIL_FROM",
+    ];
 
     let (bastion_env, nexus_env, compose) = deploy(
         "      smtp:\n        host: mail.example.com\n        port: 2525\n        username: mailer\n        from: portal@example.com\n",
+        pw_file_secret,
     );
     for line in [
-        "FERRUM_NEXUS_SMTP_HOST=mail.example.com\n",
-        "FERRUM_NEXUS_SMTP_PORT=2525\n",
-        "FERRUM_NEXUS_SMTP_SECURE=false\n",
-        "FERRUM_NEXUS_SMTP_USER=mailer\n",
-        "FERRUM_NEXUS_EMAIL_FROM=portal@example.com\n",
+        "NEXUS_SMTP_HOST=mail.example.com\n",
+        "NEXUS_SMTP_PORT=2525\n",
+        "NEXUS_SMTP_SECURE=false\n",
+        "NEXUS_SMTP_USER=mailer\n",
+        "NEXUS_SMTP_PASSWORD=smtp-relay-password-value\n",
+        "NEXUS_EMAIL_FROM=portal@example.com\n",
     ] {
         assert!(
-            bastion_env.contains(line),
-            "{line:?} not in bastion.env:\n{bastion_env}"
+            nexus_env.lines().any(|l| format!("{l}\n") == line),
+            "{line:?} not in nexus.env"
         );
     }
-    for (var, key) in [
-        ("NEXUS_SMTP_HOST", "FERRUM_NEXUS_SMTP_HOST"),
-        ("NEXUS_SMTP_PORT", "FERRUM_NEXUS_SMTP_PORT"),
-        ("NEXUS_SMTP_SECURE", "FERRUM_NEXUS_SMTP_SECURE"),
-        ("NEXUS_SMTP_USER", "FERRUM_NEXUS_SMTP_USER"),
-        ("NEXUS_EMAIL_FROM", "FERRUM_NEXUS_EMAIL_FROM"),
-    ] {
-        assert!(
-            compose.contains(&format!("{var}: ${{{key}:-}}")),
-            "the bundle's Nexus service does not read {key}"
-        );
-    }
-    assert!(
-        nexus_env.contains("NEXUS_SMTP_PASSWORD=smtp-relay-password-value"),
-        "nexus.env lacks the SMTP password"
-    );
-    assert!(!bastion_env.contains("smtp-relay-password-value"));
-
-    // Without SMTP nothing is rendered and the bundle's blanks leave Nexus at its defaults.
-    let (bastion_env, nexus_env, _) = deploy("");
     assert!(
         !bastion_env.contains("SMTP") && !bastion_env.contains("EMAIL_FROM"),
         "{bastion_env}"
     );
+    assert!(!bastion_env.contains("smtp-relay-password-value"));
+    // The bundle's Nexus service never sets the relay in `environment` (that would override
+    // nexus.env), so nexus.env is the only source.
+    for key in smtp_keys {
+        assert!(
+            !compose.contains(&format!("{key}:")),
+            "the bundle's compose.yaml sets {key} in environment"
+        );
+    }
+
+    // A relay without a username: defaults applied, no user, and the declared password is not
+    // resolved (its unset source does not fail the deploy) nor written.
+    let (_, nexus_env, _) = deploy(
+        "      smtp:\n        host: mail.example.com\n        from: portal@example.com\n",
+        pw_unset_secret,
+    );
+    for line in [
+        "NEXUS_SMTP_HOST=mail.example.com",
+        "NEXUS_SMTP_PORT=587",
+        "NEXUS_SMTP_SECURE=false",
+        "NEXUS_EMAIL_FROM=portal@example.com",
+    ] {
+        assert!(
+            nexus_env.lines().any(|l| l == line),
+            "{line:?} not in nexus.env"
+        );
+    }
+    assert!(!nexus_env.contains("NEXUS_SMTP_USER"));
     assert!(!nexus_env.contains("NEXUS_SMTP_PASSWORD"));
+
+    // Without SMTP nothing is written, and a leftover password declaration is ignored.
+    let (bastion_env, nexus_env, _) = deploy("", pw_unset_secret);
+    assert!(
+        !bastion_env.contains("SMTP") && !bastion_env.contains("EMAIL_FROM"),
+        "{bastion_env}"
+    );
+    for key in smtp_keys {
+        assert!(!nexus_env.contains(key), "{key} in nexus.env without SMTP");
+    }
 }
 
 /// Round-27 Sol F2: Compose and VM deploys MUST NOT silently replace an installed `NEXUS_SECRET_KEY`

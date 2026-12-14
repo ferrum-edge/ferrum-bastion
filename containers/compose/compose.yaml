@@ -273,16 +273,10 @@ services:
       # with false, Nexus publishes only while Edge allows public backends only
       # (FERRUM_EDGE_BACKEND_ALLOW_IPS=public). The production overlay defaults to false.
       NEXUS_ALLOW_PRIVATE_UPSTREAMS: ${FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS:-true}
-      # Optional mail relay (products.nexus.smtp). Nexus treats a blank value as unset: no relay, port
-      # 587, secure false, its default sender (ferrum-nexus v1.0.0 server/src/config/index.ts:551-600,
-      # 752-761). The password, when a user is set, is NEXUS_SMTP_PASSWORD in nexus.env.
-      NEXUS_SMTP_HOST: ${FERRUM_NEXUS_SMTP_HOST:-}
-      NEXUS_SMTP_PORT: ${FERRUM_NEXUS_SMTP_PORT:-}
-      NEXUS_SMTP_SECURE: ${FERRUM_NEXUS_SMTP_SECURE:-}
-      NEXUS_SMTP_USER: ${FERRUM_NEXUS_SMTP_USER:-}
-      NEXUS_EMAIL_FROM: ${FERRUM_NEXUS_EMAIL_FROM:-}
     # NEXUS_SECRET_KEY, FERRUM_ADMIN_JWT_SECRET (= Edge's), NEXUS_BOOTSTRAP_TOKEN, NEXUS_DB_URL (postgres),
-    # NEXUS_SMTP_PASSWORD (SMTP with a user).
+    # and the optional mail relay (products.nexus.smtp): NEXUS_SMTP_HOST, NEXUS_SMTP_PORT,
+    # NEXUS_SMTP_SECURE, NEXUS_SMTP_USER, NEXUS_SMTP_PASSWORD, NEXUS_EMAIL_FROM. Not set here, so a
+    # value in nexus.env is never overridden by a blank one.
     env_file:
       - path: ${BASTION_SECRETS_DIR}/nexus.env
         required: true

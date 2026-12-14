@@ -88,6 +88,21 @@ pub fn frontend_tls(eff: &Effective) -> Option<&crate::model::TlsSource> {
         .filter(|f| matches!(f.mode, TlsMode::Generated | TlsMode::Existing))
 }
 
+/// Non-secret `nexus.env` value of a `products.nexus.smtp` setting (`NEXUS_SMTP_HOST`, `_PORT`,
+/// `_SECURE`, `_USER`, `NEXUS_EMAIL_FROM`), with the VM and Kubernetes defaults: port 587, secure
+/// `false`. `None` for any other key or without SMTP.
+pub fn nexus_smtp_setting(eff: &Effective, key: &str) -> Option<String> {
+    let sm = eff.products.nexus.smtp.as_ref()?;
+    match key {
+        "NEXUS_SMTP_HOST" => Some(sm.host.clone()),
+        "NEXUS_SMTP_PORT" => Some(sm.port.unwrap_or(587).to_string()),
+        "NEXUS_SMTP_SECURE" => Some(sm.secure.unwrap_or(false).to_string()),
+        "NEXUS_SMTP_USER" => sm.username.clone(),
+        "NEXUS_EMAIL_FROM" => Some(sm.from.clone()),
+        _ => None,
+    }
+}
+
 pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str>> {
     let used = crate::secretplan::used_secrets(eff);
     let mut m: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
@@ -147,8 +162,18 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         if nexus_driver(eff) == "postgres" {
             k.push("NEXUS_DB_URL");
         }
-        if used.contains(crate::secretplan::NEXUS_SMTP_PASSWORD) {
-            k.push("NEXUS_SMTP_PASSWORD");
+        // The mail relay goes to nexus.env, not bastion.env: the bundle cannot leave a variable
+        // unset from bastion.env, and a blank `environment` entry would override a relay an
+        // operator keeps in nexus.env. VM and Kubernetes defaults apply (nexus_smtp_setting).
+        if let Some(sm) = &eff.products.nexus.smtp {
+            k.extend(["NEXUS_SMTP_HOST", "NEXUS_SMTP_PORT", "NEXUS_SMTP_SECURE"]);
+            if sm.username.is_some() {
+                k.push("NEXUS_SMTP_USER");
+                if used.contains(crate::secretplan::NEXUS_SMTP_PASSWORD) {
+                    k.push("NEXUS_SMTP_PASSWORD");
+                }
+            }
+            k.push("NEXUS_EMAIL_FROM");
         }
         m.insert("nexus.env", k);
     }
@@ -250,20 +275,6 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
         // Nexus NEXUS_ALLOW_PRIVATE_UPSTREAMS; unset keeps the bundle's evaluation default `true`.
         if let Some(allow) = eff.products.nexus.allow_private_upstreams {
             set("FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS", allow.to_string());
-        }
-        // Mail relay, with the VM and Kubernetes defaults (port 587, secure false); the password
-        // goes to nexus.env (env_file_keys).
-        if let Some(sm) = &eff.products.nexus.smtp {
-            set("FERRUM_NEXUS_SMTP_HOST", sm.host.clone());
-            set("FERRUM_NEXUS_SMTP_PORT", sm.port.unwrap_or(587).to_string());
-            set(
-                "FERRUM_NEXUS_SMTP_SECURE",
-                sm.secure.unwrap_or(false).to_string(),
-            );
-            if let Some(u) = &sm.username {
-                set("FERRUM_NEXUS_SMTP_USER", u.clone());
-            }
-            set("FERRUM_NEXUS_EMAIL_FROM", sm.from.clone());
         }
     }
     if uses_managed_postgres(eff) || eff.edge_enabled() {

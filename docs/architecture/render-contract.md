@@ -61,7 +61,6 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin | — / `8787` / `http://127.0.0.1:8787` |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` or `postgres` | `sqlite` |
 | `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS`; written only when `products.nexus.allowPrivateUpstreams` is set | `true` (evaluation) |
-| `FERRUM_NEXUS_SMTP_HOST` / `_PORT` / `_SECURE` / `_USER`, `FERRUM_NEXUS_EMAIL_FROM` | Nexus `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT`, `NEXUS_SMTP_SECURE`, `NEXUS_SMTP_USER`, `NEXUS_EMAIL_FROM`; written only when `products.nexus.smtp` is set (port `587` and secure `false` unless given; user only when `smtp.username` is set) | unset (no relay) |
 | `POSTGRES_IMAGE` | digest-pinned postgres image | `postgres:16-alpine@sha256:…` |
 
 Secret env files (created by the CLI with mode 0600 in `BASTION_SECRETS_DIR`; documented in the
@@ -72,7 +71,7 @@ bundle README for manual use):
 | `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode) |
 | `postgres.env` | `POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `NEXUS_DB_NAME`, `NEXUS_DB_PASSWORD` |
 | `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth) |
-| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres), `NEXUS_SMTP_PASSWORD` (SMTP with a username) |
+| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres); with `products.nexus.smtp`: `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (default `587`), `NEXUS_SMTP_SECURE` (default `false`), `NEXUS_EMAIL_FROM`, and with `smtp.username` `NEXUS_SMTP_USER` and `NEXUS_SMTP_PASSWORD`. The bundle sets none of the mail keys in `environment`, so these are their only source |
 
 Service names (stable, used by `status`/`verify`): `edge`, `postgres`, `foundry`, `nexus`
 (plus one-shot helpers suffixed `-init`). Health checks: Edge `ferrum-edge health`, Foundry

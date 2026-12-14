@@ -250,10 +250,11 @@ All notable changes to this project are documented here. The format follows
   case (`02-convert/ferrum.conf` is unchanged), and refuses a `ferrum.conf` that sets only one of the
   two paths.
 - Compose applies `products.nexus.smtp`. The stack accepted the block and the Nexus service started
-  without any mail settings. `bastion.env` now carries `FERRUM_NEXUS_SMTP_HOST`, `_PORT` (default
-  587), `_SECURE` (default `false`), `_USER` and `FERRUM_NEXUS_EMAIL_FROM`, which the bundle's
-  Nexus service maps to `NEXUS_SMTP_*` / `NEXUS_EMAIL_FROM`, and a password for an SMTP user goes to
-  `nexus.env` as `NEXUS_SMTP_PASSWORD`, as on VM and Kubernetes targets.
+  without any mail settings. `nexus.env` now carries `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (default
+  587), `NEXUS_SMTP_SECURE` (default `false`) and `NEXUS_EMAIL_FROM`, plus `NEXUS_SMTP_USER` and
+  `NEXUS_SMTP_PASSWORD` when `smtp.username` is set, as on VM and Kubernetes targets. The password is
+  resolved only for a relay with a username, and the bundle's `compose.yaml` sets no mail keys, so a
+  relay kept in a hand-written `nexus.env` still applies.
 - The Ansible bundle's container runtime role installs `python3-debian` on Ubuntu and Debian hosts
   before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
   Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
