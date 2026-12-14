@@ -33,6 +33,9 @@ ferrum_edge_dp_config_stale_action: ""
 ferrum_edge_user: ferrum
 ferrum_edge_group: ferrum
 # 65532 matches the image's runtime UID (distroless :nonroot), so files work for both methods.
+# Used when the role creates the account. An existing ferrum account keeps its IDs (another
+# installer, such as the edge-cloud-init module, may have created it); the container method
+# runs as these IDs and refuses an existing account that differs, before changing anything.
 ferrum_edge_uid: 65532
 ferrum_edge_gid: 65532
 ferrum_edge_config_dir: /etc/ferrum

@@ -237,11 +237,25 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- The Ansible roles no longer renumber an existing `ferrum` account. On a host the
+  `edge-cloud-init` module installed (system IDs), `upgrade.yml` changed the group to 65532, then
+  failed to change the UID under the running Edge, and the next restart could not read the
+  configuration. An existing account and group now keep their IDs (`ferrum_edge_uid`/`gid`,
+  `ferrum_foundry_gid` and `ferrum_nexus_gid` apply when the role creates them); the container
+  method, which runs as those IDs, refuses an account with other IDs before any change. The
+  cloud-init installer now uses 65532 when free, and the docs say which module inputs to carry
+  forward when an Ansible upgrade takes over a cloud-init host.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
   next to the PVCs, and with `--delete-data` it keeps a Bastion-created namespace that still holds
   objects Bastion does not own. It said all Bastion-managed Secrets and the namespace were deleted.
+- Compose production overlay: signing in to Foundry ended in `502 Bad Gateway` on
+  `/oauth2/callback` once oauth2-proxy's session cookies (ID, access and refresh token) pushed the
+  response headers past nginx's default 4 KB `proxy_buffer_size`, for example for a user in a few
+  more groups. Both nginx locations that proxy oauth2-proxy now use `proxy_buffer_size 32k` and
+  `proxy_buffers 8 32k`, and the Foundry server takes `large_client_header_buffers 4 32k`, so
+  HTTP/1.1 clients can send those cookies back in one `Cookie` line (nginx answered 400 past 8 KB).
 - Migration onboarding: HTTPS-only routes whose source names no certificate (for example Kong routes
   with `protocols: [https]`, or `--tls-only`) stopped at step 5 with "ferrum.conf enables no proxy
   listener", even with `--tls-cert`/`--tls-key`. ferrum-migrate turns plaintext off and leaves the
@@ -249,19 +263,42 @@ All notable changes to this project are documented here. The format follows
   `03-config/ferrum.conf`, which adds private certificate paths for the evaluation certificate in that
   case (`02-convert/ferrum.conf` is unchanged), and refuses a `ferrum.conf` that sets only one of the
   two paths.
+- Ansible `ferrum_nexus` on SELinux hosts checked that `ferrum_host_dir_id_file` is a plain file
+  name only after `ferrum_host` had written that file into the data directory and recorded it in
+  `bastion.json`. The check now runs with the other relabeling checks in `selinux_paths.yml` (the
+  `site.yml` and `upgrade.yml` preflights and the start of the role), before anything is written,
+  as it does for Edge.
 - The Ansible bundle's container runtime role installs `python3-debian` on Ubuntu and Debian hosts
   before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
   Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
   container-method Edge stopped at "Add Docker's apt repository".
+- An explicit `--timeout` is no longer extended or replaced. `provision` and the other
+  OpenTofu/Terraform steps raised it to at least 1800 s, `build nexus` to at least 3600 s, and the
+  environment's `rollout.healthTimeoutSeconds` replaced it for every command of the run; only an
+  omitted flag gets those defaults now. A `--timeout` below 10 is a usage error (exit 2) instead of
+  being raised to 10 silently. `--help`, the CLI reference and the troubleshooting guide state the
+  minimum and the precedence.
 - `doctor` checks the Docker Compose version: it runs `version --short` on the detected
   `docker compose` plugin or `docker-compose` binary and reports a `compose` row against the new
   `compose` minimum (2.24) in `catalog/dependencies.yaml`, failing (exit 6) when a stack with a
   Compose target finds an older Compose. It only printed which Compose program it found.
+- Compose applies `products.edge.admin.readOnly` and `jwtAudience`, and VM targets apply `readOnly`.
+  Both were dropped while `validate` reported no warning. On Compose they go to the runtime env
+  files: `FERRUM_ADMIN_READ_ONLY` and `FERRUM_ADMIN_JWT_AUDIENCE` to `edge.env`, and the audience
+  also to `foundry.env` (`FERRUM_JWT_AUDIENCE`) and `nexus.env` (`FERRUM_ADMIN_JWT_AUDIENCE`), as on
+  VM and Kubernetes targets. `admin.allowedCidrs`, which the Compose bundle cannot apply (its admin
+  allowlist is fixed to loopback and the private network), is now refused on Compose targets
+  (BST-3110) instead of being dropped.
 - On Compose, the `local` profile's Nexus public origin (`FERRUM_NEXUS_PUBLIC_URL`) follows
   `compose.ports.nexus`: the profile pinned `products.nexus.publicUrl` to
   `http://127.0.0.1:8787`, which won over the port-derived default, so Nexus on another host port
   built e-mail links to a port nothing listened on (and `products.nexus.hostname` was ignored).
   The `local` profile on Kubernetes keeps `http://127.0.0.1:8787` when the stack sets neither.
+- A stack with Edge in database or CP/DP mode (or Edge disabled) no longer needs the resources
+  document its profile names. The `local` profile supplies `configFile: gateway/resources.yaml`, which
+  only file mode mounts, yet `plan`, `deploy` and the comparison with the last deployment read and
+  hashed it: a database-mode stack copied without `gateway/` failed with BST-9001, and editing the
+  unused file changed the render digest and invalidated an approved plan.
 - Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
   every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
   path was never requested, and it left out refused placeholders, so their required 503 was never

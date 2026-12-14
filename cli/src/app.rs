@@ -146,11 +146,12 @@ impl Session<'_> {
         // whose infrastructure `provision` may have created before `validate` refused it), and
         // a missing data-plane admin key (BST-3040 for edgeDpAdminJwt), which teardown never
         // needs and which stacks deployed before Kubernetes data planes had their own key do
-        // not declare.
+        // not declare; also admin.allowedCidrs on a Compose target (BST-3110, accepted and
+        // ignored by earlier releases).
         let tolerated_for_destroy = |d: &Diagnostic| {
             matches!(
                 d.code.as_ref(),
-                "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069"
+                "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069" | "BST-3110"
             ) || (d.code == "BST-3040"
                 && d.path
                     .as_deref()
@@ -205,13 +206,15 @@ impl Session<'_> {
             .collect()
     }
 
+    /// Per-command timeout of this run's targets ([`plan::command_timeout`]): `--timeout` when
+    /// given, else the environment's `rollout.healthTimeoutSeconds`, else the default.
     fn timeout(&self, eff: &Effective) -> Duration {
         let rollout = eff
             .env
             .rollout
             .as_ref()
             .and_then(|r| r.health_timeout_seconds);
-        Duration::from_secs(rollout.unwrap_or(self.g().timeout).max(10))
+        plan::command_timeout(self.g().timeout, rollout)
     }
 
     fn compose_cmd(&self, eff: &Effective, required: bool) -> Result<Vec<String>> {
@@ -242,10 +245,11 @@ impl Session<'_> {
         compose: &[String],
     ) -> Result<Vec<TargetCtx>> {
         let timeout = self.timeout(&p.eff);
+        let infra_timeout = plan::infra_timeout(self.g().timeout, timeout);
         self.selected(&p.eff)
             .into_iter()
             .map(|t| {
-                let mut tc = plan::target_ctx(ctx, t, root, compose, timeout)?;
+                let mut tc = plan::target_ctx(ctx, t, root, compose, timeout, infra_timeout)?;
                 tc.had_prior_state = has_prior_app_state(&p.state, &p.eff, t, &tc.dir)?;
                 Ok(tc)
             })
@@ -8574,7 +8578,8 @@ fn cmd_build_nexus(
         std::iter::once(path.display().to_string()).chain(args),
     )
     .env("GIT_TERMINAL_PROMPT", "0")
-    .timeout(Duration::from_secs(s.g().timeout.max(3600)));
+    // An explicit --timeout is exact; the build's own default is an hour.
+    .timeout(Duration::from_secs(s.g().timeout.unwrap_or(3600)));
     let res = s.runner.run(&spec);
     let _ = std::fs::remove_dir_all(&dir);
     let out = res.map_err(|e| match e {

@@ -344,6 +344,9 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
             json!(edge.jwt_audience()),
         );
     }
+    if let Some(ro) = edge.admin.as_ref().and_then(|a| a.read_only) {
+        env.insert("FERRUM_ADMIN_READ_ONLY".into(), json!(ro.to_string()));
+    }
     let cidrs = edge.admin_allowed_cidrs();
     if !cidrs.is_empty() {
         env.insert("FERRUM_ADMIN_ALLOWED_CIDRS".into(), json!(cidrs.join(",")));

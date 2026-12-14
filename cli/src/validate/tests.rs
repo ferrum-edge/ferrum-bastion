@@ -288,6 +288,31 @@ fn nexus_patch() -> Value {
     }})
 }
 
+/// Issue #63: compose targets cannot apply `products.edge.admin.allowedCidrs` (the bundle fixes the
+/// admin allowlist), so the field is refused there instead of being dropped silently. The other
+/// target types apply it, and an environment override that clears it passes.
+#[test]
+fn compose_refuses_edge_admin_allowed_cidrs() {
+    let admin =
+        |cidrs: Value| json!({"spec": {"products": {"edge": {"admin": {"allowedCidrs": cidrs}}}}});
+    assert!(has(&errors(admin(json!(["192.0.2.0/24"]))), "BST-3110"));
+    assert!(!has(&errors(admin(json!([]))), "BST-3110"));
+    ok(json!({}));
+    // readOnly and jwtAudience are applied on compose: no diagnostic.
+    let applied = json!({"spec": {"products": {"edge": {"admin": {"readOnly": true, "jwtAudience": "ferrum-admin"}}}}});
+    assert!(!has(&errors(applied.clone()), "BST-3110"));
+    assert!(!has(&warnings(applied), "BST-3110"));
+    let mut p = admin(json!(["192.0.2.0/24"]));
+    p["spec"]["environments"] = json!([{"name": "dev", "targets": [{"name": "k", "type": "kubernetes",
+        "kubernetes": {"context": "kind-dev", "namespace": "ferrum"}}]}]);
+    assert!(!has(&errors(p), "BST-3110"));
+    let mut p = admin(json!(["192.0.2.0/24"]));
+    p["spec"]["environments"] = json!([{"name": "dev",
+        "overrides": {"products": {"edge": {"admin": {"allowedCidrs": []}}}},
+        "targets": [{"name": "local", "type": "compose"}]}]);
+    assert!(!has(&errors(p), "BST-3110"));
+}
+
 #[test]
 fn nexus_rules() {
     ok(nexus_patch());

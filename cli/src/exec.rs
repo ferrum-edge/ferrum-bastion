@@ -2931,6 +2931,14 @@ impl<'a> Executor<'a> {
                     ("nexus.env", "NEXUS_BOOTSTRAP_TOKEN") => {
                         r.secret(eff, secretplan::NEXUS_BOOTSTRAP_TOKEN)?
                     }
+                    ("edge.env", k @ ("FERRUM_ADMIN_READ_ONLY" | "FERRUM_ADMIN_JWT_AUDIENCE"))
+                    | ("foundry.env", k @ "FERRUM_JWT_AUDIENCE")
+                    | ("nexus.env", k @ "FERRUM_ADMIN_JWT_AUDIENCE") => {
+                        match compose::edge_admin_setting(eff, file, k) {
+                            Some(v) => SecretValue::new(v),
+                            None => continue,
+                        }
+                    }
                     ("nexus.env", "NEXUS_DB_URL") => {
                         let key = eff.products.nexus.database.clone().unwrap_or_default();
                         self.compose_db_url("nexus", &key)?

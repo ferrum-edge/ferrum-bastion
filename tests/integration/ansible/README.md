@@ -55,7 +55,11 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    overmount; an unreadable record stops the check. A fresh host, an existing document, a volume
    mounted at the state directory itself, sibling Nexus directories, Nexus configured only for
    other hosts (also at a path holding Edge's own recorded identity), other bind mounts and
-   overmounts, and non-file modes pass.
+   overmounts, and non-file modes pass. `account-ids.yml` runs `ferrum_edge`'s service account
+   ID resolution against a fixture `getent` (issue #31): a new account gets `ferrum_edge_uid`/`gid`,
+   an existing account (or only its group) keeps its IDs even when they are set, a user whose
+   primary group is not the `ferrum` group is refused, and the container method refuses an existing
+   account with other IDs unless they are set to match.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,
@@ -84,6 +88,10 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    marker rewritten to another stack it is refused before any removal play and the data stays;
    without `bastion_remove_data` a run changes nothing; with it `/var/lib/ferrum` and the `ferrum`
    user are gone, and a repeated run changes nothing.
+   Then a `ferrum` account created as the `edge-cloud-init` installer does when 65532 is taken
+   (system IDs): `site.yml` and `upgrade.yml` (Edge running) keep its IDs, files carry its group,
+   both refuse the container method on it in their preflight (record, account and Edge untouched),
+   and Edge restarts and serves its route; `remove.yml -e bastion_remove_data=true` clears it.
 9. `vm/cloud-init/ferrum-edge.yaml`: `cloud-init schema` (Ubuntu 24.04 cloud-init, unprivileged
    container), then its `packages`, `write_files` and `runcmd` applied by `cloud-init-apply.yml`: download and
    sha256 check, unit active, `/health` 200.
@@ -103,12 +111,14 @@ custom-named and symlinked identity file; plain, volume, sibling, nested and esc
 `nexus-selinux-paths.yml` runs the role's check before that relabeling (also run by the `site.yml`
 and `upgrade.yml` preflights) against fixture paths, a fixture mount table, a fixture ownership
 record and a fixture Edge unit: a symlinked data directory, one whose name needs escaping or ends in
-a newline, a mount nested in it, and an overlap with an Edge state directory (either way, through a
+a newline, a mount nested in it, an identity file name that is not a plain name, and an overlap with
+an Edge state directory (either way, through a
 symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory (also
 one hiding a volume) or of the data directory, a bind of part of the data directory inside Edge,
 recorded in `bastion.json` or used by an installed Edge unit) are refused; a fresh host, an existing
 directory, a volume mounted at the data directory, an unrelated directory bound there or inside
-Edge, a prefix-sibling Edge directory and a recorded Edge directory beside it pass. Real bind mounts
+Edge, a prefix-sibling Edge directory, a recorded Edge directory beside it and a custom identity
+file name pass. Real bind mounts
 were checked on a VM (they need root), the fixture mount table stands in for them here.
 
 ## What is proven, and what is not
