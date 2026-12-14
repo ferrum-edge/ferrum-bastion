@@ -354,7 +354,11 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         r.push_str(&format!(
             "| `{f}` | {} |\n",
             keys.iter()
-                .map(|k| format!("`{k}`"))
+                // Non-secret settings carry their value, so a hand-applied bundle keeps them.
+                .map(|k| match edge_admin_setting(eff, f, k) {
+                    Some(v) => format!("`{k}={v}`"),
+                    None => format!("`{k}`"),
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ));

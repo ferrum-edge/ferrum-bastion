@@ -4,7 +4,8 @@
 # Everything a customer would write by hand is generated here: secret env files (openssl rand,
 # mode 0600) and bastion.env. Scenarios, each on real containers:
 #   1. edge file mode + sample resources.yaml proxying to a tiny backend container
-#   2. edge database mode + bundled postgres (admin API write, proxied request, migrations table)
+#   2. edge database mode + bundled postgres (admin API write, proxied request, migrations table),
+#      then the admin restrictions read-only mode and JWT audience set in edge.env
 #   3. full local suite: edge (database) + postgres + foundry + nexus (postgres driver)
 #   4. idempotency: a second `up -d --wait` on scenario 3 recreates nothing
 #   5. teardown: `down -v` leaves no containers, networks or volumes of the project
@@ -269,8 +270,8 @@ expect_status() { # <expected> <url> [curl args...]
   [ "$got" = "$want" ] || { log "body: $(head -c 400 "$work/last-body" 2>/dev/null)"; fail "GET $url returned $got, expected $want"; }
 }
 
-mint_admin_jwt() { # <secret env file> -> HS256 admin JWT (claims per Edge docs/admin_api.md:85-91)
-  python3 -I - "$1" <<'PY'
+mint_admin_jwt() { # <secret env file> [aud] -> HS256 admin JWT (claims per Edge docs/admin_api.md:85-91)
+  python3 -I - "$1" "${2:-}" <<'PY'
 import base64, hashlib, hmac, json, sys, time, uuid
 secret = None
 with open(sys.argv[1], encoding="utf-8") as fh:
@@ -284,6 +285,8 @@ now = int(time.time())
 header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
 claims = {"iss": "ferrum-edge", "sub": "bastion-e2e", "iat": now, "nbf": now - 5, "exp": now + 300,
           "jti": str(uuid.uuid4()), "role": "admin"}
+if len(sys.argv) > 2 and sys.argv[2]:
+    claims["aud"] = sys.argv[2]
 payload = b64(json.dumps(claims, separators=(",", ":")).encode())
 signature = b64(hmac.new(secret.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest())
 print(f"{header}.{payload}.{signature}")
@@ -396,6 +399,21 @@ done
 [ "$ok" = 1 ] || fail "proxy created through the admin API never served 200"
 migrations="$(compose_p "$s2" "$backend_fixture" -- exec -T postgres sh -c 'psql -X -At -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select count(*) from _ferrum_migrations"')"
 [ "${migrations:-0}" -ge 1 ] 2>/dev/null || fail "no rows in _ferrum_migrations (got '$migrations')"
+# Admin restrictions (products.edge.admin.readOnly / jwtAudience) reach Edge from edge.env: the
+# bundle sets neither in `environment`, so no blank or default entry overrides them.
+printf 'FERRUM_ADMIN_JWT_AUDIENCE=bastion-e2e-admin\nFERRUM_ADMIN_READ_ONLY=true\n' >> "$s2/secrets/edge.env"
+compose_p "$s2" "$backend_fixture" -- up -d --wait --wait-timeout 240 >&2 || { compose_p "$s2" "$backend_fixture" -- logs --no-color edge >&2 || true; fail "scenario 2 up with admin restrictions"; }
+readonly_body='{"id":"e2e-db-readonly","listen_path":"/db-readonly","backend_scheme":"http","backend_host":"backend","backend_port":8081}'
+token="$(mint_admin_jwt "$s2/secrets/edge.env")"
+code="$(http_status "http://127.0.0.1:$admin_port/proxies" -X POST -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' -H 'X-Ferrum-Namespace: ferrum' -d "$readonly_body")"
+[ "$code" = 401 ] || fail "POST /proxies without the admin audience returned $code, expected 401"
+token="$(mint_admin_jwt "$s2/secrets/edge.env" bastion-e2e-admin)"
+code="$(http_status "http://127.0.0.1:$admin_port/proxies" -X POST -H "Authorization: Bearer $token" \
+  -H 'Content-Type: application/json' -H 'X-Ferrum-Namespace: ferrum' -d "$readonly_body")"
+[ "$code" = 403 ] || fail "POST /proxies in read-only mode returned $code, expected 403"
+expect_status 200 "http://127.0.0.1:$admin_port/proxies/e2e-db-backend" -H "Authorization: Bearer $token" \
+  -H 'X-Ferrum-Namespace: ferrum'
 assert_labels "$p2" edge
 assert_labels "$p2" postgres
 capture_evidence "$s2" "$p2" scenario-2-database "$backend_fixture"
@@ -403,7 +421,7 @@ compose_p "$s2" "$backend_fixture" -- down -v --remove-orphans >&2
 assert_gone "$p2"
 t1="$(now)"
 record 2 "edge database mode + postgres" PASS "$(elapsed "$t0" "$t1")" \
-  "up --wait; /health 200; admin JWT POST /proxies; proxied 200 via DB-sourced route; _ferrum_migrations rows=$migrations; labels; down -v clean"
+  "up --wait; /health 200; admin JWT POST /proxies; proxied 200 via DB-sourced route; _ferrum_migrations rows=$migrations; read-only + audience from edge.env: POST without aud 401, with aud 403, GET 200; labels; down -v clean"
 
 # =================================================================================================
 # Scenario 3: full local suite

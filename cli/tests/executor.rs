@@ -16801,6 +16801,7 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
         let read = |rel: &str| std::fs::read_to_string(f.state().join(rel)).unwrap();
         (
             read("deployed/demo/dev/local/bastion.env"),
+            read("deployed/demo/dev/local/README.md"),
             read("deployed/demo/dev/local/compose.yaml"),
             read("secrets/demo/dev/edge.env"),
             read("secrets/demo/dev/foundry.env"),
@@ -16809,7 +16810,7 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
     };
     let has_line = |text: &str, line: &str| text.lines().any(|l| l == line);
 
-    let (bastion_env, compose, edge_env, foundry_env, nexus_env) =
+    let (bastion_env, readme, compose, edge_env, foundry_env, nexus_env) =
         deploy("      admin:\n        readOnly: true\n        jwtAudience: ferrum-admin\n");
     for (file, text, line) in [
         ("edge.env", &edge_env, "FERRUM_ADMIN_READ_ONLY=true"),
@@ -16835,6 +16836,17 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
         !bastion_env.contains("READ_ONLY") && !bastion_env.contains("AUDIENCE"),
         "{bastion_env}"
     );
+    // The rendered README carries the non-secret values, so a hand-applied bundle keeps them.
+    for entry in [
+        "`FERRUM_ADMIN_READ_ONLY=true`",
+        "`FERRUM_ADMIN_JWT_AUDIENCE=ferrum-admin`",
+        "`FERRUM_JWT_AUDIENCE=ferrum-admin`",
+    ] {
+        assert!(
+            readme.contains(entry),
+            "{entry} not in README.md:\n{readme}"
+        );
+    }
     // The bundle never sets them in `environment`, so the env files are their only source.
     for key in [
         "FERRUM_ADMIN_READ_ONLY:",
@@ -16848,7 +16860,7 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
     }
 
     // An explicit readOnly: false is written as such; no audience, no audience keys.
-    let (_, _, edge_env, foundry_env, nexus_env) =
+    let (_, _, _, edge_env, foundry_env, nexus_env) =
         deploy("      admin:\n        readOnly: false\n");
     assert!(has_line(&edge_env, "FERRUM_ADMIN_READ_ONLY=false"));
     for text in [&edge_env, &foundry_env, &nexus_env] {
@@ -16856,7 +16868,7 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
     }
 
     // Without an admin block nothing is written and Edge keeps its defaults.
-    let (_, _, edge_env, foundry_env, nexus_env) = deploy("");
+    let (_, _, _, edge_env, foundry_env, nexus_env) = deploy("");
     assert!(!edge_env.contains("FERRUM_ADMIN_READ_ONLY"));
     for text in [&edge_env, &foundry_env, &nexus_env] {
         assert!(!text.contains("AUDIENCE"), "{text}");

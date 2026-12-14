@@ -74,7 +74,9 @@ bundle README for manual use):
 | `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres), `FERRUM_ADMIN_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
 
 The admin settings are not secret; they live in the env files because the bundle sets none of them
-in `environment`, where a blank or default entry would override a value kept in the file.
+in `environment`, where a blank or default entry would override a value kept in the file. The
+generated `README.md` lists them with their values (`FERRUM_ADMIN_READ_ONLY=true`), so a bundle
+applied without Bastion keeps them.
 `products.edge.admin.allowedCidrs` is refused on compose targets (BST-3110): the bundle fixes the
 admin allowlist to loopback and the private network.
 
