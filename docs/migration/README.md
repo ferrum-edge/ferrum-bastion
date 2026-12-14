@@ -183,10 +183,19 @@ In production, gateway resources belong to GitForgeOps or to you, not to Bastion
 writes **file-mode** resources (`resources.yaml`), not a GitForgeOps `kind/spec` tree.
 
 GitForgeOps v1.0.1 documents `gitforgeops import --from-file PATH --output-dir DIR` for gateway **backup** files
-(GitForgeOps `README.md` "Adopting an existing gateway", `docs/reference.md` "Import details"). We verified
-that it also converts the ferrum-migration output of the bundled examples. RESULTS.md case I shows 9 proxies,
-1 upstream and 13 plugin configs from the NGINX example, and `gitforgeops validate` passes on the tree. Neither
-upstream documents this pairing, so treat it as a reviewed, manual step:
+(GitForgeOps `README.md` "Adopting an existing gateway", `docs/reference.md` "Import details"). It also
+imports the ferrum-migration output of the bundled examples, but `gitforgeops validate` accepts the result
+only for the NGINX example (RESULTS.md case I: 9 proxies, 1 upstream and 13 plugin configs, validation
+passes). The Envoy, Istio and Kong examples import, then fail validation:
+`proxies[N].retry.backoff: invalid type: map, expected a Value::Tagged enum`. GitForgeOps v1.0.1 writes the
+`retry.backoff` of every proxy that has a `retry` policy in a form its own validator rejects
+([GitForgeOps #800](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops/issues/800), fixed after v1.0.1).
+The cutover plan lists the proxies of your conversion that carry `retry`. Do not remove or edit the retry
+policy to get a passing validation: that changes runtime behaviour. Hand those off with a GitForgeOps release
+that contains the fix once it is qualified for your suite.
+
+Neither upstream documents this pairing, so treat it as a reviewed, manual step, and validate the tree
+imported from **your** `02-convert/resources.yaml`, not just the example:
 
 ```bash
 # pinned image from catalog/products/gitforgeops.yaml; no network needed

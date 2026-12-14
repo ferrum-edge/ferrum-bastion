@@ -363,6 +363,17 @@ def report_summary(report_path: str) -> None:
         print(f"WARN   {cv.get('code')}: {cv.get('source')}")
 
 
+def retry_proxies(resources_path: str) -> list[str]:
+    """Ids of proxies that carry a `retry` policy.
+
+    GitForgeOps 1.0.1 writes `retry.backoff` as a map on import, which its own `validate` (Edge 1.0.1's
+    YAML loader) rejects: "proxies[N].retry.backoff: invalid type: map, expected a Value::Tagged enum"
+    (GitForgeOps issue #800, fixed after v1.0.1). The cutover plan names these proxies.
+    """
+    doc = load_resources(resources_path)
+    return [str(p.get("id", "")) for p in doc.get("proxies") or [] if isinstance(p, dict) and p.get("retry")]
+
+
 # --------------------------------------------------------------------------- catalog / stack
 
 def catalog_image(edge_yaml: str, version: str) -> None:
@@ -507,6 +518,8 @@ def main(argv: list[str]) -> None:
             anvil_statuses(args[0])
         elif cmd == "sha256":
             sha256(args[0])
+        elif cmd == "retry-proxies":
+            print("\n".join(retry_proxies(args[0])))
         else:
             die(f"unknown command {cmd}", 2)
     except Refused as exc:

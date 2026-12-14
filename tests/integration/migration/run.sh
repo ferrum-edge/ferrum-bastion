@@ -23,6 +23,7 @@
 #      backends simulated by Docker network aliases -> expect exit 0, refused placeholder answers 503
 #   I  hand-off to GitForgeOps: `gitforgeops import --from-file` of case A's resources.yaml into a scratch
 #      resource tree, then `gitforgeops validate` on it (pinned GitForgeOps v1.0.1 image, --network none)
+#      passes; the Envoy, Istio and Kong examples import, then fail validate on retry.backoff (GitForgeOps #800)
 #   J  (BASTION_BIN set) Kong example through `--deploy-via bastion`: ferrum-bastion lock + deploy of the
 #      generated stack, curl acceptance through Edge, teardown with ferrum-bastion destroy. The stub
 #      backends are not on the Bastion project network, so the two routes that need them answer 502 and
@@ -63,6 +64,7 @@ check() {  # check <case> <expected> <actual> <text>
   if [ "$2" = "$3" ]; then note "PASS $1: $4 (expected $2, got $3)"; else note "FAIL $1: $4 (expected $2, got $3)"; failures=$((failures + 1)); fi
 }
 
+lacks() { ! grep -q -- "$1" "$2"; }
 shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 foreign_cid=""
@@ -148,6 +150,10 @@ for f in 01-inspect/check-report.json 02-convert/migration-report.json 02-conver
   expect_true A "wrote $f" test -s "$work/it-a/$f"
 done
 expect_true A "cutover plan has human approval gates" grep -q 'REQUIRES HUMAN APPROVAL' "$work/it-a/cutover-plan.md"
+expect_true A "cutover plan requires gitforgeops validate on this conversion's tree" \
+  grep -q 'gitforgeops validate.* passed on the tree imported from \*\*this\*\*' "$work/it-a/cutover-plan.md"
+expect_true A "cutover plan has no retry-policy warning for the NGINX example" \
+  lacks 'This conversion has proxies with a retry policy' "$work/it-a/cutover-plan.md"
 # Evaluation container still running at this point (no --teardown-after): published ports are loopback only.
 ports="$(docker port it-a-mig-eval-edge 2>/dev/null | tr '\n' ' ')"
 note "INFO A: published ports: $ports"
@@ -216,6 +222,8 @@ rc="$(run_case it-h "$work/case-h.log" --from kong --input "$work/kong.yaml" --a
 check H 0 "$rc" "Kong example with --accept-review-required: plaintext listener, Host-based and refused routes"
 expect_true H "refused placeholder kong-legacy-admin-refused answered 503" \
   grep -q "^kong-legacy-admin-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-h/06-acceptance/results.tsv"
+expect_true H "cutover plan names the Kong proxy whose retry policy GitForgeOps v1.0.1 rejects" \
+  grep -q 'This conversion has proxies with a retry policy.* (kong-orders-api)' "$work/it-h/cutover-plan.md"
 expect_true H "summary records review-required output accepted for evaluation only" \
   grep -q 'for evaluation only' "$work/it-h/onboarding-summary.md"
 if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
@@ -258,6 +266,39 @@ if [ "$i_rc" = 0 ]; then
   set -e
   check I 0 "$i_rc" "gitforgeops validate accepts the imported tree"
 fi
+# The Envoy, Istio and Kong examples carry a retry policy. GitForgeOps v1.0.1 imports them but its validator
+# rejects every proxy with `retry` (`retry.backoff: invalid type: map`, GitForgeOps #800, fixed after
+# v1.0.1); the cutover plan and docs/migration/README.md say so. This pins that statement: a FAIL here
+# means the pinned GitForgeOps changed and the hand-off guidance must be revisited.
+for ex in envoy/envoy.yaml istio/istio.yaml kong/kong.yaml; do
+  pf="${ex%%/*}"
+  gd="$work/gfo-$pf"
+  mkdir -p "$gd/repo/resources"
+  set +e
+  "${FERRUM_MIGRATE:-ferrum-migrate}" convert --from "$pf" "$checkout/tests/fixtures/$ex" --out "$gd/export" >"$work/case-i-$pf-convert.log" 2>&1
+  c_rc=$?
+  set -e
+  check I 4 "$c_rc" "$pf example converts with review-required caveats"
+  [ "$c_rc" = 4 ] || continue
+  chmod 0644 "$gd/export/resources.yaml"
+  set +e
+  # request_transformer rules[].key holds header names (x-debug, x-gateway, x-internal-debug), reviewed: not credentials.
+  docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$gd:/work" -w /work "$gfo_image" \
+    import --from-file /work/export/resources.yaml --output-dir /work/tree \
+    --allow-plaintext-plugin-config request_transformer >"$work/case-i-$pf-import.log" 2>&1
+  i_rc=$?
+  set -e
+  check I 0 "$i_rc" "gitforgeops import --from-file accepts the $pf example"
+  [ "$i_rc" = 0 ] || continue
+  cp -R "$gd/tree/ferrum" "$gd/repo/resources/ferrum"
+  set +e
+  docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$gd:/work" -w /work/repo "$gfo_image" \
+    validate >"$work/case-i-$pf-validate.log" 2>&1
+  i_rc=$?
+  set -e
+  check I 1 "$i_rc" "gitforgeops v1.0.1 validate rejects the imported $pf tree (known retry.backoff issue)"
+  expect_true I "$pf validation fails on retry.backoff" grep -q 'retry.backoff: invalid type: map' "$work/case-i-$pf-validate.log"
+done
 
 # --- case J ------------------------------------------------------------------------------------------
 if [ -n "${BASTION_BIN:-}" ]; then
