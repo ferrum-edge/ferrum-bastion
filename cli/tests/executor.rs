@@ -13229,7 +13229,7 @@ fn upgrading_a_data_plane_only_k8s_target_with_referenced_keys_removes_control_p
                 "path": format!("/metadata/labels/bastion.ferrumedge.com~1{label}"),
                 "value": value,
             });
-            assert!(ops.iter().any(|o| *o == want), "{ops:#?}");
+            assert!(ops.contains(&want), "{ops:#?}");
         }
         // Every precondition comes before the first removal.
         let first_remove = ops.iter().position(|o| o["op"] == "remove").unwrap();
