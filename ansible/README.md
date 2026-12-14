@@ -221,7 +221,8 @@ letters, digits and `._/-`, has another filesystem mounted inside it, or overlap
 directory (configured, recorded in `bastion.json` or mounted by an installed
 `ferrum-nexus.service`; compared through symlinks, bind mounts and overmounts; the configured one
 on Nexus hosts, or where it holds kept or bound Bastion data), a resources path that names a
-directory, the state directory or its identity file, or lies in a Nexus data directory,
+directory, the state directory or its identity file, lies in a Nexus data directory, or is named
+(where configured or where it resolves) with characters other than letters, digits and `._/-`,
 and a `ferrum_host_dir_id_file` that is not a plain file name; `site.yml` and `upgrade.yml` run the
 same check in their preflight plays, before any product changes. The unit also refuses to start
 (`ExecStartPre` checks) unless the state directory still resolves to the checked path and holds the

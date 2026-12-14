@@ -864,6 +864,10 @@ rm -f "$sp/etc-ferrum/link.yaml"
 selinux_paths id-file-with-space refuse -e '{"ferrum_host_dir_id_file": "bastion id"}'
 selinux_paths id-file-dot-dot refuse -e ferrum_host_dir_id_file=..
 selinux_paths id-file-custom pass -e ferrum_host_dir_id_file=.custom-id
+# The resources document goes into the unit unquoted: a plain name where it resolves, too.
+mkdir "$sp/spaced cfg" && ln -s "$sp_real/spaced cfg" "$sp/cfg-link"
+selinux_paths resources-resolves-to-spaced-dir refuse -e "ferrum_edge_resources_path=$sp_real/cfg-link/resources.yaml"
+selinux_paths resources-resolves-to-spaced-dir-not-file-mode pass -e "ferrum_edge_resources_path=$sp_real/cfg-link/resources.yaml" -e ferrum_edge_mode=database
 # The resources document must not replace the state directory or its identity file.
 selinux_paths resources-is-identity-file refuse -e "ferrum_edge_resources_path=$sp_real/var-lib-ferrum/.bastion-id"
 selinux_paths resources-is-missing-state-dir refuse -e "ferrum_edge_state_dir=$sp_real/new-state" -e "ferrum_edge_resources_path=$sp_real/new-state"
@@ -872,6 +876,11 @@ mkdir "$sp/kept-nexus" && printf '{}\n' >"$sp/kept-nexus/.bastion-kept.json"
 sp_inv="$sp/inv-edge.ini" selinux_paths state-dir-in-kept-nexus-on-edge-host refuse -e "ferrum_nexus_data_dir=$sp_real/kept-nexus" -e "ferrum_edge_state_dir=$sp_real/kept-nexus/edge"
 rm -f "$sp/kept-nexus/.bastion-kept.json" && printf 'x\n' >"$sp/kept-nexus/.bastion-id"
 sp_inv="$sp/inv-edge.ini" selinux_paths state-dir-in-bound-nexus-on-edge-host refuse -e "ferrum_nexus_data_dir=$sp_real/kept-nexus" -e "ferrum_edge_state_dir=$sp_real/kept-nexus/edge"
+# Edge's own identity file (the one recorded for Edge) is no Nexus evidence: a redeploy still passes.
+printf '%s\n' 0123456789abcdef0123456789abcdef >"$sp/kept-nexus/.bastion-id"
+printf '{"dataDirBindings": {"edge": {"id": "0123456789abcdef0123456789abcdef"}}}\n' >"$sp/bastion.json"
+sp_inv="$sp/inv-edge.ini" selinux_paths edge-own-identity-at-nexus-path-on-edge-host pass -e "ferrum_nexus_data_dir=$sp_real/kept-nexus" -e "ferrum_edge_state_dir=$sp_real/kept-nexus"
+rm -f "$sp/bastion.json"
 # Nexus data the inventory no longer names: recorded in bastion.json or mounted by an installed unit.
 printf '{"dataDirs": {"nexus": "%s/var-lib-ferrum/nexus"}}\n' "$sp_real" >"$sp/bastion.json"
 selinux_paths recorded-nexus-in-state-dir refuse
@@ -917,7 +926,7 @@ overmount /bastion-fixture-other
 selinux_paths state-dir-under-other-overmount pass -e ferrum_nexus_data_dir=/bastion-fixture-nexus
 printf '%s\n' "$sp_root" >"$sp/mountinfo"
 rm -rf -- "$sp"
-record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in it, an overlap with a Nexus data directory configured on a Nexus host, recorded in bastion.json or mounted by ferrum-nexus.service (by path, symlinked parent, bind of either into or onto the other, overmount), a resources path that is a directory (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound into one, or a symlink where it stands or to a file there), and an identity file name that is not a plain name, a resources path at the state directory or its identity file, and kept or bound Bastion data at the configured Nexus directory on an Edge-only host; the Nexus unit's commented lines are ignored; an unreadable record stops the check; a fresh host, an existing document, a volume at the state directory, sibling Nexus directories, Nexus configured for other hosts, other binds and overmounts, a custom identity file name and non-file modes pass (44 scenarios on the controller)" \
+record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in it, an overlap with a Nexus data directory configured on a Nexus host, recorded in bastion.json or mounted by ferrum-nexus.service (by path, symlinked parent, bind of either into or onto the other, overmount), a resources path that is a directory (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound into one, or a symlink where it stands or to a file there), and an identity file name that is not a plain name, a resources path at the state directory or its identity file or resolving to a name that needs escaping, and kept or bound Bastion data at the configured Nexus directory on an Edge-only host; the Nexus unit's commented lines are ignored; an unreadable record stops the check; a fresh host, an existing document, a volume at the state directory, sibling Nexus directories, Nexus configured for other hosts (also where Edge's own recorded identity is), other binds and overmounts, a custom identity file name and non-file modes pass (47 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external

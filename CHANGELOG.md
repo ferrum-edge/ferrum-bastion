@@ -502,8 +502,9 @@ All notable changes to this project are documented here. The format follows
   through symlinks, bind mounts and overmounts, and refuses a resources document inside one (also
   where a symlink at the resources path would be replaced by the document) and an identity file
   name (`ferrum_host_dir_id_file`) that is not a plain name, or a resources path at the state
-  directory or its identity file. The configured Nexus directory counts on Nexus hosts and, on
-  Edge-only hosts, where it holds kept or bound Bastion data. It runs before the state directory is created and in the `site.yml` and `upgrade.yml` preflights,
+  directory or its identity file or named, where configured or where it resolves, with characters
+  the unit cannot carry unquoted. The configured Nexus directory counts on Nexus hosts and, on
+  Edge-only hosts, where it holds kept data or an identity file other than Edge's recorded one. It runs before the state directory is created and in the `site.yml` and `upgrade.yml` preflights,
   before any product changes. The unit also refuses to start unless the state directory still
   resolves to the checked path and holds the `.bastion-id` recorded for Edge, or when the resources
   document is a symlink or resolves elsewhere than the role checked. `ansible/README.md` no longer claims `python3-libselinux` is needed for

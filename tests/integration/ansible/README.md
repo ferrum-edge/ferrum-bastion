@@ -45,7 +45,7 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    paths, a fixture ownership record, a fixture Nexus unit and a fixture mount table: a symlinked
    state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in
    it, an identity file name that is not a plain name, a resources path at the state directory or
-   its identity file or that is a directory
+   its identity file, resolving to a name that needs escaping, or that is a directory
    (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound
    into one, or a symlink where it stands or to a file there), and an overlap with a Nexus data
    directory are refused, whether that directory is configured on a Nexus host (or holds kept or
@@ -54,7 +54,8 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    through a symlinked parent, a bind of either directory into or onto the other, or an
    overmount; an unreadable record stops the check. A fresh host, an existing document, a volume
    mounted at the state directory itself, sibling Nexus directories, Nexus configured only for
-   other hosts, other bind mounts and overmounts, and non-file modes pass.
+   other hosts (also at a path holding Edge's own recorded identity), other bind mounts and
+   overmounts, and non-file modes pass.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,

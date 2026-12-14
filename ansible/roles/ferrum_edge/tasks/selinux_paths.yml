@@ -108,17 +108,29 @@
         resources_paths = sorted({norm(os.path.realpath(resources_cfg)),
                                   norm(os.path.join(os.path.realpath(os.path.dirname(resources_cfg)),
                                                     os.path.basename(resources_cfg)))}) if resources_cfg else []
+        rec = {}
+        if os.path.isfile(record_path):
+            with open(record_path, encoding="utf-8") as f:
+                rec = json.load(f)
+        edge_id = ((rec.get("dataDirBindings") or {}).get("edge") or {}).get("id")
+
+        def foreign_id(d):
+            # An identity file other than the one recorded for Edge (Edge's own is not Nexus data).
+            try:
+                with open(os.path.join(d, id_file), encoding="utf-8", errors="replace") as f:
+                    return f.read().strip() != edge_id
+            except OSError:
+                return os.path.lexists(os.path.join(d, id_file))
+
         # The configured Nexus directory where Nexus runs on this host, or where Bastion data was kept
         # or bound there (a kept-data marker or an identity file names no product); recorded and
         # installed ones count everywhere.
         candidates = []
         if nexus_cfg and (nexus_host.lower() == "true" or (
-                os.path.isdir(nexus_cfg) and any(os.path.lexists(os.path.join(nexus_cfg, n))
-                                                 for n in (id_file, kept_marker)))):
+                os.path.isdir(nexus_cfg) and (os.path.lexists(os.path.join(nexus_cfg, kept_marker))
+                                              or foreign_id(nexus_cfg)))):
             candidates.append(("ferrum_nexus_data_dir", nexus_cfg))
-        if os.path.isfile(record_path):
-            with open(record_path, encoding="utf-8") as f:
-                rec = json.load(f)
+        if rec:
             binding = (rec.get("dataDirBindings") or {}).get("nexus") or {}
             for key in ("realpath", "configured"):
                 if binding.get(key):
@@ -220,6 +232,9 @@
       - ferrum_edge_dir_id_file is match('^[A-Za-z0-9._-]+\Z')
       - ferrum_edge_dir_id_file not in ['.', '..']
       - ferrum_edge_mode != 'file' or not ferrum_edge_resources_path.endswith('/')
+      # Both go into the unit's start check unquoted.
+      - ferrum_edge_mode != 'file' or ferrum_edge_resources_path is match('^/[A-Za-z0-9._/-]+\Z')
+      - ferrum_edge_mode != 'file' or ferrum_edge_resources_resolved is match('^/[A-Za-z0-9._/-]+\Z')
       - ferrum_edge_mode != 'file' or not (ferrum_edge_relabel_resources_stat.stat.isdir | default(false))
     fail_msg: >-
       SELinux is enabled on {{ inventory_hostname }}, so the Edge container relabels
@@ -230,6 +245,7 @@
       ({{ ferrum_edge_relabel_nested_mounts | join(', ') | default('none', true) }}), apart from the Nexus
       data directory (overlapping: {{ ferrum_edge_relabel.overlaps | join('; ') | default('none', true) }};
       checked: {{ ferrum_edge_relabel.nexus | join(', ') | default('none', true) }}), and the resources
-      path must name a file, not a directory; ferrum_host_dir_id_file ({{ ferrum_edge_dir_id_file }}),
+      path must name a file, not a directory, with a plain name where it is configured and where it
+      resolves ({{ ferrum_edge_resources_resolved }}); ferrum_host_dir_id_file ({{ ferrum_edge_dir_id_file }}),
       which the unit checks at start, must be a plain file name.
     quiet: true
