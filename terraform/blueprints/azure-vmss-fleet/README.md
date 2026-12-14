@@ -119,8 +119,9 @@ whether the Rolling upgrade policy re-runs cloud-init on existing instances for 
 change. Roll the fleet explicitly, one batch at a time:
 `az vmss reimage --resource-group <rg> --name <scale_set_name> --instance-ids <ids>`.
 Alternatively, upgrade in place with `ansible/playbooks/upgrade.yml` using `ansible_inventory`. That
-moves the instances to the Ansible role: carry the module's inputs forward first
-(`ansible/README.md`, "Hosts installed by cloud-init").
+moves the instances to the Ansible role, which does not run the Key Vault helper, so it fits only a
+fleet without `edge_secrets`; carry the module's inputs forward first (`ansible/README.md`, "Hosts
+installed by cloud-init").
 
 ## Ansible
 

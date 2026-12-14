@@ -57,8 +57,9 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    other hosts (also at a path holding Edge's own recorded identity), other bind mounts and
    overmounts, and non-file modes pass. `account-ids.yml` runs `ferrum_edge`'s service account
    ID resolution against a fixture `getent` (issue #31): a new account gets `ferrum_edge_uid`/`gid`,
-   an existing account (or only its group) keeps its IDs even when they are set, and the container
-   method refuses an existing account with other IDs unless they are set to match.
+   an existing account (or only its group) keeps its IDs even when they are set, a user whose
+   primary group is not the `ferrum` group is refused, and the container method refuses an existing
+   account with other IDs unless they are set to match.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,
@@ -89,6 +90,7 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    user are gone, and a repeated run changes nothing.
    Then a `ferrum` account created as the `edge-cloud-init` installer does when 65532 is taken
    (system IDs): `site.yml` and `upgrade.yml` (Edge running) keep its IDs, files carry its group,
+   both refuse the container method on it in their preflight (record, account and Edge untouched),
    and Edge restarts and serves its route; `remove.yml -e bastion_remove_data=true` clears it.
 9. `vm/cloud-init/ferrum-edge.yaml`: `cloud-init schema` (Ubuntu 24.04 cloud-init, unprivileged
    container), then its `packages`, `write_files` and `runcmd` applied by `cloud-init-apply.yml`: download and

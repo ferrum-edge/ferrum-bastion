@@ -27,6 +27,18 @@
     ferrum_edge_account_uid: >-
       {{ (ferrum_edge_user_entry.stdout.split(':')[2] | int) if ferrum_edge_user_entry.rc == 0 else (ferrum_edge_uid | int) }}
 
+- name: Refuse an existing ferrum user whose primary group is not the ferrum group
+  ansible.builtin.assert:
+    that: >-
+      ferrum_edge_user_entry.rc != 0
+      or (ferrum_edge_user_entry.stdout.split(':')[3] | int) == (ferrum_edge_account_gid | int)
+    fail_msg: >-
+      The existing {{ ferrum_edge_user }} user on {{ inventory_hostname }} has primary GID
+      {{ ferrum_edge_user_entry.stdout.split(':')[3] | default('') }}, not the GID of the {{ ferrum_edge_group }} group
+      ({{ ferrum_edge_account_gid }}). Bastion does not renumber an existing service account, and the
+      account was left as it is. Make {{ ferrum_edge_group }} the user's primary group with Edge stopped, then re-run.
+    quiet: true
+
 - name: Refuse a container whose user is not the existing ferrum account
   ansible.builtin.assert:
     that:

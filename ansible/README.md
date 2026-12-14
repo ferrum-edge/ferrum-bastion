@@ -126,11 +126,13 @@ stack and environment names (`bastion_stack`, `bastion_environment`, recorded in
 `/etc/ferrum/bastion.json`), `mode` and `namespace` (`ferrum_edge_mode`, `ferrum_edge_namespace`),
 `env` and `enable_http3` (`ferrum_edge_env`, `FERRUM_ENABLE_HTTP3`), `secret_env` references
 (`ferrum_edge_secret_refs`) and `resources_yaml` (`ferrum_edge_config_src`). The role also rewrites
-`/etc/ferrum/ferrum-edge.secrets.env` from `BASTION_SECRET_*` only, so provider credentials you
-delivered in that file for the module (for example `VAULT_TOKEN` or `AZURE_CLIENT_SECRET` behind
-`_VAULT`/`_AZURE` references) disappear: use the instance identity, or supply them as described in
-"Secrets" above. Compare the result with the host's current `/etc/ferrum/ferrum-edge.env` and
-secrets file (names only) before running. The
+`/etc/ferrum/ferrum-edge.secrets.env` from `BASTION_SECRET_*` only. The role cannot carry forward
+two things, so replace (reimage) such hosts instead of upgrading them in place: provider credentials
+you delivered in that file for the module (for example `VAULT_TOKEN` or `AZURE_CLIENT_SECRET` behind
+`_VAULT`/`_AZURE` references), and the Azure scale set's Key Vault helper
+(`terraform/modules/azure/edge-vmss-fleet` with `edge_secrets`), which hands Edge its secrets as
+`_FILE` settings that the role's required-secret check does not accept. Compare the result with the
+host's current `/etc/ferrum/ferrum-edge.env` and secrets file (names only) before running. The
 `ferrum` account keeps the IDs cloud-init gave it (see Security notes). After that, use one
 installer per host: re-rendered user data no longer applies to it.
 

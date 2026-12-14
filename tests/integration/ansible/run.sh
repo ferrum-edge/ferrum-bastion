@@ -1173,13 +1173,16 @@ account_ids cloud-init-account-uid-set 999:988 -e ferrum_edge_uid=65532 -e ferru
 account_ids cloud-init-account-container refuse -e ferrum_edge_install_method=container
 account_ids cloud-init-account-container-ids-set 999:988 -e ferrum_edge_install_method=container \
   -e ferrum_edge_uid=999 -e ferrum_edge_gid=988
+printf 'ferrum:x:999:987::/var/lib/ferrum:/usr/sbin/nologin\n' >"$ai/db/passwd"
+account_ids other-primary-group refuse
+grep -q 'has primary GID 987' "$work/account-ids-other-primary-group.log" || die "the refusal does not name the primary GID"
 : >"$ai/db/passwd"
 account_ids group-only 65532:988
 printf 'ferrum:x:65532:\n' >"$ai/db/group"
 printf 'ferrum:x:65532:65532::/var/lib/ferrum:/usr/sbin/nologin\n' >"$ai/db/passwd"
 account_ids role-account-container 65532:65532 -e ferrum_edge_install_method=container
 rm -rf -- "$ai"
-record "ferrum_edge service account IDs: a new account gets ferrum_edge_uid/gid, an existing one (also only its group) keeps its IDs even when they are set; the container method refuses an existing account with other IDs before any change and accepts IDs set to match (8 scenarios on the controller)" \
+record "ferrum_edge service account IDs: a new account gets ferrum_edge_uid/gid, an existing one (also only its group) keeps its IDs even when they are set, and one whose primary group is another group is refused; the container method refuses an existing account with other IDs before any change and accepts IDs set to match (9 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 if [[ $static_only -eq 1 ]]; then
@@ -2312,6 +2315,24 @@ pid_before=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
 play account-upgrade 0 upgrade.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
 [[ "$(in_target id -u ferrum):$(in_target id -g ferrum)" == "$ids_before" ]] || die "upgrade.yml renumbered the existing ferrum account"
 [[ "$(in_target systemctl show -p MainPID --value ferrum-edge.service)" == "$pid_before" ]] || die "upgrade.yml at the same version restarted Edge"
+# The container method runs as ferrum_edge_uid:gid (65532): both playbooks refuse this account in
+# their preflight, before ferrum_host, the container runtime or any product role changes the host.
+record_before=$(in_target sha256sum /etc/ferrum/bastion.json)
+container_args=(-e ferrum_edge_install_method=container
+  -e "ferrum_edge_image=docker.io/ferrumedge/ferrum-edge@sha256:$(printf '0%.0s' {1..64})")
+for pb in site upgrade; do
+  play "account-container-$pb" fail "$pb.yml" "${container_args[@]}"
+  grep -q 'Bastion does not renumber an existing service account' "$work/account-container-$pb.log" \
+    || die "$pb.yml did not refuse the container method on an account with other IDs"
+  # upgrade.yml's first play reads the record through ferrum_host (verify.yml), read-only.
+  changers='ferrum_container_runtime|ferrum_edge : Create'
+  [[ "$pb" == site ]] && changers="ferrum_host|$changers"
+  grep -qE "TASK \[($changers)" "$work/account-container-$pb.log" \
+    && die "$pb.yml changed the host before refusing the container account"
+  [[ "$(in_target sha256sum /etc/ferrum/bastion.json)" == "$record_before" ]] || die "$pb.yml rewrote bastion.json before refusing"
+  [[ "$(in_target id -u ferrum):$(in_target id -g ferrum)" == "$ids_before" ]] || die "$pb.yml renumbered the account"
+  [[ "$(in_target systemctl show -p MainPID --value ferrum-edge.service)" == "$pid_before" ]] || die "$pb.yml restarted Edge"
+done
 in_target systemctl restart ferrum-edge.service
 code=""
 for _ in $(seq 1 40); do
@@ -2321,7 +2342,7 @@ for _ in $(seq 1 40); do
 done
 [[ "$code" == "502" ]] || die "Edge did not serve its route after a restart under the existing account (HTTP $code)"
 [[ "$(http_code http://127.0.0.1:9000/health)" == "200" ]] || die "/health not 200 after a restart under the existing account"
-record "site.yml and upgrade.yml keep an existing ferrum account's system IDs ($ids_before); Edge restarts and serves its route" \
+record "site.yml and upgrade.yml keep an existing ferrum account's system IDs ($ids_before) and refuse the container method on it in their preflight; Edge restarts and serves its route" \
   pass "$play_seconds"
 play account-remove 0 remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
 in_target id ferrum >/dev/null 2>&1 && die "remove.yml -e bastion_remove_data=true left the ferrum user"
