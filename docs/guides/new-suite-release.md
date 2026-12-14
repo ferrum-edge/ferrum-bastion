@@ -64,7 +64,6 @@ What the tool does:
     - Foundry and Alloy: `docs/compatibility.json`;
     - Nexus: `release/compatibility.env`;
     - the contracts `PIN` files;
-    - Anvil's Alloy fixture `PIN`;
     - the contracts tag name.
 - **Writes the suite.** `catalog/releases/<new>.yaml` gets `channel: candidate`,
   `upgradeFrom: [<current suite>]`, and the evidence for each pairing.
@@ -96,6 +95,11 @@ not offer it. A test stack can name it explicitly.
   - migration lists;
   - Migration's Edge pairing, which Migration states only in prose
     ([upstream proposal 17](../upstream-proposals.md)).
+- **Anvil's Alloy pairing.** Anvil declares none ([upstream proposal 18](../upstream-proposals.md)).
+  Its Alloy fixture `PIN` names the Alloy that produced a stored example report: provenance, not a
+  requirement, so the tool does not turn it into `requires.alloy` and lists it here. Import a
+  diagnostic report from the suite's Alloy into the suite's Anvil before promoting; record the
+  result in the pull request.
 
   Read the release notes and the upstream files, and correct the entry.
 - **Re-resolve independently:**

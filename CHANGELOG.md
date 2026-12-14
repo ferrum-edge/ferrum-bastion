@@ -238,6 +238,11 @@ All notable changes to this project are documented here. The format follows
   are now probed per route with curl, Anvil is not run on an empty suite, and a suite route without
   its own result in the Anvil report fails acceptance (#40, #41). The curl route probes now ignore
   proxy environment variables and fail a route whose transfer breaks after the status line.
+- `scripts/suite-release.py` turned the commit in Anvil's diagnostic fixture `PIN` (the Alloy that
+  produced a stored example report) into an exact `requires.alloy`, so Anvil 1.1.0 required Alloy
+  1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
+  Anvil versions get no `requires.alloy`, and the pairing is listed under "verify by hand" with the
+  fixture's producer (upstream proposal 18). Existing catalog entries are unchanged (#35).
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires

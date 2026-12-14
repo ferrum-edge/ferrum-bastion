@@ -400,11 +400,24 @@ def declarations(cat: Catalog, up: Upstream, pid: str, tag: str, d: Derivation) 
             set_requires("edge", pin["edge_version"].lstrip("v"), "contracts/ferrum-contracts/PIN")
         elif contract and contract.get("edge"):
             set_requires("edge", str(contract["edge"]), f"the Edge version {pin.get('tag')} names")
-        alloy_commit = pin_file(need("crates/anvil-diagnostics/tests/fixtures/alloy/PIN")).get("commit")
-        alloy = next((v for v in cat.versions("alloy") if v.get("commit") == alloy_commit), None)
-        if alloy is None:
-            raise Failure(f"{repo}@{tag} pins Alloy commit {alloy_commit}, which no catalog Alloy version has: add that Alloy release first")
-        set_requires("alloy", str(alloy["version"]), "crates/anvil-diagnostics/tests/fixtures/alloy/PIN")
+        # Anvil declares no Alloy pairing. Its diagnostic fixture PIN records which Alloy produced
+        # a stored example report: test provenance, not a requirement, so it is never turned into
+        # requires.alloy (#35). The pairing is checked by hand like Migration's.
+        # Read directly, not through need(): it is not a declaration and stays out of declaredIn.
+        fixture = up.file(repo, tag, "crates/anvil-diagnostics/tests/fixtures/alloy/PIN")
+        alloy_commit = pin_file(fixture).get("commit") if fixture is not None else None
+        alloy = next((v for v in cat.versions("alloy") if alloy_commit and v.get("commit") == alloy_commit), None)
+        if alloy:
+            provenance = f"was produced by Alloy {alloy['version']}"
+        elif alloy_commit:
+            provenance = f"was produced by Alloy commit {alloy_commit}, which is not in the catalog"
+        else:
+            provenance = "is absent at this tag"
+        d.verify.append(
+            "requires.alloy: Anvil declares no Alloy pairing; its diagnostic fixture "
+            f"(crates/anvil-diagnostics/tests/fixtures/alloy/PIN) {provenance}. "
+            "Import a diagnostic report from the suite's Alloy into this Anvil before promoting"
+        )
     elif pid == "migration":
         d.verify.append("requires.edge: ferrum-migration declares its Edge pairing only in prose (README.md, docs/compatibility.md)")
     if pid != "contracts" and e.get("contracts") not in (None, "none") and cat.entry("contracts", e["contracts"]) is None:
@@ -871,6 +884,10 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
             problems.append(f"{pid} {version} uses {e['contracts']}, the suite would pin {members['contracts']}")
     if problems:
         raise Failure("the products do not declare one compatible set:\n  " + "\n  ".join(problems) + "\nwait for the lagging product's release or pin its matching version with --set")
+    anvil = cat.entry("anvil", members.get("anvil", "")) or {}
+    if anvil and "alloy" in members and "alloy" not in (anvil.get("requires") or {}):
+        # also when the Anvil entry was added by an earlier (refused) run: nothing checks this pairing
+        verify.append(f"anvil {members['anvil']}: declares no Alloy pairing (its fixture PIN is provenance only): import a diagnostic report from Alloy {members['alloy']} into it before promoting")
     today = datetime.date.today().isoformat()
     path = root / "catalog" / "releases" / f"{sid}.yaml"
     path.write_text(suite_document(sid, base, members, cat, today), encoding="utf-8")

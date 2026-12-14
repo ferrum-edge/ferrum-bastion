@@ -95,8 +95,9 @@ The CLI also assumed a single suite:
   promotion, and their results files record it.
 - Operators upgrade by changing `spec.suite` along `upgradeFrom` and re-locking
   ([docs/guides/upgrading.md](../guides/upgrading.md)). Rollback stays a restore (ADR-0011).
-- Upstream products that declare compatibility only in prose (Migration today) need a manual
-  check of every release. A machine-readable declaration upstream would remove that step; it is
+- Upstream products that declare compatibility only in prose (Migration today) or not at all
+  (Anvil's Alloy pairing; its fixture `PIN` is test provenance, #35) need a manual check of every
+  release. A machine-readable declaration upstream would remove that step; it is
   proposed separately ([docs/upstream-proposals.md](../upstream-proposals.md)).
 - Supersedes the "one suite" assumptions of ADR-0004 and the lock fields listed in the render
   contract; ADR-0004's other decisions stand.
