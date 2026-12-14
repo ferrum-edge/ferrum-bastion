@@ -19,8 +19,12 @@ EnvironmentFile={{ ferrum_edge_config_dir }}/ferrum-edge.env
 EnvironmentFile=-{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env
 {% if ferrum_edge_mount_relabel %}
 # SELinux: `Z` relabels the state directory recursively on every start; refuse while another
-# filesystem is mounted inside it (the role checks the same before it installs this unit).
-ExecStartPre=/usr/bin/awk 'BEGIN { d = ARGV[1] "/"; ARGV[1] = "" } index($$5, d) == 1 { print "ferrum-edge: refusing to relabel " d ", " $$5 " is mounted inside it" > "/dev/stderr"; bad = 1 } END { exit bad }' {{ ferrum_edge_state_dir | regex_replace('/+$', '') }} /proc/self/mountinfo
+# filesystem is mounted inside it, and unless the resources document is a regular file (the role
+# checks the same before it installs this unit).
+ExecStartPre=/usr/bin/awk 'BEGIN { d = ARGV[1] "/"; ARGV[1] = "" } index($$5, d) == 1 { print "ferrum-edge: refusing to relabel " d ", " $$5 " is mounted inside it" > "/dev/stderr"; bad = 1 } END { exit bad }' {{ ferrum_edge_state_dir_resolved }} /proc/self/mountinfo
+{% if ferrum_edge_mode == 'file' %}
+ExecStartPre=/usr/bin/test -f {{ ferrum_edge_resources_path }}
+{% endif %}
 {% endif %}
 ExecStartPre=-{{ bin }} rm -f {{ ferrum_edge_container_name }}
 ExecStart={{ bin }} run --rm --name {{ ferrum_edge_container_name }} --network host --pull missing \

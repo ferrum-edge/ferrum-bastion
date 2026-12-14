@@ -39,8 +39,7 @@
 - name: Find mounts nested in the state directory
   ansible.builtin.set_fact:
     ferrum_edge_relabel_nested_mounts: >-
-      {%- set real = ferrum_edge_relabel_state_real.stdout | default('', true) or ferrum_edge_state_dir -%}
-      {%- set root = real | regex_replace('/+$', '') -%}
+      {%- set root = ferrum_edge_state_dir_resolved -%}
       {%- set found = [] -%}
       {%- for line in (ferrum_edge_relabel_mountinfo.content | b64decode).splitlines() -%}
       {%- set fields = line.split(' ') -%}
@@ -51,10 +50,17 @@
       {{ found | unique | sort }}
 
 - name: Refuse relabeling paths Edge does not own alone
+  vars:
+    ferrum_edge_relabel_nexus_dir: >-
+      {{ (ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus')) | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
   ansible.builtin.assert:
     that:
       - ferrum_edge_state_dir is match('^/[A-Za-z0-9._/-]+$')
-      - (ferrum_edge_relabel_state_real.stdout | default('', true) or ferrum_edge_state_dir) is match('^/[A-Za-z0-9._/-]+$')
+      - ferrum_edge_state_dir_resolved is match('^/[A-Za-z0-9._/-]+$')
+      # Another product's data inside the Edge state directory, or Edge's inside it, would receive
+      # Edge's private label.
+      - (ferrum_edge_state_dir_resolved ~ '/') is not match('^' ~ (ferrum_edge_relabel_nexus_dir | regex_escape) ~ '/')
+      - (ferrum_edge_relabel_nexus_dir ~ '/') is not match('^' ~ (ferrum_edge_state_dir_resolved | regex_escape) ~ '/')
       - not ferrum_edge_relabel_state_stat.stat.exists
         or (ferrum_edge_relabel_state_stat.stat.isdir and not ferrum_edge_relabel_state_stat.stat.islnk)
       - ferrum_edge_relabel_nested_mounts | length == 0
@@ -65,6 +71,7 @@
       ferrum_edge_state_dir ({{ ferrum_edge_state_dir }}) recursively and ferrum_edge_resources_path
       ({{ ferrum_edge_resources_path }}) with a private label. Refusing: the state directory must be a
       real directory (not a symlink) named with letters, digits and . _ / - only, without nested mounts
-      ({{ ferrum_edge_relabel_nested_mounts | join(', ') | default('none', true) }}), and the resources
-      path must name a file, not a directory.
+      ({{ ferrum_edge_relabel_nested_mounts | join(', ') | default('none', true) }}), apart from the Nexus
+      data directory ({{ ferrum_edge_relabel_nexus_dir }}), and the resources path must name a file, not
+      a directory.
     quiet: true

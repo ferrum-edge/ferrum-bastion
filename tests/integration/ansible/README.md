@@ -38,8 +38,10 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    (`Z`) and nothing else; disabled, library-less and fact-less hosts keep the unlabeled mounts.
    `selinux-paths.yml` runs the role's check before that relabeling against fixture paths and a
    fixture mount table: a symlinked state directory, one whose name needs escaping, a mount nested
-   in it and a resources path that is a directory (trailing slash, directory, symlink to one) are
-   refused; `selinux-mounts.yml` also checks the unit's `ExecStartPre` mount check. A fresh host, an existing
+   in it, an overlap with the Nexus data directory and a resources path that is a directory
+   (trailing slash, directory, symlink to one) are refused. `selinux-mounts.yml` also checks the
+   unit's `ExecStartPre` checks (normalized state path, regular resources file), and `run.sh`
+   executes the rendered mount check against fixture mount tables. A fresh host, an existing
    document, a volume mounted at the state directory itself and non-file modes pass.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on

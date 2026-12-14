@@ -420,9 +420,10 @@ All notable changes to this project are documented here. The format follows
   with a private container label (`Z`) when the host reports SELinux enabled, so file-mode
   deployments no longer fail validation with "Configuration file not found" (#9). Hosts without
   SELinux keep the unlabeled mounts and an unchanged unit. Before relabeling, the role refuses a
-  symlinked state directory, one whose name needs escaping, a mount nested in it, and a resources
-  path that names a directory; the unit itself refuses to start while a filesystem is mounted
-  inside the state directory.
+  symlinked state directory, one whose name needs escaping, a mount nested in it, an overlap with
+  the Nexus data directory, and a resources path that names a directory; the unit itself refuses to
+  start while a filesystem is mounted inside the (resolved) state directory or the resources
+  document is not a regular file.
 - `--resume` verifies the run's saved `renderDigest` (catching edits to external inputs such as
   `products.edge.configFile` under the same lock, BST-5012), refusing on a recovered deployment
   lock keeps that lock record intact for retries, and the infrastructure planning phase never

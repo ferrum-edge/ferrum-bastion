@@ -75,6 +75,8 @@
           # Every start refuses to relabel while a filesystem is mounted inside the state directory.
           - (item.value.unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n"))
             == item.value.label
+          - (item.value.unit is search("ExecStartPre=/usr/bin/test -f /etc/ferrum/resources\\.yaml\n"))
+            == item.value.label
           # Only role-owned paths are relabeled: no other mount carries a label option.
           - item.value.unit | regex_findall('--volume \S+[:,][zZ](?=\s)') | length
             == (2 if item.value.label else 0)
@@ -84,6 +86,29 @@
       loop_control:
         label: "{{ item.key }}"
 
+    # The unit names the state directory the way the mount table does: no repeated or trailing slash.
+    - name: Configure an unnormalized state directory
+      ansible.builtin.set_fact:
+        ferrum_edge_state_dir: /var//lib/ferrum/
+
+    - name: Check the start-time mount check names the normalized state directory
+      ansible.builtin.assert:
+        that:
+          - unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n")
+        fail_msg: "selinux-mounts unnormalized-state-dir: {{ unit | regex_findall('ExecStartPre=\\S+ ') }}"
+        quiet: true
+      vars:
+        ansible_facts: {selinux: {status: enabled, mode: enforcing}}
+        unit: "{{ lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-edge.container.service.j2') }}"
+
+    # run.sh executes the unit's start-time mount check from this copy against fixture mount tables.
+    - name: Write the enforcing unit for run.sh
+      ansible.builtin.copy:
+        content: "{{ rendered.enforcing.unit }}"
+        dest: "{{ unit_out }}"
+        mode: "0644"
+      when: unit_out is defined
+
     - name: Report the outcome
       ansible.builtin.debug:
-        msg: "selinux-mounts: ok ({{ rendered | length }} scenarios)"
+        msg: "selinux-mounts: ok ({{ rendered | length + 1 }} scenarios)"

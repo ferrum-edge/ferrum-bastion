@@ -705,9 +705,30 @@ record "ferrum_host's removal check: a recorded host of this stack/target with m
 # the host reports SELinux enabled; other hosts keep the unlabeled mounts and an unchanged unit.
 t0=$(now)
 ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/selinux-mounts.yml" \
+  -e "unit_out=$work/selinux-unit.service" \
   >"$work/selinux-mounts.log" 2>&1 || { tail -30 "$work/selinux-mounts.log" >&2; die "selinux-mounts"; }
-grep -q 'selinux-mounts: ok (5 scenarios)' "$work/selinux-mounts.log" || die "selinux-mounts: scenarios did not all run"
-record "ferrum_edge container mounts: private SELinux label on the validation candidate, resources document and state directory when SELinux is enabled (enforcing, permissive); unlabeled when disabled, without the selinux library or without the fact (5 scenarios on the controller)" \
+grep -q 'selinux-mounts: ok (6 scenarios)' "$work/selinux-mounts.log" || die "selinux-mounts: scenarios did not all run"
+# The rendered unit's own start-time check (ExecStartPre awk, systemd's $$ unescaped), run against
+# fixture mount tables in place of /proc/self/mountinfo.
+awk_line=$(grep '^ExecStartPre=/usr/bin/awk ' "$work/selinux-unit.service") || die "selinux-mounts: no start-time mount check"
+awk_cmd=${awk_line#ExecStartPre=}
+awk_cmd=${awk_cmd//\$\$/\$}
+awk_cmd=${awk_cmd% /proc/self/mountinfo}
+start_check() { # start_check <name> <0|1> <mountinfo lines...>
+  local name=$1 expect=$2 rc=0
+  shift 2
+  printf '%s\n' "$@" >"$work/mountinfo-$name"
+  eval "$awk_cmd \"\$work/mountinfo-\$name\"" >/dev/null 2>"$work/start-check-$name.log" || rc=$?
+  [[ $rc -eq $expect ]] || die "start-time mount check $name: expected exit $expect, got $rc"
+}
+root_line='22 1 253:0 / / rw,relatime shared:1 - xfs /dev/vda3 rw'
+start_check plain 0 "$root_line"
+start_check volume-at-state-dir 0 "$root_line" '30 22 253:0 / /var/lib/ferrum rw shared:2 - xfs /dev/vdb rw'
+start_check sibling 0 "$root_line" '30 22 253:0 / /var/lib/ferrum-nexus rw shared:2 - xfs /dev/vdb rw'
+start_check nested 1 "$root_line" '31 22 253:0 /srv /var/lib/ferrum/shared rw shared:3 - xfs /dev/vdc rw'
+start_check nested-escaped 1 "$root_line" '31 22 253:0 /srv /var/lib/ferrum/shared\040data rw shared:3 - xfs /dev/vdc rw'
+grep -qF '/var/lib/ferrum/shared is mounted inside it' "$work/start-check-nested.log" || die "start-time mount check does not name the nested mount"
+record "ferrum_edge container mounts: private SELinux label on the validation candidate, resources document and state directory when SELinux is enabled (enforcing, permissive), with start-time checks for nested mounts (normalized state path; plain, volume, sibling, nested and escaped mount tables executed) and a regular resources file; unlabeled when disabled, without the selinux library or without the fact (6 render scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_edge's check before that relabeling (tasks/selinux_paths.yml), on the controller against
@@ -748,8 +769,11 @@ selinux_paths state-dir-symlink refuse -e "ferrum_edge_state_dir=$sp/state-link"
 selinux_paths state-dir-symlink-not-file-mode refuse -e "ferrum_edge_state_dir=$sp/state-link" -e ferrum_edge_mode=database
 selinux_paths resources-directory-not-file-mode pass -e "ferrum_edge_resources_path=$sp/etc-ferrum" -e ferrum_edge_mode=database
 selinux_paths state-dir-with-space refuse -e "{\"ferrum_edge_state_dir\": \"$sp/var lib ferrum\"}"
+selinux_paths nexus-data-in-state-dir refuse -e "ferrum_nexus_data_dir=$sp_real/var-lib-ferrum/nexus"
+selinux_paths state-dir-in-nexus-data refuse -e "ferrum_nexus_data_dir=$sp_real"
+selinux_paths nexus-data-beside-state-dir pass -e "ferrum_nexus_data_dir=$sp_real/var-lib-ferrum-nexus"
 rm -rf -- "$sp"
-record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, one whose name needs escaping, a mount nested in it, and a resources path that is a directory (trailing slash, directory, symlink to one); a fresh host, an existing document, a volume mounted at the state directory and non-file modes pass (11 scenarios on the controller)" \
+record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, one whose name needs escaping, a mount nested in it, an overlap with the Nexus data directory (either way), and a resources path that is a directory (trailing slash, directory, symlink to one); a fresh host, an existing document, a volume mounted at the state directory, a sibling Nexus directory and non-file modes pass (14 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external

@@ -44,6 +44,11 @@ ferrum_edge_selinux_enabled: "{{ ((ansible_facts['selinux'] | default({}))['stat
 ferrum_edge_mount_relabel: "{{ 'Z' if ferrum_edge_selinux_enabled | bool else '' }}"
 # Mount table read before relabeling the state directory (tasks/selinux_paths.yml).
 ferrum_edge_mountinfo_path: /proc/self/mountinfo
+# The state directory as the mount table names it: resolved on the host by tasks/selinux_paths.yml
+# (symlinked parents, repeated slashes), else the configured path without repeated or trailing slashes.
+ferrum_edge_state_dir_resolved: >-
+  {{ ((ferrum_edge_relabel_state_real | default({})).stdout | default('', true)
+      or ferrum_edge_state_dir) | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
 # Every name the container may receive (unset ones are not passed by the runtime).
 ferrum_edge_container_env_names: >-
   {{ (((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | list)
