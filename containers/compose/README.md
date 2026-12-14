@@ -106,7 +106,7 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 | `BASTION_SECRETS_DIR` | absolute directory holding `edge.env`, `postgres.env`, `foundry.env`, `nexus.env` | required |
 | `BASTION_STACK`, `BASTION_ENVIRONMENT`, `BASTION_TARGET` | values of the `com.ferrumedge.bastion.*` labels (`BASTION_TARGET` optional for standalone use) | required (`BASTION_TARGET` empty) |
 | `BASTION_BIND_ADDRESS` | host address for published ports (not the Edge admin port, see below) | `127.0.0.1` |
-| `BASTION_NETWORK_SUBNET` | subnet of the private network; also added to the Edge admin allowlist | `10.231.0.0/24` |
+| `BASTION_NETWORK_SUBNET` | subnet of the private network; also added to the Edge admin allowlist. Docker refuses two networks with overlapping pools, so every project on one Docker host needs its own subnet. The CLI writes `compose.networkSubnet`, or `10.231.<n>.0/24` with `n` derived from the project name | `10.231.0.0/24` |
 | `FERRUM_EDGE_IMAGE` | Edge image, `repo@sha256:...` | required |
 | `FERRUM_EDGE_MODE` | `file` or `database` (PostgreSQL) | `file` |
 | `FERRUM_EDGE_NAMESPACE` | Edge `FERRUM_NAMESPACE`; also Nexus `FERRUM_NAMESPACE` and Foundry static grants | `ferrum` |

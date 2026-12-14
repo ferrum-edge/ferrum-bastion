@@ -47,7 +47,7 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `BASTION_SECRETS_DIR` | absolute path holding the secret env files below | required |
 | `BASTION_STACK`, `BASTION_ENVIRONMENT` | written to `com.ferrumedge.bastion.*` labels | required |
 | `BASTION_BIND_ADDRESS` | host address for published ports | `127.0.0.1` |
-| `BASTION_NETWORK_SUBNET` | subnet of the private compose network | `10.231.0.0/24` |
+| `BASTION_NETWORK_SUBNET` | subnet of the private compose network (the CLI renders `compose.networkSubnet`, or `10.231.<n>.0/24` derived from the project name) | `10.231.0.0/24` |
 | `FERRUM_EDGE_IMAGE` | `repo@sha256:...` (digest-pinned) | required |
 | `FERRUM_EDGE_MODE` | `file` or `database` | `file` |
 | `FERRUM_EDGE_NAMESPACE` | Edge `FERRUM_NAMESPACE` | `ferrum` |

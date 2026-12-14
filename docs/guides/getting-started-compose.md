@@ -200,7 +200,10 @@ never changes anything by itself.
 ## 9. HTTP/3 with generated frontend TLS on a non-default port
 
 This is stack B of `tests/e2e/cli/compose.sh` (scenario 6). It runs Edge in file mode with HTTP/3
-and a generated frontend certificate on port 18443, plus Foundry, and routes `/h3` to Foundry. Use a
+and a generated frontend certificate on port 18443, plus Foundry, and routes `/h3` to Foundry. It
+can run beside the first stack: it uses other host ports, and its Compose project (`h3demo_dev`)
+gets its own private network (`10.231.<n>.0/24`, derived from the project name; set
+`compose.networkSubnet` if Docker reports `Pool overlaps`, see the troubleshooting guide). Use a
 new directory under your home directory:
 
 ```bash

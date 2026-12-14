@@ -1608,7 +1608,17 @@ impl<'a> Executor<'a> {
                     // only this target's objects before `up --remove-orphans` acts on all of it.
                     self.compose_ownership(tc)?;
                 }
-                self.run(&tc.compose_up())?;
+                self.run(&tc.compose_up()).map_err(|e| {
+                    if e.message.contains("Pool overlaps") {
+                        let subnet = compose::network_subnet(self.ctx.eff, &tc.target);
+                        e.with_hint(format!(
+                            "another Docker network on this host overlaps this project's network {subnet} (another Compose project or stack, or a network created outside Bastion); set compose.networkSubnet on target {} to a free range, re-lock and deploy again",
+                            tc.target.name
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
                 let daemon_id = self.docker_daemon_id()?;
                 let uses_pg = compose::profiles(self.ctx.eff).contains(&"postgres");
                 if (uses_pg || daemon_id.is_some())

@@ -30618,6 +30618,28 @@ spec:
     );
 }
 
+/// Docker refuses a Compose network whose pool overlaps another network's (issue #45): the
+/// failed deploy names the project's subnet and `compose.networkSubnet`.
+#[test]
+fn an_overlapping_compose_network_points_at_network_subnet() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "up"],
+        1,
+        " Network demo_dev_bastion  Error\nError response from daemon: invalid pool request: Pool overlaps with other one on this address space",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("compose.networkSubnet") && text.contains("10.231.56.0/24"),
+        "{doc:#}"
+    );
+}
+
 /// A VM stack that puts Foundry on a host without Edge is refused (BST-3079, issue #44), but
 /// `destroy` still runs for it, so what an earlier deploy installed can be torn down.
 #[test]

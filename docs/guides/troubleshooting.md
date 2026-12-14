@@ -397,6 +397,21 @@ an earlier build): check it and delete it yourself.
 Two targets with the same context and namespace are refused at validation (BST-3066): their Helm
 release names would collide.
 
+## Docker Compose networks
+
+### `invalid pool request: Pool overlaps with other one on this address space` (BST-6004), BST-3084 or BST-3085
+
+Each Compose project gets a private bridge network, and Docker refuses to create one whose address
+range overlaps an existing network. Bastion gives each project its own default range,
+`10.231.<n>.0/24` with `n` derived from the Compose project name, so different stacks and
+environments normally differ; two names can still map to the same range (1 in 256), and a network
+created outside Bastion can use it. `validate` reports overlapping targets of one stack (BST-3084
+within an environment, BST-3085 across environments). In every case set
+`compose.networkSubnet` on one target to a range nothing else on that Docker host uses (for example
+`10.232.0.0/24`; `docker network inspect $(docker network ls -q) --format '{{.Name}}
+{{range .IPAM.Config}}{{.Subnet}}{{end}}'` lists what is taken), re-lock and deploy again. A failed
+`up` may leave the project's volumes behind; `ferrum-bastion destroy` removes what Bastion owns.
+
 ## Docker Compose ownership
 
 ### `Compose project <project> holds objects not created by Bastion` (BST-5307)

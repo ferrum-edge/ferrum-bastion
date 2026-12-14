@@ -342,7 +342,77 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
             }
         }
     }
+    compose_subnet_rules(loaded, catalog, &mut out);
     out
+}
+
+/// Compose targets of one stack whose private networks would overlap. Docker refuses to create a
+/// bridge network whose pool overlaps an existing one, so the second project fails at `up`
+/// (`Pool overlaps with other one on this address space`). Targets of one environment are
+/// deployed to the same Docker daemon (error, BST-3084); other environments may use another
+/// daemon (`DOCKER_HOST` / Docker context), so a collision across environments is a warning
+/// (BST-3085). Targets sharing a project name are BST-3063's concern, not this rule's.
+fn compose_subnet_rules(loaded: &LoadedStack, catalog: &Catalog, out: &mut Vec<Diagnostic>) {
+    // (env index, env name, target index, target name, project, subnet)
+    let mut seen: Vec<(usize, String, usize, String, String, String)> = Vec::new();
+    for (i, e) in loaded.stack.spec.environments.iter().enumerate() {
+        let Ok(eff) = load::effective(loaded, catalog, &e.name) else {
+            continue;
+        };
+        for (j, t) in eff.env.targets.iter().enumerate() {
+            if t.kind != TargetType::Compose {
+                continue;
+            }
+            let project = crate::render::compose::project_name(&eff, t);
+            let subnet = crate::render::compose::network_subnet(&eff, t);
+            for (oi, oenv, _, otarget, oproject, osubnet) in &seen {
+                if *oproject == project || !cidrs_overlap(osubnet, &subnet) {
+                    continue;
+                }
+                let msg = format!(
+                    "compose target '{}' (project {project}, network {subnet}) and target '{otarget}' of environment {oenv} (project {oproject}, network {osubnet}) have overlapping private networks",
+                    t.name
+                );
+                let hint = "set a distinct compose.networkSubnet on one of them (for example 10.232.0.0/24)";
+                let d = if *oi == i {
+                    Diagnostic::error("BST-3084", Category::Validation, msg)
+                } else {
+                    Diagnostic::warning(
+                        "BST-3085",
+                        format!("{msg}; they cannot run on the same Docker host"),
+                    )
+                };
+                out.push(
+                    d.env(&e.name)
+                        .target(&t.name)
+                        .path(format!(
+                            "/spec/environments/{i}/targets/{j}/compose/networkSubnet"
+                        ))
+                        .hint(hint),
+                );
+            }
+            seen.push((i, e.name.clone(), j, t.name.clone(), project, subnet));
+        }
+    }
+}
+
+/// Whether two CIDRs overlap. IPv4 ranges are compared by network bits; anything else that does
+/// not parse as IPv4 is compared as text (equal means overlapping).
+fn cidrs_overlap(a: &str, b: &str) -> bool {
+    fn v4(c: &str) -> Option<(u32, u32)> {
+        let (addr, len) = c.split_once('/')?;
+        let addr: std::net::Ipv4Addr = addr.parse().ok()?;
+        let len: u32 = len.parse().ok()?;
+        (len <= 32).then_some((u32::from(addr), len))
+    }
+    match (v4(a), v4(b)) {
+        (Some((x, lx)), Some((y, ly))) => {
+            let len = lx.min(ly);
+            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+            x & mask == y & mask
+        }
+        _ => a == b,
+    }
 }
 
 fn env_index(loaded: &LoadedStack, env: &str) -> usize {
