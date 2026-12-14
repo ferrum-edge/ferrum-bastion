@@ -2148,6 +2148,9 @@ impl<'a> Executor<'a> {
                     &identify_expected_ids
                 };
                 let guard = build_guard_vars(site_expected_ids);
+                // site.yml rolls the Edge plays one host at a time (`serial`), so its run time
+                // grows with the host count: allow the per-host timeout for every host.
+                let rolling = u32::try_from(allowed_hosts.len().max(1)).unwrap_or(u32::MAX);
                 let mut spec = tc.ansible_with_opts(
                     self.ctx,
                     render::vm::PLAYBOOK,
@@ -2155,6 +2158,7 @@ impl<'a> Executor<'a> {
                     Some(&guard),
                     limit.as_deref(),
                 );
+                spec = spec.timeout(tc.timeout.saturating_mul(rolling));
                 let vm_env = self.vm_env()?;
                 let vm_nexus_fp = if vm_runs_nexus {
                     self.verify_vm_nexus_secret_key(tc, &vm_env)?

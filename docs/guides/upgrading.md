@@ -94,8 +94,10 @@ ferrum-bastion deploy --env production --confirm production
 - **Protected environments** also refuse `--update-lock`.
 - **Upgrade order.** Within a deployment, `deploy` upgrades in catalog order: Edge control planes
   before data planes, and Edge before Foundry and Nexus.
-- **VM targets.** `deploy` runs `ansible/playbooks/site.yml` and does not ask whether a backup was
-  taken. Take the backup first. The standalone `ansible/playbooks/upgrade.yml` refuses to run
+- **VM targets.** `deploy` runs `ansible/playbooks/site.yml`, which converges a target's Edge
+  control planes, then its gateways and data planes, one host at a time: a host restarts Edge and
+  reports ready before the next one starts, and the first failure stops the run. It does not ask
+  whether a backup was taken. Take the backup first. The standalone `ansible/playbooks/upgrade.yml` refuses to run
   without `-e bastion_upgrade_backup_confirmed=true` (`ansible/README.md`).
 
 ## Going back

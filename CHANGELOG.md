@@ -270,6 +270,13 @@ All notable changes to this project are documented here. The format follows
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
   Anvil versions get no `requires.alloy`, and the pairing is listed under "verify by hand" with the
   fixture's producer (upstream proposal 18). Existing catalog entries are unchanged (#35).
+- VM targets: `ansible/playbooks/site.yml` (what `deploy` runs) converged every Edge host of a target
+  in parallel, so a suite upgrade, a setting change or a secret rotation restarted all of a target's
+  gateways in the same handler flush and took them offline together. The Edge control-plane and
+  gateway/data-plane plays now roll one host at a time (`serial`, `-e bastion_deploy_serial` widens
+  it by hand) with `max_fail_percentage: 0`; the role's `/health` ready wait gates each host. A large
+  fleet converges more slowly, and the first failed host stops the run. `deploy` allows `site.yml`
+  the command timeout (`--timeout` or `rollout.healthTimeoutSeconds`) once per host of the target.
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
