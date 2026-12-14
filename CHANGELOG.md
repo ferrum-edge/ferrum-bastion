@@ -246,7 +246,8 @@ All notable changes to this project are documented here. The format follows
   `/oauth2/callback` once oauth2-proxy's session cookies (ID, access and refresh token) pushed the
   response headers past nginx's default 4 KB `proxy_buffer_size`, for example for a user in a few
   more groups. Both nginx locations that proxy oauth2-proxy now use `proxy_buffer_size 32k` and
-  `proxy_buffers 8 32k`.
+  `proxy_buffers 8 32k`, and the Foundry server takes `large_client_header_buffers 4 32k`, so
+  HTTP/1.1 clients can send those cookies back in one `Cookie` line (nginx answered 400 past 8 KB).
 - Migration onboarding: HTTPS-only routes whose source names no certificate (for example Kong routes
   with `protocols: [https]`, or `--tls-only`) stopped at step 5 with "ferrum.conf enables no proxy
   listener", even with `--tls-cert`/`--tls-key`. ferrum-migrate turns plaintext off and leaves the

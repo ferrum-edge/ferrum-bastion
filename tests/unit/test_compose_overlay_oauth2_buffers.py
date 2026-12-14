@@ -5,7 +5,9 @@ cookie and splits it into `_oauth2_proxy_0`, `_oauth2_proxy_1`, ... past 4 KB, s
 headers of `/oauth2/callback` (and of `/oauth2/auth` when it refreshes a session) grow with the
 tokens. With nginx's default `proxy_buffer_size` (one memory page, 4 KB) a slightly larger token,
 for example a user in a handful of groups, ends in `upstream sent too big header` and a 502 right
-after a successful login (issue #64). Every location that proxies oauth2-proxy sets a larger buffer.
+after a successful login (issue #64). Every location that proxies oauth2-proxy sets a larger buffer,
+and the Foundry server accepts the cookies back on the following requests: over HTTP/1.1 they arrive
+as one `Cookie` line, which nginx's default 8 KB `large_client_header_buffers` refuse with 400.
 """
 
 from __future__ import annotations
@@ -70,6 +72,14 @@ class Oauth2ProxyHeaderBuffers(unittest.TestCase):
             self.assertIsNotNone(buffers, f"no proxy_buffers next to proxy_buffer_size:\n{body}")
             count, each = int(buffers[0]), size(buffers[1])
             self.assertLess(2 * max(size(buffer_size[0]), each), (count - 1) * each)
+
+    def test_the_foundry_server_accepts_the_session_cookies_back(self) -> None:
+        # Over HTTP/1.1 the cookies arrive as one Cookie line, which must fit one large header buffer.
+        (foundry,) = [b for b in blocks(self.conf, "server") if re.search(r"server_name\s+foundry\.", b)]
+        (buffers,) = directives(foundry, "large_client_header_buffers") or [None]
+        self.assertIsNotNone(buffers, "no large_client_header_buffers in the Foundry server")
+        self.assertGreaterEqual(int(buffers[0]), 2)
+        self.assertGreaterEqual(size(buffers[1]), MIN_HEADER_BUFFER)
 
     def test_both_oauth2_locations_are_covered(self) -> None:
         for header in ("location /oauth2/", "location = /oauth2/auth"):
