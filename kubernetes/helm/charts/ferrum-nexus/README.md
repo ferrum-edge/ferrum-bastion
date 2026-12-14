@@ -15,7 +15,7 @@ It is usable without Bastion; the Bastion CLI sets only the keys of render contr
 |---|---|
 | Deployment `<fullname>`: **1 replica, strategy Recreate** (fixed) | always |
 | Service `<fullname>` (port 80 -> 8787) | always |
-| PersistentVolumeClaim `<fullname>-data` (`helm.sh/resource-policy: keep`) | `database.driver=sqlite` and `persistence.enabled` |
+| PersistentVolumeClaim `<fullname>-data` (`helm.sh/resource-policy: keep`, Argo CD `Prune=false` and `IgnoreExtraneous`) | `database.driver=sqlite` and `persistence.enabled` |
 | ServiceAccount | `serviceAccount.create` |
 | NetworkPolicy (ingress only, fail-closed) | `networkPolicy.enabled` (default) |
 | HTTPRoute / Ingress | `httpRoute.enabled` / `ingress.enabled` |
