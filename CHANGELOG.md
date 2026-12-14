@@ -231,6 +231,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
+  every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
+  path was never requested, and it left out refused placeholders, so their required 503 was never
+  checked (and a run with only placeholders failed on an empty suite). Routes the suite cannot carry
+  are now probed per route with curl, Anvil is not run on an empty suite, and a suite route without
+  its own result in the Anvil report fails acceptance (#40, #41). The curl route probes now ignore
+  proxy environment variables and fail a route whose transfer breaks after the status line.
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
