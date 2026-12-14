@@ -7,6 +7,10 @@ the same two files (render contract section 4) and runs the same playbooks.
 
 Requirements: ansible-core 2.17 or later on the controller; targets with systemd, Python 3 and
 sudo (Ubuntu 22.04/24.04, Debian 12, RHEL 9 family). The Edge release binary needs glibc 2.34 or later.
+On Ubuntu and Debian hosts that run a container (Foundry, Nexus, `installMethod: container` Edge),
+`ferrum_container_runtime` installs `python3-debian` from the distribution's apt repositories
+before it adds Docker's repository; with `ferrum_container_runtime_install: false` it installs
+nothing and the engine must already be there.
 
 ## Layout
 
