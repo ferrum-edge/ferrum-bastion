@@ -237,6 +237,11 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- Compose production overlay: Foundry's Sign out looped on `/oauth2/sign_out` and Continue with SSO
+  returned to `/oauth2/start` after every login. nginx sent `X-Auth-Request-Redirect: $request_uri`
+  to oauth2-proxy under `/oauth2/`, which oauth2-proxy uses as the post-action target when there is
+  no `rd`, so each endpoint redirected to itself. nginx now clears the header there, as it already
+  did for the `auth_request` subrequest; oauth2-proxy falls back to `/`.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
