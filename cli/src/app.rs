@@ -142,14 +142,16 @@ impl Session<'_> {
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076), Foundry/Nexus
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
-        // since no release could deliver it), and a managed database on a VM target (BST-3069,
-        // whose infrastructure `provision` may have created before `validate` refused it).
+        // since no release could deliver it), a managed database on a VM target (BST-3069,
+        // whose infrastructure `provision` may have created before `validate` refused it), and
+        // admin.allowedCidrs on a Compose target (BST-3110, accepted and ignored by earlier
+        // releases).
         let blocking = diags.iter().any(|d| {
             d.is_error()
                 && !(for_destroy
                     && matches!(
                         d.code.as_ref(),
-                        "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069"
+                        "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069" | "BST-3110"
                     ))
         });
         if blocking {

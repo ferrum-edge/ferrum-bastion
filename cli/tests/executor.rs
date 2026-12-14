@@ -4647,6 +4647,39 @@ fn blueprint_verify_probes_each_gateway_endpoint() {
     assert_eq!(code, 0, "{doc:#}");
 }
 
+/// #63: BST-3110 refuses `admin.allowedCidrs` on Compose targets, which earlier releases accepted
+/// and ignored. A stack deployed that way must still be removable with `destroy`.
+#[test]
+fn compose_destroy_is_not_blocked_by_bst_3110() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    assert_eq!(f.json(&fake, &["deploy", "--env", "dev"]).0, 0);
+
+    edit_stack(
+        &f,
+        "      database: edge\n",
+        "      database: edge\n      admin: {allowedCidrs: [192.0.2.0/24]}\n",
+    );
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3110"), "{doc:#}");
+
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &["destroy", "--env", "dev", "--confirm", "dev"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(!doc.to_string().contains("BST-3110"), "{doc:#}");
+    assert_eq!(
+        find(&fake.calls(), &["down", "--remove-orphans"]).len(),
+        1,
+        "{:#?}",
+        fake.lines()
+    );
+}
+
 #[test]
 fn compose_destroy_keeps_volumes_unless_asked() {
     let f = Fixture::new("local-compose");
