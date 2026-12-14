@@ -495,6 +495,16 @@ All notable changes to this project are documented here. The format follows
   the Nexus data directory, and a resources path that names a directory; the unit itself refuses to
   start while a filesystem is mounted inside the (resolved) state directory or the resources
   document is not a regular file.
+- Ansible `ferrum_edge` container method on SELinux hosts: the check before relabeling no longer
+  falls back to the configured state directory when it cannot resolve it (a failure stops the run),
+  and it now compares the state directory with every Nexus data directory the host knows of
+  (configured, recorded in `bastion.json`, or mounted by an installed `ferrum-nexus.service`)
+  through symlinks, bind mounts and overmounts, and refuses a resources document inside one. It
+  runs before the state directory is created and in the `site.yml` and `upgrade.yml` preflights,
+  before any product changes. The unit also refuses to start unless the state directory still
+  resolves to the checked path and holds the `.bastion-id` recorded for Edge, or when the resources
+  document is a symlink. `ansible/README.md` no longer claims `python3-libselinux` is needed for
+  Ansible to detect SELinux.
 - `--resume` verifies the run's saved `renderDigest` (catching edits to external inputs such as
   `products.edge.configFile` under the same lock, BST-5012), refusing on a recovered deployment
   lock keeps that lock record intact for retries, and the infrastructure planning phase never

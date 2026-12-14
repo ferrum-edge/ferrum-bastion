@@ -35,14 +35,22 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    nothing left, there is nothing to do. `selinux-mounts.yml` renders `ferrum_edge`'s container
    validation command and unit for five SELinux fact shapes: enforcing and permissive hosts mount
    the validation candidate, the resources document and the state directory with a private label
-   (`Z`) and nothing else; disabled, library-less and fact-less hosts keep the unlabeled mounts.
-   `selinux-paths.yml` runs the role's check before that relabeling against fixture paths and a
-   fixture mount table: a symlinked state directory, one whose name needs escaping, a mount nested
-   in it, an overlap with the Nexus data directory and a resources path that is a directory
-   (trailing slash, directory, symlink to one) are refused. `selinux-mounts.yml` also checks the
-   unit's `ExecStartPre` checks (normalized state path, regular resources file), and `run.sh`
-   executes the rendered mount check against fixture mount tables. A fresh host, an existing
-   document, a volume mounted at the state directory itself and non-file modes pass.
+   (`Z`) and nothing else, and the labeled unit is the unlabeled one plus its `ExecStartPre`
+   checks; disabled, library-less and fact-less hosts keep the unlabeled mounts and no SELinux
+   lines. `run.sh` executes the rendered start-time checks: the state directory's resolution and
+   recorded `.bastion-id` (unchanged, symlinked parent, other, missing, whitespace-padded,
+   trailing-garbage, custom-named and symlinked identity file, redirected parent), nested mounts
+   against fixture mount tables, and the resources document (regular, symlinked, directory,
+   missing). `selinux-paths.yml` runs the role's check before that relabeling against fixture
+   paths, a fixture ownership record, a fixture Nexus unit and a fixture mount table: a symlinked
+   state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in
+   it, a resources path that is a directory (trailing slash, directory, symlink to one) or lies in
+   a Nexus data directory, and an overlap with a Nexus data directory are refused, whether that
+   directory is configured, recorded in `bastion.json` or mounted by `ferrum-nexus.service`, and
+   whether the overlap is by path, through a symlinked parent, a bind of either directory into or
+   onto the other, or an overmount; an unreadable record stops the check. A fresh host, an
+   existing document, a volume mounted at the state directory itself, sibling Nexus directories,
+   other bind mounts and overmounts, and non-file modes pass.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,

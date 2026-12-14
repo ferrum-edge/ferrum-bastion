@@ -9,8 +9,43 @@
     fail_msg: "{{ ferrum_edge_runtime_bin }} not found; apply ferrum_container_runtime first."
     quiet: true
 
-- name: Check the paths the container mounts relabel on SELinux hosts
-  ansible.builtin.include_tasks: selinux_paths.yml
+# SELinux hosts: the unit checks at every start that the state directory still holds this identity
+# (its .bastion-id, compared by SHA-256) before the container relabels it, so another filesystem
+# mounted there later, or a missing state volume, is refused instead of relabeled.
+- name: Stat the ownership record for the state directory identity
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_host_record_path }}"
+  register: ferrum_edge_record_stat
+  when: ferrum_edge_mount_relabel | length > 0
+
+- name: Read the state directory identity from the ownership record
+  ansible.builtin.slurp:
+    src: "{{ ferrum_edge_host_record_path }}"
+  register: ferrum_edge_record_raw
+  when:
+    - ferrum_edge_mount_relabel | length > 0
+    - ferrum_edge_record_stat.stat.exists | default(false)
+
+- name: Keep the state directory identity
+  ansible.builtin.set_fact:
+    ferrum_edge_state_dir_id: >-
+      {{ (((ferrum_edge_record_raw.content | b64decode | from_json).dataDirBindings | default({})).edge
+          | default({})).id | default('', true) }}
+  when: ferrum_edge_record_raw.content is defined
+  no_log: true
+
+- name: Require the state directory identity on SELinux hosts
+  ansible.builtin.assert:
+    that:
+      - ansible_check_mode or (ferrum_edge_state_dir_id | default('')) is match('^[0-9a-f]{32}\Z')
+      # Written into the unit's start check: a plain file name only.
+      - ferrum_edge_dir_id_file is match('^[A-Za-z0-9._-]+\Z')
+      - ferrum_edge_dir_id_file not in ['.', '..']
+    fail_msg: >-
+      {{ ferrum_edge_host_record_path }} must record an identity for the Edge state directory, and
+      ferrum_host_dir_id_file ({{ ferrum_edge_dir_id_file }}) must be a plain file name; the unit checks
+      that file before relabeling.
+    quiet: true
   when: ferrum_edge_mount_relabel | length > 0
 
 - name: Look up the pinned image

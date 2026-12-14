@@ -2,7 +2,8 @@
 # no target host, no runtime, read-only. Renders the role's validation command and container unit
 # from its defaults and vars for each SELinux fact shape and checks the mount options: a private
 # label (`Z`) on the validation candidate, the resources document and the state directory when
-# SELinux is enabled; the unlabeled mounts otherwise.
+# SELinux is enabled, with start-time checks of the state directory's resolution, identity and
+# nested mounts and of the resources document; the unlabeled mounts and no such lines otherwise.
 #   ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, selinux-mounts.yml
 - name: Check Edge container mount options per SELinux state
   hosts: localhost
@@ -43,6 +44,8 @@
         ferrum_edge_container_runtime: podman
         ferrum_edge_install_method: container
         ferrum_edge_mode: file
+        # The state directory identity tasks/container.yml reads from bastion.json.
+        ferrum_edge_state_dir_id: 0123456789abcdef0123456789abcdef
 
     - name: Render the validation command and the container unit per scenario
       ansible.builtin.set_fact:
@@ -72,19 +75,53 @@
             == item.value.label
           - (item.value.unit is search('--volume /etc/ferrum/resources\.yaml:/etc/ferrum/resources\.yaml:ro \\\\'))
             != item.value.label
-          # Every start refuses to relabel while a filesystem is mounted inside the state directory.
+          # Every start refuses to relabel unless the state directory still resolves to the checked
+          # path and holds the recorded identity, while a filesystem is mounted inside it, and
+          # unless the resources document is a regular file.
+          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-edge /var/lib/ferrum /var/lib/ferrum "
+               ~ ('0123456789abcdef0123456789abcdef' | hash('sha256')) ~ " \\.bastion-id\n"))
+            == item.value.label
           - (item.value.unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n"))
             == item.value.label
-          - (item.value.unit is search("ExecStartPre=/usr/bin/test -f /etc/ferrum/resources\\.yaml\n"))
+          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-edge /etc/ferrum/resources\\.yaml\n"))
             == item.value.label
+          - item.value.unit | regex_findall('ExecStartPre=') | length == (4 if item.value.label else 1)
           # Only role-owned paths are relabeled: no other mount carries a label option.
           - item.value.unit | regex_findall('--volume \S+[:,][zZ](?=\s)') | length
             == (2 if item.value.label else 0)
+          # Without the SELinux lines and the labels, the labeled unit is the unlabeled one.
+          - >-
+            (item.value.unit
+             | regex_replace('(?m)^(# SELinux: |# resolves to |# file, whitespace-trimmed|# the resources document'
+                             ~ '|ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
+             | replace(':Z --workdir ', ' --workdir ') | replace(':ro,Z ', ':ro ')) == rendered['disabled'].unit
         fail_msg: "selinux-mounts {{ item.key }}: {{ item.value.validate }} / {{ item.value.unit | regex_findall('--volume \\S+') }}"
         quiet: true
       loop: "{{ rendered | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
+
+    # Without SELinux the unit is the one earlier releases installed: no new lines at all.
+    - name: Check the unit without SELinux has no SELinux lines
+      ansible.builtin.assert:
+        that:
+          - rendered['disabled'].unit == rendered['no-selinux-fact'].unit
+          - rendered['disabled'].unit == rendered['no-selinux-library'].unit
+          - rendered['disabled'].unit is not search('SELinux|awk|:Z|,Z')
+        fail_msg: "selinux-mounts: the unit without SELinux differs between fact shapes or mentions SELinux"
+        quiet: true
+
+    # The start check reads the identity file ferrum_host writes, under its configured name.
+    - name: Check the start-time identity check follows ferrum_host_dir_id_file
+      ansible.builtin.assert:
+        that:
+          - unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-edge /var/lib/ferrum /var/lib/ferrum [0-9a-f]{64} \\.custom-id\n")
+        fail_msg: "selinux-mounts custom-id-file: {{ unit | regex_findall('ExecStartPre=/bin/sh .*') }}"
+        quiet: true
+      vars:
+        ansible_facts: {selinux: {status: enabled, mode: enforcing}}
+        ferrum_host_dir_id_file: .custom-id
+        unit: "{{ lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-edge.container.service.j2') }}"
 
     # The unit names the state directory the way the mount table does: no repeated or trailing slash.
     - name: Configure an unnormalized state directory
@@ -95,6 +132,7 @@
       ansible.builtin.assert:
         that:
           - unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n")
+          - unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-edge /var//lib/ferrum/ /var/lib/ferrum [0-9a-f]{64} ")
         fail_msg: "selinux-mounts unnormalized-state-dir: {{ unit | regex_findall('ExecStartPre=\\S+ ') }}"
         quiet: true
       vars:
@@ -111,4 +149,4 @@
 
     - name: Report the outcome
       ansible.builtin.debug:
-        msg: "selinux-mounts: ok ({{ rendered | length + 1 }} scenarios)"
+        msg: "selinux-mounts: ok ({{ rendered | length + 3 }} scenarios)"
