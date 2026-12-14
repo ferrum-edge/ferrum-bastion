@@ -231,6 +231,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `validate` refuses an inline VM host in `ferrum_foundry` or `ferrum_nexus` that is not also in
+  `ferrum_edge` (`ferrum_cp` in cp-dp mode) (BST-3079). Foundry and Nexus reach the Edge admin API on
+  their own host's loopback and Bastion exposes it nowhere else, so such a split inventory passed
+  `validate`, `lock` and `render` and then always failed `deploy` at Foundry's readiness gate.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
