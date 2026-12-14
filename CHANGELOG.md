@@ -231,6 +231,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
+  every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
+  path was never requested, and it left out refused placeholders, so their required 503 was never
+  checked (and a run with only placeholders failed on an empty suite). Routes the suite cannot carry
+  are now probed per route with curl, Anvil is not run on an empty suite, and a suite route without
+  its own result in the Anvil report fails acceptance (#40, #41).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

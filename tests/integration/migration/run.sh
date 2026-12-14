@@ -27,6 +27,8 @@
 #      generated stack, curl acceptance through Edge, teardown with ferrum-bastion destroy. The stub
 #      backends are not on the Bastion project network, so the two routes that need them answer 502 and
 #      the run exits 7 (acceptance failed) by design; the other three routes pass
+#   N  (ANVIL_BIN set) case H with --acceptance anvil: the refused placeholder is still probed (503)
+#   O  (ANVIL_BIN set) two hosts sharing one path, the second backend closed: exit 7, both hosts probed
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +71,7 @@ foreign_cid=""
 created_net_id=""
 created_stub_cids=()
 cleanup() {
-  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m; do
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-o; do
     if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
       [ -s "$work/$n/05-evaluation/container.id" ] ||
       [ -s "$work/$n/05-evaluation/network.id" ] ||
@@ -353,6 +355,60 @@ set -e
 check M 0 "$m_td2_rc" "retry teardown succeeds after detaching extra container"
 network_absent() { ! docker network inspect "$1" >/dev/null 2>&1; }
 expect_true M "legacy bridge network removed on retry" network_absent "$m_net_id"
+
+# --- cases N and O (Anvil) ---------------------------------------------------------------------------
+# Anvil acceptance must still probe every route: refused placeholders have to answer exactly 503, and
+# routes that share a path on different hosts each need their own result (issues #40 and #41).
+one_row_per_route() {  # one_row_per_route <workdir>
+  test "$(($(wc -l <"$1/06-acceptance/results.tsv") - 1))" = "$(wc -l <"$1/03-config/routes.list" | tr -d ' ')"
+}
+if [ -n "${ANVIL_BIN:-}" ]; then
+  rc="$(run_case it-n "$work/case-n.log" --from kong --input "$work/kong.yaml" --accept-review-required \
+    --deploy-via container --acceptance anvil --eval-network "$NET" --http-port 18190 --https-port 18553 --teardown-after)"
+  check N 0 "$rc" "Kong example with Anvil acceptance"
+  expect_true N "refused placeholder kong-legacy-admin-refused answered 503 under Anvil acceptance" \
+    grep -q "^kong-legacy-admin-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-n/06-acceptance/results.tsv"
+  expect_true N "one results row per route" one_row_per_route "$work/it-n"
+  # Two hosts on one path (green's backend port is closed: legacy.internal listens on 9000 only) and a
+  # route on its own path, which still goes through Anvil.
+  cat >"$work/shared-path.yaml" <<'EOF'
+_format_version: "3.0"
+services:
+  - name: blue
+    url: http://orders.internal:8080
+    routes:
+      - name: blue-orders
+        hosts: [blue.example.test]
+        paths: [/orders/]
+        strip_path: false
+  - name: green
+    url: http://legacy.internal:8080
+    routes:
+      - name: green-orders
+        hosts: [green.example.test]
+        paths: [/orders/]
+        strip_path: false
+  - name: pay
+    url: http://orders.internal:8080
+    routes:
+      - name: pay
+        hosts: [pay.example.test]
+        paths: [/pay/]
+        strip_path: false
+EOF
+  rc="$(run_case it-o "$work/case-o.log" --from kong --input "$work/shared-path.yaml" --deploy-via container \
+    --acceptance anvil --eval-network "$NET" --http-port 18191 --https-port 18554 --teardown-after)"
+  check O 7 "$rc" "two hosts sharing a path with Anvil acceptance: the failing second host fails acceptance"
+  expect_true O "blue host answered 200" \
+    grep -q "^kong-blue-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-o/06-acceptance/results.tsv"
+  expect_true O "green host was probed and failed with a 5xx" \
+    grep -q "^kong-green-orders$(printf '\t').*FAIL$(printf '\t')5" "$work/it-o/06-acceptance/results.tsv"
+  expect_true O "the route on its own path went through Anvil" \
+    grep -q "^kong-pay$(printf '\t').*PASS$(printf '\t')200$(printf '\t')-$(printf '\t')anvil step" "$work/it-o/06-acceptance/results.tsv"
+  expect_true O "one results row per route" one_row_per_route "$work/it-o"
+else
+  note "SKIP N, O: ANVIL_BIN not set"
+fi
 
 note "failures: $failures"
 [ "$failures" -eq 0 ]

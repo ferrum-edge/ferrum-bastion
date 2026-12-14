@@ -133,6 +133,12 @@ VPC CIDR capacity validation, and complete curl exit-status check in cloud quali
 | H | Kong example with `--accept-review-required` (plaintext listener, Host routing, refused route) | exit 0; refused placeholder `kong-legacy-admin-refused` answered 503; stack schema-valid; settings expressible by `ferrum-stack.yaml` |
 | I | Hand-off: `gitforgeops import --from-file` of case A's `resources.yaml`, then `gitforgeops validate` | `Imported: 9 proxies, 0 consumers, 1 upstreams, 13 plugin_configs`; validate exit 0, `Validation passed.` |
 | J | Kong example through `--deploy-via bastion`: `ferrum-bastion lock` + `deploy --env evaluation`, curl acceptance, `--teardown-after` runs `ferrum-bastion destroy` | exit 7, as expected: `kong-orders-api` 401, refused placeholder 503 and the exact guard 404 PASS; the two routes whose stub backends are not on the Bastion project network answer 502 `connection_failure`; no container of `it-j-mig-eval` left |
+| N | Kong example with `--accept-review-required` and `--acceptance anvil` (added for #41) | exit 0; Anvil carried 4 routes, the refused placeholder `kong-legacy-admin-refused` was probed with curl and answered 503; one results row per route |
+| O | Two Kong services on the same path `/orders/` by host (second backend port closed) plus `/pay/`, `--acceptance anvil` (added for #40) | exit 7, as expected: `kong-green-orders` 502 `connection_failure` FAIL, `kong-blue-orders` 200 and both guards 404 PASS (curl, shared path); `kong-pay` 200 and its guard 404 PASS through Anvil; one results row per route |
+
+Cases G, N and O were run on 2026-12-14 for #40/#41 (Anvil 1.1.0 CLI built from source, ferrum-migration
+1.0.1, Edge 1.0.1 catalog image; only cases G, N and O, with the network and host ports renamed to avoid
+other runs on the same Docker host): 12 PASS, `failures: 0`. Case G still sent all 9 routes through Anvil.
 
 ### Case A: route probes (`06-acceptance/results.tsv`)
 
