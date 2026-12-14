@@ -237,16 +237,25 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
-- The rendered Kubernetes `deploy.sh` now rolls the Edge pods when `FERRUM_EDGE_CONFIG_FILE`
-  changed after `render`. It updated the resources ConfigMap but passed Helm the render-time
-  `bastion.ferrumedge.com/config-sha256` annotation, so Edge kept serving the old routes (exit 0)
-  until a pod restarted. The script now copies the document once, before any change, builds the
-  ConfigMap from that copy and passes its digest to Helm (`--set-string`).
+- The Ansible roles no longer renumber an existing `ferrum` account. On a host the
+  `edge-cloud-init` module installed (system IDs), `upgrade.yml` changed the group to 65532, then
+  failed to change the UID under the running Edge, and the next restart could not read the
+  configuration. An existing account and group now keep their IDs (`ferrum_edge_uid`/`gid`,
+  `ferrum_foundry_gid` and `ferrum_nexus_gid` apply when the role creates them); the container
+  method, which runs as those IDs, refuses an account with other IDs before any change. The
+  cloud-init installer now uses 65532 when free, and the docs say which module inputs to carry
+  forward when an Ansible upgrade takes over a cloud-init host.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
   next to the PVCs, and with `--delete-data` it keeps a Bastion-created namespace that still holds
   objects Bastion does not own. It said all Bastion-managed Secrets and the namespace were deleted.
+- The rendered Kubernetes `deploy.sh` now rolls the Edge pods when `FERRUM_EDGE_CONFIG_FILE`
+  changed after `render`. It updated the resources ConfigMap but passed Helm the render-time
+  `bastion.ferrumedge.com/config-sha256` annotation, so Edge kept serving the old routes (exit 0)
+  until a pod restarted. The script now copies the document once, before any change, builds the
+  ConfigMap from that copy and passes its digest to Helm (`--set-string`).
+
 - Migration onboarding: HTTPS-only routes whose source names no certificate (for example Kong routes
   with `protocols: [https]`, or `--tls-only`) stopped at step 5 with "ferrum.conf enables no proxy
   listener", even with `--tls-cert`/`--tls-key`. ferrum-migrate turns plaintext off and leaves the
@@ -564,6 +573,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
+  `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
+  `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),
+  the header was not listed in `injectRequestHeaders`, so oauth2-proxy forwarded a copy the client
+  sent and a signed-in viewer or operator could choose its own Foundry namespace grant. The entry is
+  now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
+  is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
+  affected.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
