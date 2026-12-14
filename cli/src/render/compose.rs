@@ -88,9 +88,31 @@ pub fn frontend_tls(eff: &Effective) -> Option<&crate::model::TlsSource> {
         .filter(|f| matches!(f.mode, TlsMode::Generated | TlsMode::Existing))
 }
 
+/// Non-secret env-file value of a `products.edge.admin` setting: `FERRUM_ADMIN_READ_ONLY` (Edge) and
+/// the admin JWT audience (`FERRUM_ADMIN_JWT_AUDIENCE` for Edge and Nexus, `FERRUM_JWT_AUDIENCE` for
+/// Foundry, which mint their admin tokens with it), as on VM and Kubernetes targets. `None` when the
+/// setting is absent or for any other key.
+pub fn edge_admin_setting(eff: &Effective, file: &str, key: &str) -> Option<String> {
+    let edge = &eff.products.edge;
+    let audience = Some(edge.jwt_audience())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string);
+    match (file, key) {
+        ("edge.env", "FERRUM_ADMIN_READ_ONLY") => edge
+            .admin
+            .as_ref()
+            .and_then(|a| a.read_only)
+            .map(|ro| ro.to_string()),
+        ("edge.env", "FERRUM_ADMIN_JWT_AUDIENCE")
+        | ("foundry.env", "FERRUM_JWT_AUDIENCE")
+        | ("nexus.env", "FERRUM_ADMIN_JWT_AUDIENCE") => audience,
+        _ => None,
+    }
+}
+
 /// Non-secret `nexus.env` value of a `products.nexus.smtp` setting (`NEXUS_SMTP_HOST`, `_PORT`,
 /// `_SECURE`, `_USER`, `NEXUS_EMAIL_FROM`), with the VM and Kubernetes defaults: port 587, secure
-/// `false`. `None` for any other key or without SMTP.
+/// `false`. `None` for any other key (`NEXUS_SMTP_PASSWORD` included) or without SMTP.
 pub fn nexus_smtp_setting(eff: &Effective, key: &str) -> Option<String> {
     let sm = eff.products.nexus.smtp.as_ref()?;
     match key {
@@ -101,6 +123,16 @@ pub fn nexus_smtp_setting(eff: &Effective, key: &str) -> Option<String> {
         "NEXUS_EMAIL_FROM" => Some(sm.from.clone()),
         _ => None,
     }
+}
+
+/// Value the rendered README shows for an env-file key: only the non-secret settings above
+/// (Edge admin restrictions, Nexus mail relay). Every secret key, `NEXUS_SMTP_PASSWORD` included,
+/// gets `None` and is listed by name only.
+fn env_file_readme_value(eff: &Effective, file: &str, key: &str) -> Option<String> {
+    edge_admin_setting(eff, file, key).or_else(|| match file {
+        "nexus.env" => nexus_smtp_setting(eff, key),
+        _ => None,
+    })
 }
 
 pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str>> {
@@ -128,6 +160,13 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
             k.push("FERRUM_FRONTEND_TLS_CERT_SOURCE");
             k.push("FERRUM_FRONTEND_TLS_KEY_SOURCE");
         }
+        // Admin API restrictions go to the env files, not bastion.env: a blank or default
+        // `environment` entry in the bundle would override a value kept in a hand-written file.
+        for key in ["FERRUM_ADMIN_READ_ONLY", "FERRUM_ADMIN_JWT_AUDIENCE"] {
+            if edge_admin_setting(eff, "edge.env", key).is_some() {
+                k.push(key);
+            }
+        }
         m.insert("edge.env", k);
     }
     if uses_managed_postgres(eff) {
@@ -152,6 +191,9 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         {
             k.push("FERRUM_TRUSTED_PROXY_SECRET");
         }
+        if edge_admin_setting(eff, "foundry.env", "FERRUM_JWT_AUDIENCE").is_some() {
+            k.push("FERRUM_JWT_AUDIENCE");
+        }
         m.insert("foundry.env", k);
     }
     if eff.nexus_enabled() {
@@ -161,6 +203,9 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         }
         if nexus_driver(eff) == "postgres" {
             k.push("NEXUS_DB_URL");
+        }
+        if edge_admin_setting(eff, "nexus.env", "FERRUM_ADMIN_JWT_AUDIENCE").is_some() {
+            k.push("FERRUM_ADMIN_JWT_AUDIENCE");
         }
         // The mail relay goes to nexus.env, not bastion.env: the bundle cannot leave a variable
         // unset from bastion.env, and a blank `environment` entry would override a relay an
@@ -348,7 +393,16 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         r.push_str(&format!(
             "| `{f}` | {} |\n",
             keys.iter()
-                .map(|k| format!("`{k}`"))
+                // Non-secret settings carry their value, quoted as the CLI writes it, so a
+                // hand-applied bundle keeps them.
+                .map(|k| {
+                    match env_file_readme_value(eff, f, k)
+                        .and_then(|v| crate::secrets::env_file_line(k, &v).ok())
+                    {
+                        Some(line) => format!("`{}`", line.trim_end()),
+                        None => format!("`{k}`"),
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ));

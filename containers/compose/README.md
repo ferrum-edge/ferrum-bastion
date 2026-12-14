@@ -37,6 +37,11 @@ FERRUM_BASIC_AUTH_HMAC_SECRET=$(openssl rand -hex 32)
 FERRUM_METRICS_BEARER_TOKEN=$(openssl rand -hex 32)
 # database mode only:
 FERRUM_DB_URL=postgres://ferrum:$PG_PASSWORD@postgres:5432/ferrum?sslmode=disable
+# Optional admin restrictions (unset: writable, no audience). Set the same audience as
+# FERRUM_JWT_AUDIENCE in foundry.env and FERRUM_ADMIN_JWT_AUDIENCE in nexus.env, or their
+# admin tokens are refused:
+# FERRUM_ADMIN_READ_ONLY=true
+# FERRUM_ADMIN_JWT_AUDIENCE=ferrum-admin
 EOF
 
 cat > "$SECRETS/postgres.env" <<EOF
@@ -134,7 +139,8 @@ Product settings this bundle fixes, with their upstream source, are commented in
 
 - Edge admin binds `0.0.0.0` inside the container with `FERRUM_ADMIN_ALLOWED_CIDRS=127.0.0.1/32,::1/128,<subnet>`.
   The allowlist must contain loopback, otherwise the image health probe is refused (Edge v1.0.1
-  checks the allowlist at accept time with no loopback exemption).
+  checks the allowlist at accept time with no loopback exemption). The CLI refuses
+  `products.edge.admin.allowedCidrs` on Compose targets (BST-3110) for that reason.
 - The admin port is published on `127.0.0.1` only, whatever `BASTION_BIND_ADDRESS` says: plaintext
   admin must not leave the host.
 - Edge listens on the port numbers it is published on: `FERRUM_PROXY_HTTP_PORT` /

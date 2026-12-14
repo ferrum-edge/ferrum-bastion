@@ -32,13 +32,23 @@ lowest=$(printf '%s\n%s\n' "$GLIBC_FLOOR" "$glibc" | sort -V | head -n 1)
 command -v curl >/dev/null 2>&1 || fail "curl is required to download the release binary"
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required to verify the release binary"
 
-# Service account (system user without a login shell or home directory contents).
+# Service account (system user without a login shell or home directory contents). UID/GID 65532
+# when free, the IDs the Ansible role, vm/cloud-init and the Edge image use; an existing account
+# keeps its IDs.
 if ! getent group ferrum >/dev/null 2>&1; then
-  groupadd --system ferrum
+  if getent group 65532 >/dev/null 2>&1; then
+    groupadd --system ferrum
+  else
+    groupadd --system --gid 65532 ferrum
+  fi
 fi
 if ! id -u ferrum >/dev/null 2>&1; then
   nologin=$(command -v nologin 2>/dev/null || echo /sbin/nologin)
-  useradd --system --gid ferrum --home-dir /var/lib/ferrum --no-create-home --shell "$nologin" ferrum
+  if getent passwd 65532 >/dev/null 2>&1; then
+    useradd --system --gid ferrum --home-dir /var/lib/ferrum --no-create-home --shell "$nologin" ferrum
+  else
+    useradd --system --uid 65532 --gid ferrum --home-dir /var/lib/ferrum --no-create-home --shell "$nologin" ferrum
+  fi
 fi
 
 # Configuration: directory 0750 root:ferrum, env file and resources document 0640 root:ferrum.

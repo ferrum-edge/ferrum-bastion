@@ -134,6 +134,16 @@
         - group_names | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0
         - (ferrum_edge_install_method | default('binary')) == 'container'
         - ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled'
+
+    # Before any product changes: the Edge container runs as ferrum_edge_uid:gid and Bastion never
+    # renumbers an existing ferrum account, so refuse a mismatch here (issue #31).
+    - name: Check an existing ferrum account against the Edge container's user
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: account_ids.yml
+      when:
+        - group_names | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0
+        - (ferrum_edge_install_method | default('binary')) == 'container'
   roles:
     - role: ferrum_host
 
