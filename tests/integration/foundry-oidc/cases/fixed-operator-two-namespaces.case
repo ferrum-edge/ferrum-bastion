@@ -1,0 +1,4 @@
+# Fixed operator role with a comma list of namespaces (#12).
+HELM_ARGS=(--set oauth2Proxy.role=operator --set oauth2Proxy.namespaces=ferrum\\,payments)
+EXPECT_ROLE=operator
+EXPECT_NAMESPACES=ferrum,payments

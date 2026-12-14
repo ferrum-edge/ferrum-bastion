@@ -62,8 +62,10 @@ client-supplied copies are replaced. Secret `oauth2Proxy.existingSecret` (Bastio
 | `oauth2Proxy.namespacesClaim` / `namespaces` | `""` | required for non-admin roles |
 | `oauth2Proxy.allowedGroups` | `[]` | restrict to IdP groups |
 
-The oauth2-proxy configuration is validated with `oauth2-proxy --config-test` for both topologies;
-a full login against a real IdP is **not** covered by the Bastion e2e (no IdP in kind).
+The oauth2-proxy configuration is validated with `oauth2-proxy --config-test` for both topologies.
+`tests/integration/foundry-oidc/run.sh` signs in through the rendered sidecar configuration with the
+pinned image and a test OIDC provider and checks the headers Foundry receives; a full login against
+a real IdP is **not** covered by the Bastion e2e (no IdP in kind).
 
 ## Bastion extensions (not in render contract 3.2; safe defaults)
 

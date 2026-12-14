@@ -64,8 +64,10 @@ data:
           - claimSource:
               claim: {{ $o.roleClaim | quote }}
           {{- else }}
+          # Fixed values come from the container environment: oauth2-proxy v7 forwards a
+          # secretSource.value's bytes as written (no base64 decoding), so `value` cannot carry them.
           - secretSource:
-              value: {{ $o.role | b64enc | quote }}
+              fromEnv: FOUNDRY_IDENTITY_ROLE
           {{- end }}
       {{- if or $o.namespacesClaim $o.namespaces }}
       - name: X-Ferrum-Namespaces
@@ -76,7 +78,7 @@ data:
               claim: {{ $o.namespacesClaim | quote }}
           {{- else }}
           - secretSource:
-              value: {{ $o.namespaces | b64enc | quote }}
+              fromEnv: FOUNDRY_IDENTITY_NAMESPACES
           {{- end }}
       {{- end }}
 {{- end }}
