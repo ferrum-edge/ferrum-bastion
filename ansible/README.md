@@ -125,8 +125,12 @@ module's `/etc/ferrum/config.yaml`. Carry the module's inputs forward before the
 stack and environment names (`bastion_stack`, `bastion_environment`, recorded in
 `/etc/ferrum/bastion.json`), `mode` and `namespace` (`ferrum_edge_mode`, `ferrum_edge_namespace`),
 `env` and `enable_http3` (`ferrum_edge_env`, `FERRUM_ENABLE_HTTP3`), `secret_env` references
-(`ferrum_edge_secret_refs`) and `resources_yaml` (`ferrum_edge_config_src`). Compare the result
-with the host's current `/etc/ferrum/ferrum-edge.env` (names only for secrets) before running. The
+(`ferrum_edge_secret_refs`) and `resources_yaml` (`ferrum_edge_config_src`). The role also rewrites
+`/etc/ferrum/ferrum-edge.secrets.env` from `BASTION_SECRET_*` only, so provider credentials you
+delivered in that file for the module (for example `VAULT_TOKEN` or `AZURE_CLIENT_SECRET` behind
+`_VAULT`/`_AZURE` references) disappear: use the instance identity, or supply them as described in
+"Secrets" above. Compare the result with the host's current `/etc/ferrum/ferrum-edge.env` and
+secrets file (names only) before running. The
 `ferrum` account keeps the IDs cloud-init gave it (see Security notes). After that, use one
 installer per host: re-rendered user data no longer applies to it.
 

@@ -36,7 +36,7 @@
       The container runs as ferrum_edge_uid:ferrum_edge_gid ({{ ferrum_edge_uid }}:{{ ferrum_edge_gid }}), but
       the existing {{ ferrum_edge_user }} account on {{ inventory_hostname }} is
       {{ ferrum_edge_account_uid }}:{{ ferrum_edge_account_gid }}. Bastion does not renumber an existing
-      service account. Nothing was changed. Set ferrum_edge_uid={{ ferrum_edge_account_uid }} and
+      service account, and the account was left as it is. Set ferrum_edge_uid={{ ferrum_edge_account_uid }} and
       ferrum_edge_gid={{ ferrum_edge_account_gid }} for this host, or stop Edge and migrate the account
       and the files it owns yourself, then re-run.
     quiet: true
