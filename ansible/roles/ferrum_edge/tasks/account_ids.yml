@@ -1,0 +1,55 @@
+# Read-only: resolves ferrum_edge_account_uid/gid, the IDs the role gives the ferrum account.
+# An existing service account keeps its IDs (issue #31). Another installer (the edge-cloud-init
+# module allocates system IDs) may have created it, and renumbering it under a running Edge fails
+# half way (usermod refuses a UID in use after groupmod already changed the GID), leaving files
+# owned by the old numeric IDs that the next start cannot read. ferrum_edge_uid/gid apply only
+# when the role creates the account; the container method runs as them, so there they must match.
+- name: Read the existing ferrum group
+  ansible.builtin.command:
+    argv: [getent, group, "{{ ferrum_edge_group }}"]
+  register: ferrum_edge_group_entry
+  changed_when: false
+  failed_when: ferrum_edge_group_entry.rc not in [0, 2]
+  check_mode: false
+
+- name: Read the existing ferrum user
+  ansible.builtin.command:
+    argv: [getent, passwd, "{{ ferrum_edge_user }}"]
+  register: ferrum_edge_user_entry
+  changed_when: false
+  failed_when: ferrum_edge_user_entry.rc not in [0, 2]
+  check_mode: false
+
+- name: Keep the IDs of an existing ferrum account
+  ansible.builtin.set_fact:
+    ferrum_edge_account_gid: >-
+      {{ (ferrum_edge_group_entry.stdout.split(':')[2] | int) if ferrum_edge_group_entry.rc == 0 else (ferrum_edge_gid | int) }}
+    ferrum_edge_account_uid: >-
+      {{ (ferrum_edge_user_entry.stdout.split(':')[2] | int) if ferrum_edge_user_entry.rc == 0 else (ferrum_edge_uid | int) }}
+
+- name: Refuse an existing ferrum user whose primary group is not the ferrum group
+  ansible.builtin.assert:
+    that: >-
+      ferrum_edge_user_entry.rc != 0
+      or (ferrum_edge_user_entry.stdout.split(':')[3] | int) == (ferrum_edge_account_gid | int)
+    fail_msg: >-
+      The existing {{ ferrum_edge_user }} user on {{ inventory_hostname }} has primary GID
+      {{ ferrum_edge_user_entry.stdout.split(':')[3] | default('') }}, not the GID of the {{ ferrum_edge_group }} group
+      ({{ ferrum_edge_account_gid }}). Bastion does not renumber an existing service account, and the
+      account was left as it is. Make {{ ferrum_edge_group }} the user's primary group with Edge stopped, then re-run.
+    quiet: true
+
+- name: Refuse a container whose user is not the existing ferrum account
+  ansible.builtin.assert:
+    that:
+      - ferrum_edge_account_uid | int == ferrum_edge_uid | int
+      - ferrum_edge_account_gid | int == ferrum_edge_gid | int
+    fail_msg: >-
+      The container runs as ferrum_edge_uid:ferrum_edge_gid ({{ ferrum_edge_uid }}:{{ ferrum_edge_gid }}), but
+      the existing {{ ferrum_edge_user }} account on {{ inventory_hostname }} is
+      {{ ferrum_edge_account_uid }}:{{ ferrum_edge_account_gid }}. Bastion does not renumber an existing
+      service account, and the account was left as it is. Set ferrum_edge_uid={{ ferrum_edge_account_uid }} and
+      ferrum_edge_gid={{ ferrum_edge_account_gid }} for this host, or stop Edge and migrate the account
+      and the files it owns yourself, then re-run.
+    quiet: true
+  when: ferrum_edge_install_method == 'container'

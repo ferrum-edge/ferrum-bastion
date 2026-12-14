@@ -838,6 +838,18 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                             .path(format!("{tp}/type")),
                     );
                 }
+                if !edge.admin_allowed_cidrs().is_empty() {
+                    push(
+                        Diagnostic::error(
+                            "BST-3110",
+                            Category::Compatibility,
+                            "edge.admin.allowedCidrs is not applied on compose targets: the compose bundle fixes the admin allowlist to loopback and the private network, which Foundry, Nexus and the health check need",
+                        )
+                        .target(&t.name)
+                        .path("/spec/products/edge/admin/allowedCidrs")
+                        .hint("set products.edge.admin.allowedCidrs: [] in this environment's overrides (arrays replace); the bundle publishes the admin port on 127.0.0.1 only"),
+                    );
+                }
                 if edge.admin_tls_mode() != TlsMode::Disabled {
                     push(
                         Diagnostic::warning("BST-3097", "edge.admin.tls is not applied on compose targets (the compose bundle serves admin on the private network)")
