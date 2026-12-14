@@ -334,6 +334,13 @@ All notable changes to this project are documented here. The format follows
   it by hand) with `max_fail_percentage: 0`; the role's `/health` ready wait gates each host. A large
   fleet converges more slowly, and the first failed host stops the run. `deploy` allows `site.yml`
   the command timeout (`--timeout` or `rollout.healthTimeoutSeconds`) once per host of the target.
+- `examples/aws-vm-fleet` plans again: the blueprint's HTTPS listener is on by default and needs
+  frontend TLS, which the example did not supply, so the first `provision` plan failed with
+  `enable_https_listener needs frontend TLS`. The example now passes placeholder
+  `FERRUM_FRONTEND_TLS_CERT_SOURCE` / `FERRUM_FRONTEND_TLS_KEY_SOURCE` Secrets Manager references
+  and lists that secret in `secret_arns`, and `tests/terraform/aws/run.sh` plans and applies the
+  blueprint (mocked provider) with the example's rendered inputs.
+
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
