@@ -75,6 +75,12 @@ Role defaults (`roles/*/defaults/main.yml`) document everything else, for exampl
 `ferrum_foundry_admin_url`, `ferrum_foundry_auth_mode`, `ferrum_nexus_public_url` (required),
 `ferrum_nexus_db_driver`, `ferrum_host_hardening_enabled`.
 
+`ferrum_foundry_admin_url` and `ferrum_nexus_admin_url` default to `http://127.0.0.1:9000`, the Edge admin
+API on the same host, which Edge binds to loopback. Put `ferrum_foundry` and `ferrum_nexus` on hosts that also
+run Edge (`ferrum_edge`, or `ferrum_cp` in cp-dp mode). The CLI enforces this for inline `vm.hosts`
+(BST-3079) and renders no other admin URL; with your own inventory, set the admin URL yourself and expose
+the Edge admin API to that host.
+
 ## Secrets
 
 Secrets reach Ansible only as `BASTION_SECRET_<NAME>` in the controller environment, are read with

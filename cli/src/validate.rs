@@ -1078,6 +1078,60 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         .targets
         .iter()
         .any(|t| target_can_deploy_product(t, "ferrum_nexus"));
+    // Foundry and Nexus reach the Edge admin API at the role default `http://127.0.0.1:9000`
+    // (`FERRUM_ADMIN_URL`): Bastion renders no other admin URL, admin bind address or admin TLS
+    // for VM hosts, and Edge binds its admin API to loopback. So an inline VM host in
+    // `ferrum_foundry` / `ferrum_nexus` must itself run the Edge whose admin API they manage: the
+    // control plane (`ferrum_cp`) in cp-dp mode, otherwise a gateway (`ferrum_edge`). This holds
+    // whether or not the product is enabled: the rendered inventory keeps the host's groups and
+    // `site.yml` runs the role on every host in them.
+    let admin_group = if mode == EdgeMode::CpDp {
+        "ferrum_cp"
+    } else {
+        "ferrum_edge"
+    };
+    for (product, group, pp) in [
+        ("Foundry", "ferrum_foundry", "/spec/products/foundry"),
+        ("Nexus", "ferrum_nexus", "/spec/products/nexus"),
+    ] {
+        for t in &eff.env.targets {
+            let Some(vm) = t.vm.as_ref() else {
+                continue;
+            };
+            if t.kind != TargetType::Vm
+                || crate::render::vm::blueprint_installed(t)
+                || vm.inventory_file.is_some()
+            {
+                continue;
+            }
+            let without_edge: Vec<&str> = vm
+                .hosts
+                .iter()
+                .filter(|h| {
+                    let g = crate::render::vm::host_groups(eff, t, &h.groups);
+                    g.iter().any(|x| x == group) && !g.iter().any(|x| x == admin_group)
+                })
+                .map(|h| h.name.as_str())
+                .collect();
+            if !without_edge.is_empty() {
+                push(
+                    Diagnostic::error(
+                        "BST-3079",
+                        Category::Compatibility,
+                        format!(
+                            "{product} on VM target '{}' reaches the Edge admin API on its own host's loopback (127.0.0.1:9000), but host(s) {} are in `{group}` without `{admin_group}`",
+                            t.name,
+                            without_edge.join(", ")
+                        ),
+                    )
+                    .path(pp)
+                    .hint(format!(
+                        "put `{group}` on a host that is also in `{admin_group}` (Bastion does not expose the VM Edge admin API beyond loopback)"
+                    )),
+                );
+            }
+        }
+    }
     if eff.foundry_enabled() {
         let pp = "/spec/products/foundry";
         let foundry = &eff.products.foundry;
