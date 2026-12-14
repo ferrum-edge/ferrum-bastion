@@ -346,6 +346,13 @@ All notable changes to this project are documented here. The format follows
 - In cp-dp mode a VM target with inline hosts is validated by what its hosts' groups run, so a
   `role: all` target whose hosts are all data planes needs a reachable control plane (BST-3070,
   BST-3072) and rollout waves order it as a data plane.
+- VM cp-dp: `products.edge.dataPlane.configMaxStaleSeconds` and `configStaleAction` reach the data
+  planes as `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`, as they
+  already did on Kubernetes; the VM render accepted and silently dropped them. The CLI writes them
+  to `group_vars/ferrum_dp/bastion.yml` as the new `ferrum_edge` role variables
+  `ferrum_edge_dp_config_max_stale_seconds` / `ferrum_edge_dp_config_stale_action`, which the role
+  adds to the environment of dp hosts only (over the same names in `ferrum_edge_env`, which
+  hand-written inventories may still use).
 - `kubernetes.createNamespace: false` stops `destroy --delete-data` from deleting a namespace an
   earlier deployment created (reported `skipped`), as documented.
 - Destroy keeps an ExternalSecret or Certificate whose output Secret cannot be read, so a later
