@@ -237,6 +237,10 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- The experimental AMI template (`vm/packer/ferrum-edge.pkr.hcl`) installs Edge again: its shell
+  provisioner's `execute_command` dropped the provisioner's `environment_vars` (`sudo -E` keeps
+  only the caller's environment), so the script stopped at the first command with `ASSET_URL:
+  parameter not set`. It now runs `sudo env {{ .Vars }} sh -eu '{{ .Path }}'`.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
