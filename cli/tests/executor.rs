@@ -30378,3 +30378,85 @@ spec:
         "retry after failed provision on completed SQLite target must not set nexusUnresolved: {rec_prov_retry}"
     );
 }
+
+/// #34: BST-3079 refuses gRPC TLS on a VM control plane, but a stack an earlier release deployed
+/// that way must still be removable with `destroy` (only deploy-time rules are lifted there).
+#[test]
+fn destroy_of_vm_control_plane_with_grpc_tls_is_not_blocked_by_bst_3079() {
+    let f = Fixture::new("vm-gateway");
+    std::fs::write(
+        f.dir.join("edge-db-url.txt"),
+        "postgres://edge@db.example.com/edge\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.stack(),
+        r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: vmcp
+  organization: acme
+spec:
+  suite: "2026.12.0"
+  profile: custom
+  products:
+    edge:
+      mode: cp-dp
+      database: edge
+      backendAllowIps: public
+      grpcTls: {mode: disabled}
+  databases:
+    edge:
+      engine: postgres
+      ownership: referenced
+      url: {file: edge-db-url.txt}
+  secrets:
+    edgeAdminJwt: {generate: {}}
+    edgeCpDpJwt: {generate: {}}
+    edgeBasicAuthHmac: {generate: {}}
+    edgeMetricsBearer: {generate: {}}
+  environments:
+    - name: staging
+      targets:
+        - name: cp-vm
+          type: vm
+          role: control-plane
+          vm:
+            hosts:
+              - {name: gw-1, address: 10.20.0.10, user: ubuntu}
+        - name: dp-vm
+          type: vm
+          role: data-plane
+          vm:
+            hosts:
+              - {name: gw-2, address: 10.20.0.11, user: ubuntu}
+"#,
+    )
+    .unwrap();
+    f.lock();
+    let (code, doc) = f.json(&vm_fake(), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    edit_stack(
+        &f,
+        "grpcTls: {mode: disabled}",
+        "grpcTls: {mode: generated}",
+    );
+    let (code, doc) = f.json(&vm_fake(), &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3079"), "{doc:#}");
+
+    let fake = vm_fake();
+    let (code, doc) = f.json(
+        &fake,
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(!doc.to_string().contains("BST-3079"), "{doc:#}");
+    assert_eq!(
+        find(&fake.calls(), &["ansible-playbook", "playbooks/remove.yml"]).len(),
+        2,
+        "{:#?}",
+        fake.lines()
+    );
+}

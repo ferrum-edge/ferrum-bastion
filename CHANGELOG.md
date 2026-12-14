@@ -244,7 +244,8 @@ All notable changes to this project are documented here. The format follows
   hosts. With `grpcTls.mode: disabled` (non-protected environments) the VM render now sets
   `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true`, as the Kubernetes path sets `grpc.allowPlaintext`; `validate`
   refuses gRPC TLS for a VM target that runs a control plane (BST-3079) instead of a render warning
-  that pointed at Ansible role variables that do not exist. BST-4109 now covers admin TLS only (#34).
+  that pointed at Ansible role variables that do not exist (`destroy` still accepts such a stack, so an
+  earlier deployment can be removed). BST-4109 now covers admin TLS only (#34).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
