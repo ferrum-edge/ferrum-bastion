@@ -237,6 +237,14 @@ All notable changes to this project are documented here. The format follows
   group's last command counted and the run could apply settings, set `FERRUM_GATEWAY_URL`, open the
   configuration pull request and exit 0. Each step now runs with errexit in force and exits 5 at the first
   failure. The test suite covers this with stubbed tools (T8).
+- Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
+  Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
+  values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
+  admin.service.enabled=true`), so `deploy` failed after creating Certificates and ExternalSecrets.
+  With admin TLS the admin ClusterIP Service is now enabled for the monitor; without admin TLS the
+  ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
+  listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
+  rendered through Helm by `tests/e2e/kubernetes/static.sh`.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
@@ -375,6 +383,12 @@ All notable changes to this project are documented here. The format follows
   persists a terminal `succeeded` status on disk before apply.
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
+- `ferrum_edge` container method, file mode: a changed resources document restarts the service
+  instead of sending SIGHUP. The unit bind-mounts the single file and the validated swap renames a
+  new file over it, so the running container kept the previous document and `apply`/`verify`
+  reported success while the old routes were still served. Every run also restarts a running
+  container whose mounted document is not the live file (another inode), which repairs hosts an
+  earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
 
 ### Security
 
