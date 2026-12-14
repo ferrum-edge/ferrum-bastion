@@ -1,0 +1,10 @@
+# The Compose production overlay's nginx and oauth2-proxy (containers/compose): the session is
+# refreshed with the identity provider after a minute (--cookie-refresh), nginx passes the
+# re-issued cookie to the browser, and a user disabled at the provider loses access at the next
+# refresh. Role and namespaces come from config/nginx/identity/policy.conf (ferrum-operators).
+TOPOLOGY=compose
+# X-Forwarded-User is oauth2-proxy's X-Auth-Request-User: the ID token subject.
+EXPECT_USER=it-user-1
+EXPECT_ROLE=operator
+EXPECT_NAMESPACES=ferrum
+REFRESH_WAIT=65

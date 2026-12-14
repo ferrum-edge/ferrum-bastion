@@ -85,6 +85,13 @@ services:
       # Trust X-Forwarded-* only from this stack's private network (starter compose.yaml:121-133).
       - --trusted-proxy-ip=${BASTION_NETWORK_SUBNET:-10.231.0.0/24}
       - --http-address=0.0.0.0:4180
+      # Session lifetime. Once a session is a minute old, oauth2-proxy refreshes it with the
+      # identity provider (refresh-token grant) and ends it when the provider refuses, for example
+      # for a user disabled there or removed from the allowed groups; without a refresh token it
+      # re-verifies the stored ID token and ends the session when that expires. The cookie lapses
+      # 8 hours after the last refresh. nginx passes the re-issued cookie on (config/nginx/bastion.conf).
+      - --cookie-refresh=1m
+      - --cookie-expire=8h
     networks:
       - bastion
     labels: *bastion-labels

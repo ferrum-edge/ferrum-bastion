@@ -1,7 +1,9 @@
 # Role and namespaces from custom identity-provider claims (#13). The fixed fallbacks (admin, no
 # namespaces) differ from the claim values, so only the claims can produce the expected headers.
+# REFRESH_WAIT: the claims also survive a session refresh.
 HELM_ARGS=(--set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespacesClaim=qa_namespaces
-  --set oauth2Proxy.role=admin --set oauth2Proxy.namespaces=)
+  --set oauth2Proxy.role=admin --set oauth2Proxy.namespaces= --set oauth2Proxy.cookieRefresh=5s)
 IDP_CLAIMS='{"qa_access": "viewer", "qa_namespaces": "payments"}'
 EXPECT_ROLE=viewer
 EXPECT_NAMESPACES=payments
+REFRESH_WAIT=8

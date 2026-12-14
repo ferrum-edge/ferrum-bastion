@@ -217,6 +217,27 @@ unset TPS
 Edit `config/nginx/bastion.conf` (`server_name`; the portal name must match
 `FERRUM_NEXUS_PUBLIC_URL`) and `config/nginx/identity/policy.conf` (groups → role/namespaces).
 
+Sessions: oauth2-proxy refreshes a session with the identity provider once it is a minute old
+(`--cookie-refresh=1m`) and ends it when the provider refuses, so a user disabled there or removed
+from `ferrum-admins` / `ferrum-operators` / `ferrum-viewers` loses Foundry access about a minute
+later; nginx passes the re-issued cookie to the browser. The cookie lapses 8 hours after the last
+refresh (`--cookie-expire=8h`). The refresh needs a refresh token: some providers issue one only
+for an `offline_access` scope or a client setting. Without one, oauth2-proxy re-verifies the
+stored ID token instead and the session ends when that token expires, so revocation takes up to
+the ID token lifetime. Limits of
+cookie sessions (oauth2-proxy v7.15.6): a group change reaches Foundry at a refresh only when the
+provider returns a new ID token with it (Keycloak, Microsoft Entra ID, Okta, Auth0 and Google do
+for the `openid` scope); otherwise the session keeps the groups it started with until the provider
+refuses the refresh, so remove access by disabling the user. A refresh extends the session, so its
+longest life is the provider's refresh-token or SSO-session maximum. With strict single-use
+refresh-token rotation and no reuse grace period, two requests that refresh at the same moment can
+end the session (the user signs in again); allow a short reuse interval at the provider. A session
+that grows past 4 kB at a refresh, and so changes from one cookie to several, can also end that
+way. nginx passes up to four session cookies and accepts request headers up
+to 32 kB; it reads `config/nginx/` only at start, so after updating the bundle recreate it
+(`docker compose --env-file bastion.env up -d --force-recreate proxy`). `tests/integration/foundry-oidc/run.sh compose-session-revoked` checks this with the
+overlay's nginx and oauth2-proxy.
+
 ## Operations
 
 - Status: `docker compose --env-file bastion.env ps`; logs: `... logs -f edge`.
