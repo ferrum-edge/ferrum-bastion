@@ -3007,14 +3007,37 @@ impl<'a> Executor<'a> {
         )
         .timeout(COMPOSE_LISTING_TIMEOUT);
         let out = self.probe(&spec)?;
-        if out.timed_out || !out.success() {
-            return Ok(());
+        let unverified = |why: String| {
+            BastionError::failure(
+                "BST-6016",
+                format!("cannot read the subnet of Compose network {network}: {why}"),
+            )
+            .with_hint(
+                "check that the Docker daemon answers (`docker network inspect`) and deploy again",
+            )
+        };
+        if out.timed_out {
+            return Err(unverified("docker network inspect timed out".into()));
+        }
+        if !out.success() {
+            let err = out.stderr.to_ascii_lowercase();
+            if err.contains("not found") || err.contains("no such network") {
+                return Ok(());
+            }
+            return Err(unverified(
+                out.stderr
+                    .lines()
+                    .next()
+                    .unwrap_or("docker network inspect failed")
+                    .trim()
+                    .to_string(),
+            ));
         }
         let have: Vec<&str> = out.stdout.split_whitespace().collect();
         let Some(first) = have.first() else {
             return Ok(());
         };
-        if have.contains(&want.as_str()) {
+        if have.iter().any(|h| crate::validate::cidrs_equal(h, &want)) {
             return Ok(());
         }
         Err(BastionError::failure(

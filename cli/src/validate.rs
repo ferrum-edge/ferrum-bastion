@@ -373,7 +373,10 @@ fn compose_subnet_rules(
             let subnet = crate::render::compose::network_subnet(&eff, t);
             for (oi, oenv, _, otarget, oproject, osubnet) in &seen {
                 let in_scope = only_env.is_none_or(|x| x == e.name || x == oenv);
-                if !in_scope || *oproject == project || !cidrs_overlap(osubnet, &subnet) {
+                // Same project in one environment is BST-3063's; across environments it is a
+                // collision like any other.
+                let same_project_here = *oi == i && *oproject == project;
+                if !in_scope || same_project_here || !cidrs_overlap(osubnet, &subnet) {
                     continue;
                 }
                 let msg = format!(
@@ -403,22 +406,33 @@ fn compose_subnet_rules(
     }
 }
 
+/// A CIDR as (family, address as u128 left-aligned, prefix length).
+fn parse_cidr(c: &str) -> Option<(u8, u128, u32)> {
+    let (addr, len) = c.split_once('/')?;
+    let len: u32 = len.parse().ok()?;
+    match addr.parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(v) => (len <= 32).then_some((4, u128::from(u32::from(v)) << 96, len)),
+        std::net::IpAddr::V6(v) => (len <= 128).then_some((6, u128::from(v), len)),
+    }
+}
+
+/// Whether two CIDRs name the same network (same family, prefix length and network bits);
+/// anything that does not parse is compared as text.
+pub fn cidrs_equal(a: &str, b: &str) -> bool {
+    match (parse_cidr(a), parse_cidr(b)) {
+        (Some((fa, x, lx)), Some((fb, y, ly))) => {
+            let mask = if lx == 0 { 0 } else { u128::MAX << (128 - lx) };
+            fa == fb && lx == ly && x & mask == y & mask
+        }
+        _ => a == b,
+    }
+}
+
 /// Whether two CIDRs overlap. IPv4 and IPv6 ranges are compared by network bits (an IPv4 and an
 /// IPv6 range never overlap); anything that does not parse as a CIDR is compared as text (equal
 /// means overlapping).
 fn cidrs_overlap(a: &str, b: &str) -> bool {
-    /// (family, address as u128, prefix length)
-    fn parse(c: &str) -> Option<(u8, u128, u32)> {
-        let (addr, len) = c.split_once('/')?;
-        let len: u32 = len.parse().ok()?;
-        match addr.parse::<std::net::IpAddr>().ok()? {
-            std::net::IpAddr::V4(v) => {
-                (len <= 32).then_some((4, u128::from(u32::from(v)) << 96, len))
-            }
-            std::net::IpAddr::V6(v) => (len <= 128).then_some((6, u128::from(v), len)),
-        }
-    }
-    match (parse(a), parse(b)) {
+    match (parse_cidr(a), parse_cidr(b)) {
         (Some((fa, x, lx)), Some((fb, y, ly))) => {
             let len = lx.min(ly);
             let mask = if len == 0 {

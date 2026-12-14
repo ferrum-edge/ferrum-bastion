@@ -30666,6 +30666,26 @@ fn a_compose_network_on_another_subnet_is_refused_before_up() {
             .any(|c| c.argv().iter().any(|a| a == "up")),
         "compose up must not run"
     );
+    // A Docker error other than "not found" stops the deploy too; "not found" lets it go on.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        1,
+        "Cannot connect to the Docker daemon",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6016"), "{doc:#}");
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        1,
+        "Error response from daemon: network demo_dev_bastion not found",
+    );
+    let (_, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert!(!doc.to_string().contains("BST-6016"), "{doc:#}");
     // The rendered subnet is accepted.
     let fake = FakeRunner::new();
     fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);

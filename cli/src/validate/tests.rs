@@ -1441,6 +1441,13 @@ fn compose_targets_need_distinct_networks() {
         json!("10.240.0.128/25");
     assert!(has(&warnings(p.clone()), "BST-3085"));
     assert!(!has(&errors(p), "BST-3084"));
+    // The same explicit project name in two environments derives the same subnet: a warning.
+    let p = json!({"spec": {"environments": [
+        {"name": "dev", "targets": [{"name": "local", "type": "compose", "compose": {"projectName": "shop"}}]},
+        {"name": "qa", "targets": [{"name": "local", "type": "compose", "compose": {"projectName": "shop",
+            "ports": {"proxyHttp": 18000, "proxyHttps": 18443, "admin": 19000}}}]}
+    ]}});
+    assert!(has(&warnings(p), "BST-3085"));
     // Two targets of one environment (distinct projects) on overlapping networks: an error.
     let mut p = json!({"spec": {"environments": [{"name": "dev", "targets": [
         {"name": "a", "type": "compose", "compose": {"projectName": "a", "networkSubnet": "10.231.0.0/16"}},
@@ -1484,4 +1491,8 @@ fn cidr_overlap() {
     assert!(cidrs_overlap("fd00::/48", "fd00:0:0:1::/64"));
     assert!(!cidrs_overlap("fd00::/48", "fd00:1::/64"));
     assert!(!cidrs_overlap("0.0.0.0/0", "::/0"));
+    assert!(cidrs_equal("FD00:0:0:0:0:0:0:0/64", "fd00::/64"));
+    assert!(cidrs_equal("10.231.0.0/24", "10.231.0.0/24"));
+    assert!(!cidrs_equal("10.231.0.0/24", "10.231.0.0/16"));
+    assert!(!cidrs_equal("10.231.0.0/24", "10.231.56.0/24"));
 }
