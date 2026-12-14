@@ -385,6 +385,14 @@ All notable changes to this project are documented here. The format follows
   name there (#13).
 - Cloud qualification bounds its checkout, toolchain and credential steps; the job timeout is
   `ttl_minutes + 145`, so setup cannot consume the teardown's 45 minutes.
+- Compose applies `products.nexus.smtp`. The stack accepted the block and the Nexus service started
+  without any mail settings. `nexus.env` now carries `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (default
+  587), `NEXUS_SMTP_SECURE` (default `false`) and `NEXUS_EMAIL_FROM`, plus `NEXUS_SMTP_USER` and
+  `NEXUS_SMTP_PASSWORD` when `smtp.username` is set, as on VM and Kubernetes targets. The password is
+  resolved only for a relay with a username, and the bundle's `compose.yaml` sets no mail keys, so a
+  relay kept in a hand-written `nexus.env` still applies. The rendered `README.md` lists the five
+  non-secret mail settings with their values, so `plan`, `diff` and the render digest show a change
+  of relay; the password is listed by name only.
 - The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
   `make lint`) left in `terraform/`; they are also git-ignored.
 - `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data

@@ -63,6 +63,13 @@ FERRUM_ADMIN_JWT_SECRET=$ADMIN_JWT
 NEXUS_BOOTSTRAP_TOKEN=$(openssl rand -hex 32)
 # FERRUM_NEXUS_DB_DRIVER=postgres only:
 NEXUS_DB_URL=postgres://nexus:$NEXUS_DB_PASSWORD@postgres:5432/nexus
+# Optional mail relay (unset: no relay; Nexus defaults port 587, secure false):
+# NEXUS_SMTP_HOST=mail.example.com
+# NEXUS_SMTP_PORT=587
+# NEXUS_SMTP_SECURE=false
+# NEXUS_SMTP_USER=mailer
+# NEXUS_SMTP_PASSWORD=...
+# NEXUS_EMAIL_FROM=portal@example.com
 EOF
 unset ADMIN_JWT PG_PASSWORD NEXUS_DB_PASSWORD
 
