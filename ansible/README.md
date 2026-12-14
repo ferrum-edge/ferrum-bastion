@@ -13,7 +13,7 @@ sudo (Ubuntu 22.04/24.04, Debian 12, RHEL 9 family). The Edge release binary nee
 | Path | Purpose |
 |---|---|
 | `ansible.cfg` | Inventory `inventory.yml`, roles from `roles/`, `become: true`, SSH pipelining |
-| `playbooks/site.yml` | Converge: host prep, container runtime (where needed), Edge control planes, then gateways/data planes, Foundry, Nexus |
+| `playbooks/site.yml` | Converge: host prep, container runtime (where needed), Edge control planes, then gateways/data planes (both rolling: `serial`, default 1, health gate per host, `max_fail_percentage: 0`), Foundry, Nexus |
 | `playbooks/verify.yml` | Read-only checks: units enabled and active, health endpoints, binary sha256, env file permissions, ownership record |
 | `playbooks/upgrade.yml` | Ownership check, then rolling upgrade: CP one at a time, then gateways/DPs (`serial`, default 1), health gate per host, `max_fail_percentage: 0` |
 | `playbooks/remove.yml` | Removes what Bastion installed; needs `-e bastion_remove_confirm=<environment>` |
@@ -126,7 +126,11 @@ A secret that is unset on a later run is removed from the secrets file (the file
   `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document fails the run
   and leaves the live file (and the running service) untouched.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
-  Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`).
+  Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
+  `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host
+  at a time: each host restarts and reports `/health` ready before the next starts, and the first
+  failed host stops the run, so the hosts behind a load balancer never all restart together.
+  `-e bastion_deploy_serial=25%` (or a number) widens the batches when running the playbook by hand.
 - **Upgrade.** Change versions/digests, then `ansible-playbook playbooks/upgrade.yml`. Edge in
   database/cp mode and Nexus run forward-only migrations: take the paired backup first and add
   `-e bastion_upgrade_backup_confirmed=true`. `-e bastion_upgrade_serial=25%` widens batches.

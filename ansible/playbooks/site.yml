@@ -127,8 +127,15 @@
         or (ferrum_edge_install_method | default('binary')) == 'container'
 
 # Control planes first: data planes need a reachable CP to become ready.
+# Edge plays roll: a changed setting, secret, unit or binary restarts Edge (role handlers), so the
+# hosts converge in batches of bastion_deploy_serial (default 1; e.g. -e bastion_deploy_serial=25%).
+# The role waits for /health ready on each host before the play moves on, and
+# max_fail_percentage 0 stops the run at the first failed host, so a target's gateways never all
+# restart at once (upgrade.yml rolls the same way).
 - name: Deploy Ferrum Edge control planes
   hosts: ferrum_cp
+  serial: "{{ bastion_deploy_serial | default(1) }}"
+  max_fail_percentage: 0
   pre_tasks:
     - name: Require cp mode on ferrum_cp hosts
       ansible.builtin.assert:
@@ -140,6 +147,8 @@
 
 - name: Deploy Ferrum Edge gateways and data planes
   hosts: ferrum_edge:ferrum_dp:!ferrum_cp
+  serial: "{{ bastion_deploy_serial | default(1) }}"
+  max_fail_percentage: 0
   pre_tasks:
     - name: Require dp mode on ferrum_dp hosts
       ansible.builtin.assert:
