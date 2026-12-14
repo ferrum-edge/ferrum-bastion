@@ -389,11 +389,15 @@ Before you use them:
      other keys in `ferrum-nexus-credentials` while Nexus always reads `NEXUS_SECRET_KEY` from the
      immutable pin.
 - **Argo CD SQLite PVC retention**: the `ferrum-nexus` chart annotates its SQLite
-  `PersistentVolumeClaim` with both `helm.sh/resource-policy: keep` and
-  `argocd.argoproj.io/sync-options: Prune=false` so automated Argo CD sync pruning cannot delete
-  the claim if Nexus switches from SQLite to PostgreSQL. If an existing Argo CD-managed cluster
-  created the SQLite PVC before this chart revision, sync the updated chart first (so the live PVC
-  receives `argocd.argoproj.io/sync-options: Prune=false`) before switching storage backends.
+  `PersistentVolumeClaim` with `helm.sh/resource-policy: keep`,
+  `argocd.argoproj.io/sync-options: Prune=false` and
+  `argocd.argoproj.io/compare-options: IgnoreExtraneous`. `Prune=false` stops automated Argo CD sync
+  pruning from deleting the claim if Nexus switches from SQLite to PostgreSQL; `IgnoreExtraneous`
+  keeps the retained claim (no longer in the rendered manifests) from holding the Application
+  `OutOfSync`, so `argocd app wait --sync --health` and other deployment gates complete after the
+  switch. Argo CD still lists the claim as skipped for pruning. If an existing Argo CD-managed
+  cluster created the SQLite PVC before this chart revision, sync the updated chart first (so the
+  live PVC receives both annotations) before switching storage backends.
 - Gateway resources (proxies, consumers, upstreams, plugin configs) belong to GitForgeOps or to
   you, never to Argo CD, Flux or Bastion (ADR-0005).
 - No Argo CD or Flux sync has been exercised by a test in this repository.

@@ -231,6 +231,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Kubernetes `ferrum-nexus` chart: the retained SQLite `PersistentVolumeClaim` also carries
+  `argocd.argoproj.io/compare-options: IgnoreExtraneous` (merged with any custom compare options),
+  so after switching Nexus from SQLite to PostgreSQL the kept claim no longer holds the Argo CD
+  Application `OutOfSync` and blocks `argocd app wait --sync --health`. `Prune=false` and
+  `helm.sh/resource-policy: keep` are unchanged. Sync this chart revision before switching storage.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
