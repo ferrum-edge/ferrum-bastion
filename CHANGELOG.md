@@ -231,14 +231,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- Compose: after a port collision during `up` (`port is already allocated`), Docker left Edge
-  created but attached to no network, and every `deploy --resume` kept that container (Compose saw no
-  configuration change), so Edge restarted without name resolution and Foundry never became ready.
-  Before `up`, `deploy` now removes the project's containers that carry this target's ownership
-  labels and are attached to no network, so Compose creates them again; it reports them as
-  `recreated <container>` and leaves volumes and every other container alone. CLI Compose e2e
-  scenario 7 blocks and releases the proxy port, resumes, and checks Edge, Foundry, the unchanged
-  PostgreSQL container and volume, and that a second deploy recreates nothing.
+- Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
+  Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
+  values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
+  admin.service.enabled=true`), so `deploy` failed after creating Certificates and ExternalSecrets.
+  With admin TLS the admin ClusterIP Service is now enabled for the monitor; without admin TLS the
+  ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
+  listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
+  rendered through Helm by `tests/e2e/kubernetes/static.sh`.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
@@ -267,6 +267,14 @@ All notable changes to this project are documented here. The format follows
   key) with `grpcTls.mode` cert-manager or existing: the new `grpcTls.caKubernetesSecret` names a
   CA-only Secret (BST-3077, BST-3078; render BST-4112). `existing` without `kubernetesSecret` on a
   Kubernetes control plane no longer renders plaintext gRPC.
+- Compose: after a port collision during `up` (`port is already allocated`), Docker left Edge
+  created but attached to no network, and every `deploy --resume` kept that container (Compose saw no
+  configuration change), so Edge restarted without name resolution and Foundry never became ready.
+  Before `up`, `deploy` now removes the project's containers that carry this target's ownership
+  labels and are attached to no network, so Compose creates them again; it reports them as
+  `recreated <container>` and leaves volumes and every other container alone. CLI Compose e2e
+  scenario 7 blocks and releases the proxy port, resumes, and checks Edge, Foundry, the unchanged
+  PostgreSQL container and volume, and that a second deploy recreates nothing.
 - Foundry OIDC on Kubernetes renders values the bridge chart accepts (`oauth2Proxy.role`,
   `namespaces`); new `foundry.oidc.role`, `roleClaim` and `namespacesClaim`. Validation checks the
   callback URL and `emailDomains` (BST-3086) and the oauth2-proxy cookie secret length (BST-3087,
@@ -377,6 +385,12 @@ All notable changes to this project are documented here. The format follows
   persists a terminal `succeeded` status on disk before apply.
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
+- `ferrum_edge` container method, file mode: a changed resources document restarts the service
+  instead of sending SIGHUP. The unit bind-mounts the single file and the validated swap renames a
+  new file over it, so the running container kept the previous document and `apply`/`verify`
+  reported success while the old routes were still served. Every run also restarts a running
+  container whose mounted document is not the live file (another inode), which repairs hosts an
+  earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
 
 ### Security
 
