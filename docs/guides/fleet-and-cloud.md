@@ -152,8 +152,16 @@ What happens per target:
 
 Limits worth knowing before you plan a fleet:
 
-- The CLI does not render frontend TLS for VM hosts (BST-3017, warning) or admin/gRPC TLS material
-  (BST-4109); provision them with the Ansible role variables (`ansible/README.md`).
+- The CLI does not render frontend TLS for VM hosts (BST-3017, warning) or admin TLS material
+  (BST-4109, warning).
+- cp-dp on VM control planes runs CP/DP gRPC in plaintext only: `grpcTls.mode: disabled` in a
+  non-protected environment, where Bastion sets `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true` on the VM hosts
+  (Edge refuses plaintext config sync on a non-loopback address without it). Bastion installs no gRPC
+  certificate on VM hosts, so `validate` refuses any other `grpcTls` mode with a VM control plane
+  (BST-3088), and protected environments, which refuse plaintext (BST-3033), cannot run a VM control
+  plane yet. Data planes a blueprint installs get no Bastion-rendered settings: put
+  `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true` in the blueprint's `edge_env` with the CP URLs. `destroy`
+  still accepts a stack BST-3088 refuses, so an earlier deployment of it can be removed.
 - VM targets have no Bastion-managed database (BST-3069). Database mode needs a referenced
   database with a `url` secret reference.
 - Only the binary install method in file mode on Ubuntu 24.04 is converge-tested; the container

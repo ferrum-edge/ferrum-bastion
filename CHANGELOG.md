@@ -456,6 +456,14 @@ All notable changes to this project are documented here. The format follows
   `products.edge.configFile` under the same lock, BST-5012), refusing on a recovered deployment
   lock keeps that lock record intact for retries, and the infrastructure planning phase never
   persists a terminal `succeeded` status on disk before apply.
+- VM cp-dp control planes started on no path: Edge refuses plaintext CP/DP gRPC on a non-loopback
+  address without `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT`, and Bastion delivers no gRPC certificate to VM
+  hosts. With `grpcTls.mode: disabled` (non-protected environments) the VM render now sets
+  `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true`, as the Kubernetes path sets `grpc.allowPlaintext`; `validate`
+  refuses gRPC TLS for a VM target that runs a control plane (BST-3088; BST-3074 is suppressed while
+  BST-3088 applies) instead of a render warning that pointed at Ansible role variables that do not
+  exist (`destroy` still accepts such a stack, so an earlier deployment can be removed). BST-4109 now
+  covers admin TLS only (#34).
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
 - `ferrum_edge` container method, file mode: a changed resources document restarts the service

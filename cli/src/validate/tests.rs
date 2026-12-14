@@ -606,7 +606,6 @@ fn cpdp(protected: bool, grpc: &str) -> Value {
 
 #[test]
 fn cp_dp_rules() {
-    ok(cpdp(true, "generated"));
     assert!(has(&errors(cpdp(true, "disabled")), "BST-3033"));
     ok(cpdp(false, "disabled"));
     // roles coverage
@@ -636,6 +635,41 @@ fn cp_dp_rules() {
         {"name": "fleet", "type": "vm", "vm": {"hosts": [{"name": "h1", "address": "10.0.0.1"}]}}
     ]);
     assert!(has(&errors(p), "BST-3065"));
+}
+
+/// Bastion installs no CP/DP gRPC TLS material on VM hosts, so a VM control plane with gRPC TLS
+/// would never start (Edge refuses a non-loopback CP gRPC listener without TLS or the plaintext
+/// opt-in). Issue #34.
+#[test]
+fn cp_dp_grpc_tls_is_refused_on_vm_control_planes() {
+    for mode in ["generated", "existing", "cert-manager"] {
+        for protected in [true, false] {
+            let e = errors(cpdp(protected, mode));
+            assert!(has(&e, "BST-3088"), "{mode} protected={protected}: {e:?}");
+        }
+    }
+    // Hybrid stack (VM CP + Kubernetes DP) with generated/cert-manager gRPC TLS emits BST-3088
+    // without BST-3074 (whose hint to use grpcTls.mode: existing would contradict BST-3088).
+    for mode in ["generated", "cert-manager"] {
+        let mut hybrid = cpdp(false, mode);
+        hybrid["spec"]["profile"] = json!("distributed");
+        hybrid["spec"]["environments"][0]["targets"] = json!([
+            {"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}},
+            {"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}}
+        ]);
+        let e = errors(hybrid);
+        assert!(has(&e, "BST-3088"), "hybrid {mode}: {e:?}");
+        assert!(!has(&e, "BST-3074"), "hybrid {mode}: {e:?}");
+    }
+    // A Kubernetes control plane gets its certificate from the chart: no BST-3088.
+    let mut p = cpdp(true, "generated");
+    p["spec"]["profile"] = json!("distributed");
+    p["spec"]["environments"][0]["targets"] = json!([
+        {"name": "fleet", "type": "kubernetes", "kubernetes": {"context": "a", "namespace": "ferrum"}}
+    ]);
+    assert!(!has(&errors(p), "BST-3088"));
+    // Plaintext stays available where policy allows it.
+    assert!(!has(&errors(cpdp(false, "disabled")), "BST-3088"));
 }
 
 #[test]
@@ -855,7 +889,7 @@ fn kubernetes_data_planes_get_a_ca_only_grpc_secret() {
 
 #[test]
 fn rollout_waves() {
-    let mut p = cpdp(false, "generated");
+    let mut p = cpdp(false, "disabled");
     p["spec"]["environments"][0]["rollout"] = json!({"waves": [["dp"], ["cp"]]});
     assert!(has(&errors(p.clone()), "BST-3083"));
     p["spec"]["environments"][0]["rollout"] = json!({"waves": [["cp"], ["dp", "ghost"]]});

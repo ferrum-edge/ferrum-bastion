@@ -252,7 +252,7 @@ The CLI cannot copy the CA for the other modes, so `ferrum-dp` mounts a Secret t
 | `generated` | `ferrum-cp-grpc-tls` | `ferrum-cp-grpc-ca` |
 | `cert-manager` | `ferrum-cp-grpc-tls` (the Certificate's Secret, which holds `tls.key`) | `caKubernetesSecret` (required) |
 | `existing`, a Kubernetes target runs the control plane | `kubernetesSecret` | `caKubernetesSecret` (required) |
-| `existing`, data planes of VM control planes only | none | `kubernetesSecret` (holds the CP CA, BST-3074), or `caKubernetesSecret` |
+| `existing`, data planes of VM control planes only | none | `kubernetesSecret` (holds the CP CA, BST-3074), or `caKubernetesSecret`. Currently unreachable: `validate` refuses gRPC TLS on VM control planes (BST-3088) |
 
 `validate` refuses a missing trust or server Secret (BST-3077) and a `caKubernetesSecret` that names
 the server Secret, is set in `generated` mode or on another TLS source (BST-3078); `render` refuses
@@ -271,6 +271,13 @@ generated value would override it). `products.edge.dataPlane.configMaxStaleSecon
 `configStaleAction`, when set, go to `group_vars/ferrum_dp/` as `ferrum_edge_dp_config_max_stale_seconds`
 and `ferrum_edge_dp_config_stale_action`; the `ferrum_edge` role turns them into
 `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION` on dp hosts only.
+
+CP/DP gRPC on VM hosts is plaintext only. With `grpcTls.mode: disabled` (refused in protected
+environments, BST-3033) `ferrum_edge_env` carries `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true`, which Edge
+requires on both the control plane and the data planes for plaintext CP/DP gRPC on a non-loopback
+address (the Kubernetes path sets the chart's `grpc.allowPlaintext` instead). The CLI and the
+`ferrum_edge` role install no gRPC server certificate or CA on VM hosts, so `validate` refuses any other
+`grpcTls` mode for a VM target that runs a control plane (BST-3088).
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:
