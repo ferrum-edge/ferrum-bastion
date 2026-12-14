@@ -68,16 +68,22 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 Every playbook log is checked for the exported secret values (the run fails if one appears).
 
 The static part also runs two `ferrum_nexus` checks on the controller. `nexus-selinux-mounts.yml`
-renders the Nexus unit for five SELinux fact shapes: enforcing and permissive hosts mount the data
-directory with a private label (`Z`) and refuse, at every start (`ExecStartPre`), to relabel while a
-filesystem is mounted inside it; disabled, library-less and fact-less hosts render the same unit as
-before, without SELinux lines, and `ferrum_host` still reads the data directory from the labeled
-unit. `run.sh` executes the rendered start-time check against fixture mount tables.
-`nexus-selinux-paths.yml` runs the role's check before that relabeling against fixture paths and a
-fixture mount table: a symlinked data directory, one whose name needs escaping, a mount nested in
-it, and an overlap with the Edge state directory (either way, through a symlinked parent or a
-symlinked Edge directory) are refused; a fresh host, an existing directory, a volume mounted at
-the data directory and a prefix-sibling Edge directory pass.
+renders the Nexus unit for five SELinux fact shapes. Enforcing and permissive hosts mount the data
+directory with a private label (`Z`) and refuse, at every start (`ExecStartPre`), unless the data
+directory still resolves to the path the role checked and while a filesystem is mounted inside it;
+apart from those lines and the label, the unit is the unlabeled one. Disabled, library-less and
+fact-less hosts render the same unit as before, without SELinux lines, and `ferrum_host`'s
+provenance task still reads the data directory from the labeled unit. `run.sh` executes both
+rendered start-time checks against fixture paths and mount tables (unchanged, symlinked and
+redirected parent; plain, volume, sibling, nested and escaped mounts). `nexus-selinux-paths.yml`
+runs the role's check before that relabeling (also run by the `site.yml` and `upgrade.yml`
+preflights) against fixture paths, a fixture mount table, a fixture ownership record and a fixture
+Edge unit: a symlinked data directory, one whose name needs escaping, a mount nested in it, and an
+overlap with an Edge state directory (either way, through a symlinked parent or a symlinked Edge
+directory, recorded in `bastion.json` or used by an installed Edge unit) are refused; a fresh host,
+an existing directory, a volume mounted at the data directory, a prefix-sibling Edge directory and
+a recorded Edge directory beside it pass. Bind-mount aliases (compared by device and inode) need
+root to set up and were checked on a VM, not here.
 
 ## What is proven, and what is not
 
