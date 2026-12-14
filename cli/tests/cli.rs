@@ -456,3 +456,99 @@ fn plan_orders_steps_by_contract_and_waves() {
             .all(|s| s["destructive"] == false)
     );
 }
+
+/// A `local`-profile stack with Nexus enabled on one target (`target` is the YAML of its body).
+fn local_nexus_stack(f: &Fixture, nexus_extra: &str, target: &str) {
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let suite = stack
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("suite: "))
+        .unwrap()
+        .trim_matches('"')
+        .to_string();
+    std::fs::write(
+        f.stack(),
+        format!(
+            "apiVersion: {API}\nkind: FerrumStack\nmetadata: {{name: demo, organization: example}}\nspec:\n  suite: \"{suite}\"\n  profile: local\n  products:\n    edge: {{enabled: true}}\n    nexus:\n      enabled: true\n      image: {{reference: \"registry.example/ferrum-nexus@sha256:0000000000000000000000000000000000000000000000000000000000000000\"}}\n{nexus_extra}  environments:\n    - name: dev\n      targets:\n        - name: local\n{target}"
+        ),
+    )
+    .unwrap();
+}
+
+/// Render `dev` of `f` and return the text of `rel` in the `local` target's directory.
+fn render_local(f: &Fixture, rel: &str) -> String {
+    let (code, doc) = json(f, &["render", "--env", "dev", "--update-lock"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let dir = doc["targets"][0]["dir"].as_str().unwrap();
+    std::fs::read_to_string(std::path::Path::new(dir).join(rel)).unwrap()
+}
+
+#[test]
+fn local_compose_nexus_public_url_follows_the_published_port() {
+    // Issue #48: the `local` profile pinned publicUrl to 127.0.0.1:8787, so moving Nexus to
+    // another host port left NEXUS_PUBLIC_URL (e-mail links) pointing at a closed port.
+    let compose = |ports: &str| {
+        format!("          type: compose\n          compose:\n            ports: {ports}\n")
+    };
+    let f = Fixture::new("local-compose");
+    local_nexus_stack(&f, "", &compose("{nexus: 18787}"));
+    let env = render_local(&f, "bastion.env");
+    assert!(env.contains("\nFERRUM_NEXUS_PORT=18787\n"), "{env}");
+    assert!(
+        env.contains("\nFERRUM_NEXUS_PUBLIC_URL=http://127.0.0.1:18787\n"),
+        "{env}"
+    );
+
+    let f = Fixture::new("local-compose");
+    local_nexus_stack(&f, "", &compose("{}"));
+    let env = render_local(&f, "bastion.env");
+    assert!(
+        env.contains("\nFERRUM_NEXUS_PUBLIC_URL=http://127.0.0.1:8787\n"),
+        "{env}"
+    );
+
+    // An explicit publicUrl (or hostname) still wins over the port-derived origin.
+    let f = Fixture::new("local-compose");
+    local_nexus_stack(
+        &f,
+        "      publicUrl: https://portal.example.com\n",
+        &compose("{nexus: 18787}"),
+    );
+    let env = render_local(&f, "bastion.env");
+    assert!(
+        env.contains("\nFERRUM_NEXUS_PUBLIC_URL=https://portal.example.com\n"),
+        "{env}"
+    );
+    let f = Fixture::new("local-compose");
+    local_nexus_stack(
+        &f,
+        "      hostname: portal.example.com\n",
+        &compose("{nexus: 18787}"),
+    );
+    let env = render_local(&f, "bastion.env");
+    assert!(
+        env.contains("\nFERRUM_NEXUS_PUBLIC_URL=https://portal.example.com\n"),
+        "{env}"
+    );
+}
+
+#[test]
+fn local_kubernetes_nexus_keeps_the_loopback_public_url() {
+    // Without the profile's publicUrl, the local profile on Kubernetes still renders the loopback
+    // origin it had (the chart refuses an empty publicUrl); an explicit value wins.
+    let k8s = "          type: kubernetes\n          kubernetes: {context: kind-test, namespace: ferrum}\n";
+    let f = Fixture::new("local-compose");
+    local_nexus_stack(&f, "", k8s);
+    let values = render_local(&f, "values/ferrum-nexus.yaml");
+    assert!(
+        values.contains("\npublicUrl: http://127.0.0.1:8787\n"),
+        "{values}"
+    );
+    let f = Fixture::new("local-compose");
+    local_nexus_stack(&f, "      publicUrl: https://portal.example.com\n", k8s);
+    let values = render_local(&f, "values/ferrum-nexus.yaml");
+    assert!(
+        values.contains("\npublicUrl: https://portal.example.com\n"),
+        "{values}"
+    );
+}

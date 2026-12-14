@@ -809,6 +809,20 @@ fn foundry_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
     Ok(v)
 }
 
+/// `NEXUS_PUBLIC_URL` on Kubernetes: the stack's `publicUrl` (or `https://<hostname>`). The `local`
+/// profile falls back to the loopback origin of Nexus's default port (`kubectl port-forward` to
+/// 8787), which its defaults used to set; Compose derives its fallback from `compose.ports.nexus`.
+/// Other profiles have no fallback: the chart refuses an empty `publicUrl`.
+fn nexus_public_url(eff: &Effective) -> String {
+    eff.products.nexus.public_url().unwrap_or_else(|| {
+        if eff.profile == "local" {
+            "http://127.0.0.1:8787".into()
+        } else {
+            String::new()
+        }
+    })
+}
+
 fn nexus_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
     let eff = ctx.eff;
     let n = &eff.products.nexus;
@@ -841,7 +855,7 @@ fn nexus_values(ctx: &Context, t: &Target, lay: &Layout) -> Result<Value> {
             "namespace": eff.products.edge.namespace(),
             "jwtAudience": eff.products.edge.jwt_audience(),
         },
-        "publicUrl": n.public_url().unwrap_or_default(),
+        "publicUrl": nexus_public_url(eff),
         "database": {"driver": engine.as_str()},
         "persistence": {
             "enabled": engine == DbEngine::Sqlite,

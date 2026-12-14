@@ -251,6 +251,11 @@ All notable changes to this project are documented here. The format follows
   `docker compose` plugin or `docker-compose` binary and reports a `compose` row against the new
   `compose` minimum (2.24) in `catalog/dependencies.yaml`, failing (exit 6) when a stack with a
   Compose target finds an older Compose. It only printed which Compose program it found.
+- On Compose, the `local` profile's Nexus public origin (`FERRUM_NEXUS_PUBLIC_URL`) follows
+  `compose.ports.nexus`: the profile pinned `products.nexus.publicUrl` to
+  `http://127.0.0.1:8787`, which won over the port-derived default, so Nexus on another host port
+  built e-mail links to a port nothing listened on (and `products.nexus.hostname` was ignored).
+  The `local` profile on Kubernetes keeps `http://127.0.0.1:8787` when the stack sets neither.
 - Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
   every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
   path was never requested, and it left out refused placeholders, so their required 503 was never
