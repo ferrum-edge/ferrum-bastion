@@ -185,3 +185,17 @@ See `tests/integration/ansible/README.md` for what the integration test proves. 
 binary method in file mode on Ubuntu 24.04 is converge-tested; the container method, Foundry,
 Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are lint- and
 syntax-checked only.
+
+On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), the Edge
+container method mounts the validation candidate, `ferrum_edge_resources_path` and
+`ferrum_edge_state_dir` with a private container label (`Z`); Podman or Docker relabels those
+paths to `container_file_t` on every container start, so point both variables at paths used only
+by Edge. Minimal SELinux-enforcing RHEL hosts need `python3-libselinux` installed so Ansible
+detects SELinux (`ansible_facts.selinux.status == "enabled"`). The role refuses, before installing
+the unit, a state directory that is a symlink, is named with characters other than letters, digits
+and `._/-`, has another filesystem mounted inside it, or overlaps `ferrum_nexus_data_dir`, and a
+resources path that names a directory; the unit also refuses to start (`ExecStartPre` checks) while
+a filesystem is mounted inside the resolved state directory or the resources document is not a
+regular file. The controller checks are `tests/integration/ansible/selinux-mounts.yml`
+and `selinux-paths.yml`; a file-mode deploy with Podman on AlmaLinux 9 (enforcing) was run by hand,
+not in CI.
