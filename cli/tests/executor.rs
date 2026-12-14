@@ -16840,6 +16840,15 @@ fn compose_renders_the_nexus_mail_relay() {
     assert!(!nexus_env.contains("NEXUS_SMTP_USER"));
     assert!(!nexus_env.contains("NEXUS_SMTP_PASSWORD"));
 
+    // An empty username is no username.
+    let (_, nexus_env, _) = deploy(
+        "      smtp:\n        host: mail.example.com\n        username: \"\"\n        from: portal@example.com\n",
+        pw_unset_secret,
+    );
+    assert!(nexus_env.contains("NEXUS_SMTP_HOST=mail.example.com"));
+    assert!(!nexus_env.contains("NEXUS_SMTP_USER"));
+    assert!(!nexus_env.contains("NEXUS_SMTP_PASSWORD"));
+
     // Without SMTP nothing is written, and a leftover password declaration is ignored.
     let (bastion_env, nexus_env, _) = deploy("", pw_unset_secret);
     assert!(

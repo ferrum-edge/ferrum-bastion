@@ -97,7 +97,7 @@ pub fn nexus_smtp_setting(eff: &Effective, key: &str) -> Option<String> {
         "NEXUS_SMTP_HOST" => Some(sm.host.clone()),
         "NEXUS_SMTP_PORT" => Some(sm.port.unwrap_or(587).to_string()),
         "NEXUS_SMTP_SECURE" => Some(sm.secure.unwrap_or(false).to_string()),
-        "NEXUS_SMTP_USER" => sm.username.clone(),
+        "NEXUS_SMTP_USER" => sm.username.clone().filter(|u| !u.is_empty()),
         "NEXUS_EMAIL_FROM" => Some(sm.from.clone()),
         _ => None,
     }
@@ -167,7 +167,8 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         // operator keeps in nexus.env. VM and Kubernetes defaults apply (nexus_smtp_setting).
         if let Some(sm) = &eff.products.nexus.smtp {
             k.extend(["NEXUS_SMTP_HOST", "NEXUS_SMTP_PORT", "NEXUS_SMTP_SECURE"]);
-            if sm.username.is_some() {
+            // An empty username is no username: Nexus treats a blank NEXUS_SMTP_USER as unset.
+            if sm.username.as_deref().is_some_and(|u| !u.is_empty()) {
                 k.push("NEXUS_SMTP_USER");
                 if used.contains(crate::secretplan::NEXUS_SMTP_PASSWORD) {
                     k.push("NEXUS_SMTP_PASSWORD");
