@@ -1,0 +1,7 @@
+# The chart's oauth2-proxy refreshes the session with the identity provider once it is older than
+# oauth2Proxy.cookieRefresh, and a user disabled at the provider loses access at the next refresh.
+# A short refresh period keeps the case fast; the default (1m) is checked by static.sh.
+HELM_ARGS=(--set oauth2Proxy.role=viewer --set oauth2Proxy.namespaces=ferrum --set oauth2Proxy.cookieRefresh=5s)
+EXPECT_ROLE=viewer
+EXPECT_NAMESPACES=ferrum
+REFRESH_WAIT=8

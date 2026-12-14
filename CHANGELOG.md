@@ -607,6 +607,18 @@ All notable changes to this project are documented here. The format follows
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
+- Foundry's oauth2-proxy (Compose production overlay and the `ferrum-foundry` chart) now refreshes
+  sessions with the identity provider after a minute (`--cookie-refresh=1m`) and lets cookies lapse
+  8 hours after the last refresh (`--cookie-expire=8h`); before, a session was never re-checked and
+  stayed valid for 168 hours, so a user disabled at the provider or removed from an allowed group
+  kept their Foundry role. The chart exposes `oauth2Proxy.cookieRefresh` / `cookieExpire` (refresh
+  must be shorter); the overlay's nginx passes the re-issued cookie, split or not, to the browser
+  and keeps the 32 kB header buffers for oauth2-proxy responses and browser requests. Without a
+  refresh token from the provider (some need `offline_access`), a session ends when the earlier of
+  its access token and ID token expires, at most 8 hours after sign-in; group changes need a
+  provider that returns a new ID token on refresh (chart and Compose READMEs). Compose: recreate
+  the `proxy` container after updating the bundle (nginx reads `config/nginx/` only at start); with
+  the old nginx configuration the refreshed cookie never reaches the browser.
 - Compose deploy and destroy refuse a project holding containers, networks or volumes without this
   stack environment's ownership labels (BST-5307).
 - Each target's last successful deployment is recorded in

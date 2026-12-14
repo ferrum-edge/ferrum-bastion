@@ -13,6 +13,10 @@
     - --email-domain={{ . }}
     {{- end }}
     - --cookie-secure=true
+    # Re-check the session with the identity provider once it is older than cookieRefresh, and
+    # let the cookie lapse cookieExpire after the last refresh (values.yaml).
+    - --cookie-refresh={{ include "ferrum-foundry.cookieRefresh" $root }}
+    - --cookie-expire={{ include "ferrum-foundry.cookieExpire" $root }}
     - --skip-provider-button=true
     - --silence-ping-logging=true
   env:

@@ -83,6 +83,15 @@ oauth2Proxy:
   # stripped and none is sent (admins are global, other roles are refused).
   namespacesClaim: ""
   namespaces: ""
+  # Session lifetime, <positive integer><s|m|h>. Once a session is older than cookieRefresh,
+  # oauth2-proxy refreshes it with the identity provider (refresh-token grant) and ends it when the
+  # provider refuses, for example for a user disabled at the provider or removed from
+  # allowedGroups, so revocation reaches Foundry within about cookieRefresh. Without a refresh
+  # token (some providers need an offline_access scope) the stored ID token is re-verified instead
+  # and the session ends when it expires. The cookie lapses cookieExpire after the last refresh.
+  # cookieRefresh must be shorter than cookieExpire.
+  cookieRefresh: 1m
+  cookieExpire: 8h
   resources:
     requests:
       cpu: 20m

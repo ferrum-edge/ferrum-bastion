@@ -193,6 +193,30 @@ else
   bad "ferrum-foundry: fixed role/namespaces are not injected as plain fromEnv values"
 fi
 
+# 3e. The bundled oauth2-proxy refreshes sessions with the identity provider and bounds their
+# lifetime, in both topologies: without --cookie-refresh a user disabled at the provider keeps the
+# Foundry role of an existing session for the cookie's whole lifetime (168h by default).
+for topo in sidecar deployment; do
+  if helm template t "$K8S/helm/charts/ferrum-foundry" -f "$K8S/helm/charts/ferrum-foundry/ci/oauth2-$topo-values.yaml" \
+      --namespace ferrum --kube-version "$KUBE_VERSION" >"$OUT/rendered-foundry-session-$topo.yaml" 2>/dev/null \
+      && grep -qx -- ' *- --cookie-refresh=1m' "$OUT/rendered-foundry-session-$topo.yaml" \
+      && grep -qx -- ' *- --cookie-expire=8h' "$OUT/rendered-foundry-session-$topo.yaml"; then
+    ok "ferrum-foundry ($topo): oauth2-proxy refreshes sessions after 1m and expires cookies after 8h"
+  else
+    bad "ferrum-foundry ($topo): oauth2-proxy sessions are not refreshed (--cookie-refresh) or not bounded (--cookie-expire)"
+  fi
+done
+# `helm upgrade --reuse-values` keeps the previous chart's defaults, which lack the two keys.
+if helm template t "$K8S/helm/charts/ferrum-foundry" -f "$K8S/helm/charts/ferrum-foundry/ci/oauth2-sidecar-values.yaml" \
+    --set oauth2Proxy.cookieRefresh=null --set oauth2Proxy.cookieExpire=null \
+    --namespace ferrum --kube-version "$KUBE_VERSION" >"$OUT/rendered-foundry-session-reuse.yaml" 2>/dev/null \
+    && grep -qx -- ' *- --cookie-refresh=1m' "$OUT/rendered-foundry-session-reuse.yaml" \
+    && grep -qx -- ' *- --cookie-expire=8h' "$OUT/rendered-foundry-session-reuse.yaml"; then
+  ok "ferrum-foundry: values without the session keys (helm upgrade --reuse-values) still refresh and bound sessions"
+else
+  bad "ferrum-foundry: values without the session keys (helm upgrade --reuse-values) do not render the session defaults"
+fi
+
 # 4. Negative renders: each must FAIL with the expected message --------------------------------------
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"
 NEXUS="$K8S/helm/charts/ferrum-nexus"
@@ -218,6 +242,9 @@ expect_refused "foundry ingress without identity proxy" "without an identity-awa
 expect_refused "foundry grace period <= shutdown timeout" "must exceed FERRUM_SHUTDOWN_TIMEOUT" "$FOUNDRY" -f "$FOUNDRY_CI" --set terminationGracePeriodSeconds=5
 expect_refused "foundry reserved extraEnv" "extraEnv must not set FERRUM_JWT_SECRET" "$FOUNDRY" -f "$FOUNDRY_CI" --set 'extraEnv[0].name=FERRUM_JWT_SECRET' --set 'extraEnv[0].value=x'
 expect_refused "foundry unknown values key (strict schema)" "additional properties" "$FOUNDRY" -f "$FOUNDRY_CI" --set notAKey=true
+FOUNDRY_OAUTH2_CI="$FOUNDRY/ci/oauth2-sidecar-values.yaml"
+expect_refused "foundry oauth2-proxy session refresh disabled" "does not match pattern" "$FOUNDRY" -f "$FOUNDRY_OAUTH2_CI" --set oauth2Proxy.cookieRefresh=0s
+expect_refused "foundry oauth2-proxy session refresh not shorter than the cookie lifetime" "must be shorter than oauth2Proxy.cookieExpire" "$FOUNDRY" -f "$FOUNDRY_OAUTH2_CI" --set oauth2Proxy.cookieRefresh=8h
 # Foundry custom identity claims must be loaded into the oauth2-proxy session (#13): every custom
 # userClaim/roleClaim/namespacesClaim is listed in the provider's additionalClaims.
 if helm template t "$FOUNDRY" -f "$FOUNDRY/ci/oauth2-sidecar-values.yaml" --namespace ferrum \
