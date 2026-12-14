@@ -66,7 +66,7 @@
           # Every start refuses unless the data directory still resolves to the checked path, and
           # while a filesystem is mounted inside it.
           - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus "
-               ~ ('0123456789abcdef0123456789abcdef' | hash('sha256')) ~ "\n"))
+               ~ ('0123456789abcdef0123456789abcdef' | hash('sha256')) ~ " \\.bastion-id\n"))
             == item.value.label
           - (item.value.unit is search("\nExecStartPre=/usr/bin/awk .* /var/lib/ferrum-nexus /proc/self/mountinfo\n"))
             == item.value.label
@@ -77,7 +77,8 @@
           # Without the SELinux lines and the label, the labeled unit is the unlabeled one.
           - >-
             (item.value.unit
-             | regex_replace('(?m)^(# SELinux: |# resolves to |# by SHA-256\), |ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
+             | regex_replace('(?m)^(# SELinux: |# resolves to |# file, whitespace-trimmed|# checks the same first'
+                             ~ '|ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
              | replace(':/app/data:Z ', ':/app/data ')) == rendered['disabled'].unit
         fail_msg: "nexus-selinux-mounts {{ item.key }}: {{ item.value.unit | regex_findall('(?:--volume|ExecStartPre=)\\S+') }}"
         quiet: true
@@ -127,6 +128,18 @@
         fail_msg: "nexus-selinux-mounts: the unit without SELinux differs between fact shapes or mentions SELinux"
         quiet: true
 
+    # The start check reads the identity file ferrum_host writes, under its configured name.
+    - name: Check the start-time identity check follows ferrum_host_dir_id_file
+      ansible.builtin.assert:
+        that:
+          - unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus [0-9a-f]{64} \\.custom-id\n")
+        fail_msg: "nexus-selinux-mounts custom-id-file: {{ unit | regex_findall('ExecStartPre=/bin/sh .*') }}"
+        quiet: true
+      vars:
+        ansible_facts: {selinux: {status: enabled, mode: enforcing}}
+        ferrum_host_dir_id_file: .custom-id
+        unit: "{{ lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-nexus.service.j2') }}"
+
     # The unit names the data directory the way the mount table does: no repeated or trailing slash.
     - name: Configure an unnormalized data directory
       ansible.builtin.set_fact:
@@ -152,4 +165,4 @@
 
     - name: Report the outcome
       ansible.builtin.debug:
-        msg: "nexus-selinux-mounts: ok ({{ rendered | length + 3 }} scenarios)"
+        msg: "nexus-selinux-mounts: ok ({{ rendered | length + 4 }} scenarios)"

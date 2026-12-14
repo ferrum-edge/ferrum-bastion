@@ -17,9 +17,10 @@ EnvironmentFile={{ ferrum_nexus_config_dir }}/ferrum-nexus.env
 EnvironmentFile=-{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env
 {% if ferrum_nexus_mount_relabel %}
 # SELinux: `Z` relabels the data directory recursively on every start. Refuse unless it still
-# resolves to the directory the role checked and holds the identity recorded for it (.bastion-id,
-# by SHA-256), and while another filesystem is mounted inside it (the role checks the same first).
-ExecStartPre=/bin/sh -c 'r=$$(/usr/bin/readlink -f -- "$$1"); [ "$$r" = "$$2" ] || { echo "ferrum-nexus: refusing to relabel $$1: it resolves to $$r, not $$2" >&2; exit 1; }; f="$$2/.bastion-id"; [ -f "$$f" ] && [ ! -L "$$f" ] && [ "$$(/usr/bin/head -c 32 "$$f" | /usr/bin/sha256sum)" = "$$3  -" ] || { echo "ferrum-nexus: refusing to relabel $$2: its .bastion-id is not the one recorded for Nexus" >&2; exit 1; }' ferrum-nexus {{ ferrum_nexus_data_dir }} {{ ferrum_nexus_data_dir_resolved }} {{ ferrum_nexus_data_dir_id | default('') | hash('sha256') }}
+# resolves to the directory the role checked and holds the identity recorded for it (its identity
+# file, whitespace-trimmed, by SHA-256), and while another filesystem is mounted inside it (the role
+# checks the same first).
+ExecStartPre=/bin/sh -c 'r=$$(/usr/bin/readlink -f -- "$$1"); [ "$$r" = "$$2" ] || { echo "ferrum-nexus: refusing to relabel $$1: it resolves to $$r, not $$2" >&2; exit 1; }; f="$$2/$$4"; [ -f "$$f" ] && [ ! -L "$$f" ] && t=$$(/usr/bin/tr -d "[:space:]" < "$$f") && [ "$$(printf %%s "$$t" | /usr/bin/sha256sum)" = "$$3  -" ] || { echo "ferrum-nexus: refusing to relabel $$2: its $$4 is not the one recorded for Nexus" >&2; exit 1; }' ferrum-nexus {{ ferrum_nexus_data_dir }} {{ ferrum_nexus_data_dir_resolved }} {{ ferrum_nexus_data_dir_id | default('') | hash('sha256') }} {{ ferrum_nexus_dir_id_file }}
 ExecStartPre=/usr/bin/awk 'BEGIN { d = ARGV[1] "/"; ARGV[1] = "" } index($$5, d) == 1 { print "ferrum-nexus: refusing to relabel " d ", " $$5 " is mounted inside it" > "/dev/stderr"; bad = 1 } END { exit bad }' {{ ferrum_nexus_data_dir_resolved }} /proc/self/mountinfo
 {% endif %}
 ExecStartPre=-{{ bin }} rm -f {{ ferrum_nexus_container_name }}

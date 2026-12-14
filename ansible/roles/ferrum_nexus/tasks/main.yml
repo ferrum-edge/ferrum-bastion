@@ -139,10 +139,15 @@
 
 - name: Require the data directory identity on SELinux hosts
   ansible.builtin.assert:
-    that: ansible_check_mode or (ferrum_nexus_data_dir_id | default('')) is match('^[0-9a-f]{32}\Z')
+    that:
+      - ansible_check_mode or (ferrum_nexus_data_dir_id | default('')) is match('^[0-9a-f]{32}\Z')
+      # Written into the unit's start check: a plain file name only.
+      - ferrum_nexus_dir_id_file is match('^[A-Za-z0-9._-]+\Z')
+      - ferrum_nexus_dir_id_file not in ['.', '..']
     fail_msg: >-
-      {{ ferrum_nexus_host_record_path }} records no identity for the Nexus data directory; the unit
-      checks it before relabeling.
+      {{ ferrum_nexus_host_record_path }} must record an identity for the Nexus data directory, and
+      ferrum_host_dir_id_file ({{ ferrum_nexus_dir_id_file }}) must be a plain file name; the unit checks
+      that file before relabeling.
     quiet: true
   when: ferrum_nexus_mount_relabel | length > 0
 

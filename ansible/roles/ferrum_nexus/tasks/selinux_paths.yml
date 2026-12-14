@@ -25,24 +25,48 @@
       - |
         import json, os, re, sys
         data_cfg, edge_cfg, record_path, edge_unit_path, mountinfo_path = sys.argv[1:6]
+        # (mount id, parent id, device, root inside the filesystem, mount point), in table order.
         with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
             mounts = []
             for line in f:
                 fields = line.split(" ")
                 if len(fields) > 4:
                     unesc = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in fields[3:5]]
-                    mounts.append((fields[2], unesc[0], unesc[1]))
+                    mounts.append((fields[0], fields[1], fields[2], unesc[0], unesc[1]))
+        mount_ids = {m[0] for m in mounts}
+
+        def top(cur):
+            # A mount stacked on the same point is a child of the one it covers; the last one wins.
+            while True:
+                above = [m for m in mounts if m[1] == cur[0] and m[4] == cur[4]]
+                if not above:
+                    return cur
+                cur = above[-1]
+
+        def visible(real):
+            # Walk the mount tree from the root, one path component at a time, so a mount hidden by
+            # another mounted over one of its parents is never chosen.
+            roots = [m for m in mounts if m[4] == "/" and m[1] not in mount_ids] or [m for m in mounts if m[4] == "/"]
+            if not roots:
+                return None
+            cur, p = top(roots[0]), ""
+            for part in [x for x in real.split("/") if x]:
+                p += "/" + part
+                kids = [m for m in mounts if m[1] == cur[0] and m[4] == p]
+                if kids:
+                    cur = top(kids[-1])
+            return cur
 
         def underlying(real):
-            best = None
-            for dev, root, mp in mounts:
-                if real == mp or (real + "/").startswith("/" if mp == "/" else mp + "/"):
-                    if best is None or len(mp) >= len(best[2]):
-                        best = (dev, root, mp)
-            if best is None:
+            m = visible(real)
+            if m is None:
                 return None
-            rel = real[len(best[2]):].lstrip("/") if best[2] != "/" else real.lstrip("/")
-            return best[0], norm(os.path.normpath(os.path.join(best[1], rel)))
+            rel = real[len(m[4]):].lstrip("/") if m[4] != "/" else real.lstrip("/")
+            return m[2], norm(os.path.normpath(os.path.join(m[3], rel)))
+
+        def fs_overlap(a, b):
+            return (a is not None and b is not None and a[0] == b[0]
+                    and (inside(a[1], b[1]) or inside(b[1], a[1])))
 
         def ids(real):
             own, anc, p = None, set(), real
@@ -91,10 +115,12 @@
                 continue
             edge.append(entry)
             own, anc = ids(real)
-            fs = underlying(real)
+            # Mounts below the Edge directory (listed ones, hidden or not) bring their source into it:
+            # a bind of part of the data directory there would be relabeled under Edge.
+            below = [(m[2], norm(m[3])) for m in mounts if m[4] != real and inside(m[4], real)]
             if (inside(data, real) or inside(real, data)
-                    or (fs is not None and data_fs is not None and fs[0] == data_fs[0]
-                        and (inside(fs[1], data_fs[1]) or inside(data_fs[1], fs[1])))
+                    or fs_overlap(underlying(real), data_fs)
+                    or any(fs_overlap(b, data_fs) for b in below)
                     or (own is not None and own in data_anc)
                     or (data_own is not None and data_own in anc)):
                 overlaps.append(entry)
