@@ -422,10 +422,10 @@ supplied it, in the immutable `ferrum-nexus-key-<fingerprint>` copy, with the
 the `detail` field of `-o json`). `--delete-data` also deletes the PVCs of `ferrum-postgres` and
 `ferrum-nexus` and those Secrets, unless a PVC deletion fails or a `ferrum-postgres` /
 `ferrum-nexus` PVC survives (for example one restored without Bastion's ownership labels), and it
-keeps the Nexus key and marker when Nexus used a referenced external database. It deletes the
-namespace only if Bastion created it (`kubernetes.createNamespace`) and nothing is left in it:
-a namespace that still holds objects Bastion does not own, or objects `destroy` kept, stays and is
-reported. Referenced Secrets and databases are never touched. Protected environments also need
+keeps a generated Nexus key and its marker when Nexus used a referenced external database. It
+deletes the namespace only if Bastion created it (`kubernetes.createNamespace`): a namespace that
+still holds objects without this stack environment's ownership labels, or objects `destroy` kept,
+stays and is reported. Deleting the namespace deletes whatever else carries those labels. Referenced Secrets and databases are never touched. Protected environments also need
 `--allow-protected`.
 
 ## See also
