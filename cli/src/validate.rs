@@ -1082,29 +1082,18 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     // (`FERRUM_ADMIN_URL`): Bastion renders no other admin URL, admin bind address or admin TLS
     // for VM hosts, and Edge binds its admin API to loopback. So an inline VM host in
     // `ferrum_foundry` / `ferrum_nexus` must itself run the Edge whose admin API they manage: the
-    // control plane (`ferrum_cp`) in cp-dp mode, otherwise a gateway (`ferrum_edge`).
+    // control plane (`ferrum_cp`) in cp-dp mode, otherwise a gateway (`ferrum_edge`). This holds
+    // whether or not the product is enabled: the rendered inventory keeps the host's groups and
+    // `site.yml` runs the role on every host in them.
     let admin_group = if mode == EdgeMode::CpDp {
         "ferrum_cp"
     } else {
         "ferrum_edge"
     };
-    for (product, group, enabled, pp) in [
-        (
-            "Foundry",
-            "ferrum_foundry",
-            eff.foundry_enabled(),
-            "/spec/products/foundry",
-        ),
-        (
-            "Nexus",
-            "ferrum_nexus",
-            eff.nexus_enabled(),
-            "/spec/products/nexus",
-        ),
+    for (product, group, pp) in [
+        ("Foundry", "ferrum_foundry", "/spec/products/foundry"),
+        ("Nexus", "ferrum_nexus", "/spec/products/nexus"),
     ] {
-        if !enabled {
-            continue;
-        }
         for t in &eff.env.targets {
             let Some(vm) = t.vm.as_ref() else {
                 continue;

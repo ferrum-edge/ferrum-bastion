@@ -442,14 +442,14 @@ fn vm_foundry_and_nexus_hosts_must_run_edge() {
     p["spec"]["environments"] = vm(colocated);
     let e = errors(p);
     assert!(!has(&e, "BST-3079"), "{e:?}");
-    // A disabled product's group is not checked.
+    // A disabled product's group is checked too: site.yml runs the role on every host in it.
     let mut p = foundry_patch("static");
     p["spec"]["products"]["foundry"]["enabled"] = json!(false);
     p["spec"]["environments"] = vm(json!([
         {"name": "gw", "address": "10.0.0.1"},
         {"name": "ui", "address": "10.0.0.2", "groups": ["ferrum_foundry"]}
     ]));
-    assert!(!has(&errors(p), "BST-3079"));
+    assert!(has(&errors(p), "BST-3079"));
     // cp-dp: Foundry must sit on a control-plane host, not on a data plane of a role-all target.
     let mut p = cpdp(false, "disabled");
     p["spec"]["products"]["foundry"] = json!({"enabled": true, "authMode": "trusted-proxy"});

@@ -139,9 +139,13 @@ impl Session<'_> {
         let env = self.env_name()?;
         loaded.environment(&env)?;
         let diags = validate::validate_stack(&loaded, &catalog, Some(&env));
-        let blocking = diags
-            .iter()
-            .any(|d| d.is_error() && !(allow_duplicate_nexus_for_destroy && d.code == "BST-3076"));
+        // Destroy may tear down what an earlier, now-refused stack deployed: duplicate Nexus
+        // writers (BST-3076) and Foundry/Nexus hosts without Edge (BST-3079).
+        let blocking = diags.iter().any(|d| {
+            d.is_error()
+                && !(allow_duplicate_nexus_for_destroy
+                    && (d.code == "BST-3076" || d.code == "BST-3079"))
+        });
         if blocking {
             return Err(BastionError::from_diagnostics(
                 format!(
@@ -3903,8 +3907,9 @@ fn cmd_destroy(
     retire_vm_host: &[String],
     accept_vm_host_id: &[String],
 ) -> Result<Report> {
-    // Allow ownership-checked teardown of existing stacks that violate BST-3076 so operators can
-    // destroy duplicate Nexus writers without first editing the stack or bypassing identity checks.
+    // Allow ownership-checked teardown of existing stacks that violate BST-3076 or BST-3079 so
+    // operators can destroy duplicate Nexus writers, or Foundry/Nexus hosts placed without Edge,
+    // without first editing the stack or bypassing identity checks.
     let p = s.prepare_with_opts(false, false, true)?;
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack().to_string(), ctx.env().to_string());

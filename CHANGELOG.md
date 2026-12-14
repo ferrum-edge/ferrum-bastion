@@ -231,6 +231,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `validate` refuses an inline VM host in `ferrum_foundry` or `ferrum_nexus` that is not also in
+  `ferrum_edge` (`ferrum_cp` in cp-dp mode) (BST-3079). Foundry and Nexus reach the Edge admin API on
+  their own host's loopback and Bastion exposes it nowhere else, so such a split inventory passed
+  `validate`, `lock` and `render` and then always failed `deploy` at Foundry's readiness gate. The
+  check applies whether or not the product is enabled, since `site.yml` runs the role on every host in
+  the group; `destroy` still runs for such a stack so an earlier deploy can be torn down.
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
@@ -365,10 +371,6 @@ All notable changes to this project are documented here. The format follows
 - `deploy`, `apply`, `provision` and `destroy` re-check deployment identity (and `destroy`
   re-checks deployment evidence) after acquiring the deployment lock, preventing an interactive
   destroy paused at confirmation from acting on stale state.
-- `validate` refuses an inline VM host in `ferrum_foundry` or `ferrum_nexus` that is not also in
-  `ferrum_edge` (`ferrum_cp` in cp-dp mode) (BST-3079). Foundry and Nexus reach the Edge admin API on
-  their own host's loopback and Bastion exposes it nowhere else, so such a split inventory passed
-  `validate`, `lock` and `render` and then always failed `deploy` at Foundry's readiness gate.
 - `destroy` checks Kubernetes cluster/namespace aliasing (BST-5210) before any removal, including
   for an unrecorded target selected with `--target`.
 - Legacy Kubernetes state without per-attempt records reads the preserved deployed render's
