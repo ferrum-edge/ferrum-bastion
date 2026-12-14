@@ -170,6 +170,47 @@ def listeners(conf: dict[str, str]) -> dict:
     }
 
 
+# Where the evaluation mounts its certificate when ferrum.conf names none (HTTPS-only source routes).
+EVAL_CERT_PATH = "/cfg/eval.crt"
+EVAL_KEY_PATH = "/cfg/eval.key"
+
+
+def evaluation_conf(conf_text: str, frontend_protocols: str) -> tuple[str, bool]:
+    """The ferrum.conf the evaluation validates and runs, and whether evaluation TLS paths were added.
+
+    ferrum-migrate leaves FERRUM_FRONTEND_TLS_CERT_PATH/KEY_PATH commented out ("REQUIRED for HTTPS")
+    when the source names no certificate. For HTTPS-only routes (frontend_protocols=https, which also
+    sets FERRUM_PROXY_HTTP_PORT=0) the evaluation would then have no listener at all, so it gets two
+    private container paths for its generated or --tls-cert certificate. Paths the source names are
+    kept as they are, one path without the other is refused, and a disabled HTTPS port stays disabled.
+    """
+    conf = dict(parse_conf(conf_text))
+    cert = conf.get("FERRUM_FRONTEND_TLS_CERT_PATH", "")
+    key = conf.get("FERRUM_FRONTEND_TLS_KEY_PATH", "")
+    if bool(cert) != bool(key):
+        raise Refused("ferrum.conf sets only one of FERRUM_FRONTEND_TLS_CERT_PATH and FERRUM_FRONTEND_TLS_KEY_PATH; "
+                      "set both or neither")
+    if cert or frontend_protocols != "https" or listeners(conf)["https_port"] == 0:
+        return conf_text, False
+    text = conf_text if conf_text.endswith("\n") or not conf_text else conf_text + "\n"
+    text += ("\n# Added by Ferrum Bastion onboard.sh for the evaluation only: the source routes are HTTPS-only and\n"
+             "# name no certificate, so the evaluation certificate is mounted here. Cutover needs the real one.\n"
+             f"FERRUM_FRONTEND_TLS_CERT_PATH={EVAL_CERT_PATH}\n"
+             f"FERRUM_FRONTEND_TLS_KEY_PATH={EVAL_KEY_PATH}\n")
+    return text, True
+
+
+def write_evaluation_conf(conf_path: str, report_path: str, out_path: str) -> None:
+    with open(report_path, encoding="utf-8") as fh:
+        protocols = str(((json.load(fh).get("summary") or {}).get("frontend_protocols")) or "")
+    with open(conf_path, encoding="utf-8") as fh:
+        text, added = evaluation_conf(fh.read(), protocols)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(out_path, 0o644)
+    print(f"evaluation_tls_paths={'added' if added else 'source'}")
+
+
 def container_path(path: str) -> str:
     """Where Edge looks for a ferrum.conf path inside the image (WORKDIR /app, Dockerfile.release:20)."""
     return path if path.startswith("/") else "/app/" + path
@@ -480,6 +521,8 @@ def main(argv: list[str]) -> None:
     try:
         if cmd == "env-file":
             render_env(args[0], args[1])
+        elif cmd == "eval-conf":
+            write_evaluation_conf(args[0], args[1], args[2])
         elif cmd == "listeners":
             info = listeners(read_conf(args[0]))
             info["cert_container_path"] = container_path(info["cert_path"]) if info["cert_path"] else ""

@@ -27,6 +27,9 @@
 #      generated stack, curl acceptance through Edge, teardown with ferrum-bastion destroy. The stub
 #      backends are not on the Bastion project network, so the two routes that need them answer 502 and
 #      the run exits 7 (acceptance failed) by design; the other three routes pass
+#   N  HTTPS-only Kong routes whose source names no certificate (issue #42): the evaluation adds private
+#      certificate paths, keeps plaintext off and passes curl acceptance over HTTPS, with a generated
+#      certificate and with --tls-only plus a supplied --tls-cert/--tls-key/--tls-ca
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +72,7 @@ foreign_cid=""
 created_net_id=""
 created_stub_cids=()
 cleanup() {
-  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m; do
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-n2; do
     if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
       [ -s "$work/$n/05-evaluation/container.id" ] ||
       [ -s "$work/$n/05-evaluation/network.id" ] ||
@@ -128,6 +131,8 @@ stub bastion-mig-it-uploads "" uploads.internal 9000
 # Kong example backends (tests/fixtures/kong/kong.yaml): orders/catalog on 8080, legacy on 9000.
 stub bastion-mig-it-kong8080 "" "orders.internal catalog-a.internal catalog-b.internal" 8080
 stub bastion-mig-it-kong9000 "" legacy.internal 9000
+# HTTPS-only Kong routes (case N).
+stub bastion-mig-it-https8080 "" "blue.internal green.internal" 8080
 
 run_case() {  # run_case <name> <log> <args...>; prints exit code
   local n="$1" logf="$2"; shift 2
@@ -353,6 +358,48 @@ set -e
 check M 0 "$m_td2_rc" "retry teardown succeeds after detaching extra container"
 network_absent() { ! docker network inspect "$1" >/dev/null 2>&1; }
 expect_true M "legacy bridge network removed on retry" network_absent "$m_net_id"
+
+# --- case N ------------------------------------------------------------------------------------------
+# HTTPS-only Kong routes with no certificate in the source (issue #42): ferrum-migrate disables plaintext
+# and leaves the certificate paths commented, so without evaluation paths there was no listener at all.
+https_kong() {  # https_kong <file> <with protocols: yes|no>
+  local svc
+  printf "_format_version: '3.0'\nservices:\n" >"$1"
+  for svc in blue green; do
+    printf -- "- name: %s\n  url: http://%s.internal:8080\n  routes:\n  - name: %s-orders\n    hosts: [%s.example.test]\n    paths: [/orders/]\n    strip_path: false\n" \
+      "$svc" "$svc" "$svc" "$svc" >>"$1"
+    [ "$2" = yes ] && printf "    protocols: [https]\n" >>"$1"
+  done
+  return 0
+}
+https_kong "$work/kong-https.yaml" yes
+https_kong "$work/kong-tls-only.yaml" no
+rc="$(run_case it-n "$work/case-n.log" --from kong --input "$work/kong-https.yaml" --input-format yaml \
+  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18190 --https-port 18553 --teardown-after)"
+check N 0 "$rc" "HTTPS-only Kong routes, generated evaluation certificate"
+expect_true N "plaintext stays off" grep -qx 'http_enabled=false' "$work/it-n/03-config/listeners.txt"
+expect_true N "HTTPS listener enabled" grep -qx 'https_enabled=true' "$work/it-n/03-config/listeners.txt"
+expect_true N "evaluation certificate paths added to 03-config/ferrum.conf only" \
+  grep -qx 'FERRUM_FRONTEND_TLS_CERT_PATH=/cfg/eval.crt' "$work/it-n/03-config/ferrum.conf"
+expect_true N "02-convert/ferrum.conf is unchanged" \
+  bash -c "! grep -q '^FERRUM_FRONTEND_TLS_CERT_PATH' '$work/it-n/02-convert/ferrum.conf'"
+expect_true N "both host routes answered 200 over HTTPS" \
+  test "$(grep -c "^kong-\(blue\|green\)-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-n/06-acceptance/results.tsv")" = 2
+mkdir -p "$work/n-tls"
+(
+  cd "$work/n-tls"
+  umask 077
+  openssl req -x509 -new -newkey rsa:2048 -nodes -sha256 -days 1 -keyout ca.key -out ca.crt -subj "/CN=it-n CA" >/dev/null 2>&1
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -keyout leaf.key -out leaf.csr -subj "/CN=it-n" >/dev/null 2>&1
+  printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1,DNS:blue.example.test,DNS:green.example.test\n' >leaf.ext
+  openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days 1 -extfile leaf.ext -out leaf.crt >/dev/null 2>&1
+)
+rc="$(run_case it-n2 "$work/case-n2.log" --from kong --input "$work/kong-tls-only.yaml" --input-format yaml --tls-only \
+  --tls-cert "$work/n-tls/leaf.crt" --tls-key "$work/n-tls/leaf.key" --tls-ca "$work/n-tls/ca.crt" \
+  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18191 --https-port 18554 --teardown-after)"
+check N 0 "$rc" "--tls-only Kong routes with a supplied certificate"
+expect_true N "the supplied certificate is the one evaluated" cmp -s "$work/n-tls/leaf.crt" "$work/it-n2/03-config/tls/eval.crt"
+expect_true N "plaintext stays off with --tls-only" grep -qx 'http_enabled=false' "$work/it-n2/03-config/listeners.txt"
 
 note "failures: $failures"
 [ "$failures" -eq 0 ]
