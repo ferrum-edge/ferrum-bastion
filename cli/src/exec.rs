@@ -2873,6 +2873,9 @@ impl<'a> Executor<'a> {
                     ("nexus.env", "NEXUS_BOOTSTRAP_TOKEN") => {
                         r.secret(eff, secretplan::NEXUS_BOOTSTRAP_TOKEN)?
                     }
+                    ("nexus.env", "NEXUS_SMTP_PASSWORD") => {
+                        r.secret(eff, secretplan::NEXUS_SMTP_PASSWORD)?
+                    }
                     ("nexus.env", "NEXUS_DB_URL") => {
                         let key = eff.products.nexus.database.clone().unwrap_or_default();
                         self.compose_db_url("nexus", &key)?

@@ -16732,6 +16732,99 @@ fn external_secret_nexus_db_switch_records_storage_before_applying_manifest() {
     );
 }
 
+/// Issue #51: Compose applies `products.nexus.smtp`. The relay, port, mode, user and sender go to
+/// `bastion.env` (read by the bundle's Nexus service), the password only to `nexus.env`; a stack
+/// without SMTP renders none of them.
+#[test]
+fn compose_renders_the_nexus_mail_relay() {
+    let deploy = |smtp: &str| {
+        let f = Fixture::new("local-compose");
+        let key_file = f.dir.join("nexus-key.txt");
+        std::fs::write(&key_file, "compose-nexus-master-key-32-characters!!\n").unwrap();
+        let pw_file = f.dir.join("smtp-password.txt");
+        std::fs::write(&pw_file, "smtp-relay-password-value\n").unwrap();
+        let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let pw_secret = if smtp.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "    nexusSmtpPassword:\n      file: {}\n",
+                pw_file.display()
+            )
+        };
+        edit_stack(
+            &f,
+            "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+            &format!(
+                "    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      publicUrl: https://portal.example.com\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n{smtp}  secrets:\n    nexusSecretKey:\n      file: {}\n{pw_secret}",
+                key_file.display()
+            ),
+        );
+        f.lock();
+        let fake = FakeRunner::new();
+        fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+        fake.ok(
+            &["ps", "--all", "--format", "json"],
+            r#"{"Service":"edge","State":"running","Health":"healthy"}
+{"Service":"postgres","State":"running","Health":"healthy"}
+{"Service":"foundry","State":"running","Health":"healthy"}
+{"Service":"nexus","State":"running","Health":"healthy"}
+"#,
+        );
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        assert_eq!(code, 0, "{doc:#}");
+        let bastion_env =
+            std::fs::read_to_string(f.state().join("deployed/demo/dev/local/bastion.env")).unwrap();
+        let nexus_env =
+            std::fs::read_to_string(f.state().join("secrets/demo/dev/nexus.env")).unwrap();
+        let compose =
+            std::fs::read_to_string(f.state().join("deployed/demo/dev/local/compose.yaml"))
+                .unwrap();
+        (bastion_env, nexus_env, compose)
+    };
+
+    let (bastion_env, nexus_env, compose) = deploy(
+        "      smtp:\n        host: mail.example.com\n        port: 2525\n        username: mailer\n        from: portal@example.com\n",
+    );
+    for line in [
+        "FERRUM_NEXUS_SMTP_HOST=mail.example.com\n",
+        "FERRUM_NEXUS_SMTP_PORT=2525\n",
+        "FERRUM_NEXUS_SMTP_SECURE=false\n",
+        "FERRUM_NEXUS_SMTP_USER=mailer\n",
+        "FERRUM_NEXUS_EMAIL_FROM=portal@example.com\n",
+    ] {
+        assert!(
+            bastion_env.contains(line),
+            "{line:?} not in bastion.env:\n{bastion_env}"
+        );
+    }
+    for (var, key) in [
+        ("NEXUS_SMTP_HOST", "FERRUM_NEXUS_SMTP_HOST"),
+        ("NEXUS_SMTP_PORT", "FERRUM_NEXUS_SMTP_PORT"),
+        ("NEXUS_SMTP_SECURE", "FERRUM_NEXUS_SMTP_SECURE"),
+        ("NEXUS_SMTP_USER", "FERRUM_NEXUS_SMTP_USER"),
+        ("NEXUS_EMAIL_FROM", "FERRUM_NEXUS_EMAIL_FROM"),
+    ] {
+        assert!(
+            compose.contains(&format!("{var}: ${{{key}:-}}")),
+            "the bundle's Nexus service does not read {key}"
+        );
+    }
+    assert!(
+        nexus_env.contains("NEXUS_SMTP_PASSWORD=smtp-relay-password-value"),
+        "nexus.env lacks the SMTP password"
+    );
+    assert!(!bastion_env.contains("smtp-relay-password-value"));
+
+    // Without SMTP nothing is rendered and the bundle's blanks leave Nexus at its defaults.
+    let (bastion_env, nexus_env, _) = deploy("");
+    assert!(
+        !bastion_env.contains("SMTP") && !bastion_env.contains("EMAIL_FROM"),
+        "{bastion_env}"
+    );
+    assert!(!nexus_env.contains("NEXUS_SMTP_PASSWORD"));
+}
+
 /// Round-27 Sol F2: Compose and VM deploys MUST NOT silently replace an installed `NEXUS_SECRET_KEY`
 /// with a mismatched key or write an unverified generated key against an existing Compose Nexus
 /// data volume on a fresh state directory.
