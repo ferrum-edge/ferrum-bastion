@@ -729,6 +729,17 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
             };
             let keys = c.secret_managed_keys.get(name).cloned().unwrap_or_default();
             CommandOutput::ok(&format!("{data}\t{keys}"))
+        } else if kind == "secret"
+            && argv
+                .iter()
+                .any(|a| a == ferrum_bastion::exec::SECRET_KEYS_FIELDS)
+        {
+            let data_keys = match c.secret_data.get(name) {
+                Some(Value::Object(m)) => m.keys().map(|k| format!("{k} ")).collect::<String>(),
+                _ => String::new(),
+            };
+            let keys = c.secret_managed_keys.get(name).cloned().unwrap_or_default();
+            CommandOutput::ok(&format!("{data_keys}\t{keys}"))
         } else if kind == "secret" && argv.iter().any(|a| a == "jsonpath={.immutable}") {
             CommandOutput::ok(if c.secret_immutable.contains(name) {
                 "true"
@@ -989,6 +1000,27 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
     let c = cluster.clone();
     fake.on_fn(&["kubectl", "create", "-f", "-"], move |spec| {
         create_from_stdin(&c, spec)
+    });
+    let c = cluster.clone();
+    fake.on_fn(&["kubectl", "patch", "secret"], move |spec| {
+        // JSON patch: `remove /data/<key>` and `replace` of the managed-keys annotation.
+        let argv = spec.argv();
+        let name = after(&argv, "secret", 1).to_string();
+        let ops: Value = serde_json::from_str(after(&argv, "-p", 1)).unwrap_or(Value::Null);
+        let mut c = c.lock().unwrap();
+        for op in ops.as_array().into_iter().flatten() {
+            let path = op["path"].as_str().unwrap_or("");
+            if let Some(key) = path.strip_prefix("/data/") {
+                let key = key.replace("~1", "/").replace("~0", "~");
+                if let Some(Value::Object(m)) = c.secret_data.get_mut(&name) {
+                    m.remove(&key);
+                }
+            } else if path.starts_with("/metadata/annotations/") {
+                let v = op["value"].as_str().unwrap_or("").to_string();
+                c.secret_managed_keys.insert(name.clone(), v);
+            }
+        }
+        CommandOutput::ok("patched")
     });
     let c = cluster.clone();
     fake.on_fn(&["kubectl", "replace", "-f", "-"], move |spec| {
@@ -12618,6 +12650,600 @@ spec:
             && !readme.contains("ferrum-nexus-db")
             && !readme.contains("ferrum-postgres-credentials"),
         "data-plane README must not list CP-only or absent-product Secrets:\n{readme}"
+    );
+}
+
+/// VM control plane, Kubernetes data plane in its own namespace. A data-plane-only Kubernetes
+/// target connects to VM control planes only (BST-3072), and VM control planes run CP/DP gRPC in
+/// plaintext only (BST-3088), so the (non-protected) environment disables gRPC TLS.
+const DP_ONLY_K8S_STACK: &str = r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: shop
+  organization: acme
+spec:
+  suite: "2026.12.0"
+  profile: distributed
+  products:
+    edge:
+      mode: cp-dp
+      database: edge
+      backendAllowIps: public
+      admin:
+        tls: {mode: generated}
+      grpcTls: {mode: disabled}
+  databases:
+    edge:
+      engine: postgres
+      ownership: referenced
+      url: {file: missing-cp-db-url.txt}
+  secrets:
+    edgeAdminJwt: {generate: {}}
+    edgeAdminJwtViewer: {generate: {}}
+    edgeCpDpJwt: {generate: {}}
+    edgeDpAdminJwt: {generate: {}}
+  environments:
+    - name: staging
+      targets:
+        - name: cp-vm
+          type: vm
+          role: control-plane
+          vm:
+            hosts:
+              - {name: cp-1, address: 10.20.0.10, user: ubuntu, groups: [ferrum_cp]}
+        - name: dp-k8s
+          type: kubernetes
+          role: data-plane
+          kubernetes:
+            context: dp-cluster
+            namespace: ferrum-dp
+            serviceType: ClusterIP
+"#;
+
+/// A Kubernetes data plane holds none of the control plane's admin credentials: a namespace that
+/// runs only data planes gets neither the CP admin key nor its viewer key (the DP reads its own
+/// key from `ferrum-edge-dp-credentials`), no admin TLS Secret, and its health is probed over the
+/// plaintext loopback admin listener it keeps.
+#[test]
+fn data_plane_only_k8s_target_gets_no_control_plane_admin_credentials() {
+    let f = Fixture::new("kubernetes-api-management");
+    let stack_yaml = DP_ONLY_K8S_STACK;
+    std::fs::write(f.stack(), stack_yaml).unwrap();
+    f.lock();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dp-k8s"]);
+    assert_eq!(code, 0, "{doc:#}");
+    {
+        let c = cluster.lock().unwrap();
+        let names: Vec<_> = c.secret_data.keys().cloned().collect();
+        let creds = &c.secret_data["ferrum-edge-credentials"];
+        assert!(creds.get("cp-dp-grpc-jwt-secret").is_some(), "{creds}");
+        for key in ["admin-jwt-secret", "admin-jwt-viewer-secret"] {
+            assert!(
+                creds.get(key).is_none(),
+                "the CP's {key} reached a DP-only namespace: {creds}"
+            );
+        }
+        assert!(
+            c.secret_data["ferrum-edge-dp-credentials"]
+                .get("admin-jwt-secret")
+                .is_some(),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "ferrum-edge-admin-tls"),
+            "{names:?}"
+        );
+    }
+    let values = std::fs::read_to_string(
+        f.state()
+            .join("deployed/shop/staging/dp-k8s/values/ferrum-dp.yaml"),
+    )
+    .unwrap();
+    assert!(
+        !values.contains("FERRUM_ADMIN_JWT_VIEWER_SECRET"),
+        "{values}"
+    );
+    assert!(values.contains("ferrum-edge-dp-credentials"), "{values}");
+    let calls = fake.calls();
+    let health = find(
+        &calls,
+        &[
+            "exec",
+            "deploy/ferrum-dp-ferrum-gateway",
+            "health",
+            "--host",
+            "127.0.0.1",
+        ],
+    );
+    assert!(!health.is_empty(), "no data-plane health probe");
+    assert!(
+        health
+            .iter()
+            .all(|c| !c.argv().iter().any(|a| a == "--tls")),
+        "the data plane serves its admin API over plaintext loopback"
+    );
+}
+
+/// `verify` of a data plane deployed before it kept its admin API on plaintext loopback (still
+/// serving TLS until redeployed): the plaintext probe fails, the TLS probe decides.
+#[test]
+fn verify_falls_back_to_tls_for_a_data_plane_not_yet_redeployed() {
+    let f = Fixture::new("kubernetes-api-management");
+    std::fs::write(f.stack(), DP_ONLY_K8S_STACK).unwrap();
+    f.lock();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &["deploy", "--env", "staging", "--target", "dp-k8s"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = k8s_fake_on(&cluster);
+    fake.on_fn(
+        &["exec", "deploy/ferrum-dp-ferrum-gateway", "health"],
+        |spec| {
+            if spec.argv().iter().any(|a| a == "--tls") {
+                CommandOutput::ok("healthy")
+            } else {
+                CommandOutput::failed(1, "connection reset: TLS listener")
+            }
+        },
+    );
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging", "--target", "dp-k8s"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    let probes = find(
+        &calls,
+        &["exec", "deploy/ferrum-dp-ferrum-gateway", "health"],
+    );
+    assert_eq!(probes.len(), 2, "{:#?}", fake.lines());
+}
+
+/// Upgrading a namespace deployed before data planes had their own admin key: the CP admin and
+/// viewer keys Bastion wrote to its `ferrum-edge-credentials` (listed in the managed-keys
+/// annotation) are removed once the data plane rolled out. A JSON patch removes exactly those
+/// keys, because server-side apply would not drop keys that `kubectl create` wrote.
+#[test]
+fn upgrading_a_data_plane_only_k8s_target_removes_control_plane_admin_keys() {
+    let f = Fixture::new("kubernetes-api-management");
+    std::fs::write(f.stack(), DP_ONLY_K8S_STACK).unwrap();
+    f.lock();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dp-k8s"]);
+    assert_eq!(code, 0, "{doc:#}");
+    {
+        // What a release before the fix left in the namespace.
+        let mut c = cluster.lock().unwrap();
+        let creds = c
+            .secret_data
+            .get_mut("ferrum-edge-credentials")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        creds.insert("admin-jwt-secret".into(), json!("Y3AtYWRtaW4ta2V5"));
+        creds.insert(
+            "admin-jwt-viewer-secret".into(),
+            json!("Y3Atdmlld2VyLWtleQ=="),
+        );
+        // ... and recorded as keys it manages.
+        if let Some(managed) = c.secret_managed_keys.get_mut("ferrum-edge-credentials") {
+            managed.push_str(",admin-jwt-secret,admin-jwt-viewer-secret");
+        }
+    }
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dp-k8s"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let c = cluster.lock().unwrap();
+    let creds = &c.secret_data["ferrum-edge-credentials"];
+    assert!(creds.get("cp-dp-grpc-jwt-secret").is_some(), "{creds}");
+    for key in ["admin-jwt-secret", "admin-jwt-viewer-secret"] {
+        assert!(creds.get(key).is_none(), "the CP's {key} stayed: {creds}");
+    }
+    assert_eq!(
+        c.secret_managed_keys["ferrum-edge-credentials"]
+            .split(',')
+            .filter(|k| k.starts_with("admin-jwt"))
+            .count(),
+        0,
+        "{:?}",
+        c.secret_managed_keys
+    );
+    // Removed by a targeted patch, and only after the data plane rolled onto its own key.
+    let lines = fake.lines();
+    let upgrade = lines
+        .iter()
+        .position(|l| l.contains("helm upgrade") && l.contains("ferrum-dp"))
+        .expect("helm upgrade ferrum-dp");
+    let patch = lines
+        .iter()
+        .position(|l| l.contains("patch secret ferrum-edge-credentials"))
+        .expect("patch of ferrum-edge-credentials");
+    assert!(upgrade < patch, "{lines:#?}");
+    assert!(
+        find(&fake.calls(), &["kubectl", "replace", "-f", "-"])
+            .iter()
+            .all(|c| stdin_json(c)["kind"] != "Secret"),
+        "a Secret was replaced wholesale"
+    );
+}
+
+/// As above, but `ferrum-edge-credentials` holds referenced keys, so the upgrade re-applies the
+/// Secret before the rollout: with a generated key beside them, and with references only (no
+/// generated value to recover, as in a protected hybrid stack). Server-side apply keeps the data
+/// keys `kubectl create` wrote, and the applied managed-keys annotation replaces the live one, so
+/// the applied annotation must still list the stale control-plane keys for the prune after the
+/// rollout to find and remove them. The prune's JSON patch only applies while the Secret still
+/// carries the ownership labels.
+#[test]
+fn upgrading_a_data_plane_only_k8s_target_with_referenced_keys_removes_control_plane_admin_keys() {
+    for all_referenced in [false, true] {
+        let f = Fixture::new("kubernetes-api-management");
+        std::fs::write(
+            f.dir.join("cp-dp-jwt.txt"),
+            "0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        std::fs::write(
+            f.dir.join("metrics-bearer.txt"),
+            "fedcba9876543210fedcba9876543210fedcba9876543210",
+        )
+        .unwrap();
+        let mut stack = DP_ONLY_K8S_STACK.replace(
+            "    edgeCpDpJwt: {generate: {}}\n",
+            "    edgeCpDpJwt: {file: cp-dp-jwt.txt}\n",
+        );
+        assert_ne!(stack, DP_ONLY_K8S_STACK);
+        stack = stack.replace(
+            "    edgeDpAdminJwt: {generate: {}}\n",
+            if all_referenced {
+                "    edgeDpAdminJwt: {generate: {}}\n    edgeMetricsBearer: {file: metrics-bearer.txt}\n"
+            } else {
+                "    edgeDpAdminJwt: {generate: {}}\n    edgeMetricsBearer: {generate: {}}\n"
+            },
+        );
+        std::fs::write(f.stack(), stack).unwrap();
+        f.lock();
+        let cluster = Shared::default();
+        let (code, doc) = f.json(
+            &k8s_fake_on(&cluster),
+            &["deploy", "--env", "staging", "--target", "dp-k8s"],
+        );
+        assert_eq!(code, 0, "{all_referenced}: {doc:#}");
+        {
+            // What a release before the fix left in the namespace, recorded as keys it manages.
+            let mut c = cluster.lock().unwrap();
+            let creds = c
+                .secret_data
+                .get_mut("ferrum-edge-credentials")
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            creds.insert("admin-jwt-secret".into(), json!("Y3AtYWRtaW4ta2V5"));
+            creds.insert(
+                "admin-jwt-viewer-secret".into(),
+                json!("Y3Atdmlld2VyLWtleQ=="),
+            );
+            let managed = c
+                .secret_managed_keys
+                .get_mut("ferrum-edge-credentials")
+                .unwrap();
+            managed.push_str(",admin-jwt-secret,admin-jwt-viewer-secret");
+            // A key Bastion wrote but no layout places any more, other than the control plane's
+            // admin keys, stays (a release the layout no longer lists may still read it).
+            let creds = c
+                .secret_data
+                .get_mut("ferrum-edge-credentials")
+                .and_then(Value::as_object_mut)
+                .unwrap();
+            creds.insert("retired-key".into(), json!("cmV0aXJlZA=="));
+            let managed = c
+                .secret_managed_keys
+                .get_mut("ferrum-edge-credentials")
+                .unwrap();
+            managed.push_str(",retired-key");
+        }
+        // ... and recorded as deployed key names.
+        let rec_path = f.state().join("deployments/shop/staging/dp-k8s.json");
+        let mut rec: Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+        let mut keys: Vec<Value> = rec["kubernetes"]["secretKeys"]["ferrum-edge-credentials"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        keys.extend([json!("admin-jwt-secret"), json!("admin-jwt-viewer-secret")]);
+        rec["kubernetes"]["secretKeys"]["ferrum-edge-credentials"] = Value::Array(keys);
+        std::fs::write(&rec_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+        // Server-side apply of a Secret: the applied annotation replaces the live one, but data
+        // keys another field manager (`kubectl create`) wrote stay. Every other call goes to the
+        // usual fake.
+        let base = k8s_fake_on(&cluster);
+        let fake = k8s_fake_on(&cluster);
+        let applied: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (c, seen) = (cluster.clone(), applied.clone());
+        fake.on_fn(&["kubectl", "apply", "-f", "-"], move |spec| {
+            let v = stdin_json(spec);
+            let secret = v["kind"] == "Secret";
+            let name = v["metadata"]["name"].as_str().unwrap_or("").to_string();
+            let before = if secret {
+                c.lock().unwrap().secret_data.get(&name).cloned()
+            } else {
+                None
+            };
+            let out = ferrum_bastion::runner::Runner::run(&base, spec)
+                .unwrap_or_else(|e| CommandOutput::failed(1, &e.to_string()));
+            if secret {
+                seen.lock().unwrap().push(format!(
+                    "{name}: {}",
+                    v["metadata"]["annotations"][ferrum_bastion::exec::MANAGED_KEYS_ANNOTATION]
+                        .as_str()
+                        .unwrap_or("")
+                ));
+                let mut c = c.lock().unwrap();
+                if let (Some(Value::Object(old)), Some(Value::Object(now))) =
+                    (before, c.secret_data.get_mut(&name))
+                {
+                    for (k, val) in old {
+                        now.entry(k).or_insert(val);
+                    }
+                }
+            }
+            out
+        });
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dp-k8s"]);
+        assert_eq!(code, 0, "{all_referenced}: {doc:#}\n{:#?}", fake.lines());
+        // The Secret was re-applied, and the applied annotation kept the stale keys listed.
+        let applied = applied.lock().unwrap().clone();
+        let creds_applied: Vec<&String> = applied
+            .iter()
+            .filter(|a| a.starts_with("ferrum-edge-credentials: "))
+            .collect();
+        assert!(
+            !creds_applied.is_empty(),
+            "{all_referenced}: {applied:?}\n{:#?}",
+            fake.lines()
+        );
+        for a in &creds_applied {
+            let keys: Vec<&str> = a
+                .trim_start_matches("ferrum-edge-credentials: ")
+                .split(',')
+                .collect();
+            for key in [
+                "admin-jwt-secret",
+                "admin-jwt-viewer-secret",
+                "cp-dp-grpc-jwt-secret",
+            ] {
+                assert!(
+                    keys.contains(&key),
+                    "{all_referenced}: {key} not in applied annotation: {a}"
+                );
+            }
+        }
+        let c = cluster.lock().unwrap();
+        let creds = &c.secret_data["ferrum-edge-credentials"];
+        assert!(creds.get("cp-dp-grpc-jwt-secret").is_some(), "{creds}");
+        for key in ["admin-jwt-secret", "admin-jwt-viewer-secret"] {
+            assert!(
+                creds.get(key).is_none(),
+                "{all_referenced}: the CP's {key} stayed: {creds}"
+            );
+        }
+        assert!(
+            !c.secret_managed_keys["ferrum-edge-credentials"].contains("admin-jwt"),
+            "{all_referenced}: {:?}",
+            c.secret_managed_keys
+        );
+        assert!(creds.get("retired-key").is_some(), "{creds}");
+        // The removed keys left the deployed key names too, so placing them again later is not
+        // taken for a lost credential (BST-6113).
+        let rec: Value =
+            serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+        let recorded = rec["kubernetes"]["secretKeys"]["ferrum-edge-credentials"]
+            .as_array()
+            .unwrap();
+        assert!(
+            recorded
+                .iter()
+                .all(|k| !k.as_str().unwrap_or("").starts_with("admin-jwt")),
+            "{all_referenced}: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|k| k == "cp-dp-grpc-jwt-secret"),
+            "{all_referenced}: {recorded:?}"
+        );
+        let calls = fake.calls();
+        let patches = find(&calls, &["patch", "secret", "ferrum-edge-credentials"]);
+        assert_eq!(patches.len(), 1, "{:#?}", fake.lines());
+        let ops: Value = serde_json::from_str(after(&patches[0].argv(), "-p", 1)).unwrap();
+        let ops = ops.as_array().unwrap();
+        for (label, value) in [
+            ("stack", "shop"),
+            ("environment", "staging"),
+            ("ownership", "managed"),
+        ] {
+            let want = json!({
+                "op": "test",
+                "path": format!("/metadata/labels/bastion.ferrumedge.com~1{label}"),
+                "value": value,
+            });
+            assert!(ops.iter().any(|o| *o == want), "{ops:#?}");
+        }
+        // Every precondition comes before the first removal.
+        let first_remove = ops.iter().position(|o| o["op"] == "remove").unwrap();
+        assert_eq!(first_remove, 3, "{ops:#?}");
+        let lines = fake.lines();
+        let upgrade = lines
+            .iter()
+            .position(|l| l.contains("helm upgrade") && l.contains("ferrum-dp"))
+            .expect("helm upgrade ferrum-dp");
+        let patch = lines
+            .iter()
+            .position(|l| l.contains("patch secret ferrum-edge-credentials"))
+            .expect("patch of ferrum-edge-credentials");
+        assert!(upgrade < patch, "{lines:#?}");
+    }
+}
+
+/// A target that ran a control plane before and now runs only data planes may still have the
+/// control-plane release installed: its admin keys stay (its pods may restart) until the release is
+/// gone, then they are removed. Admin keys already gone from the Secret (for example removed by a
+/// server-side apply) still leave the deployment record.
+#[test]
+fn control_plane_admin_keys_stay_while_a_retained_control_plane_release_is_installed() {
+    let f = Fixture::new("kubernetes-api-management");
+    std::fs::write(f.stack(), DP_ONLY_K8S_STACK).unwrap();
+    f.lock();
+    let cluster = Shared::default();
+    let deploy = |fake: &FakeRunner| {
+        let (code, doc) = f.json(fake, &["deploy", "--env", "staging", "--target", "dp-k8s"]);
+        assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    };
+    deploy(&k8s_fake_on(&cluster));
+    let cp_deployment = (
+        "deployment".to_string(),
+        "ferrum-cp-ferrum-gateway".to_string(),
+    );
+    {
+        let mut c = cluster.lock().unwrap();
+        let creds = c
+            .secret_data
+            .get_mut("ferrum-edge-credentials")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        creds.insert("admin-jwt-secret".into(), json!("Y3AtYWRtaW4ta2V5"));
+        c.secret_managed_keys
+            .get_mut("ferrum-edge-credentials")
+            .unwrap()
+            .push_str(",admin-jwt-secret");
+        c.objects.insert(cp_deployment.clone(), OWNED.into());
+    }
+    let fake = k8s_fake_on(&cluster);
+    deploy(&fake);
+    assert!(
+        cluster.lock().unwrap().secret_data["ferrum-edge-credentials"]
+            .get("admin-jwt-secret")
+            .is_some(),
+        "{:#?}",
+        fake.lines()
+    );
+    assert!(
+        find(
+            &fake.calls(),
+            &["patch", "secret", "ferrum-edge-credentials"]
+        )
+        .is_empty(),
+        "{:#?}",
+        fake.lines()
+    );
+    // The control-plane release is gone: the key goes.
+    cluster.lock().unwrap().objects.remove(&cp_deployment);
+    let fake = k8s_fake_on(&cluster);
+    deploy(&fake);
+    assert!(
+        cluster.lock().unwrap().secret_data["ferrum-edge-credentials"]
+            .get("admin-jwt-secret")
+            .is_none(),
+        "{:#?}",
+        fake.lines()
+    );
+    // A key name left in the deployment record while the key itself is already gone is forgotten.
+    let rec_path = f.state().join("deployments/shop/staging/dp-k8s.json");
+    let mut rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    let mut keys: Vec<Value> = rec["kubernetes"]["secretKeys"]["ferrum-edge-credentials"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    keys.push(json!("admin-jwt-secret"));
+    rec["kubernetes"]["secretKeys"]["ferrum-edge-credentials"] = Value::Array(keys);
+    std::fs::write(&rec_path, serde_json::to_string_pretty(&rec).unwrap()).unwrap();
+    deploy(&k8s_fake_on(&cluster));
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    let recorded = rec["kubernetes"]["secretKeys"]["ferrum-edge-credentials"]
+        .as_array()
+        .unwrap();
+    assert!(
+        recorded.iter().all(|k| k != "admin-jwt-secret"),
+        "{recorded:?}"
+    );
+}
+
+/// References that differ can still resolve to the same value: a data planes' admin key equal to
+/// a control-plane key is refused at deploy time, before any Secret is written.
+#[test]
+fn a_data_plane_admin_key_equal_to_a_control_plane_key_is_refused_at_deploy() {
+    let f = Fixture::new("kubernetes-api-management");
+    for file in ["cp-dp-jwt.txt", "dp-admin-jwt.txt"] {
+        std::fs::write(
+            f.dir.join(file),
+            "0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+    }
+    let stack = DP_ONLY_K8S_STACK
+        .replace(
+            "    edgeCpDpJwt: {generate: {}}\n",
+            "    edgeCpDpJwt: {file: cp-dp-jwt.txt}\n",
+        )
+        .replace(
+            "    edgeDpAdminJwt: {generate: {}}\n",
+            "    edgeDpAdminJwt: {file: dp-admin-jwt.txt}\n",
+        );
+    std::fs::write(f.stack(), stack).unwrap();
+    f.lock();
+    let cluster = Shared::default();
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", "dp-k8s"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3045"), "{doc:#}");
+    assert!(
+        cluster.lock().unwrap().secret_data.is_empty(),
+        "{:#?}",
+        fake.lines()
+    );
+}
+
+/// A cp-dp stack deployed before Kubernetes data planes needed their own admin key can still be
+/// torn down without declaring `edgeDpAdminJwt` first; deploy keeps requiring it.
+#[test]
+fn destroy_does_not_need_the_data_plane_admin_key() {
+    let f = Fixture::new("kubernetes-api-management");
+    std::fs::write(f.stack(), DP_ONLY_K8S_STACK).unwrap();
+    f.lock();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(
+        &k8s_fake_on(&cluster),
+        &["deploy", "--env", "staging", "--target", "dp-k8s"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    // Profiles other than distributed and hybrid do not generate it.
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let stack = stack
+        .replace("  profile: distributed\n", "  profile: custom\n")
+        .replace("    edgeDpAdminJwt: {generate: {}}\n", "");
+    std::fs::write(f.stack(), stack).unwrap();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["validate", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3040"), "{doc:#}");
+    let fake = k8s_fake_on(&cluster);
+    let (code, doc) = f.json(
+        &fake,
+        &[
+            "destroy",
+            "--env",
+            "staging",
+            "--target",
+            "dp-k8s",
+            "--confirm",
+            "staging",
+        ],
+    );
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert!(
+        fake.lines()
+            .iter()
+            .any(|l| l.contains("delete secret") && l.contains("ferrum-edge-dp-credentials")),
+        "{:#?}",
+        fake.lines()
     );
 }
 

@@ -456,6 +456,20 @@ fn env_index(loaded: &LoadedStack, env: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether two secret references name the same value: equal references, or `externalSecret`
+/// references that differ only in spelling the default `storeKind`.
+fn same_secret_source(a: &SecretRef, b: &SecretRef) -> bool {
+    match (a, b) {
+        (SecretRef::ExternalSecret(x), SecretRef::ExternalSecret(y)) => {
+            x.store_name == y.store_name
+                && x.store_kind() == y.store_kind()
+                && x.remote_key == y.remote_key
+                && x.property == y.property
+        }
+        _ => a == b,
+    }
+}
+
 /// Rules evaluated on one environment's effective configuration.
 pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = Vec::new();
@@ -1643,7 +1657,11 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             }
         }
         if has_type(eff, TargetType::Compose) || has_type(eff, TargetType::Vm) {
-            for name in used_secrets(eff) {
+            // edgeDpAdminJwt reaches Kubernetes data planes only.
+            for name in used_secrets(eff)
+                .into_iter()
+                .filter(|n| *n != secretplan::EDGE_DP_ADMIN_JWT)
+            {
                 if matches!(eff.secrets.get(name), Some(SecretRef::Generate(_))) {
                     push(
                         Diagnostic::error(
@@ -1738,6 +1756,45 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             }
         }
     }
+    if let Some(dp) = eff.secrets.get(secretplan::EDGE_DP_ADMIN_JWT)
+        && !matches!(dp, SecretRef::Generate(_))
+    {
+        for other in [
+            secretplan::EDGE_ADMIN_JWT,
+            secretplan::EDGE_CP_DP_JWT,
+            secretplan::EDGE_ADMIN_JWT_VIEWER,
+        ] {
+            if eff
+                .secrets
+                .get(other)
+                .is_some_and(|o| same_secret_source(o, dp))
+            {
+                push(
+                    Diagnostic::error(
+                        "BST-3045",
+                        Category::Validation,
+                        format!("edgeDpAdminJwt must differ from {other}: data planes must not hold the control plane's admin key, and Edge refuses identical secrets"),
+                    )
+                    .path("/spec/secrets/edgeDpAdminJwt"),
+                );
+            }
+        }
+    }
+    // A direct reference reads the key where the chart looks for it; the control plane's admin
+    // keys live in ferrum-edge-credentials, so the data planes' key must not be read from there.
+    if let Some(SecretRef::Kubernetes(k)) = eff.secrets.get(secretplan::EDGE_DP_ADMIN_JWT)
+        && k.name == "ferrum-edge-credentials"
+    {
+        push(
+            Diagnostic::error(
+                "BST-3045",
+                Category::Validation,
+                "edgeDpAdminJwt must not be read from Secret ferrum-edge-credentials, which holds the control plane's admin keys",
+            )
+            .path("/spec/secrets/edgeDpAdminJwt")
+            .hint("store the data planes' admin key in a Secret of its own"),
+        );
+    }
     let used: BTreeSet<&str> = used_secrets(eff);
     let non_k8s = eff
         .env
@@ -1747,6 +1804,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     if non_k8s {
         let mut refs: Vec<(String, &SecretRef)> = used
             .iter()
+            .filter(|n| **n != secretplan::EDGE_DP_ADMIN_JWT)
             .filter_map(|n| {
                 eff.secrets
                     .get(*n)

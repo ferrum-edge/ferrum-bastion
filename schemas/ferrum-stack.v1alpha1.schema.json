@@ -282,6 +282,7 @@
         "edgeAdminJwt": {"$ref": "#/$defs/secretRef"},
         "edgeAdminJwtViewer": {"$ref": "#/$defs/secretRef", "description": "FERRUM_ADMIN_JWT_VIEWER_SECRET: optional viewer-capped HS256 key for read-only clients such as GitForgeOps drift detection; must differ from edgeAdminJwt and edgeCpDpJwt"},
         "edgeCpDpJwt": {"$ref": "#/$defs/secretRef"},
+        "edgeDpAdminJwt": {"$ref": "#/$defs/secretRef", "description": "FERRUM_ADMIN_JWT_SECRET of Kubernetes data planes (Secret ferrum-edge-dp-credentials): required when a Kubernetes target runs a cp-dp data plane; must differ from edgeAdminJwt and edgeCpDpJwt, so data planes never hold the control plane's admin key"},
         "edgeBasicAuthHmac": {"$ref": "#/$defs/secretRef"},
         "edgeMetricsBearer": {"$ref": "#/$defs/secretRef"},
         "foundryTrustedProxy": {"$ref": "#/$defs/secretRef"},

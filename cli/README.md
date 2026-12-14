@@ -234,6 +234,13 @@ With `-o json` every command prints exactly one JSON object to stdout with
 - The Edge admin JWT secret is shared by design: Edge `FERRUM_ADMIN_JWT_SECRET` = Foundry
   `FERRUM_JWT_SECRET` = Nexus `FERRUM_ADMIN_JWT_SECRET`. The optional `edgeAdminJwtViewer`
   (`FERRUM_ADMIN_JWT_VIEWER_SECRET`) must differ from it and from `edgeCpDpJwt` (BST-3045).
+- Kubernetes data planes never receive the control plane's admin keys: a cp-dp stack with a
+  Kubernetes data plane needs `edgeDpAdminJwt` (BST-3040; the `distributed` and `hybrid` profiles
+  generate it), the `ferrum-dp` release's `FERRUM_ADMIN_JWT_SECRET`, delivered in its own Secret
+  `ferrum-edge-dp-credentials`. It must differ from `edgeAdminJwt`, `edgeCpDpJwt` and
+  `edgeAdminJwtViewer` (BST-3045). A namespace that runs only data planes gets neither
+  `edgeAdminJwt` nor `edgeAdminJwtViewer`, and data-plane pods mount no admin TLS Secret (their
+  admin API listens on loopback only). `destroy` does not need `edgeDpAdminJwt`.
 - Frontend TLS on compose is passed as inline PEM (`FERRUM_FRONTEND_TLS_CERT_SOURCE` /
   `FERRUM_FRONTEND_TLS_KEY_SOURCE`) in `edge.env`: `generated` creates a self-signed chain for
   localhost, 127.0.0.1 and the bind address; `existing` reads `certFile` and resolves `keyFile`.
@@ -573,7 +580,7 @@ Rules worth knowing:
 | BST-3018 | a stack value that reaches the Ansible inventory or group_vars contains `{{`, `{%` or `{#` (Ansible would evaluate it on the controller) |
 | BST-3019 / 3021 | blueprint-installed Edge: `resources_yaml` comes from `products.edge.configFile` only; the blueprint's Edge mode variable must match `products.edge.mode` |
 | BST-3022 | `spec.backup.enabled: true`: Bastion does not schedule, run or restore backups (ADR-0011) |
-| BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets |
+| BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets; the data-plane admin JWT secret (`edgeDpAdminJwt`) differs from the admin, CP/DP and viewer secrets (by reference in `validate`, by value in `deploy`) and is not read from `ferrum-edge-credentials` |
 | BST-3063 | two compose targets would share a Compose project (`compose.projectName`, default `<stack>_<env>`, the name `deploy` passes) |
 | BST-3084 / 3085 | two compose targets of the stack would get overlapping private networks (`compose.networkSubnet`, default `10.231.<n>.0/24` with `n` derived from the Compose project name): an error within one environment (one Docker daemon), a warning across environments (Docker refuses overlapping pools on one host). A `deploy` that Docker refuses with `Pool overlaps` names the subnet and `compose.networkSubnet` |
 | BST-3064 | cp-dp mode is not offered on compose |
@@ -593,7 +600,8 @@ Rules worth knowing:
 | BST-3099 | Foundry static auth runs one replica (sessions live in process memory); set `products.foundry.replicas: 1` |
 | BST-4101 | render refuses a directory Bastion did not write |
 | BST-4104 | frontend TLS cert-manager is not rendered on Kubernetes targets (refused by `validate` and `render`) |
-| BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus/DP pods |
+| BST-4106 | `observability.prometheus.serviceMonitor` is not rendered for a release whose admin API cannot be scraped: the data-plane release (data planes keep the admin API on loopback and hold no admin TLS key), or a release without admin TLS when the chart would need it |
+| BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus pods; data planes reach the control plane on the CP/DP gRPC port (50051) only, through Bastion's `ferrum-cp-grpc-from-dp` NetworkPolicy |
 | BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
 | BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
 | BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |

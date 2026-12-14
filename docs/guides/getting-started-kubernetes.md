@@ -91,7 +91,8 @@ Secrets in the target namespace (names are fixed by the render contract, section
 
 | Secret | Keys |
 |---|---|
-| `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `basic-auth-hmac-secret`, `metrics-bearer-token`, optional `admin-jwt-viewer-secret` |
+| `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `basic-auth-hmac-secret`, `metrics-bearer-token`, optional `admin-jwt-viewer-secret` (the two admin keys only where a control plane runs) |
+| `ferrum-edge-dp-credentials` | `admin-jwt-secret` (`edgeDpAdminJwt`): the data planes' own admin key, cp-dp mode with Kubernetes data planes only |
 | `ferrum-edge-db` | `url` |
 | `ferrum-edge-admin-tls` | `tls.crt`, `tls.key`, `ca.crt` |
 | `ferrum-edge-frontend-tls` | `tls.crt`, `tls.key` (with frontend TLS) |
@@ -184,10 +185,14 @@ The plan for `staging` has these steps, in order:
 5. `verify`: health requests inside the pods (`ferrum-edge health` in an Edge pod, Foundry
    `/api/health/ready`, Nexus `/api/health`), and `helm status` of the `ferrum-postgres` release.
 
-`render` warns BST-4107: the Edge NetworkPolicy admits the admin port only from Foundry,
-Nexus and data-plane pods. If Prometheus scrapes it, add a NetworkPolicy of your own that admits
-your Prometheus pods to the admin port. `networkPolicy.allowedNamespaceSelectors` is combined
-with the pod selectors (AND), so setting it would cut off Foundry, Nexus and data planes.
+`render` warns BST-4107: the Edge NetworkPolicy admits the admin port only from Foundry and
+Nexus pods. Data-plane pods reach the control plane's CP/DP gRPC port (50051) only, through
+Bastion's `ferrum-cp-grpc-from-dp` NetworkPolicy (`manifests/network-policies.yaml`), and hold
+none of the control plane's admin credentials: their admin JWT key is `edgeDpAdminJwt` (generated
+by the `distributed` and `hybrid` profiles) and their admin API listens on loopback only. If
+Prometheus scrapes the control plane, add a NetworkPolicy of your own that admits your Prometheus
+pods to the admin port. `networkPolicy.allowedNamespaceSelectors` is combined with the pod
+selectors (AND), so setting it would cut off Foundry and Nexus.
 
 ### Evaluation without an identity provider
 
@@ -216,7 +221,7 @@ environment, and a protected one refuses static auth (BST-3011, exit 5).
 | Service | Address | Notes |
 |---|---|---|
 | Edge proxy | Service `ferrum-edge-ferrum-gateway`, port 80 (443 with frontend TLS) | type from `kubernetes.serviceType` |
-| Edge admin API | `https://ferrum-edge-ferrum-gateway-admin.<namespace>.svc:9443` | TLS only, private CA in `ferrum-edge-admin-tls`; NetworkPolicy admits Foundry, Nexus and data planes |
+| Edge admin API | `https://ferrum-edge-ferrum-gateway-admin.<namespace>.svc:9443` | TLS only, private CA in `ferrum-edge-admin-tls`; NetworkPolicy admits Foundry and Nexus (data planes reach the control plane's gRPC port only) |
 | Foundry | Service `ferrum-foundry`, port 80 | ClusterIP |
 | Nexus | Service `ferrum-nexus`, port 80 | ClusterIP |
 

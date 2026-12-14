@@ -32,4 +32,5 @@ spec:
     secrets:
       edgeAdminJwt: {generate: {}}
       edgeCpDpJwt: {generate: {}}
+      edgeDpAdminJwt: {generate: {}}
       edgeMetricsBearer: {generate: {}}

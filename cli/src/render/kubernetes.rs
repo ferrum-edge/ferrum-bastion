@@ -57,6 +57,11 @@ pub const FRONTEND_TLS_SECRET: &str = "ferrum-edge-frontend-tls";
 /// gateway-http3).
 pub const HTTP3_PORT: u16 = 443;
 pub const CONFIG_MAP: &str = "ferrum-edge-resources";
+/// Bastion's NetworkPolicy admitting data-plane pods to the control plane's gRPC port only.
+pub const CP_GRPC_POLICY: &str = "ferrum-cp-grpc-from-dp";
+pub const NETWORK_POLICIES: &str = "manifests/network-policies.yaml";
+/// The control plane's gRPC listener (`ports.cpGrpc`, chart default).
+pub const CP_GRPC_PORT: u16 = 50051;
 pub const POSTGRES_RELEASE: &str = "ferrum-postgres";
 
 /// Pod label that admits a pod (in the target namespace) through the Foundry / Nexus
@@ -163,6 +168,26 @@ pub fn admin_release(eff: &Effective, t: &Target) -> Option<&'static str> {
         .into_iter()
         .find(|(_, m)| *m != "dp")
         .map(|(r, _)| r)
+}
+
+/// The admin TLS Secret a release mounts. Data planes get none: their admin API binds loopback
+/// only (no Service, no NetworkPolicy peer), and the Secret holds the private key the control
+/// plane serves its admin API (to Foundry and Nexus) with.
+fn release_admin_tls_secret(eff: &Effective, mode: &str) -> Option<String> {
+    if mode == "dp" {
+        None
+    } else {
+        admin_tls_secret(eff)
+    }
+}
+
+/// Secret name/key of the data planes' own admin JWT key (`edgeDpAdminJwt`).
+fn dp_admin_jwt_ref(eff: &Effective, secrets: &[K8sSecret]) -> Option<(String, String)> {
+    if let Some(d) = secretplan::edge_direct_ref(eff, secretplan::EDGE_DP_ADMIN_JWT) {
+        return Some(d);
+    }
+    find_secret(secrets, secretplan::EDGE_DP_CREDENTIALS)
+        .map(|s| (s.effective_name(), "admin-jwt-secret".to_string()))
 }
 
 fn admin_tls_secret(eff: &Effective) -> Option<String> {
@@ -332,9 +357,10 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     let mut generated_tls = Vec::new();
     let edge = &eff.products.edge;
     let edge_rels = edge_releases(eff, t);
-    if edge.admin_tls_mode() == TlsMode::Generated && !edge_rels.is_empty() {
+    let admin_rels = admin_tls_releases(eff, t);
+    if edge.admin_tls_mode() == TlsMode::Generated && !admin_rels.is_empty() {
         let mut sans = Vec::new();
-        for (r, _) in &edge_rels {
+        for r in &admin_rels {
             for s in crate::tls::service_sans(&admin_service(r), &ns) {
                 if !sans.contains(&s) {
                     sans.push(s);
@@ -391,6 +417,9 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     if secrets.iter().any(|s| s.mode == K8sSecretMode::External) {
         manifests.push("manifests/external-secrets.yaml".to_string());
     }
+    if runs_cp_release(eff, t) {
+        manifests.push(NETWORK_POLICIES.to_string());
+    }
     Ok((
         Layout {
             context: k.context.clone(),
@@ -413,9 +442,48 @@ pub fn layout(ctx: &Context, t: &Target) -> Result<(Layout, Vec<Diagnostic>)> {
     ))
 }
 
+/// Edge releases of a target that mount the admin TLS Secret (every one but `dp`).
+fn admin_tls_releases(eff: &Effective, t: &Target) -> Vec<&'static str> {
+    edge_releases(eff, t)
+        .into_iter()
+        .filter(|(_, m)| *m != "dp")
+        .map(|(r, _)| r)
+        .collect()
+}
+
+/// Whether a target renders the `ferrum-cp` release (cp-dp mode).
+fn runs_cp_release(eff: &Effective, t: &Target) -> bool {
+    edge_releases(eff, t).iter().any(|(_, m)| *m == "cp")
+}
+
+/// `manifests/network-policies.yaml`: data-plane pods may reach the control plane's gRPC port
+/// and nothing else of it. The vendored chart turns every `networkPolicy.allowedPodSelectors`
+/// entry into one rule for the admin and gRPC ports together, so the `ferrum-cp` release lists
+/// only the admin API's clients (Foundry, Nexus) and this policy, which Kubernetes unions with
+/// the chart's, admits the data planes on 50051.
+fn network_policies(ctx: &Context, lay: &Layout) -> Value {
+    let eff = ctx.eff;
+    json!([{
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": CP_GRPC_POLICY, "namespace": lay.namespace, "labels": k8s_labels(eff)},
+        "spec": {
+            "podSelector": {"matchLabels": {
+                "app.kubernetes.io/name": GATEWAY_CHART_NAME,
+                "app.kubernetes.io/instance": "ferrum-cp",
+            }},
+            "policyTypes": ["Ingress"],
+            "ingress": [{
+                "from": [{"podSelector": pod_selector("ferrum-dp")}],
+                "ports": [{"protocol": "TCP", "port": CP_GRPC_PORT}],
+            }],
+        },
+    }])
+}
+
 fn needs_certificates(eff: &Effective, t: &Target) -> bool {
     let e = &eff.products.edge;
-    (e.admin_tls_mode() == TlsMode::CertManager && !edge_releases(eff, t).is_empty())
+    (e.admin_tls_mode() == TlsMode::CertManager && !admin_tls_releases(eff, t).is_empty())
         || (e.mode() == EdgeMode::CpDp && e.grpc_tls_mode() == TlsMode::CertManager && t.runs_cp())
 }
 
@@ -483,7 +551,9 @@ fn edge_values(
         v["resources"] = r;
     }
     let consumers = mode != "dp" && (eff.foundry_enabled() || eff.nexus_enabled()) && t.runs_cp();
-    let admin_tls = admin_tls_secret(eff);
+    // A data-plane release never mounts the admin TLS Secret (its private key belongs to the
+    // control plane); its admin API stays on loopback.
+    let admin_tls = release_admin_tls_secret(eff, mode);
     let used = secretplan::used_secrets(eff);
     // Monitoring needs are settled before the admin values: the chart's ServiceMonitor scrapes
     // /metrics through the admin ClusterIP Service, so a release that renders one must also enable
@@ -511,7 +581,9 @@ fn edge_values(
     let service_monitor =
         want_sm && (admin_tls.is_some() || (consumers && metrics_bearer.is_none()));
     if want_sm && !service_monitor {
-        let why = if metrics_bearer.is_some() {
+        let why = if mode == "dp" {
+            "ServiceMonitor disabled for the data-plane release: data planes keep the admin API on loopback and hold no admin TLS key"
+        } else if metrics_bearer.is_some() {
             "ServiceMonitor disabled: the chart sends the metrics bearer token only over admin HTTPS (set products.edge.admin.tls)"
         } else {
             "ServiceMonitor disabled: without admin TLS the admin listener is exposed through a Service only for Foundry/Nexus, never for scraping alone (set products.edge.admin.tls)"
@@ -548,13 +620,18 @@ fn edge_values(
             np_selectors.push(pod_selector("ferrum-nexus"));
         }
     }
-    if mode == "cp" {
-        np_selectors.push(pod_selector("ferrum-dp"));
-    }
-    if used.contains(EDGE_ADMIN_JWT)
-        && let Some((name, key)) =
-            edge_key_ref(eff, &lay.secrets, EDGE_ADMIN_JWT, "admin-jwt-secret")
-    {
+    // Data planes reach the control plane's gRPC port only, through the Bastion-owned
+    // NetworkPolicy of `manifests/network-policies.yaml`: the chart admits every allowed peer
+    // to the admin port as well, which would let a data plane call the admin API.
+    let admin_jwt = if mode == "dp" {
+        // Never the control plane's key, which authorizes configuration writes fleet-wide.
+        dp_admin_jwt_ref(eff, &lay.secrets)
+    } else if used.contains(EDGE_ADMIN_JWT) {
+        edge_key_ref(eff, &lay.secrets, EDGE_ADMIN_JWT, "admin-jwt-secret")
+    } else {
+        None
+    };
+    if let Some((name, key)) = admin_jwt {
         admin["jwtSecret"] = json!({"existingSecret": {"name": name, "key": key}});
     }
     v["admin"] = admin;
@@ -699,7 +776,10 @@ fn edge_values(
     }
     // The vendored chart has no first-class value for the viewer key: deliver it through
     // extraEnv from the credentials Secret (only when declared; never generated by default).
-    if used.contains(EDGE_ADMIN_JWT_VIEWER)
+    // Never to a data plane: it is the control plane's key, and a data plane's admin API stays
+    // on loopback.
+    if mode != "dp"
+        && used.contains(EDGE_ADMIN_JWT_VIEWER)
         && let Some((name, key)) = edge_key_ref(
             eff,
             &lay.secrets,
@@ -731,7 +811,7 @@ fn edge_values(
         m["dashboards"] = json!({"enabled": p.dashboards.unwrap_or(false)});
         v["metrics"] = m;
         diags.push(
-            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus/data-plane pods; for Prometheus scrapes add a NetworkPolicy of your own that admits your Prometheus pods to the admin port (networkPolicy.allowedNamespaceSelectors would also confine the Foundry/Nexus/data-plane selectors to those namespaces)")
+            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus pods; for Prometheus scrapes add a NetworkPolicy of your own that admits your Prometheus pods to the admin port (networkPolicy.allowedNamespaceSelectors would also confine the Foundry/Nexus selectors to those namespaces)")
                 .target(&t.name),
         );
     }
@@ -1059,9 +1139,9 @@ fn certificates(ctx: &Context, t: &Target, lay: &Layout) -> Value {
             "spec": {"secretName": name, "dnsNames": dns, "ipAddresses": ips, "issuerRef": issuer, "usages": ["server auth", "digital signature", "key encipherment"]},
         }));
     };
-    if edge.admin_tls_mode() == TlsMode::CertManager && !edge_releases(eff, t).is_empty() {
+    if edge.admin_tls_mode() == TlsMode::CertManager && !admin_tls_releases(eff, t).is_empty() {
         let mut sans = Vec::new();
-        for (r, _) in edge_releases(eff, t) {
+        for r in admin_tls_releases(eff, t) {
             for s in crate::tls::service_sans(&admin_service(r), &lay.namespace) {
                 if !sans.contains(&s) {
                     sans.push(s);
@@ -1350,6 +1430,14 @@ fn check_calls(objects: &[RenderedObject], present: bool) -> String {
     let mut s = String::new();
     for o in objects {
         let Some(secret) = &o.produces else {
+            // An object no controller writes a Secret for (the NetworkPolicy): its labels only.
+            s.push_str(&format!(
+                "check_object {} {} {} BST-5305{}\n",
+                o.kind,
+                sq(&o.resource),
+                sq(&o.name),
+                if present { " present" } else { "" }
+            ));
             continue;
         };
         s.push_str(&format!(
@@ -1777,6 +1865,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
             "manifests/external-secrets.yaml",
             external_secrets(ctx, &lay),
         ),
+        (NETWORK_POLICIES, network_policies(ctx, &lay)),
     ] {
         if !lay.manifests.iter().any(|m| m == file) {
             continue;
@@ -2008,6 +2097,7 @@ pub fn deployed_inventory(
         const KNOWN_MANAGED: &[&str] = &[
             "ferrum-postgres-credentials",
             "ferrum-edge-credentials",
+            secretplan::EDGE_DP_CREDENTIALS,
             "ferrum-edge-db",
             "ferrum-foundry-credentials",
             "ferrum-foundry-oauth2-proxy",

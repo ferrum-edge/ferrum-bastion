@@ -49,9 +49,7 @@ metrics:
       serverName: ferrum-cp-ferrum-gateway-admin.ferrum-edge.svc
 mode: cp
 networkPolicy:
-  allowedPodSelectors:
-  - matchLabels:
-      app.kubernetes.io/instance: ferrum-dp
+  allowedPodSelectors: []
   enabled: true
 podAnnotations:
   bastion.ferrumedge.com/db-ownership: referenced

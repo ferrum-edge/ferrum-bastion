@@ -17,10 +17,6 @@ spec:
   - ferrum-cp-ferrum-gateway-admin.ferrum-edge.svc
   - ferrum-cp-ferrum-gateway-admin.ferrum-edge.svc.cluster.local
   - localhost
-  - ferrum-dp-ferrum-gateway-admin
-  - ferrum-dp-ferrum-gateway-admin.ferrum-edge
-  - ferrum-dp-ferrum-gateway-admin.ferrum-edge.svc
-  - ferrum-dp-ferrum-gateway-admin.ferrum-edge.svc.cluster.local
   ipAddresses:
   - 127.0.0.1
   issuerRef:
