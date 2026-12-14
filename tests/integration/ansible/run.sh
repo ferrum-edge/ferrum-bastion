@@ -1139,6 +1139,35 @@ rm -rf -- "$np"
 record "ferrum_nexus before SELinux relabeling: refuses a symlinked data directory, one whose name needs escaping or ends in a newline, a mount nested in it, and an overlap with an Edge state directory (either way, the same directory, through a symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory, also one that hides a volume, or of the data directory, a bind of part of the data directory inside Edge, recorded in bastion.json or used by an installed Edge unit); a fresh host, an existing directory, a volume mounted at the data directory, an unrelated directory bound there or inside Edge, a prefix-sibling Edge directory and a recorded Edge directory beside it pass (26 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
+# ferrum_edge's settings files per mode, rendered on the controller: a data plane never gets the
+# database URL (value, native reference or container --env), a control plane does.
+t0=$(now)
+sbm="$work/secrets-by-mode"
+# render_mode <name> <mode> [scenario_refs JSON]
+render_mode() {
+  local name=$1 mode=$2 refs=${3:-'{}'} log="$work/secrets-by-mode-$1.log"
+  mkdir -p "$sbm/$name"
+  BASTION_SECRET_EDGE_ADMIN_JWT=sbm-admin BASTION_SECRET_EDGE_CP_DP_JWT=sbm-cpdp \
+    BASTION_SECRET_EDGE_DB_URL=sbm-db-url BASTION_SECRET_EDGE_METRICS_BEARER=sbm-metrics \
+    ansible-playbook -i localhost, "$here/secrets-by-mode.yml" \
+    -e "{\"bundle\": \"$bundle\", \"out_dir\": \"$sbm/$name\", \"scenario_mode\": \"$mode\", \"scenario_refs\": $refs}" \
+    >"$log" 2>&1 || { tail -30 "$log" >&2; die "secrets-by-mode $name: render failed"; }
+}
+render_mode dp dp
+render_mode dp-ref dp '{"FERRUM_DB_URL": {"vault": "secret/ferrum/db#url"}}'
+render_mode cp cp
+render_mode cp-ref cp '{"FERRUM_DB_URL": {"vault": "secret/ferrum/db#url"}}'
+for name in dp dp-ref; do
+  ! grep -q 'FERRUM_DB_URL\|sbm-db-url' "$sbm/$name"/* || die "secrets-by-mode $name: a data plane got the database URL"
+  grep -q '^FERRUM_CP_DP_GRPC_JWT_SECRET="sbm-cpdp"$' "$sbm/$name/ferrum-edge.secrets.env" \
+    || die "secrets-by-mode $name: the data plane lost its gRPC JWT secret"
+done
+grep -q '^FERRUM_DB_URL="sbm-db-url"$' "$sbm/cp/ferrum-edge.secrets.env" || die "secrets-by-mode cp: no database URL"
+grep -q '^FERRUM_DB_URL_VAULT="secret/ferrum/db#url"$' "$sbm/cp-ref/ferrum-edge.env" \
+  || die "secrets-by-mode cp-ref: no database URL reference"
+! grep -q 'sbm-db-url' "$sbm/cp-ref/ferrum-edge.secrets.env" || die "secrets-by-mode cp-ref: value written beside its reference"
+record "ferrum_edge secrets by mode: dp gets no database URL, cp does (controller)" pass "$(elapsed "$t0" "$(now)")"
+
 if [[ $static_only -eq 1 ]]; then
   status="PASS (static only)"
   exit 0
