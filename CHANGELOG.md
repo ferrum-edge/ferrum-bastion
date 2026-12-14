@@ -306,6 +306,12 @@ All notable changes to this project are documented here. The format follows
   are now probed per route with curl, Anvil is not run on an empty suite, and a suite route without
   its own result in the Anvil report fails acceptance (#40, #41). The curl route probes now ignore
   proxy environment variables and fail a route whose transfer breaks after the status line.
+- Compose production overlay: Foundry's Sign out looped on `/oauth2/sign_out` and Continue with SSO
+  returned to `/oauth2/start` after every login. nginx sent `X-Auth-Request-Redirect: $request_uri`
+  to oauth2-proxy under `/oauth2/`, which oauth2-proxy uses as the post-action target when there is
+  no `rd`, so each endpoint redirected to itself. nginx now clears the header there, as it already
+  did for the `auth_request` subrequest; oauth2-proxy falls back to `/`.
+
 - Compose: every target's private network defaulted to `10.231.0.0/24`, and Docker refuses a second
   network with an overlapping pool, so a second stack or environment on the same Docker host (the
   Compose guide's stack B, or `dev` and `qa`) failed at `deploy` with `Pool overlaps`. Without
