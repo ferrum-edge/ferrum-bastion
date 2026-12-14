@@ -30650,3 +30650,25 @@ fn vm_foundry_without_edge_is_refused_but_destroy_still_runs() {
     );
     assert!(!doc.to_string().contains("BST-3079"), "{doc:#}");
 }
+
+/// `site.yml` rolls the Edge hosts one at a time (issue #43), so its timeout is the per-command
+/// timeout for every host of the target.
+#[test]
+fn site_playbook_timeout_covers_every_host_of_the_rolling_deploy() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let fake = vm_fake();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--timeout", "30"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let calls = fake.calls();
+    let mut site: Vec<(bool, u64)> = find(&calls, &["ansible-playbook", "playbooks/site.yml"])
+        .iter()
+        .map(|c| {
+            let dc1 = c.cwd.as_deref().is_some_and(|p| p.ends_with("dc1"));
+            (dc1, c.timeout.as_secs())
+        })
+        .collect();
+    site.sort();
+    // dc1 has two hosts, dc2 one.
+    assert_eq!(site, vec![(false, 30), (true, 60)]);
+}

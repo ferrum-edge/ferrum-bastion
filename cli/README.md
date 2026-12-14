@@ -22,7 +22,7 @@ ferrum-bastion deploy --env dev
 | `-o, --output human\|json` | output format |
 | `--non-interactive` | never prompt; implied when stdin is not a terminal or `CI` is set |
 | `--state-dir <DIR>` | state directory (default `.bastion/` next to the stack file) |
-| `--timeout <SECS>` | timeout of every external command and of Helm/Compose waits (default 600). Each command runs in its own process group, killed as a whole on timeout. Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes) is forwarded to the running command's group as SIGINT, exactly once, and the run stops with BST-6005 once that command exits (at most 60 s later, then it is killed). A second one kills the command and exits with status 130 at once. Tools run without a terminal and cannot prompt (see "Tools never prompt" below) |
+| `--timeout <SECS>` | timeout of every external command and of Helm/Compose waits (default 600); a VM target's `site.yml` run, which rolls its hosts one at a time, gets it once per host. Each command runs in its own process group, killed as a whole on timeout. Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes) is forwarded to the running command's group as SIGINT, exactly once, and the run stops with BST-6005 once that command exits (at most 60 s later, then it is killed). A second one kills the command and exits with status 130 at once. Tools run without a terminal and cannot prompt (see "Tools never prompt" below) |
 | `--max-parallel <N>` | targets deployed concurrently within a wave (default `rollout.maxParallel` or 4) |
 | `-v, --verbose` | print each external command line to stderr (argv only; secret values never reach argv) |
 
