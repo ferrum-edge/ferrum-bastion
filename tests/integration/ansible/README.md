@@ -111,12 +111,14 @@ custom-named and symlinked identity file; plain, volume, sibling, nested and esc
 `nexus-selinux-paths.yml` runs the role's check before that relabeling (also run by the `site.yml`
 and `upgrade.yml` preflights) against fixture paths, a fixture mount table, a fixture ownership
 record and a fixture Edge unit: a symlinked data directory, one whose name needs escaping or ends in
-a newline, a mount nested in it, and an overlap with an Edge state directory (either way, through a
+a newline, a mount nested in it, an identity file name that is not a plain name, and an overlap with
+an Edge state directory (either way, through a
 symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory (also
 one hiding a volume) or of the data directory, a bind of part of the data directory inside Edge,
 recorded in `bastion.json` or used by an installed Edge unit) are refused; a fresh host, an existing
 directory, a volume mounted at the data directory, an unrelated directory bound there or inside
-Edge, a prefix-sibling Edge directory and a recorded Edge directory beside it pass. Real bind mounts
+Edge, a prefix-sibling Edge directory, a recorded Edge directory beside it and a custom identity
+file name pass. Real bind mounts
 were checked on a VM (they need root), the fixture mount table stands in for them here.
 
 ## What is proven, and what is not
