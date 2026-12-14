@@ -412,10 +412,18 @@ ferrum-bastion destroy --env staging --confirm staging --delete-data
 
 Without `--delete-data`, `destroy` uninstalls the Helm releases in reverse order and deletes
 Bastion's ExternalSecrets and Certificates with the Secrets their controllers wrote for them, the
-Bastion-managed Secrets (including generated TLS), the file-mode ConfigMap and the Lease.
-PersistentVolumeClaims are kept. `--delete-data` also deletes the PVCs of `ferrum-postgres` and
-`ferrum-nexus`, and the namespace if Bastion created it. Referenced Secrets and databases are never
-touched. Protected environments also need `--allow-protected`.
+Bastion-managed Secrets (including generated TLS), the file-mode ConfigMap and the Lease. It keeps
+the data and what is needed to use it again: the PersistentVolumeClaims, the generated PostgreSQL
+superuser password in `ferrum-postgres-credentials`, and the Nexus secret key in
+`ferrum-nexus-credentials` with the `ferrum-nexus-key-marker` ConfigMap (and, when
+`ferrum-postgres-credentials` is missing or has no `postgres-password`, the `ferrum-edge-db` /
+`ferrum-nexus-db` URL Secrets, which hold a copy of that password). The CLI lists each kept object
+with the reason. `--delete-data` also deletes the PVCs of `ferrum-postgres` and `ferrum-nexus` and
+those Secrets. It deletes the namespace only if Bastion created it (`kubernetes.createNamespace`)
+and nothing is left in it that Bastion does not own or had to keep: a namespace that still holds
+other workloads, or the Nexus key kept for a referenced external database, stays and is reported.
+Referenced Secrets and databases are never touched. Protected environments also need
+`--allow-protected`.
 
 ## See also
 
