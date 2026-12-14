@@ -671,22 +671,23 @@ fi
 host_port="$http_host_port"; scheme=http
 [ "$https_enabled" = true ] && { host_port="$https_host_port"; scheme=https; }
 
-probe() {  # probe <host> <path> -> prints "<code>\t<x-gateway-error>"
-  local host="$1" path="$2" hdr code gwerr target
+probe() {  # probe <host> <path> -> prints "<code>\t<curl exit>\t<x-gateway-error>"
+  local host="$1" path="$2" hdr code gwerr target crc=0
   hdr="$(mktemp)"
   if [ "$scheme" = https ]; then
     target="localhost"; [ -n "$host" ] && target="$host"
     code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --noproxy '*' --path-as-is \
-      "${curl_tls[@]}" --resolve "$target:$host_port:127.0.0.1" "https://$target:$host_port$path" 2>/dev/null || true)"
+      "${curl_tls[@]}" --resolve "$target:$host_port:127.0.0.1" "https://$target:$host_port$path" 2>/dev/null)" || crc=$?
   else
     local hargs=()
     [ -n "$host" ] && hargs=(-H "Host: $host")
     code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --noproxy '*' --path-as-is \
-      "${hargs[@]+"${hargs[@]}"}" "http://127.0.0.1:$host_port$path" 2>/dev/null || true)"
+      "${hargs[@]+"${hargs[@]}"}" "http://127.0.0.1:$host_port$path" 2>/dev/null)" || crc=$?
   fi
   gwerr="$(tr -d '\r' <"$hdr" | sed -n 's/^[Xx]-[Gg]ateway-[Ee]rror: *//p' | tail -n1)"
   rm -f "$hdr"
-  printf '%s\t%s\n' "${code:-000}" "${gwerr:-}"
+  # curl prints the status even when the transfer then fails (truncated body, timeout): keep its exit code.
+  printf '%s\t%s\t%s\n' "${code:-000}" "$crc" "${gwerr:-}"
 }
 
 pass=0 fail=0 skipped=0
@@ -732,16 +733,18 @@ while IFS="$us" read -r rid rstatus rkind rpath rhost rexpect rskip; do
     continue
   fi
   if grep -Fxq -- "$rid" "$suite_ids"; then
-    by=anvil; gwerr=""
+    by=anvil; gwerr=""; crc=0
     code="$(awk -F'\t' -v id="$rid" '$1 == id { print $2; exit }' "$anvil_codes")"
     [ -n "$code" ] || code="-"
   else
     by=""
-    IFS="$(printf '\t')" read -r code gwerr < <(probe "$rhost" "$rpath")
+    IFS="$(printf '\t')" read -r code crc gwerr < <(probe "$rhost" "$rpath")
   fi
   note=""
   if [ "$code" = "-" ]; then
     res=FAIL; note="no result for this route in the Anvil report (06-acceptance/anvil/)"
+  elif [ "$code" != 000 ] && [ "$crc" != 0 ]; then
+    res=FAIL; note="transfer failed after the response status (curl exit $crc: truncated or timed out)"
   elif [ "$rexpect" = 503 ]; then
     if [ "$code" = 503 ]; then res=PASS; note="refused placeholder answers 503 (fail closed)"; else res=FAIL; note="refused placeholder should answer 503"; fi
   elif [ "$code" = 000 ]; then
