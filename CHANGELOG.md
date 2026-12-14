@@ -237,6 +237,12 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- `examples/aws-vm-fleet` plans again: the blueprint's HTTPS listener is on by default and needs
+  frontend TLS, which the example did not supply, so the first `provision` plan failed with
+  `enable_https_listener needs frontend TLS`. The example now passes placeholder
+  `FERRUM_FRONTEND_TLS_CERT_SOURCE` / `FERRUM_FRONTEND_TLS_KEY_SOURCE` Secrets Manager references
+  and lists that secret in `secret_arns`, and `tests/terraform/aws/run.sh` plans and applies the
+  blueprint (mocked provider) with the example's rendered inputs.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)

@@ -234,6 +234,12 @@ default). From outside that network, `verify` reports every endpoint `skipped`: 
 no check passed and at least one was skipped is not verified, never `ok`, and `verify` exits 4.
 Verify from inside the network.
 
+The blueprint's HTTPS listener is on by default (`enable_https_listener`), and its plan refuses it
+without frontend TLS. The example therefore passes `FERRUM_FRONTEND_TLS_CERT_SOURCE` /
+`FERRUM_FRONTEND_TLS_KEY_SOURCE` (`aws://` Secrets Manager references) in `edge_env` and lists that
+secret in `secret_arns`: replace the placeholder account and secret names with yours, or set
+`enable_https_listener: false` for an HTTP-only fleet.
+
 `apply --env <env>` is `provision` followed by `deploy` (and its verification) in one run, with the
 same confirmation before anything is applied.
 
