@@ -34,13 +34,13 @@
     src: "{{ ferrum_edge_mountinfo_path }}"
   register: ferrum_edge_relabel_mountinfo
 
-# Mount points in mountinfo escape space, tab, newline and backslash as octal; compare escaped.
+# The state directory is limited to plain path characters (asserted below), so its mountinfo form
+# needs no octal escaping; a nested mount point may carry escapes and only has to share the prefix.
 - name: Find mounts nested in the state directory
   ansible.builtin.set_fact:
     ferrum_edge_relabel_nested_mounts: >-
       {%- set real = ferrum_edge_relabel_state_real.stdout | default('', true) or ferrum_edge_state_dir -%}
-      {%- set root = real | regex_replace('/+$', '') | replace('\\', '\\134') | replace(' ', '\\040')
-                     | replace('\t', '\\011') | replace('\n', '\\012') -%}
+      {%- set root = real | regex_replace('/+$', '') -%}
       {%- set found = [] -%}
       {%- for line in (ferrum_edge_relabel_mountinfo.content | b64decode).splitlines() -%}
       {%- set fields = line.split(' ') -%}
@@ -53,6 +53,8 @@
 - name: Refuse relabeling paths Edge does not own alone
   ansible.builtin.assert:
     that:
+      - ferrum_edge_state_dir is match('^/[A-Za-z0-9._/-]+$')
+      - (ferrum_edge_relabel_state_real.stdout | default('', true) or ferrum_edge_state_dir) is match('^/[A-Za-z0-9._/-]+$')
       - not ferrum_edge_relabel_state_stat.stat.exists
         or (ferrum_edge_relabel_state_stat.stat.isdir and not ferrum_edge_relabel_state_stat.stat.islnk)
       - ferrum_edge_relabel_nested_mounts | length == 0
@@ -62,7 +64,7 @@
       SELinux is enabled on {{ inventory_hostname }}, so the Edge container relabels
       ferrum_edge_state_dir ({{ ferrum_edge_state_dir }}) recursively and ferrum_edge_resources_path
       ({{ ferrum_edge_resources_path }}) with a private label. Refusing: the state directory must be a
-      real directory (not a symlink) without nested mounts
+      real directory (not a symlink) named with letters, digits and . _ / - only, without nested mounts
       ({{ ferrum_edge_relabel_nested_mounts | join(', ') | default('none', true) }}), and the resources
       path must name a file, not a directory.
     quiet: true

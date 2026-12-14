@@ -711,10 +711,11 @@ record "ferrum_edge container mounts: private SELinux label on the validation ca
   pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_edge's check before that relabeling (tasks/selinux_paths.yml), on the controller against
-# fixture paths and a fixture mount table: the state directory must be a real directory without
-# nested mounts and the resources path must name a file.
+# fixture paths and a fixture mount table: the state directory must be a real directory with a
+# plain name and without nested mounts, and the resources path must name a file. The fixtures live
+# under TMPDIR because the checkout's own path may contain characters the check refuses.
 t0=$(now)
-sp="$work/selinux-paths"
+sp=$(mktemp -d "${TMPDIR:-/tmp}/bastion-selinux-paths.XXXXXX")
 selinux_paths() { # selinux_paths <name> <pass|refuse> [ansible-playbook args...]
   local name=$1 expect=$2 rc=0 log="$work/selinux-paths-$1.log"
   shift 2
@@ -726,7 +727,7 @@ selinux_paths() { # selinux_paths <name> <pass|refuse> [ansible-playbook args...
     refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing: the state directory must be a' "$log" ;;
   esac || { tail -30 "$log" >&2; die "selinux-paths $name: expected $expect (exit $rc)"; }
 }
-rm -rf -- "$sp"; mkdir -p "$sp/var-lib-ferrum" "$sp/etc-ferrum" "$sp/shared"
+mkdir -p "$sp/var-lib-ferrum" "$sp/etc-ferrum" "$sp/shared" "$sp/var lib ferrum"
 sp_real=$(cd "$sp" && pwd -P)
 printf '22 1 253:0 / / rw,relatime shared:1 - xfs /dev/vda3 rw\n' >"$sp/mountinfo"
 selinux_paths fresh pass
@@ -736,7 +737,7 @@ printf '30 22 253:0 / %s/var-lib-ferrum rw,relatime shared:2 - xfs /dev/vdb rw\n
 selinux_paths state-dir-is-a-mount pass # a dedicated volume at the state directory itself
 printf '31 30 253:0 /srv %s/var-lib-ferrum/shared\\040data rw,relatime shared:3 - xfs /dev/vdc rw\n' "$sp_real" >>"$sp/mountinfo"
 selinux_paths nested-mount refuse
-grep -qF "$sp_real/var-lib-ferrum/shared\\040data" "$work/selinux-paths-nested-mount.log" || die "the refusal does not name the nested mount"
+grep -qF "$sp_real/var-lib-ferrum/shared" "$work/selinux-paths-nested-mount.log" || die "the refusal does not name the nested mount"
 head -2 "$sp/mountinfo" >"$sp/mountinfo.tmp" && mv "$sp/mountinfo.tmp" "$sp/mountinfo"
 selinux_paths resources-trailing-slash refuse -e "ferrum_edge_resources_path=$sp/etc-ferrum/"
 selinux_paths resources-directory refuse -e "ferrum_edge_resources_path=$sp/etc-ferrum"
@@ -746,7 +747,9 @@ ln -s "$sp/shared" "$sp/state-link"
 selinux_paths state-dir-symlink refuse -e "ferrum_edge_state_dir=$sp/state-link"
 selinux_paths state-dir-symlink-not-file-mode refuse -e "ferrum_edge_state_dir=$sp/state-link" -e ferrum_edge_mode=database
 selinux_paths resources-directory-not-file-mode pass -e "ferrum_edge_resources_path=$sp/etc-ferrum" -e ferrum_edge_mode=database
-record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, a mount nested in it, and a resources path that is a directory (trailing slash, directory, symlink to one); a fresh host, an existing document, a volume mounted at the state directory and non-file modes pass (10 scenarios on the controller)" \
+selinux_paths state-dir-with-space refuse -e "{\"ferrum_edge_state_dir\": \"$sp/var lib ferrum\"}"
+rm -rf -- "$sp"
+record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, one whose name needs escaping, a mount nested in it, and a resources path that is a directory (trailing slash, directory, symlink to one); a fresh host, an existing document, a volume mounted at the state directory and non-file modes pass (11 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external

@@ -72,6 +72,9 @@
             == item.value.label
           - (item.value.unit is search('--volume /etc/ferrum/resources\.yaml:/etc/ferrum/resources\.yaml:ro \\\\'))
             != item.value.label
+          # Every start refuses to relabel while a filesystem is mounted inside the state directory.
+          - (item.value.unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n"))
+            == item.value.label
           # Only role-owned paths are relabeled: no other mount carries a label option.
           - item.value.unit | regex_findall('--volume \S+[:,][zZ](?=\s)') | length
             == (2 if item.value.label else 0)

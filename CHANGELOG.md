@@ -236,7 +236,9 @@ All notable changes to this project are documented here. The format follows
   with a private container label (`Z`) when the host reports SELinux enabled, so file-mode
   deployments no longer fail validation with "Configuration file not found" (#9). Hosts without
   SELinux keep the unlabeled mounts and an unchanged unit. Before relabeling, the role refuses a
-  symlinked state directory, a mount nested in it, and a resources path that names a directory.
+  symlinked state directory, one whose name needs escaping, a mount nested in it, and a resources
+  path that names a directory; the unit itself refuses to start while a filesystem is mounted
+  inside the state directory.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
