@@ -436,10 +436,12 @@ All notable changes to this project are documented here. The format follows
   mounted at `/app/data` with a private container label (`Z`) when the host reports SELinux
   enabled, so Nexus no longer crash-loops with `SqliteError: unable to open database file` on an
   enforcing host (the container could not create its SQLite database in a `var_lib_t` directory).
-  Hosts without SELinux keep the unlabeled mount and an unchanged unit. Before relabeling, the role
-  refuses a data directory whose name needs escaping, has a filesystem mounted inside it, or
-  overlaps the Edge state directory (configured or resolved); the unit itself refuses to start while
-  a filesystem is mounted inside the (resolved) data directory.
+  Hosts without SELinux keep the unlabeled mount and an unchanged unit. Before any product changes,
+  `site.yml` and `upgrade.yml` (and the role) refuse a data directory whose name needs escaping, has
+  a filesystem mounted inside it, or overlaps an Edge state directory (configured, recorded in
+  `bastion.json` or named by an installed Edge unit; by resolved path and by device and inode); the
+  unit itself refuses to start unless the data directory still resolves to the checked path, and
+  while a filesystem is mounted inside it.
 
 ### Security
 

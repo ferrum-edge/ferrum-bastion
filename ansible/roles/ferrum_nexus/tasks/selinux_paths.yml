@@ -1,6 +1,7 @@
 # SELinux hosts only (ferrum_nexus_mount_relabel): the container mount relabels the data directory
 # recursively with a private label (`Z`). Refuse paths where that relabeling would reach beyond what
-# Nexus owns alone, before the directory is created or the unit is installed.
+# Nexus owns alone, before the directory is created or the unit is installed. site.yml and
+# upgrade.yml also run this file in their preflight plays, before any product changes.
 - name: Inspect the data directory the container relabels
   ansible.builtin.stat:
     path: "{{ ferrum_nexus_data_dir }}"
@@ -10,30 +11,82 @@
     get_attributes: false
   register: ferrum_nexus_relabel_data_stat
 
-# realpath resolves every existing component and keeps missing ones (the directory may not exist
-# yet), like ferrum_host's binding record; a failure stops the run instead of skipping the check.
-- name: Resolve the data directory
+# Resolves the data directory and every Edge state directory this host knows of (configured, recorded
+# in bastion.json, named by an installed ferrum-edge.service) with realpath, which resolves existing
+# components and keeps missing ones, and reports an overlap either way by path or by filesystem
+# identity: a (device, inode) shared with an ancestor catches bind-mount aliases of one directory.
+# Read-only; a failure (an unreadable record, say) stops the run instead of skipping the check.
+- name: Resolve the data directory and the Edge state directories
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
       - -c
-      - import os, sys; print(os.path.realpath(sys.argv[1]))
+      - |
+        import json, os, re, sys
+        data_cfg, edge_cfg, record_path, edge_unit_path = sys.argv[1:5]
+
+        def ids(real):
+            own, anc, p = None, set(), real
+            while True:
+                try:
+                    st = os.stat(p)
+                    anc.add((st.st_dev, st.st_ino))
+                    if p == real:
+                        own = (st.st_dev, st.st_ino)
+                except FileNotFoundError:
+                    pass
+                if p == "/":
+                    return own, anc
+                p = os.path.dirname(p)
+
+        def norm(p):
+            return re.sub(r"(?<=.)/$", "", re.sub(r"/+", "/", p))
+
+        def inside(a, b):
+            return (a + "/").startswith("/" if b == "/" else b + "/")
+
+        data = norm(os.path.realpath(data_cfg))
+        candidates = [("ferrum_edge_state_dir", edge_cfg)]
+        if os.path.isfile(record_path):
+            with open(record_path, encoding="utf-8") as f:
+                rec = json.load(f)
+            binding = (rec.get("dataDirBindings") or {}).get("edge") or {}
+            for key in ("realpath", "configured"):
+                if binding.get(key):
+                    candidates.append((record_path, binding[key]))
+            if (rec.get("dataDirs") or {}).get("edge"):
+                candidates.append((record_path, rec["dataDirs"]["edge"]))
+        if os.path.isfile(edge_unit_path):
+            with open(edge_unit_path, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            m = re.findall(r"(?m)^\s*WorkingDirectory=(\S+)\s*$", txt) or re.findall(r"--workdir\s+(\S+)", txt)
+            if m:
+                candidates.append((edge_unit_path, m[0]))
+        data_own, data_anc = ids(data)
+        edge, overlaps = [], []
+        for source, path in candidates:
+            real = norm(os.path.realpath(path))
+            entry = f"{path} ({source})" if norm(path) == real else f"{path} -> {real} ({source})"
+            if entry in edge:
+                continue
+            edge.append(entry)
+            own, anc = ids(real)
+            if (inside(data, real) or inside(real, data)
+                    or (own is not None and own in data_anc)
+                    or (data_own is not None and data_own in anc)):
+                overlaps.append(entry)
+        print(json.dumps({"data_real": data, "edge": edge, "overlaps": overlaps}))
       - "{{ ferrum_nexus_data_dir }}"
-  register: ferrum_nexus_relabel_data_real
+      - "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
+      - "{{ ferrum_nexus_host_record_path }}"
+      - "{{ ferrum_nexus_edge_unit_path }}"
+  register: ferrum_nexus_relabel_inspect
   changed_when: false
   check_mode: false
 
-# The Edge state directory as this host resolves it, so a symlinked parent cannot hide an overlap.
-- name: Resolve the Edge state directory
-  ansible.builtin.command:
-    argv:
-      - "{{ ansible_python_interpreter | default('python3') }}"
-      - -c
-      - import os, sys; print(os.path.realpath(sys.argv[1]))
-      - "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
-  register: ferrum_nexus_relabel_edge_real
-  changed_when: false
-  check_mode: false
+- name: Keep the resolved paths
+  ansible.builtin.set_fact:
+    ferrum_nexus_relabel: "{{ ferrum_nexus_relabel_inspect.stdout | from_json }}"
 
 - name: Read the mount table
   ansible.builtin.slurp:
@@ -53,24 +106,9 @@
       {%- set _ = found.append(fields[4]) -%}
       {%- endif -%}
       {%- endfor -%}
-      {{ found | unique | sort }}
+      {{ found | sort }}
 
 - name: Refuse relabeling paths Nexus does not own alone
-  vars:
-    # Both the configured and the resolved Edge state directory, without repeated or trailing slashes.
-    ferrum_nexus_relabel_edge_dirs: >-
-      {{ [ferrum_edge_state_dir | default('/var/lib/ferrum'), ferrum_nexus_relabel_edge_real.stdout | default('', true)]
-         | select | map('regex_replace', '/+', '/') | map('regex_replace', '(?<=.)/$', '') | unique | list }}
-    ferrum_nexus_relabel_overlaps: >-
-      {%- set data = ferrum_nexus_data_dir_resolved ~ '/' -%}
-      {%- set found = [] -%}
-      {%- for edge in ferrum_nexus_relabel_edge_dirs -%}
-      {%- set e = (edge ~ '/') | regex_replace('^//$', '/') -%}
-      {%- if data.startswith(e) or e.startswith(data) -%}
-      {%- set _ = found.append(edge) -%}
-      {%- endif -%}
-      {%- endfor -%}
-      {{ found }}
   ansible.builtin.assert:
     that:
       - ferrum_nexus_data_dir is match('^/[A-Za-z0-9._/-]+$')
@@ -78,14 +116,16 @@
       - ferrum_nexus_data_dir_resolved != '/'
       # Edge's state inside the Nexus data directory, or Nexus's inside it, would receive Nexus's
       # private label.
-      - ferrum_nexus_relabel_overlaps | length == 0
+      - ferrum_nexus_relabel.overlaps | length == 0
       - not ferrum_nexus_relabel_data_stat.stat.exists
         or (ferrum_nexus_relabel_data_stat.stat.isdir and not ferrum_nexus_relabel_data_stat.stat.islnk)
       - ferrum_nexus_relabel_nested_mounts | length == 0
     fail_msg: >-
       SELinux is enabled on {{ inventory_hostname }}, so the Nexus container relabels
-      ferrum_nexus_data_dir ({{ ferrum_nexus_data_dir }}) recursively with a private label. Refusing:
-      the data directory must be a real directory (not a symlink) named with letters, digits and
-      . _ / - only, without nested mounts ({{ ferrum_nexus_relabel_nested_mounts | join(', ') | default('none', true) }}),
-      apart from the Edge state directory ({{ ferrum_nexus_relabel_edge_dirs | join(', ') }}).
+      ferrum_nexus_data_dir ({{ ferrum_nexus_data_dir }} -> {{ ferrum_nexus_data_dir_resolved }}) recursively
+      with a private label. Refusing: the data directory must be a real directory (not a symlink) named
+      with letters, digits and . _ / - only, without nested mounts
+      ({{ ferrum_nexus_relabel_nested_mounts | join(', ') | default('none', true) }}), apart from the Edge
+      state directory (overlapping: {{ ferrum_nexus_relabel.overlaps | join(', ') | default('none', true) }};
+      checked: {{ ferrum_nexus_relabel.edge | join(', ') }}).
     quiet: true

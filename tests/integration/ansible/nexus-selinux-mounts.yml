@@ -61,21 +61,58 @@
             == item.value.label
           - (item.value.unit is search('\n  --volume /var/lib/ferrum-nexus:/app/data \\\\\n'))
             != item.value.label
-          # Every start refuses to relabel while a filesystem is mounted inside the data directory.
+          # Every start refuses unless the data directory still resolves to the checked path, and
+          # while a filesystem is mounted inside it.
+          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus\n"))
+            == item.value.label
           - (item.value.unit is search("\nExecStartPre=/usr/bin/awk .* /var/lib/ferrum-nexus /proc/self/mountinfo\n"))
             == item.value.label
-          - item.value.unit | regex_findall('ExecStartPre=') | length == (2 if item.value.label else 1)
+          - item.value.unit | regex_findall('ExecStartPre=') | length == (3 if item.value.label else 1)
           # The data directory is the only mount, so the only labeled one.
           - item.value.unit | regex_findall('--volume \S+[:,][zZ](?=\s)') | length
             == (1 if item.value.label else 0)
-          # ferrum_host reads the data directory back from the unit (record_data_dir_binding.yml,
-          # legacy_data_provenance.yml): the label suffix must not change what it reads.
-          - item.value.unit | regex_findall('--volume\s+([^\s:]+):/app/data(?::|\s|$)') == ['/var/lib/ferrum-nexus']
+          # Without the SELinux lines and the label, the labeled unit is the unlabeled one.
+          - >-
+            (item.value.unit
+             | regex_replace('(?m)^(# SELinux: |# resolves to |# \(the role checks|ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
+             | replace(':/app/data:Z ', ':/app/data ')) == rendered['disabled'].unit
         fail_msg: "nexus-selinux-mounts {{ item.key }}: {{ item.value.unit | regex_findall('(?:--volume|ExecStartPre=)\\S+') }}"
         quiet: true
       loop: "{{ rendered | dict2items }}"
       loop_control:
         label: "{{ item.key }}"
+
+    # ferrum_host reads the data directory back from the installed unit (legacy provenance; the
+    # binding record uses the same pattern): the label suffix must not change what it reads.
+    - name: Write the enforcing unit where ferrum_host's provenance task reads it
+      ansible.builtin.tempfile:
+        suffix: .service
+      register: provenance_unit
+
+    - name: Copy the enforcing unit there
+      ansible.builtin.copy:
+        content: "{{ rendered.enforcing.unit }}"
+        dest: "{{ provenance_unit.path }}"
+        mode: "0600"
+
+    - name: Run ferrum_host's legacy provenance task against it
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: legacy_data_provenance.yml
+      vars:
+        ferrum_host_nexus_unit_path: "{{ provenance_unit.path }}"
+        ferrum_host_edge_unit_path: "{{ provenance_unit.path }}.absent"
+
+    - name: Check ferrum_host reads the data directory from the labeled unit
+      ansible.builtin.assert:
+        that: ferrum_host_legacy_nexus_unit_dir == '/var/lib/ferrum-nexus'
+        fail_msg: "nexus-selinux-mounts provenance: read '{{ ferrum_host_legacy_nexus_unit_dir }}'"
+        quiet: true
+
+    - name: Remove the provenance unit copy
+      ansible.builtin.file:
+        path: "{{ provenance_unit.path }}"
+        state: absent
 
     # Without SELinux the unit is the one earlier releases installed: no new lines at all.
     - name: Check the unit without SELinux has no SELinux lines
@@ -112,4 +149,4 @@
 
     - name: Report the outcome
       ansible.builtin.debug:
-        msg: "nexus-selinux-mounts: ok ({{ rendered | length + 2 }} scenarios)"
+        msg: "nexus-selinux-mounts: ok ({{ rendered | length + 3 }} scenarios)"

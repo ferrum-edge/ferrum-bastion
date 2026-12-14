@@ -175,12 +175,14 @@ A secret that is unset on a later run is removed from the secrets file (the file
 - On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), Nexus
   mounts `ferrum_nexus_data_dir` with a private container label (`Z`); Podman or Docker relabels it
   recursively to `container_file_t` on every container start, so point it at a directory used only
-  by Nexus. Minimal RHEL hosts need `python3-libselinux` so Ansible detects SELinux. The role
-  refuses, before creating the directory, a data directory named with characters other than letters,
-  digits and `._/-`, one with another filesystem mounted inside it, and one that overlaps the Edge
-  state directory (`ferrum_edge_state_dir`, configured or resolved); `ferrum_host` already refuses a
-  symlinked one. The unit also refuses to start (`ExecStartPre`) while a filesystem is mounted
-  inside the resolved data directory. Controller checks: `tests/integration/ansible/nexus-selinux-mounts.yml`
+  by Nexus. `site.yml` and `upgrade.yml` (in their preflight plays, before any product changes) and
+  the role refuse a data directory named with characters other than letters, digits and `._/-`, one
+  with another filesystem mounted inside it, and one that overlaps an Edge state directory either way
+  (`ferrum_edge_state_dir`, the one recorded in `/etc/ferrum/bastion.json` or named by an installed
+  `ferrum-edge.service`; compared after resolving symlinks and by device and inode, so a bind-mount
+  alias counts); `ferrum_host` already refuses a symlinked one. The unit also refuses to start
+  (`ExecStartPre`) unless the data directory still resolves to the path the role checked, and while a
+  filesystem is mounted inside it. Controller checks: `tests/integration/ansible/nexus-selinux-mounts.yml`
   and `nexus-selinux-paths.yml`; a deploy with Podman on AlmaLinux 9 (enforcing) was run by hand,
   not in CI.
 
