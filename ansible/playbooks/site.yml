@@ -123,6 +123,17 @@
       when:
         - "'ferrum_nexus' in group_names"
         - ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled'
+
+    # Before any product changes: the Edge container relabels its state directory on SELinux hosts,
+    # so refuse an overlap with Nexus or a nested mount here rather than after ferrum_host runs.
+    - name: Check the Edge state directory the container relabels on SELinux hosts
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: selinux_paths.yml
+      when:
+        - group_names | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0
+        - (ferrum_edge_install_method | default('binary')) == 'container'
+        - ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled'
   roles:
     - role: ferrum_host
 

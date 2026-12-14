@@ -42,13 +42,23 @@ ferrum_edge_runtime_bin: "/usr/bin/{{ ferrum_edge_container_runtime }}"
 # SELinux the mounts and the unit are unchanged.
 ferrum_edge_selinux_enabled: "{{ ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled' }}"
 ferrum_edge_mount_relabel: "{{ 'Z' if ferrum_edge_selinux_enabled | bool else '' }}"
-# Mount table read before relabeling the state directory (tasks/selinux_paths.yml).
+# Read before relabeling (tasks/selinux_paths.yml): the mount table, the ownership record and an
+# installed Nexus unit (both name Nexus data directories other than the configured one), and the
+# state directory's identity file, which the unit checks at every start.
 ferrum_edge_mountinfo_path: /proc/self/mountinfo
+ferrum_edge_host_record_path: "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+ferrum_edge_nexus_unit_path: "{{ ferrum_host_nexus_unit_path | default('/etc/systemd/system/ferrum-nexus.service') }}"
+ferrum_edge_dir_id_file: "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
 # The state directory as the mount table names it: resolved on the host by tasks/selinux_paths.yml
 # (symlinked parents, repeated slashes), else the configured path without repeated or trailing slashes.
 ferrum_edge_state_dir_resolved: >-
-  {{ ((ferrum_edge_relabel_state_real | default({})).stdout | default('', true)
+  {{ ((ferrum_edge_relabel | default({})).state_real | default('', true)
       or ferrum_edge_state_dir) | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}
+# The resources document where it lands, as resolved on the host by tasks/selinux_paths.yml (its
+# directory resolved), else the configured path; the unit refuses to start once it resolves elsewhere.
+ferrum_edge_resources_resolved: >-
+  {{ ((ferrum_edge_relabel | default({})).resources_dest | default('', true)
+      or ferrum_edge_resources_path) | regex_replace('/+', '/') }}
 # Every name the container may receive (unset ones are not passed by the runtime).
 ferrum_edge_container_env_names: >-
   {{ (((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | list)

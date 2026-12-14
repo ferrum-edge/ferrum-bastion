@@ -91,6 +91,12 @@
     group: root
     mode: "0755"
 
+- name: Check the paths the container mounts relabel on SELinux hosts
+  ansible.builtin.include_tasks: selinux_paths.yml
+  when:
+    - ferrum_edge_install_method == 'container'
+    - ferrum_edge_mount_relabel | length > 0
+
 - name: Create the state directory
   ansible.builtin.file:
     path: "{{ ferrum_edge_state_dir }}"

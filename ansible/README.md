@@ -214,12 +214,19 @@ On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or perm
 container method mounts the validation candidate, `ferrum_edge_resources_path` and
 `ferrum_edge_state_dir` with a private container label (`Z`); Podman or Docker relabels those
 paths to `container_file_t` on every container start, so point both variables at paths used only
-by Edge. Minimal SELinux-enforcing RHEL hosts need `python3-libselinux` installed so Ansible
-detects SELinux (`ansible_facts.selinux.status == "enabled"`). The role refuses, before installing
-the unit, a state directory that is a symlink, is named with characters other than letters, digits
-and `._/-`, has another filesystem mounted inside it, or overlaps `ferrum_nexus_data_dir`, and a
-resources path that names a directory; the unit also refuses to start (`ExecStartPre` checks) while
-a filesystem is mounted inside the resolved state directory or the resources document is not a
-regular file. The controller checks are `tests/integration/ansible/selinux-mounts.yml`
-and `selinux-paths.yml`; a file-mode deploy with Podman on AlmaLinux 9 (enforcing) was run by hand,
-not in CI.
+by Edge. Ansible detects SELinux through `libselinux` itself; `python3-libselinux` is not needed
+(checked on AlmaLinux 9 without it). The role refuses, before it creates the state directory or
+installs the unit, a state directory that is a symlink, is named with characters other than
+letters, digits and `._/-`, has another filesystem mounted inside it, or overlaps a Nexus data
+directory (configured, recorded in `bastion.json` or mounted by an installed
+`ferrum-nexus.service`; compared through symlinks, bind mounts and overmounts; the configured one
+on Nexus hosts, or where it holds kept or bound Bastion data), a resources path that names a
+directory, the state directory or its identity file, lies in a Nexus data directory, or is named
+(where configured or where it resolves) with characters other than letters, digits and `._/-`,
+and a `ferrum_host_dir_id_file` that is not a plain file name; `site.yml` and `upgrade.yml` run the
+same check in their preflight plays, before any product changes. The unit also refuses to start
+(`ExecStartPre` checks) unless the state directory still resolves to the checked path and holds the
+`.bastion-id` recorded for Edge, while a filesystem is mounted inside it, or unless the resources
+document is a regular file (not a symlink) that resolves where the role checked it. The controller checks are
+`tests/integration/ansible/selinux-mounts.yml` and `selinux-paths.yml`; a file-mode deploy with
+Podman on AlmaLinux 9 (enforcing) was run by hand, not in CI.

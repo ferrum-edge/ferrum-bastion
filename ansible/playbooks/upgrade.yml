@@ -36,10 +36,13 @@
           backup, then re-run with -e bastion_upgrade_backup_confirmed=true.
         quiet: true
 
-    - name: Read the SELinux state of the Nexus host
+    - name: Read the SELinux state of hosts that relabel container mounts
       ansible.builtin.setup:
         gather_subset: ["!all", "!min", selinux]
-      when: "'ferrum_nexus' in group_names"
+      when: >-
+        'ferrum_nexus' in group_names
+        or (group_names | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0
+            and (ferrum_edge_install_method | default('binary')) == 'container')
 
     # Before any product is upgraded: Nexus relabels its data directory on SELinux hosts.
     - name: Check the Nexus data directory the container relabels on SELinux hosts
@@ -48,6 +51,16 @@
         tasks_from: selinux_paths.yml
       when:
         - "'ferrum_nexus' in group_names"
+        - ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled'
+
+    # Before any product is upgraded: the Edge container relabels its state directory on SELinux hosts.
+    - name: Check the Edge state directory the container relabels on SELinux hosts
+      ansible.builtin.include_role:
+        name: ferrum_edge
+        tasks_from: selinux_paths.yml
+      when:
+        - group_names | intersect(['ferrum_edge', 'ferrum_cp', 'ferrum_dp']) | length > 0
+        - (ferrum_edge_install_method | default('binary')) == 'container'
         - ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled'
 
 - name: Upgrade Ferrum Edge control planes
