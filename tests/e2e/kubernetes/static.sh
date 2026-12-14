@@ -9,7 +9,8 @@
 #      must be flagged;
 #   5. kustomize base is current and every overlay builds -> kubeconform;
 #   6. kubernetes/manifests and gitops examples -> kubeconform; Argo CD destinations are one per
-#      environment and admitted by the AppProject (check-gitops-destinations.py, needs PyYAML).
+#      environment and admitted by the AppProject (check-gitops-destinations.py, needs PyYAML); the
+#      sample ResourceQuota admits the api-management Services, NodePorts of LoadBalancers included.
 # CRDs (ServiceMonitor, HTTPRoute, ExternalSecret, Argo CD, Flux, ...) are validated against the
 # datreeio CRDs-catalog schemas; nothing is skipped with -ignore-missing-schemas.
 # A successful render is NOT a deployment test (tests/e2e/kubernetes/run.sh is).
@@ -271,6 +272,49 @@ if "${PYTHON:-python3}" "$ROOT/tests/e2e/kubernetes/check-gitops-destinations.py
 else
   bad "Argo CD destinations (see $OUT/gitops-destinations.log)"
   sed 's/^/      /' "$OUT/gitops-destinations.log" | head -20
+fi
+# The sample ResourceQuota (sized for api-management) must admit that profile's Services: a
+# LoadBalancer Service is also allocated one NodePort per port, and services.nodeports counts them.
+# Checked for the profile as shipped and with frontend TLS + HTTP/3 (https and https-quic ports).
+if helm template ferrum-edge "$GATEWAY" --namespace ferrum --kube-version "$KUBE_VERSION" \
+    -f "$K8S/helm/values-profiles/api-management/ferrum-edge.yaml" --set ports.proxyHttps=8443 \
+    --set tls.frontend.enabled=true --set-string tls.frontend.secretName=ferrum-edge-frontend-tls \
+    --set-string env.FERRUM_ENABLE_HTTP3=true \
+    >"$OUT/rendered/quota-ferrum-edge-tls-h3.yaml" 2>"$OUT/rendered/quota-ferrum-edge-tls-h3.err" \
+    && "${PYTHON:-python3}" - "$K8S/manifests/resourcequota-example.yaml" "$OUT/rendered" <<'PY'
+import glob, os, sys, yaml
+hard = yaml.safe_load(open(sys.argv[1]))["spec"]["hard"]
+rendered = sys.argv[2]
+profile = sorted(glob.glob(os.path.join(rendered, "api-management-*.yaml")))
+assert profile, "no api-management renders"
+def need(files):
+    lbs = nodeports = 0
+    for f in files:
+        for d in yaml.safe_load_all(open(f)):
+            if not isinstance(d, dict) or d.get("kind") != "Service":
+                continue
+            spec = d.get("spec") or {}
+            kind = spec.get("type", "ClusterIP")
+            if kind == "LoadBalancer":
+                lbs += 1
+            if kind == "NodePort" or (kind == "LoadBalancer" and spec.get("allocateLoadBalancerNodePorts", True)):
+                nodeports += len(spec.get("ports") or [])
+    return lbs, nodeports
+variants = {
+    "as shipped": profile,
+    "frontend TLS + HTTP/3": [f for f in profile if not f.endswith("api-management-ferrum-edge.yaml")]
+    + [os.path.join(rendered, "quota-ferrum-edge-tls-h3.yaml")],
+}
+for name, files in variants.items():
+    lbs, nodeports = need(files)
+    assert lbs >= 1 and nodeports >= 1, (name, lbs, nodeports)
+    assert lbs <= int(hard["services.loadbalancers"]), (name, "loadbalancers", lbs, hard)
+    assert nodeports <= int(hard["services.nodeports"]), (name, "nodeports", nodeports, hard)
+PY
+then
+  ok "resourcequota-example admits the api-management Services (LoadBalancer NodePorts included)"
+else
+  bad "resourcequota-example refuses an api-management Service (services.nodeports / services.loadbalancers)"
 fi
 # Nexus SQLite PVC must carry both helm keep and Argo CD Prune=false so automated pruning cannot delete data,
 # plus Argo CD IgnoreExtraneous so the retained claim does not hold the Application OutOfSync after a switch

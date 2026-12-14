@@ -14,4 +14,8 @@ spec:
     persistentvolumeclaims: "4"
     requests.storage: 20Gi
     services.loadbalancers: "2"
-    services.nodeports: "0"
+    # A LoadBalancer Service is also allocated one NodePort per port (allocateLoadBalancerNodePorts
+    # defaults to true and the vendored gateway chart does not set it): the profile's gateway Service
+    # has one port (http); frontend TLS adds https, HTTP/3 adds https-quic (UDP). Six covers both
+    # LoadBalancers with all three ports; raise it with any other NodePort or LoadBalancer port.
+    services.nodeports: "6"
