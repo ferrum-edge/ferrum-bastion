@@ -420,13 +420,15 @@ carry it); and the Nexus secret key, in `ferrum-nexus-credentials` or, when an E
 supplied it, in the immutable `ferrum-nexus-key-<fingerprint>` copy, with the
 `ferrum-nexus-key-marker` ConfigMap. Each kept Secret is reported as `skipped` (the reason is in
 the `detail` field of `-o json`). `--delete-data` also deletes the PVCs of `ferrum-postgres` and
-`ferrum-nexus` and those Secrets, unless a PVC deletion fails or a `ferrum-postgres` /
-`ferrum-nexus` PVC survives (for example one restored without Bastion's ownership labels), and it
-keeps a generated Nexus key and its marker when Nexus used a referenced external database. It
-deletes the namespace only if Bastion created it (`kubernetes.createNamespace`): a namespace that
-still holds objects without this stack environment's ownership labels, or objects `destroy` kept,
-stays and is reported. Deleting the namespace deletes whatever else carries those labels. Referenced Secrets and databases are never touched. Protected environments also need
-`--allow-protected`.
+`ferrum-nexus` and those Secrets. When a PVC deletion fails or one of those PVCs survives (for
+example one restored without Bastion's ownership labels), it keeps the Secrets that data needs (the
+PostgreSQL password for a surviving `ferrum-postgres` PVC; the Nexus key and marker when the
+surviving PVC holds Nexus data); it also keeps a generated Nexus key and its marker when Nexus used
+a referenced external database. It deletes the namespace only if Bastion created it
+(`kubernetes.createNamespace`): a namespace that still holds objects without this stack
+environment's ownership labels, or objects `destroy` kept, stays and is reported. Deleting the
+namespace deletes whatever else carries those labels. Referenced Secrets and databases are never
+touched. Protected environments also need `--allow-protected`.
 
 ## See also
 
