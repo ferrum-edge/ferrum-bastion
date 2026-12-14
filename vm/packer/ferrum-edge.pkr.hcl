@@ -94,7 +94,7 @@ build {
       "ASSET_URL=${local.asset_url}",
       "ASSET_SHA256=${var.ferrum_edge_sha256[var.arch]}",
     ]
-    execute_command = "sudo -E sh -eu '{{ .Path }}'"
+    execute_command = "sudo env {{ .Vars }} sh -eu '{{ .Path }}'"
     inline = [
       "curl -fsSL --proto '=https' --retry 5 --max-time 300 -o /tmp/ferrum-edge \"$ASSET_URL\"",
       "echo \"$ASSET_SHA256  /tmp/ferrum-edge\" | sha256sum -c -",

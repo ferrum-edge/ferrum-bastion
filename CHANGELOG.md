@@ -317,6 +317,11 @@ All notable changes to this project are documented here. The format follows
   network while Edge allows its admin API from the new range, so `deploy` stops before `up` when
   the project's network has another subnet (BST-6016). Set `compose.networkSubnet: 10.231.0.0/24`
   to keep the old network, or `destroy` the target (volumes are kept) and deploy again.
+- The experimental AMI template (`vm/packer/ferrum-edge.pkr.hcl`) installs Edge again: its shell
+  provisioner's `execute_command` dropped the provisioner's `environment_vars` (`sudo -E` keeps
+  only the caller's environment), so the script stopped at the first command with `ASSET_URL:
+  parameter not set`. It now runs `sudo env {{ .Vars }} sh -eu '{{ .Path }}'`.
+
 - `scripts/suite-release.py` turned the commit in Anvil's diagnostic fixture `PIN` (the Alloy that
   produced a stored example report) into an exact `requires.alloy`, so Anvil 1.1.0 required Alloy
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
