@@ -342,6 +342,9 @@ All notable changes to this project are documented here. The format follows
   uninstall fails.
 - The Kubernetes Lease is released only at the resourceVersion that run read; a Lease another run
   took over is left in place.
+- `scripts/suite-release.py new` regenerates the generated docs after writing a candidate suite, so
+  `make catalog` (CI) no longer fails on an out-of-date `docs/matrices/compatibility.md` until
+  `make docs` is run by hand. A failing generator fails the command.
 - `destroy --delete-data` checks every namespaced type the API server can list (RBAC objects,
   NetworkPolicies, custom resources) before deleting a namespace, and keeps it when discovery or a
   listing fails.

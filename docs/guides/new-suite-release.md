@@ -68,6 +68,9 @@ What the tool does:
     - the contracts tag name.
 - **Writes the suite.** `catalog/releases/<new>.yaml` gets `channel: candidate`,
   `upgradeFrom: [<current suite>]`, and the evidence for each pairing.
+- **Regenerates the generated docs** (`scripts/gen-docs.py`): the compatibility matrix lists
+  candidates, so `make catalog` passes with the candidate in place. The command fails if the
+  generator fails.
 
 The tool refuses when:
 - a value cannot be resolved (nothing is guessed);
