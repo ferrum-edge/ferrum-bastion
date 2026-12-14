@@ -49,6 +49,15 @@ argument_specs:
         type: str
         default: ""
         description: Comma-separated control-plane gRPC URLs (required on dp hosts).
+      ferrum_edge_dp_config_max_stale_seconds:
+        type: raw
+        default: ""
+        description: dp hosts, FERRUM_DP_CONFIG_MAX_STALE_SECONDS (whole seconds); overrides ferrum_edge_env. Empty leaves it unset.
+      ferrum_edge_dp_config_stale_action:
+        type: str
+        choices: ["", fail_closed, readiness_only]
+        default: ""
+        description: dp hosts, FERRUM_DP_CONFIG_STALE_ACTION; overrides ferrum_edge_env. Empty leaves it unset.
       ferrum_edge_user:
         type: str
       ferrum_edge_group:

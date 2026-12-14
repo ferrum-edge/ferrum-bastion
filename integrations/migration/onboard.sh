@@ -678,32 +678,42 @@ fi
 host_port="$http_host_port"; scheme=http
 [ "$https_enabled" = true ] && { host_port="$https_host_port"; scheme=https; }
 
-probe() {  # probe <host> <path> -> prints "<code>\t<x-gateway-error>"
-  local host="$1" path="$2" hdr code gwerr target
+probe() {  # probe <host> <path> -> prints "<code>\t<curl exit>\t<x-gateway-error>"
+  local host="$1" path="$2" hdr code gwerr target crc=0
   hdr="$(mktemp)"
   if [ "$scheme" = https ]; then
     target="localhost"; [ -n "$host" ] && target="$host"
-    code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --path-as-is \
-      "${curl_tls[@]}" --resolve "$target:$host_port:127.0.0.1" "https://$target:$host_port$path" 2>/dev/null || true)"
+    code="$(curl -q -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --noproxy '*' --path-as-is \
+      "${curl_tls[@]}" --resolve "$target:$host_port:127.0.0.1" "https://$target:$host_port$path" 2>/dev/null)" || crc=$?
   else
     local hargs=()
     [ -n "$host" ] && hargs=(-H "Host: $host")
-    code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --path-as-is \
-      "${hargs[@]+"${hargs[@]}"}" "http://127.0.0.1:$host_port$path" 2>/dev/null || true)"
+    code="$(curl -q -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --noproxy '*' --path-as-is \
+      "${hargs[@]+"${hargs[@]}"}" "http://127.0.0.1:$host_port$path" 2>/dev/null)" || crc=$?
   fi
   gwerr="$(tr -d '\r' <"$hdr" | sed -n 's/^[Xx]-[Gg]ateway-[Ee]rror: *//p' | tail -n1)"
   rm -f "$hdr"
-  printf '%s\t%s\n' "${code:-000}" "${gwerr:-}"
+  # curl prints the status even when the transfer then fails (truncated body, timeout): keep its exit code.
+  printf '%s\t%s\t%s\n' "${code:-000}" "$crc" "${gwerr:-}"
 }
 
 pass=0 fail=0 skipped=0
 us="$(printf '\037')"   # field separator of routes.tsv (see onboard_lib.py routes_tsv)
 results="$acc/results.tsv"
 printf 'route\tstatus\tkind\tprobe\texpect\tresult\thttp\tx-gateway-error\tnote\n' >"$results"
-anvil_rc=""
+anvil_rc="" anvil_n=0
+suite_ids="$acc/anvil-suite.routes"      # route ids the generated Anvil suite carries, one per line
+anvil_codes="$acc/anvil-results.tsv"     # route id -> HTTP status taken from the Anvil report
+: >"$suite_ids"; : >"$anvil_codes"
 if [ "$tool" = anvil ]; then
-  pylib openapi "$out/resources.yaml" "$acc/migrated-routes.openapi.yaml"
-  log "Anvil: integrations/anvil/run-acceptance.sh with BASTION_ANVIL_OPENAPI (fail-on transport; 5xx checked from the JSON report)"
+  # The suite carries only routes it can express unambiguously (onboard_lib.py anvil_suite_routes):
+  # refused placeholders (exactly 503) and routes sharing a path with another route are probed per
+  # route with curl below, and every route in the suite must have its own result in the Anvil report.
+  pylib openapi "$out/resources.yaml" "$acc/migrated-routes.openapi.yaml" "$suite_ids"
+  anvil_n="$(grep -c . "$suite_ids" || true)"
+fi
+if [ "$anvil_n" -gt 0 ]; then
+  log "Anvil: integrations/anvil/run-acceptance.sh with BASTION_ANVIL_OPENAPI for $anvil_n route(s) (fail-on transport; 5xx checked from the JSON report)"
   set +e
   ANVIL_BIN="$anvil_bin" BASTION_ANVIL_OPENAPI="$acc/migrated-routes.openapi.yaml" BASTION_ANVIL_FAIL_ON=transport \
     BASTION_ANVIL_CA_FILE="${ca_file:-}" \
@@ -712,44 +722,58 @@ if [ "$tool" = anvil ]; then
   set -e
   log "run-acceptance.sh exit $anvil_rc"
   if [ -f "$acc/anvil/proxy-acceptance.json" ]; then
-    while IFS="$(printf '\t')" read -r sname scode; do
-      if [ "$scode" -ge 100 ] 2>/dev/null && [ "$scode" -lt 500 ]; then res=PASS; pass=$((pass + 1)); else res=FAIL; fail=$((fail + 1)); fi
-      printf '%s\t-\t-\t-\tnon-5xx\t%s\t%s\t-\tanvil step\n' "$sname" "$res" "$scode" >>"$results"
-    done < <(pylib anvil-statuses "$acc/anvil/proxy-acceptance.json")
+    pylib anvil-results "$acc/anvil/proxy-acceptance.json" "$suite_ids" >"$anvil_codes" || : >"$anvil_codes"
   fi
   [ "$anvil_rc" = 0 ] || fail=$((fail + 1))
-  # Refused placeholders and skipped routes are still listed (not sent through Anvil).
-  while IFS="$us" read -r rid rstatus rkind rpath rhost rexpect rskip; do
-    if [ -n "$rskip" ]; then skipped=$((skipped + 1)); printf '%s\t%s\t%s\t-\t%s\tSKIPPED\t-\t-\t%s\n' "$rid" "$rstatus" "$rkind" "$rexpect" "$rskip" >>"$results"; fi
-  done <"$cfg/routes.list"
+elif [ "$tool" = anvil ]; then
+  log "the generated Anvil suite has no request (only refused placeholders, shared paths or skipped routes); not running Anvil"
+fi
+if [ "$tool" = anvil ]; then
+  log "curl route probes for every route outside the Anvil suite: one GET per route through $base_url"
 else
   log "curl route probes (Anvil not installed or --acceptance curl): one GET per route through $base_url"
-  while IFS="$us" read -r rid rstatus rkind rpath rhost rexpect rskip; do
-    if [ -n "$rskip" ]; then
-      skipped=$((skipped + 1))
-      printf '%s\t%s\t%s\t-\t%s\tSKIPPED\t-\t-\t%s\n' "$rid" "$rstatus" "$rkind" "$rexpect" "$rskip" >>"$results"
-      continue
-    fi
-    IFS="$(printf '\t')" read -r code gwerr < <(probe "$rhost" "$rpath")
-    note=""
-    if [ "$rexpect" = 503 ]; then
-      if [ "$code" = 503 ]; then res=PASS; note="refused placeholder answers 503 (fail closed)"; else res=FAIL; note="refused placeholder should answer 503"; fi
-    elif [ "$code" = 000 ]; then
-      res=FAIL; note="no HTTP response from the evaluation gateway"
-    elif [ "$code" -ge 500 ]; then
-      res=FAIL
-      if [ -n "$gwerr" ]; then note="gateway-authored error ($gwerr): backend not reachable or failing from the evaluation network"; else note="backend-authored 5xx"; fi
-    else
-      res=PASS
-    fi
-    if [ "$res" = PASS ]; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
-    printf '%s\t%s\t%s\t%s%s\t%s\t%s\t%s\t%s\t%s\n' "$rid" "$rstatus" "$rkind" "${rhost:+$rhost}" "$rpath" "$rexpect" "$res" "$code" "${gwerr:--}" "$note" >>"$results"
-  done <"$cfg/routes.list"
 fi
+while IFS="$us" read -r rid rstatus rkind rpath rhost rexpect rskip; do
+  if [ -n "$rskip" ]; then
+    skipped=$((skipped + 1))
+    printf '%s\t%s\t%s\t-\t%s\tSKIPPED\t-\t-\t%s\n' "$rid" "$rstatus" "$rkind" "$rexpect" "$rskip" >>"$results"
+    continue
+  fi
+  if grep -Fxq -- "$rid" "$suite_ids"; then
+    by=anvil; gwerr=""; crc=0
+    code="$(awk -F'\t' -v id="$rid" '$1 == id { print $2; exit }' "$anvil_codes")"
+    [ -n "$code" ] || code="-"
+  else
+    by=""
+    IFS="$(printf '\t')" read -r code crc gwerr < <(probe "$rhost" "$rpath")
+  fi
+  note=""
+  if [ "$code" = "-" ]; then
+    res=FAIL; note="no result for this route in the Anvil report (06-acceptance/anvil/)"
+  elif [ "$code" != 000 ] && [ "$crc" != 0 ]; then
+    res=FAIL; note="transfer failed after the response status (curl exit $crc: truncated or timed out)"
+  elif [ "$rexpect" = 503 ]; then
+    if [ "$code" = 503 ]; then res=PASS; note="refused placeholder answers 503 (fail closed)"; else res=FAIL; note="refused placeholder should answer 503"; fi
+  elif [ "$code" = 000 ]; then
+    res=FAIL; note="no HTTP response from the evaluation gateway"
+  elif [ "$code" -ge 500 ]; then
+    res=FAIL
+    if [ -n "$gwerr" ]; then note="gateway-authored error ($gwerr): backend not reachable or failing from the evaluation network"; else note="backend-authored 5xx"; fi
+  else
+    res=PASS
+  fi
+  [ -z "$by" ] || note="anvil step${note:+: $note}"
+  if [ "$res" = PASS ]; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
+  printf '%s\t%s\t%s\t%s%s\t%s\t%s\t%s\t%s\t%s\n' "$rid" "$rstatus" "$rkind" "${rhost:+$rhost}" "$rpath" "$rexpect" "$res" "$code" "${gwerr:--}" "$note" >>"$results"
+done <"$cfg/routes.list"
 [ "$via" = container ] && docker logs "$container" >"$ev/edge.log" 2>&1 || true
 column -t -s "$(printf '\t')" "$results" >&2 2>/dev/null || cat "$results" >&2
 acc_label="curl route probes (Anvil not used)"
-[ "$tool" = anvil ] && acc_label="Anvil 1.0.0 via integrations/anvil/run-acceptance.sh (run-acceptance exit $anvil_rc)"
+if [ "$tool" = anvil ] && [ "$anvil_n" -gt 0 ]; then
+  acc_label="Anvil 1.0.0 via integrations/anvil/run-acceptance.sh for $anvil_n route(s) (run-acceptance exit $anvil_rc), curl route probes for the others"
+elif [ "$tool" = anvil ]; then
+  acc_label="curl route probes (the generated Anvil suite had no route to carry; Anvil not run)"
+fi
 {
   echo "## 6. Acceptance"
   echo

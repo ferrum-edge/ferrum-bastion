@@ -875,6 +875,8 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
     path = root / "catalog" / "releases" / f"{sid}.yaml"
     path.write_text(suite_document(sid, base, members, cat, today), encoding="utf-8")
     print(f"wrote {path.relative_to(root)} (channel: candidate, upgradeFrom: [{base['metadata']['id']}])")
+    # the generated compatibility matrix lists candidates too; keep `make catalog` green
+    regenerate_docs(root)
     print_checklist(verify, sid)
     return 0
 
@@ -891,6 +893,16 @@ def print_checklist(verify: list[str], sid: str) -> None:
         f"  4. scripts/suite-release.py promote {sid}   then make check and the e2e suites\n"
         "  5. add a dated record under docs/qualification/ before claiming any status for the new suite"
     )
+
+
+def regenerate_docs(root: Path) -> None:
+    """Rewrite the generated docs (scripts/gen-docs.py) from the catalog; fail if the generator fails."""
+    try:
+        gen = subprocess.run([sys.executable, str(root / "scripts" / "gen-docs.py")], capture_output=True, text=True, timeout=300, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise Failure("scripts/gen-docs.py timed out") from exc
+    if gen.returncode != 0:
+        raise Failure(f"scripts/gen-docs.py failed: {gen.stderr.strip() or gen.stdout.strip()}")
 
 
 def cmd_promote(root: Path, sid: str) -> int:
@@ -918,9 +930,7 @@ def cmd_sync(root: Path, check: bool) -> int:
         print(f"suite-release: every pin outside catalog/ follows the current suite {suite}")
         return 0
     if findings:
-        gen = subprocess.run([sys.executable, str(root / "scripts" / "gen-docs.py")], capture_output=True, text=True, check=False)
-        if gen.returncode != 0:
-            raise Failure(f"scripts/gen-docs.py failed: {gen.stderr.strip()}")
+        regenerate_docs(root)
     print(f"suite-release: {len(findings)} pin(s) moved to suite {suite}")
     if findings:
         print("regenerate derived files if their inputs moved: kubernetes/kustomize/regenerate-base.sh (Helm), "

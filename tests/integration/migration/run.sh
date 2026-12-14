@@ -27,7 +27,12 @@
 #      generated stack, curl acceptance through Edge, teardown with ferrum-bastion destroy. The stub
 #      backends are not on the Bastion project network, so the two routes that need them answer 502 and
 #      the run exits 7 (acceptance failed) by design; the other three routes pass
-#   N  HTTPS-only Kong routes whose source names no certificate (issue #42): the evaluation adds private
+#   N  (ANVIL_BIN set) case H with --acceptance anvil: the refused placeholder is still probed (503)
+#   O  (ANVIL_BIN set) two hosts sharing one path, the second backend closed: exit 7, both hosts probed;
+#      control with both backends healthy: exit 0
+#   P  (ANVIL_BIN set) Traefik example whose only route is a refused placeholder, --acceptance anvil:
+#      empty suite, Anvil not run, the placeholder answers 503, exit 0
+#   Q  HTTPS-only Kong routes whose source names no certificate (issue #42): the evaluation adds private
 #      certificate paths, keeps plaintext off and passes curl acceptance over HTTPS, with a generated
 #      certificate and with --tls-only plus a supplied --tls-cert/--tls-key/--tls-ca
 set -euo pipefail
@@ -72,7 +77,7 @@ foreign_cid=""
 created_net_id=""
 created_stub_cids=()
 cleanup() {
-  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-n2; do
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-o it-o2 it-p it-q it-q2; do
     if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
       [ -s "$work/$n/05-evaluation/container.id" ] ||
       [ -s "$work/$n/05-evaluation/network.id" ] ||
@@ -131,7 +136,7 @@ stub bastion-mig-it-uploads "" uploads.internal 9000
 # Kong example backends (tests/fixtures/kong/kong.yaml): orders/catalog on 8080, legacy on 9000.
 stub bastion-mig-it-kong8080 "" "orders.internal catalog-a.internal catalog-b.internal" 8080
 stub bastion-mig-it-kong9000 "" legacy.internal 9000
-# HTTPS-only Kong routes (case N).
+# HTTPS-only Kong routes (case Q).
 stub bastion-mig-it-https8080 "" "blue.internal green.internal" 8080
 
 run_case() {  # run_case <name> <log> <args...>; prints exit code
@@ -359,7 +364,77 @@ check M 0 "$m_td2_rc" "retry teardown succeeds after detaching extra container"
 network_absent() { ! docker network inspect "$1" >/dev/null 2>&1; }
 expect_true M "legacy bridge network removed on retry" network_absent "$m_net_id"
 
-# --- case N ------------------------------------------------------------------------------------------
+# --- cases N, O and P (Anvil) ---------------------------------------------------------------------------
+# Anvil acceptance must still probe every route: refused placeholders have to answer exactly 503, and
+# routes that share a path on different hosts each need their own result (issues #40 and #41).
+one_row_per_route() {  # one_row_per_route <workdir>
+  test "$(($(wc -l <"$1/06-acceptance/results.tsv") - 1))" = "$(wc -l <"$1/03-config/routes.list" | tr -d ' ')"
+}
+if [ -n "${ANVIL_BIN:-}" ]; then
+  rc="$(run_case it-n "$work/case-n.log" --from kong --input "$work/kong.yaml" --accept-review-required \
+    --deploy-via container --acceptance anvil --eval-network "$NET" --http-port 18190 --https-port 18553 --teardown-after)"
+  check N 0 "$rc" "Kong example with Anvil acceptance"
+  expect_true N "refused placeholder kong-legacy-admin-refused answered 503 under Anvil acceptance" \
+    grep -q "^kong-legacy-admin-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-n/06-acceptance/results.tsv"
+  expect_true N "one results row per route" one_row_per_route "$work/it-n"
+  # Two hosts on one path (green's backend port is closed: legacy.internal listens on 9000 only) and a
+  # route on its own path, which still goes through Anvil.
+  cat >"$work/shared-path.yaml" <<'EOF'
+_format_version: "3.0"
+services:
+  - name: blue
+    url: http://orders.internal:8080
+    routes:
+      - name: blue-orders
+        hosts: [blue.example.test]
+        paths: [/orders/]
+        strip_path: false
+  - name: green
+    url: http://legacy.internal:8080
+    routes:
+      - name: green-orders
+        hosts: [green.example.test]
+        paths: [/orders/]
+        strip_path: false
+  - name: pay
+    url: http://orders.internal:8080
+    routes:
+      - name: pay
+        hosts: [pay.example.test]
+        paths: [/pay/]
+        strip_path: false
+EOF
+  rc="$(run_case it-o "$work/case-o.log" --from kong --input "$work/shared-path.yaml" --deploy-via container \
+    --acceptance anvil --eval-network "$NET" --http-port 18191 --https-port 18554 --teardown-after)"
+  check O 7 "$rc" "two hosts sharing a path with Anvil acceptance: the failing second host fails acceptance"
+  expect_true O "blue host answered 200" \
+    grep -q "^kong-blue-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-o/06-acceptance/results.tsv"
+  expect_true O "green host was probed and failed with a 5xx" \
+    grep -q "^kong-green-orders$(printf '\t').*FAIL$(printf '\t')5" "$work/it-o/06-acceptance/results.tsv"
+  expect_true O "the route on its own path went through Anvil" \
+    grep -q "^kong-pay$(printf '\t').*PASS$(printf '\t')200$(printf '\t')-$(printf '\t')anvil step" "$work/it-o/06-acceptance/results.tsv"
+  expect_true O "one results row per route" one_row_per_route "$work/it-o"
+  # Control: the same input with a healthy second backend passes, so case O's failure is green's own.
+  sed 's|http://legacy.internal:8080|http://catalog-a.internal:8080|' "$work/shared-path.yaml" >"$work/shared-path-ok.yaml"
+  rc="$(run_case it-o2 "$work/case-o2.log" --from kong --input "$work/shared-path-ok.yaml" --deploy-via container \
+    --acceptance anvil --eval-network "$NET" --http-port 18193 --https-port 18556 --teardown-after)"
+  check O 0 "$rc" "control: two hosts sharing a path, both backends healthy, pass with Anvil acceptance"
+  expect_true O "control: green host answered 200" \
+    grep -q "^kong-green-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-o2/06-acceptance/results.tsv"
+  # Only a refused placeholder (default converter options): the suite is empty and Anvil must not run.
+  cp "$checkout/tests/fixtures/traefik/dynamic.toml" "$work/dynamic.toml"
+  rc="$(run_case it-p "$work/case-p.log" --from traefik --input "$work/dynamic.toml" --accept-review-required \
+    --deploy-via container --acceptance anvil --eval-network "$NET" --http-port 18192 --https-port 18555 --teardown-after)"
+  check P 0 "$rc" "Traefik example with only a refused placeholder and Anvil acceptance"
+  expect_true P "refused placeholder traefik-api-refused answered 503" \
+    grep -q "^traefik-api-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-p/06-acceptance/results.tsv"
+  expect_true P "Anvil was not run on the empty suite" test ! -e "$work/it-p/06-acceptance/anvil"
+  expect_true P "one results row per route" one_row_per_route "$work/it-p"
+else
+  note "SKIP N, O, P: ANVIL_BIN not set"
+fi
+
+# --- case Q ------------------------------------------------------------------------------------------
 # HTTPS-only Kong routes with no certificate in the source (issue #42): ferrum-migrate disables plaintext
 # and leaves the certificate paths commented, so without evaluation paths there was no listener at all.
 https_kong() {  # https_kong <file> <with protocols: yes|no>
@@ -374,32 +449,32 @@ https_kong() {  # https_kong <file> <with protocols: yes|no>
 }
 https_kong "$work/kong-https.yaml" yes
 https_kong "$work/kong-tls-only.yaml" no
-rc="$(run_case it-n "$work/case-n.log" --from kong --input "$work/kong-https.yaml" --input-format yaml \
-  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18190 --https-port 18553 --teardown-after)"
-check N 0 "$rc" "HTTPS-only Kong routes, generated evaluation certificate"
-expect_true N "plaintext stays off" grep -qx 'http_enabled=false' "$work/it-n/03-config/listeners.txt"
-expect_true N "HTTPS listener enabled" grep -qx 'https_enabled=true' "$work/it-n/03-config/listeners.txt"
-expect_true N "evaluation certificate paths added to 03-config/ferrum.conf only" \
-  grep -qx 'FERRUM_FRONTEND_TLS_CERT_PATH=/cfg/eval.crt' "$work/it-n/03-config/ferrum.conf"
-expect_true N "02-convert/ferrum.conf is unchanged" \
-  bash -c "! grep -q '^FERRUM_FRONTEND_TLS_CERT_PATH' '$work/it-n/02-convert/ferrum.conf'"
-expect_true N "both host routes answered 200 over HTTPS" \
-  test "$(grep -c "^kong-\(blue\|green\)-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-n/06-acceptance/results.tsv")" = 2
-mkdir -p "$work/n-tls"
+rc="$(run_case it-q "$work/case-q.log" --from kong --input "$work/kong-https.yaml" --input-format yaml \
+  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18194 --https-port 18557 --teardown-after)"
+check Q 0 "$rc" "HTTPS-only Kong routes, generated evaluation certificate"
+expect_true Q "plaintext stays off" grep -qx 'http_enabled=false' "$work/it-q/03-config/listeners.txt"
+expect_true Q "HTTPS listener enabled" grep -qx 'https_enabled=true' "$work/it-q/03-config/listeners.txt"
+expect_true Q "evaluation certificate paths added to 03-config/ferrum.conf only" \
+  grep -qx 'FERRUM_FRONTEND_TLS_CERT_PATH=/cfg/eval.crt' "$work/it-q/03-config/ferrum.conf"
+expect_true Q "02-convert/ferrum.conf is unchanged" \
+  bash -c "! grep -q '^FERRUM_FRONTEND_TLS_CERT_PATH' '$work/it-q/02-convert/ferrum.conf'"
+expect_true Q "both host routes answered 200 over HTTPS" \
+  test "$(grep -c "^kong-\(blue\|green\)-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-q/06-acceptance/results.tsv")" = 2
+mkdir -p "$work/q-tls"
 (
-  cd "$work/n-tls"
+  cd "$work/q-tls"
   umask 077
-  openssl req -x509 -new -newkey rsa:2048 -nodes -sha256 -days 1 -keyout ca.key -out ca.crt -subj "/CN=it-n CA" >/dev/null 2>&1
-  openssl req -new -newkey rsa:2048 -nodes -sha256 -keyout leaf.key -out leaf.csr -subj "/CN=it-n" >/dev/null 2>&1
+  openssl req -x509 -new -newkey rsa:2048 -nodes -sha256 -days 1 -keyout ca.key -out ca.crt -subj "/CN=it-q CA" >/dev/null 2>&1
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -keyout leaf.key -out leaf.csr -subj "/CN=it-q" >/dev/null 2>&1
   printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1,DNS:blue.example.test,DNS:green.example.test\n' >leaf.ext
   openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days 1 -extfile leaf.ext -out leaf.crt >/dev/null 2>&1
 )
-rc="$(run_case it-n2 "$work/case-n2.log" --from kong --input "$work/kong-tls-only.yaml" --input-format yaml --tls-only \
-  --tls-cert "$work/n-tls/leaf.crt" --tls-key "$work/n-tls/leaf.key" --tls-ca "$work/n-tls/ca.crt" \
-  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18191 --https-port 18554 --teardown-after)"
-check N 0 "$rc" "--tls-only Kong routes with a supplied certificate"
-expect_true N "the supplied certificate is the one evaluated" cmp -s "$work/n-tls/leaf.crt" "$work/it-n2/03-config/tls/eval.crt"
-expect_true N "plaintext stays off with --tls-only" grep -qx 'http_enabled=false' "$work/it-n2/03-config/listeners.txt"
+rc="$(run_case it-q2 "$work/case-q2.log" --from kong --input "$work/kong-tls-only.yaml" --input-format yaml --tls-only \
+  --tls-cert "$work/q-tls/leaf.crt" --tls-key "$work/q-tls/leaf.key" --tls-ca "$work/q-tls/ca.crt" \
+  --deploy-via container --acceptance curl --eval-network "$NET" --http-port 18195 --https-port 18558 --teardown-after)"
+check Q 0 "$rc" "--tls-only Kong routes with a supplied certificate"
+expect_true Q "the supplied certificate is the one evaluated" cmp -s "$work/q-tls/leaf.crt" "$work/it-q2/03-config/tls/eval.crt"
+expect_true Q "plaintext stays off with --tls-only" grep -qx 'http_enabled=false' "$work/it-q2/03-config/listeners.txt"
 
 note "failures: $failures"
 [ "$failures" -eq 0 ]

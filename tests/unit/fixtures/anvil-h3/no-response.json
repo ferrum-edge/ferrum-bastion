@@ -1,0 +1,6 @@
+{
+  "adapter_version": "anvil-transport/1.0.0",
+  "outcome": {"transport": "failed", "protocol_status": {"protocol": "none"}},
+  "attempts": [{"index": 0, "connection": null, "response_status": null, "failure": {"kind": "timeout"}}],
+  "response": null
+}
