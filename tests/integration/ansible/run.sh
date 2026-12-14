@@ -775,19 +775,26 @@ grep -qF "resolves to $er_real/b, not $er_real/a" "$work/resolve-check-symlinked
 res_line=$(grep '^ExecStartPre=/bin/sh -c .\[ -f ' "$work/selinux-unit.service") || die "selinux-mounts: no start-time resources check"
 res_cmd=${res_line#ExecStartPre=}
 res_cmd=${res_cmd//\$\$/\$}
-res_cmd=${res_cmd% /etc/ferrum/resources.yaml}
+res_cmd=${res_cmd% /etc/ferrum/resources.yaml /etc/ferrum/resources.yaml}
 [[ $res_cmd == *"' ferrum-edge" ]] || die "selinux-mounts: unexpected start-time resources check: $res_line"
-resources_check() { # resources_check <name> <0|1> <path>
+resources_check() { # resources_check <name> <0|1> <path> [resolved]
   local name=$1 expect=$2 rc=0
-  eval "$res_cmd \"\$3\"" >/dev/null 2>"$work/resources-check-$name.log" || rc=$?
+  set -- "$3" "${4:-$3}"
+  eval "$res_cmd \"\$1\" \"\$2\"" >/dev/null 2>"$work/resources-check-$name.log" || rc=$?
   [[ $rc -eq $expect ]] || die "start-time resources check $name: expected exit $expect, got $rc"
 }
 resources_check regular-file 0 "$er_real/a/.bastion-id"
 resources_check symlink-to-file 1 "$er_real/empty/.bastion-id"
 resources_check directory 1 "$er_real/a"
 resources_check missing 1 "$er_real/a/missing.yaml"
+# A symlinked parent: accepted while it resolves where the role checked it, refused once redirected.
+ln -sfn "$er_real/a" "$er/link"
+resources_check symlinked-parent-unchanged 0 "$er_real/link/.bastion-id" "$er_real/a/.bastion-id"
+ln -sfn "$er_real/b" "$er/link"
+resources_check symlinked-parent-redirected 1 "$er_real/link/.bastion-id" "$er_real/a/.bastion-id"
+grep -qF "resolves to $er_real/b/.bastion-id" "$work/resources-check-symlinked-parent-redirected.log" || die "start-time resources check does not name the new target"
 rm -rf -- "$er"
-record "ferrum_edge container mounts: private SELinux label on the validation candidate, resources document and state directory when SELinux is enabled (enforcing, permissive), with start-time checks that the state directory still resolves to the checked path and holds the recorded identity (unchanged, symlinked parent, other, missing, whitespace-padded, trailing-garbage, custom-named and symlinked identity file, redirected parent executed), has no nested mounts (normalized state path; plain, volume, sibling, nested and escaped mount tables executed), and that the resources document is a regular file (regular, symlinked, directory, missing executed); the labeled unit is the unlabeled one plus those lines; unlabeled and without SELinux lines when disabled, without the selinux library or without the fact; the identity file follows ferrum_host_dir_id_file (8 render scenarios on the controller)" \
+record "ferrum_edge container mounts: private SELinux label on the validation candidate, resources document and state directory when SELinux is enabled (enforcing, permissive), with start-time checks that the state directory still resolves to the checked path and holds the recorded identity (unchanged, symlinked parent, other, missing, whitespace-padded, trailing-garbage, custom-named and symlinked identity file, redirected parent executed), has no nested mounts (normalized state path; plain, volume, sibling, nested and escaped mount tables executed), and that the resources document is a regular file where the role checked it (regular, symlinked, directory, missing, symlinked parent unchanged and redirected executed); the labeled unit is the unlabeled one plus those lines; unlabeled and without SELinux lines when disabled, without the selinux library or without the fact; the identity file follows ferrum_host_dir_id_file (8 render scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_edge's check before that relabeling (tasks/selinux_paths.yml), on the controller against
@@ -857,6 +864,14 @@ rm -f "$sp/etc-ferrum/link.yaml"
 selinux_paths id-file-with-space refuse -e '{"ferrum_host_dir_id_file": "bastion id"}'
 selinux_paths id-file-dot-dot refuse -e ferrum_host_dir_id_file=..
 selinux_paths id-file-custom pass -e ferrum_host_dir_id_file=.custom-id
+# The resources document must not replace the state directory or its identity file.
+selinux_paths resources-is-identity-file refuse -e "ferrum_edge_resources_path=$sp_real/var-lib-ferrum/.bastion-id"
+selinux_paths resources-is-missing-state-dir refuse -e "ferrum_edge_state_dir=$sp_real/new-state" -e "ferrum_edge_resources_path=$sp_real/new-state"
+# Kept Bastion data at the configured Nexus directory counts on an Edge-only host too.
+mkdir "$sp/kept-nexus" && printf '{}\n' >"$sp/kept-nexus/.bastion-kept.json"
+sp_inv="$sp/inv-edge.ini" selinux_paths state-dir-in-kept-nexus-on-edge-host refuse -e "ferrum_nexus_data_dir=$sp_real/kept-nexus" -e "ferrum_edge_state_dir=$sp_real/kept-nexus/edge"
+rm -f "$sp/kept-nexus/.bastion-kept.json" && printf 'x\n' >"$sp/kept-nexus/.bastion-id"
+sp_inv="$sp/inv-edge.ini" selinux_paths state-dir-in-bound-nexus-on-edge-host refuse -e "ferrum_nexus_data_dir=$sp_real/kept-nexus" -e "ferrum_edge_state_dir=$sp_real/kept-nexus/edge"
 # Nexus data the inventory no longer names: recorded in bastion.json or mounted by an installed unit.
 printf '{"dataDirs": {"nexus": "%s/var-lib-ferrum/nexus"}}\n' "$sp_real" >"$sp/bastion.json"
 selinux_paths recorded-nexus-in-state-dir refuse
@@ -870,6 +885,8 @@ selinux_paths unreadable-record fail
 rm -f "$sp/bastion.json"
 printf '[Service]\nExecStart=/usr/bin/podman run \\\n  --volume %s/var-lib-ferrum:/app/data:Z \\\n  img\n' "$sp_real" >"$sp/ferrum-nexus.service"
 selinux_paths nexus-unit-mounts-state-dir refuse
+printf '[Service]\n# ExecStart=/usr/bin/podman run --volume /old:/app/data img\nExecStart=/usr/bin/podman run --volume %s/var-lib-ferrum:/app/data img\n' "$sp_real" >"$sp/ferrum-nexus.service"
+selinux_paths nexus-unit-after-commented-volume refuse
 printf '[Service]\nExecStart=/usr/bin/podman run --volume %s/var-lib-ferrum-nexus:/app/data img\n' "$sp_real" >"$sp/ferrum-nexus.service"
 selinux_paths nexus-unit-beside pass
 rm -f "$sp/ferrum-nexus.service"
@@ -900,7 +917,7 @@ overmount /bastion-fixture-other
 selinux_paths state-dir-under-other-overmount pass -e ferrum_nexus_data_dir=/bastion-fixture-nexus
 printf '%s\n' "$sp_root" >"$sp/mountinfo"
 rm -rf -- "$sp"
-record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in it, an overlap with a Nexus data directory configured on a Nexus host, recorded in bastion.json or mounted by ferrum-nexus.service (by path, symlinked parent, bind of either into or onto the other, overmount), a resources path that is a directory (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound into one, or a symlink where it stands or to a file there), and an identity file name that is not a plain name; an unreadable record stops the check; a fresh host, an existing document, a volume at the state directory, sibling Nexus directories, Nexus configured for other hosts, other binds and overmounts, a custom identity file name and non-file modes pass (39 scenarios on the controller)" \
+record "ferrum_edge before SELinux relabeling: refuses a symlinked state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in it, an overlap with a Nexus data directory configured on a Nexus host, recorded in bastion.json or mounted by ferrum-nexus.service (by path, symlinked parent, bind of either into or onto the other, overmount), a resources path that is a directory (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound into one, or a symlink where it stands or to a file there), and an identity file name that is not a plain name, a resources path at the state directory or its identity file, and kept or bound Bastion data at the configured Nexus directory on an Edge-only host; the Nexus unit's commented lines are ignored; an unreadable record stops the check; a fresh host, an existing document, a volume at the state directory, sibling Nexus directories, Nexus configured for other hosts, other binds and overmounts, a custom identity file name and non-file modes pass (44 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external

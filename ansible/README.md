@@ -220,11 +220,12 @@ installs the unit, a state directory that is a symlink, is named with characters
 letters, digits and `._/-`, has another filesystem mounted inside it, or overlaps a Nexus data
 directory (configured, recorded in `bastion.json` or mounted by an installed
 `ferrum-nexus.service`; compared through symlinks, bind mounts and overmounts; the configured one
-only on Nexus hosts), a resources path that names a directory or lies in a Nexus data directory,
+on Nexus hosts, or where it holds kept or bound Bastion data), a resources path that names a
+directory, the state directory or its identity file, or lies in a Nexus data directory,
 and a `ferrum_host_dir_id_file` that is not a plain file name; `site.yml` and `upgrade.yml` run the
 same check in their preflight plays, before any product changes. The unit also refuses to start
 (`ExecStartPre` checks) unless the state directory still resolves to the checked path and holds the
 `.bastion-id` recorded for Edge, while a filesystem is mounted inside it, or unless the resources
-document is a regular file (not a symlink). The controller checks are
+document is a regular file (not a symlink) that resolves where the role checked it. The controller checks are
 `tests/integration/ansible/selinux-mounts.yml` and `selinux-paths.yml`; a file-mode deploy with
 Podman on AlmaLinux 9 (enforcing) was run by hand, not in CI.

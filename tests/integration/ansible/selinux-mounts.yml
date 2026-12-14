@@ -83,7 +83,7 @@
             == item.value.label
           - (item.value.unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n"))
             == item.value.label
-          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-edge /etc/ferrum/resources\\.yaml\n"))
+          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-edge /etc/ferrum/resources\\.yaml /etc/ferrum/resources\\.yaml\n"))
             == item.value.label
           - item.value.unit | regex_findall('ExecStartPre=') | length == (4 if item.value.label else 1)
           # Only role-owned paths are relabeled: no other mount carries a label option.
@@ -92,7 +92,7 @@
           # Without the SELinux lines and the labels, the labeled unit is the unlabeled one.
           - >-
             (item.value.unit
-             | regex_replace('(?m)^(# SELinux: |# resolves to |# file, whitespace-trimmed|# the resources document'
+             | regex_replace('(?m)^(# SELinux: |# resolves to |# file, whitespace-trimmed|# the resources document|# checks the same first'
                              ~ '|ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
              | replace(':Z --workdir ', ' --workdir ') | replace(':ro,Z ', ':ro ')) == rendered['disabled'].unit
         fail_msg: "selinux-mounts {{ item.key }}: {{ item.value.validate }} / {{ item.value.unit | regex_findall('--volume \\S+') }}"

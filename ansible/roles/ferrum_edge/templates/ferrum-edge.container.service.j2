@@ -21,11 +21,12 @@ EnvironmentFile=-{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env
 # SELinux: `Z` relabels the state directory recursively on every start. Refuse unless it still
 # resolves to the directory the role checked and holds the identity recorded for it (its identity
 # file, whitespace-trimmed, by SHA-256), while another filesystem is mounted inside it, and unless
-# the resources document is a regular file, not a symlink (the role checks the same first).
+# the resources document is a regular file, not a symlink, where the role checked it (the role
+# checks the same first).
 ExecStartPre=/bin/sh -c 'r=$$(/usr/bin/readlink -f -- "$$1"); [ "$$r" = "$$2" ] || { echo "ferrum-edge: refusing to relabel $$1: it resolves to $$r, not $$2" >&2; exit 1; }; f="$$2/$$4"; [ -f "$$f" ] && [ ! -L "$$f" ] && t=$$(/usr/bin/tr -d "[:space:]" < "$$f") && [ "$$(printf %%s "$$t" | /usr/bin/sha256sum)" = "$$3  -" ] || { echo "ferrum-edge: refusing to relabel $$2: its $$4 is not the one recorded for Edge" >&2; exit 1; }' ferrum-edge {{ ferrum_edge_state_dir }} {{ ferrum_edge_state_dir_resolved }} {{ ferrum_edge_state_dir_id | default('') | hash('sha256') }} {{ ferrum_edge_dir_id_file }}
 ExecStartPre=/usr/bin/awk 'BEGIN { d = ARGV[1] "/"; ARGV[1] = "" } index($$5, d) == 1 { print "ferrum-edge: refusing to relabel " d ", " $$5 " is mounted inside it" > "/dev/stderr"; bad = 1 } END { exit bad }' {{ ferrum_edge_state_dir_resolved }} /proc/self/mountinfo
 {% if ferrum_edge_mode == 'file' %}
-ExecStartPre=/bin/sh -c '[ -f "$$1" ] && [ ! -L "$$1" ] || { echo "ferrum-edge: refusing to relabel $$1: it is not a regular file" >&2; exit 1; }' ferrum-edge {{ ferrum_edge_resources_path }}
+ExecStartPre=/bin/sh -c '[ -f "$$1" ] && [ ! -L "$$1" ] || { echo "ferrum-edge: refusing to relabel $$1: it is not a regular file" >&2; exit 1; }; r=$$(/usr/bin/readlink -f -- "$$1"); [ "$$r" = "$$2" ] || { echo "ferrum-edge: refusing to relabel $$1: it resolves to $$r, not $$2" >&2; exit 1; }' ferrum-edge {{ ferrum_edge_resources_path }} {{ ferrum_edge_resources_resolved }}
 {% endif %}
 {% endif %}
 ExecStartPre=-{{ bin }} rm -f {{ ferrum_edge_container_name }}

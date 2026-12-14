@@ -41,14 +41,16 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    recorded `.bastion-id` (unchanged, symlinked parent, other, missing, whitespace-padded,
    trailing-garbage, custom-named and symlinked identity file, redirected parent), nested mounts
    against fixture mount tables, and the resources document (regular, symlinked, directory,
-   missing). `selinux-paths.yml` runs the role's check before that relabeling against fixture
+   missing, symlinked parent unchanged and redirected). `selinux-paths.yml` runs the role's check before that relabeling against fixture
    paths, a fixture ownership record, a fixture Nexus unit and a fixture mount table: a symlinked
    state directory, the root, one whose name needs escaping or ends in a newline, a mount nested in
-   it, an identity file name that is not a plain name, a resources path that is a directory
+   it, an identity file name that is not a plain name, a resources path at the state directory or
+   its identity file or that is a directory
    (trailing slash, directory, symlink to one) or lies in a Nexus data directory (directly, bound
    into one, or a symlink where it stands or to a file there), and an overlap with a Nexus data
-   directory are refused, whether that directory is configured on a Nexus host, recorded in
-   `bastion.json` or mounted by `ferrum-nexus.service`, and whether the overlap is by path,
+   directory are refused, whether that directory is configured on a Nexus host (or holds kept or
+   bound Bastion data on an Edge-only host), recorded in
+   `bastion.json` or mounted by `ferrum-nexus.service` (commented lines ignored), and whether the overlap is by path,
    through a symlinked parent, a bind of either directory into or onto the other, or an
    overmount; an unreadable record stops the check. A fresh host, an existing document, a volume
    mounted at the state directory itself, sibling Nexus directories, Nexus configured only for

@@ -37,7 +37,8 @@
       - -c
       - |
         import json, os, re, sys
-        state_cfg, resources_cfg, nexus_cfg, record_path, nexus_unit_path, mountinfo_path = sys.argv[1:7]
+        (state_cfg, resources_cfg, nexus_cfg, nexus_host, record_path, nexus_unit_path, mountinfo_path,
+         id_file, kept_marker) = sys.argv[1:10]
         # (mount id, parent id, device, root inside the filesystem, mount point), in table order.
         with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
             mounts = []
@@ -107,7 +108,14 @@
         resources_paths = sorted({norm(os.path.realpath(resources_cfg)),
                                   norm(os.path.join(os.path.realpath(os.path.dirname(resources_cfg)),
                                                     os.path.basename(resources_cfg)))}) if resources_cfg else []
-        candidates = [("ferrum_nexus_data_dir", nexus_cfg)] if nexus_cfg else []
+        # The configured Nexus directory where Nexus runs on this host, or where Bastion data was kept
+        # or bound there (a kept-data marker or an identity file names no product); recorded and
+        # installed ones count everywhere.
+        candidates = []
+        if nexus_cfg and (nexus_host.lower() == "true" or (
+                os.path.isdir(nexus_cfg) and any(os.path.lexists(os.path.join(nexus_cfg, n))
+                                                 for n in (id_file, kept_marker)))):
+            candidates.append(("ferrum_nexus_data_dir", nexus_cfg))
         if os.path.isfile(record_path):
             with open(record_path, encoding="utf-8") as f:
                 rec = json.load(f)
@@ -119,9 +127,11 @@
                 candidates.append((record_path, rec["dataDirs"]["nexus"]))
         if os.path.isfile(nexus_unit_path):
             with open(nexus_unit_path, encoding="utf-8", errors="replace") as f:
-                m = re.findall(r"--volume\s+([^\s:]+):/app/data(?::|\s|$)", f.read())
-            if m:
-                candidates.append((nexus_unit_path, m[0]))
+                live = "\n".join(x for x in f.read().splitlines() if not x.lstrip().startswith(("#", ";")))
+            for m in re.findall(r"--volume\s+([^\s:]+):/app/data(?::|\s|$)", live):
+                candidates.append((nexus_unit_path, m))
+        # The document must not take the place of the state directory or of its identity file.
+        clashes = [r for r in resources_paths if r in (state, norm(os.path.join(state, id_file)))]
         state_own, state_anc = ids(state)
         state_fs = underlying(state)
         resources_fs = [(r, underlying(r), ids(r)[1]) for r in resources_paths]
@@ -150,16 +160,21 @@
                             or (own is not None and own in r_anc)):
                         overlaps.append(f"{entry}, holding the resources document {r}")
                         break
-        print(json.dumps({"state_real": state, "resources": resources_paths,
+        overlaps += [f"the resources document {r} takes the place of the state directory or its {id_file}"
+                     for r in clashes]
+        dest = resources_paths and norm(os.path.join(os.path.realpath(os.path.dirname(resources_cfg)),
+                                                     os.path.basename(resources_cfg)))
+        print(json.dumps({"state_real": state, "resources": resources_paths, "resources_dest": dest or "",
                           "nexus": nexus, "overlaps": overlaps}))
       - "{{ ferrum_edge_state_dir }}"
       - "{{ ferrum_edge_resources_path if ferrum_edge_mode == 'file' else '' }}"
-      # The configured Nexus directory only where Nexus runs on this host; recorded and installed
-      # ones count everywhere.
-      - "{{ (ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus')) if 'ferrum_nexus' in (group_names | default([])) else '' }}"
+      - "{{ ferrum_nexus_data_dir | default('/var/lib/ferrum-nexus') }}"
+      - "{{ 'ferrum_nexus' in (group_names | default([])) }}"
       - "{{ ferrum_edge_host_record_path }}"
       - "{{ ferrum_edge_nexus_unit_path }}"
       - "{{ ferrum_edge_mountinfo_path }}"
+      - "{{ ferrum_edge_dir_id_file }}"
+      - "{{ ferrum_host_kept_marker | default('.bastion-kept.json') }}"
   register: ferrum_edge_relabel_inspect
   changed_when: false
   check_mode: false
