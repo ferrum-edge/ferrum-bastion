@@ -1,0 +1,38 @@
+# Distributed Edge (control plane and data planes in one cluster) scraped by the Prometheus
+# Operator: each release's ServiceMonitor reaches /metrics through that release's admin ClusterIP
+# Service, which Bastion enables for the monitor (admin over TLS only, bearer token from
+# external-secrets, CA-verified scrape). distributed-fleet is the same topology without monitors.
+#
+#   ferrum-bastion lock
+#   ferrum-bastion deploy --env production --confirm production
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: edge-regional
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: distributed          # edge cp-dp, CP x2 (medium), DP x3, gRPC TLS generated
+  products:
+    edge:
+      admin:
+        tls: {mode: cert-manager, issuerRef: {name: internal-ca, kind: ClusterIssuer}}
+  databases:
+    edge:
+      engine: postgres
+      ownership: referenced
+      url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-db-url}}
+  secrets:
+    edgeAdminJwt: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-admin-jwt}}
+    edgeCpDpJwt: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-cp-dp-jwt}}
+    edgeMetricsBearer: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-metrics-bearer}}
+  observability:
+    prometheus: {enabled: true, serviceMonitor: true}
+  environments:
+    - name: production
+      protected: true
+      targets:
+        - name: eu-west
+          type: kubernetes
+          role: all
+          kubernetes: {context: prod-eu-west-1, namespace: ferrum-edge}

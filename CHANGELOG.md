@@ -167,10 +167,6 @@ All notable changes to this project are documented here. The format follows
   generated write-only passwords once per version and read them back via `ephemeral` secret
   resources so DB user/server and `database_url` always share the same password across partial
   apply retries.
-- `tests/integration/foundry-oidc/run.sh` (`make test-foundry-oidc`): signs in through the
-  `ferrum-foundry` chart's rendered oauth2-proxy configuration with the catalog-pinned oauth2-proxy
-  image and a test OIDC provider, and checks the identity headers Foundry receives (one case per
-  file under `cases/`).
 
 ### Changed
 
@@ -235,6 +231,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
+  Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
+  values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
+  admin.service.enabled=true`), so `deploy` failed after creating Certificates and ExternalSecrets.
+  With admin TLS the admin ClusterIP Service is now enabled for the monitor; without admin TLS the
+  ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
+  listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
+  rendered through Helm by `tests/e2e/kubernetes/static.sh`.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
@@ -275,6 +279,15 @@ All notable changes to this project are documented here. The format follows
   `ClusterIssuer`, the schema defaults (was `SecretStore` / `Issuer`).
 - `validate` reports `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104) instead of
   leaving it to `render`.
+- `tests/integration/foundry-oidc/run.sh` (`make test-foundry-oidc`): signs in through the
+  `ferrum-foundry` chart's rendered oauth2-proxy configuration with the catalog-pinned oauth2-proxy
+  image and a test OIDC provider, and checks the identity headers Foundry receives (one case per
+  file under `cases/`).
+- Foundry on Kubernetes: the fixed `role` and `namespaces` of `foundry.oidc` reached Foundry
+  base64-encoded (`dmlld2Vy` for `viewer`), so every sign-in without `roleClaim` ended in HTTP 401
+  from `/api/auth/session`. oauth2-proxy v7 forwards `secretSource.value` bytes as written; the chart
+  now passes the fixed values as plain `FOUNDRY_IDENTITY_ROLE` / `FOUNDRY_IDENTITY_NAMESPACES`
+  environment variables of the oauth2-proxy container and injects them with `fromEnv` (#12).
 - `--resume` plans and gates infrastructure again before applying, and every run uses its own plan
   file (`bastion-<run-id>.tfplan`), so a resumed run never applies a plan that was not gated.
   Resuming a provision whose apply had failed now reaches apply.
@@ -373,11 +386,12 @@ All notable changes to this project are documented here. The format follows
   persists a terminal `succeeded` status on disk before apply.
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
-- Foundry on Kubernetes: the fixed `role` and `namespaces` of `foundry.oidc` reached Foundry
-  base64-encoded (`dmlld2Vy` for `viewer`), so every sign-in without `roleClaim` ended in HTTP 401
-  from `/api/auth/session`. oauth2-proxy v7 forwards `secretSource.value` bytes as written; the chart
-  now passes the fixed values as plain `FOUNDRY_IDENTITY_ROLE` / `FOUNDRY_IDENTITY_NAMESPACES`
-  environment variables of the oauth2-proxy container and injects them with `fromEnv` (#12).
+- `ferrum_edge` container method, file mode: a changed resources document restarts the service
+  instead of sending SIGHUP. The unit bind-mounts the single file and the validated swap renames a
+  new file over it, so the running container kept the previous document and `apply`/`verify`
+  reported success while the old routes were still served. Every run also restarts a running
+  container whose mounted document is not the live file (another inode), which repairs hosts an
+  earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
 
 ### Security
 
