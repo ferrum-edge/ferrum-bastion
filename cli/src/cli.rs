@@ -52,9 +52,17 @@ pub struct Global {
     /// State directory (default: .bastion next to the stack file).
     #[arg(long, global = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
-    /// Timeout in seconds for each external command (Helm/Compose waits use it too).
-    #[arg(long, global = true, default_value_t = 600, value_name = "SECS")]
-    pub timeout: u64,
+    /// Timeout in seconds for each external command (Helm/Compose waits use it too), at least 10.
+    /// Given, it is exact and wins over the environment's rollout.healthTimeoutSeconds. Omitted:
+    /// rollout.healthTimeoutSeconds or 600, with at least 1800 for OpenTofu/Terraform commands and
+    /// 3600 for `build nexus`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(crate::plan::MIN_TIMEOUT_SECS..)
+    )]
+    pub timeout: Option<u64>,
     /// Maximum number of targets deployed concurrently (default: rollout.maxParallel or 4).
     #[arg(long, global = true, value_name = "N")]
     pub max_parallel: Option<usize>,

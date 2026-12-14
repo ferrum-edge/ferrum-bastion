@@ -253,6 +253,12 @@ All notable changes to this project are documented here. The format follows
   before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
   Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
   container-method Edge stopped at "Add Docker's apt repository".
+- An explicit `--timeout` is now the timeout of every command. `provision` and the other
+  OpenTofu/Terraform steps raised it to at least 1800 s, `build nexus` to at least 3600 s, and the
+  environment's `rollout.healthTimeoutSeconds` replaced it for every command of the run; only an
+  omitted flag gets those defaults now. A `--timeout` below 10 is a usage error (exit 2) instead of
+  being raised to 10 silently. `--help`, the CLI reference and the troubleshooting guide state the
+  minimum and the precedence.
 - `doctor` checks the Docker Compose version: it runs `version --short` on the detected
   `docker compose` plugin or `docker-compose` binary and reports a `compose` row against the new
   `compose` minimum (2.24) in `catalog/dependencies.yaml`, failing (exit 6) when a stack with a

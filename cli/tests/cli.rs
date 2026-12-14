@@ -85,6 +85,20 @@ fn help_documents_exit_codes() {
     }
 }
 
+/// Issue #30: a `--timeout` below the 10 s minimum is a usage error instead of being raised to it
+/// silently.
+#[test]
+fn a_timeout_below_the_minimum_is_a_usage_error() {
+    let out = bin().args(["--timeout", "5", "catalog"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--timeout"), "{err}");
+    let out = bin().args(["--timeout", "10", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("rollout.healthTimeoutSeconds"), "{help}");
+}
+
 #[test]
 fn every_example_validates() {
     for name in [

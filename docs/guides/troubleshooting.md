@@ -331,8 +331,12 @@ the other containers are untouched), so Compose creates them again. The step rep
 
 ### A command timed out (BST-6003, exit 1)
 
-Every external command, and every Helm and Compose wait, has a timeout of 600 seconds by default.
-Slow image pulls or a slow cluster can exceed it. Raise it with `--timeout <seconds>`.
+Every external command, and every Helm and Compose wait, has a timeout of 600 seconds by default
+(the environment's `rollout.healthTimeoutSeconds` when it sets one), and OpenTofu/Terraform commands
+at least 1800 seconds. Slow image pulls or a slow cluster can exceed it. Raise it with
+`--timeout <seconds>`: an explicit value is used exactly for every command, OpenTofu/Terraform
+included, and wins over `rollout.healthTimeoutSeconds`, so give `provision` enough for the slowest
+provider operation.
 
 ### `verification failed` (BST-7001) or `nothing has been deployed` (BST-7002), exit 1
 

@@ -3633,6 +3633,113 @@ fn a_fleet_installed_by_its_blueprint_supplies_promotion_evidence() {
     );
 }
 
+/// Issue #30: an explicit `--timeout` is the timeout of every OpenTofu/Terraform command; only an
+/// omitted flag gets the 1800 s infrastructure minimum. The fake init takes 13 s: a 10 s limit
+/// stops it with BST-6003 instead of letting it run on.
+#[test]
+fn provision_honours_an_explicit_timeout_for_both_infrastructure_tools() {
+    for tool in ["tofu", "terraform"] {
+        let f = Fixture::new("aws-vm-fleet");
+        if tool == "terraform" {
+            edit_stack(&f, "tool: tofu", "tool: terraform");
+        }
+        f.lock();
+        let fake = FakeRunner::new();
+        fake.on_fn(&[tool, "init"], |spec| {
+            if spec.timeout < std::time::Duration::from_secs(13) {
+                CommandOutput {
+                    status: None,
+                    timed_out: true,
+                    ..Default::default()
+                }
+            } else {
+                CommandOutput::failed(21, "initializer reached 13 seconds")
+            }
+        });
+        let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--timeout", "10"]);
+        assert_ne!(code, 0, "{tool}: {doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-6003"), "{tool}: {doc:#}");
+        assert!(text.contains("timed out after 10s"), "{tool}: {doc:#}");
+        let init = find(&fake.calls(), &[tool, "init"])
+            .iter()
+            .map(|c| c.timeout.as_secs())
+            .collect::<Vec<_>>();
+        assert_eq!(init, vec![10], "{tool}");
+
+        // Explicit and longer than the default minimum: exact as well.
+        let fake = FakeRunner::new();
+        let _ = f.json(
+            &fake,
+            &["provision", "--env", "staging", "--timeout", "2400"],
+        );
+        let calls = fake.calls();
+        let infra: Vec<u64> = calls
+            .iter()
+            .filter(|c| c.program == tool && c.argv().iter().any(|a| a.starts_with("-chdir=")))
+            .map(|c| c.timeout.as_secs())
+            .collect();
+        assert!(!infra.is_empty(), "{tool}: {:#?}", fake.lines());
+        assert!(infra.iter().all(|t| *t == 2400), "{tool}: {infra:?}");
+
+        // Omitted: the 1800 s minimum for provider operations, while other commands keep 600 s.
+        let fake = FakeRunner::new();
+        let _ = f.json(&fake, &["provision", "--env", "staging"]);
+        let calls = fake.calls();
+        let infra: Vec<u64> = calls
+            .iter()
+            .filter(|c| c.program == tool && c.argv().iter().any(|a| a.starts_with("-chdir=")))
+            .map(|c| c.timeout.as_secs())
+            .collect();
+        assert!(!infra.is_empty(), "{tool}: {:#?}", fake.lines());
+        assert!(infra.iter().all(|t| *t == 1800), "{tool}: {infra:?}");
+    }
+}
+
+/// Issue #30: `--timeout` wins over the environment's `rollout.healthTimeoutSeconds`, which
+/// applies only when the flag is omitted.
+#[test]
+fn an_explicit_timeout_wins_over_the_rollout_health_timeout() {
+    let f = vm_gateway_with_two_staging_targets();
+    let text = std::fs::read_to_string(f.stack()).unwrap();
+    let staging = "    - name: staging\n";
+    assert!(text.contains(staging), "{text}");
+    std::fs::write(
+        f.stack(),
+        text.replacen(
+            staging,
+            "    - name: staging\n      rollout: {healthTimeoutSeconds: 10}\n",
+            1,
+        ),
+    )
+    .unwrap();
+    f.lock();
+    let site_timeouts = |args: &[&str]| {
+        let fake = vm_fake();
+        let (code, doc) = f.json(&fake, args);
+        assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+        let mut t: Vec<(bool, u64)> =
+            find(&fake.calls(), &["ansible-playbook", "playbooks/site.yml"])
+                .iter()
+                .map(|c| {
+                    let dc1 = c.cwd.as_deref().is_some_and(|p| p.ends_with("dc1"));
+                    (dc1, c.timeout.as_secs())
+                })
+                .collect();
+        t.sort();
+        t
+    };
+    // dc1 has two hosts, dc2 one (site.yml gets the timeout once per host).
+    assert_eq!(
+        site_timeouts(&["deploy", "--env", "staging", "--timeout", "25"]),
+        vec![(false, 25), (true, 50)]
+    );
+    assert_eq!(
+        site_timeouts(&["deploy", "--env", "staging"]),
+        vec![(false, 10), (true, 20)]
+    );
+}
+
 fn edit_stack(f: &Fixture, from: &str, to: &str) {
     let text = std::fs::read_to_string(f.stack()).unwrap();
     assert!(text.contains(from), "{from} not in the stack");
