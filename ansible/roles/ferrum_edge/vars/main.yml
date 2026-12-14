@@ -25,6 +25,14 @@ ferrum_edge_required_secrets_by_mode:
   cp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_CP_DP_GRPC_JWT_SECRET]
   dp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_CP_DP_GRPC_JWT_SECRET]
 ferrum_edge_runtime_bin: "/usr/bin/{{ ferrum_edge_container_runtime }}"
+# Bind-mount option for SELinux hosts (RHEL family, enforcing or permissive). The container's
+# process type cannot read etc_t or admin_home_t files nor write var_lib_t, so each role-owned
+# mount gets a private container label (`Z`): the validation candidate in Ansible's per-task
+# temporary directory, the resources document and the state directory, never a parent or a shared
+# path. Ansible's atomic replace of the resources document keeps the live file's label. Without
+# SELinux the mounts and the unit are unchanged.
+ferrum_edge_selinux_enabled: "{{ ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled' }}"
+ferrum_edge_mount_relabel: "{{ 'Z' if ferrum_edge_selinux_enabled | bool else '' }}"
 # Every name the container may receive (unset ones are not passed by the runtime).
 ferrum_edge_container_env_names: >-
   {{ (((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | list)
@@ -44,5 +52,6 @@ ferrum_edge_validate_cmd: >-
      if ferrum_edge_install_method == 'binary' else
      ([ferrum_edge_runtime_bin, 'run --rm --network none --read-only --cap-drop ALL --user 0:0']
       + ((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | sort | map('regex_replace', '^', '--env ') | list)
-      + ['--volume %s:/tmp/resources.yaml:ro', ferrum_edge_image, 'validate --mode file --spec /tmp/resources.yaml'])
+      + ['--volume %s:/tmp/resources.yaml:' ~ (['ro', ferrum_edge_mount_relabel] | select | join(',')),
+         ferrum_edge_image, 'validate --mode file --spec /tmp/resources.yaml'])
      | join(' ') }}

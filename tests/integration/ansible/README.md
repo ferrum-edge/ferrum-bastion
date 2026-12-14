@@ -32,7 +32,10 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    stack's kept-data marker (one or both directories), and is refused for an unmarked directory
    beside a marked one, another stack's marker, a marker not written by Bastion, unmarked data, and
    kept data beside the Edge binary or a `ferrum-*` unit; without `bastion_remove_data`, or with
-   nothing left, there is nothing to do.
+   nothing left, there is nothing to do. `selinux-mounts.yml` renders `ferrum_edge`'s container
+   validation command and unit for five SELinux fact shapes: enforcing and permissive hosts mount
+   the validation candidate, the resources document and the state directory with a private label
+   (`Z`) and nothing else; disabled, library-less and fact-less hosts keep the unlabeled mounts.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,

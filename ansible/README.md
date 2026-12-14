@@ -170,3 +170,10 @@ See `tests/integration/ansible/README.md` for what the integration test proves. 
 binary method in file mode on Ubuntu 24.04 is converge-tested; the container method, Foundry,
 Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are lint- and
 syntax-checked only.
+
+On SELinux hosts (`ansible_facts.selinux.status: enabled`, enforcing or permissive), the Edge
+container method mounts the validation candidate, `ferrum_edge_resources_path` and
+`ferrum_edge_state_dir` with a private container label (`Z`); Podman or Docker relabels those
+paths to `container_file_t` on every container start, so point both variables at paths used only
+by Edge. The controller check is in `tests/integration/ansible/selinux-mounts.yml`; a file-mode
+deploy with Podman on AlmaLinux 9 (enforcing) was run by hand, not in CI.

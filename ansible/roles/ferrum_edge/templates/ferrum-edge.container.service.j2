@@ -21,9 +21,9 @@ ExecStartPre=-{{ bin }} rm -f {{ ferrum_edge_container_name }}
 ExecStart={{ bin }} run --rm --name {{ ferrum_edge_container_name }} --network host --pull missing \
   --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges \
   --user {{ ferrum_edge_uid }}:{{ ferrum_edge_gid }} --ulimit nofile=65536:65536 \
-  --volume {{ ferrum_edge_state_dir }}:{{ ferrum_edge_state_dir }} --workdir {{ ferrum_edge_state_dir }} \
+  --volume {{ ferrum_edge_state_dir }}:{{ ferrum_edge_state_dir }}{{ (':' ~ ferrum_edge_mount_relabel) if ferrum_edge_mount_relabel else '' }} --workdir {{ ferrum_edge_state_dir }} \
 {% if ferrum_edge_mode == 'file' %}
-  --volume {{ ferrum_edge_resources_path }}:{{ ferrum_edge_resources_path }}:ro \
+  --volume {{ ferrum_edge_resources_path }}:{{ ferrum_edge_resources_path }}:{{ ['ro', ferrum_edge_mount_relabel] | select | join(',') }} \
 {% endif %}
 {% for name in ferrum_edge_container_env_names %}
   --env {{ name }} \

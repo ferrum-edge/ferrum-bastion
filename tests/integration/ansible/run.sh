@@ -700,6 +700,16 @@ rm -rf "$fx/etc-ferrum" "$fx/var-lib-ferrum"
 record "ferrum_host's removal check: a recorded host of this stack/target with matching dataDirs/.bastion-id bindings (stale dev tolerated; Era-2 dev/ino verified strictly without cross-device unit fallback and offline Era-2 dir refused; another stack's, target's, changed dataDirs, redirected parent symlink, replaced directory, appeared dir on absent/pending binding, legacy group+pending ambiguity refusal and non-auth exclusion, absent dir on finalized bound binding vs status=deleted/deleting retry with backing parent_dev/parent_ino verification, empty-binding restored-file refusal vs journaled stage_file resume, two-product Era-4 binding resume, per-product authorization excluding unrecorded groups and modern groups:[], binding-level group coverage, symlinked legacy unit or configured path with/without id-bearing marker, Era-3 path-only without provenance or with stale marker dev/ino, or legacy record without provenance handled); without a record, only data whose every directory carries a descriptor-verified marker or deletion-in-progress receipt (and recoverable regular .tmp only beside verified kept proof) of this stack/target (refusing symlinked markers/.tmp, offline parent receipts, identity-less markers under symlinked parents, dev/ino mismatches, and omitted product groups), with nothing else installed; nothing to do without bastion_remove_data or once nothing is left (72 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
+# ferrum_edge's container mounts on SELinux hosts (issue #9), on the controller: the validation
+# candidate, the resources document and the state directory get a private label (`Z`) only when
+# the host reports SELinux enabled; other hosts keep the unlabeled mounts and an unchanged unit.
+t0=$(now)
+ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/selinux-mounts.yml" \
+  >"$work/selinux-mounts.log" 2>&1 || { tail -30 "$work/selinux-mounts.log" >&2; die "selinux-mounts"; }
+grep -q 'selinux-mounts: ok (5 scenarios)' "$work/selinux-mounts.log" || die "selinux-mounts: scenarios did not all run"
+record "ferrum_edge container mounts: private SELinux label on the validation candidate, resources document and state directory when SELinux is enabled (enforcing, permissive); unlabeled when disabled, without the selinux library or without the fact (5 scenarios on the controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
+
 # Zero-host inventory guard: site.yml, verify.yml and remove.yml must fail when an external
 # inventory defines no hosts in any Ferrum group (instead of exiting 0 with no hosts matched).
 t0=$(now)

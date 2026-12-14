@@ -231,6 +231,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Ansible `ferrum_edge` container method on SELinux hosts (RHEL family, Podman or Docker): the
+  `ferrum-edge validate` candidate, the resources document and the state directory are mounted
+  with a private container label (`Z`) when the host reports SELinux enabled, so file-mode
+  deployments no longer fail validation with "Configuration file not found" (#9). Hosts without
+  SELinux keep the unlabeled mounts and an unchanged unit.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
