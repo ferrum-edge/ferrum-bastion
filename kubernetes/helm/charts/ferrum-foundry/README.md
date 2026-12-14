@@ -41,7 +41,9 @@ The Bastion CLI sets only the keys of render contract section 3.2.
 - `trusted-proxy` (default, production): an identity-aware proxy authenticates users and sends
   `X-Ferrum-Auth-Secret`, `X-Forwarded-User`, `X-Ferrum-Role` and optionally `X-Ferrum-Namespaces`.
   Either enable the bundled oauth2-proxy (`oauth2Proxy.enabled`, OIDC) or put your own proxy in
-  front and set `externalIdentityProxy=true`. Exposing Foundry through Ingress/HTTPRoute without one
+  front and set `externalIdentityProxy=true`. The bundled proxy strips client-supplied copies of all
+  four headers, including `X-Ferrum-Namespaces` when no namespace source is configured; your own
+  proxy must do the same. Exposing Foundry through Ingress/HTTPRoute without one
   of the two is refused.
 - `static`: development only. Refused unless `auth.allowInsecureStatic=true`; also requires
   `replicaCount: 1` (sessions are in process memory) and `edge.jwtNamespaces`.

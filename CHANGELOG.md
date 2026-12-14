@@ -237,10 +237,14 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
-- The experimental AMI template (`vm/packer/ferrum-edge.pkr.hcl`) installs Edge again: its shell
-  provisioner's `execute_command` dropped the provisioner's `environment_vars` (`sudo -E` keeps
-  only the caller's environment), so the script stopped at the first command with `ASSET_URL:
-  parameter not set`. It now runs `sudo env {{ .Vars }} sh -eu '{{ .Path }}'`.
+- The Ansible roles no longer renumber an existing `ferrum` account. On a host the
+  `edge-cloud-init` module installed (system IDs), `upgrade.yml` changed the group to 65532, then
+  failed to change the UID under the running Edge, and the next restart could not read the
+  configuration. An existing account and group now keep their IDs (`ferrum_edge_uid`/`gid`,
+  `ferrum_foundry_gid` and `ferrum_nexus_gid` apply when the role creates them); the container
+  method, which runs as those IDs, refuses an account with other IDs before any change. The
+  cloud-init installer now uses 65532 when free, and the docs say which module inputs to carry
+  forward when an Ansible upgrade takes over a cloud-init host.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
@@ -284,6 +288,11 @@ All notable changes to this project are documented here. The format follows
   network while Edge allows its admin API from the new range, so `deploy` stops before `up` when
   the project's network has another subnet (BST-6016). Set `compose.networkSubnet: 10.231.0.0/24`
   to keep the old network, or `destroy` the target (volumes are kept) and deploy again.
+- The experimental AMI template (`vm/packer/ferrum-edge.pkr.hcl`) installs Edge again: its shell
+  provisioner's `execute_command` dropped the provisioner's `environment_vars` (`sudo -E` keeps
+  only the caller's environment), so the script stopped at the first command with `ASSET_URL:
+  parameter not set`. It now runs `sudo env {{ .Vars }} sh -eu '{{ .Path }}'`.
+
 - `scripts/suite-release.py` turned the commit in Anvil's diagnostic fixture `PIN` (the Alloy that
   produced a stored example report) into an exact `requires.alloy`, so Anvil 1.1.0 required Alloy
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
@@ -563,6 +572,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
+  `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
+  `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),
+  the header was not listed in `injectRequestHeaders`, so oauth2-proxy forwarded a copy the client
+  sent and a signed-in viewer or operator could choose its own Foundry namespace grant. The entry is
+  now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
+  is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
+  affected.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
