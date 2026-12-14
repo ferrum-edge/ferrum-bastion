@@ -3791,7 +3791,36 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         let live: Value = serde_json::from_str(&o.stdout).unwrap_or(Value::Null);
                         let text =
                             std::fs::read_to_string(tc.dir.join(&r.values)).unwrap_or_default();
-                        let want = crate::util::parse_yaml(&text, &r.values).unwrap_or(Value::Null);
+                        let mut want =
+                            crate::util::parse_yaml(&text, &r.values).unwrap_or(Value::Null);
+                        // An ESO-backed Nexus deploy pins NEXUS_SECRET_KEY to the immutable Secret
+                        // named after the verified key's fingerprint (`--set secretKeySecret=...`):
+                        // that value is part of what was deployed, so expect it (issue #26). A
+                        // different live reference still differs; an unknown fingerprint adds nothing.
+                        if r.product == "nexus"
+                            && exec::nexus_eso_ref(&p.eff).is_some()
+                            && let Some(o) = want.as_object_mut()
+                        {
+                            let recorded = state::DeploymentRecord::load(
+                                &p.state,
+                                ctx.stack(),
+                                ctx.env(),
+                                &t.name,
+                            )?
+                            .and_then(|rec| rec.kubernetes)
+                            .and_then(|k| k.external_nexus_key_fingerprint);
+                            let fingerprint = recorded.or_else(|| {
+                                ex.target_binding_eso_metadata(tc)
+                                    .ok()
+                                    .and_then(|m| m.fingerprint)
+                            });
+                            if let Some(pinned) = fingerprint
+                                .as_deref()
+                                .and_then(exec::nexus_pinned_key_secret_name)
+                            {
+                                o.insert("secretKeySecret".into(), json!(pinned));
+                            }
+                        }
                         if crate::util::sorted(&live) == crate::util::sorted(&want) {
                             item(
                                 &t.name,

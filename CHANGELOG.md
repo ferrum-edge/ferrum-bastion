@@ -237,6 +237,11 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- `drift` no longer reports a clean ESO-backed Nexus release as changed. The deploy pins
+  `NEXUS_SECRET_KEY` with `--set secretKeySecret=ferrum-nexus-key-<fp12>`, which drift compared
+  against the rendered values without it, so `drift --fail-on-drift` exited 1 after every such
+  apply. Drift now expects the pinned Secret named from the recorded key fingerprint (deployment
+  record, else `ConfigMap/ferrum-bastion-target`); a different reference still drifts.
 - The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
   `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
   `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
