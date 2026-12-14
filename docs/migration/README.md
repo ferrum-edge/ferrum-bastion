@@ -185,8 +185,8 @@ writes **file-mode** resources (`resources.yaml`), not a GitForgeOps `kind/spec`
 GitForgeOps v1.0.1 documents `gitforgeops import --from-file PATH --output-dir DIR` for gateway **backup** files
 (GitForgeOps `README.md` "Adopting an existing gateway", `docs/reference.md` "Import details"). It also
 imports the ferrum-migration output of the bundled examples, but `gitforgeops validate` accepts the result
-only for the NGINX example (RESULTS.md case I: 9 proxies, 1 upstream and 13 plugin configs, validation
-passes). The Envoy, Istio and Kong examples import, then fail validation:
+only for the NGINX and Traefik examples (RESULTS.md case I; NGINX: 9 proxies, 1 upstream and 13 plugin configs,
+validation passes). The Envoy, Istio and Kong examples import, then fail validation:
 `proxies[N].retry.backoff: invalid type: map, expected a Value::Tagged enum`. GitForgeOps v1.0.1 writes the
 `retry.backoff` of every proxy that has a `retry` policy in a form its own validator rejects
 ([GitForgeOps #800](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops/issues/800), fixed after v1.0.1).

@@ -240,10 +240,11 @@ All notable changes to this project are documented here. The format follows
   listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
   rendered through Helm by `tests/e2e/kubernetes/static.sh`.
 - Migration onboarding's cutover plan no longer says GitForgeOps v1.0.1 validates the tree imported from
-  every bundled example. It does for NGINX only: Envoy, Istio and Kong import, then fail
+  every bundled example. It does for NGINX and Traefik only: Envoy, Istio and Kong import, then fail
   `gitforgeops validate` on `retry.backoff` (GitForgeOps #800, fixed after v1.0.1). The plan now names the
-  converted proxies that carry a retry policy and adds a pre-check that `gitforgeops validate` passed on the
-  tree imported from this conversion; the migration guide and integration case I cover all four examples (#39).
+  converted proxies that carry a retry policy and, for a GitForgeOps hand-off, a pre-check that
+  `gitforgeops validate` passed on the tree imported from this conversion; the migration guide and integration
+  case I cover the NGINX, Traefik, Envoy, Istio and Kong examples (#39).
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline

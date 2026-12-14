@@ -789,8 +789,8 @@ Bastion never shifts production traffic and never modifies the source platform.
 - Gateway resources in production are owned by GitForgeOps or the customer (ADR-0005). ferrum-migration emits
   file-mode resources, not GitForgeOps \`kind/spec\` trees. \`gitforgeops import --from-file\` (GitForgeOps
   v1.0.1, documented for gateway backup files) imports the bundled ferrum-migration examples, but
-  \`gitforgeops validate\` accepts the result only for the NGINX example: the Envoy, Istio and Kong examples
-  carry a retry policy, and GitForgeOps v1.0.1 rejects every imported proxy with \`retry\`
+  \`gitforgeops validate\` accepts the result only for the NGINX and Traefik examples: the Envoy, Istio and Kong
+  examples carry a retry policy, and GitForgeOps v1.0.1 rejects every imported proxy with \`retry\`
   (\`retry.backoff: invalid type: map\`, GitForgeOps issue #800, fixed after v1.0.1;
   tests/integration/migration/RESULTS.md, case I). Neither upstream documents this pairing: import into an
   empty scratch directory, validate **this** tree, review, and land it as a pull request
@@ -810,8 +810,10 @@ $(if [ -n "$error_list" ]; then printf '%s\n' "$error_list" | sed 's/^/      - /
 - [ ] Real frontend certificate installed; TLS checked from a client network (SNI, chain, expiry).
 - [ ] Backends reachable from the production Ferrum network (no \`X-Gateway-Error\` 5xx in probes).
 - [ ] DNS TTL of the affected records lowered to <= 60 s at least one old-TTL period before step 3.
-- [ ] \`gitforgeops validate\` passed on the tree imported from **this** \`02-convert/resources.yaml\` (not on an
-      example), without removing or editing resources to make it pass, and that tree landed as a reviewed pull request.
+- [ ] If GitForgeOps will own these gateway resources: \`gitforgeops validate\` passed on the tree imported from
+      **this** \`02-convert/resources.yaml\` (not on an example), without removing or editing resources to make it
+      pass, and that tree landed as a reviewed pull request. Otherwise: the production resources were validated
+      with \`ferrum-edge validate\` in the production Edge version.
 - [ ] Rollback (rollback.md) rehearsed; the source platform is unchanged and still serving 100 %.
 - [ ] Baseline captured from the source platform: request rate, 5xx rate, p50/p95/p99 latency per route.
 

@@ -132,7 +132,7 @@ VPC CIDR capacity validation, and complete curl exit-status check in cloud quali
 | G | NGINX example with Anvil acceptance (`run-acceptance.sh`, generated OpenAPI suite) | exit 0; `summary.json` `exitCode: 0`, suite `custom`, `proxyFailOn: transport`; 9/9 routes non-5xx |
 | H | Kong example with `--accept-review-required` (plaintext listener, Host routing, refused route) | exit 0; refused placeholder `kong-legacy-admin-refused` answered 503; stack schema-valid; settings expressible by `ferrum-stack.yaml` |
 | I | Hand-off: `gitforgeops import --from-file` of case A's `resources.yaml`, then `gitforgeops validate` | `Imported: 9 proxies, 0 consumers, 1 upstreams, 13 plugin_configs`; validate exit 0, `Validation passed.` |
-| I (Envoy, Istio, Kong; added 2026-12-14 for #39) | Same hand-off for the other bundled examples that `ferrum-migrate convert` (exit 4) produces | import exit 0 for each (Istio and Kong with `--allow-plaintext-plugin-config request_transformer`); `gitforgeops validate` exit 1 for each: `proxies[N].retry.backoff: invalid type: map, expected a Value::Tagged enum` (Envoy `proxies[5]`, Istio `proxies[1]`, Kong `proxies[4]`; GitForgeOps #800, fixed after v1.0.1) |
+| I (Traefik, Envoy, Istio, Kong; added 2026-12-14 for #39) | Same hand-off for the other bundled examples that `ferrum-migrate convert` (exit 4) produces | import exit 0 for each (Istio and Kong with `--allow-plaintext-plugin-config request_transformer`); Traefik `dynamic.toml` (1 proxy) and `dynamic.yaml` (6 proxies) validate (exit 0); `gitforgeops validate` exit 1 for Envoy, Istio and Kong: `proxies[N].retry.backoff: invalid type: map, expected a Value::Tagged enum` (Envoy `proxies[5]`, Istio `proxies[1]`, Kong `proxies[4]`; GitForgeOps #800, fixed after v1.0.1) |
 | J | Kong example through `--deploy-via bastion`: `ferrum-bastion lock` + `deploy --env evaluation`, curl acceptance, `--teardown-after` runs `ferrum-bastion destroy` | exit 7, as expected: `kong-orders-api` 401, refused placeholder 503 and the exact guard 404 PASS; the two routes whose stub backends are not on the Bastion project network answer 502 `connection_failure`; no container of `it-j-mig-eval` left |
 
 ### Case A: route probes (`06-acceptance/results.tsv`)
@@ -179,7 +179,7 @@ accepted for evaluation only.
   stream (its redaction guard). The exit code was 0.
 - Upstream documents `import --from-file` for gateway backup files, not for ferrum-migration output. This
   case shows that it works on the NGINX example. It is not a supported-pairing claim.
-- The Envoy, Istio and Kong rows were run by hand on 2026-12-14 (ferrum-migration 1.0.1, the catalog
+- The Traefik, Envoy, Istio and Kong rows were run by hand on 2026-12-14 (ferrum-migration 1.0.1, the catalog
   GitForgeOps 1.0.1 image, `--network none`). Each fails on the one proxy that carries a `retry` policy
   (`envoy-users`, `istio-cart-canary`, `kong-orders-api`): GitForgeOps 1.0.1 writes `retry.backoff` as a
   map on import, which its validator rejects. Removing the retry policy would make validation pass but
