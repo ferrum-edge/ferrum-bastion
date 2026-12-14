@@ -309,6 +309,11 @@ All notable changes to this project are documented here. The format follows
   (`FERRUM_EDGE_BACKEND_ALLOW_IPS`, `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` in `bastion.env`), and
   BST-3009/BST-3012 cover Compose (where an unset `allowPrivateUpstreams` keeps the bundle's
   default, `true`).
+- Generated TLS server certificates (admin API, frontend, cp-dp gRPC) carry an Authority Key
+  Identifier, so clients that verify in X.509 strict mode accept them. Python 3.13 and later enable
+  that mode in `ssl.create_default_context()` and rejected the generated chain with `Missing
+  Authority Key Identifier`. Certificates generated before this change are not re-issued
+  automatically; see `docs/security/secrets.md` (#14).
 - Argo CD staging and production use separate destinations; a static check
   (`check-gitops-destinations.py`, run by `tests/e2e/kubernetes/static.sh`) rejects a destination
   shared by two environments.
