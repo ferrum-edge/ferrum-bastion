@@ -559,6 +559,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 
+- `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
+  `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
+  `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),
+  the header was not listed in `injectRequestHeaders`, so oauth2-proxy forwarded a copy the client
+  sent and a signed-in viewer or operator could choose its own Foundry namespace grant. The entry is
+  now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
+  is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
+  affected.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
