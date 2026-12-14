@@ -231,11 +231,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- CLI Compose e2e (scenario 6): the Anvil HTTP/3 check read `outcome.protocol_status.protocol` (the
-  protocol family, `http`) and a per-attempt `response.status` that Anvil records do not have, so it
-  failed every successful HTTP/3 200. It now requires a completed transport, `response.http_version`
-  `HTTP/3` with status 200 and an `h3` attempt with `response_status` 200
-  (`tests/e2e/cli/anvil_h3_check.py`), tested offline in `make test-unit` against reduced records.
+- Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
+  Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
+  values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
+  admin.service.enabled=true`), so `deploy` failed after creating Certificates and ExternalSecrets.
+  With admin TLS the admin ClusterIP Service is now enabled for the monitor; without admin TLS the
+  ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
+  listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
+  rendered through Helm by `tests/e2e/kubernetes/static.sh`.
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
@@ -350,6 +353,11 @@ All notable changes to this project are documented here. The format follows
   cluster uid, so the later `destroy --delete-data` acts on the same cluster and finds every claim.
 - `provision` renders and records only targets with managed infrastructure, so a target it does not
   deploy no longer reads as deployed or blocks a destroy of the environment (BST-5206).
+- CLI Compose e2e (scenario 6): the Anvil HTTP/3 check read `outcome.protocol_status.protocol` (the
+  protocol family, `http`) and a per-attempt `response.status` that Anvil records do not have, so it
+  failed every successful HTTP/3 200. It now requires a completed transport, `response.http_version`
+  `HTTP/3` with status 200 and an `h3` attempt with `response_status` 200
+  (`tests/e2e/cli/anvil_h3_check.py`), tested offline in `make test-unit` against reduced records.
 - `provision` updates only `infrastructure/` in the deployed render (preserving any deployed
   application render such as a VM target's `inventory.yml`) and records only the `infrastructure`
   identity part (`infraOnly` when no application was deployed, preserving legacy application
@@ -374,6 +382,12 @@ All notable changes to this project are documented here. The format follows
   persists a terminal `succeeded` status on disk before apply.
 - `ansible/roles/ferrum_host/tasks/remove.yml` writes kept-data markers before deleting
   `bastion.json`, so an interrupted removal keeps host ownership proof for retry.
+- `ferrum_edge` container method, file mode: a changed resources document restarts the service
+  instead of sending SIGHUP. The unit bind-mounts the single file and the validated swap renames a
+  new file over it, so the running container kept the previous document and `apply`/`verify`
+  reported success while the old routes were still served. Every run also restarts a running
+  container whose mounted document is not the live file (another inode), which repairs hosts an
+  earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
 
 ### Security
 

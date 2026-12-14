@@ -185,8 +185,9 @@ The plan for `staging` has these steps, in order:
    `/api/health/ready`, Nexus `/api/health`), and `helm status` of the `ferrum-postgres` release.
 
 `render` warns BST-4107: the Edge NetworkPolicy admits the admin port only from Foundry,
-Nexus and data-plane pods. If Prometheus scrapes from another namespace, add it to
-`networkPolicy.allowedNamespaceSelectors` yourself.
+Nexus and data-plane pods. If Prometheus scrapes it, add a NetworkPolicy of your own that admits
+your Prometheus pods to the admin port. `networkPolicy.allowedNamespaceSelectors` is combined
+with the pod selectors (AND), so setting it would cut off Foundry, Nexus and data planes.
 
 ### Evaluation without an identity provider
 
