@@ -1,0 +1,168 @@
+# Logic test of ferrum_nexus's data-directory bind mount on SELinux hosts on the controller: no
+# target host, no runtime, read-only. Renders the role's unit from its defaults and vars for each
+# SELinux fact shape and checks the mount option: a private label (`Z`) on the data directory when
+# SELinux is enabled; the unlabeled mount and no start-time check otherwise.
+#   ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, nexus-selinux-mounts.yml
+- name: Check the Nexus data mount option per SELinux state
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    role_dir: "{{ playbook_dir }}/../../../ansible/roles/ferrum_nexus"
+    ansible_managed: test
+    scenarios:
+      - name: enforcing
+        facts: {selinux: {status: enabled, mode: enforcing}}
+        label: true
+      - name: permissive
+        facts: {selinux: {status: enabled, mode: permissive}}
+        label: true
+      - name: disabled
+        facts: {selinux: {status: disabled}}
+        label: false
+      - name: no-selinux-library
+        facts: {selinux: {status: Missing selinux Python library}}
+        label: false
+      - name: no-selinux-fact
+        facts: {}
+        label: false
+  tasks:
+    - name: Load the role's defaults and derived values
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop:
+        - "{{ role_dir }}/defaults/main.yml"
+        - "{{ role_dir }}/vars/main.yml"
+
+    # set_fact: include_vars outranks play vars, so the role defaults would win otherwise.
+    - name: Select Podman and a digest-pinned image
+      ansible.builtin.set_fact:
+        ferrum_container_runtime_engine: podman
+        ferrum_nexus_container_runtime: podman
+        ferrum_nexus_image: registry.example/nexus@sha256:{{ '0' * 64 }}
+        # The data directory identity tasks/main.yml reads from bastion.json.
+        ferrum_nexus_data_dir_id: 0123456789abcdef0123456789abcdef
+
+    - name: Render the unit per scenario
+      ansible.builtin.set_fact:
+        rendered: >-
+          {{ rendered | default({}) | combine({item.name: {
+               'label': item.label,
+               'unit': lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-nexus.service.j2')}}) }}
+      vars:
+        ansible_facts: "{{ item.facts }}"
+      loop: "{{ scenarios }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Check the mount option
+      ansible.builtin.assert:
+        that:
+          - (item.value.unit is search('\n  --volume /var/lib/ferrum-nexus:/app/data:Z \\\\\n'))
+            == item.value.label
+          - (item.value.unit is search('\n  --volume /var/lib/ferrum-nexus:/app/data \\\\\n'))
+            != item.value.label
+          # Every start refuses unless the data directory still resolves to the checked path, and
+          # while a filesystem is mounted inside it.
+          - (item.value.unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus "
+               ~ ('0123456789abcdef0123456789abcdef' | hash('sha256')) ~ " \\.bastion-id\n"))
+            == item.value.label
+          - (item.value.unit is search("\nExecStartPre=/usr/bin/awk .* /var/lib/ferrum-nexus /proc/self/mountinfo\n"))
+            == item.value.label
+          - item.value.unit | regex_findall('ExecStartPre=') | length == (3 if item.value.label else 1)
+          # The data directory is the only mount, so the only labeled one.
+          - item.value.unit | regex_findall('--volume \S+[:,][zZ](?=\s)') | length
+            == (1 if item.value.label else 0)
+          # Without the SELinux lines and the label, the labeled unit is the unlabeled one.
+          - >-
+            (item.value.unit
+             | regex_replace('(?m)^(# SELinux: |# resolves to |# file, whitespace-trimmed|# checks the same first'
+                             ~ '|ExecStartPre=/bin/sh |ExecStartPre=/usr/bin/awk ).*\n', '')
+             | replace(':/app/data:Z ', ':/app/data ')) == rendered['disabled'].unit
+        fail_msg: "nexus-selinux-mounts {{ item.key }}: {{ item.value.unit | regex_findall('(?:--volume|ExecStartPre=)\\S+') }}"
+        quiet: true
+      loop: "{{ rendered | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # ferrum_host reads the data directory back from the installed unit (legacy provenance; the
+    # binding record uses the same pattern): the label suffix must not change what it reads.
+    - name: Write the enforcing unit where ferrum_host's provenance task reads it
+      ansible.builtin.tempfile:
+        suffix: .service
+      register: provenance_unit
+
+    - name: Copy the enforcing unit there
+      ansible.builtin.copy:
+        content: "{{ rendered.enforcing.unit }}"
+        dest: "{{ provenance_unit.path }}"
+        mode: "0600"
+
+    - name: Run ferrum_host's legacy provenance task against it
+      ansible.builtin.include_role:
+        name: ferrum_host
+        tasks_from: legacy_data_provenance.yml
+      vars:
+        ferrum_host_nexus_unit_path: "{{ provenance_unit.path }}"
+        ferrum_host_edge_unit_path: "{{ provenance_unit.path }}.absent"
+
+    - name: Check ferrum_host reads the data directory from the labeled unit
+      ansible.builtin.assert:
+        that: ferrum_host_legacy_nexus_unit_dir == '/var/lib/ferrum-nexus'
+        fail_msg: "nexus-selinux-mounts provenance: read '{{ ferrum_host_legacy_nexus_unit_dir }}'"
+        quiet: true
+
+    - name: Remove the provenance unit copy
+      ansible.builtin.file:
+        path: "{{ provenance_unit.path }}"
+        state: absent
+
+    # Without SELinux the unit is the one earlier releases installed: no new lines at all.
+    - name: Check the unit without SELinux has no SELinux lines
+      ansible.builtin.assert:
+        that:
+          - rendered['disabled'].unit == rendered['no-selinux-fact'].unit
+          - rendered['disabled'].unit == rendered['no-selinux-library'].unit
+          - rendered['disabled'].unit is not search('SELinux|awk|:Z')
+        fail_msg: "nexus-selinux-mounts: the unit without SELinux differs between fact shapes or mentions SELinux"
+        quiet: true
+
+    # The start check reads the identity file ferrum_host writes, under its configured name.
+    - name: Check the start-time identity check follows ferrum_host_dir_id_file
+      ansible.builtin.assert:
+        that:
+          - unit is search("\nExecStartPre=/bin/sh -c '.*' ferrum-nexus /var/lib/ferrum-nexus /var/lib/ferrum-nexus [0-9a-f]{64} \\.custom-id\n")
+        fail_msg: "nexus-selinux-mounts custom-id-file: {{ unit | regex_findall('ExecStartPre=/bin/sh .*') }}"
+        quiet: true
+      vars:
+        ansible_facts: {selinux: {status: enabled, mode: enforcing}}
+        ferrum_host_dir_id_file: .custom-id
+        unit: "{{ lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-nexus.service.j2') }}"
+
+    # The unit names the data directory the way the mount table does: no repeated or trailing slash.
+    - name: Configure an unnormalized data directory
+      ansible.builtin.set_fact:
+        ferrum_nexus_data_dir: /var//lib/ferrum-nexus/
+
+    - name: Check the start-time mount check names the normalized data directory
+      ansible.builtin.assert:
+        that:
+          - unit is search("\nExecStartPre=/usr/bin/awk .* /var/lib/ferrum-nexus /proc/self/mountinfo\n")
+        fail_msg: "nexus-selinux-mounts unnormalized-data-dir: {{ unit | regex_findall('ExecStartPre=\\S+ ') }}"
+        quiet: true
+      vars:
+        ansible_facts: {selinux: {status: enabled, mode: enforcing}}
+        unit: "{{ lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-nexus.service.j2') }}"
+
+    # run.sh executes the unit's start-time mount check from this copy against fixture mount tables.
+    - name: Write the enforcing unit for run.sh
+      ansible.builtin.copy:
+        content: "{{ rendered.enforcing.unit }}"
+        dest: "{{ unit_out }}"
+        mode: "0644"
+      when: unit_out is defined
+
+    - name: Report the outcome
+      ansible.builtin.debug:
+        msg: "nexus-selinux-mounts: ok ({{ rendered | length + 4 }} scenarios)"

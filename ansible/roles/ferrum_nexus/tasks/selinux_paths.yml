@@ -1,0 +1,182 @@
+# SELinux hosts only (ferrum_nexus_mount_relabel): the container mount relabels the data directory
+# recursively with a private label (`Z`). Refuse paths where that relabeling would reach beyond what
+# Nexus owns alone, before the directory is created or the unit is installed. site.yml and
+# upgrade.yml also run this file in their preflight plays, before any product changes.
+- name: Inspect the data directory the container relabels
+  ansible.builtin.stat:
+    path: "{{ ferrum_nexus_data_dir }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: ferrum_nexus_relabel_data_stat
+
+# Resolves the data directory and every Edge state directory this host knows of (configured, recorded
+# in bastion.json, named by an installed ferrum-edge.service) with realpath, which resolves existing
+# components and keeps missing ones, and reports an overlap either way: by path; by the path inside
+# its filesystem (the mount table's device and root of the mount holding it), which catches bind
+# mounts of a directory or of any directory above or below it; and by (device, inode) of existing
+# ancestors. Read-only; a failure (an unreadable record, say) stops the run instead of skipping it.
+- name: Resolve the data directory and the Edge state directories
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_python_interpreter | default('python3') }}"
+      - -c
+      - |
+        import json, os, re, sys
+        data_cfg, edge_cfg, record_path, edge_unit_path, mountinfo_path = sys.argv[1:6]
+        # (mount id, parent id, device, root inside the filesystem, mount point), in table order.
+        with open(mountinfo_path, encoding="utf-8", errors="surrogateescape") as f:
+            mounts = []
+            for line in f:
+                fields = line.split(" ")
+                if len(fields) > 4:
+                    unesc = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x) for x in fields[3:5]]
+                    mounts.append((fields[0], fields[1], fields[2], unesc[0], unesc[1]))
+        mount_ids = {m[0] for m in mounts}
+
+        def top(cur):
+            # A mount stacked on the same point is a child of the one it covers; the last one wins.
+            while True:
+                above = [m for m in mounts if m[1] == cur[0] and m[4] == cur[4]]
+                if not above:
+                    return cur
+                cur = above[-1]
+
+        def visible(real):
+            # Walk the mount tree from the root, one path component at a time, so a mount hidden by
+            # another mounted over one of its parents is never chosen.
+            roots = [m for m in mounts if m[4] == "/" and m[1] not in mount_ids] or [m for m in mounts if m[4] == "/"]
+            if not roots:
+                return None
+            cur, p = top(roots[0]), ""
+            for part in [x for x in real.split("/") if x]:
+                p += "/" + part
+                kids = [m for m in mounts if m[1] == cur[0] and m[4] == p]
+                if kids:
+                    cur = top(kids[-1])
+            return cur
+
+        def underlying(real):
+            m = visible(real)
+            if m is None:
+                return None
+            rel = real[len(m[4]):].lstrip("/") if m[4] != "/" else real.lstrip("/")
+            return m[2], norm(os.path.normpath(os.path.join(m[3], rel)))
+
+        def fs_overlap(a, b):
+            return (a is not None and b is not None and a[0] == b[0]
+                    and (inside(a[1], b[1]) or inside(b[1], a[1])))
+
+        def ids(real):
+            own, anc, p = None, set(), real
+            while True:
+                try:
+                    st = os.stat(p)
+                    anc.add((st.st_dev, st.st_ino))
+                    if p == real:
+                        own = (st.st_dev, st.st_ino)
+                except FileNotFoundError:
+                    pass
+                if p == "/":
+                    return own, anc
+                p = os.path.dirname(p)
+
+        def norm(p):
+            return re.sub(r"(?<=.)/$", "", re.sub(r"/+", "/", p))
+
+        def inside(a, b):
+            return (a + "/").startswith("/" if b == "/" else b + "/")
+
+        data = norm(os.path.realpath(data_cfg))
+        candidates = [("ferrum_edge_state_dir", edge_cfg)]
+        if os.path.isfile(record_path):
+            with open(record_path, encoding="utf-8") as f:
+                rec = json.load(f)
+            binding = (rec.get("dataDirBindings") or {}).get("edge") or {}
+            for key in ("realpath", "configured"):
+                if binding.get(key):
+                    candidates.append((record_path, binding[key]))
+            if (rec.get("dataDirs") or {}).get("edge"):
+                candidates.append((record_path, rec["dataDirs"]["edge"]))
+        if os.path.isfile(edge_unit_path):
+            with open(edge_unit_path, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            m = re.findall(r"(?m)^\s*WorkingDirectory=(\S+)\s*$", txt) or re.findall(r"--workdir\s+(\S+)", txt)
+            if m:
+                candidates.append((edge_unit_path, m[0]))
+        data_own, data_anc = ids(data)
+        data_fs = underlying(data)
+        edge, overlaps = [], []
+        for source, path in candidates:
+            real = norm(os.path.realpath(path))
+            entry = f"{path} ({source})" if norm(path) == real else f"{path} -> {real} ({source})"
+            if entry in edge:
+                continue
+            edge.append(entry)
+            own, anc = ids(real)
+            # Mounts below the Edge directory (listed ones, hidden or not) bring their source into it:
+            # a bind of part of the data directory there would be relabeled under Edge.
+            below = [(m[2], norm(m[3])) for m in mounts if m[4] != real and inside(m[4], real)]
+            if (inside(data, real) or inside(real, data)
+                    or fs_overlap(underlying(real), data_fs)
+                    or any(fs_overlap(b, data_fs) for b in below)
+                    or (own is not None and own in data_anc)
+                    or (data_own is not None and data_own in anc)):
+                overlaps.append(entry)
+        print(json.dumps({"data_real": data, "edge": edge, "overlaps": overlaps}))
+      - "{{ ferrum_nexus_data_dir }}"
+      - "{{ ferrum_edge_state_dir | default('/var/lib/ferrum') }}"
+      - "{{ ferrum_nexus_host_record_path }}"
+      - "{{ ferrum_nexus_edge_unit_path }}"
+      - "{{ ferrum_nexus_mountinfo_path }}"
+  register: ferrum_nexus_relabel_inspect
+  changed_when: false
+  check_mode: false
+
+- name: Keep the resolved paths
+  ansible.builtin.set_fact:
+    ferrum_nexus_relabel: "{{ ferrum_nexus_relabel_inspect.stdout | from_json }}"
+
+- name: Read the mount table
+  ansible.builtin.slurp:
+    src: "{{ ferrum_nexus_mountinfo_path }}"
+  register: ferrum_nexus_relabel_mountinfo
+
+# The data directory is limited to plain path characters (asserted below), so its mountinfo form
+# needs no octal escaping; a nested mount point may carry escapes and only has to share the prefix.
+- name: Find mounts nested in the data directory
+  ansible.builtin.set_fact:
+    ferrum_nexus_relabel_nested_mounts: >-
+      {%- set root = ferrum_nexus_data_dir_resolved -%}
+      {%- set found = [] -%}
+      {%- for line in (ferrum_nexus_relabel_mountinfo.content | b64decode).splitlines() -%}
+      {%- set fields = line.split(' ') -%}
+      {%- if fields | length > 4 and fields[4].startswith(root ~ '/') -%}
+      {%- set _ = found.append(fields[4]) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ found | sort }}
+
+- name: Refuse relabeling paths Nexus does not own alone
+  ansible.builtin.assert:
+    that:
+      # \Z, not $: a trailing newline would split the unit's command lines.
+      - ferrum_nexus_data_dir is match('^/[A-Za-z0-9._/-]+\Z')
+      - ferrum_nexus_data_dir_resolved is match('^/[A-Za-z0-9._/-]+\Z')
+      - ferrum_nexus_data_dir_resolved != '/'
+      # Edge's state inside the Nexus data directory, or Nexus's inside it, would receive Nexus's
+      # private label.
+      - ferrum_nexus_relabel.overlaps | length == 0
+      - not ferrum_nexus_relabel_data_stat.stat.exists
+        or (ferrum_nexus_relabel_data_stat.stat.isdir and not ferrum_nexus_relabel_data_stat.stat.islnk)
+      - ferrum_nexus_relabel_nested_mounts | length == 0
+    fail_msg: >-
+      SELinux is enabled on {{ inventory_hostname }}, so the Nexus container relabels
+      ferrum_nexus_data_dir ({{ ferrum_nexus_data_dir }} -> {{ ferrum_nexus_data_dir_resolved }}) recursively
+      with a private label. Refusing: the data directory must be a real directory (not a symlink) named
+      with letters, digits and . _ / - only, without nested mounts
+      ({{ ferrum_nexus_relabel_nested_mounts | join(', ') | default('none', true) }}), apart from the Edge
+      state directory (overlapping: {{ ferrum_nexus_relabel.overlaps | join(', ') | default('none', true) }};
+      checked: {{ ferrum_nexus_relabel.edge | join(', ') }}).
+    quiet: true

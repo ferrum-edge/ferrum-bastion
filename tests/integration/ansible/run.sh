@@ -828,6 +828,164 @@ fi
 record "limited required-group guard: site.yml with --limit refuses missing bastion_required_groups before ferrum_host (controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
+# ferrum_nexus's data-directory mount on SELinux hosts, on the controller: a private label (`Z`)
+# only when the host reports SELinux enabled; other hosts keep the unlabeled mount and an
+# unchanged unit.
+t0=$(now)
+ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/nexus-selinux-mounts.yml" \
+  -e "{\"unit_out\": \"$work/nexus-selinux-unit.service\"}" \
+  >"$work/nexus-selinux-mounts.log" 2>&1 || { tail -30 "$work/nexus-selinux-mounts.log" >&2; die "nexus-selinux-mounts"; }
+grep -q 'nexus-selinux-mounts: ok (9 scenarios)' "$work/nexus-selinux-mounts.log" || die "nexus-selinux-mounts: scenarios did not all run"
+# The rendered unit's own start-time check (ExecStartPre awk, systemd's $$ unescaped), run against
+# fixture mount tables in place of /proc/self/mountinfo.
+nexus_awk_line=$(grep '^ExecStartPre=/usr/bin/awk ' "$work/nexus-selinux-unit.service") || die "nexus-selinux-mounts: no start-time mount check"
+nexus_awk_cmd=${nexus_awk_line#ExecStartPre=}
+nexus_awk_cmd=${nexus_awk_cmd//\$\$/\$}
+nexus_awk_cmd=${nexus_awk_cmd% /proc/self/mountinfo}
+nexus_start_check() { # nexus_start_check <name> <0|1> <mountinfo lines...>
+  local name=$1 expect=$2 rc=0
+  shift 2
+  printf '%s\n' "$@" >"$work/nexus-mountinfo-$name"
+  eval "$nexus_awk_cmd \"\$work/nexus-mountinfo-\$name\"" >/dev/null 2>"$work/nexus-start-check-$name.log" || rc=$?
+  [[ $rc -eq $expect ]] || die "nexus start-time mount check $name: expected exit $expect, got $rc"
+}
+nexus_root_line='22 1 253:0 / / rw,relatime shared:1 - xfs /dev/vda3 rw'
+nexus_start_check plain 0 "$nexus_root_line"
+nexus_start_check volume-at-data-dir 0 "$nexus_root_line" '30 22 253:0 / /var/lib/ferrum-nexus rw shared:2 - xfs /dev/vdb rw'
+nexus_start_check prefix-sibling 0 "$nexus_root_line" '30 22 253:0 / /var/lib/ferrum-nexus-backup rw shared:2 - xfs /dev/vdb rw'
+nexus_start_check nested 1 "$nexus_root_line" '31 22 253:0 /srv /var/lib/ferrum-nexus/shared rw shared:3 - xfs /dev/vdc rw'
+nexus_start_check nested-escaped 1 "$nexus_root_line" '31 22 253:0 /srv /var/lib/ferrum-nexus/shared\040data rw shared:3 - xfs /dev/vdc rw'
+grep -qF '/var/lib/ferrum-nexus/shared is mounted inside it' "$work/nexus-start-check-nested.log" || die "nexus start-time mount check does not name the nested mount"
+# The rendered start-time identity check (ExecStartPre /bin/sh, systemd's $$ and %% unescaped), run
+# with fixture paths, identity hash and file name in place of the rendered ones (sha256sum from
+# PATH: /usr/bin/sha256sum is GNU coreutils' path on the target).
+nexus_sh_line=$(grep '^ExecStartPre=/bin/sh ' "$work/nexus-selinux-unit.service") || die "nexus-selinux-mounts: no start-time identity check"
+nexus_sh_cmd=${nexus_sh_line#ExecStartPre=}
+nexus_sh_cmd=${nexus_sh_cmd//\$\$/\$}
+nexus_pct='%%'
+nexus_sh_cmd=${nexus_sh_cmd//"$nexus_pct"/%}
+nexus_sh_cmd=${nexus_sh_cmd% /var/lib/ferrum-nexus /var/lib/ferrum-nexus *}
+[[ $nexus_sh_cmd == *"' ferrum-nexus" ]] || die "nexus-selinux-mounts: unexpected start-time identity check: $nexus_sh_line"
+nexus_sha256=$(command -v sha256sum || command -v /sbin/sha256sum) || die "nexus-selinux-mounts: sha256sum not found"
+nexus_sh_cmd=${nexus_sh_cmd//\/usr\/bin\/sha256sum/$nexus_sha256}
+nr=$(mktemp -d "${TMPDIR:-/tmp}/bastion-nexus-start.XXXXXX")
+nr_real=$(cd "$nr" && pwd -P)
+mkdir "$nr/a" "$nr/b" "$nr/empty" && ln -s "$nr_real/a" "$nr/link"
+nexus_id_a=0123456789abcdef0123456789abcdef
+printf '%s\n' "$nexus_id_a" >"$nr/a/.bastion-id"
+printf '%s\n' fedcba9876543210fedcba9876543210 >"$nr/b/.bastion-id"
+nexus_hash_a=$(printf '%s' "$nexus_id_a" | "$nexus_sha256") && nexus_hash_a=${nexus_hash_a%% *}
+nexus_resolve_check() { # nexus_resolve_check <name> <0|1> <configured> <resolved> [hash] [id file]
+  local name=$1 expect=$2 rc=0
+  set -- "$3" "$4" "${5:-$nexus_hash_a}" "${6:-.bastion-id}"
+  eval "$nexus_sh_cmd \"\$1\" \"\$2\" \"\$3\" \"\$4\"" >/dev/null 2>"$work/nexus-resolve-check-$name.log" || rc=$?
+  [[ $rc -eq $expect ]] || die "nexus start-time identity check $name: expected exit $expect, got $rc"
+}
+nexus_resolve_check unchanged 0 "$nr_real/a" "$nr_real/a"
+nexus_resolve_check symlinked-parent-unchanged 0 "$nr_real/link" "$nr_real/a"
+nexus_resolve_check other-identity 1 "$nr_real/b" "$nr_real/b"
+grep -qF "$nr_real/b: its .bastion-id is not the one recorded" "$work/nexus-resolve-check-other-identity.log" || die "nexus start-time identity check does not name the directory"
+nexus_resolve_check no-identity 1 "$nr_real/empty" "$nr_real/empty"
+# Whitespace around the token is ignored (as ferrum_host reads it); anything else is refused.
+printf '  %s \n\n' "$nexus_id_a" >"$nr/empty/.bastion-id"
+nexus_resolve_check identity-with-whitespace 0 "$nr_real/empty" "$nr_real/empty"
+printf '%sx\n' "$nexus_id_a" >"$nr/empty/.bastion-id"
+nexus_resolve_check identity-with-trailing-garbage 1 "$nr_real/empty" "$nr_real/empty"
+printf '%s\n' "$nexus_id_a" >"$nr/empty/.custom-id"
+nexus_resolve_check custom-identity-file 0 "$nr_real/empty" "$nr_real/empty" "$nexus_hash_a" .custom-id
+rm -f "$nr/empty/.bastion-id"
+ln -s "$nr_real/a/.bastion-id" "$nr/empty/.bastion-id"
+nexus_resolve_check symlinked-identity 1 "$nr_real/empty" "$nr_real/empty"
+ln -sfn "$nr_real/b" "$nr/link"
+nexus_resolve_check symlinked-parent-redirected 1 "$nr_real/link" "$nr_real/a"
+grep -qF "resolves to $nr_real/b, not $nr_real/a" "$work/nexus-resolve-check-symlinked-parent-redirected.log" || die "nexus start-time identity check does not name the new target"
+rm -rf -- "$nr"
+record "ferrum_nexus data mount: private SELinux label on the data directory when SELinux is enabled (enforcing, permissive), with start-time checks that the data directory still resolves to the checked path and holds the recorded identity (unchanged, symlinked parent, other, missing, whitespace-padded, trailing-garbage, custom-named and symlinked identity file, redirected parent executed) and has no nested mounts (normalized data path; plain, volume, prefix-sibling, nested and escaped mount tables executed); the labeled unit is the unlabeled one plus those lines; unlabeled and without SELinux lines when disabled, without the selinux library or without the fact; the identity file follows ferrum_host_dir_id_file; ferrum_host's provenance task still reads the data directory from the labeled unit (9 render scenarios on the controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
+
+# ferrum_nexus's check before that relabeling (tasks/selinux_paths.yml), on the controller against
+# fixture paths and a fixture mount table: the data directory must be a real directory with a plain
+# name, without nested mounts and apart from the Edge state directory. The fixtures live under
+# TMPDIR because the checkout's own path may contain characters the check refuses.
+t0=$(now)
+np=$(mktemp -d "${TMPDIR:-/tmp}/bastion-nexus-selinux-paths.XXXXXX")
+np_real=$(cd "$np" && pwd -P)
+nexus_selinux_paths() { # nexus_selinux_paths <name> <pass|refuse> [ansible-playbook args...]
+  local name=$1 expect=$2 rc=0 log="$work/nexus-selinux-paths-$1.log"
+  shift 2
+  ANSIBLE_ROLES_PATH="$bundle/roles" ansible-playbook -i localhost, "$here/nexus-selinux-paths.yml" \
+    -e "ferrum_nexus_data_dir=$np_real/var-lib-ferrum-nexus" -e "ferrum_edge_state_dir=$np_real/var-lib-ferrum" \
+    -e "ferrum_nexus_mountinfo_path=$np/mountinfo" -e "ferrum_nexus_host_record_path=$np/bastion.json" \
+    -e "ferrum_nexus_edge_unit_path=$np/ferrum-edge.service" "$@" >"$log" 2>&1 || rc=$?
+  case "$expect" in
+    pass) [[ $rc -eq 0 ]] && grep -q 'nexus-selinux-paths: pass' "$log" ;;
+    refuse) [[ $rc -ne 0 ]] && grep -q 'Refusing: the data directory must be a real directory' "$log" ;;
+  esac || { tail -30 "$log" >&2; die "nexus-selinux-paths $name: expected $expect (exit $rc)"; }
+}
+mkdir -p "$np/var-lib-ferrum" "$np/shared" "$np/data dir"
+printf '22 1 253:0 / / rw,relatime shared:1 - xfs /dev/vda3 rw\n' >"$np/mountinfo"
+nexus_selinux_paths fresh pass
+mkdir "$np/var-lib-ferrum-nexus"
+nexus_selinux_paths existing-dir pass
+printf '30 22 253:16 / %s/var-lib-ferrum-nexus rw,relatime shared:2 - xfs /dev/vdb rw\n' "$np_real" >>"$np/mountinfo"
+nexus_selinux_paths data-dir-is-a-mount pass # a dedicated volume at the data directory itself
+printf '31 30 253:32 /srv %s/var-lib-ferrum-nexus/shared\\040data rw,relatime shared:3 - xfs /dev/vdc rw\n' "$np_real" >>"$np/mountinfo"
+nexus_selinux_paths nested-mount refuse
+grep -qF "$np_real/var-lib-ferrum-nexus/shared" "$work/nexus-selinux-paths-nested-mount.log" || die "the Nexus refusal does not name the nested mount"
+head -2 "$np/mountinfo" >"$np/mountinfo.tmp" && mv "$np/mountinfo.tmp" "$np/mountinfo"
+ln -s "$np/shared" "$np/data-link"
+nexus_selinux_paths data-dir-symlink refuse -e "ferrum_nexus_data_dir=$np_real/data-link"
+nexus_selinux_paths data-dir-with-space refuse -e "{\"ferrum_nexus_data_dir\": \"$np_real/data dir\"}"
+nexus_selinux_paths data-dir-in-edge-state-dir refuse -e "ferrum_nexus_data_dir=$np_real/var-lib-ferrum/nexus"
+nexus_selinux_paths edge-state-dir-in-data-dir refuse -e "ferrum_edge_state_dir=$np_real/var-lib-ferrum-nexus/edge"
+nexus_selinux_paths same-dir-as-edge refuse -e "ferrum_edge_state_dir=$np_real/var-lib-ferrum-nexus/"
+ln -s "$np/var-lib-ferrum" "$np/edge-link"
+nexus_selinux_paths edge-overlap-via-symlinked-parent refuse -e "ferrum_nexus_data_dir=$np_real/edge-link/nexus"
+nexus_selinux_paths edge-state-dir-symlink-into-data-dir refuse -e "ferrum_edge_state_dir=$np_real/data-link" -e "ferrum_nexus_data_dir=$np_real/shared"
+nexus_selinux_paths prefix-sibling-of-edge pass -e "ferrum_edge_state_dir=$np_real/var-lib-ferrum-nexu"
+# Edge state the inventory no longer names: recorded in bastion.json or used by an installed unit.
+printf '{"dataDirs": {"edge": "%s/var-lib-ferrum-nexus/edge"}}\n' "$np_real" >"$np/bastion.json"
+nexus_selinux_paths recorded-edge-in-data-dir refuse
+printf '{"dataDirBindings": {"edge": {"configured": "/x", "realpath": "%s"}}}\n' "$np_real" >"$np/bastion.json"
+nexus_selinux_paths data-dir-in-recorded-edge refuse
+grep -qF "($np/bastion.json)" "$work/nexus-selinux-paths-data-dir-in-recorded-edge.log" || die "the Nexus refusal does not name the record"
+printf '{"dataDirs": {"edge": "%s/var-lib-ferrum"}}\n' "$np_real" >"$np/bastion.json"
+nexus_selinux_paths recorded-edge-beside pass
+rm -f "$np/bastion.json"
+printf '[Service]\nWorkingDirectory=%s/var-lib-ferrum-nexus/edge\n' "$np_real" >"$np/ferrum-edge.service"
+nexus_selinux_paths edge-unit-workdir-in-data-dir refuse
+printf '[Service]\nExecStart=/usr/bin/podman run --workdir %s/var-lib-ferrum-nexus img\n' "$np_real" >"$np/ferrum-edge.service"
+nexus_selinux_paths edge-container-unit-workdir-is-data-dir refuse
+rm -f "$np/ferrum-edge.service"
+# Bind mounts, compared through the fixture mount table (device and path inside the filesystem).
+mkdir "$np/mnt-nexus" "$np/alias"
+nexus_root='22 1 253:0 / / rw,relatime shared:1 - xfs /dev/vda3 rw'
+printf '%s\n40 22 253:0 %s/var-lib-ferrum/sub %s/mnt-nexus rw shared:4 - xfs /dev/vda3 rw\n' "$nexus_root" "$np_real" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths edge-subdir-bound-at-data-dir refuse -e "ferrum_nexus_data_dir=$np_real/mnt-nexus"
+printf '%s\n40 22 253:0 %s/shared %s/mnt-nexus rw shared:4 - xfs /dev/vda3 rw\n' "$nexus_root" "$np_real" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths other-dir-bound-at-data-dir pass -e "ferrum_nexus_data_dir=$np_real/mnt-nexus"
+printf '%s\n41 22 253:0 %s/var-lib-ferrum-nexus %s/alias rw shared:5 - xfs /dev/vda3 rw\n' "$nexus_root" "$np_real" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths edge-in-bind-alias-of-data-dir refuse -e "ferrum_edge_state_dir=$np_real/alias/edge"
+# A volume at ovr/nexus hidden by a bind of an Edge subdirectory over ovr: the visible mount counts.
+printf '%s\n30 22 253:16 / %s/ovr/nexus rw shared:6 - xfs /dev/vdb rw\n31 22 253:0 %s/var-lib-ferrum/sub %s/ovr rw shared:7 - xfs /dev/vda3 rw\n' \
+  "$nexus_root" "$np_real" "$np_real" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths data-dir-under-overmounted-edge-bind refuse -e "ferrum_nexus_data_dir=$np_real/ovr/nexus"
+printf '%s\n30 22 253:16 / %s/ovr/nexus rw shared:6 - xfs /dev/vdb rw\n' "$nexus_root" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths data-dir-on-own-volume-beside-edge pass -e "ferrum_nexus_data_dir=$np_real/ovr/nexus"
+# A bind mount inside the Edge directory of part of the data directory, and of something else.
+printf '%s\n32 22 253:0 %s/var-lib-ferrum-nexus/logs %s/var-lib-ferrum/logs rw shared:8 - xfs /dev/vda3 rw\n' \
+  "$nexus_root" "$np_real" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths data-subdir-bound-inside-edge refuse
+printf '%s\n32 22 253:0 %s/shared %s/var-lib-ferrum/logs rw shared:8 - xfs /dev/vda3 rw\n' \
+  "$nexus_root" "$np_real" "$np_real" >"$np/mountinfo"
+nexus_selinux_paths other-dir-bound-inside-edge pass
+printf '%s\n' "$nexus_root" >"$np/mountinfo"
+# A trailing newline would split the unit's command lines.
+nexus_selinux_paths data-dir-trailing-newline refuse -e "{\"ferrum_nexus_data_dir\": \"$np_real/var-lib-ferrum-nexus\\n\"}"
+rm -rf -- "$np"
+record "ferrum_nexus before SELinux relabeling: refuses a symlinked data directory, one whose name needs escaping or ends in a newline, a mount nested in it, and an overlap with an Edge state directory (either way, the same directory, through a symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory, also one that hides a volume, or of the data directory, a bind of part of the data directory inside Edge, recorded in bastion.json or used by an installed Edge unit); a fresh host, an existing directory, a volume mounted at the data directory, an unrelated directory bound there or inside Edge, a prefix-sibling Edge directory and a recorded Edge directory beside it pass (26 scenarios on the controller)" \
+  pass "$(elapsed "$t0" "$(now)")"
+
 if [[ $static_only -eq 1 ]]; then
   status="PASS (static only)"
   exit 0

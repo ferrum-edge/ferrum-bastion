@@ -77,6 +77,27 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 
 Every playbook log is checked for the exported secret values (the run fails if one appears).
 
+The static part also runs two `ferrum_nexus` checks on the controller. `nexus-selinux-mounts.yml`
+renders the Nexus unit for five SELinux fact shapes. Enforcing and permissive hosts mount the data
+directory with a private label (`Z`) and refuse, at every start (`ExecStartPre`), unless the data
+directory still resolves to the path the role checked and holds the recorded `.bastion-id`, and
+while a filesystem is mounted inside it; apart from those lines and the label, the unit is the
+unlabeled one. Disabled, library-less and fact-less hosts render the same unit as before, without
+SELinux lines, and `ferrum_host`'s provenance task still reads the data directory from the labeled
+unit. `run.sh` executes both rendered start-time checks against fixture paths and mount tables
+(unchanged, symlinked and redirected parent; another, missing, whitespace-padded, trailing-garbage,
+custom-named and symlinked identity file; plain, volume, sibling, nested and escaped mounts).
+`nexus-selinux-paths.yml` runs the role's check before that relabeling (also run by the `site.yml`
+and `upgrade.yml` preflights) against fixture paths, a fixture mount table, a fixture ownership
+record and a fixture Edge unit: a symlinked data directory, one whose name needs escaping or ends in
+a newline, a mount nested in it, and an overlap with an Edge state directory (either way, through a
+symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory (also
+one hiding a volume) or of the data directory, a bind of part of the data directory inside Edge,
+recorded in `bastion.json` or used by an installed Edge unit) are refused; a fresh host, an existing
+directory, a volume mounted at the data directory, an unrelated directory bound there or inside
+Edge, a prefix-sibling Edge directory and a recorded Edge directory beside it pass. Real bind mounts
+were checked on a VM (they need root), the fixture mount table stands in for them here.
+
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:

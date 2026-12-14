@@ -113,6 +113,16 @@
           Confirm the original machine is stopped and pass --accept-vm-host-id {{ inventory_hostname }}
           before reusing its inventory alias.
         quiet: true
+
+    # Before any product changes: Nexus relabels its data directory on SELinux hosts, so refuse an
+    # overlap with Edge or a nested mount here rather than after Edge is deployed.
+    - name: Check the Nexus data directory the container relabels on SELinux hosts
+      ansible.builtin.include_role:
+        name: ferrum_nexus
+        tasks_from: selinux_paths.yml
+      when:
+        - "'ferrum_nexus' in group_names"
+        - ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled'
   roles:
     - role: ferrum_host
 

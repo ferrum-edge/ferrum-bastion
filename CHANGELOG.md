@@ -488,6 +488,18 @@ All notable changes to this project are documented here. The format follows
   reported success while the old routes were still served. Every run also restarts a running
   container whose mounted document is not the live file (another inode), which repairs hosts an
   earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
+- Ansible `ferrum_nexus` on SELinux hosts (RHEL family, Podman or Docker): the data directory is
+  mounted at `/app/data` with a private container label (`Z`) when the host reports SELinux enabled,
+  so Nexus no longer crash-loops with `SqliteError: unable to open database file` on an enforcing
+  host (the container could not create its SQLite database in a `var_lib_t` directory). Hosts
+  without SELinux keep the unlabeled mount and an unchanged unit. Before any product changes,
+  `site.yml` and `upgrade.yml` (and the role) refuse a data directory whose name needs escaping, has
+  a filesystem mounted inside it, or overlaps an Edge state directory (configured, recorded in
+  `bastion.json` or named by an installed Edge unit; by resolved path, by path inside the filesystem
+  per the visible mount, so bind mounts count, also binds inside the Edge directory, and by device
+  and inode); the unit itself refuses to start unless the data directory still resolves to the
+  checked path and holds the `.bastion-id` recorded for it (another filesystem mounted there, or a
+  missing data volume), and while a filesystem is mounted inside it.
 
 ### Security
 

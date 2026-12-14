@@ -178,6 +178,22 @@ A secret that is unset on a later run is removed from the secrets file (the file
   oauth2-proxy + nginx starter). The roles do not install that proxy.
 - Foundry's `FERRUM_ADMIN_URL` must be `https` unless Edge is on the same host (loopback).
 - Downloads are checked before use: the Edge binary by sha256, Docker's repository key by fingerprint.
+- On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), Nexus
+  mounts `ferrum_nexus_data_dir` with a private container label (`Z`); Podman or Docker relabels it
+  recursively to `container_file_t` on every container start, so point it at a directory used only
+  by Nexus. `site.yml` and `upgrade.yml` (in their preflight plays, before any product changes) and
+  the role refuse a data directory named with characters other than letters, digits and `._/-`, one
+  with another filesystem mounted inside it, and one that overlaps an Edge state directory either
+  way (`ferrum_edge_state_dir`, the one recorded in `/etc/ferrum/bastion.json` or named by an
+  installed `ferrum-edge.service`; compared after resolving symlinks, by path inside the filesystem
+  per the mount table (the visible mount, and binds inside the Edge directory), and by device and
+  inode, so bind mounts count); `ferrum_host` already refuses a symlinked one. The unit also refuses
+  to start (`ExecStartPre`) unless the data directory still resolves to the path the role checked
+  and holds the identity file (`ferrum_host_dir_id_file`, `.bastion-id` by default) recorded for it
+  in `bastion.json` (compared by SHA-256; another filesystem mounted there, or a data volume that
+  did not mount, is refused), and while a filesystem is mounted inside it. Controller checks:
+  `tests/integration/ansible/nexus-selinux-mounts.yml` and `nexus-selinux-paths.yml`; a deploy with
+  Podman on AlmaLinux 9 (enforcing) was run by hand, not in CI.
 
 ## Not covered or not proven
 
