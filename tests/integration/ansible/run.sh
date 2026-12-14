@@ -1133,10 +1133,14 @@ printf '%s\n32 22 253:0 %s/shared %s/var-lib-ferrum/logs rw shared:8 - xfs /dev/
   "$nexus_root" "$np_real" "$np_real" >"$np/mountinfo"
 nexus_selinux_paths other-dir-bound-inside-edge pass
 printf '%s\n' "$nexus_root" >"$np/mountinfo"
+# The identity file name goes into the unit's start check: refused before ferrum_host writes it.
+nexus_selinux_paths id-file-with-space refuse -e '{"ferrum_host_dir_id_file": "bastion id"}'
+nexus_selinux_paths id-file-dot-dot refuse -e ferrum_host_dir_id_file=..
+nexus_selinux_paths id-file-custom pass -e ferrum_host_dir_id_file=.custom-id
 # A trailing newline would split the unit's command lines.
 nexus_selinux_paths data-dir-trailing-newline refuse -e "{\"ferrum_nexus_data_dir\": \"$np_real/var-lib-ferrum-nexus\\n\"}"
 rm -rf -- "$np"
-record "ferrum_nexus before SELinux relabeling: refuses a symlinked data directory, one whose name needs escaping or ends in a newline, a mount nested in it, and an overlap with an Edge state directory (either way, the same directory, through a symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory, also one that hides a volume, or of the data directory, a bind of part of the data directory inside Edge, recorded in bastion.json or used by an installed Edge unit); a fresh host, an existing directory, a volume mounted at the data directory, an unrelated directory bound there or inside Edge, a prefix-sibling Edge directory and a recorded Edge directory beside it pass (26 scenarios on the controller)" \
+record "ferrum_nexus before SELinux relabeling: refuses a symlinked data directory, one whose name needs escaping or ends in a newline, a mount nested in it, an identity file name that is not a plain name, and an overlap with an Edge state directory (either way, the same directory, through a symlinked parent or a symlinked Edge directory, through a bind mount of an Edge subdirectory, also one that hides a volume, or of the data directory, a bind of part of the data directory inside Edge, recorded in bastion.json or used by an installed Edge unit); a fresh host, an existing directory, a volume mounted at the data directory, an unrelated directory bound there or inside Edge, a prefix-sibling Edge directory, a recorded Edge directory beside it and a custom identity file name pass (29 scenarios on the controller)" \
   pass "$(elapsed "$t0" "$(now)")"
 
 if [[ $static_only -eq 1 ]]; then
