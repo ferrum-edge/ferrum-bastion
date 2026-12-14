@@ -79,7 +79,8 @@ oauth2Proxy:
   roleClaim: ""
   role: viewer
   # X-Ferrum-Namespaces: from an IdP claim, or this fixed comma list. Required for non-admin
-  # roles (Foundry: "non-admins must send it").
+  # roles (Foundry: "non-admins must send it"). With neither set, a client-supplied copy is still
+  # stripped and none is sent (admins are global, other roles are refused).
   namespacesClaim: ""
   namespaces: ""
   resources:

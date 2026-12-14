@@ -228,6 +228,44 @@ if helm template t "$FOUNDRY" -f "$FOUNDRY/ci/oauth2-sidecar-values.yaml" --name
 else
   bad "ferrum-foundry: custom identity claims are missing from additionalClaims"
 fi
+
+# The oauth2-proxy alpha config must list every Foundry identity header with
+# preserveRequestValue: false, whatever the configuration, so a client-supplied copy is stripped. A
+# namespace header with no configured source injects nothing (an empty values list) rather than
+# letting a claim-derived non-admin role pick its own namespace grant.
+foundry_identity_headers() {  # foundry_identity_headers DESCRIPTION WANT-NAMESPACE-VALUES(0|1) helm-args...
+  local desc=$1 want_ns=$2 rendered
+  shift 2
+  if ! rendered=$(helm template t "$FOUNDRY" -f "$FOUNDRY/ci/oauth2-sidecar-values.yaml" --namespace ferrum \
+      --kube-version "$KUBE_VERSION" "$@" 2>&1); then
+    bad "ferrum-foundry identity headers: $desc (render failed: $(printf '%s' "$rendered" | head -2))"
+    return
+  fi
+  if printf '%s' "$rendered" | "${PYTHON:-python3}" -I -c '
+import sys, yaml
+want_ns = sys.argv[1] == "1"
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d.get("kind") == "ConfigMap"]
+cfgs = [yaml.safe_load(d["data"]["alpha-config.yaml"]) for d in docs if "alpha-config.yaml" in (d.get("data") or {})]
+if len(cfgs) != 1:
+    sys.exit("expected one alpha-config.yaml, found %d" % len(cfgs))
+headers = {h["name"].lower(): h for h in cfgs[0].get("injectRequestHeaders") or []}
+for name in ("x-ferrum-auth-secret", "x-forwarded-user", "x-ferrum-role", "x-ferrum-namespaces"):
+    h = headers.get(name)
+    if h is None or h.get("preserveRequestValue") is not False:
+        sys.exit("%s is not stripped" % name)
+ns_values = headers["x-ferrum-namespaces"].get("values")
+if not isinstance(ns_values, list) or bool(ns_values) != want_ns:
+    sys.exit("x-ferrum-namespaces values %r" % (ns_values,))
+' "$want_ns"; then
+    ok "ferrum-foundry identity headers: $desc"
+  else
+    bad "ferrum-foundry identity headers: $desc"
+  fi
+}
+foundry_identity_headers "fixed role and namespaces" 1
+foundry_identity_headers "namespaces claim" 1 --set oauth2Proxy.namespacesClaim=qa_namespaces --set oauth2Proxy.namespaces=
+foundry_identity_headers "role claim, no namespace source" 0 --set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespaces=
+foundry_identity_headers "fixed admin, no namespace source" 0 --set oauth2Proxy.role=admin --set oauth2Proxy.namespaces=
 expect_refused "nexus missing publicUrl" "publicUrl is required" "$NEXUS" -f "$NEXUS_CI" --set publicUrl=
 expect_refused "nexus postgres without db secret" "requires database.existingSecret" "$NEXUS" -f "$NEXUS_CI" --set database.existingSecret=
 expect_refused "nexus empty image digest" "digest is required" "$NEXUS" -f "$NEXUS_CI" --set image.digest=
