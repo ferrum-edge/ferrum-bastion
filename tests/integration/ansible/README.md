@@ -67,6 +67,18 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 
 Every playbook log is checked for the exported secret values (the run fails if one appears).
 
+The static part also runs two `ferrum_nexus` checks on the controller. `nexus-selinux-mounts.yml`
+renders the Nexus unit for five SELinux fact shapes: enforcing and permissive hosts mount the data
+directory with a private label (`Z`) and refuse, at every start (`ExecStartPre`), to relabel while a
+filesystem is mounted inside it; disabled, library-less and fact-less hosts render the same unit as
+before, without SELinux lines, and `ferrum_host` still reads the data directory from the labeled
+unit. `run.sh` executes the rendered start-time check against fixture mount tables.
+`nexus-selinux-paths.yml` runs the role's check before that relabeling against fixture paths and a
+fixture mount table: a symlinked data directory, one whose name needs escaping, a mount nested in
+it, and an overlap with the Edge state directory (either way, through a symlinked parent or a
+symlinked Edge directory) are refused; a fresh host, an existing directory, a volume mounted at
+the data directory and a prefix-sibling Edge directory pass.
+
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:

@@ -432,6 +432,14 @@ All notable changes to this project are documented here. The format follows
   reported success while the old routes were still served. Every run also restarts a running
   container whose mounted document is not the live file (another inode), which repairs hosts an
   earlier run left serving a replaced document. The binary method keeps the SIGHUP reload.
+- Ansible `ferrum_nexus` on SELinux hosts (RHEL family, Podman or Docker): the data directory is
+  mounted at `/app/data` with a private container label (`Z`) when the host reports SELinux
+  enabled, so Nexus no longer crash-loops with `SqliteError: unable to open database file` on an
+  enforcing host (the container could not create its SQLite database in a `var_lib_t` directory).
+  Hosts without SELinux keep the unlabeled mount and an unchanged unit. Before relabeling, the role
+  refuses a data directory whose name needs escaping, has a filesystem mounted inside it, or
+  overlaps the Edge state directory (configured or resolved); the unit itself refuses to start while
+  a filesystem is mounted inside the (resolved) data directory.
 
 ### Security
 

@@ -172,6 +172,17 @@ A secret that is unset on a later run is removed from the secrets file (the file
   oauth2-proxy + nginx starter). The roles do not install that proxy.
 - Foundry's `FERRUM_ADMIN_URL` must be `https` unless Edge is on the same host (loopback).
 - Downloads are checked before use: the Edge binary by sha256, Docker's repository key by fingerprint.
+- On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), Nexus
+  mounts `ferrum_nexus_data_dir` with a private container label (`Z`); Podman or Docker relabels it
+  recursively to `container_file_t` on every container start, so point it at a directory used only
+  by Nexus. Minimal RHEL hosts need `python3-libselinux` so Ansible detects SELinux. The role
+  refuses, before creating the directory, a data directory named with characters other than letters,
+  digits and `._/-`, one with another filesystem mounted inside it, and one that overlaps the Edge
+  state directory (`ferrum_edge_state_dir`, configured or resolved); `ferrum_host` already refuses a
+  symlinked one. The unit also refuses to start (`ExecStartPre`) while a filesystem is mounted
+  inside the resolved data directory. Controller checks: `tests/integration/ansible/nexus-selinux-mounts.yml`
+  and `nexus-selinux-paths.yml`; a deploy with Podman on AlmaLinux 9 (enforcing) was run by hand,
+  not in CI.
 
 ## Not covered or not proven
 

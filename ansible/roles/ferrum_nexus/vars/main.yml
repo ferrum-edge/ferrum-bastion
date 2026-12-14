@@ -14,3 +14,16 @@ ferrum_nexus_required_secrets: >-
   {{ ['NEXUS_SECRET_KEY', 'FERRUM_ADMIN_JWT_SECRET'] + (['NEXUS_DB_URL'] if ferrum_nexus_db_driver != 'sqlite' else []) }}
 ferrum_nexus_env_names: "{{ (((ferrum_nexus_env | combine(ferrum_nexus_role_env)).keys() | list) + (ferrum_nexus_secret_env_names.keys() | list)) | sort }}"
 ferrum_nexus_probe_host: "{{ '127.0.0.1' if ferrum_nexus_host in ['0.0.0.0', '::'] else ferrum_nexus_host }}"
+# Bind-mount option for SELinux hosts (RHEL family, enforcing or permissive). The container's
+# process type cannot create or open files in a var_lib_t directory, so the data directory gets a
+# private container label (`Z`); Podman or Docker relabels it recursively on every start. Without
+# SELinux the mount and the unit are unchanged.
+ferrum_nexus_selinux_enabled: "{{ ((ansible_facts['selinux'] | default({}))['status'] | default('disabled')) == 'enabled' }}"
+ferrum_nexus_mount_relabel: "{{ 'Z' if ferrum_nexus_selinux_enabled | bool else '' }}"
+# Mount table read before relabeling the data directory (tasks/selinux_paths.yml).
+ferrum_nexus_mountinfo_path: /proc/self/mountinfo
+# The data directory as the mount table names it: resolved on the host by tasks/selinux_paths.yml
+# (symlinked parents, repeated slashes), else the configured path without repeated or trailing slashes.
+ferrum_nexus_data_dir_resolved: >-
+  {{ ((ferrum_nexus_relabel_data_real | default({})).stdout | default('', true)
+      or ferrum_nexus_data_dir) | regex_replace('/+', '/') | regex_replace('(?<=.)/$', '') }}

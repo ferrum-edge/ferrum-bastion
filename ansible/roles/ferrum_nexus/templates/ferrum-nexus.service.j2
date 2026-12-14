@@ -15,11 +15,16 @@ Requires=docker.service
 Type=simple
 EnvironmentFile={{ ferrum_nexus_config_dir }}/ferrum-nexus.env
 EnvironmentFile=-{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env
+{% if ferrum_nexus_mount_relabel %}
+# SELinux: `Z` relabels the data directory recursively on every start; refuse while another
+# filesystem is mounted inside it (the role checks the same before it installs this unit).
+ExecStartPre=/usr/bin/awk 'BEGIN { d = ARGV[1] "/"; ARGV[1] = "" } index($$5, d) == 1 { print "ferrum-nexus: refusing to relabel " d ", " $$5 " is mounted inside it" > "/dev/stderr"; bad = 1 } END { exit bad }' {{ ferrum_nexus_data_dir_resolved }} /proc/self/mountinfo
+{% endif %}
 ExecStartPre=-{{ bin }} rm -f {{ ferrum_nexus_container_name }}
 ExecStart={{ bin }} run --rm --name {{ ferrum_nexus_container_name }} --network host --pull missing \
   --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges \
   --user {{ ferrum_nexus_uid }}:{{ ferrum_nexus_gid_runtime }} \
-  --volume {{ ferrum_nexus_data_dir }}:/app/data \
+  --volume {{ ferrum_nexus_data_dir }}:/app/data{{ (':' ~ ferrum_nexus_mount_relabel) if ferrum_nexus_mount_relabel else '' }} \
 {% for name in ferrum_nexus_env_names %}
   --env {{ name }} \
 {% endfor %}

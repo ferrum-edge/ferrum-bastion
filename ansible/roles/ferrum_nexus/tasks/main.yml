@@ -59,6 +59,10 @@
     fail_msg: "{{ ferrum_nexus_runtime_bin }} not found; apply ferrum_container_runtime first."
     quiet: true
 
+- name: Check the data directory the container mount relabels on SELinux hosts
+  ansible.builtin.include_tasks: selinux_paths.yml
+  when: ferrum_nexus_mount_relabel | length > 0
+
 - name: Refuse deploying unrecorded Nexus when unmanaged Nexus artifacts or containers exist
   ansible.builtin.include_role:
     name: ferrum_host
