@@ -333,6 +333,12 @@ All notable changes to this project are documented here. The format follows
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
   Anvil versions get no `requires.alloy`, and the pairing is listed under "verify by hand" with the
   fixture's producer (upstream proposal 18). Existing catalog entries are unchanged (#35).
+- The rendered Kubernetes `deploy.sh` now rolls the Edge pods when `FERRUM_EDGE_CONFIG_FILE`
+  changed after `render`. It updated the resources ConfigMap but passed Helm the render-time
+  `bastion.ferrumedge.com/config-sha256` annotation, so Edge kept serving the old routes (exit 0)
+  until a pod restarted. The script now copies the document once, before any change, builds the
+  ConfigMap from that copy and passes its digest to Helm (`--set-string`).
+
 - VM targets: `ansible/playbooks/site.yml` (what `deploy` runs) converged every Edge host of a target
   in parallel, so a suite upgrade, a setting change or a secret rotation restarted all of a target's
   gateways in the same handler flush and took them offline together. The Edge control-plane and

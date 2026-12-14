@@ -1310,6 +1310,11 @@ fn ownership_helpers(
     s.push_str("TARGET_BINDING_FILE=''\n");
     if has_config_dir {
         s.push_str("CONFIG_DIR=''\ncleanup() {\n  release_lease\n  [ -n \"$TARGET_BINDING_FILE\" ] && rm -f \"$TARGET_BINDING_FILE\"\n  [ -n \"$CONFIG_DIR\" ] && rm -rf \"$CONFIG_DIR\"\n}\ntrap cleanup EXIT\n");
+        // One copy of the resources document feeds both the ConfigMap and the Edge pods'
+        // config-sha256 annotation (issue #15): the rendered annotation is the digest at render
+        // time, and Edge reads the file only at start or on SIGHUP, so a document changed since
+        // render must still roll the pods. Taken before anything changes.
+        s.push_str(CONFIG_SNAPSHOT);
     } else {
         s.push_str("cleanup() {\n  release_lease\n  [ -n \"$TARGET_BINDING_FILE\" ] && rm -f \"$TARGET_BINDING_FILE\"\n}\ntrap cleanup EXIT\n");
     }
@@ -1420,6 +1425,14 @@ fn script_context_and_env(lay: &Layout) -> (String, String) {
     ));
     (s, kc)
 }
+
+/// `deploy.sh`: copies `FERRUM_EDGE_CONFIG_FILE` once into `CONFIG_DIR` and sets
+/// `EDGE_CONFIG_SHA256` to its digest (the value `edge_values` renders as the
+/// `bastion.ferrumedge.com/config-sha256` pod annotation), before any change.
+const CONFIG_SNAPSHOT: &str = "# One copy of FERRUM_EDGE_CONFIG_FILE feeds the resources ConfigMap and the Edge pods'\n# config-sha256 annotation, so a document changed since render still rolls the Edge pods.\nconfig_sha256() {\n  local d\n  if command -v sha256sum >/dev/null 2>&1; then\n    d=$(sha256sum <\"$1\") || return 1\n  elif command -v shasum >/dev/null 2>&1; then\n    d=$(shasum -a 256 <\"$1\") || return 1\n  else\n    refuse \"sha256sum or shasum is required to hash FERRUM_EDGE_CONFIG_FILE\"\n  fi\n  d=${d%% *}\n  [[ \"$d\" =~ ^[0-9a-f]{64}$ ]] || refuse \"could not hash FERRUM_EDGE_CONFIG_FILE\"\n  printf '%s' \"$d\"\n}\nCONFIG_DIR=$(mktemp -d)\ncp -- \"$FERRUM_EDGE_CONFIG_FILE\" \"$CONFIG_DIR/config.yaml\"\nEDGE_CONFIG_SHA256=$(config_sha256 \"$CONFIG_DIR/config.yaml\")\n";
+
+/// The Helm value path of the Edge pods' config-sha256 annotation, escaped for `--set-string`.
+const CONFIG_SHA256_VALUE: &str = "podAnnotations.bastion\\.ferrumedge\\.com/config-sha256";
 
 fn deploy_script(
     ctx: &Context,
@@ -1608,7 +1621,7 @@ transition_legacy_eso_nexus_pin() {{\n  local dep_meta dep_sec cm_fp pin_hex pin
             })
             .unwrap_or_default();
         s.push_str(&format!(
-            "# The resources ConfigMap, with the ownership labels: created when absent, checked again, then\n# updated.\nCONFIG_DIR=$(mktemp -d)\nkubectl -n \"$NAMESPACE\" create configmap {CONFIG_MAP} --from-file=config.yaml=\"$FERRUM_EDGE_CONFIG_FILE\" --dry-run=client -o yaml |\n  kubectl label --local -f - {labels} -o yaml >\"$CONFIG_DIR/edge-resources.yaml\"\nrun_under_lease create_absent \"$CONFIG_DIR/edge-resources.yaml\"\n{}run_under_lease apply -f \"$CONFIG_DIR/edge-resources.yaml\"\n",
+            "# The resources ConfigMap, with the ownership labels: created when absent, checked again, then\n# updated.\nkubectl -n \"$NAMESPACE\" create configmap {CONFIG_MAP} --from-file=config.yaml=\"$CONFIG_DIR/config.yaml\" --dry-run=client -o yaml |\n  kubectl label --local -f - {labels} -o yaml >\"$CONFIG_DIR/edge-resources.yaml\"\nrun_under_lease create_absent \"$CONFIG_DIR/edge-resources.yaml\"\n{}run_under_lease apply -f \"$CONFIG_DIR/edge-resources.yaml\"\n",
             check_config_map_call(true)
         ));
     }
@@ -1633,8 +1646,14 @@ transition_legacy_eso_nexus_pin() {{\n  local dep_meta dep_sec cm_fp pin_hex pin
                 ));
             }
         } else {
+            // The Edge release in file mode carries the digest of the document this run applied.
+            let config_digest = if lay.config_file.is_some() && r.product == "edge" {
+                format!(" --set-string \"{CONFIG_SHA256_VALUE}=$EDGE_CONFIG_SHA256\"")
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "run_under_lease helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {} --labels {} --wait --timeout \"$HELM_TIMEOUT\"\n",
+                "run_under_lease helm upgrade --install {} {} --namespace \"$NAMESPACE\" -f {}{config_digest} --labels {} --wait --timeout \"$HELM_TIMEOUT\"\n",
                 sq(&r.name),
                 sq(&r.chart),
                 sq(&r.values),
