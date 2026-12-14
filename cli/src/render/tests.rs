@@ -148,7 +148,7 @@ fn vm_data_planes_get_cp_urls_only_when_bastion_can_derive_them() {
 
 /// `group_vars/all/bastion.yml` of a VM target (one control-plane host, one data-plane host) of
 /// a stack whose Edge runs in `mode` with `grpcTls.mode: disabled`.
-fn vm_all_group_vars(mode: &str) -> String {
+fn vm_all_group_vars(mode: &str, protected: bool) -> String {
     let edge = json!({"mode": mode, "database": "edge", "grpcTls": {"mode": "disabled"}});
     let doc = json!({
         "apiVersion": "bastion.ferrumedge.com/v1alpha1",
@@ -160,7 +160,7 @@ fn vm_all_group_vars(mode: &str) -> String {
             "products": {"edge": edge},
             "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
             "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}},
-            "environments": [{"name": "dev", "targets": [
+            "environments": [{"name": "dev", "protected": protected, "targets": [
                 {"name": "fleet", "type": "vm", "role": "all", "vm": {"hosts": [
                     {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
                     {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
@@ -196,12 +196,17 @@ fn vm_all_group_vars(mode: &str) -> String {
 /// BST-3033) Bastion sets it for VM hosts, as the Kubernetes path sets grpc.allowPlaintext. #34.
 #[test]
 fn vm_cp_dp_without_grpc_tls_opts_in_to_plaintext() {
-    let cpdp = vm_all_group_vars("cp-dp");
+    let cpdp = vm_all_group_vars("cp-dp", false);
     assert!(
         cpdp.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: 'true'")
             || cpdp.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT: \"true\""),
         "{cpdp}"
     );
-    let db = vm_all_group_vars("database");
+    let db = vm_all_group_vars("database", false);
     assert!(!db.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT"), "{db}");
+    let protected = vm_all_group_vars("cp-dp", true);
+    assert!(
+        !protected.contains("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT"),
+        "{protected}"
+    );
 }

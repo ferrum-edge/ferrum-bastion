@@ -373,11 +373,15 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
             }
         }
     }
-    if edge.mode() == EdgeMode::CpDp && edge.grpc_tls_mode() == TlsMode::Disabled {
+    if edge.mode() == EdgeMode::CpDp
+        && edge.grpc_tls_mode() == TlsMode::Disabled
+        && !eff.protected()
+    {
         // Edge refuses plaintext CP/DP gRPC on a non-loopback address (the CP listener binds
         // 0.0.0.0:50051, DP URLs name the CP hosts) unless this opt-in is set, on both sides
         // (ferrum-edge docs/configuration.md). The Kubernetes renderer sets the chart's
-        // grpc.allowPlaintext for the same case; protected environments refuse it (BST-3033).
+        // grpc.allowPlaintext for the same case. Protected environments refuse plaintext
+        // (BST-3033); never opt them in, even where that rule is not evaluated.
         env.insert("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT".into(), json!("true"));
     }
     for (k, val) in &edge.env {
