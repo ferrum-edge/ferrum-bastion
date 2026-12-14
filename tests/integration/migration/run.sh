@@ -28,7 +28,8 @@
 #      backends are not on the Bastion project network, so the two routes that need them answer 502 and
 #      the run exits 7 (acceptance failed) by design; the other three routes pass
 #   N  (ANVIL_BIN set) case H with --acceptance anvil: the refused placeholder is still probed (503)
-#   O  (ANVIL_BIN set) two hosts sharing one path, the second backend closed: exit 7, both hosts probed
+#   O  (ANVIL_BIN set) two hosts sharing one path, the second backend closed: exit 7, both hosts probed;
+#      control with both backends healthy: exit 0
 #   P  (ANVIL_BIN set) Traefik example whose only route is a refused placeholder, --acceptance anvil:
 #      empty suite, Anvil not run, the placeholder answers 503, exit 0
 set -euo pipefail
@@ -73,7 +74,7 @@ foreign_cid=""
 created_net_id=""
 created_stub_cids=()
 cleanup() {
-  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-o it-p; do
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-o it-o2 it-p; do
     if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
       [ -s "$work/$n/05-evaluation/container.id" ] ||
       [ -s "$work/$n/05-evaluation/network.id" ] ||
@@ -408,6 +409,13 @@ EOF
   expect_true O "the route on its own path went through Anvil" \
     grep -q "^kong-pay$(printf '\t').*PASS$(printf '\t')200$(printf '\t')-$(printf '\t')anvil step" "$work/it-o/06-acceptance/results.tsv"
   expect_true O "one results row per route" one_row_per_route "$work/it-o"
+  # Control: the same input with a healthy second backend passes, so case O's failure is green's own.
+  sed 's|http://legacy.internal:8080|http://catalog-a.internal:8080|' "$work/shared-path.yaml" >"$work/shared-path-ok.yaml"
+  rc="$(run_case it-o2 "$work/case-o2.log" --from kong --input "$work/shared-path-ok.yaml" --deploy-via container \
+    --acceptance anvil --eval-network "$NET" --http-port 18193 --https-port 18556 --teardown-after)"
+  check O 0 "$rc" "control: two hosts sharing a path, both backends healthy, pass with Anvil acceptance"
+  expect_true O "control: green host answered 200" \
+    grep -q "^kong-green-orders$(printf '\t').*PASS$(printf '\t')200" "$work/it-o2/06-acceptance/results.tsv"
   # Only a refused placeholder (default converter options): the suite is empty and Anvil must not run.
   cp "$checkout/tests/fixtures/traefik/dynamic.toml" "$work/dynamic.toml"
   rc="$(run_case it-p "$work/case-p.log" --from traefik --input "$work/dynamic.toml" --accept-review-required \
