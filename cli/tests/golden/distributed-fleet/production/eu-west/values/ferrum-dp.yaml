@@ -4,7 +4,7 @@ admin:
   jwtSecret:
     existingSecret:
       key: admin-jwt-secret
-      name: ferrum-edge-credentials
+      name: ferrum-edge-dp-credentials
 commonLabels:
   bastion.ferrumedge.com/environment: production
   bastion.ferrumedge.com/ownership: managed
@@ -45,8 +45,6 @@ podLabels:
   bastion.ferrumedge.com/environment: production
   bastion.ferrumedge.com/ownership: managed
   bastion.ferrumedge.com/stack: global-edge
-ports:
-  adminHttp: 0
 replicaCount: 3
 resources:
   limits:
@@ -59,9 +57,6 @@ service:
   annotations: {}
   type: LoadBalancer
 tls:
-  admin:
-    enabled: true
-    secretName: ferrum-edge-admin-tls
   dpGrpc:
     caKey: ca.crt
     clientCertKey: ''

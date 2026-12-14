@@ -20,6 +20,7 @@ releases are installed (`ferrum-bastion deploy` creates the managed ones from `s
 |---|---|---|
 | `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `metrics-bearer-token` | external-secrets (`manifests/external-secrets.yaml`) |
 | `ferrum-edge-db` | `url` | external-secrets (`manifests/external-secrets.yaml`) |
+| `ferrum-edge-dp-credentials` | `admin-jwt-secret` | Bastion (created if absent) |
 | `ferrum-cp-grpc-tls` | `tls.crt`, `tls.key`, `ca.crt` | Bastion (generated private CA) |
 | `ferrum-cp-grpc-ca` | `ca.crt` | Bastion (CA of `ferrum-cp-grpc-tls`) |
 

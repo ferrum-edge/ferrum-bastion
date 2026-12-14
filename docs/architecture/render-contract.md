@@ -230,6 +230,7 @@ charts; names are fixed per release:
 | Secret | Keys |
 |---|---|
 | `ferrum-edge-credentials` | `admin-jwt-secret`, `cp-dp-grpc-jwt-secret`, `basic-auth-hmac-secret`, `metrics-bearer-token`, optional `admin-jwt-viewer-secret` (`FERRUM_ADMIN_JWT_VIEWER_SECRET`) |
+| `ferrum-edge-dp-credentials` | `admin-jwt-secret` (`spec.secrets.edgeDpAdminJwt`): the `dp` release's `FERRUM_ADMIN_JWT_SECRET`, never the control plane's |
 | `ferrum-edge-db` | `url` |
 | `ferrum-edge-admin-tls` | `tls.crt`, `tls.key`, `ca.crt` (SANs include the admin Service DNS names, `localhost`, `127.0.0.1`) |
 | `ferrum-edge-frontend-tls` | `kubernetes.io/tls`: `tls.crt`, `tls.key` (proxy listener certificate; required for HTTPS and HTTP/3) |
@@ -265,6 +266,22 @@ The CLI cannot copy the CA for the other modes, so `ferrum-dp` mounts a Secret t
 `validate` refuses a missing trust or server Secret (BST-3077) and a `caKubernetesSecret` that names
 the server Secret, is set in `generated` mode or on another TLS source (BST-3078); `render` refuses
 the same gaps (BST-4112) instead of falling back to plaintext or to the server Secret.
+
+Data planes hold no other control-plane credential and have no network path to the control
+plane's admin API (the data plane is not trusted to author configuration):
+
+- `ferrum-dp` reads its `admin.jwtSecret` from `ferrum-edge-dp-credentials` (`edgeDpAdminJwt`,
+  which `validate` requires to differ from `edgeAdminJwt`, `edgeCpDpJwt` and `edgeAdminJwtViewer`),
+  never from `ferrum-edge-credentials/admin-jwt-secret`, the key that signs admin tokens for the
+  control plane. It gets no `FERRUM_ADMIN_JWT_VIEWER_SECRET`, and a target that runs only data planes
+  gets neither key in its `ferrum-edge-credentials`. `verify` probes its health over plaintext
+  loopback.
+- `ferrum-dp` sets no `tls.admin`: its admin API listens on loopback only (no admin Service, no
+  NetworkPolicy peer), so it never mounts `ferrum-edge-admin-tls` and its private key.
+- `ferrum-cp`'s `networkPolicy.allowedPodSelectors` lists Foundry and Nexus only (the chart admits
+  every listed peer to the admin and gRPC ports together). `manifests/network-policies.yaml` holds
+  the NetworkPolicy `ferrum-cp-grpc-from-dp`, which admits `ferrum-dp` pods to the control plane's
+  gRPC port (50051) and nothing else.
 
 ## 4. VM target (`ansible/`)
 

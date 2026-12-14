@@ -7,6 +7,7 @@
     "manifests/certificates.yaml",
     "manifests/external-secrets.yaml",
     "manifests/namespace.yaml",
+    "manifests/network-policies.yaml",
     "uninstall.sh",
     "values/ferrum-cp.yaml",
     "values/ferrum-dp.yaml"

@@ -150,10 +150,65 @@ pub const NEXUS_KEY_SOURCE_ANNOTATION: &str = "bastion.ferrumedge.com/nexus-key-
 /// recovery copy while PostgreSQL data survives.
 pub const MANAGED_DB_URL_ANNOTATION: &str = "bastion.ferrumedge.com/managed-db-url";
 
+/// Whether a `kubernetes:` reference of the stack (a secret or a database URL) reads `key` of
+/// Secret `secret` directly: that key is in use although no layout places it in the Secret
+/// Bastion writes, so it is never pruned as stale.
+fn directly_referenced(eff: &crate::model::Effective, secret: &str, key: &str) -> bool {
+    let reads =
+        |r: &SecretRef| matches!(r, SecretRef::Kubernetes(k) if k.name == secret && k.key == key);
+    eff.secrets.values().any(reads)
+        || eff
+            .databases
+            .values()
+            .any(|d| d.url.as_ref().is_some_and(reads))
+}
+
+/// Keys Bastion removes from an owned managed Secret once the layout no longer places them there
+/// ([`Executor::prune_stale_secret_keys`]): the control plane's admin keys, which must not stay in
+/// a namespace that now runs only data planes. Other keys a layout stops placing are left alone,
+/// since releases the layout no longer lists may still read them.
+const PRUNABLE_SECRET_KEYS: &[(&str, &str)] = &[
+    ("ferrum-edge-credentials", "admin-jwt-secret"),
+    ("ferrum-edge-credentials", "admin-jwt-viewer-secret"),
+];
+
+/// Whether `key` of the managed Secret `s` is one of [`PRUNABLE_SECRET_KEYS`] that the layout no
+/// longer places in `s` and that no `kubernetes:` reference of the stack reads.
+fn prunable(eff: &crate::model::Effective, s: &secretplan::K8sSecret, key: &str) -> bool {
+    PRUNABLE_SECRET_KEYS
+        .iter()
+        .any(|(n, k)| *n == s.name && *k == key)
+        && !s.keys.iter().any(|d| d.key == key)
+        && !directly_referenced(eff, s.name, key)
+}
+
+/// Whether the layout leaves out of the managed Secret `s` a key that [`prunable`] may remove.
+fn may_hold_prunable_keys(s: &secretplan::K8sSecret) -> bool {
+    PRUNABLE_SECRET_KEYS
+        .iter()
+        .any(|(n, k)| *n == s.name && !s.keys.iter().any(|d| d.key == *k))
+}
+
+/// Generated credentials recovered from live managed Secrets, and which Secrets need rewriting.
+struct RecoveredK8sSecrets {
+    /// Generated value by generator name.
+    values: BTreeMap<String, SecretValue>,
+    /// Secrets missing a key the layout places in them.
+    missing_keys_in: BTreeSet<String>,
+    /// Per Secret, keys Bastion wrote (managed-keys annotation) that the layout no longer places
+    /// in it. They stay until every release has rolled onto the new layout
+    /// ([`Executor::prune_stale_secret_keys`]), so pods of the previous rollout can still start.
+    stale_keys_in: BTreeMap<String, BTreeSet<String>>,
+}
+
 /// Read a managed Secret's `.data` map and `bastion.ferrumedge.com/managed-keys` annotation
 /// together (`<json>\t<comma-separated keys>`).
 pub const SECRET_DATA_AND_KEYS_FIELDS: &str =
     r#"jsonpath={.data}{"\t"}{.metadata.annotations.bastion\.ferrumedge\.com/managed-keys}"#;
+
+/// Read a Secret's key names (no values) and its managed-keys annotation
+/// (`<space-separated keys>\t<comma-separated keys>`).
+pub const SECRET_KEYS_FIELDS: &str = r#"go-template={{range $k, $v := .data}}{{$k}} {{end}}{{"\t"}}{{with .metadata.annotations}}{{with index . "bastion.ferrumedge.com/managed-keys"}}{{.}}{{end}}{{end}}"#;
 
 /// Read non-secret metadata (`fingerprint\tstorage`) from `ferrum-nexus-key-marker`.
 pub const NEXUS_MARKER_META_FIELDS: &str = r#"jsonpath={.data.fingerprint}{"\t"}{.data.storage}"#;
@@ -1815,6 +1870,9 @@ impl<'a> Executor<'a> {
                     false
                 };
                 self.run(&tc.helm_upgrade_with_sets(rel, &helm_sets))?;
+                if l.releases.last().is_some_and(|r| &r.name == name) {
+                    self.prune_stale_secret_keys(tc, l)?;
+                }
                 if rel.product == "nexus"
                     && let Some(mut rec) = crate::state::DeploymentRecord::load(
                         self.ctx.state,
@@ -3956,6 +4014,7 @@ impl<'a> Executor<'a> {
         let mut secrets = managed_secret_names(lay);
         for standard in [
             "ferrum-edge-credentials",
+            secretplan::EDGE_DP_CREDENTIALS,
             "ferrum-postgres-credentials",
             "ferrum-foundry-credentials",
             "ferrum-nexus-credentials",
@@ -4620,7 +4679,7 @@ impl<'a> Executor<'a> {
         &self,
         tc: &TargetCtx,
         lay: &kubernetes::Layout,
-    ) -> Result<(BTreeMap<String, SecretValue>, BTreeSet<String>)> {
+    ) -> Result<RecoveredK8sSecrets> {
         let eff = self.ctx.eff;
         let ns = lay.namespace.as_str();
         let gen_name_for = |src: &KeySource| -> Option<&'static str> {
@@ -4660,6 +4719,7 @@ impl<'a> Executor<'a> {
             .unwrap_or_default();
         let mut found: BTreeMap<String, (SecretValue, String)> = BTreeMap::new();
         let mut missing_keys_in: BTreeSet<String> = BTreeSet::new();
+        let mut stale_keys_in: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // (secret_name, key_name, gen_name, previously_deployed)
         let mut missing_entries: Vec<(String, String, &'static str, bool)> = Vec::new();
         for s in &lay.secrets {
@@ -4672,6 +4732,16 @@ impl<'a> Executor<'a> {
                 .filter_map(|k| gen_name_for(&k.source).map(|gn| (k.key, &k.source, gn)))
                 .collect();
             if gen_keys.is_empty() {
+                // No generated value to recover, but keys Bastion wrote that the layout no longer
+                // places here (for example the control plane's admin keys in a namespace that now
+                // runs only data planes) must still be found, so the Secret's re-apply keeps them
+                // listed as managed until `prune_stale_secret_keys` removes them.
+                if may_hold_prunable_keys(s) {
+                    let stale = self.live_stale_keys(tc, s)?;
+                    if !stale.is_empty() {
+                        stale_keys_in.insert(s.name.to_string(), stale);
+                    }
+                }
                 continue;
             }
             match self.live_owner(tc, "secret", s.name)? {
@@ -4770,6 +4840,18 @@ impl<'a> Executor<'a> {
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
                 .collect();
+            // A key Bastion wrote (it is in the managed-keys annotation) that this layout no longer
+            // places in the Secret, for example the control plane's admin keys after a target became
+            // data-plane only, must leave the cluster, not linger in a Secret the remaining pods
+            // can read. Keys Bastion never managed are left alone.
+            let stale: BTreeSet<String> = map
+                .keys()
+                .filter(|k| live_managed_keys.contains(k.as_str()) && prunable(eff, s, k))
+                .cloned()
+                .collect();
+            if !stale.is_empty() {
+                stale_keys_in.insert(s.name.to_string(), stale);
+            }
             let url_managed_ann = if s.name == "ferrum-edge-db" || s.name == "ferrum-nexus-db" {
                 self.secret_annotation(tc, s.name, MANAGED_DB_URL_ANNOTATION)?
             } else {
@@ -5078,10 +5160,11 @@ impl<'a> Executor<'a> {
             }
             missing_keys_in.insert(secret_name);
         }
-        Ok((
-            found.into_iter().map(|(k, (v, _))| (k, v)).collect(),
+        Ok(RecoveredK8sSecrets {
+            values: found.into_iter().map(|(k, (v, _))| (k, v)).collect(),
             missing_keys_in,
-        ))
+            stale_keys_in,
+        })
     }
 
     /// Whether this Kubernetes layout manages `ferrum-nexus-credentials` with a Bastion-generated
@@ -7144,6 +7227,190 @@ impl<'a> Executor<'a> {
         )
     }
 
+    /// Keys of the managed Secret `s` that Bastion wrote (managed-keys annotation) and that the
+    /// layout no longer places in it nor a `kubernetes:` reference reads, from the live Secret if
+    /// it exists and is this stack environment's (key names only, never values).
+    fn live_stale_keys(
+        &self,
+        tc: &TargetCtx,
+        s: &secretplan::K8sSecret,
+    ) -> Result<BTreeSet<String>> {
+        if !matches!(self.live_owner(tc, "secret", s.name)?, LiveOwner::Ours) {
+            return Ok(BTreeSet::new());
+        }
+        let spec = tc.kubectl(&["get", "secret", s.name, "-o", SECRET_KEYS_FIELDS]);
+        let o = self.probe(&spec)?;
+        if o.timed_out || !o.success() {
+            return Err(self.command_failed(&spec, &o));
+        }
+        let (data_keys, managed) = o
+            .stdout
+            .trim_end_matches(&['\r', '\n'][..])
+            .split_once('\t')
+            .unwrap_or((o.stdout.trim(), ""));
+        let present: BTreeSet<&str> = data_keys.split_whitespace().collect();
+        Ok(managed
+            .split(',')
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && present.contains(k) && prunable(self.ctx.eff, s, k))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// After the last release of `l` rolled out: remove from each owned managed Secret the keys
+    /// Bastion wrote (managed-keys annotation) that the layout no longer places in it, and drop
+    /// them from the annotation. A JSON patch removes exactly those keys: server-side apply would
+    /// keep them (Bastion creates Secrets with `kubectl create`, so its apply field manager does
+    /// not own them), and a replace would drop keys, labels and annotations others added. Runs
+    /// only once every release is on the new layout, so a failed rollout's previous pods can still
+    /// start; a run that stops earlier leaves the keys for the next deploy to prune.
+    fn prune_stale_secret_keys(&self, tc: &TargetCtx, l: &kubernetes::Layout) -> Result<()> {
+        for s in &l.secrets {
+            if s.mode != K8sSecretMode::Managed
+                || !may_hold_prunable_keys(s)
+                || !matches!(self.live_owner(tc, "secret", s.name)?, LiveOwner::Ours)
+            {
+                continue;
+            }
+            // An Edge release the layout no longer lists that read the control plane's admin keys
+            // from this Secret (the target ran a control plane, or database mode, before) may
+            // still run: keep the keys, so its pods can restart, until it is gone.
+            if let Some(release) = self.retained_admin_key_release(tc, l)? {
+                (self.log)(&format!(
+                    "kept the control plane's admin keys in Secret {}/{}: release {release} is still installed there",
+                    l.namespace, s.name
+                ));
+                continue;
+            }
+            // Fail closed: a deploy that cannot check for stale keys does not report success
+            // while they may remain; the next deploy prunes them.
+            let spec = tc.kubectl(&["get", "secret", s.name, "-o", SECRET_KEYS_FIELDS]);
+            let o = self.probe(&spec)?;
+            if o.timed_out || !o.success() {
+                return Err(self.command_failed(&spec, &o));
+            }
+            let (data_keys, managed) = o
+                .stdout
+                .trim_end_matches(&['\r', '\n'][..])
+                .split_once('\t')
+                .unwrap_or((o.stdout.trim(), ""));
+            let managed: Vec<&str> = managed
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .collect();
+            let present: BTreeSet<&str> = data_keys.split_whitespace().collect();
+            let stale: Vec<&str> = managed
+                .iter()
+                .copied()
+                .filter(|k| present.contains(k) && prunable(self.ctx.eff, s, k))
+                .collect();
+            if stale.is_empty() {
+                // Nothing left to remove (for example a server-side apply already dropped the
+                // keys); still forget them in the deployment record.
+                self.forget_pruned_secret_keys(tc, s)?;
+                continue;
+            }
+            let pointer = |k: &str| k.replace('~', "~0").replace('/', "~1");
+            let kept: Vec<&str> = managed
+                .iter()
+                .copied()
+                .filter(|k| !stale.contains(k))
+                .collect();
+            // The API server applies a JSON patch only if every `test` holds: the Secret still
+            // carries this stack environment's ownership labels, so a Secret replaced since the
+            // ownership check above is left alone (the patch fails).
+            let mut ops: Vec<Value> = render::k8s_labels(self.ctx.eff)
+                .as_object()
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .map(|(lk, lv)| {
+                            json!({
+                                "op": "test",
+                                "path": format!("/metadata/labels/{}", pointer(lk.as_str())),
+                                "value": lv,
+                            })
+                        })
+                        .collect::<Vec<Value>>()
+                })
+                .unwrap_or_default();
+            ops.extend(
+                stale
+                    .iter()
+                    .map(|k| json!({"op": "remove", "path": format!("/data/{}", pointer(k))})),
+            );
+            ops.push(json!({
+                "op": "replace",
+                "path": format!("/metadata/annotations/{}", pointer(MANAGED_KEYS_ANNOTATION)),
+                "value": kept.join(","),
+            }));
+            let patch = Value::Array(ops).to_string();
+            self.run(&tc.kubectl(&["patch", "secret", s.name, "--type=json", "-p", &patch]))?;
+            (self.log)(&format!(
+                "removed keys no longer used from Secret {}/{}: {}",
+                l.namespace,
+                s.name,
+                stale.join(", ")
+            ));
+            self.forget_pruned_secret_keys(tc, s)?;
+        }
+        Ok(())
+    }
+
+    /// The keys [`prunable`] removes from `s` are gone on purpose: drop them from the deployment
+    /// record's deployed key names too, whether the prune or an earlier server-side apply removed
+    /// them, so a later layout that places them again does not take them for lost credentials
+    /// (BST-6113).
+    fn forget_pruned_secret_keys(&self, tc: &TargetCtx, s: &secretplan::K8sSecret) -> Result<()> {
+        let gone: Vec<&str> = PRUNABLE_SECRET_KEYS
+            .iter()
+            .filter(|(n, k)| *n == s.name && prunable(self.ctx.eff, s, k))
+            .map(|(_, k)| *k)
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        if let Some(mut rec) = crate::state::DeploymentRecord::load(
+            self.ctx.state,
+            self.ctx.stack(),
+            self.ctx.env(),
+            &tc.target.name,
+        )? && let Some(k) = rec.kubernetes.as_mut()
+            && let Some(keys) = k.secret_keys.get_mut(s.name)
+        {
+            let before = keys.len();
+            keys.retain(|x| !gone.contains(&x.as_str()));
+            if keys.len() != before {
+                rec.save(self.ctx.state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An Edge release that reads the control plane's admin keys from `ferrum-edge-credentials`
+    /// (`ferrum-cp`, or `ferrum-edge` in database mode), is not in the layout `l`, and still has
+    /// its gateway Deployment in the namespace.
+    fn retained_admin_key_release(
+        &self,
+        tc: &TargetCtx,
+        l: &kubernetes::Layout,
+    ) -> Result<Option<&'static str>> {
+        for release in ["ferrum-cp", "ferrum-edge"] {
+            if l.releases.iter().any(|r| r.name == release) {
+                continue;
+            }
+            let deployment = format!("{release}-ferrum-gateway");
+            if !matches!(
+                self.live_owner(tc, "deployment", &deployment)?,
+                LiveOwner::Absent
+            ) {
+                return Ok(Some(release));
+            }
+        }
+        Ok(None)
+    }
+
     /// Create an object Bastion manages when absent (`kubectl create`, so a concurrent creator
     /// makes it fail instead of being overwritten); when it exists with this stack environment's
     /// ownership labels, server-side apply it if `update`, else keep it. An object without those
@@ -7486,7 +7753,11 @@ impl<'a> Executor<'a> {
             .iter()
             .any(|s| s.name == "ferrum-nexus-db" && s.mode == K8sSecretMode::Managed)
             && self.owned_nexus_deployment_consumes_secret(tc, "ferrum-nexus-db")?;
-        let (recovered, missing_keys_in) = self.recover_generated_k8s_secrets(tc, lay)?;
+        let RecoveredK8sSecrets {
+            values: recovered,
+            missing_keys_in,
+            stale_keys_in,
+        } = self.recover_generated_k8s_secrets(tc, lay)?;
         let mut deployed_fingerprints: BTreeMap<String, String> = BTreeMap::new();
         let mut recorded_marker_storage: Option<String> = None;
         let mut created = Vec::new();
@@ -7503,6 +7774,9 @@ impl<'a> Executor<'a> {
         // file, or missing Adopted Secret (for example while attempting a referenced-DB switch)
         // never partially writes Secrets or promotes `ferrum-nexus-key-marker` storage.
         let mut prepared_managed: Vec<(&str, Vec<u8>, bool)> = Vec::new();
+        // Fingerprints of the Edge admin and CP/DP keys this layout writes: the data planes' own
+        // admin key must not equal a control-plane key (references validate apart, values may not).
+        let mut edge_key_fps: BTreeMap<&'static str, String> = BTreeMap::new();
         let mut nexus_marker_fp: Option<String> = None;
         let mut external_nexus_key_fp: Option<String> = None;
         for s in &lay.secrets {
@@ -7542,10 +7816,33 @@ impl<'a> Executor<'a> {
                                 _ => {}
                             }
                         }
+                        if let KeySource::Secret(n) = &k.source
+                            && [
+                                secretplan::EDGE_ADMIN_JWT,
+                                secretplan::EDGE_ADMIN_JWT_VIEWER,
+                                secretplan::EDGE_CP_DP_JWT,
+                                secretplan::EDGE_DP_ADMIN_JWT,
+                            ]
+                            .contains(n)
+                        {
+                            edge_key_fps.insert(*n, crate::util::sha256_hex(v.expose().as_bytes()));
+                        }
                         all_generated &= g;
                         data.push((k.key.to_string(), v));
                     }
+                    // Keep listing stale keys as managed until they are pruned after the rollout:
+                    // when the Secret is re-applied, the applied annotation replaces the live one
+                    // that `prune_stale_secret_keys` reads, so it must name them too.
+                    let managed_keys: Option<String> = stale_keys_in.get(s.name).map(|stale| {
+                        let mut names: BTreeSet<&str> =
+                            data.iter().map(|(k, _)| k.as_str()).collect();
+                        names.extend(stale.iter().map(String::as_str));
+                        names.into_iter().collect::<Vec<_>>().join(",")
+                    });
                     let mut extra_annotations: Vec<(&str, &str)> = Vec::new();
+                    if let Some(keys) = managed_keys.as_deref() {
+                        extra_annotations.push((MANAGED_KEYS_ANNOTATION, keys));
+                    }
                     if s.name == "ferrum-nexus-credentials" {
                         if let Some((_, v)) = data.iter().find(|(k, _)| k == "secret-key") {
                             validate_nexus_key_length(
@@ -7613,6 +7910,43 @@ impl<'a> Executor<'a> {
                     if s.name == "ferrum-nexus-credentials" {
                         self.verify_external_secret_nexus_handoff(tc, ns, shared_run)?;
                     }
+                }
+            }
+        }
+        if let Some(dp) = edge_key_fps.get(secretplan::EDGE_DP_ADMIN_JWT) {
+            for other in [
+                secretplan::EDGE_ADMIN_JWT,
+                secretplan::EDGE_ADMIN_JWT_VIEWER,
+                secretplan::EDGE_CP_DP_JWT,
+            ] {
+                // A namespace that runs only data planes holds no control-plane admin key: resolve
+                // it for the comparison when its value is one Bastion reads (not a generated value,
+                // which is random, nor a `kubernetes:`/`externalSecret` reference, which Bastion
+                // never reads and validation compares by reference). Best effort: a runner that
+                // deploys only data planes need not have access to the control plane's keys.
+                let fp = match edge_key_fps.get(other) {
+                    Some(fp) => Some(fp.clone()),
+                    None => match self.ctx.eff.secrets.get(other) {
+                        None
+                        | Some(
+                            SecretRef::Generate(_)
+                            | SecretRef::Kubernetes(_)
+                            | SecretRef::ExternalSecret(_),
+                        ) => None,
+                        Some(_) => self
+                            .resolver
+                            .secret(self.ctx.eff, other)
+                            .ok()
+                            .map(|v| crate::util::sha256_hex(v.expose().as_bytes())),
+                    },
+                };
+                if fp.as_ref() == Some(dp) {
+                    return Err(BastionError::usage(
+                        "BST-3045",
+                        format!(
+                            "edgeDpAdminJwt resolves to the same value as {other}: data planes must not hold a control-plane key; give them a key of their own"
+                        ),
+                    ));
                 }
             }
         }
@@ -8127,10 +8461,18 @@ impl<'a> Executor<'a> {
                                 "--host",
                                 "127.0.0.1",
                             ];
-                            if tls {
+                            // A data plane keeps its admin API on plaintext loopback: it never
+                            // holds the admin TLS key. One deployed before that still serves TLS
+                            // until it is redeployed, so its probe falls back to TLS.
+                            let dp = r.edge_mode == Some("dp");
+                            if tls && !dp {
                                 args.extend(["--tls", "--tls-no-verify"]);
                             }
-                            let o = self.probe(&tc.kubectl(&args))?;
+                            let mut o = self.probe(&tc.kubectl(&args))?;
+                            if tls && dp && !o.success() {
+                                args.extend(["--tls", "--tls-no-verify"]);
+                                o = self.probe(&tc.kubectl(&args))?;
+                            }
                             check(
                                 &format!("{} health (ferrum-edge health)", r.name),
                                 if o.success() {

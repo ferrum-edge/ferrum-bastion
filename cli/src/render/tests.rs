@@ -423,3 +423,112 @@ fn enterprise_edge_allows_one_disruption_and_prefers_zones() {
         "{other:#}"
     );
 }
+
+/// The rendered files of the first (Kubernetes) target of a distributed stack: Foundry uses the
+/// control plane's admin API, and `secrets` replaces the stack secrets.
+fn k8s_cpdp_files(secrets: Value) -> std::collections::BTreeMap<String, String> {
+    let doc = json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "demo", "organization": "acme"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": "distributed",
+            "products": {
+                "edge": {"admin": {"tls": {"mode": "generated"}}, "dataPlane": {"replicas": 2}},
+                "foundry": {"enabled": true, "authMode": "trusted-proxy"}
+            },
+            "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
+            "secrets": secrets,
+            "environments": [{"name": "prod", "targets": k8s_all()}]
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrum-stack.yaml");
+    let loaded = parse_document(&serde_norway::to_string(&doc).unwrap(), &path).unwrap();
+    let catalog = Catalog::load().unwrap();
+    let eff = effective(&loaded, &catalog, "prod").unwrap();
+    let lock = crate::lock::compute(&loaded, &catalog).unwrap();
+    let state = crate::state::StateDir::new(dir.path().join(".state"));
+    let ctx = super::Context {
+        loaded: &loaded,
+        catalog: &catalog,
+        eff: &eff,
+        lock: &lock,
+        state: &state,
+        portable_state_display: false,
+    };
+    let (files, _, _) = super::kubernetes::render(&ctx, &eff.env.targets[0]).unwrap();
+    files
+        .into_iter()
+        .map(|f| (f.path.clone(), String::from_utf8(f.contents).unwrap()))
+        .collect()
+}
+
+fn yaml(files: &std::collections::BTreeMap<String, String>, path: &str) -> Value {
+    let text = files
+        .get(path)
+        .unwrap_or_else(|| panic!("{path} not rendered: {:?}", files.keys()));
+    crate::util::parse_yaml(text, path).unwrap()
+}
+
+/// A data plane holds no credential that authorizes writes on the control plane and has no
+/// network path to its admin API: its admin JWT key is its own, it never mounts the admin TLS
+/// Secret (and its private key), and the control plane admits it on the gRPC port only.
+#[test]
+fn data_planes_hold_no_control_plane_admin_credential_or_path() {
+    for secrets in [
+        // Profile default: edgeDpAdminJwt generated.
+        json!({"foundryTrustedProxy": {"generate": {}}}),
+        json!({"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}, "edgeDpAdminJwt": {"env": "C"}, "foundryTrustedProxy": {"env": "D"}}),
+    ] {
+        let files = k8s_cpdp_files(secrets.clone());
+        let cp = yaml(&files, "values/ferrum-cp.yaml");
+        let dp = yaml(&files, "values/ferrum-dp.yaml");
+        let cp_jwt = &cp["admin"]["jwtSecret"]["existingSecret"];
+        let dp_jwt = &dp["admin"]["jwtSecret"]["existingSecret"];
+        assert_eq!(cp_jwt["name"], "ferrum-edge-credentials", "{secrets}");
+        assert_eq!(dp_jwt["name"], "ferrum-edge-dp-credentials", "{secrets}");
+        assert_eq!(dp_jwt["key"], "admin-jwt-secret", "{secrets}");
+        // The control plane keeps admin TLS; the data plane mounts no admin TLS Secret and
+        // keeps its plaintext admin listener on loopback (no Service, no bind address).
+        assert_eq!(cp["tls"]["admin"]["secretName"], "ferrum-edge-admin-tls");
+        assert!(dp["tls"].get("admin").is_none(), "{dp:#}");
+        assert!(
+            dp.get("ports").and_then(|p| p.get("adminHttp")).is_none(),
+            "{dp:#}"
+        );
+        assert!(dp["admin"].get("bindAddress").is_none(), "{dp:#}");
+        assert!(dp["admin"].get("service").is_none(), "{dp:#}");
+        // The chart's policy admits only Foundry to the CP (admin and gRPC ports)...
+        let peers = cp["networkPolicy"]["allowedPodSelectors"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            peers,
+            &vec![json!({"matchLabels": {"app.kubernetes.io/instance": "ferrum-foundry"}})],
+            "{cp:#}"
+        );
+        // ...and Bastion's admits the data planes to 50051 only.
+        let text = &files["manifests/network-policies.yaml"];
+        let objects = crate::exec::parse_rendered_objects(text, "ferrum", "np").unwrap();
+        assert_eq!(objects.len(), 1);
+        let np = &objects[0].doc;
+        assert_eq!(np["kind"], "NetworkPolicy");
+        assert_eq!(
+            np["spec"]["podSelector"]["matchLabels"],
+            json!({"app.kubernetes.io/name": "ferrum-gateway", "app.kubernetes.io/instance": "ferrum-cp"})
+        );
+        assert_eq!(
+            np["spec"]["ingress"],
+            json!([{
+                "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/instance": "ferrum-dp"}}}],
+                "ports": [{"protocol": "TCP", "port": 50051}],
+            }])
+        );
+        assert!(
+            files["deploy.sh"].contains("apply -f manifests/network-policies.yaml"),
+            "deploy.sh does not apply the policy"
+        );
+    }
+}

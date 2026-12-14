@@ -85,8 +85,13 @@ Also set:
   or Certificate that lacks this stack environment's ownership labels (BST-5301 to BST-5305), or to
   hand a controller a Secret it did not write for Bastion's object (BST-5306), and checks all of
   them before it changes anything. Deploy each stack environment into its own namespace.
-- The rendered NetworkPolicies admit Edge's admin port only from Foundry, Nexus and data-plane pods
-  (BST-4107). Foundry and Nexus accept traffic only from pods labelled
+- The rendered NetworkPolicies admit Edge's admin port only from Foundry and Nexus pods (BST-4107).
+  Data-plane pods reach the control plane's gRPC port (50051) only, through Bastion's
+  `ferrum-cp-grpc-from-dp` NetworkPolicy (`manifests/network-policies.yaml`). Data planes hold no
+  control-plane admin credential. Beyond the CP/DP gRPC key and the gRPC CA they receive only the
+  metrics bearer token and the basic-auth HMAC secret, when those are declared. Their admin JWT key is their
+  own (`edgeDpAdminJwt`, Secret `ferrum-edge-dp-credentials`), and they never mount the admin TLS
+  Secret (their admin API listens on loopback only). Foundry and Nexus accept traffic only from pods labelled
   `bastion.ferrumedge.com/<release>-client: "true"`: label your ingress controller, nothing else.
   A NetworkPolicy has effect only if the cluster's network plugin enforces it.
 - Generated admin TLS (`admin.tls.mode: generated`) is for getting started: the CA key is discarded

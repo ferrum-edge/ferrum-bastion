@@ -55,13 +55,15 @@ topologySpreadConstraints:
         app.kubernetes.io/instance: ferrum-cp
 networkPolicy:
   enabled: true
-  # Admin (9443) and CP gRPC (50051): Foundry and the in-cluster DP release. DPs in other
-  # clusters reach gRPC through a LoadBalancer (cp.service.type) plus your own policy.
+  # Admin (9443) and CP gRPC (50051): Foundry only. These selectors admit both ports, so the DP
+  # release is not listed: kubernetes/manifests/networkpolicy-distributed-cp-grpc.yaml admits
+  # ferrum-dp pods to gRPC (50051) alone. DPs in other clusters reach gRPC through a LoadBalancer
+  # (cp.service.type) plus your own policy.
   allowedPodSelectors:
     - matchExpressions:
         - key: app.kubernetes.io/instance
           operator: In
-          values: [ferrum-foundry, ferrum-dp]
+          values: [ferrum-foundry]
 commonLabels:
   bastion.ferrumedge.com/stack: example
   bastion.ferrumedge.com/environment: production

@@ -61,7 +61,10 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, co
   (Foundry) and `admin-jwt-secret` (Nexus) must hold the same value.
 - Create Secrets with `kubectl create` or server-side apply, never client-side `kubectl apply`
   (it copies the values into the `last-applied-configuration` annotation).
-- `cp-dp` additionally needs the gRPC TLS Secret `ferrum-cp-grpc-tls` (profile `distributed`), and
+- `cp-dp` additionally needs the gRPC TLS Secret `ferrum-cp-grpc-tls` (profile `distributed`) for the
+  control plane, and for the data planes `ferrum-cp-grpc-ca` holding only its `ca.crt` (the chart
+  mounts the whole `tls.dpGrpc` Secret, so pointing data planes at `ferrum-cp-grpc-tls` would give
+  them the control plane's gRPC private key), and
   `gateway-http3` the proxy TLS Secret `ferrum-edge-frontend-tls` (`kubernetes.io/tls`, SANs for
   your public host names); render contract 3.4 lists neither yet.
 
@@ -164,7 +167,7 @@ registry values before use.
 | `gateway-http3` | `gateway` plus HTTP/3: frontend TLS, container and Service TCP+UDP 443 (unprivileged-port sysctl) | kind e2e evidence (1 replica, ClusterIP; see Tests) |
 | `api-management` | postgres, edge (database, admin TLS, 2 replicas), foundry (oauth2-proxy sidecar, Ingress), nexus (postgres, Ingress) | kind e2e evidence (oauth2-proxy and Ingress disabled there; see Tests) |
 | `enterprise` | edge (3 replicas, PDB 2, zone spread, ServiceMonitor), foundry (oauth2-proxy Deployment, HTTPRoute), nexus (managed DB, SMTP, HTTPRoute) | render + kubeconform only |
-| `distributed` | ferrum-cp, ferrum-dp (gRPC TLS + JWT), foundry against the CP admin API | render + kubeconform only |
+| `distributed` | ferrum-cp, ferrum-dp (gRPC TLS + JWT; own admin key in `ferrum-edge-dp-credentials`, gRPC-only access to the CP via `manifests/networkpolicy-distributed-cp-grpc.yaml`), foundry against the CP admin API | render + kubeconform only |
 | `ai-gateway` | postgres, edge (`FERRUM_PLUGIN_SECRET_OPENAI_API_KEY` from an optional Secret), foundry | render + kubeconform only |
 
 Nexus profiles leave `image.digest: ""`: Nexus publishes no image, so you must build or supply one
@@ -229,6 +232,8 @@ or use ExternalSecrets.
   chart here runs under it (verified on kind).
 - `networkpolicy-baseline.yaml`: default-deny ingress for the namespace; the charts add their own
   allow rules. `networkpolicy-egress-example.yaml`: optional egress lockdown for Foundry.
+  `networkpolicy-distributed-cp-grpc.yaml`: for the `distributed` profile, admits data-plane pods to
+  the CP's gRPC port only (never its admin port).
 - `resourcequota-example.yaml`, `limitrange-example.yaml`: starting points, sized for the
   api-management profile. A `LoadBalancer` Service also takes one NodePort per port from
   `services.nodeports` (the gateway Service has one port, two with frontend TLS, three with HTTP/3);

@@ -481,6 +481,7 @@ check_release ferrum-cp '^(ferrum-cp)$'
 check_release ferrum-dp '^(ferrum-dp)$'
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db
+check_object NetworkPolicy networkpolicy.networking.k8s.io ferrum-cp-grpc-from-dp BST-5305
 
 ensure_namespace_exists
 # Acquire the deployment Lease and establish target binding under the Lease watchdog (matching `ferrum-bastion deploy`, BST-5002/5210).
@@ -497,6 +498,9 @@ run_under_lease create_absent manifests/external-secrets.yaml
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-credentials ferrum-edge-credentials present
 check_owned ExternalSecret externalsecret.external-secrets.io ferrum-edge-db ferrum-edge-db present
 run_under_lease apply -f manifests/external-secrets.yaml
+run_under_lease create_absent manifests/network-policies.yaml
+check_object NetworkPolicy networkpolicy.networking.k8s.io ferrum-cp-grpc-from-dp BST-5305 present
+run_under_lease apply -f manifests/network-policies.yaml
 check_release ferrum-cp '^(ferrum-cp)$'
 run_under_lease helm upgrade --install ferrum-cp helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-cp.yaml --labels bastion.ferrumedge.com/environment=production,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=global-edge --wait --timeout "$HELM_TIMEOUT"
 check_release ferrum-dp '^(ferrum-dp)$'

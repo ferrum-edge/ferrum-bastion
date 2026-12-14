@@ -702,6 +702,55 @@ fn cp_dp_grpc_tls_is_refused_on_vm_control_planes() {
     assert!(!has(&errors(cpdp(false, "disabled")), "BST-3088"));
 }
 
+/// Kubernetes data planes take their own admin JWT key (edgeDpAdminJwt), never the control
+/// plane's; VM-only cp-dp stacks do not need one.
+#[test]
+fn cp_dp_kubernetes_data_planes_need_their_own_admin_key() {
+    let k8s = |p: &mut Value| {
+        p["spec"]["environments"][0]["targets"] = json!([
+            {"name": "all", "type": "kubernetes", "role": "all", "kubernetes": {"context": "a", "namespace": "ferrum"}}
+        ]);
+    };
+    // VM data planes only: not required (plaintext gRPC: a VM control plane refuses gRPC TLS,
+    // BST-3088).
+    ok(cpdp(false, "disabled"));
+    let mut p = cpdp(false, "generated");
+    k8s(&mut p);
+    assert!(has(&errors(p.clone()), "BST-3040"));
+    p["spec"]["secrets"]["edgeDpAdminJwt"] = json!({"env": "C"});
+    ok(p.clone());
+    p["spec"]["secrets"]["edgeAdminJwtViewer"] = json!({"env": "V"});
+    ok(p.clone());
+    for same in ["A", "B", "V"] {
+        let mut q = p.clone();
+        q["spec"]["secrets"]["edgeDpAdminJwt"] = json!({"env": same});
+        assert!(has(&errors(q), "BST-3045"), "{same}");
+    }
+    // Never read from the Secret that holds the control plane's admin keys; a Secret of its own
+    // is fine.
+    for (name, refused) in [("ferrum-edge-credentials", true), ("dp-admin-key", false)] {
+        let mut q = p.clone();
+        q["spec"]["secrets"]["edgeDpAdminJwt"] =
+            json!({"kubernetes": {"name": name, "key": "admin-jwt-secret"}});
+        assert_eq!(has(&errors(q), "BST-3045"), refused, "{name}");
+    }
+    // externalSecret references that differ only in spelling the default storeKind are the same.
+    for (remote, refused) in [("edge/admin", true), ("edge/dp-admin", false)] {
+        let mut q = p.clone();
+        q["spec"]["secrets"]["edgeAdminJwt"] =
+            json!({"externalSecret": {"storeName": "vault", "remoteKey": "edge/admin"}});
+        q["spec"]["secrets"]["edgeDpAdminJwt"] = json!({"externalSecret": {
+            "storeName": "vault", "storeKind": "ClusterSecretStore", "remoteKey": remote
+        }});
+        assert_eq!(has(&errors(q), "BST-3045"), refused, "{remote}");
+    }
+    // The distributed profile generates it.
+    let mut p = cpdp(false, "generated");
+    k8s(&mut p);
+    p["spec"]["profile"] = json!("distributed");
+    ok(p);
+}
+
 #[test]
 fn cp_dp_kubernetes_dp_needs_reachable_cp() {
     let mut p = cpdp(false, "generated");

@@ -1,0 +1,26 @@
+# Distributed profile only: data-plane pods (release ferrum-dp) may reach the control plane's
+# gRPC port (50051) and nothing else on it. The CP admin port (9443) stays limited to the
+# networkPolicy.allowedPodSelectors of helm/values-profiles/distributed/ferrum-cp.yaml (Foundry):
+# a DP never needs the CP admin API. Same policy Bastion renders for Kubernetes data planes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ferrum-cp-grpc-from-dp
+  namespace: ferrum
+  labels:
+    bastion.ferrumedge.com/ownership: managed
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: ferrum-cp
+      app.kubernetes.io/name: ferrum-gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: ferrum-dp
+      ports:
+        - port: 50051
+          protocol: TCP
