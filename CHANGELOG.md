@@ -383,9 +383,21 @@ All notable changes to this project are documented here. The format follows
   this stack's kept-data markers; a host whose data is unmarked or another stack's, or that holds
   a Ferrum installation Bastion did not record, is refused, and each data directory is deleted
   only when the ownership record or its marker proves it is this stack's.
+- Migration onboarding's cutover plan no longer says GitForgeOps v1.0.1 validates the tree imported from
+  every bundled example. It does for NGINX and Traefik only: Envoy, Istio and Kong import, then fail
+  `gitforgeops validate` on `retry.backoff` (GitForgeOps #800, fixed after v1.0.1). The plan now names the
+  converted proxies that carry a retry policy and, for a GitForgeOps hand-off, a pre-check that
+  `gitforgeops validate` passed on the tree imported from this conversion; the migration guide and integration
+  case I cover the NGINX, Traefik, Envoy, Istio and Kong examples (#39).
 - A VM host in both `ferrum_cp` and `ferrum_dp` is refused (BST-3065), and VM roles and the
   generated CP gRPC URLs follow what `site.yml` runs: a host in `ferrum_cp` runs a control plane
   only.
+- `gitops/gitforgeops/bootstrap.sh --execute`: a failing command inside step 1 (for example
+  `template_update.py detect-baseline --write`), step 3 (the settings plan before `--apply`) or step 4 no
+  longer goes unnoticed. Those steps ran as `( ... ) || step_fail`, where Bash ignores errexit, so only each
+  group's last command counted and the run could apply settings, set `FERRUM_GATEWAY_URL`, open the
+  configuration pull request and exit 0. Each step now runs with errexit in force and exits 5 at the first
+  failure. The test suite covers this with stubbed tools (T8).
 - Every deploy, provision, apply and destroy journals its start in the history (status `running`)
   under the deployment lock before it changes anything, and deploy records its end before
   releasing the lock. A run cut off before its end takes promotion evidence away (BST-5103) and
@@ -414,12 +426,27 @@ All notable changes to this project are documented here. The format follows
 - `deploy`, `apply`, `provision` and `destroy` re-check deployment identity (and `destroy`
   re-checks deployment evidence) after acquiring the deployment lock, preventing an interactive
   destroy paused at confirmation from acting on stale state.
+- `validate` refuses an inline VM host in `ferrum_foundry` or `ferrum_nexus` that is not also in
+  `ferrum_edge` (`ferrum_cp` in cp-dp mode) (BST-3079). Foundry and Nexus reach the Edge admin API on
+  their own host's loopback and Bastion exposes it nowhere else, so such a split inventory passed
+  `validate`, `lock` and `render` and then always failed `deploy` at Foundry's readiness gate. The
+  check applies whether or not the product is enabled, since `site.yml` runs the role on every host in
+  the group; `destroy` still runs for such a stack so an earlier deploy can be torn down.
 - `destroy` checks Kubernetes cluster/namespace aliasing (BST-5210) before any removal, including
   for an unrecorded target selected with `--target`.
 - Legacy Kubernetes state without per-attempt records reads the preserved deployed render's
   releases (`values/*.yaml`) and Bastion-managed Secrets (`README.md` / `values/*.yaml`) before
   teardown and persists them into kept-data records; repeated data-keeping destroys also store any
   newly readable `clusterUid` even when the render was reconstructed.
+- Ansible `ferrum_edge` container method on SELinux hosts (RHEL family, Podman or Docker): the
+  `ferrum-edge validate` candidate, the resources document and the state directory are mounted
+  with a private container label (`Z`) when the host reports SELinux enabled, so file-mode
+  deployments no longer fail validation with "Configuration file not found" (#9). Hosts without
+  SELinux keep the unlabeled mounts and an unchanged unit. Before relabeling, the role refuses a
+  symlinked state directory, one whose name needs escaping, a mount nested in it, an overlap with
+  the Nexus data directory, and a resources path that names a directory; the unit itself refuses to
+  start while a filesystem is mounted inside the (resolved) state directory or the resources
+  document is not a regular file.
 - `--resume` verifies the run's saved `renderDigest` (catching edits to external inputs such as
   `products.edge.configFile` under the same lock, BST-5012), refusing on a recovered deployment
   lock keeps that lock record intact for retries, and the infrastructure planning phase never

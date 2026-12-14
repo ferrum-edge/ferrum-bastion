@@ -1,0 +1,114 @@
+# Logic test of ferrum_edge's container bind mounts on SELinux hosts (issue #9) on the controller:
+# no target host, no runtime, read-only. Renders the role's validation command and container unit
+# from its defaults and vars for each SELinux fact shape and checks the mount options: a private
+# label (`Z`) on the validation candidate, the resources document and the state directory when
+# SELinux is enabled; the unlabeled mounts otherwise.
+#   ANSIBLE_ROLES_PATH=ansible/roles ansible-playbook -i localhost, selinux-mounts.yml
+- name: Check Edge container mount options per SELinux state
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    role_dir: "{{ playbook_dir }}/../../../ansible/roles/ferrum_edge"
+    ansible_managed: test
+    scenarios:
+      - name: enforcing
+        facts: {selinux: {status: enabled, mode: enforcing}}
+        label: true
+      - name: permissive
+        facts: {selinux: {status: enabled, mode: permissive}}
+        label: true
+      - name: disabled
+        facts: {selinux: {status: disabled}}
+        label: false
+      - name: no-selinux-library
+        facts: {selinux: {status: Missing selinux Python library}}
+        label: false
+      - name: no-selinux-fact
+        facts: {}
+        label: false
+  tasks:
+    - name: Load the role's defaults and derived values
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop:
+        - "{{ role_dir }}/defaults/main.yml"
+        - "{{ role_dir }}/vars/main.yml"
+
+    # set_fact: include_vars outranks play vars, so the role defaults would win otherwise.
+    - name: Select the container method in file mode with Podman
+      ansible.builtin.set_fact:
+        ferrum_container_runtime_engine: podman
+        ferrum_edge_container_runtime: podman
+        ferrum_edge_install_method: container
+        ferrum_edge_mode: file
+
+    - name: Render the validation command and the container unit per scenario
+      ansible.builtin.set_fact:
+        rendered: >-
+          {{ rendered | default({}) | combine({item.name: {
+               'label': item.label,
+               'validate': ferrum_edge_validate_cmd,
+               'unit': lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-edge.container.service.j2')}}) }}
+      vars:
+        ansible_facts: "{{ item.facts }}"
+      loop: "{{ scenarios }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Check the mount options
+      ansible.builtin.assert:
+        that:
+          - (item.value.validate is search(' --volume %s:/tmp/resources\.yaml:ro,Z '))
+            == item.value.label
+          - (item.value.validate is search(' --volume %s:/tmp/resources\.yaml:ro '))
+            != item.value.label
+          - (item.value.unit is search('--volume /var/lib/ferrum:/var/lib/ferrum:Z --workdir /var/lib/ferrum '))
+            == item.value.label
+          - (item.value.unit is search('--volume /var/lib/ferrum:/var/lib/ferrum --workdir /var/lib/ferrum '))
+            != item.value.label
+          - (item.value.unit is search('--volume /etc/ferrum/resources\.yaml:/etc/ferrum/resources\.yaml:ro,Z \\\\'))
+            == item.value.label
+          - (item.value.unit is search('--volume /etc/ferrum/resources\.yaml:/etc/ferrum/resources\.yaml:ro \\\\'))
+            != item.value.label
+          # Every start refuses to relabel while a filesystem is mounted inside the state directory.
+          - (item.value.unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n"))
+            == item.value.label
+          - (item.value.unit is search("ExecStartPre=/usr/bin/test -f /etc/ferrum/resources\\.yaml\n"))
+            == item.value.label
+          # Only role-owned paths are relabeled: no other mount carries a label option.
+          - item.value.unit | regex_findall('--volume \S+[:,][zZ](?=\s)') | length
+            == (2 if item.value.label else 0)
+        fail_msg: "selinux-mounts {{ item.key }}: {{ item.value.validate }} / {{ item.value.unit | regex_findall('--volume \\S+') }}"
+        quiet: true
+      loop: "{{ rendered | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    # The unit names the state directory the way the mount table does: no repeated or trailing slash.
+    - name: Configure an unnormalized state directory
+      ansible.builtin.set_fact:
+        ferrum_edge_state_dir: /var//lib/ferrum/
+
+    - name: Check the start-time mount check names the normalized state directory
+      ansible.builtin.assert:
+        that:
+          - unit is search("ExecStartPre=/usr/bin/awk .* /var/lib/ferrum /proc/self/mountinfo\n")
+        fail_msg: "selinux-mounts unnormalized-state-dir: {{ unit | regex_findall('ExecStartPre=\\S+ ') }}"
+        quiet: true
+      vars:
+        ansible_facts: {selinux: {status: enabled, mode: enforcing}}
+        unit: "{{ lookup('ansible.builtin.template', role_dir ~ '/templates/ferrum-edge.container.service.j2') }}"
+
+    # run.sh executes the unit's start-time mount check from this copy against fixture mount tables.
+    - name: Write the enforcing unit for run.sh
+      ansible.builtin.copy:
+        content: "{{ rendered.enforcing.unit }}"
+        dest: "{{ unit_out }}"
+        mode: "0644"
+      when: unit_out is defined
+
+    - name: Report the outcome
+      ansible.builtin.debug:
+        msg: "selinux-mounts: ok ({{ rendered | length + 1 }} scenarios)"

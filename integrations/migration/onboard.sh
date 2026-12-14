@@ -781,6 +781,15 @@ fi
 step "7/8 cutover-plan.md and 8/8 rollback.md"
 route_count="$(wc -l <"$cfg/routes.list" | tr -d ' ')"
 error_list="$(grep '^ERROR' "$out/summary.txt" || true)"
+retry_list="$(pylib retry-proxies "$out/resources.yaml")"
+retry_note=""
+if [ -n "$retry_list" ]; then
+  # shellcheck disable=SC2016  # backticks are Markdown, not command substitution
+  retry_note="$(printf -- '- **This conversion has proxies with a retry policy** (%s), so GitForgeOps v1.0.1 `validate`
+  will reject the imported tree. Do not drop or edit the retry policy to get a passing validation (that
+  changes runtime behaviour); hand off with a GitForgeOps release that contains the fix, qualified for this suite.' \
+    "$(printf '%s\n' "$retry_list" | paste -sd, - | sed 's/,/, /g')")"
+fi
 cat >"$wd/cutover-plan.md" <<EOF
 # Cutover plan: $from -> Ferrum Edge ($name)
 
@@ -803,10 +812,14 @@ Bastion never shifts production traffic and never modifies the source platform.
   (separate stack/environment, \`protected: true\`, approvals) deployed with \`ferrum-bastion deploy\`.
 - Gateway resources in production are owned by GitForgeOps or the customer (ADR-0005). ferrum-migration emits
   file-mode resources, not GitForgeOps \`kind/spec\` trees. \`gitforgeops import --from-file\` (GitForgeOps
-  v1.0.1, documented for gateway backup files) converted the bundled ferrum-migration examples into a tree
-  that \`gitforgeops validate\` accepts (tests/integration/migration/RESULTS.md, case I), but neither upstream
-  documents this pairing: import into an empty scratch directory, review, and land it as a pull request
+  v1.0.1, documented for gateway backup files) imports the bundled ferrum-migration examples, but
+  \`gitforgeops validate\` accepts the result only for the NGINX and Traefik examples: the Envoy, Istio and Kong
+  examples carry a retry policy, and GitForgeOps v1.0.1 rejects every imported proxy with \`retry\`
+  (\`retry.backoff: invalid type: map\`, GitForgeOps issue #800, fixed after v1.0.1;
+  tests/integration/migration/RESULTS.md, case I). Neither upstream documents this pairing: import into an
+  empty scratch directory, validate **this** tree, review, and land it as a pull request
   (docs/migration/README.md, "Hand-off to GitForgeOps").
+$retry_note
 
 ## 1. Pre-checks (all must be true; record evidence)
 
@@ -821,6 +834,10 @@ $(if [ -n "$error_list" ]; then printf '%s\n' "$error_list" | sed 's/^/      - /
 - [ ] Real frontend certificate installed; TLS checked from a client network (SNI, chain, expiry).
 - [ ] Backends reachable from the production Ferrum network (no \`X-Gateway-Error\` 5xx in probes).
 - [ ] DNS TTL of the affected records lowered to <= 60 s at least one old-TTL period before step 3.
+- [ ] If GitForgeOps will own these gateway resources: \`gitforgeops validate\` passed on the tree imported from
+      **this** \`02-convert/resources.yaml\` (not on an example), without removing or editing resources to make it
+      pass, and that tree landed as a reviewed pull request. Otherwise: the production resources were validated
+      with \`ferrum-edge validate\` in the production Edge version.
 - [ ] Rollback (rollback.md) rehearsed; the source platform is unchanged and still serving 100 %.
 - [ ] Baseline captured from the source platform: request rate, 5xx rate, p50/p95/p99 latency per route.
 

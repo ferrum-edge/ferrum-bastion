@@ -30617,3 +30617,36 @@ spec:
         fake.lines()
     );
 }
+
+/// A VM stack that puts Foundry on a host without Edge is refused (BST-3079, issue #44), but
+/// `destroy` still runs for it, so what an earlier deploy installed can be torn down.
+#[test]
+fn vm_foundry_without_edge_is_refused_but_destroy_still_runs() {
+    let f = Fixture::new("vm-gateway");
+    edit_stack(
+        &f,
+        "  products:\n    edge:\n",
+        "  products:\n    foundry:\n      enabled: true\n      authMode: static\n      replicas: 1\n    edge:\n",
+    );
+    edit_stack(
+        &f,
+        "  secrets:\n",
+        "  secrets:\n    foundryBffToken: {env: FERRUM_BFF_AUTH_TOKEN}\n",
+    );
+    edit_stack(
+        &f,
+        "- {name: gw-2, address: 10.20.0.12, user: ubuntu}",
+        "- {name: gw-2, address: 10.20.0.12, user: ubuntu, groups: [ferrum_foundry]}",
+    );
+    let (code, doc) = f.json(&FakeRunner::new(), &["validate", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(
+        doc.to_string().contains("BST-3079") && doc.to_string().contains("gw-2"),
+        "{doc:#}"
+    );
+    let (_, doc) = f.json(
+        &FakeRunner::new(),
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert!(!doc.to_string().contains("BST-3079"), "{doc:#}");
+}

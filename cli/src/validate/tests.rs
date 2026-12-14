@@ -415,6 +415,59 @@ fn foundry_rules() {
     assert!(has(&errors(p), "BST-3092"));
 }
 
+/// Foundry and Nexus on a VM host use the Edge admin API on that host's loopback (the role
+/// default `FERRUM_ADMIN_URL`), so their hosts must run Edge themselves (issue #44).
+#[test]
+fn vm_foundry_and_nexus_hosts_must_run_edge() {
+    let vm = |hosts: Value| json!([{"name": "dev", "targets": [{"name": "dc1", "type": "vm", "vm": {"hosts": hosts}}]}]);
+    let split = json!([
+        {"name": "gw", "address": "10.0.0.1", "groups": ["ferrum_edge"]},
+        {"name": "ui", "address": "10.0.0.2", "groups": ["ferrum_foundry", "ferrum_nexus"]}
+    ]);
+    let colocated = json!([
+        {"name": "gw", "address": "10.0.0.1", "groups": ["ferrum_edge", "ferrum_foundry", "ferrum_nexus"]},
+        {"name": "gw2", "address": "10.0.0.2", "groups": ["ferrum_edge"]}
+    ]);
+    // Foundry split from Edge is refused; co-located is accepted.
+    let mut p = foundry_patch("static");
+    p["spec"]["environments"] = vm(split.clone());
+    assert!(has(&errors(p.clone()), "BST-3079"));
+    p["spec"]["environments"] = vm(colocated.clone());
+    assert!(!has(&errors(p), "BST-3079"));
+    // Nexus likewise.
+    let mut p = nexus_patch();
+    p["spec"]["environments"] = vm(split);
+    let e = errors(p.clone());
+    assert!(has(&e, "BST-3079"), "{e:?}");
+    p["spec"]["environments"] = vm(colocated);
+    let e = errors(p);
+    assert!(!has(&e, "BST-3079"), "{e:?}");
+    // A disabled product's group is checked too: site.yml runs the role on every host in it.
+    let mut p = foundry_patch("static");
+    p["spec"]["products"]["foundry"]["enabled"] = json!(false);
+    p["spec"]["environments"] = vm(json!([
+        {"name": "gw", "address": "10.0.0.1"},
+        {"name": "ui", "address": "10.0.0.2", "groups": ["ferrum_foundry"]}
+    ]));
+    assert!(has(&errors(p), "BST-3079"));
+    // cp-dp: Foundry must sit on a control-plane host, not on a data plane of a role-all target.
+    let mut p = cpdp(false, "disabled");
+    p["spec"]["products"]["foundry"] = json!({"enabled": true, "authMode": "trusted-proxy"});
+    p["spec"]["secrets"]["foundryTrustedProxy"] = json!({"env": "C"});
+    p["spec"]["environments"][0]["targets"] = json!([{"name": "fleet", "type": "vm", "vm": {"hosts": [
+        {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+        {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp", "ferrum_foundry"]}
+    ]}}]);
+    let e = errors(p.clone());
+    assert!(has(&e, "BST-3079"), "{e:?}");
+    p["spec"]["environments"][0]["targets"] = json!([{"name": "fleet", "type": "vm", "vm": {"hosts": [
+        {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp", "ferrum_foundry"]},
+        {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+    ]}}]);
+    let e = errors(p);
+    assert!(!has(&e, "BST-3079"), "{e:?}");
+}
+
 #[test]
 fn gitforgeops_exclusive_with_nexus_refused() {
     let mut p = nexus_patch();
