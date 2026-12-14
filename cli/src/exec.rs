@@ -3020,8 +3020,12 @@ impl<'a> Executor<'a> {
             return Err(unverified("docker network inspect timed out".into()));
         }
         if !out.success() {
+            // Only Docker's own answer for this network proves it absent.
             let err = out.stderr.to_ascii_lowercase();
-            if err.contains("not found") || err.contains("no such network") {
+            let name = network.to_ascii_lowercase();
+            if err.contains(&format!("network {name} not found"))
+                || err.contains(&format!("no such network: {name}"))
+            {
                 return Ok(());
             }
             return Err(unverified(

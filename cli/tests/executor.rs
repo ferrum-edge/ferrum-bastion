@@ -30686,6 +30686,17 @@ fn a_compose_network_on_another_subnet_is_refused_before_up() {
     );
     let (_, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
     assert!(!doc.to_string().contains("BST-6016"), "{doc:#}");
+    // An unrelated "not found" (a proxy's 404) does not count as an absent network.
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
+    fake.fail(
+        &["docker", "network", "inspect", "demo_dev_bastion"],
+        1,
+        "error during connect: 404 page not found",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6016"), "{doc:#}");
     // The rendered subnet is accepted.
     let fake = FakeRunner::new();
     fake.ok(&["ps", "--all", "--format", "json"], COMPOSE_PS);
