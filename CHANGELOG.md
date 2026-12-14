@@ -392,6 +392,12 @@ All notable changes to this project are documented here. The format follows
 - A VM host in both `ferrum_cp` and `ferrum_dp` is refused (BST-3065), and VM roles and the
   generated CP gRPC URLs follow what `site.yml` runs: a host in `ferrum_cp` runs a control plane
   only.
+- `gitops/gitforgeops/bootstrap.sh --execute`: a failing command inside step 1 (for example
+  `template_update.py detect-baseline --write`), step 3 (the settings plan before `--apply`) or step 4 no
+  longer goes unnoticed. Those steps ran as `( ... ) || step_fail`, where Bash ignores errexit, so only each
+  group's last command counted and the run could apply settings, set `FERRUM_GATEWAY_URL`, open the
+  configuration pull request and exit 0. Each step now runs with errexit in force and exits 5 at the first
+  failure. The test suite covers this with stubbed tools (T8).
 - Every deploy, provision, apply and destroy journals its start in the history (status `running`)
   under the deployment lock before it changes anything, and deploy records its end before
   releasing the lock. A run cut off before its end takes promotion evidence away (BST-5103) and
