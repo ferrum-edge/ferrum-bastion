@@ -2937,8 +2937,8 @@ fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
     );
 
     // A record whose fingerprint is not from an ESO deploy (no ESO mapping recorded: a `file:` key
-    // deploys without a pin) and no target binding: the pin cannot be known, so the release is not
-    // checked (and --fail-on-drift fails) instead of compared against a pin never deployed.
+    // deploys without a pin) is not used; ConfigMap ferrum-bastion-target's nexusEsoFingerprint
+    // still names the pin.
     let st = ferrum_bastion::state::StateDir::new(f.state());
     let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
         .unwrap()
@@ -2947,7 +2947,22 @@ fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
     assert!(k.external_nexus_key_fingerprint.is_some(), "{k:#?}");
     k.external_nexus_eso_ref = None;
     rec.save(&st).unwrap();
-    cluster.lock().unwrap().target_binding_data.clear();
+    let set_binding_fingerprint = |value: &str| {
+        let mut c = cluster.lock().unwrap();
+        assert!(!c.target_binding_data.is_empty());
+        for data in c.target_binding_data.values_mut() {
+            data["nexusEsoFingerprint"] = json!(value);
+        }
+    };
+    set_binding_fingerprint(&fp);
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "in-sync", "{item:#}");
+    let item = nexus_release("ferrum-nexus-key-000000000000");
+    assert_eq!(item["status"], "drifted", "{item:#}");
+
+    // Neither an ESO record nor a target binding names it: the pin cannot be known, so the release
+    // is not checked (and --fail-on-drift fails) instead of compared against a pin never deployed.
+    set_binding_fingerprint("");
     let item = nexus_release(&pinned);
     assert_eq!(item["status"], "not-checked", "{item:#}");
 
@@ -2960,6 +2975,7 @@ fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
         .unwrap()
         .external_nexus_key_fingerprint = None;
     rec.save(&st).unwrap();
+    cluster.lock().unwrap().target_binding_data.clear();
     let item = nexus_release(&pinned);
     assert_eq!(item["status"], "not-checked", "{item:#}");
 }
