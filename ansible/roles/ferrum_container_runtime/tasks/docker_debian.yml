@@ -40,6 +40,15 @@
     mode: "0644"
   when: not ansible_check_mode
 
+# deb822_repository imports python3-debian on the host, which minimal Ubuntu and Debian systems
+# do not ship. ansible-core 2.17's module has no install_python_debian option, so install it here.
+- name: Install python3-debian (needed by deb822_repository)
+  ansible.builtin.apt:
+    name: python3-debian
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
 - name: Add Docker's apt repository
   ansible.builtin.deb822_repository:
     name: docker

@@ -243,6 +243,10 @@ All notable changes to this project are documented here. The format follows
   `03-config/ferrum.conf`, which adds private certificate paths for the evaluation certificate in that
   case (`02-convert/ferrum.conf` is unchanged), and refuses a `ferrum.conf` that sets only one of the
   two paths.
+- The Ansible bundle's container runtime role installs `python3-debian` on Ubuntu and Debian hosts
+  before adding Docker's apt repository. `deb822_repository` needs that library, which minimal
+  Ubuntu 24.04 and Debian 12 systems lack, so the first converge of a host running Foundry, Nexus or
+  container-method Edge stopped at "Add Docker's apt repository".
 - Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
   every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
   path was never requested, and it left out refused placeholders, so their required 503 was never
