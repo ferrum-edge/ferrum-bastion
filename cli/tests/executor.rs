@@ -3411,6 +3411,145 @@ fn vm_deploy_passes_secrets_through_the_environment_only() {
     );
 }
 
+/// A cp-dp stack on VM hosts: a control-plane target and a data-plane target.
+const VM_CP_DP_STACK: &str = r#"apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: fleet
+  organization: acme
+spec:
+  suite: 2026.12.0
+  profile: distributed
+  products:
+    edge:
+      grpcTls: {mode: disabled}
+      backendAllowIps: public
+    foundry: {enabled: false}
+  databases:
+    edge:
+      engine: postgres
+      ownership: referenced
+      url: {file: edge-db.url}
+  secrets:
+    edgeAdminJwt: {file: admin.jwt}
+    edgeCpDpJwt: {file: cpdp.jwt}
+  environments:
+    - name: staging
+      targets:
+        - name: cp
+          type: vm
+          role: control-plane
+          vm: {hosts: [{name: cp-1, address: 10.0.0.10, user: ubuntu}]}
+        - name: edge-dc
+          type: vm
+          role: data-plane
+          vm: {hosts: [{name: dp-1, address: 10.0.1.10, user: ubuntu}]}
+        - name: mixed
+          type: vm
+          vm:
+            hosts:
+              - {name: cp-2, address: 10.0.2.10, user: ubuntu, groups: [ferrum_cp]}
+              - {name: dp-2, address: 10.0.2.11, user: ubuntu, groups: [ferrum_dp]}
+"#;
+
+#[test]
+fn vm_data_planes_never_receive_the_edge_database_url() {
+    let f = Fixture::new("vm-gateway");
+    std::fs::write(f.stack(), VM_CP_DP_STACK).unwrap();
+    let db_url = "postgres://ferrum:db-pass-0123456789abcdef@db.internal:5432/ferrum";
+    for (file, value) in [
+        ("edge-db.url", db_url),
+        (
+            "admin.jwt",
+            "admin-jwt-value-0123456789abcdef0123456789abcdef",
+        ),
+        (
+            "cpdp.jwt",
+            "cpdp-jwt-value-0123456789abcdef0123456789abcdef",
+        ),
+    ] {
+        std::fs::write(f.dir.join(file), value).unwrap();
+    }
+    f.lock();
+
+    // The plan resolves the database URL for targets that run a control plane only.
+    let (code, out, err) = f.run(&FakeRunner::new(), &["plan", "--env", "staging"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let secrets_line = |target: &str| {
+        out.lines()
+            .find(|l| l.contains(&format!("{target}/secrets")))
+            .unwrap_or_else(|| panic!("no {target}/secrets step in {out}"))
+            .to_string()
+    };
+    assert!(
+        secrets_line("cp").contains("BASTION_SECRET_EDGE_DB_URL"),
+        "{out}"
+    );
+    assert!(
+        secrets_line("mixed").contains("BASTION_SECRET_EDGE_DB_URL"),
+        "{out}"
+    );
+    let dp = secrets_line("edge-dc");
+    assert!(dp.contains("BASTION_SECRET_EDGE_CP_DP_JWT"), "{dp}");
+    assert!(!dp.contains("BASTION_SECRET_EDGE_DB_URL"), "{dp}");
+
+    // Deploying the data-plane target never hands the value to its ansible-playbook.
+    for (target, gets_db) in [("edge-dc", false), ("cp", true)] {
+        let fake = vm_fake();
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", target]);
+        assert_eq!(code, 0, "{target}: {doc:#}\n{:#?}", fake.lines());
+        let calls = fake.calls();
+        let site = find(&calls, &["ansible-playbook", "playbooks/site.yml"]);
+        assert_eq!(site.len(), 1, "{target}");
+        assert_eq!(
+            site[0]
+                .env
+                .get("BASTION_SECRET_EDGE_DB_URL")
+                .map(String::as_str),
+            gets_db.then_some(db_url),
+            "{target}"
+        );
+        assert!(
+            site[0].env.contains_key("BASTION_SECRET_EDGE_CP_DP_JWT"),
+            "{target}"
+        );
+        if !gets_db {
+            assert!(
+                !calls.iter().any(|c| c.env.values().any(|v| v == db_url)),
+                "{target}: the database URL reached a command"
+            );
+        }
+        let readme = std::fs::read_to_string(
+            f.state()
+                .join(format!("deployed/fleet/staging/{target}/README.md")),
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            readme.contains("BASTION_SECRET_EDGE_DB_URL"),
+            gets_db,
+            "{readme}"
+        );
+    }
+
+    // A native reference for the URL reaches only control-plane group variables.
+    edit_stack(
+        &f,
+        "url: {file: edge-db.url}",
+        "url: {vault: {path: secret/ferrum/db, field: url}}",
+    );
+    f.lock();
+    for (target, gets_ref) in [("edge-dc", false), ("cp", true)] {
+        let fake = vm_fake();
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", target]);
+        assert_eq!(code, 0, "{target}: {doc:#}\n{:#?}", fake.lines());
+        let vars = std::fs::read_to_string(f.state().join(format!(
+            "deployed/fleet/staging/{target}/group_vars/all/bastion.yml"
+        )))
+        .unwrap();
+        assert_eq!(vars.contains("FERRUM_DB_URL"), gets_ref, "{target}: {vars}");
+    }
+}
+
 #[test]
 fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     let f = Fixture::new("aws-vm-fleet");

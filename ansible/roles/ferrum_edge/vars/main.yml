@@ -33,6 +33,21 @@ ferrum_edge_required_secrets_by_mode:
   database: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL]
   cp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_CP_DP_GRPC_JWT_SECRET]
   dp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_CP_DP_GRPC_JWT_SECRET]
+# Secrets a mode never receives, as a value or a reference. A data plane takes its configuration
+# from the control plane over gRPC and never opens the database, so it gets no database URL
+# (ferrum-edge docs/configuration.md; the Kubernetes render gives the dp release no database block).
+ferrum_edge_withheld_secrets_by_mode:
+  file: []
+  database: []
+  cp: []
+  dp: [FERRUM_DB_URL]
+ferrum_edge_withheld_secrets: "{{ ferrum_edge_withheld_secrets_by_mode[ferrum_edge_mode] | default([]) }}"
+# ferrum_edge_secret_env_names and ferrum_edge_secret_refs without the secrets this mode withholds:
+# what the settings files and the container unit carry.
+ferrum_edge_mode_secret_env_names: >-
+  {{ ferrum_edge_secret_env_names | dict2items | rejectattr('key', 'in', ferrum_edge_withheld_secrets) | items2dict }}
+ferrum_edge_mode_secret_refs: >-
+  {{ ferrum_edge_secret_refs | dict2items | rejectattr('key', 'in', ferrum_edge_withheld_secrets) | items2dict }}
 ferrum_edge_runtime_bin: "/usr/bin/{{ ferrum_edge_container_runtime }}"
 # Bind-mount option for SELinux hosts (RHEL family, enforcing or permissive). The container's
 # process type cannot read etc_t or admin_home_t files nor write var_lib_t, so each role-owned
@@ -62,11 +77,11 @@ ferrum_edge_resources_resolved: >-
 # Every name the container may receive (unset ones are not passed by the runtime).
 ferrum_edge_container_env_names: >-
   {{ (((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | list)
-      + (ferrum_edge_secret_env_names.keys() | list)
+      + (ferrum_edge_mode_secret_env_names.keys() | list)
       + ferrum_edge_ref_env_names) | unique | sort }}
 ferrum_edge_ref_env_names: >-
   {%- set names = [] -%}
-  {%- for name, refs in ferrum_edge_secret_refs | dictsort -%}
+  {%- for name, refs in ferrum_edge_mode_secret_refs | dictsort -%}
   {%- for provider in refs | sort -%}
   {%- set _ = names.append(name ~ '_' ~ (provider | upper)) -%}
   {%- endfor -%}

@@ -628,6 +628,13 @@ All notable changes to this project are documented here. The format follows
   now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
   is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
   affected.
+- VM data planes no longer receive the Edge database URL. The `ferrum_edge` role leaves
+  `FERRUM_DB_URL` (value and native reference) out of a `dp` host's settings files and container
+  environment, and the CLI resolves `BASTION_SECRET_EDGE_DB_URL` (and renders its native
+  reference) only for VM targets that run an Edge control plane or a database-mode Edge. The next
+  deploy removes the value from existing data-plane hosts. Those hosts held the database
+  credentials until then: rotate them after redeploying if data-plane hosts are less trusted than
+  the control plane.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
