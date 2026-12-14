@@ -397,6 +397,11 @@ All notable changes to this project are documented here. The format follows
   cluster uid, so the later `destroy --delete-data` acts on the same cluster and finds every claim.
 - `provision` renders and records only targets with managed infrastructure, so a target it does not
   deploy no longer reads as deployed or blocks a destroy of the environment (BST-5206).
+- CLI Compose e2e (scenario 6): the Anvil HTTP/3 check read `outcome.protocol_status.protocol` (the
+  protocol family, `http`) and a per-attempt `response.status` that Anvil records do not have, so it
+  failed every successful HTTP/3 200. It now requires a completed transport, `response.http_version`
+  `HTTP/3` with status 200 and an `h3` attempt with `response_status` 200
+  (`tests/e2e/cli/anvil_h3_check.py`), tested offline in `make test-unit` against reduced records.
 - `provision` updates only `infrastructure/` in the deployed render (preserving any deployed
   application render such as a VM target's `inventory.yml`) and records only the `infrastructure`
   identity part (`infraOnly` when no application was deployed, preserving legacy application

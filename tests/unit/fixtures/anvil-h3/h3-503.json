@@ -1,0 +1,6 @@
+{
+  "adapter_version": "anvil-transport/1.0.0",
+  "outcome": {"transport": "completed", "protocol_status": {"protocol": "http", "status": 503, "reason": "Service Unavailable"}},
+  "attempts": [{"index": 0, "connection": {"protocol": "h3"}, "response_status": 503}],
+  "response": {"http_version": "HTTP/3", "status": 503}
+}
