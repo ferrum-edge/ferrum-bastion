@@ -171,6 +171,10 @@
       - not ferrum_nexus_relabel_data_stat.stat.exists
         or (ferrum_nexus_relabel_data_stat.stat.isdir and not ferrum_nexus_relabel_data_stat.stat.islnk)
       - ferrum_nexus_relabel_nested_mounts | length == 0
+      # Written into the unit's start check: a plain file name only. Checked here, before ferrum_host
+      # writes the identity file into the data directory and records it in bastion.json.
+      - ferrum_nexus_dir_id_file is match('^[A-Za-z0-9._-]+\Z')
+      - ferrum_nexus_dir_id_file not in ['.', '..']
     fail_msg: >-
       SELinux is enabled on {{ inventory_hostname }}, so the Nexus container relabels
       ferrum_nexus_data_dir ({{ ferrum_nexus_data_dir }} -> {{ ferrum_nexus_data_dir_resolved }}) recursively
@@ -178,5 +182,6 @@
       with letters, digits and . _ / - only, without nested mounts
       ({{ ferrum_nexus_relabel_nested_mounts | join(', ') | default('none', true) }}), apart from the Edge
       state directory (overlapping: {{ ferrum_nexus_relabel.overlaps | join(', ') | default('none', true) }};
-      checked: {{ ferrum_nexus_relabel.edge | join(', ') }}).
+      checked: {{ ferrum_nexus_relabel.edge | join(', ') }}); ferrum_host_dir_id_file
+      ({{ ferrum_nexus_dir_id_file }}), which the unit checks at start, must be a plain file name.
     quiet: true

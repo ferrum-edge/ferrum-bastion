@@ -147,26 +147,26 @@ impl Context<'_> {
                 + if allow_local { "" } else { " --push <repository> (Kubernetes needs a registry image)" },
         ))
     }
-    /// Absolute path of the Edge file-mode resources document (for reading bytes on disk).
+    /// `products.edge.configFile` when the stack uses it: Edge enabled in file mode. A profile can
+    /// supply a default document (the `local` profile does) that a database or CP/DP stack never
+    /// mounts, so it must not be read, hashed into plans or required on disk for those stacks.
+    fn edge_config_file(&self) -> Option<&str> {
+        let edge = &self.eff.products.edge;
+        (self.eff.edge_enabled() && edge.mode() == crate::model::EdgeMode::File)
+            .then_some(edge.config_file.as_deref())
+            .flatten()
+    }
+    /// Absolute path of the Edge file-mode resources document (for reading bytes on disk); `None`
+    /// unless Edge is enabled in file mode.
     pub fn edge_config_path(&self) -> Option<PathBuf> {
-        self.eff
-            .products
-            .edge
-            .config_file
-            .as_deref()
-            .map(|p| self.loaded.resolve(p))
+        self.edge_config_file().map(|p| self.loaded.resolve(p))
     }
     /// Path of the Edge file-mode resources document for rendered files and portable plan digests:
     /// keeps the stack's declared relative path (including `../...`) when `portable_state_display`
     /// is set, and resolves against the stack directory otherwise.
     pub fn edge_config_display_path(&self) -> Option<PathBuf> {
         if self.portable_state_display {
-            self.eff
-                .products
-                .edge
-                .config_file
-                .as_deref()
-                .map(PathBuf::from)
+            self.edge_config_file().map(PathBuf::from)
         } else {
             self.edge_config_path()
         }
