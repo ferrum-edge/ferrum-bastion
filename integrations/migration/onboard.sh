@@ -8,7 +8,8 @@
 #   1 inspect      ferrum-migrate platforms + check --json (writes nothing, reads one local file)
 #   2 report       ferrum-migrate convert -> migration-report.json/.md; refused/partial counts summarized
 #   3 config       resources.yaml + ferrum.conf (from step 2), ferrum.env (listener-safe env),
-#                  evaluation TLS material when the profile serves HTTPS
+#                  evaluation TLS material when the profile serves HTTPS (HTTPS-only routes whose source
+#                  names no certificate get private evaluation paths in 03-config/ferrum.conf)
 #   4 validate     ferrum-edge validate --settings ferrum.conf --spec resources.yaml inside the pinned
 #                  Edge image digest (docker run --rm, read-only mounts, --network none)
 #   5 evaluate     ferrum-stack.yaml (profile migration-evaluation, compose target, own project, loopback);
@@ -466,8 +467,13 @@ step "3/8 Ferrum configuration (resources.yaml + ferrum.conf)"
 cfg="$wd/03-config"
 mkdir -p "$cfg"
 [ -f "$out/resources.yaml" ] && [ -f "$out/ferrum.conf" ] || die "$EXIT_MIGRATE" "convert did not write resources.yaml and ferrum.conf"
-pylib env-file "$out/ferrum.conf" "$cfg/ferrum.env" || die "$EXIT_MIGRATE" "ferrum.conf cannot be applied as environment (see above)"
-pylib listeners "$out/ferrum.conf" >"$cfg/listeners.txt"
+# The ferrum.conf the evaluation validates and runs: the converted one, plus private evaluation
+# certificate paths when the routes are HTTPS-only and the source names no certificate.
+conf="$cfg/ferrum.conf"
+eval_tls_paths="$(pylib eval-conf "$out/ferrum.conf" "$out/migration-report.json" "$conf")" \
+  || die "$EXIT_MIGRATE" "ferrum.conf cannot be used for the evaluation (see above)"
+pylib env-file "$conf" "$cfg/ferrum.env" || die "$EXIT_MIGRATE" "ferrum.conf cannot be applied as environment (see above)"
+pylib listeners "$conf" >"$cfg/listeners.txt"
 lval() { sed -n "s/^$1=//p" "$cfg/listeners.txt"; }
 http_enabled="$(lval http_enabled)"; http_port="$(lval http_port)"
 https_enabled="$(lval https_enabled)"; https_port="$(lval https_port)"
@@ -514,6 +520,7 @@ secret_args=()
   echo "## 3. Ferrum configuration"
   echo
   echo "- \`02-convert/resources.yaml\` sha256 \`$(pylib sha256 "$out/resources.yaml")\`; \`02-convert/ferrum.conf\` sha256 \`$(pylib sha256 "$out/ferrum.conf")\`."
+  [ "$eval_tls_paths" = "evaluation_tls_paths=added" ] && echo "- The routes are HTTPS-only and the source names no certificate: \`03-config/ferrum.conf\` (the copy the evaluation validates and runs) adds \`FERRUM_FRONTEND_TLS_CERT_PATH=/cfg/eval.crt\` and \`FERRUM_FRONTEND_TLS_KEY_PATH=/cfg/eval.key\` for the evaluation certificate. Cutover needs the real certificate paths."
   echo "- Listeners after applying ferrum.conf as environment: HTTP $([ "$http_enabled" = true ] && echo "on container port $http_port" || echo "DISABLED (FERRUM_PROXY_HTTP_PORT=0)"); HTTPS $([ "$https_enabled" = true ] && echo "on container port $https_port" || echo "off")."
   echo "- \`03-config/ferrum.env\` carries every ferrum.conf setting as container environment (v1.0.1 image-env precedence issue)."
   [ "$https_enabled" = true ] && echo "- Evaluation TLS: $tls_origin, mounted at the certificate paths ferrum.conf names. Cutover needs the real certificate."
@@ -528,7 +535,7 @@ uidgid="$(id -u):$(id -g)"
 set +e
 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$uidgid" \
   --env-file "$cfg/ferrum.env" "${secret_args[@]+"${secret_args[@]}"}" \
-  -v "$out/resources.yaml:/cfg/resources.yaml:ro" -v "$out/ferrum.conf:/cfg/ferrum.conf:ro" \
+  -v "$out/resources.yaml:/cfg/resources.yaml:ro" -v "$conf:/cfg/ferrum.conf:ro" \
   "${tls_args[@]+"${tls_args[@]}"}" "${mount_args[@]+"${mount_args[@]}"}" \
   "$edge_image" validate --settings /cfg/ferrum.conf --spec /cfg/resources.yaml >"$wd/04-validate/validate.log" 2>&1
 validate_rc=$?
@@ -547,14 +554,14 @@ step "5/8 isolated evaluation environment (loopback only)"
 ev="$wd/05-evaluation"
 mkdir -p "$ev/migration"
 cp "$out/resources.yaml" "$ev/migration/resources.yaml"
-cp "$out/ferrum.conf" "$ev/migration/ferrum.conf"
+cp "$conf" "$ev/migration/ferrum.conf"
 if [ "$https_enabled" = true ]; then mkdir -p "$ev/tls"; cp "$cfg/tls/eval.crt" "$cfg/tls/eval.key" "$cfg/tls/eval-ca.crt" "$ev/tls/"; fi
 stack_http=0; stack_https=0
 [ "$http_enabled" = true ] && stack_http="$http_host_port"
 [ "$https_enabled" = true ] && stack_https="$https_host_port"
-pylib stack "$ev/ferrum-stack.yaml" "$project" "$organization" "$out/ferrum.conf" "$from" \
+pylib stack "$ev/ferrum-stack.yaml" "$project" "$organization" "$conf" "$from" \
   "$stack_http" "$stack_https" "$([ "$https_enabled" = true ] && echo https || echo http)"
-pylib expressible "$out/ferrum.conf" >"$ev/expressible.txt"
+pylib expressible "$conf" >"$ev/expressible.txt"
 expressible="$(head -n1 "$ev/expressible.txt")"
 via="container"
 if [ "$deploy_via" != container ] && command -v ferrum-bastion >/dev/null 2>&1; then

@@ -231,6 +231,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Migration onboarding: HTTPS-only routes whose source names no certificate (for example Kong routes
+  with `protocols: [https]`, or `--tls-only`) stopped at step 5 with "ferrum.conf enables no proxy
+  listener", even with `--tls-cert`/`--tls-key`. ferrum-migrate turns plaintext off and leaves the
+  certificate paths commented out, so neither listener was on. The evaluation now runs
+  `03-config/ferrum.conf`, which adds private certificate paths for the evaluation certificate in that
+  case (`02-convert/ferrum.conf` is unchanged), and refuses a `ferrum.conf` that sets only one of the
+  two paths.
 - Migration onboarding step 6 with Anvil (`--acceptance auto` with Anvil installed, or `anvil`) probes
   every route again. The generated OpenAPI suite kept one route per path, so a second host on the same
   path was never requested, and it left out refused placeholders, so their required 503 was never
