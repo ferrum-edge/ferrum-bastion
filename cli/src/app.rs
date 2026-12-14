@@ -3796,7 +3796,9 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         // An ESO-backed Nexus deploy pins NEXUS_SECRET_KEY to the immutable Secret
                         // named after the verified key's fingerprint (`--set secretKeySecret=...`):
                         // that value is part of what was deployed, so expect it (issue #26). A
-                        // different live reference still differs; an unknown fingerprint adds nothing.
+                        // different live reference still differs. Without a fingerprint (deployment
+                        // record, else ConfigMap ferrum-bastion-target) the release is not checked.
+                        let mut unknown_pin: Option<String> = None;
                         if r.product == "nexus"
                             && exec::nexus_eso_ref(&p.eff).is_some()
                             && let Some(o) = want.as_object_mut()
@@ -3809,19 +3811,32 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                             )?
                             .and_then(|rec| rec.kubernetes)
                             .and_then(|k| k.external_nexus_key_fingerprint);
-                            let fingerprint = recorded.or_else(|| {
-                                ex.target_binding_eso_metadata(tc)
-                                    .ok()
-                                    .and_then(|m| m.fingerprint)
-                            });
-                            if let Some(pinned) = fingerprint
-                                .as_deref()
-                                .and_then(exec::nexus_pinned_key_secret_name)
-                            {
-                                o.insert("secretKeySecret".into(), json!(pinned));
+                            let fingerprint = match recorded {
+                                Some(fp) => Ok(Some(fp)),
+                                None => ex.target_binding_eso_metadata(tc).map(|m| m.fingerprint),
+                            };
+                            match fingerprint.map(|fp| {
+                                fp.as_deref().and_then(exec::nexus_pinned_key_secret_name)
+                            }) {
+                                Ok(Some(pinned)) => {
+                                    o.insert("secretKeySecret".into(), json!(pinned));
+                                }
+                                Ok(None) => {
+                                    unknown_pin = Some(
+                                        "the pinned ESO Nexus key Secret is unknown: neither the deployment record nor ConfigMap ferrum-bastion-target records the key fingerprint".into(),
+                                    );
+                                }
+                                Err(e) => {
+                                    unknown_pin = Some(format!(
+                                        "could not read the ESO Nexus key fingerprint: {}",
+                                        e.message
+                                    ));
+                                }
                             }
                         }
-                        if crate::util::sorted(&live) == crate::util::sorted(&want) {
+                        if let Some(why) = unknown_pin {
+                            item(&t.name, &format!("release {}", r.name), "not-checked", why);
+                        } else if crate::util::sorted(&live) == crate::util::sorted(&want) {
                             item(
                                 &t.name,
                                 &format!("release {}", r.name),
