@@ -70,6 +70,8 @@ pub struct TargetCtx {
     pub compose: Vec<String>,
     pub layout: Option<Layout>,
     pub timeout: Duration,
+    /// Timeout of this target's OpenTofu/Terraform commands ([`infra_timeout`]).
+    pub infra_timeout: Duration,
     /// Compose project name (`<stack>_<env>` unless `compose.projectName`), passed explicitly.
     pub project: Option<String>,
     /// Ownership labels as a selector (`bastion.ferrumedge.com/stack=...,...`): Helm release
@@ -392,7 +394,7 @@ impl TargetCtx {
             .env("TF_IN_AUTOMATION", "1")
             .env("TF_INPUT", "0")
             .env("TF_WORKSPACE", "default")
-            .timeout(self.timeout.max(Duration::from_secs(1800)));
+            .timeout(self.infra_timeout);
         for (k, v) in &self.provisioner_env {
             spec = spec.env(k, v.clone());
         }
@@ -921,6 +923,36 @@ pub fn render_digest_for_scope(
     Ok(format!("sha256:{}", hex::encode(h.finalize())))
 }
 
+/// Default of `--timeout`, in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
+/// Smallest per-command timeout: `--timeout` refuses less, and `rollout.healthTimeoutSeconds` has
+/// the same schema minimum.
+pub const MIN_TIMEOUT_SECS: u64 = 10;
+/// OpenTofu/Terraform commands get at least this long unless `--timeout` is given: provider
+/// operations (a database instance, a load balancer) routinely outlast the 600 s default.
+pub const INFRA_DEFAULT_TIMEOUT_SECS: u64 = 1800;
+
+/// Per-command timeout of a target: an explicit `--timeout` (`flag`) wins over the environment's
+/// `rollout.healthTimeoutSeconds` (`rollout`), then [`DEFAULT_TIMEOUT_SECS`]; never below
+/// [`MIN_TIMEOUT_SECS`].
+pub fn command_timeout(flag: Option<u64>, rollout: Option<u64>) -> Duration {
+    Duration::from_secs(
+        flag.or(rollout)
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .max(MIN_TIMEOUT_SECS),
+    )
+}
+
+/// Timeout of OpenTofu/Terraform commands: exactly the per-command timeout when `--timeout` was
+/// given, otherwise at least [`INFRA_DEFAULT_TIMEOUT_SECS`].
+pub fn infra_timeout(flag: Option<u64>, command: Duration) -> Duration {
+    if flag.is_some() {
+        command
+    } else {
+        command.max(Duration::from_secs(INFRA_DEFAULT_TIMEOUT_SECS))
+    }
+}
+
 /// Build a target context (Kubernetes layout computed when applicable).
 pub fn target_ctx(
     ctx: &Context,
@@ -928,6 +960,7 @@ pub fn target_ctx(
     root: &Path,
     compose: &[String],
     timeout: Duration,
+    infra_timeout: Duration,
 ) -> Result<TargetCtx> {
     let layout = if t.kind == TargetType::Kubernetes {
         Some(kubernetes::layout(ctx, t)?.0)
@@ -942,6 +975,7 @@ pub fn target_ctx(
         compose: compose.to_vec(),
         layout,
         timeout,
+        infra_timeout,
         project,
         owner_selector: render::owner_selector(ctx.eff),
         provisioner_env: azure_oidc_request_env(t, |k| std::env::var(k).ok()),
@@ -1025,6 +1059,7 @@ mod tests {
             compose: Vec::new(),
             layout: None,
             timeout: Duration::from_secs(60),
+            infra_timeout: Duration::from_secs(60),
             project: None,
             owner_selector: String::new(),
             provisioner_env: BTreeMap::from([(
@@ -1049,5 +1084,72 @@ mod tests {
                 .env
                 .contains_key("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         );
+    }
+
+    /// Issue #30: an explicit `--timeout` is the timeout, also for OpenTofu/Terraform and also
+    /// when the environment sets `rollout.healthTimeoutSeconds`; only an omitted flag gets the
+    /// defaults and the infrastructure minimum.
+    #[test]
+    fn explicit_timeouts_are_honoured_and_only_defaults_are_extended() {
+        let secs = |d: Duration| d.as_secs();
+        assert_eq!(secs(command_timeout(None, None)), DEFAULT_TIMEOUT_SECS);
+        assert_eq!(secs(command_timeout(None, Some(120))), 120);
+        assert_eq!(secs(command_timeout(Some(45), None)), 45);
+        assert_eq!(secs(command_timeout(Some(25), Some(10))), 25);
+        assert_eq!(secs(command_timeout(Some(900), Some(120))), 900);
+        // The floor only matters for callers that bypass the CLI's own range check.
+        assert_eq!(secs(command_timeout(Some(2), None)), MIN_TIMEOUT_SECS);
+
+        assert_eq!(
+            secs(infra_timeout(Some(45), command_timeout(Some(45), None))),
+            45
+        );
+        assert_eq!(
+            secs(infra_timeout(
+                Some(45),
+                command_timeout(Some(45), Some(3000))
+            )),
+            45
+        );
+        assert_eq!(
+            secs(infra_timeout(Some(3600), Duration::from_secs(3600))),
+            3600
+        );
+        assert_eq!(
+            secs(infra_timeout(None, command_timeout(None, None))),
+            INFRA_DEFAULT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            secs(infra_timeout(None, command_timeout(None, Some(3000)))),
+            3000
+        );
+
+        let mut tc = TargetCtx {
+            target: target("aws", Value::Null),
+            dir: PathBuf::from("/state/deployed/s/e/fleet"),
+            compose: Vec::new(),
+            layout: None,
+            timeout: Duration::from_secs(45),
+            infra_timeout: Duration::from_secs(45),
+            project: None,
+            owner_selector: String::new(),
+            provisioner_env: BTreeMap::new(),
+            had_prior_state: false,
+        };
+        for tool in ["tofu", "terraform"] {
+            if let Some(i) = tc.target.infrastructure.as_mut() {
+                i.tool = Some(tool.to_string());
+            }
+            let Some(spec) = tc.tofu(&["init"]) else {
+                panic!("no {tool} command for a managed target");
+            };
+            assert_eq!(spec.program, tool);
+            assert_eq!(spec.timeout, Duration::from_secs(45), "{tool}");
+        }
+        tc.infra_timeout = Duration::from_secs(INFRA_DEFAULT_TIMEOUT_SECS);
+        let Some(spec) = tc.tofu(&["apply"]) else {
+            panic!("no tofu command for a managed target");
+        };
+        assert_eq!(spec.timeout.as_secs(), INFRA_DEFAULT_TIMEOUT_SECS);
     }
 }
