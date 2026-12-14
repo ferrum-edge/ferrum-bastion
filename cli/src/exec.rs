@@ -2931,6 +2931,17 @@ impl<'a> Executor<'a> {
                     ("nexus.env", "NEXUS_BOOTSTRAP_TOKEN") => {
                         r.secret(eff, secretplan::NEXUS_BOOTSTRAP_TOKEN)?
                     }
+                    ("nexus.env", "NEXUS_SMTP_PASSWORD") => {
+                        r.secret(eff, secretplan::NEXUS_SMTP_PASSWORD)?
+                    }
+                    (
+                        "nexus.env",
+                        k @ ("NEXUS_SMTP_HOST" | "NEXUS_SMTP_PORT" | "NEXUS_SMTP_SECURE"
+                        | "NEXUS_SMTP_USER" | "NEXUS_EMAIL_FROM"),
+                    ) => match compose::nexus_smtp_setting(eff, k) {
+                        Some(v) => SecretValue::new(v),
+                        None => continue,
+                    },
                     ("edge.env", k @ ("FERRUM_ADMIN_READ_ONLY" | "FERRUM_ADMIN_JWT_AUDIENCE"))
                     | ("foundry.env", k @ "FERRUM_JWT_AUDIENCE")
                     | ("nexus.env", k @ "FERRUM_ADMIN_JWT_AUDIENCE") => {

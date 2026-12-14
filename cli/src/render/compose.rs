@@ -110,6 +110,31 @@ pub fn edge_admin_setting(eff: &Effective, file: &str, key: &str) -> Option<Stri
     }
 }
 
+/// Non-secret `nexus.env` value of a `products.nexus.smtp` setting (`NEXUS_SMTP_HOST`, `_PORT`,
+/// `_SECURE`, `_USER`, `NEXUS_EMAIL_FROM`), with the VM and Kubernetes defaults: port 587, secure
+/// `false`. `None` for any other key (`NEXUS_SMTP_PASSWORD` included) or without SMTP.
+pub fn nexus_smtp_setting(eff: &Effective, key: &str) -> Option<String> {
+    let sm = eff.products.nexus.smtp.as_ref()?;
+    match key {
+        "NEXUS_SMTP_HOST" => Some(sm.host.clone()),
+        "NEXUS_SMTP_PORT" => Some(sm.port.unwrap_or(587).to_string()),
+        "NEXUS_SMTP_SECURE" => Some(sm.secure.unwrap_or(false).to_string()),
+        "NEXUS_SMTP_USER" => sm.username.clone().filter(|u| !u.is_empty()),
+        "NEXUS_EMAIL_FROM" => Some(sm.from.clone()),
+        _ => None,
+    }
+}
+
+/// Value the rendered README shows for an env-file key: only the non-secret settings above
+/// (Edge admin restrictions, Nexus mail relay). Every secret key, `NEXUS_SMTP_PASSWORD` included,
+/// gets `None` and is listed by name only.
+fn env_file_readme_value(eff: &Effective, file: &str, key: &str) -> Option<String> {
+    edge_admin_setting(eff, file, key).or_else(|| match file {
+        "nexus.env" => nexus_smtp_setting(eff, key),
+        _ => None,
+    })
+}
+
 pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str>> {
     let used = crate::secretplan::used_secrets(eff);
     let mut m: BTreeMap<&'static str, Vec<&'static str>> = BTreeMap::new();
@@ -181,6 +206,20 @@ pub fn env_file_keys(eff: &Effective) -> BTreeMap<&'static str, Vec<&'static str
         }
         if edge_admin_setting(eff, "nexus.env", "FERRUM_ADMIN_JWT_AUDIENCE").is_some() {
             k.push("FERRUM_ADMIN_JWT_AUDIENCE");
+        }
+        // The mail relay goes to nexus.env, not bastion.env: the bundle cannot leave a variable
+        // unset from bastion.env, and a blank `environment` entry would override a relay an
+        // operator keeps in nexus.env. VM and Kubernetes defaults apply (nexus_smtp_setting).
+        if let Some(sm) = &eff.products.nexus.smtp {
+            k.extend(["NEXUS_SMTP_HOST", "NEXUS_SMTP_PORT", "NEXUS_SMTP_SECURE"]);
+            // An empty username is no username: Nexus treats a blank NEXUS_SMTP_USER as unset.
+            if sm.username.as_deref().is_some_and(|u| !u.is_empty()) {
+                k.push("NEXUS_SMTP_USER");
+                if used.contains(crate::secretplan::NEXUS_SMTP_PASSWORD) {
+                    k.push("NEXUS_SMTP_PASSWORD");
+                }
+            }
+            k.push("NEXUS_EMAIL_FROM");
         }
         m.insert("nexus.env", k);
     }
@@ -357,7 +396,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
                 // Non-secret settings carry their value, quoted as the CLI writes it, so a
                 // hand-applied bundle keeps them.
                 .map(|k| {
-                    match edge_admin_setting(eff, f, k)
+                    match env_file_readme_value(eff, f, k)
                         .and_then(|v| crate::secrets::env_file_line(k, &v).ok())
                     {
                         Some(line) => format!("`{}`", line.trim_end()),

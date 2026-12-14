@@ -191,6 +191,16 @@
         "namespaces": {
           "type": "string"
         },
+        "cookieRefresh": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(s|m|h)$",
+          "description": "oauth2-proxy --cookie-refresh: refresh the session with the identity provider once it is this old (<positive integer><s|m|h>); shorter than cookieExpire"
+        },
+        "cookieExpire": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(s|m|h)$",
+          "description": "oauth2-proxy --cookie-expire: cookie lifetime after the last refresh (<positive integer><s|m|h>)"
+        },
         "resources": {
           "type": "object",
           "additionalProperties": false,

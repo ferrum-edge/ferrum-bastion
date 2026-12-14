@@ -333,6 +333,12 @@ All notable changes to this project are documented here. The format follows
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
   Anvil versions get no `requires.alloy`, and the pairing is listed under "verify by hand" with the
   fixture's producer (upstream proposal 18). Existing catalog entries are unchanged (#35).
+- The rendered Kubernetes `deploy.sh` now rolls the Edge pods when `FERRUM_EDGE_CONFIG_FILE`
+  changed after `render`. It updated the resources ConfigMap but passed Helm the render-time
+  `bastion.ferrumedge.com/config-sha256` annotation, so Edge kept serving the old routes (exit 0)
+  until a pod restarted. The script now copies the document once, before any change, builds the
+  ConfigMap from that copy and passes its digest to Helm (`--set-string`).
+
 - VM targets: `ansible/playbooks/site.yml` (what `deploy` runs) converged every Edge host of a target
   in parallel, so a suite upgrade, a setting change or a secret rotation restarted all of a target's
   gateways in the same handler flush and took them offline together. The Edge control-plane and
@@ -355,6 +361,13 @@ All notable changes to this project are documented here. The format follows
   ServiceMonitor is disabled with BST-4106. Stacks without a monitor keep the loopback admin
   listener. New golden fixtures `kubernetes-gateway-monitoring` and `distributed-monitoring` are
   rendered through Helm by `tests/e2e/kubernetes/static.sh`.
+- `drift` no longer reports a clean ESO-backed Nexus release as changed. The deploy pins
+  `NEXUS_SECRET_KEY` with `--set secretKeySecret=ferrum-nexus-key-<fp12>`, which drift compared
+  against the rendered values without it, so `drift --fail-on-drift` exited 1 after every such
+  apply. Drift now expects the pinned Secret named from the recorded key fingerprint (the
+  deployment record of an ESO deploy, else `ConfigMap/ferrum-bastion-target`); a different
+  reference still drifts, and with no fingerprint the release is reported `not-checked`.
+
 - `validate` compares remote states where OpenTofu's default workspace keeps them: an s3
   `workspace_key_prefix` no longer makes two states look distinct (BST-3025).
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
@@ -372,6 +385,14 @@ All notable changes to this project are documented here. The format follows
   name there (#13).
 - Cloud qualification bounds its checkout, toolchain and credential steps; the job timeout is
   `ttl_minutes + 145`, so setup cannot consume the teardown's 45 minutes.
+- Compose applies `products.nexus.smtp`. The stack accepted the block and the Nexus service started
+  without any mail settings. `nexus.env` now carries `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (default
+  587), `NEXUS_SMTP_SECURE` (default `false`) and `NEXUS_EMAIL_FROM`, plus `NEXUS_SMTP_USER` and
+  `NEXUS_SMTP_PASSWORD` when `smtp.username` is set, as on VM and Kubernetes targets. The password is
+  resolved only for a relay with a username, and the bundle's `compose.yaml` sets no mail keys, so a
+  relay kept in a hand-written `nexus.env` still applies. The rendered `README.md` lists the five
+  non-secret mail settings with their values, so `plan`, `diff` and the render digest show a change
+  of relay; the password is listed by name only.
 - The CLI build no longer embeds `.terraform.lock.hcl` files that a local `tofu init` (for example
   `make lint`) left in `terraform/`; they are also git-ignored.
 - `make lint` (yamllint) passes again: over-long catalog and profile lines are folded (the parsed data
@@ -687,6 +708,18 @@ All notable changes to this project are documented here. The format follows
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.
+- Foundry's oauth2-proxy (Compose production overlay and the `ferrum-foundry` chart) now refreshes
+  sessions with the identity provider after a minute (`--cookie-refresh=1m`) and lets cookies lapse
+  8 hours after the last refresh (`--cookie-expire=8h`); before, a session was never re-checked and
+  stayed valid for 168 hours, so a user disabled at the provider or removed from an allowed group
+  kept their Foundry role. The chart exposes `oauth2Proxy.cookieRefresh` / `cookieExpire` (refresh
+  must be shorter); the overlay's nginx passes the re-issued cookie, split or not, to the browser
+  and keeps the 32 kB header buffers for oauth2-proxy responses and browser requests. Without a
+  refresh token from the provider (some need `offline_access`), a session ends when the earlier of
+  its access token and ID token expires, at most 8 hours after sign-in; group changes need a
+  provider that returns a new ID token on refresh (chart and Compose READMEs). Compose: recreate
+  the `proxy` container after updating the bundle (nginx reads `config/nginx/` only at start); with
+  the old nginx configuration the refreshed cookie never reaches the browser.
 - Compose deploy and destroy refuse a project holding containers, networks or volumes without this
   stack environment's ownership labels (BST-5307).
 - Each target's last successful deployment is recorded in

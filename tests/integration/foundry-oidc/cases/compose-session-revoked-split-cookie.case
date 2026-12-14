@@ -1,0 +1,12 @@
+# As compose-session-revoked, with an ID token large enough that oauth2-proxy splits the session
+# into several cookies (_oauth2_proxy_0, _oauth2_proxy_1, ...): nginx passes every part on, and
+# accepts the browser's Cookie header carrying them back although it exceeds nginx's default 8 kB
+# header buffer. The padding is random because oauth2-proxy compresses the session.
+TOPOLOGY=compose
+IDP_CLAIMS="{\"qa_padding\": \"$(openssl rand -hex 3200)\"}"
+# X-Forwarded-User is oauth2-proxy's X-Auth-Request-User: the ID token subject.
+EXPECT_USER=it-user-1
+EXPECT_ROLE=operator
+EXPECT_NAMESPACES=ferrum
+REFRESH_WAIT=65
+SPLIT_COOKIE=1

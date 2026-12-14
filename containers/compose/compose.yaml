@@ -277,7 +277,10 @@ services:
       # (FERRUM_EDGE_BACKEND_ALLOW_IPS=public). The production overlay defaults to false.
       NEXUS_ALLOW_PRIVATE_UPSTREAMS: ${FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS:-true}
     # NEXUS_SECRET_KEY, FERRUM_ADMIN_JWT_SECRET (= Edge's), NEXUS_BOOTSTRAP_TOKEN, NEXUS_DB_URL (postgres),
-    # and FERRUM_ADMIN_JWT_AUDIENCE (= Edge's) when Edge requires an admin audience.
+    # FERRUM_ADMIN_JWT_AUDIENCE (= Edge's) when Edge requires an admin audience, and the optional
+    # mail relay (products.nexus.smtp): NEXUS_SMTP_HOST, NEXUS_SMTP_PORT, NEXUS_SMTP_SECURE,
+    # NEXUS_SMTP_USER, NEXUS_SMTP_PASSWORD, NEXUS_EMAIL_FROM. Not set here, so a value in nexus.env
+    # is never overridden by a blank one.
     env_file:
       - path: ${BASTION_SECRETS_DIR}/nexus.env
         required: true

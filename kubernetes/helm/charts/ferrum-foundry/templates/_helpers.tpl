@@ -154,6 +154,11 @@ app.kubernetes.io/instance: {{ $root.Release.Name }}
 {{- if and (ne $v.oauth2Proxy.role "admin") (not $v.oauth2Proxy.roleClaim) (not $v.oauth2Proxy.namespaces) (not $v.oauth2Proxy.namespacesClaim) -}}
 {{- fail "oauth2Proxy.namespaces or oauth2Proxy.namespacesClaim is required for a non-admin role (Foundry requires X-Ferrum-Namespaces for viewer/operator)" -}}
 {{- end -}}
+{{- $refresh := include "ferrum-foundry.cookieRefresh" . -}}
+{{- $expire := include "ferrum-foundry.cookieExpire" . -}}
+{{- if ge (include "ferrum-foundry.durationSeconds" $refresh | int) (include "ferrum-foundry.durationSeconds" $expire | int) -}}
+{{- fail (printf "oauth2Proxy.cookieRefresh (%s) must be shorter than oauth2Proxy.cookieExpire (%s)" $refresh $expire) -}}
+{{- end -}}
 {{- end -}}
 {{- if le (int $v.terminationGracePeriodSeconds) (div (int $v.shutdownTimeoutMs) 1000) -}}
 {{- fail (printf "terminationGracePeriodSeconds (%d) must exceed FERRUM_SHUTDOWN_TIMEOUT (%dms) so Foundry finishes its drain before SIGKILL" (int $v.terminationGracePeriodSeconds) (int $v.shutdownTimeoutMs)) -}}
@@ -176,6 +181,20 @@ app.kubernetes.io/instance: {{ $root.Release.Name }}
 {{- end -}}
 
 {{/* Name/port of the Service that should receive user traffic (Ingress / HTTPRoute). */}}
+{{/* oauth2-proxy session settings. The defaults repeat values.yaml for releases upgraded with
+`--reuse-values`, which keeps the previous chart's defaults (without these keys). */}}
+{{- define "ferrum-foundry.cookieRefresh" -}}{{ .Values.oauth2Proxy.cookieRefresh | default "1m" }}{{- end -}}
+{{- define "ferrum-foundry.cookieExpire" -}}{{ .Values.oauth2Proxy.cookieExpire | default "8h" }}{{- end -}}
+
+{{/* Seconds in a duration of the form <positive integer><s|m|h> (values.schema.json enforces it). */}}
+{{- define "ferrum-foundry.durationSeconds" -}}
+{{- $m := regexFind "^[1-9][0-9]*" . | int -}}
+{{- $unit := trimPrefix (regexFind "^[0-9]+" .) . -}}
+{{- if eq $unit "h" -}}{{ mul $m 3600 }}{{- else if eq $unit "m" -}}{{ mul $m 60 }}{{- else if eq $unit "s" -}}{{ $m }}{{- else -}}
+{{- fail (printf "%q is not a duration of the form <positive integer><s|m|h>" .) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ferrum-foundry.entryService" -}}
 {{- if include "ferrum-foundry.proxyDeployment" . -}}
 {{- include "ferrum-foundry.proxyName" . -}}

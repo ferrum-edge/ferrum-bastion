@@ -2873,6 +2873,145 @@ fn kubernetes_destroy_stops_when_an_uninstall_fails() {
     assert!(c.lease.is_none());
 }
 
+/// Drift after an ESO-backed Nexus deploy (issue #26): the deploy pins `NEXUS_SECRET_KEY` with
+/// `--set secretKeySecret=ferrum-nexus-key-<fp12>`, so Helm's live values carry that reference.
+/// Drift expects it: the unchanged release is in sync, and a different reference still drifts.
+#[test]
+fn kubernetes_drift_expects_the_pinned_eso_nexus_key_secret() {
+    use base64::Engine as _;
+
+    let f = k8s_fixture();
+    let eso_override = "    - name: staging
+      overrides:
+        products:
+          foundry:
+            enabled: false
+          edge:
+            admin:
+              tls:
+                mode: existing
+                kubernetesSecret: existing-admin-tls
+        databases:
+          nexus:
+            engine: sqlite
+        secrets:
+          edgeAdminJwt:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-jwt}
+          edgeBasicAuthHmac:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-hmac}
+          edgeMetricsBearer:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/edge-metrics}
+          nexusSecretKey:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-key}
+          nexusBootstrapToken:
+            externalSecret: {storeName: vault, storeKind: ClusterSecretStore, remoteKey: staging/nexus-bootstrap}
+";
+    edit_stack(&f, "    - name: staging\n", eso_override);
+    f.lock();
+
+    let key = "issue26-cli-eso-pinned-key-32-chars!";
+    let fp = format!(
+        "sha256:{}",
+        ferrum_bastion::util::sha256_hex(key.as_bytes())
+    );
+    let pinned = ferrum_bastion::exec::nexus_pinned_key_secret_name(&fp).unwrap();
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let cluster = Shared::default();
+    {
+        let mut c = cluster.lock().unwrap();
+        c.eso_auto_sync.insert(
+            "ferrum-nexus-credentials".into(),
+            json!({
+                "secret-key": b64(key),
+                "admin-jwt-secret": b64("jwt-secret-32-chars-minimum-value"),
+                "bootstrap-token": b64("bootstrap-token-value-1234567890"),
+            }),
+        );
+        c.eso_auto_sync.insert(
+            "ferrum-edge-credentials".into(),
+            json!({"admin-jwt-secret": b64("jwt-secret-32-chars-minimum-value")}),
+        );
+    }
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let rendered = common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.contains("staging") && p.ends_with("values/ferrum-nexus.yaml"))
+        .map(|p| std::fs::read_to_string(f.dir.join(p)).unwrap())
+        .unwrap();
+    let rendered = ferrum_bastion::util::parse_yaml(&rendered, "ferrum-nexus.yaml").unwrap();
+    assert!(rendered.get("secretKeySecret").is_none(), "{rendered:#}");
+    let nexus_release = |secret: &str| {
+        let mut live = rendered.clone();
+        live["secretKeySecret"] = json!(secret);
+        let fake = k8s_fake_on(&cluster);
+        fake.ok(
+            &["helm", "get", "values", "ferrum-nexus"],
+            &live.to_string(),
+        );
+        let (_, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+        doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["resource"] == "release ferrum-nexus")
+            .cloned()
+            .unwrap_or_else(|| panic!("{doc:#}"))
+    };
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "in-sync", "{item:#}");
+    let item = nexus_release("ferrum-nexus-key-000000000000");
+    assert_eq!(item["status"], "drifted", "{item:#}");
+    assert_eq!(
+        item["detail"], "live Helm values differ from the deployed render",
+        "{item:#}"
+    );
+
+    // A record whose fingerprint is not from an ESO deploy (no ESO mapping recorded: a `file:` key
+    // deploys without a pin) is not used; ConfigMap ferrum-bastion-target's nexusEsoFingerprint
+    // still names the pin.
+    let st = ferrum_bastion::state::StateDir::new(f.state());
+    let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    let k = rec.kubernetes.as_mut().unwrap();
+    assert!(k.external_nexus_key_fingerprint.is_some(), "{k:#?}");
+    k.external_nexus_eso_ref = None;
+    rec.save(&st).unwrap();
+    let set_binding_fingerprint = |value: &str| {
+        let mut c = cluster.lock().unwrap();
+        assert!(!c.target_binding_data.is_empty());
+        for data in c.target_binding_data.values_mut() {
+            data["nexusEsoFingerprint"] = json!(value);
+        }
+    };
+    set_binding_fingerprint(&fp);
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "in-sync", "{item:#}");
+    let item = nexus_release("ferrum-nexus-key-000000000000");
+    assert_eq!(item["status"], "drifted", "{item:#}");
+
+    // Neither an ESO record nor a target binding names it: the pin cannot be known, so the release
+    // is not checked (and --fail-on-drift fails) instead of compared against a pin never deployed.
+    set_binding_fingerprint("");
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "not-checked", "{item:#}");
+
+    // No fingerprint anywhere (a legacy record and target binding): not checked either.
+    let mut rec = ferrum_bastion::state::DeploymentRecord::load(&st, "shop", "staging", "eu-west")
+        .unwrap()
+        .unwrap();
+    rec.kubernetes
+        .as_mut()
+        .unwrap()
+        .external_nexus_key_fingerprint = None;
+    rec.save(&st).unwrap();
+    cluster.lock().unwrap().target_binding_data.clear();
+    let item = nexus_release(&pinned);
+    assert_eq!(item["status"], "not-checked", "{item:#}");
+}
+
 #[test]
 fn kubernetes_drift_names_hand_edited_workloads() {
     let f = k8s_fixture();
@@ -6338,6 +6477,101 @@ fn kubernetes_rendered_deploy_script_never_takes_over_releases_or_the_config_map
     assert!(err.contains("(BST-5304)"), "{err}");
     assert!(!log.contains("--force-conflicts -f /"), "{log}");
     assert!(!log.contains("upgrade --install"), "{log}");
+}
+
+/// A resources document changed after render (issue #15): the standalone `deploy.sh` hashes the
+/// one copy it puts into the ConfigMap and hands that digest to Helm as the Edge pods'
+/// `config-sha256` annotation, so the pods roll to the new routes; an unchanged document keeps the
+/// rendered digest. A document that cannot be read stops the script before any change.
+#[test]
+fn kubernetes_rendered_deploy_script_rolls_edge_for_a_changed_resources_document() {
+    use sha2::{Digest, Sha256};
+    let f = k8s_file_mode_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let values = common::files_under(&f.dir)
+        .into_iter()
+        .find(|p| p.contains("staging") && p.ends_with("values/ferrum-edge.yaml"))
+        .map(|p| std::fs::read_to_string(f.dir.join(p)).unwrap())
+        .unwrap();
+    let digest = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let original = std::fs::read(f.dir.join("gateway/resources.yaml")).unwrap();
+    assert!(
+        values.contains(&format!(
+            "bastion.ferrumedge.com/config-sha256: {}",
+            digest(original.as_slice())
+        )),
+        "{values}"
+    );
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"# changed after render\n");
+
+    let work = tempfile::tempdir().unwrap();
+    let supplied = work.path().join("routes.yaml");
+    let supplied = supplied.to_str().unwrap();
+    let cm = "ferrum-edge-resources";
+    let owned_cm = format!("{cm}|shop/staging/managed");
+    let objects = [
+        (
+            "configmap",
+            "ferrum-bastion-target",
+            "ferrum-bastion-target|shop/staging/managed|eu-west".to_string(),
+        ),
+        (
+            "helm-release",
+            "ferrum-edge",
+            "bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop".to_string(),
+        ),
+        ("configmap", cm, owned_cm.clone()),
+    ];
+    let creates = [("edge-resources.yaml", "configmap", cm, owned_cm)];
+    for bytes in [original, changed] {
+        std::fs::write(supplied, &bytes).unwrap();
+        let (ok, err, log) = run_rendered_deploy(
+            &script,
+            &objects,
+            &creates,
+            &[("FERRUM_EDGE_CONFIG_FILE", supplied)],
+        );
+        assert!(ok, "{err}\n{log}");
+        let upgrade = log
+            .lines()
+            .find(|l| l.contains("upgrade --install ferrum-edge"))
+            .unwrap_or_else(|| panic!("no Edge upgrade: {log}"));
+        assert!(
+            upgrade.contains(&format!(
+                " --set-string podAnnotations.bastion\\.ferrumedge\\.com/config-sha256={} ",
+                digest(bytes.as_slice())
+            )),
+            "{log}"
+        );
+        // The ConfigMap is built from the copy that was hashed, not read again from the path.
+        let create = log
+            .lines()
+            .find(|l| l.contains("create configmap ferrum-edge-resources"))
+            .unwrap_or_else(|| panic!("no ConfigMap: {log}"));
+        assert!(
+            create.contains("/config.yaml --dry-run=client") && !create.contains(supplied),
+            "{create}"
+        );
+    }
+
+    let missing = work.path().join("missing.yaml");
+    let (ok, err, log) = run_rendered_deploy(
+        &script,
+        &objects,
+        &creates,
+        &[("FERRUM_EDGE_CONFIG_FILE", missing.to_str().unwrap())],
+    );
+    assert!(!ok, "{log}");
+    assert!(
+        !log.lines().any(|l| l.contains("upgrade --install")
+            || l.contains("create -f")
+            || l.contains("apply ")
+            || l.contains("create configmap")),
+        "{err}\n{log}"
+    );
 }
 
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose
@@ -17813,6 +18047,157 @@ fn compose_and_vm_apply_the_edge_admin_restrictions() {
     assert_eq!(env["FERRUM_ADMIN_READ_ONLY"], "true", "{env:#}");
     assert_eq!(env["FERRUM_ADMIN_JWT_AUDIENCE"], "ferrum-admin", "{env:#}");
     assert_eq!(env["FERRUM_ADMIN_ALLOWED_CIDRS"], "192.0.2.0/24", "{env:#}");
+}
+
+/// Issue #51: Compose applies `products.nexus.smtp`. The relay, port, mode, user, password and
+/// sender go to `nexus.env` (the bundle sets none of them in `environment`, so a relay an operator
+/// keeps in `nexus.env` is not overridden by a blank); the password is resolved only for a relay
+/// with a username, and a stack without SMTP writes none of them. The rendered README shows the
+/// non-secret values (so `plan`, `diff` and the render digest see a relay change) and lists the
+/// password by name only.
+#[test]
+fn compose_renders_the_nexus_mail_relay() {
+    let deploy = |smtp: &str, pw_secret: &str| {
+        let f = Fixture::new("local-compose");
+        let key_file = f.dir.join("nexus-key.txt");
+        std::fs::write(&key_file, "compose-nexus-master-key-32-characters!!\n").unwrap();
+        let pw_file = f.dir.join("smtp-password.txt");
+        std::fs::write(&pw_file, "smtp-relay-password-value\n").unwrap();
+        let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let pw_secret = pw_secret.replace("PW_FILE", &pw_file.display().to_string());
+        edit_stack(
+            &f,
+            "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+            &format!(
+                "    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      publicUrl: https://portal.example.com\n      image: {{reference: registry.example.com/ferrum/ferrum-nexus@{digest}}}\n{smtp}  secrets:\n    nexusSecretKey:\n      file: {}\n{pw_secret}",
+                key_file.display()
+            ),
+        );
+        f.lock();
+        let fake = FakeRunner::new();
+        fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+        fake.ok(
+            &["ps", "--all", "--format", "json"],
+            r#"{"Service":"edge","State":"running","Health":"healthy"}
+{"Service":"postgres","State":"running","Health":"healthy"}
+{"Service":"foundry","State":"running","Health":"healthy"}
+{"Service":"nexus","State":"running","Health":"healthy"}
+"#,
+        );
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        assert_eq!(code, 0, "{doc:#}");
+        let bastion_env =
+            std::fs::read_to_string(f.state().join("deployed/demo/dev/local/bastion.env")).unwrap();
+        let nexus_env =
+            std::fs::read_to_string(f.state().join("secrets/demo/dev/nexus.env")).unwrap();
+        let compose =
+            std::fs::read_to_string(f.state().join("deployed/demo/dev/local/compose.yaml"))
+                .unwrap();
+        let readme =
+            std::fs::read_to_string(f.state().join("deployed/demo/dev/local/README.md")).unwrap();
+        (bastion_env, nexus_env, compose, readme)
+    };
+    let pw_file_secret = "    nexusSmtpPassword:\n      file: PW_FILE\n";
+    // A declared password whose source is unset: resolving it would fail the deploy (BST-6103).
+    let pw_unset_secret =
+        "    nexusSmtpPassword:\n      env: BASTION_TEST_UNSET_NEXUS_SMTP_PASSWORD_51\n";
+    let smtp_keys = [
+        "NEXUS_SMTP_HOST",
+        "NEXUS_SMTP_PORT",
+        "NEXUS_SMTP_SECURE",
+        "NEXUS_SMTP_USER",
+        "NEXUS_SMTP_PASSWORD",
+        "NEXUS_EMAIL_FROM",
+    ];
+
+    let (bastion_env, nexus_env, compose, readme) = deploy(
+        "      smtp:\n        host: mail.example.com\n        port: 2525\n        username: mailer\n        from: portal@example.com\n",
+        pw_file_secret,
+    );
+    for line in [
+        "NEXUS_SMTP_HOST=mail.example.com\n",
+        "NEXUS_SMTP_PORT=2525\n",
+        "NEXUS_SMTP_SECURE=false\n",
+        "NEXUS_SMTP_USER=mailer\n",
+        "NEXUS_SMTP_PASSWORD=smtp-relay-password-value\n",
+        "NEXUS_EMAIL_FROM=portal@example.com\n",
+    ] {
+        assert!(
+            nexus_env.lines().any(|l| format!("{l}\n") == line),
+            "{line:?} not in nexus.env"
+        );
+    }
+    assert!(
+        !bastion_env.contains("SMTP") && !bastion_env.contains("EMAIL_FROM"),
+        "{bastion_env}"
+    );
+    assert!(!bastion_env.contains("smtp-relay-password-value"));
+    assert!(!compose.contains("smtp-relay-password-value"));
+    // The README carries the non-secret relay settings with their values, and the password by
+    // name only: neither its value nor a `NEXUS_SMTP_PASSWORD=` entry.
+    for entry in [
+        "`NEXUS_SMTP_HOST=mail.example.com`",
+        "`NEXUS_SMTP_PORT=2525`",
+        "`NEXUS_SMTP_SECURE=false`",
+        "`NEXUS_SMTP_USER=mailer`",
+        "`NEXUS_EMAIL_FROM=portal@example.com`",
+        "`NEXUS_SMTP_PASSWORD`",
+    ] {
+        assert!(
+            readme.contains(entry),
+            "{entry} not in README.md:\n{readme}"
+        );
+    }
+    assert!(!readme.contains("smtp-relay-password-value"), "{readme}");
+    assert!(!readme.contains("NEXUS_SMTP_PASSWORD="), "{readme}");
+    // The bundle's Nexus service never sets the relay in `environment` (that would override
+    // nexus.env), so nexus.env is the only source.
+    for key in smtp_keys {
+        assert!(
+            !compose.contains(&format!("{key}:")),
+            "the bundle's compose.yaml sets {key} in environment"
+        );
+    }
+
+    // A relay without a username: defaults applied, no user, and the declared password is not
+    // resolved (its unset source does not fail the deploy) nor written.
+    let (_, nexus_env, _, _) = deploy(
+        "      smtp:\n        host: mail.example.com\n        from: portal@example.com\n",
+        pw_unset_secret,
+    );
+    for line in [
+        "NEXUS_SMTP_HOST=mail.example.com",
+        "NEXUS_SMTP_PORT=587",
+        "NEXUS_SMTP_SECURE=false",
+        "NEXUS_EMAIL_FROM=portal@example.com",
+    ] {
+        assert!(
+            nexus_env.lines().any(|l| l == line),
+            "{line:?} not in nexus.env"
+        );
+    }
+    assert!(!nexus_env.contains("NEXUS_SMTP_USER"));
+    assert!(!nexus_env.contains("NEXUS_SMTP_PASSWORD"));
+
+    // An empty username is no username.
+    let (_, nexus_env, _, _) = deploy(
+        "      smtp:\n        host: mail.example.com\n        username: \"\"\n        from: portal@example.com\n",
+        pw_unset_secret,
+    );
+    assert!(nexus_env.contains("NEXUS_SMTP_HOST=mail.example.com"));
+    assert!(!nexus_env.contains("NEXUS_SMTP_USER"));
+    assert!(!nexus_env.contains("NEXUS_SMTP_PASSWORD"));
+
+    // Without SMTP nothing is written, and a leftover password declaration is ignored.
+    let (bastion_env, nexus_env, _, readme) = deploy("", pw_unset_secret);
+    assert!(
+        !bastion_env.contains("SMTP") && !bastion_env.contains("EMAIL_FROM"),
+        "{bastion_env}"
+    );
+    for key in smtp_keys {
+        assert!(!nexus_env.contains(key), "{key} in nexus.env without SMTP");
+        assert!(!readme.contains(key), "{key} in README.md without SMTP");
+    }
 }
 
 /// Round-27 Sol F2: Compose and VM deploys MUST NOT silently replace an installed `NEXUS_SECRET_KEY`

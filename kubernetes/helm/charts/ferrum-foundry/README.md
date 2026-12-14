@@ -63,11 +63,30 @@ client-supplied copies are replaced. Secret `oauth2Proxy.existingSecret` (Bastio
 | `oauth2Proxy.roleClaim` / `role` | `""` / `viewer` | role from a claim, or one fixed role for every user |
 | `oauth2Proxy.namespacesClaim` / `namespaces` | `""` | required for non-admin roles |
 | `oauth2Proxy.allowedGroups` | `[]` | restrict to IdP groups |
+| `oauth2Proxy.cookieRefresh` | `1m` | refresh the session with the IdP once it is this old; a refused refresh (user disabled, removed from `allowedGroups`) ends it |
+| `oauth2Proxy.cookieExpire` | `8h` | cookie lifetime after the last refresh; must be longer than `cookieRefresh` |
+
+Revocation: a user disabled at the identity provider, or removed from an allowed group, loses
+Foundry access at the session's next refresh, about `cookieRefresh` later. The refresh needs a
+refresh token: some providers issue one only for an `offline_access` scope (add it to
+`oauth2Proxy.scope`) or a client setting. Without one, oauth2-proxy re-verifies the stored ID token
+at each refresh and the session ends when that token expires (typically 5 to 60 minutes), so
+revocation takes up to the ID token lifetime. Limits of
+cookie sessions (oauth2-proxy v7.15.6): a group change reaches Foundry at a refresh only when the
+provider returns a new ID token with it (Keycloak, Microsoft Entra ID, Okta, Auth0 and Google do
+for the `openid` scope); otherwise the session keeps the groups it started with until the provider
+refuses the refresh, so remove access by disabling the user. A refresh extends the session, so its
+longest life is the provider's refresh-token or SSO-session maximum. With strict single-use
+refresh-token rotation and no reuse grace period, two requests that refresh at the same moment can
+end the session (the user signs in again); allow a short reuse interval at the provider. A session
+that grows past 4 kB at a refresh, and so changes from one cookie to several, can also end that
+way.
 
 The oauth2-proxy configuration is validated with `oauth2-proxy --config-test` for both topologies.
 `tests/integration/foundry-oidc/run.sh` signs in through the rendered sidecar configuration with the
-pinned image and a test OIDC provider and checks the headers Foundry receives; a full login against
-a real IdP is **not** covered by the Bastion e2e (no IdP in kind).
+pinned image and a test OIDC provider, checks the headers Foundry receives, and checks that a session
+is refreshed and ends once the provider disables the user; a full login against a real IdP is
+**not** covered by the Bastion e2e (no IdP in kind).
 
 ## Bastion extensions (not in render contract 3.2; safe defaults)
 

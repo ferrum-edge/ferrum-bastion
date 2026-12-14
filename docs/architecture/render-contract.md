@@ -71,12 +71,13 @@ bundle README for manual use):
 | `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode); `FERRUM_ADMIN_READ_ONLY` when `products.edge.admin.readOnly` is set and `FERRUM_ADMIN_JWT_AUDIENCE` when `admin.jwtAudience` is set |
 | `postgres.env` | `POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `NEXUS_DB_NAME`, `NEXUS_DB_PASSWORD` |
 | `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth), `FERRUM_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
-| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres), `FERRUM_ADMIN_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
+| `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres), `FERRUM_ADMIN_JWT_AUDIENCE` (= `admin.jwtAudience`, when set); with `products.nexus.smtp`: `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (default `587`), `NEXUS_SMTP_SECURE` (default `false`), `NEXUS_EMAIL_FROM`, and with `smtp.username` `NEXUS_SMTP_USER` and `NEXUS_SMTP_PASSWORD` |
 
-The admin settings are not secret; they live in the env files because the bundle sets none of them
-in `environment`, where a blank or default entry would override a value kept in the file. The
-generated `README.md` lists them with their values (`FERRUM_ADMIN_READ_ONLY=true`), so a bundle
-applied without Bastion keeps them.
+The admin settings and the mail relay settings (except `NEXUS_SMTP_PASSWORD`) are not secret; they
+live in the env files because the bundle sets none of them in `environment`, where a blank or
+default entry would override a value kept in the file. The generated `README.md` lists them with
+their values (`FERRUM_ADMIN_READ_ONLY=true`, `NEXUS_SMTP_HOST=mail.example.com`), so a bundle
+applied without Bastion keeps them; `NEXUS_SMTP_PASSWORD`, like every secret, is listed by name only.
 `products.edge.admin.allowedCidrs` is refused on compose targets (BST-3110): the bundle fixes the
 admin allowlist to loopback and the private network.
 
