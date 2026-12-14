@@ -358,7 +358,9 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         && let Some((_, db)) = eff.edge_database()
     {
         env.insert("FERRUM_DB_TYPE".into(), json!(db.engine.as_str()));
-        if let Some(entry) = db.url.as_ref().and_then(secret_ref_entry) {
+        if target_needs_edge_db(eff, t)
+            && let Some(entry) = db.url.as_ref().and_then(secret_ref_entry)
+        {
             refs.insert("FERRUM_DB_URL".into(), entry);
         }
     }
@@ -586,7 +588,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         r.push_str("## Files\n\n| File | Origin |\n|---|---|\n| `inventory.yml` | generated from `vm.hosts` (absent when `vm.inventoryFile` is used) |\n| `group_vars/all/bastion.yml` | generated: render contract section 4 variables |\n| `playbooks/`, `roles/`, `ansible.cfg` | bundle `ansible/`, copied verbatim |\n\n");
     }
     r.push_str("## Secrets\n\nSecret values are never written here. The playbook reads them from the controller\nenvironment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0640, root:ferrum):\n\n");
-    for name in secret_env_names(eff) {
+    for name in secret_env_names(eff, t) {
         r.push_str(&format!("- `{name}`\n"));
     }
     r.push_str(&format!(
@@ -613,9 +615,21 @@ fn dp_role_vars(eff: &Effective) -> Map<String, Value> {
     vars
 }
 
-/// `BASTION_SECRET_*` variables the playbook needs for this environment (contract section 4).
-pub fn secret_env_names(eff: &Effective) -> Vec<&'static str> {
-    secret_env_sources(eff)
+/// Whether a target's Edge hosts need the Edge database URL: every Edge mode that opens the
+/// database (`database`, and `cp` in cp-dp mode). A cp-dp target that runs data planes only
+/// (`edge_roles`) never receives it: data planes take their configuration from the control plane
+/// over gRPC, and the URL carries the database credentials.
+pub fn target_needs_edge_db(eff: &Effective, t: &Target) -> bool {
+    match eff.products.edge.mode() {
+        EdgeMode::File => false,
+        EdgeMode::CpDp => edge_roles(eff, t).0,
+        _ => true,
+    }
+}
+
+/// `BASTION_SECRET_*` variables the playbook needs for this target (contract section 4).
+pub fn secret_env_names(eff: &Effective, t: &Target) -> Vec<&'static str> {
+    secret_env_sources(eff, t)
         .into_iter()
         .map(|(n, _)| n)
         .collect()
@@ -628,7 +642,7 @@ pub enum EnvSource {
     DatabaseUrl(String),
 }
 
-pub fn secret_env_sources(eff: &Effective) -> Vec<(&'static str, EnvSource)> {
+pub fn secret_env_sources(eff: &Effective, t: &Target) -> Vec<(&'static str, EnvSource)> {
     let used = secretplan::used_secrets(eff);
     let mut out: Vec<(&'static str, EnvSource)> = Vec::new();
     let mut add = |var: &'static str, src: EnvSource| {
@@ -644,7 +658,7 @@ pub fn secret_env_sources(eff: &Effective) -> Vec<(&'static str, EnvSource)> {
                 add(var, EnvSource::Secret(secret));
             }
         }
-        if eff.products.edge.mode() != EdgeMode::File
+        if target_needs_edge_db(eff, t)
             && let Some((key, db)) = eff.edge_database()
             && db.url.as_ref().and_then(native_ref).is_none()
             && db.url.is_some()

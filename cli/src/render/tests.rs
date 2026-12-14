@@ -325,6 +325,105 @@ fn vm_cp_dp_without_grpc_tls_opts_in_to_plaintext() {
     );
 }
 
+/// The rendered Edge values of a `profile` stack's Kubernetes target (the enterprise stack of
+/// issue #27), with `products.edge` set to `edge`.
+fn profile_edge_values(profile: &str, edge: Value) -> Value {
+    let doc = json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "shop", "organization": "example"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": profile,
+            "products": {"edge": edge, "foundry": {"enabled": false}, "nexus": {"enabled": false}},
+            "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "QA_DB_URL"}}},
+            "secrets": {"edgeAdminJwt": {"env": "QA_ADMIN_JWT"}, "edgeMetricsBearer": {"env": "QA_METRICS"}},
+            "observability": {"prometheus": {"serviceMonitor": false}},
+            "environments": [{"name": "production", "protected": true, "targets": [
+                {"name": "eu-west", "type": "kubernetes", "kubernetes": {"context": "local-only", "namespace": "ferrum"}}
+            ]}]
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ferrum-stack.yaml");
+    let loaded = parse_document(&serde_norway::to_string(&doc).unwrap(), &path).unwrap();
+    let catalog = Catalog::load().unwrap();
+    let eff = effective(&loaded, &catalog, "production").unwrap();
+    let lock = crate::lock::compute(&loaded, &catalog).unwrap();
+    let state = crate::state::StateDir::new(dir.path().join(".state"));
+    let ctx = super::Context {
+        loaded: &loaded,
+        catalog: &catalog,
+        eff: &eff,
+        lock: &lock,
+        state: &state,
+        portable_state_display: false,
+    };
+    let (files, _, _) = super::kubernetes::render(&ctx, &eff.env.targets[0]).unwrap();
+    let found = files
+        .iter()
+        .find(|f| f.path.ends_with("values/ferrum-edge.yaml"))
+        .unwrap_or_else(|| panic!("no Edge values"));
+    let text = String::from_utf8(found.contents.clone()).unwrap();
+    crate::util::parse_yaml(&text, "ferrum-edge.yaml").unwrap()
+}
+
+/// The enterprise profile's Edge footprint (issue #27): the CLI renders the disruption budget and
+/// the soft zone spread of the hand-install values (`kubernetes/helm/values-profiles/enterprise`)
+/// for its 3 replicas, so one voluntary disruption is allowed at a time; the spread selects the
+/// release's pods by the chart's selector labels; other replica counts keep one disruption at a
+/// time (the chart renders no budget below 2 replicas). Air-gapped is "as enterprise"; other
+/// profiles keep the chart's defaults.
+#[test]
+fn enterprise_edge_allows_one_disruption_and_prefers_zones() {
+    let hand = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../kubernetes/helm/values-profiles/enterprise/ferrum-edge.yaml"),
+    )
+    .unwrap();
+    let hand = crate::util::parse_yaml(&hand, "enterprise/ferrum-edge.yaml").unwrap();
+    let v = profile_edge_values("enterprise", json!({}));
+    assert_eq!(v["replicaCount"], 3, "{v:#}");
+    assert_eq!(v["replicaCount"], hand["replicaCount"], "{v:#}");
+    assert_eq!(
+        v["podDisruptionBudget"], hand["podDisruptionBudget"],
+        "{v:#}"
+    );
+    assert_eq!(
+        v["podDisruptionBudget"],
+        json!({"enabled": true, "minAvailable": 2})
+    );
+    assert_eq!(
+        v["topologySpreadConstraints"], hand["topologySpreadConstraints"],
+        "{v:#}"
+    );
+    assert_eq!(
+        v["topologySpreadConstraints"][0]["labelSelector"]["matchLabels"],
+        json!({"app.kubernetes.io/name": "ferrum-gateway", "app.kubernetes.io/instance": "ferrum-edge"})
+    );
+    for (replicas, min_available) in [(5, 4), (2, 1), (1, 1)] {
+        let v = profile_edge_values("enterprise", json!({"replicas": replicas}));
+        assert_eq!(v["replicaCount"], replicas, "{v:#}");
+        assert_eq!(
+            v["podDisruptionBudget"]["minAvailable"], min_available,
+            "{v:#}"
+        );
+    }
+    let gapped = profile_edge_values("air-gapped", json!({}));
+    assert_eq!(gapped["replicaCount"], 3, "{gapped:#}");
+    assert_eq!(gapped["podDisruptionBudget"], hand["podDisruptionBudget"]);
+    assert_eq!(
+        gapped["topologySpreadConstraints"],
+        hand["topologySpreadConstraints"]
+    );
+    let other = profile_edge_values("api-management", json!({}));
+    assert!(other.get("podDisruptionBudget").is_none(), "{other:#}");
+    assert!(
+        other.get("topologySpreadConstraints").is_none(),
+        "{other:#}"
+    );
+}
+
 /// The rendered files of the first (Kubernetes) target of a distributed stack: Foundry uses the
 /// control plane's admin API, and `secrets` replaces the stack secrets.
 fn k8s_cpdp_files(secrets: Value) -> std::collections::BTreeMap<String, String> {

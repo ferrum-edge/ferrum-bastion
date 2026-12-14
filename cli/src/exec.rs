@@ -1925,7 +1925,7 @@ impl<'a> Executor<'a> {
                 Ok(format!("release {name} deployed"))
             }
             StepKind::VmSecrets => {
-                let env = self.vm_env()?;
+                let env = self.vm_env(&tc.target)?;
                 self.verify_vm_nexus_secret_key(tc, &env)?;
                 Ok(format!("{} secret variables resolved", env.len()))
             }
@@ -2217,7 +2217,7 @@ impl<'a> Executor<'a> {
                     limit.as_deref(),
                 );
                 spec = spec.timeout(tc.timeout.saturating_mul(rolling));
-                let vm_env = self.vm_env()?;
+                let vm_env = self.vm_env(&tc.target)?;
                 let vm_nexus_fp = if vm_runs_nexus {
                     self.verify_vm_nexus_secret_key(tc, &vm_env)?
                 } else {
@@ -8283,11 +8283,11 @@ impl<'a> Executor<'a> {
 
     // --- vm ----------------------------------------------------------------------------------
 
-    /// `BASTION_SECRET_*` variables for ansible-playbook (contract section 4).
-    pub fn vm_env(&self) -> Result<Vec<(String, SecretValue)>> {
+    /// `BASTION_SECRET_*` variables for this target's ansible-playbook (contract section 4).
+    pub fn vm_env(&self, t: &crate::model::Target) -> Result<Vec<(String, SecretValue)>> {
         let eff = self.ctx.eff;
         let mut out = Vec::new();
-        for (var, src) in render::vm::secret_env_sources(eff) {
+        for (var, src) in render::vm::secret_env_sources(eff, t) {
             let v = match src {
                 render::vm::EnvSource::Secret(n) => self.resolver.secret(eff, n)?,
                 render::vm::EnvSource::DatabaseUrl(k) => self.resolver.database_url(eff, &k)?,

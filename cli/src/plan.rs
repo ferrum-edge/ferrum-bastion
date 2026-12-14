@@ -661,7 +661,7 @@ pub fn target_steps(ctx: &Context, tc: &TargetCtx, include_infra: bool) -> Vec<S
         }
         TargetType::Vm if render::vm::blueprint_installed(t) => {}
         TargetType::Vm => {
-            let names = render::vm::secret_env_names(eff);
+            let names = render::vm::secret_env_names(eff, t);
             v.push(step(
                 t,
                 "secrets",

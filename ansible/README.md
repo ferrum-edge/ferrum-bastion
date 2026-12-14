@@ -115,6 +115,11 @@ from the environment only (no `_FILE` or reference support upstream).
 
 A secret that is unset on a later run is removed from the secrets file (the file is declarative).
 
+A data plane (`ferrum_edge_mode: dp`) never receives the Edge database URL: the role leaves
+`FERRUM_DB_URL` (value and native reference) out of its settings files and container environment
+(`ferrum_edge_withheld_secrets_by_mode`), and the CLI does not resolve `BASTION_SECRET_EDGE_DB_URL`
+for a target that runs data planes only. A deployment removes a value an earlier version wrote.
+
 ### Hosts installed by cloud-init
 
 `upgrade.yml` (or `site.yml`) on a host that `terraform/modules/common/edge-cloud-init` installed

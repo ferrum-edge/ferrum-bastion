@@ -306,6 +306,12 @@ All notable changes to this project are documented here. The format follows
   are now probed per route with curl, Anvil is not run on an empty suite, and a suite route without
   its own result in the Anvil report fails acceptance (#40, #41). The curl route probes now ignore
   proxy environment variables and fail a route whose transfer breaks after the status line.
+- Compose production overlay: Foundry's Sign out looped on `/oauth2/sign_out` and Continue with SSO
+  returned to `/oauth2/start` after every login. nginx sent `X-Auth-Request-Redirect: $request_uri`
+  to oauth2-proxy under `/oauth2/`, which oauth2-proxy uses as the post-action target when there is
+  no `rd`, so each endpoint redirected to itself. nginx now clears the header there, as it already
+  did for the `auth_request` subrequest; oauth2-proxy falls back to `/`.
+
 - Compose: every target's private network defaulted to `10.231.0.0/24`, and Docker refuses a second
   network with an overlapping pool, so a second stack or environment on the same Docker host (the
   Compose guide's stack B, or `dev` and `qa`) failed at `deploy` with `Pool overlaps`. Without
@@ -317,6 +323,11 @@ All notable changes to this project are documented here. The format follows
   network while Edge allows its admin API from the new range, so `deploy` stops before `up` when
   the project's network has another subnet (BST-6016). Set `compose.networkSubnet: 10.231.0.0/24`
   to keep the old network, or `destroy` the target (volumes are kept) and deploy again.
+- The experimental AMI template (`vm/packer/ferrum-edge.pkr.hcl`) installs Edge again: its shell
+  provisioner's `execute_command` dropped the provisioner's `environment_vars` (`sudo -E` keeps
+  only the caller's environment), so the script stopped at the first command with `ASSET_URL:
+  parameter not set`. It now runs `sudo env {{ .Vars }} sh -eu '{{ .Path }}'`.
+
 - `scripts/suite-release.py` turned the commit in Anvil's diagnostic fixture `PIN` (the Alloy that
   produced a stored example report) into an exact `requires.alloy`, so Anvil 1.1.0 required Alloy
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new
@@ -329,6 +340,13 @@ All notable changes to this project are documented here. The format follows
   it by hand) with `max_fail_percentage: 0`; the role's `/health` ready wait gates each host. A large
   fleet converges more slowly, and the first failed host stops the run. `deploy` allows `site.yml`
   the command timeout (`--timeout` or `rollout.healthTimeoutSeconds`) once per host of the target.
+- `examples/aws-vm-fleet` plans again: the blueprint's HTTPS listener is on by default and needs
+  frontend TLS, which the example did not supply, so the first `provision` plan failed with
+  `enable_https_listener needs frontend TLS`. The example now passes placeholder
+  `FERRUM_FRONTEND_TLS_CERT_SOURCE` / `FERRUM_FRONTEND_TLS_KEY_SOURCE` Secrets Manager references
+  and lists that secret in `secret_arns`, and `tests/terraform/aws/run.sh` plans and applies the
+  blueprint (mocked provider) with the example's rendered inputs.
+
 - Kubernetes: `observability.prometheus.serviceMonitor: true` on an Edge release without Foundry or
   Nexus (standalone gateway, data planes, control planes of distributed and hybrid stacks) rendered
   values the gateway chart refuses (`metrics.serviceMonitor.enabled=true requires
@@ -342,6 +360,12 @@ All notable changes to this project are documented here. The format follows
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
   control-plane hosts, so an external inventory's value is kept, and `validate` reports BST-3072
   for a data plane that would get no control-plane URL.
+- Edge rendered by the CLI for the `enterprise` (and `air-gapped`, "as enterprise") profile on
+  Kubernetes now gets the profile's disruption budget and zone spread: `minAvailable` of one less
+  than the replicas (2 for the default 3) and a soft `topology.kubernetes.io/zone` spread, as in
+  `kubernetes/helm/values-profiles/enterprise/ferrum-edge.yaml`. Before, the chart default
+  (`minAvailable: 1`) let two of three replicas be evicted at once.
+
 - Foundry on Kubernetes: `foundry.oidc.roleClaim` and `namespacesClaim` (and a custom `userClaim`)
   never reached Foundry, because oauth2-proxy v7 keeps only the claims named in a provider's
   `additionalClaims` in the session; sign-in ended in HTTP 401. The chart lists every custom claim
@@ -653,6 +677,13 @@ All notable changes to this project are documented here. The format follows
   now always present with `preserveRequestValue: false`, injecting nothing when no namespace source
   is configured. Stacks rendered by `ferrum-bastion` always set one of the two and were not
   affected.
+- VM data planes no longer receive the Edge database URL. The `ferrum_edge` role leaves
+  `FERRUM_DB_URL` (value and native reference) out of a `dp` host's settings files and container
+  environment, and the CLI resolves `BASTION_SECRET_EDGE_DB_URL` (and renders its native
+  reference) only for VM targets that run an Edge control plane or a database-mode Edge. The next
+  deploy removes the value from existing data-plane hosts. Those hosts held the database
+  credentials until then: rotate them after redeploying if data-plane hosts are less trusted than
+  the control plane.
 - Deploy refuses ExternalSecrets and Certificates Bastion did not create (BST-5305) and Secrets
   their controllers would overwrite (BST-5306), and applies its manifests object by object;
   destroy removes Bastion's own ExternalSecrets and Certificates and the Secrets written for them.

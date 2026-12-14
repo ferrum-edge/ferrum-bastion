@@ -6,6 +6,8 @@
 #    1. tofu fmt -check
 #    2. tofu init -backend=false + tofu validate for edge-cloud-init, every AWS module and blueprint
 #    3. tofu test in tests/terraform/common and tests/terraform/aws (mocked provider)
+#   3b. the blueprint plans and applies (mocked provider) with the rendered inputs of
+#       examples/aws-vm-fleet (the CLI golden of its identical fixture)
 #    4. the unit embedded by edge-cloud-init is byte-identical to vm/systemd/ferrum-edge.service
 #    5. static guards: no secret values or passwords can reach Terraform state
 #    6. shellcheck of the rendered install script, this script and cloud-native/aws/*.sh
@@ -101,6 +103,26 @@ for suite in tests/terraform/common tests/terraform/aws; do
     "$tofu_bin" test -no-color
   ) || fail "tofu test $suite"
 done
+
+# 3b. the shipped example's rendered inputs plan and apply (mocked aws provider) -----------------
+# examples/aws-vm-fleet is the CLI fixture whose render is the golden tfvars below (cli/tests/golden.rs
+# keeps them byte-identical), so this runs the blueprint with the inputs a user of the example gets,
+# including the blueprint defaults the suites above override (enable_https_listener = true).
+log "examples/aws-vm-fleet: rendered inputs plan and apply"
+for f in ferrum-stack.yaml gateway/resources.yaml; do
+  cmp "$repo_root/examples/aws-vm-fleet/$f" "$repo_root/cli/tests/fixtures/aws-vm-fleet/$f" ||
+    fail "examples/aws-vm-fleet/$f differs from cli/tests/fixtures/aws-vm-fleet/$f (keep them identical)"
+done
+(
+  bp="$copy/terraform/blueprints/aws-vm-fleet"
+  cp "$repo_root/cli/tests/golden/aws-vm-fleet/staging/eu-west-1/infrastructure/blueprints/aws-vm-fleet/bastion.auto.tfvars.json" "$bp/"
+  mkdir -p "$bp/tests"
+  awk '/^variables \{/{exit} {print}' "$copy/tests/terraform/aws/blueprints.tftest.hcl" >"$bp/tests/example.tftest.hcl"
+  printf '%s\n' 'run "example_plan" {' '  command = plan' '}' '' 'run "example_apply" {' '  command = apply' '}' \
+    >>"$bp/tests/example.tftest.hcl"
+  cd "$bp"
+  "$tofu_bin" test -no-color
+) || fail "examples/aws-vm-fleet: the rendered inputs do not plan and apply"
 
 # 4. canonical unit ---------------------------------------------------------------------------
 log "unit copy is byte-identical to vm/systemd/ferrum-edge.service"
