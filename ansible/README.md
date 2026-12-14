@@ -65,6 +65,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | `ferrum_edge_env` | `{}` | Further non-secret Edge settings (names from ferrum-edge `docs/configuration.md`) |
 | `ferrum_edge_config_src` | empty document | File mode: resources document on the controller |
 | `ferrum_edge_cp_grpc_urls` | — | dp hosts: `FERRUM_DP_CP_GRPC_URLS` |
+| `ferrum_edge_dp_config_max_stale_seconds`, `ferrum_edge_dp_config_stale_action` | Edge defaults | dp hosts: `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`, `FERRUM_DP_CONFIG_STALE_ACTION` (`fail_closed` or `readiness_only`); written to `group_vars/ferrum_dp/` from `products.edge.dataPlane` |
 | `ferrum_foundry_image` | catalog digest | Foundry image |
 | `ferrum_nexus_image` | — (required) | Nexus image; Nexus publishes none |
 | `bastion_lock_digest` | — | Optional: recorded as `lockDigest` in `bastion.json` |
@@ -108,8 +109,16 @@ A secret that is unset on a later run is removed from the secrets file (the file
 
 - **Resources (file mode).** Change the document behind `ferrum_edge_config_src` and run
   `site.yml`. The candidate is checked with `ferrum-edge validate --mode file --spec` before it
-  replaces `/etc/ferrum/resources.yaml`; the change is applied with SIGHUP (`systemctl reload`),
-  without a restart. An invalid document fails the run and leaves the live file untouched.
+  replaces `/etc/ferrum/resources.yaml`. With the binary method the change is applied with SIGHUP
+  (`systemctl reload`), without a restart. With the container method the service restarts
+  (a brief interruption, Edge drains as on any restart): the container bind-mounts that single
+  file, and the validated swap replaces it with a new file that a running container never sees,
+  so a SIGHUP alone would keep serving the previous document. Every run also restarts a running
+  container whose mounted document is not the live file (for example after an earlier run that
+  only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` has no `serial`, so a
+  document change restarts every container-method gateway of the run at once; use
+  `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document fails the run
+  and leaves the live file (and the running service) untouched.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`).
 - **Upgrade.** Change versions/digests, then `ansible-playbook playbooks/upgrade.yml`. Edge in
@@ -171,11 +180,13 @@ binary method in file mode on Ubuntu 24.04 is converge-tested; the container met
 Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are lint- and
 syntax-checked only.
 
-On SELinux hosts (`ansible_facts.selinux.status: enabled`, enforcing or permissive), the Edge
+On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), the Edge
 container method mounts the validation candidate, `ferrum_edge_resources_path` and
 `ferrum_edge_state_dir` with a private container label (`Z`); Podman or Docker relabels those
 paths to `container_file_t` on every container start, so point both variables at paths used only
-by Edge. The role refuses, before installing the unit, a state directory that is a symlink or has
-another filesystem mounted inside it, and a resources path that names a directory. The controller
-checks are `tests/integration/ansible/selinux-mounts.yml` and `selinux-paths.yml`; a file-mode
-deploy with Podman on AlmaLinux 9 (enforcing) was run by hand, not in CI.
+by Edge. Minimal SELinux-enforcing RHEL hosts need `python3-libselinux` installed so Ansible
+detects SELinux (`ansible_facts.selinux.status == "enabled"`). The role refuses, before installing
+the unit, a state directory that is a symlink or has another filesystem mounted inside it, and a
+resources path that names a directory. The controller checks are
+`tests/integration/ansible/selinux-mounts.yml` and `selinux-paths.yml`; a file-mode deploy with
+Podman on AlmaLinux 9 (enforcing) was run by hand, not in CI.

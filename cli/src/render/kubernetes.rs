@@ -484,6 +484,41 @@ fn edge_values(
     }
     let consumers = mode != "dp" && (eff.foundry_enabled() || eff.nexus_enabled()) && t.runs_cp();
     let admin_tls = admin_tls_secret(eff);
+    let used = secretplan::used_secrets(eff);
+    // Monitoring needs are settled before the admin values: the chart's ServiceMonitor scrapes
+    // /metrics through the admin ClusterIP Service, so a release that renders one must also enable
+    // that Service on a non-loopback listener, whether or not Foundry/Nexus use the admin API.
+    let prometheus = eff
+        .observability
+        .prometheus_enabled()
+        .then(|| eff.observability.prometheus.clone().unwrap_or_default());
+    let metrics_bearer = if prometheus.is_some() && used.contains(EDGE_METRICS_BEARER) {
+        edge_key_ref(
+            eff,
+            &lay.secrets,
+            EDGE_METRICS_BEARER,
+            "metrics-bearer-token",
+        )
+    } else {
+        None
+    };
+    let want_sm = prometheus
+        .as_ref()
+        .and_then(|p| p.service_monitor)
+        .unwrap_or(false);
+    // Without admin TLS the plaintext admin listener is exposed only for Foundry/Nexus (never just
+    // for a monitor), and the chart never sends the bearer token over plaintext.
+    let service_monitor =
+        want_sm && (admin_tls.is_some() || (consumers && metrics_bearer.is_none()));
+    if want_sm && !service_monitor {
+        let why = if metrics_bearer.is_some() {
+            "ServiceMonitor disabled: the chart sends the metrics bearer token only over admin HTTPS (set products.edge.admin.tls)"
+        } else {
+            "ServiceMonitor disabled: without admin TLS the admin listener is exposed through a Service only for Foundry/Nexus, never for scraping alone (set products.edge.admin.tls)"
+        };
+        diags.push(Diagnostic::warning("BST-4106", why).target(&t.name));
+    }
+    let expose_admin = consumers || service_monitor;
     let mut admin = json!({});
     let cidrs = edge.admin_allowed_cidrs();
     if !cidrs.is_empty() {
@@ -493,7 +528,7 @@ fn edge_values(
     if let Some(secret) = &admin_tls {
         v["tls"]["admin"] = json!({"enabled": true, "secretName": secret});
         v["ports"] = json!({"adminHttp": 0});
-        if consumers {
+        if expose_admin {
             admin["bindAddress"] = json!("0.0.0.0");
             admin["service"] = json!({"enabled": true});
         }
@@ -516,7 +551,6 @@ fn edge_values(
     if mode == "cp" {
         np_selectors.push(pod_selector("ferrum-dp"));
     }
-    let used = secretplan::used_secrets(eff);
     if used.contains(EDGE_ADMIN_JWT)
         && let Some((name, key)) =
             edge_key_ref(eff, &lay.secrets, EDGE_ADMIN_JWT, "admin-jwt-secret")
@@ -678,35 +712,16 @@ fn edge_values(
     if !extra_env.is_empty() {
         v["extraEnv"] = Value::Array(extra_env);
     }
-    if eff.observability.prometheus_enabled() {
-        let p = eff.observability.prometheus.clone().unwrap_or_default();
+    if let Some(p) = &prometheus {
         let mut m = json!({"enabled": true});
         if !p.allowed_cidrs.is_empty() {
             m["allowedCidrs"] = json!(p.allowed_cidrs.join(","));
         }
-        let bearer = if used.contains(EDGE_METRICS_BEARER) {
-            edge_key_ref(
-                eff,
-                &lay.secrets,
-                EDGE_METRICS_BEARER,
-                "metrics-bearer-token",
-            )
-        } else {
-            None
-        };
-        if let Some((name, key)) = &bearer {
+        if let Some((name, key)) = &metrics_bearer {
             m["bearerToken"] = json!({"existingSecret": {"name": name, "key": key}});
         }
-        let want_sm = p.service_monitor.unwrap_or(false);
-        let sm_ok = want_sm && (admin_tls.is_some() || bearer.is_none());
-        if want_sm && !sm_ok {
-            diags.push(
-                Diagnostic::warning("BST-4106", "ServiceMonitor disabled: the chart sends the metrics bearer token only over admin HTTPS (set products.edge.admin.tls)")
-                    .target(&t.name),
-            );
-        }
-        m["serviceMonitor"] = json!({"enabled": sm_ok});
-        if sm_ok && let Some(secret) = &admin_tls {
+        m["serviceMonitor"] = json!({"enabled": service_monitor});
+        if service_monitor && let Some(secret) = &admin_tls {
             m["serviceMonitor"]["tlsConfig"] = json!({
                 "ca": {"secret": {"name": secret, "key": "ca.crt"}},
                 "serverName": format!("{}.{ns}.svc", admin_service(release)),
@@ -716,7 +731,7 @@ fn edge_values(
         m["dashboards"] = json!({"enabled": p.dashboards.unwrap_or(false)});
         v["metrics"] = m;
         diags.push(
-            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus/data-plane pods; add your Prometheus namespace to networkPolicy.allowedNamespaceSelectors by hand if it scrapes from another namespace")
+            Diagnostic::warning("BST-4107", "the Edge NetworkPolicy admits the admin port only from Foundry/Nexus/data-plane pods; for Prometheus scrapes add a NetworkPolicy of your own that admits your Prometheus pods to the admin port (networkPolicy.allowedNamespaceSelectors would also confine the Foundry/Nexus/data-plane selectors to those namespaces)")
                 .target(&t.name),
         );
     }

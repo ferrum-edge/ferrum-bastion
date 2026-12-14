@@ -13,12 +13,17 @@
 #   6. stack B (file mode + HTTP/3 + generated frontend TLS on non-default port): tcp+udp published
 #      N:N, QUIC listener started, HTTPS 200 through Edge with Alt-Svc for the published port, and a
 #      real HTTP/3 request with the Ferrum Anvil CLI when BASTION_E2E_ANVIL is set (else SKIPPED)
+#   7. stack C (examples/local-compose on other ports): the first deploy fails while another
+#      container holds the proxy port, leaving Edge attached to no network; after the port is
+#      released, the printed `deploy --resume` recreates only Edge (PostgreSQL container and volume
+#      unchanged), Edge and Foundry answer 200, and a second deploy recreates nothing
 #
 # Requirements: docker (+ Compose v2), curl, python3, cargo (or BASTION_BIN).
 # Environment:
 #   BASTION_BIN          ferrum-bastion binary (default: cargo build --release, target/release/...)
 #   BASTION_E2E_ANVIL    path to the `anvil` CLI (ferrum-anvil 1.0.0) for the HTTP/3 request
 #   BASTION_E2E_H3_PORT  HTTPS/QUIC port for stack B (default 18443)
+#   BASTION_E2E_COLLISION_PORT  first of the four ports stack C publishes (default 18100)
 #   BASTION_E2E_RESULTS  results file (default tests/e2e/cli/RESULTS.md; "-" disables)
 #   BASTION_E2E_KEEP=1   keep the work directory (secrets are throwaway test values)
 # The work directory is tests/e2e/cli/.work/compose (git-ignored). It must be shared with the Docker VM
@@ -29,6 +34,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../../.." && pwd)"
 results_file="${BASTION_E2E_RESULTS:-$here/RESULTS.md}"
 h3_port="${BASTION_E2E_H3_PORT:-18443}"
+c_port="${BASTION_E2E_COLLISION_PORT:-18100}"
+holder=""
 anvil="${BASTION_E2E_ANVIL:-}"
 
 log() { printf '[e2e-cli] %s\n' "$*" >&2; }
@@ -57,7 +64,8 @@ overall=PASS
 record() { rows+=("| $1 | $2 | $3 | $4 | $5 |"); }
 
 finish() {
-  for d in "$work/a" "$work/b"; do
+  [ -z "$holder" ] || docker rm -f "$holder" >/dev/null 2>&1 || true
+  for d in "$work/a" "$work/b" "$work/c"; do
     if [ -f "$d/ferrum-stack.yaml" ] && [ -d "$d/.bastion/deployed" ]; then
       (cd "$d" && "$bin" destroy --env dev --confirm dev --delete-data --non-interactive >/dev/null 2>&1) || true
     fi
@@ -373,6 +381,69 @@ run b-destroy 0 destroy --env dev --confirm dev --delete-data --non-interactive
 t1="$(now)"
 record 6 "stack B: file mode + HTTP/3 + generated frontend TLS on $h3_port" "$result" "$(elapsed "$t0" "$t1")" \
   "$h3_port tcp+udp N:N; QUIC listener started; HTTPS 200 (CA-verified) with Alt-Svc: $alt_svc; $quic_check; $h3_check; destroy clean"
+
+# ---- stack C: a port collision during the first deploy, then resume ------------------------------
+log "scenario 7: resume after a released port collision on $c_port"
+t0="$(now)"
+mkdir -p "$work/c"
+cp -R "$repo_root/examples/local-compose/." "$work/c/"
+cd "$work/c"
+sed -e 's/^  name: demo$/  name: portc/' \
+  -e "s/ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000, foundry: 3000}/ports: {proxyHttp: $c_port, proxyHttps: $((c_port + 1)), admin: $((c_port + 2)), foundry: $((c_port + 3))}/" \
+  ferrum-stack.yaml > ferrum-stack.yaml.new && mv ferrum-stack.yaml.new ferrum-stack.yaml
+{ grep -q "proxyHttp: $c_port," ferrum-stack.yaml && grep -q '^  name: portc$' ferrum-stack.yaml; } \
+  || fail "could not move stack C to its own name and ports"
+project=portc_dev
+run c-validate 0 validate
+run c-lock 0 lock
+run c-render 0 render --env dev
+c_env="$(find rendered -path '*/dev/local/bastion.env' | head -1)"
+pg_image="$(sed -n 's/^POSTGRES_IMAGE=//p' "$c_env" | tr -d "\"'" | head -1)"
+[ -n "$pg_image" ] || fail "no POSTGRES_IMAGE in $c_env"
+# Hold the proxy port with a container (a host listener does not collide inside a Docker VM),
+# using the catalog-pinned PostgreSQL image the stack pulls anyway.
+# The holder is tracked by the ID `docker run` printed, so cleanup never touches another container.
+holder="$(docker run -d --rm -p "127.0.0.1:$c_port:80" --entrypoint sleep "$pg_image" 600)" \
+  || { holder=""; fail "could not start the port holder on $c_port"; }
+run c-deploy-1 1 deploy --env dev --non-interactive
+grep -q "port is already allocated\|address already in use" "$work/out/c-deploy-1.out" "$work/out/c-deploy-1.err" \
+  || fail "first deploy failed for another reason than the port collision"
+rid="$(cat "$work/out/c-deploy-1.out" "$work/out/c-deploy-1.err" | sed -n 's/.*deploy --env dev --resume \([^ ]*\).*/\1/p' | head -1)"
+[ -n "$rid" ] || fail "first deploy printed no resume command"
+edge_nets="$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$project-edge-1" 2>/dev/null || echo missing)"
+edge_id="$(docker inspect --format '{{.Id}}' "$project-edge-1" 2>/dev/null || true)"
+pg_id="$(docker inspect --format '{{.Id}}' "$project-postgres-1")"
+pg_vol="$(docker volume inspect --format '{{.CreatedAt}}' "${project}_postgres-data")"
+docker rm -f "$holder" >/dev/null
+holder=""
+run c-resume 0 deploy --env dev --resume "$rid" --non-interactive
+c_result=PASS
+c_repair="detached Edge replaced (new container ID)"
+if [ "$edge_nets" = 0 ]; then
+  # The state of issue #5: the resume must have replaced exactly that container.
+  grep -q "recreated $project-edge-1" "$work/out/c-resume.out" "$work/out/c-resume.err" \
+    || fail "resume did not report recreating the detached Edge container"
+  [ "$(docker inspect --format '{{.Id}}' "$project-edge-1")" != "$edge_id" ] || fail "resume kept the detached Edge container"
+else
+  # This Docker kept Edge attached (or did not create it): the repair itself was not exercised.
+  c_result="PASS (repair check SKIPPED)"
+  c_repair="repair check SKIPPED: Edge had '$edge_nets' networks after the failed deploy, so Docker did not leave it detached"
+fi
+[ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$project-edge-1")" = 1 ] || fail "Edge is not attached to its network after resume"
+[ "$(docker inspect --format '{{.Id}}' "$project-postgres-1")" = "$pg_id" ] || fail "resume recreated the PostgreSQL container"
+[ "$(docker volume inspect --format '{{.CreatedAt}}' "${project}_postgres-data")" = "$pg_vol" ] || fail "resume recreated the PostgreSQL volume"
+code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$((c_port + 3))/api/health/ready" || echo 000)"
+[ "$code" = 200 ] || fail "stack C Foundry /api/health/ready returned $code"
+code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$((c_port + 2))/health" || echo 000)"
+[ "$code" = 200 ] || fail "stack C Edge admin /health returned $code"
+before="$(ids "$project")"
+run c-deploy-2 0 deploy --env dev --non-interactive
+[ "$before" = "$(ids "$project")" ] || fail "a normal deploy after the repair changed container IDs"
+run c-destroy 0 destroy --env dev --confirm dev --delete-data --non-interactive
+[ -z "$(ids "$project")" ] || fail "stack C containers left after destroy"
+t1="$(now)"
+record 7 "stack C: resume after a released port collision on $c_port" "$c_result" "$(elapsed "$t0" "$t1")" \
+  "first deploy exit 1 (port allocated; Edge networks after it: $edge_nets); resume exit 0; $c_repair; Edge on 1 network; PostgreSQL container and volume unchanged; Foundry ready 200; Edge admin /health 200; second deploy same container IDs; destroy clean"
 
 finish
 log "all scenarios passed (results: $results_file)"
