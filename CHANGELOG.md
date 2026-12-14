@@ -383,6 +383,12 @@ All notable changes to this project are documented here. The format follows
   this stack's kept-data markers; a host whose data is unmarked or another stack's, or that holds
   a Ferrum installation Bastion did not record, is refused, and each data directory is deleted
   only when the ownership record or its marker proves it is this stack's.
+- Migration onboarding's cutover plan no longer says GitForgeOps v1.0.1 validates the tree imported from
+  every bundled example. It does for NGINX and Traefik only: Envoy, Istio and Kong import, then fail
+  `gitforgeops validate` on `retry.backoff` (GitForgeOps #800, fixed after v1.0.1). The plan now names the
+  converted proxies that carry a retry policy and, for a GitForgeOps hand-off, a pre-check that
+  `gitforgeops validate` passed on the tree imported from this conversion; the migration guide and integration
+  case I cover the NGINX, Traefik, Envoy, Istio and Kong examples (#39).
 - A VM host in both `ferrum_cp` and `ferrum_dp` is refused (BST-3065), and VM roles and the
   generated CP gRPC URLs follow what `site.yml` runs: a host in `ferrum_cp` runs a control plane
   only.
