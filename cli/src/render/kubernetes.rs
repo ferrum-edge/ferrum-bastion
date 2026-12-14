@@ -482,6 +482,26 @@ fn edge_values(
     if let Some(r) = ctx.catalog.sizing("edge", edge.size()) {
         v["resources"] = r;
     }
+    // The enterprise footprint (profiles/enterprise, docs/profiles.md; air-gapped is "as
+    // enterprise"): at most one voluntary disruption at a time and a soft zone spread, as the
+    // hand-install values (kubernetes/helm/values-profiles/enterprise/ferrum-edge.yaml) set them for
+    // 3 replicas (issue #27). The chart renders the budget only for 2+ replicas; the spread selects
+    // this release's pods by the chart's selector labels.
+    if matches!(eff.profile.as_str(), "enterprise" | "air-gapped") {
+        v["podDisruptionBudget"] = json!({
+            "enabled": true,
+            "minAvailable": replicas.saturating_sub(1).max(1),
+        });
+        v["topologySpreadConstraints"] = json!([{
+            "maxSkew": 1,
+            "topologyKey": "topology.kubernetes.io/zone",
+            "whenUnsatisfiable": "ScheduleAnyway",
+            "labelSelector": {"matchLabels": {
+                "app.kubernetes.io/name": "ferrum-gateway",
+                "app.kubernetes.io/instance": release,
+            }},
+        }]);
+    }
     let consumers = mode != "dp" && (eff.foundry_enabled() || eff.nexus_enabled()) && t.runs_cp();
     let admin_tls = admin_tls_secret(eff);
     let used = secretplan::used_secrets(eff);

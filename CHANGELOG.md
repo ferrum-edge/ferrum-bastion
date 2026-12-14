@@ -360,6 +360,12 @@ All notable changes to this project are documented here. The format follows
 - VM cp-dp: `ferrum_edge_cp_grpc_urls` is generated only when it can be derived from inline
   control-plane hosts, so an external inventory's value is kept, and `validate` reports BST-3072
   for a data plane that would get no control-plane URL.
+- Edge rendered by the CLI for the `enterprise` (and `air-gapped`, "as enterprise") profile on
+  Kubernetes now gets the profile's disruption budget and zone spread: `minAvailable` of one less
+  than the replicas (2 for the default 3) and a soft `topology.kubernetes.io/zone` spread, as in
+  `kubernetes/helm/values-profiles/enterprise/ferrum-edge.yaml`. Before, the chart default
+  (`minAvailable: 1`) let two of three replicas be evicted at once.
+
 - Foundry on Kubernetes: `foundry.oidc.roleClaim` and `namespacesClaim` (and a custom `userClaim`)
   never reached Foundry, because oauth2-proxy v7 keeps only the claims named in a provider's
   `additionalClaims` in the session; sign-in ended in HTTP 401. The chart lists every custom claim
