@@ -53,9 +53,9 @@ pub struct Global {
     #[arg(long, global = true, value_name = "DIR")]
     pub state_dir: Option<PathBuf>,
     /// Timeout in seconds for each external command (Helm/Compose waits use it too), at least 10.
-    /// Given, it is exact and wins over the environment's rollout.healthTimeoutSeconds. Omitted:
-    /// rollout.healthTimeoutSeconds or 600, with at least 1800 for OpenTofu/Terraform commands and
-    /// 3600 for `build nexus`.
+    /// Given, it is used as is (OpenTofu/Terraform included) and wins over the environment's
+    /// rollout.healthTimeoutSeconds. Omitted: rollout.healthTimeoutSeconds or 600, with at least
+    /// 1800 for OpenTofu/Terraform commands and 3600 for `build nexus`.
     #[arg(
         long,
         global = true,

@@ -4893,6 +4893,30 @@ fn build_nexus_never_prompts_for_git_credentials() {
     );
 }
 
+/// Issue #30: `build nexus` defaults to an hour, and an explicit `--timeout` is exact (it was
+/// raised to at least 3600 s).
+#[test]
+fn build_nexus_honours_an_explicit_timeout() {
+    let f = Fixture::new("local-compose");
+    for (args, want) in [
+        (&["build", "nexus"][..], 3600),
+        (&["build", "nexus", "--timeout", "120"][..], 120),
+        (&["build", "nexus", "--timeout", "7200"][..], 7200),
+    ] {
+        let fake = FakeRunner::new();
+        fake.ok(
+            &["bash"],
+            r#"{"image":"ferrum-bastion/nexus:x","id":"sha256:01","reference":"ferrum-bastion/nexus@sha256:01"}"#,
+        );
+        let (code, doc) = f.json(&fake, args);
+        assert_eq!(code, 0, "{args:?}: {doc:#}");
+        let calls = fake.calls();
+        let bash = find(&calls, &["bash"]);
+        assert_eq!(bash.len(), 1, "{args:?}");
+        assert_eq!(bash[0].timeout.as_secs(), want, "{args:?}");
+    }
+}
+
 #[test]
 fn diff_compares_a_fresh_render_with_the_last_deployment() {
     let f = Fixture::new("local-compose");
