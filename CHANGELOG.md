@@ -279,6 +279,14 @@ All notable changes to this project are documented here. The format follows
   key) with `grpcTls.mode` cert-manager or existing: the new `grpcTls.caKubernetesSecret` names a
   CA-only Secret (BST-3077, BST-3078; render BST-4112). `existing` without `kubernetesSecret` on a
   Kubernetes control plane no longer renders plaintext gRPC.
+- Compose: after a port collision during `up` (`port is already allocated`), Docker left Edge
+  created but attached to no network, and every `deploy --resume` kept that container (Compose saw no
+  configuration change), so Edge restarted without name resolution and Foundry never became ready.
+  Before `up`, `deploy` now removes the project's containers that carry this target's ownership
+  labels and are attached to no network, so Compose creates them again; it reports them as
+  `recreated <container>` and leaves volumes and every other container alone. CLI Compose e2e
+  scenario 7 blocks and releases the proxy port, resumes, and checks Edge, Foundry, the unchanged
+  PostgreSQL container and volume, and that a second deploy recreates nothing.
 - Foundry OIDC on Kubernetes renders values the bridge chart accepts (`oauth2Proxy.role`,
   `namespaces`); new `foundry.oidc.role`, `roleClaim` and `namespacesClaim`. Validation checks the
   callback URL and `emailDomains` (BST-3086) and the oauth2-proxy cookie secret length (BST-3087,
