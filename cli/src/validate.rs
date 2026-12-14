@@ -129,6 +129,7 @@ pub fn validate_stack(
 ) -> Vec<Diagnostic> {
     let mut out = load::structural_diagnostics(loaded);
     out.extend(stack_rules(loaded, catalog));
+    compose_subnet_rules(loaded, catalog, only_env, &mut out);
     let names: Vec<String> = match only_env {
         Some(e) => vec![e.to_string()],
         None => loaded
@@ -342,7 +343,6 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
             }
         }
     }
-    compose_subnet_rules(loaded, catalog, &mut out);
     out
 }
 
@@ -351,8 +351,14 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
 /// (`Pool overlaps with other one on this address space`). Targets of one environment are
 /// deployed to the same Docker daemon (error, BST-3084); other environments may use another
 /// daemon (`DOCKER_HOST` / Docker context), so a collision across environments is a warning
-/// (BST-3085). Targets sharing a project name are BST-3063's concern, not this rule's.
-fn compose_subnet_rules(loaded: &LoadedStack, catalog: &Catalog, out: &mut Vec<Diagnostic>) {
+/// (BST-3085). Targets sharing a project name are BST-3063's concern, not this rule's. With
+/// `only_env`, only pairs involving that environment are reported.
+fn compose_subnet_rules(
+    loaded: &LoadedStack,
+    catalog: &Catalog,
+    only_env: Option<&str>,
+    out: &mut Vec<Diagnostic>,
+) {
     // (env index, env name, target index, target name, project, subnet)
     let mut seen: Vec<(usize, String, usize, String, String, String)> = Vec::new();
     for (i, e) in loaded.stack.spec.environments.iter().enumerate() {
@@ -366,7 +372,8 @@ fn compose_subnet_rules(loaded: &LoadedStack, catalog: &Catalog, out: &mut Vec<D
             let project = crate::render::compose::project_name(&eff, t);
             let subnet = crate::render::compose::network_subnet(&eff, t);
             for (oi, oenv, _, otarget, oproject, osubnet) in &seen {
-                if *oproject == project || !cidrs_overlap(osubnet, &subnet) {
+                let in_scope = only_env.is_none_or(|x| x == e.name || x == oenv);
+                if !in_scope || *oproject == project || !cidrs_overlap(osubnet, &subnet) {
                     continue;
                 }
                 let msg = format!(
@@ -396,20 +403,30 @@ fn compose_subnet_rules(loaded: &LoadedStack, catalog: &Catalog, out: &mut Vec<D
     }
 }
 
-/// Whether two CIDRs overlap. IPv4 ranges are compared by network bits; anything else that does
-/// not parse as IPv4 is compared as text (equal means overlapping).
+/// Whether two CIDRs overlap. IPv4 and IPv6 ranges are compared by network bits (an IPv4 and an
+/// IPv6 range never overlap); anything that does not parse as a CIDR is compared as text (equal
+/// means overlapping).
 fn cidrs_overlap(a: &str, b: &str) -> bool {
-    fn v4(c: &str) -> Option<(u32, u32)> {
+    /// (family, address as u128, prefix length)
+    fn parse(c: &str) -> Option<(u8, u128, u32)> {
         let (addr, len) = c.split_once('/')?;
-        let addr: std::net::Ipv4Addr = addr.parse().ok()?;
         let len: u32 = len.parse().ok()?;
-        (len <= 32).then_some((u32::from(addr), len))
+        match addr.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(v) => {
+                (len <= 32).then_some((4, u128::from(u32::from(v)) << 96, len))
+            }
+            std::net::IpAddr::V6(v) => (len <= 128).then_some((6, u128::from(v), len)),
+        }
     }
-    match (v4(a), v4(b)) {
-        (Some((x, lx)), Some((y, ly))) => {
+    match (parse(a), parse(b)) {
+        (Some((fa, x, lx)), Some((fb, y, ly))) => {
             let len = lx.min(ly);
-            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-            x & mask == y & mask
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len)
+            };
+            fa == fb && x & mask == y & mask
         }
         _ => a == b,
     }

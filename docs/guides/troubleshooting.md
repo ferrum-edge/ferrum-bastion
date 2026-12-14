@@ -412,6 +412,16 @@ within an environment, BST-3085 across environments). In every case set
 {{range .IPAM.Config}}{{.Subnet}}{{end}}'` lists what is taken), re-lock and deploy again. A failed
 `up` may leave the project's volumes behind; `ferrum-bastion destroy` removes what Bastion owns.
 
+### BST-6016: the project network has another subnet
+
+The project's network already exists on another range than the one rendered for it: it was created
+before Bastion derived a range per project (all projects used `10.231.0.0/24`), or
+`compose.networkSubnet` changed. Docker Compose can keep using the existing network while Edge would
+allow its admin API from the new range, so `deploy` stops before `docker compose up`. To keep the
+network, set `compose.networkSubnet` to the subnet the error names (for example `10.231.0.0/24`),
+re-lock and deploy. To move to the new range, run `ferrum-bastion destroy` for the target (volumes
+are kept unless you pass `--delete-data`), then deploy again.
+
 ## Docker Compose ownership
 
 ### `Compose project <project> holds objects not created by Bastion` (BST-5307)

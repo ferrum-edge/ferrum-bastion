@@ -251,10 +251,11 @@ All notable changes to this project are documented here. The format follows
   `compose.networkSubnet`, the CLI now renders `10.231.<n>.0/24` with `n` derived from the Compose
   project name (FNV-1a). `validate` refuses overlapping networks of two compose targets in one
   environment (BST-3084) and warns across environments (BST-3085), and a `deploy` refused with
-  `Pool overlaps` names the subnet and `compose.networkSubnet`. Existing Compose deployments
-  without `compose.networkSubnet` move to their derived subnet on the next `deploy`, so Compose
-  recreates their network and restarts their containers on it (volumes are kept); set
-  `compose.networkSubnet: 10.231.0.0/24` to keep the old network.
+  `Pool overlaps` names the subnet and `compose.networkSubnet`. An existing Compose deployment
+  without `compose.networkSubnet` now renders its derived subnet, and Compose may keep the old
+  network while Edge allows its admin API from the new range, so `deploy` stops before `up` when
+  the project's network has another subnet (BST-6016). Set `compose.networkSubnet: 10.231.0.0/24`
+  to keep the old network, or `destroy` the target (volumes are kept) and deploy again.
 - `scripts/suite-release.py` turned the commit in Anvil's diagnostic fixture `PIN` (the Alloy that
   produced a stored example report) into an exact `requires.alloy`, so Anvil 1.1.0 required Alloy
   1.0.0 and no 1.1.0 suite candidate could be formed. The fixture is now treated as provenance: new

@@ -1449,6 +1449,24 @@ fn compose_targets_need_distinct_networks() {
     ]}]}});
     let e = errors(p.clone());
     assert!(has(&e, "BST-3084"), "{e:?}");
+    // Validating another environment only (deploy, status, destroy) is not blocked by it.
+    let mut q = p.clone();
+    q["spec"]["environments"].as_array_mut().unwrap().push(
+        json!({"name": "prod", "targets": [{"name": "local", "type": "compose",
+            "compose": {"networkSubnet": "10.250.0.0/24",
+                "ports": {"proxyHttp": 28000, "proxyHttps": 28443, "admin": 29000}}}]}),
+    );
+    let f = fixture(q);
+    let c = Catalog::load().unwrap();
+    let only = |env: &str| -> Vec<String> {
+        validate_stack(&f.loaded, &c, Some(env))
+            .into_iter()
+            .filter(Diagnostic::is_error)
+            .map(|d| d.code)
+            .collect()
+    };
+    assert!(!has(&only("prod"), "BST-3084"));
+    assert!(has(&only("dev"), "BST-3084"));
     p["spec"]["environments"][0]["targets"][0]["compose"]["networkSubnet"] = json!("10.232.0.0/24");
     let e = errors(p);
     assert!(!has(&e, "BST-3084"), "{e:?}");
@@ -1463,4 +1481,7 @@ fn cidr_overlap() {
     assert!(cidrs_overlap("0.0.0.0/0", "192.168.0.0/16"));
     assert!(cidrs_overlap("fd00::/64", "fd00::/64"));
     assert!(!cidrs_overlap("fd00::/64", "fd01::/64"));
+    assert!(cidrs_overlap("fd00::/48", "fd00:0:0:1::/64"));
+    assert!(!cidrs_overlap("fd00::/48", "fd00:1::/64"));
+    assert!(!cidrs_overlap("0.0.0.0/0", "::/0"));
 }

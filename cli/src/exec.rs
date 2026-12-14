@@ -1602,6 +1602,7 @@ impl<'a> Executor<'a> {
             StepKind::ComposeSecrets => self.compose_secrets(tc),
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
+                self.compose_network_subnet(tc)?;
                 let recreated = self.compose_remove_detached(tc)?;
                 if !recreated.is_empty() {
                     // Removal can take a stop grace period: check again that the project holds
@@ -2984,6 +2985,50 @@ impl<'a> Executor<'a> {
         }
         let id = out.stdout.trim();
         Ok((!id.is_empty()).then(|| id.to_string()))
+    }
+
+    /// Refuse (BST-6016) when the project's existing `bastion` network has another subnet than
+    /// the one rendered for it. Compose 2.24, and later versions for a network it created
+    /// without a configuration hash, reuse an existing network whatever its subnet, while Edge
+    /// would allow its admin API (and Nexus trust proxies) from the rendered one.
+    fn compose_network_subnet(&self, tc: &TargetCtx) -> Result<()> {
+        let project = compose::project_name(self.ctx.eff, &tc.target);
+        let network = format!("{project}_bastion");
+        let want = compose::network_subnet(self.ctx.eff, &tc.target);
+        let spec = CommandSpec::new(
+            "docker",
+            [
+                "network",
+                "inspect",
+                "--format",
+                "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+                network.as_str(),
+            ],
+        )
+        .timeout(COMPOSE_LISTING_TIMEOUT);
+        let out = self.probe(&spec)?;
+        if out.timed_out || !out.success() {
+            return Ok(());
+        }
+        let have: Vec<&str> = out.stdout.split_whitespace().collect();
+        let Some(first) = have.first() else {
+            return Ok(());
+        };
+        if have.contains(&want.as_str()) {
+            return Ok(());
+        }
+        Err(BastionError::failure(
+            "BST-6016",
+            format!(
+                "Compose network {network} has subnet {} but target {} now renders {want}: Compose may keep the existing network, and Edge would then allow its admin API from the wrong range",
+                have.join(", "),
+                tc.target.name
+            ),
+        )
+        .with_hint(format!(
+            "set compose.networkSubnet: {first} on target {} to keep the existing network, or destroy the target (volumes are kept without --delete-data) and deploy again to move it to {want}; then re-lock",
+            tc.target.name
+        )))
     }
 
     pub fn compose_ownership(&self, tc: &TargetCtx) -> Result<usize> {
