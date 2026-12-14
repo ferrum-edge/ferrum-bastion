@@ -65,6 +65,8 @@ run "database_mode_renders_complete_cloud_config" {
         "--proto '=https'",
         "until curl --fail",
         "useradd --system --gid ferrum",
+        "groupadd --system --gid 65532 ferrum",
+        "useradd --system --uid 65532 --gid ferrum",
         "systemctl enable ferrum-edge.service",
         ] : strcontains(base64decode(one([
           for f in yamldecode(output.user_data).write_files : f.content
