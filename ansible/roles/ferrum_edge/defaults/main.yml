@@ -16,12 +16,18 @@ ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c97
 ferrum_edge_mode: file # file | database | cp | dp (per host via group vars)
 ferrum_edge_namespace: ferrum
 # Non-secret FERRUM_* settings written to /etc/ferrum/ferrum-edge.env (names: ferrum-edge
-# docs/configuration.md). FERRUM_MODE, FERRUM_NAMESPACE, FERRUM_FILE_CONFIG_PATH and
-# FERRUM_DP_CP_GRPC_URLS are set by the role. Secret names are refused here.
+# docs/configuration.md). FERRUM_MODE, FERRUM_NAMESPACE, FERRUM_FILE_CONFIG_PATH,
+# FERRUM_DP_CP_GRPC_URLS are set by the role; FERRUM_DP_CONFIG_* are overridden by the variables
+# below when those are set. Secret names are refused here.
 ferrum_edge_env: {}
 # File mode: resources document on the controller. Empty: an empty (valid) document.
 ferrum_edge_config_src: ""
 ferrum_edge_cp_grpc_urls: "" # dp hosts: FERRUM_DP_CP_GRPC_URLS
+# dp hosts: how long the last applied configuration may serve while the control plane is
+# unreachable, and what happens then (FERRUM_DP_CONFIG_MAX_STALE_SECONDS,
+# FERRUM_DP_CONFIG_STALE_ACTION: fail_closed | readiness_only). Empty: Edge's default.
+ferrum_edge_dp_config_max_stale_seconds: ""
+ferrum_edge_dp_config_stale_action: ""
 
 # ---- role defaults (not written by the CLI) ---------------------------------------------------
 ferrum_edge_user: ferrum

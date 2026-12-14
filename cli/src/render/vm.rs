@@ -546,6 +546,9 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         {
             o.insert("ferrum_edge_cp_grpc_urls".into(), json!(urls.join(",")));
         }
+        if let Some(o) = dp.as_object_mut() {
+            o.extend(dp_role_vars(eff));
+        }
         files.push(yaml_file(
             ctx,
             &t.name,
@@ -587,6 +590,24 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.\n\n## Apply without Bastion\n\n```sh\nexport BASTION_SECRET_EDGE_ADMIN_JWT=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
     ));
     Ok((files, diags, r))
+}
+
+/// Data-plane role variables from `products.edge.dataPlane` (Edge
+/// `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION`, which the Kubernetes
+/// renderer passes to the chart). The `ferrum_edge` role adds them to the environment of dp hosts
+/// only. Dedicated variables, not `ferrum_edge_env`: a group's `ferrum_edge_env` would replace the
+/// common one and any `ferrum_edge_env` an external inventory sets for its data planes.
+fn dp_role_vars(eff: &Effective) -> Map<String, Value> {
+    let mut vars = Map::new();
+    if let Some(dp) = eff.products.edge.data_plane.as_ref() {
+        if let Some(s) = dp.config_max_stale_seconds {
+            vars.insert("ferrum_edge_dp_config_max_stale_seconds".into(), json!(s));
+        }
+        if let Some(a) = &dp.config_stale_action {
+            vars.insert("ferrum_edge_dp_config_stale_action".into(), json!(a));
+        }
+    }
+    vars
 }
 
 /// `BASTION_SECRET_*` variables the playbook needs for this environment (contract section 4).

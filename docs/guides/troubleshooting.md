@@ -322,6 +322,13 @@ secret values redacted. Rerun with `-v` to see every command line. For Helm, `he
 <release>` and `kubectl get events` in the target namespace usually show the cause; for Compose,
 `docker compose --project-name <stack>_<env> logs`.
 
+When Compose fails to publish a port (`port is already allocated`), Docker can leave the container
+created but attached to no network; `docker compose up` would keep it as it is, unable to reach
+PostgreSQL. Free the port and resume: before `up`, `deploy` removes the project's containers that
+carry this target's ownership labels and are attached to no network (and only those; volumes and
+the other containers are untouched), so Compose creates them again. The step reports them as
+`recreated <container>`.
+
 ### A command timed out (BST-6003, exit 1)
 
 Every external command, and every Helm and Compose wait, has a timeout of 600 seconds by default.

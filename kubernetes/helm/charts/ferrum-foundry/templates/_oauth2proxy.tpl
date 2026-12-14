@@ -38,6 +38,15 @@
         secretKeyRef:
           name: {{ $root.Values.auth.existingSecret }}
           key: trusted-proxy-secret
+    {{- if not $o.roleClaim }}
+    # Fixed identity headers (alpha-config fromEnv): plain values, not secrets.
+    - name: FOUNDRY_IDENTITY_ROLE
+      value: {{ $o.role | quote }}
+    {{- end }}
+    {{- if and (not $o.namespacesClaim) $o.namespaces }}
+    - name: FOUNDRY_IDENTITY_NAMESPACES
+      value: {{ $o.namespaces | quote }}
+    {{- end }}
   ports:
     - name: proxy
       containerPort: {{ include "ferrum-foundry.proxyPort" $root }}
