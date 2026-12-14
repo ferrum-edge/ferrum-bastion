@@ -218,6 +218,16 @@ expect_refused "foundry ingress without identity proxy" "without an identity-awa
 expect_refused "foundry grace period <= shutdown timeout" "must exceed FERRUM_SHUTDOWN_TIMEOUT" "$FOUNDRY" -f "$FOUNDRY_CI" --set terminationGracePeriodSeconds=5
 expect_refused "foundry reserved extraEnv" "extraEnv must not set FERRUM_JWT_SECRET" "$FOUNDRY" -f "$FOUNDRY_CI" --set 'extraEnv[0].name=FERRUM_JWT_SECRET' --set 'extraEnv[0].value=x'
 expect_refused "foundry unknown values key (strict schema)" "additional properties" "$FOUNDRY" -f "$FOUNDRY_CI" --set notAKey=true
+# Foundry custom identity claims must be loaded into the oauth2-proxy session (#13): every custom
+# userClaim/roleClaim/namespacesClaim is listed in the provider's additionalClaims.
+if helm template t "$FOUNDRY" -f "$FOUNDRY/ci/oauth2-sidecar-values.yaml" --namespace ferrum \
+    --kube-version "$KUBE_VERSION" --set oauth2Proxy.userClaim=qa_login \
+    --set oauth2Proxy.roleClaim=qa_access --set oauth2Proxy.namespacesClaim=qa_namespaces 2>/dev/null \
+    | grep -A3 -- 'additionalClaims:$' | tr -d ' ' | tr '\n' ' ' | grep -q -- '-qa_login -qa_access -qa_namespaces'; then
+  ok "ferrum-foundry: custom identity claims are listed in additionalClaims"
+else
+  bad "ferrum-foundry: custom identity claims are missing from additionalClaims"
+fi
 expect_refused "nexus missing publicUrl" "publicUrl is required" "$NEXUS" -f "$NEXUS_CI" --set publicUrl=
 expect_refused "nexus postgres without db secret" "requires database.existingSecret" "$NEXUS" -f "$NEXUS_CI" --set database.existingSecret=
 expect_refused "nexus empty image digest" "digest is required" "$NEXUS" -f "$NEXUS_CI" --set image.digest=

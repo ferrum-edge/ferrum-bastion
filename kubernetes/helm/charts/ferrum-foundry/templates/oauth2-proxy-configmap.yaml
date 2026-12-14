@@ -40,6 +40,17 @@ data:
         allowedGroups:
           {{- toYaml . | nindent 10 }}
         {{- end }}
+        {{- /* Session fields oauth2-proxy v7 serves to claimSource itself (SessionState.GetClaim). */}}
+        {{- $builtin := list "user" "email" "groups" "preferred_username" "access_token" "id_token" "refresh_token" "created_at" "expires_on" }}
+        {{- $claims := list }}
+        {{- range (list $o.userClaim $o.roleClaim $o.namespacesClaim) }}
+        {{- if and . (not (has . $builtin)) }}{{ $claims = append $claims . }}{{ end }}
+        {{- end }}
+        {{- with ($claims | uniq) }}
+        # oauth2-proxy keeps only listed custom claims in the session; claimSource below reads them.
+        additionalClaims:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
         oidcConfig:
           issuerURL: {{ $o.issuerUrl | quote }}
           emailClaim: email
