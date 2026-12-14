@@ -412,9 +412,22 @@ ferrum-bastion destroy --env staging --confirm staging --delete-data
 
 Without `--delete-data`, `destroy` uninstalls the Helm releases in reverse order and deletes
 Bastion's ExternalSecrets and Certificates with the Secrets their controllers wrote for them, the
-Bastion-managed Secrets (including generated TLS), the file-mode ConfigMap and the Lease.
-PersistentVolumeClaims are kept. `--delete-data` also deletes the PVCs of `ferrum-postgres` and
-`ferrum-nexus`, and the namespace if Bastion created it. Referenced Secrets and databases are never
+Bastion-managed Secrets (including generated TLS), the file-mode ConfigMap and the Lease. It keeps
+the data and what is needed to use it again: the PersistentVolumeClaims; the generated PostgreSQL
+superuser password in `ferrum-postgres-credentials` (or, when that Secret is missing or has no
+`postgres-password`, the managed-database URL Secrets `ferrum-edge-db` / `ferrum-nexus-db` that
+carry it); and the Nexus secret key, in `ferrum-nexus-credentials` or, when an ExternalSecret
+supplied it, in the immutable `ferrum-nexus-key-<fingerprint>` copy, with the
+`ferrum-nexus-key-marker` ConfigMap. Each kept Secret is reported as `skipped` (the reason is in
+the `detail` field of `-o json`). `--delete-data` also deletes the PVCs of `ferrum-postgres` and
+`ferrum-nexus` and those Secrets. When a PVC deletion fails or one of those PVCs survives (for
+example one restored without Bastion's ownership labels), it keeps the Secrets that data needs (the
+PostgreSQL password for a surviving `ferrum-postgres` PVC; the Nexus key and marker when the
+surviving PVC holds Nexus data); it also keeps a generated Nexus key and its marker when Nexus used
+a referenced external database. It deletes the namespace only if Bastion created it
+(`kubernetes.createNamespace`): a namespace that still holds objects without this stack
+environment's ownership labels, or objects `destroy` kept, stays and is reported. Deleting the
+namespace deletes whatever else carries those labels. Referenced Secrets and databases are never
 touched. Protected environments also need `--allow-protected`.
 
 ## See also

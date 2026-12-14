@@ -231,6 +231,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The Kubernetes getting-started guide's teardown section now says what `destroy` keeps: without
+  `--delete-data` it keeps `ferrum-postgres-credentials`, `ferrum-nexus-credentials` and
+  `ferrum-nexus-key-marker` (and sometimes the `ferrum-edge-db` / `ferrum-nexus-db` URL Secrets)
+  next to the PVCs, and with `--delete-data` it keeps a Bastion-created namespace that still holds
+  objects Bastion does not own. It said all Bastion-managed Secrets and the namespace were deleted.
 - Migration onboarding: HTTPS-only routes whose source names no certificate (for example Kong routes
   with `protocols: [https]`, or `--tls-only`) stopped at step 5 with "ferrum.conf enables no proxy
   listener", even with `--tls-cert`/`--tls-key`. ferrum-migrate turns plaintext off and leaves the
