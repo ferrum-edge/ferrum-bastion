@@ -277,6 +277,13 @@ All notable changes to this project are documented here. The format follows
   `docker compose` plugin or `docker-compose` binary and reports a `compose` row against the new
   `compose` minimum (2.24) in `catalog/dependencies.yaml`, failing (exit 6) when a stack with a
   Compose target finds an older Compose. It only printed which Compose program it found.
+- Compose applies `products.edge.admin.readOnly` and `jwtAudience`, and VM targets apply `readOnly`.
+  Both were dropped while `validate` reported no warning. On Compose they go to the runtime env
+  files: `FERRUM_ADMIN_READ_ONLY` and `FERRUM_ADMIN_JWT_AUDIENCE` to `edge.env`, and the audience
+  also to `foundry.env` (`FERRUM_JWT_AUDIENCE`) and `nexus.env` (`FERRUM_ADMIN_JWT_AUDIENCE`), as on
+  VM and Kubernetes targets. `admin.allowedCidrs`, which the Compose bundle cannot apply (its admin
+  allowlist is fixed to loopback and the private network), is now refused on Compose targets
+  (BST-3110) instead of being dropped.
 - On Compose, the `local` profile's Nexus public origin (`FERRUM_NEXUS_PUBLIC_URL`) follows
   `compose.ports.nexus`: the profile pinned `products.nexus.publicUrl` to
   `http://127.0.0.1:8787`, which won over the port-derived default, so Nexus on another host port
