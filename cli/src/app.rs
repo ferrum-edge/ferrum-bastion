@@ -8223,13 +8223,41 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
         }
         rows.push(json!({"tool": id, "program": prog, "required": required, "found": found, "version": version, "minimum": minimum, "ok": ok}));
     }
-    let compose = if uses(TargetType::Compose) || stack.is_none() {
+    let compose_probed = uses(TargetType::Compose) || stack.is_none();
+    let compose = if compose_probed {
         exec::detect_compose(s.runner).ok()
     } else {
         None
     };
-    if uses(TargetType::Compose) && compose.is_none() {
-        fail = true;
+    if compose_probed {
+        // The Compose version (plugin or standalone binary) against the catalog minimum: the
+        // bundle relies on Compose features newer than the Engine check alone guarantees.
+        let required = uses(TargetType::Compose);
+        let minimum = catalog.tool_minimum("compose").map(str::to_string);
+        let (program, version) = match compose.as_deref() {
+            Some([prog, pre @ ..]) => {
+                let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
+                args.extend(["version", "--short"]);
+                let version = s
+                    .runner
+                    .run(&CommandSpec::new(prog, args).timeout(Duration::from_secs(20)))
+                    .ok()
+                    .filter(CommandOutput::success)
+                    .and_then(|o| version_of(&o.stdout));
+                (compose.as_ref().map(|c| c.join(" ")), version)
+            }
+            _ => (None, None),
+        };
+        let found = program.is_some();
+        let ok = found
+            && match (&version, &minimum) {
+                (Some(v), Some(m)) => crate::util::version_at_least(v, m),
+                _ => true,
+            };
+        if required && !ok {
+            fail = true;
+        }
+        rows.push(json!({"tool": "compose", "program": program.unwrap_or_else(|| "docker compose".into()), "required": required, "found": found, "version": version, "minimum": minimum, "ok": ok}));
     }
     let mut human = String::new();
     for r in &rows {
