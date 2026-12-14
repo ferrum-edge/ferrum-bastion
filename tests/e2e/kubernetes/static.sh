@@ -178,6 +178,20 @@ else
   bad "ferrum-nexus: the bootstrap-token secretKeyRef is not optional (pods fail without the key)"
 fi
 
+# 3d. Foundry's fixed identity headers reach oauth2-proxy as plain values (#12): oauth2-proxy v7 does
+# not base64-decode secretSource.value, so fixed values come from env (fromEnv). The sign-in itself is
+# covered by tests/integration/foundry-oidc/run.sh.
+foundry_identity="$OUT/rendered-foundry-identity.yaml"
+if helm template t "$K8S/helm/charts/ferrum-foundry" -f "$K8S/helm/charts/ferrum-foundry/ci/oauth2-sidecar-values.yaml" \
+    --namespace ferrum --kube-version "$KUBE_VERSION" >"$foundry_identity" 2>/dev/null \
+    && ! grep -A1 -- '- secretSource:' "$foundry_identity" | grep -q 'value:' \
+    && grep -A1 -- '- name: FOUNDRY_IDENTITY_ROLE$' "$foundry_identity" | grep -q 'value: "operator"' \
+    && grep -A1 -- '- name: FOUNDRY_IDENTITY_NAMESPACES$' "$foundry_identity" | grep -q 'value: "ferrum"'; then
+  ok "ferrum-foundry: fixed role and namespaces are injected unencoded (fromEnv)"
+else
+  bad "ferrum-foundry: fixed role/namespaces are not injected as plain fromEnv values"
+fi
+
 # 4. Negative renders: each must FAIL with the expected message --------------------------------------
 FOUNDRY="$K8S/helm/charts/ferrum-foundry"
 NEXUS="$K8S/helm/charts/ferrum-nexus"

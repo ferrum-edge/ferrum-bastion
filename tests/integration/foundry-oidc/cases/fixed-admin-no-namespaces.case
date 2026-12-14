@@ -1,0 +1,4 @@
+# Fixed admin role with no namespace list: X-Ferrum-Namespaces is not injected (#12).
+HELM_ARGS=(--set oauth2Proxy.role=admin --set oauth2Proxy.namespaces=)
+EXPECT_ROLE=admin
+EXPECT_NAMESPACES=

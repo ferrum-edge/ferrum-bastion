@@ -286,6 +286,15 @@ All notable changes to this project are documented here. The format follows
   `ClusterIssuer`, the schema defaults (was `SecretStore` / `Issuer`).
 - `validate` reports `frontendTls.mode: cert-manager` on Kubernetes targets (BST-4104) instead of
   leaving it to `render`.
+- `tests/integration/foundry-oidc/run.sh` (`make test-foundry-oidc`): signs in through the
+  `ferrum-foundry` chart's rendered oauth2-proxy configuration with the catalog-pinned oauth2-proxy
+  image and a test OIDC provider, and checks the identity headers Foundry receives (one case per
+  file under `cases/`).
+- Foundry on Kubernetes: the fixed `role` and `namespaces` of `foundry.oidc` reached Foundry
+  base64-encoded (`dmlld2Vy` for `viewer`), so every sign-in without `roleClaim` ended in HTTP 401
+  from `/api/auth/session`. oauth2-proxy v7 forwards `secretSource.value` bytes as written; the chart
+  now passes the fixed values as plain `FOUNDRY_IDENTITY_ROLE` / `FOUNDRY_IDENTITY_NAMESPACES`
+  environment variables of the oauth2-proxy container and injects them with `fromEnv` (#12).
 - `--resume` plans and gates infrastructure again before applying, and every run uses its own plan
   file (`bastion-<run-id>.tfplan`), so a resumed run never applies a plan that was not gated.
   Resuming a provision whose apply had failed now reaches apply.

@@ -1,0 +1,4 @@
+# Default fixed role and the Edge namespace, no claims from the identity provider (#12).
+HELM_ARGS=(--set oauth2Proxy.role=viewer --set oauth2Proxy.namespaces=ferrum)
+EXPECT_ROLE=viewer
+EXPECT_NAMESPACES=ferrum
