@@ -29,6 +29,8 @@
 #      the run exits 7 (acceptance failed) by design; the other three routes pass
 #   N  (ANVIL_BIN set) case H with --acceptance anvil: the refused placeholder is still probed (503)
 #   O  (ANVIL_BIN set) two hosts sharing one path, the second backend closed: exit 7, both hosts probed
+#   P  (ANVIL_BIN set) Traefik example whose only route is a refused placeholder, --acceptance anvil:
+#      empty suite, Anvil not run, the placeholder answers 503, exit 0
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,7 +73,7 @@ foreign_cid=""
 created_net_id=""
 created_stub_cids=()
 cleanup() {
-  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-o; do
+  for n in it-a it-b it-g it-h it-j it-l1 it-l2 it-m it-n it-o it-p; do
     if [ -f "$work/$n/.ferrum-migration-onboarding" ] && {
       [ -s "$work/$n/05-evaluation/container.id" ] ||
       [ -s "$work/$n/05-evaluation/network.id" ] ||
@@ -356,7 +358,7 @@ check M 0 "$m_td2_rc" "retry teardown succeeds after detaching extra container"
 network_absent() { ! docker network inspect "$1" >/dev/null 2>&1; }
 expect_true M "legacy bridge network removed on retry" network_absent "$m_net_id"
 
-# --- cases N and O (Anvil) ---------------------------------------------------------------------------
+# --- cases N, O and P (Anvil) ---------------------------------------------------------------------------
 # Anvil acceptance must still probe every route: refused placeholders have to answer exactly 503, and
 # routes that share a path on different hosts each need their own result (issues #40 and #41).
 one_row_per_route() {  # one_row_per_route <workdir>
@@ -406,8 +408,17 @@ EOF
   expect_true O "the route on its own path went through Anvil" \
     grep -q "^kong-pay$(printf '\t').*PASS$(printf '\t')200$(printf '\t')-$(printf '\t')anvil step" "$work/it-o/06-acceptance/results.tsv"
   expect_true O "one results row per route" one_row_per_route "$work/it-o"
+  # Only a refused placeholder (default converter options): the suite is empty and Anvil must not run.
+  cp "$checkout/tests/fixtures/traefik/dynamic.toml" "$work/dynamic.toml"
+  rc="$(run_case it-p "$work/case-p.log" --from traefik --input "$work/dynamic.toml" --accept-review-required \
+    --deploy-via container --acceptance anvil --eval-network "$NET" --http-port 18192 --https-port 18555 --teardown-after)"
+  check P 0 "$rc" "Traefik example with only a refused placeholder and Anvil acceptance"
+  expect_true P "refused placeholder traefik-api-refused answered 503" \
+    grep -q "^traefik-api-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-p/06-acceptance/results.tsv"
+  expect_true P "Anvil was not run on the empty suite" test ! -e "$work/it-p/06-acceptance/anvil"
+  expect_true P "one results row per route" one_row_per_route "$work/it-p"
 else
-  note "SKIP N, O: ANVIL_BIN not set"
+  note "SKIP N, O, P: ANVIL_BIN not set"
 fi
 
 note "failures: $failures"

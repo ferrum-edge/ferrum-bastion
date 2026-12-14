@@ -676,12 +676,12 @@ probe() {  # probe <host> <path> -> prints "<code>\t<x-gateway-error>"
   hdr="$(mktemp)"
   if [ "$scheme" = https ]; then
     target="localhost"; [ -n "$host" ] && target="$host"
-    code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --path-as-is \
+    code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --noproxy '*' --path-as-is \
       "${curl_tls[@]}" --resolve "$target:$host_port:127.0.0.1" "https://$target:$host_port$path" 2>/dev/null || true)"
   else
     local hargs=()
     [ -n "$host" ] && hargs=(-H "Host: $host")
-    code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --path-as-is \
+    code="$(curl -sS -o /dev/null -D "$hdr" -w '%{http_code}' --max-time "$probe_timeout" --noproxy '*' --path-as-is \
       "${hargs[@]+"${hargs[@]}"}" "http://127.0.0.1:$host_port$path" 2>/dev/null || true)"
   fi
   gwerr="$(tr -d '\r' <"$hdr" | sed -n 's/^[Xx]-[Gg]ateway-[Ee]rror: *//p' | tail -n1)"
