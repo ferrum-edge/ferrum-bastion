@@ -1433,8 +1433,10 @@ fn ownership_helpers(
     s.push_str("helm_force_conflicts() {\n");
     s.push_str("  local meta\n");
     s.push_str("  HELM_FORCE=''\n");
-    s.push_str("  meta=$(helm get metadata \"$1\" --namespace \"$NAMESPACE\" --output json 2>/dev/null) || return 0\n");
-    s.push_str("  if grep -Eq '\"applyMethod\"[[:space:]]*:[[:space:]]*\"ssa\"' <<<\"$meta\"; then\n    HELM_FORCE=1\n  fi\n");
+    // YAML, so the top-level key is the only unindented `applyMethod:` line (release labels and
+    // chart annotations are nested, indented maps that may hold any key).
+    s.push_str("  meta=$(helm get metadata \"$1\" --namespace \"$NAMESPACE\" --output yaml 2>/dev/null) || return 0\n");
+    s.push_str("  if grep -Eqx \"applyMethod: *['\\\"]?ssa['\\\"]?\" <<<\"$meta\"; then\n    HELM_FORCE=1\n  fi\n");
     s.push_str("}\n");
     if controlled {
         s.push_str("# check_owned KIND RESOURCE NAME SECRET [present]: refuse an ExternalSecret or Certificate, or the\n# Secret its controller writes, that Bastion does not own: the Secret must be absent, carry the\n# labels, or have been written by that controller for this stack environment's object.\n");

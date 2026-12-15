@@ -6744,20 +6744,23 @@ fn kubernetes_rendered_deploy_script_forces_conflicts_only_for_server_side_relea
             .to_string()
     };
 
-    // Helm 4, server-side applied (compact and indented JSON): the conflict is forced.
+    // Helm 4, server-side applied (`helm get metadata --output yaml`): the conflict is forced.
+    const YAML: &str = "appVersion: 1.0.1\nchart: ferrum-gateway\ndeployedAt: \"2026-12-01T00:00:00Z\"\nlabels:\n  bastion.ferrumedge.com/stack: shop\nname: ferrum-edge\nnamespace: ferrum\nrevision: 2\nstatus: deployed\nversion: 1.0.1\n";
     for meta in [
-        r#"{"name":"ferrum-edge","revision":2,"status":"deployed","applyMethod":"ssa"}"#,
-        "{\n  \"name\": \"ferrum-edge\",\n  \"applyMethod\": \"ssa\"\n}",
+        format!("{YAML}applyMethod: ssa\n"),
+        format!("applyMethod: \"ssa\"\n{YAML}"),
     ] {
-        let line = upgrade(&owned(Some(meta)));
+        let line = upgrade(&owned(Some(&meta)));
         assert!(line.contains(" --force-conflicts --labels "), "{line}");
     }
-    // Helm 4 client-side, Helm 3 (no applyMethod), and a release not installed yet: no flag.
+    // Helm 4 client-side (also with a nested label or annotation that reads `applyMethod: ssa`),
+    // Helm 3 (no applyMethod), and a release not installed yet: no flag.
+    let csa = format!("{YAML}applyMethod: csa\n");
+    let nested = format!("annotations:\n  applyMethod: ssa\n{YAML}applyMethod: csa\n");
     for objects in [
-        owned(Some(r#"{"name":"ferrum-edge","applyMethod":"csa"}"#)),
-        owned(Some(
-            r#"{"name":"ferrum-edge","revision":2,"status":"deployed"}"#,
-        )),
+        owned(Some(&csa)),
+        owned(Some(&nested)),
+        owned(Some(YAML)),
         owned(None),
         Vec::new(),
     ] {

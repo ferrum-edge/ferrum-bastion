@@ -413,8 +413,8 @@ check_release() {
 helm_force_conflicts() {
   local meta
   HELM_FORCE=''
-  meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output json 2>/dev/null) || return 0
-  if grep -Eq '"applyMethod"[[:space:]]*:[[:space:]]*"ssa"' <<<"$meta"; then
+  meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output yaml 2>/dev/null) || return 0
+  if grep -Eqx "applyMethod: *['\"]?ssa['\"]?" <<<"$meta"; then
     HELM_FORCE=1
   fi
 }

@@ -1193,6 +1193,10 @@ mod tests {
         ));
         // Helm 4 client-side release, Helm 3 (no applyMethod), and anything unparseable.
         assert!(!helm_metadata_server_side(r#"{"applyMethod":"csa"}"#));
+        // Only the top-level key counts, not a release label or chart annotation of that name.
+        assert!(!helm_metadata_server_side(
+            r#"{"labels":{"applyMethod":"ssa"},"annotations":{"applyMethod":"ssa"},"applyMethod":"csa"}"#
+        ));
         assert!(!helm_metadata_server_side(
             r#"{"name":"ferrum-edge","revision":3,"status":"deployed"}"#
         ));
