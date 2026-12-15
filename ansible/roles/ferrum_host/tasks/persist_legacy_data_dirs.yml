@@ -6,6 +6,7 @@
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
       - -c
       - |
         import json, os, re, secrets, stat, sys
@@ -213,6 +214,7 @@
       - "{{ ferrum_host_config_dir }}/bastion.json"
       - "{{ ferrum_host_dir_id_file | default('.bastion-id') }}"
       - "{{ ferrum_host_legacy_persist_bindings | default({}) | to_json }}"
+    chdir: /
   register: ferrum_host_persist_legacy_result
   changed_when: ferrum_host_persist_legacy_result.stdout | trim == 'CHANGED'
   when:

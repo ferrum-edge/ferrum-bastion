@@ -7,6 +7,7 @@
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
       - -c
       - |
         import json, os, re, stat, sys
@@ -571,6 +572,7 @@
       - "{{ (ferrum_host_adopt_legacy_target_hosts | default(bastion_adopt_legacy_target_hosts | default([]))) | to_json }}"
       - "{{ inventory_hostname }}"
       - "{{ ferrum_host_config_dir | default('/etc/ferrum') }}/bastion.json"
+    chdir: /
   register: ferrum_host_remove_dir_result
   changed_when: ferrum_host_remove_dir_result.stdout | trim == 'CHANGED'
   when:

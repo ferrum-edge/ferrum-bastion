@@ -21,6 +21,7 @@
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
       - -c
       - |
         import json, os, re, sys
@@ -130,6 +131,7 @@
       - "{{ ferrum_nexus_host_record_path }}"
       - "{{ ferrum_nexus_edge_unit_path }}"
       - "{{ ferrum_nexus_mountinfo_path }}"
+    chdir: /
   register: ferrum_nexus_relabel_inspect
   changed_when: false
   check_mode: false

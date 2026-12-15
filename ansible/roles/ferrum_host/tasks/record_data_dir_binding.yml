@@ -10,6 +10,7 @@
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
       - -c
       - |
         import json, os, re, secrets, stat, sys
@@ -411,6 +412,7 @@
            else ferrum_host_nexus_unit_path | default('/etc/systemd/system/ferrum-nexus.service') }}
       - "{{ (ferrum_host_binding_groups | default([])) | to_json }}"
       - "{{ (ferrum_host_binding_container | default({})) | to_json }}"
+    chdir: /
   register: ferrum_host_record_binding_result
   changed_when: ferrum_host_record_binding_result.stdout | trim == 'CHANGED'
   when: not ansible_check_mode
