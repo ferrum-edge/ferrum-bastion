@@ -17,6 +17,7 @@
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
       - -c
       - |
         import json, os, stat, sys
@@ -139,6 +140,7 @@
       - "{{ bastion_stack }}"
       - "{{ bastion_environment }}"
       - "{{ ferrum_host_target }}"
+    chdir: /
   register: ferrum_host_mark_kept_result
   changed_when: ferrum_host_mark_kept_result.stdout | trim == 'CHANGED'
   when:

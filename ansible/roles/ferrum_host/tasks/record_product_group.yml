@@ -10,6 +10,7 @@
   ansible.builtin.command:
     argv:
       - "{{ ansible_python_interpreter | default('python3') }}"
+      - -I
       - -c
       - |
         import json, os, sys
@@ -55,6 +56,7 @@
         {{ (ferrum_host_record_groups if ((ferrum_host_record_groups | default([]) | length) > 0)
             else ([ferrum_host_record_group] if (ferrum_host_record_group | default('') | length > 0) else [])) | to_json }}
       - "{{ (ferrum_host_record_container | default({})) | to_json }}"
+    chdir: /
   register: ferrum_host_record_group_result
   changed_when: ferrum_host_record_group_result.stdout | trim == 'CHANGED'
   when: not ansible_check_mode

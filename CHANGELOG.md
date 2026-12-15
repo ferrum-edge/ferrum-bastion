@@ -237,6 +237,21 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- A first Ansible run on a host the `edge-cloud-init` module installed in file mode no longer
+  repoints Edge at a resources document that was never installed. The `ferrum_edge` role wrote
+  `ferrum-edge.env` (`FERRUM_FILE_CONFIG_PATH=/etc/ferrum/resources.yaml`, where cloud-init serves
+  `/etc/ferrum/config.yaml`), the binary and the unit before it validated and installed the
+  document, so a document that failed `ferrum-edge validate`, or a missing `ferrum_edge_config_src`,
+  left a host that could not restart. The role now validates the document with the release the run
+  installs (the sha256-verified staged binary, now mode 0700 in the root-only download directory,
+  or the pinned image), on a private copy and on every run, and installs it before the binary, the
+  unit or the settings change. An unchanged document after a release change, or one already in
+  place on the host, is checked too; a directory as `ferrum_edge_config_src` (copied without
+  validation before) is refused; and the container validation keeps the document's extension
+  (Edge picks its parser by it). On hosts
+  the role installed earlier, `drift.yml` reports the staged binary's mode once, until the next
+  `site.yml` or `upgrade.yml`. Covered by a cloud-init file-mode scenario in
+  `tests/integration/ansible/run.sh`.
 - The Ansible roles no longer renumber an existing `ferrum` account. On a host the
   `edge-cloud-init` module installed (system IDs), `upgrade.yml` changed the group to 65532, then
   failed to change the UID under the running Edge, and the next restart could not read the
@@ -690,6 +705,10 @@ All notable changes to this project are documented here. The format follows
     plane runs the new release; rotate `edgeAdminJwtViewer` too if declared. With the hand-usable
     `distributed` profile, also replace the control plane's gRPC server key (`ferrum-cp-grpc-tls`).
     Bastion does not rotate secrets itself (`docs/security/secrets.md`, "Rotation").
+- The Ansible roles run their inline Python helpers (as root) with `python3 -I` from `/`
+  (`chdir: /`), so a `json.py` or similar file in the connecting user's working directory, or a
+  `PYTHON*` variable, can no longer change what they import. `tests/unit/test_ansible_python_helpers.py`
+  fails on any Python helper in `ansible/` that runs without both.
 - `ferrum-foundry` chart: the bundled oauth2-proxy now always strips a client-supplied
   `X-Ferrum-Namespaces` header. When neither `oauth2Proxy.namespaces` nor
   `oauth2Proxy.namespacesClaim` was set (for example a role taken from `oauth2Proxy.roleClaim`),

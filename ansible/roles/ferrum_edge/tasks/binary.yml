@@ -1,24 +1,4 @@
-- name: Create the download directory
-  ansible.builtin.file:
-    path: "{{ ferrum_edge_download_dir }}"
-    state: directory
-    owner: root
-    group: root
-    mode: "0700"
-
-# get_url checks the sha256 of the downloaded file before it is moved into place; a staged
-# file with the right digest is not downloaded again. Nothing is installed from an unverified file.
-- name: Download the release binary and verify its sha256
-  ansible.builtin.get_url:
-    url: "{{ ferrum_edge_asset_url }}"
-    dest: "{{ ferrum_edge_staged_binary }}"
-    checksum: "sha256:{{ ferrum_edge_expected_sha256 }}"
-    owner: root
-    group: root
-    mode: "0600"
-    timeout: "{{ ferrum_edge_download_timeout }}"
-  register: ferrum_edge_download
-
+# The verified binary staged by tasks/binary_fetch.yml.
 - name: Install the verified binary
   ansible.builtin.copy:
     src: "{{ ferrum_edge_staged_binary }}"
