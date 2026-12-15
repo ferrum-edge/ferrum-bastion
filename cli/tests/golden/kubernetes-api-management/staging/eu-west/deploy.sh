@@ -409,6 +409,19 @@ check_release() {
   fi
   refuse "Helm release $NAMESPACE/$name exists and was not created by Bastion for shop/staging (it lacks the release labels $RELEASE_LABELS; BST-5302): uninstall or rename that release, or deploy this target to another namespace"
 }
+# helm_force_conflicts NAME: HELM_FORCE=1 when Helm last applied release NAME server-side (Helm 4
+# reports applyMethod ssa). Its upgrade then passes --force-conflicts so the rendered values win
+# over fields another manager took over (for example .spec.replicas after `kubectl scale`), as
+# Helm 3's three-way merge does. Helm 3, client-side releases and a release not installed yet
+# get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release.
+helm_force_conflicts() {
+  local meta
+  HELM_FORCE=''
+  meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output json 2>/dev/null) || return 0
+  if grep -Eq '"applyMethod"[[:space:]]*:[[:space:]]*"ssa"' <<<"$meta"; then
+    HELM_FORCE=1
+  fi
+}
 # create_absent FILE: create the objects of FILE that do not exist yet; an existing one is
 # left as it is (AlreadyExists), any other error stops the script.
 create_absent() {
@@ -683,16 +696,20 @@ run_under_lease create_absent "$TARGET_BINDING_FILE"
 check_target_binding present
 reconcile_namespace
 verify_nexus_key_against_binding
+helm_force_conflicts ferrum-postgres
 check_release ferrum-postgres '^(ferrum-postgres)$'
-run_under_lease helm upgrade --install ferrum-postgres helm/charts/bastion-postgres --namespace "$NAMESPACE" -f values/ferrum-postgres.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-postgres helm/charts/bastion-postgres --namespace "$NAMESPACE" -f values/ferrum-postgres.yaml ${HELM_FORCE:+--force-conflicts} --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm_force_conflicts ferrum-edge
 check_release ferrum-edge '^(ferrum-edge)$'
-run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml ${HELM_FORCE:+--force-conflicts} --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm_force_conflicts ferrum-foundry
 check_release ferrum-foundry '^(ferrum-foundry)$'
-run_under_lease helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-foundry helm/charts/ferrum-foundry --namespace "$NAMESPACE" -f values/ferrum-foundry.yaml ${HELM_FORCE:+--force-conflicts} --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+helm_force_conflicts ferrum-nexus
 check_release ferrum-nexus '^(ferrum-nexus)$'
 upgrade_nexus_release() {
   check_nexus_key_current
-  helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
+  helm upgrade --install ferrum-nexus helm/charts/ferrum-nexus --namespace "$NAMESPACE" -f values/ferrum-nexus.yaml ${HELM_FORCE:+--force-conflicts} --labels bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop --wait --timeout "$HELM_TIMEOUT"
   check_nexus_key_current
 }
 run_under_lease upgrade_nexus_release

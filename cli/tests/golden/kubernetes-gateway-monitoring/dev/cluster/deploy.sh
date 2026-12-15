@@ -431,6 +431,19 @@ check_release() {
   fi
   refuse "Helm release $NAMESPACE/$name exists and was not created by Bastion for edge-monitored/dev (it lacks the release labels $RELEASE_LABELS; BST-5302): uninstall or rename that release, or deploy this target to another namespace"
 }
+# helm_force_conflicts NAME: HELM_FORCE=1 when Helm last applied release NAME server-side (Helm 4
+# reports applyMethod ssa). Its upgrade then passes --force-conflicts so the rendered values win
+# over fields another manager took over (for example .spec.replicas after `kubectl scale`), as
+# Helm 3's three-way merge does. Helm 3, client-side releases and a release not installed yet
+# get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release.
+helm_force_conflicts() {
+  local meta
+  HELM_FORCE=''
+  meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output json 2>/dev/null) || return 0
+  if grep -Eq '"applyMethod"[[:space:]]*:[[:space:]]*"ssa"' <<<"$meta"; then
+    HELM_FORCE=1
+  fi
+}
 # create_absent FILE: create the objects of FILE that do not exist yet; an existing one is
 # left as it is (AlreadyExists), any other error stops the script.
 create_absent() {
@@ -494,5 +507,6 @@ kubectl -n "$NAMESPACE" create configmap ferrum-edge-resources --from-file=confi
 run_under_lease create_absent "$CONFIG_DIR/edge-resources.yaml"
 check_object ConfigMap configmap ferrum-edge-resources BST-5304 present
 run_under_lease apply -f "$CONFIG_DIR/edge-resources.yaml"
+helm_force_conflicts ferrum-edge
 check_release ferrum-edge '^(ferrum-edge)$'
-run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --set-string "podAnnotations.bastion\.ferrumedge\.com/config-sha256=$EDGE_CONFIG_SHA256" --labels bastion.ferrumedge.com/environment=dev,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=edge-monitored --wait --timeout "$HELM_TIMEOUT"
+run_under_lease helm upgrade --install ferrum-edge helm/vendor/ferrum-gateway --namespace "$NAMESPACE" -f values/ferrum-edge.yaml --set-string "podAnnotations.bastion\.ferrumedge\.com/config-sha256=$EDGE_CONFIG_SHA256" ${HELM_FORCE:+--force-conflicts} --labels bastion.ferrumedge.com/environment=dev,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=edge-monitored --wait --timeout "$HELM_TIMEOUT"

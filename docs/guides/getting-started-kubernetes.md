@@ -312,6 +312,15 @@ it between CI jobs. The CI templates and the approved-plan comparison are descri
 
 - `ferrum-bastion drift --env staging` compares live Helm values with the last deployment;
   `--fail-on-drift` exits 1 when something drifted. A redeploy repairs drift.
+- A redeploy also restores fields someone changed by hand on the rendered objects, for example a
+  replica count set with `kubectl scale`, with Helm 3.14+ and Helm 4 alike. Helm 4 installs
+  releases with server-side apply, which refuses to overwrite a field another field manager
+  (here `kubectl`) owns; before each upgrade Bastion (and the rendered `deploy.sh`) reads
+  `helm get metadata` and passes `--force-conflicts` when it reports `applyMethod: ssa`. Helm 3
+  and releases applied client-side restore those fields through Helm's three-way merge and get no
+  flag. Bastion renders a fixed replica count, so do not attach your own HorizontalPodAutoscaler to
+  a Bastion-managed Deployment: every redeploy resets it to the configured count, with either
+  Helm version.
 - `ferrum-bastion diff --env staging` shows a unified diff between a fresh render and the last
   deployed render.
 - A second `deploy` with no change restarts no pod. Helm still records a new revision for each
