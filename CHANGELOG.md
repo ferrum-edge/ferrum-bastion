@@ -244,10 +244,11 @@ All notable changes to this project are documented here. The format follows
   document, so a document that failed `ferrum-edge validate`, or a missing `ferrum_edge_config_src`,
   left a host that could not restart. The role now validates the document with the release the run
   installs (the sha256-verified staged binary, now mode 0700 in the root-only download directory,
-  or the pinned image) and installs it before the binary, the unit or the settings change. Every
-  run also validates a private copy of the live document with that release, so an unchanged
-  document after a release change, or one already in place on the host, is checked too, and a
-  directory as `ferrum_edge_config_src` (copied without validation before) is refused. On hosts
+  or the pinned image), on a private copy and on every run, and installs it before the binary, the
+  unit or the settings change. An unchanged document after a release change, or one already in
+  place on the host, is checked too; a directory as `ferrum_edge_config_src` (copied without
+  validation before) is refused; and the container validation keeps the document's extension
+  (Edge picks its parser by it). On hosts
   the role installed earlier, `drift.yml` reports the staged binary's mode once, until the next
   `site.yml` or `upgrade.yml`. Covered by a cloud-init file-mode scenario in
   `tests/integration/ansible/run.sh`.

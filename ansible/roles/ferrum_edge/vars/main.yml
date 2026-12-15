@@ -87,6 +87,8 @@ ferrum_edge_ref_env_names: >-
   {%- endfor -%}
   {%- endfor -%}
   {{ names }}
+# The resources document's extension: Edge picks the parser by it (YAML or JSON).
+ferrum_edge_resources_ext: "{{ ferrum_edge_resources_path | splitext | last }}"
 # `ferrum-edge validate` of a candidate document (%s) with the deployment's non-secret settings, run
 # by the release this run installs: the staged, sha256-verified binary (tasks/binary_fetch.yml) or
 # the pinned image, before either is installed (tasks/main.yml).
@@ -95,6 +97,6 @@ ferrum_edge_validate_cmd: >-
      if ferrum_edge_install_method == 'binary' else
      ([ferrum_edge_runtime_bin, 'run --rm --network none --read-only --cap-drop ALL --user 0:0']
       + ((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | sort | map('regex_replace', '^', '--env ') | list)
-      + ['--volume %s:/tmp/resources.yaml:' ~ (['ro', ferrum_edge_mount_relabel] | select | join(',')),
-         ferrum_edge_image, 'validate --mode file --spec /tmp/resources.yaml'])
+      + ['--volume %s:/tmp/resources' ~ ferrum_edge_resources_ext ~ ':' ~ (['ro', ferrum_edge_mount_relabel] | select | join(',')),
+         ferrum_edge_image, 'validate --mode file --spec /tmp/resources' ~ ferrum_edge_resources_ext])
      | join(' ') }}

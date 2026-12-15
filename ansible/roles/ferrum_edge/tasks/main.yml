@@ -11,7 +11,7 @@
       - ferrum_edge_dp_config_stale_action in ['', 'fail_closed', 'readiness_only']
       # A directory would be copied recursively, without validating any document (issue #94). A
       # relative src is resolved through the role and playbook search paths, so only an absolute one
-      # is checked here; the validation of the live document below refuses what gets past this.
+      # is checked here; the validation's private copy below refuses what gets past this.
       - not ferrum_edge_config_src.endswith('/')
       - not (ferrum_edge_config_src is abs and ferrum_edge_config_src is directory)
       - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
@@ -136,6 +136,50 @@
   ansible.builtin.include_tasks: container_image.yml
   when: ferrum_edge_install_method == 'container'
 
+# File mode, every run: the candidate document is validated with the release this run installs
+# (the staged, sha256-verified binary or the pinned image) before anything on the host changes.
+# The copy below runs `validate` only on content it replaces, so an unchanged document after a
+# release change, one whose owner or mode it only corrects, or the same document already in place
+# (another installer's) would otherwise reach the binary, the unit and the settings unvalidated.
+# The check reads a private copy that keeps the document's extension (Edge picks its parser by it),
+# so a failure leaves the live file, and any reload it would need, for the next run; a src that is
+# missing or a directory fails here too, before the live path is touched; and a container
+# validation never relabels (SELinux `Z`) the file a running Edge container has mounted.
+- name: Validate the resources document with the release this run installs
+  when:
+    - ferrum_edge_mode == 'file'
+    - not ansible_check_mode
+  block:
+    - name: Create a private file for the validation
+      ansible.builtin.tempfile:
+        state: file
+        suffix: ".resources{{ ferrum_edge_resources_path | splitext | last }}"
+      register: ferrum_edge_resources_check
+      changed_when: false
+
+    - name: Copy the resources document for the validation
+      ansible.builtin.copy:
+        src: "{{ ferrum_edge_config_src if ferrum_edge_config_src | length > 0 else 'resources.empty.yaml' }}"
+        dest: "{{ ferrum_edge_resources_check.path }}"
+        owner: root
+        group: root
+        mode: "0600"
+      changed_when: false
+
+    - name: Validate the resources document
+      ansible.builtin.command:
+        cmd: "{{ ferrum_edge_validate_cmd | replace('%s', ferrum_edge_resources_check.path | quote) }}"
+        chdir: /
+      environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
+      changed_when: false
+  always:
+    - name: Remove the private file
+      ansible.builtin.file:
+        path: "{{ ferrum_edge_resources_check.path }}"
+        state: absent
+      changed_when: false
+      when: ferrum_edge_resources_check.path is defined
+
 # File mode: the candidate is checked with `ferrum-edge validate` of the release this run installs
 # (the staged, sha256-verified binary or the pinned image) before it replaces the live document; a
 # change is applied with SIGHUP (ferrum-edge src/modes/file.rs:3, src/cli.rs:92-143).
@@ -158,48 +202,6 @@
   environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
   notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
   when: ferrum_edge_mode == 'file'
-
-# Every run then validates the live document with the release it installs. The copy above runs
-# `validate` only on content it replaces: an unchanged document (after a release change), one whose
-# owner or mode it only corrected, or one already in place on the host (another installer's) would
-# otherwise reach the binary, the unit and the settings unvalidated. A src that is a directory
-# (copied recursively) fails here too. The check reads a private copy, so a container validation
-# never relabels (SELinux `Z`) the file a running Edge container has mounted.
-- name: Validate the live resources document with the release this run installs
-  when:
-    - ferrum_edge_mode == 'file'
-    - not ansible_check_mode
-  block:
-    - name: Create a private file for the validation
-      ansible.builtin.tempfile:
-        state: file
-        suffix: .resources.yaml
-      register: ferrum_edge_resources_check
-      changed_when: false
-
-    - name: Copy the live resources document for the validation
-      ansible.builtin.copy:
-        src: "{{ ferrum_edge_resources_path }}"
-        dest: "{{ ferrum_edge_resources_check.path }}"
-        remote_src: true
-        owner: root
-        group: root
-        mode: "0600"
-      changed_when: false
-
-    - name: Validate the live resources document
-      ansible.builtin.command:
-        cmd: "{{ ferrum_edge_validate_cmd | replace('%s', ferrum_edge_resources_check.path | quote) }}"
-        chdir: /
-      environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
-      changed_when: false
-  always:
-    - name: Remove the private file
-      ansible.builtin.file:
-        path: "{{ ferrum_edge_resources_check.path }}"
-        state: absent
-      changed_when: false
-      when: ferrum_edge_resources_check.path is defined
 
 - name: Install from the release binary
   ansible.builtin.include_tasks: binary.yml

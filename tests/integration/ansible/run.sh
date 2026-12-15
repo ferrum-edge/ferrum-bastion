@@ -1521,7 +1521,10 @@ record "drift detected by drift.yml (changed=$play_changed), host untouched, rep
 # 5. Resources document: validated before the swap, applied with SIGHUP (same PID).
 pid_before=$(in_target systemctl show -p MainPID --value ferrum-edge.service)
 play site-invalid fail site.yml -e "ferrum_edge_config_src=$work/resources.invalid.yaml"
-grep -q 'failed to validate' "$work/site-invalid.log" || die "invalid document was not refused by validate"
+# The candidate's validation (a private copy, every run) refuses it before the swap.
+last_task=$(grep -E '^TASK \[' "$work/site-invalid.log" | grep -v 'Remove the private file' | tail -1)
+[[ "$last_task" == "TASK [ferrum_edge : Validate the resources document]"* ]] \
+  || die "invalid document was not refused by validate (last task: $last_task)"
 in_target grep -q 'proxies: 0' /etc/ferrum/resources.yaml || die "live document changed after a failed validation"
 record "invalid resources document refused by ferrum-edge validate; live file kept" pass "$play_seconds"
 play site-resources 0 site.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
@@ -2402,7 +2405,7 @@ host_files=(/etc/ferrum/ferrum-edge.env /etc/ferrum/ferrum-edge.secrets.env /etc
   /usr/local/bin/ferrum-edge /etc/ferrum/config.yaml)
 files_before=$(in_target sha256sum "${host_files[@]}")
 # prestaged: the same invalid document already sits at /etc/ferrum/resources.yaml (root:ferrum 0640),
-# so the copy changes nothing and runs no validation; the validation of the live document refuses it.
+# so the install would change nothing and run no validation; the candidate's validation refuses it.
 for bad in invalid missing prestaged; do
   src="$work/resources.invalid.yaml"
   [[ "$bad" == missing ]] && src="$work/resources.absent.yaml"
@@ -2412,19 +2415,21 @@ for bad in invalid missing prestaged; do
     in_target chmod 0640 /etc/ferrum/resources.yaml
   fi
   play "cloud-init-$bad" fail upgrade.yml -e "ferrum_edge_config_src=$src"
-  grep -q 'TASK \[ferrum_edge : Install the resources document (validated before the swap)\]' "$work/cloud-init-$bad.log" \
-    || die "cloud-init-$bad: upgrade.yml failed before it reached the resources document"
-  if [[ "$bad" == invalid ]]; then
-    grep -q 'failed to validate' "$work/cloud-init-$bad.log" || die "cloud-init-invalid: the document was not refused by validate"
-  fi
+  # The run stops in the validation of the candidate: a missing src at its private copy, an invalid
+  # document (also one already in place, which the install would leave unchanged) at the validation.
+  failed_at="Validate the resources document"
+  [[ "$bad" == missing ]] && failed_at="Copy the resources document for the validation"
+  last_task=$(grep -E '^TASK \[' "$work/cloud-init-$bad.log" | grep -v 'Remove the private file' | tail -1)
+  [[ "$last_task" == "TASK [ferrum_edge : $failed_at]"* ]] \
+    || die "cloud-init-$bad: upgrade.yml did not stop at '$failed_at' (last task: $last_task)"
+  grep -q 'TASK \[ferrum_edge : Remove the private file\]' "$work/cloud-init-$bad.log" \
+    || die "cloud-init-$bad: the private validation copy was not removed"
+  in_target sh -c 'ls /tmp/ansible.*.resources.yaml 2>/dev/null' && die "cloud-init-$bad: the private validation copy was left in /tmp"
   if [[ "$bad" == prestaged ]]; then
-    grep -q 'TASK \[ferrum_edge : Validate the live resources document\]' "$work/cloud-init-$bad.log" \
-      || die "cloud-init-prestaged: the live document was not validated"
     want_doc=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
       "$work/resources.invalid.yaml")
     [[ "$(in_target sha256sum /etc/ferrum/resources.yaml | awk '{print $1}')" == "$want_doc" ]] \
       || die "cloud-init-prestaged: the pre-staged document changed"
-    in_target sh -c 'ls /tmp/*.resources.yaml 2>/dev/null' && die "cloud-init-prestaged: the private validation copy was left in /tmp"
     in_target rm /etc/ferrum/resources.yaml
   fi
   grep -qE 'TASK \[ferrum_edge : (Install the verified binary|Install the canonical systemd unit|Write non-secret settings|Write secret settings)' \

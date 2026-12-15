@@ -173,22 +173,30 @@ class ResourcesDocumentBeforeHostChanges(unittest.TestCase):
                 got = all(self.role_template("{{ (" + r + ") | bool }}", ferrum_edge_config_src=src) for r in rules)
                 self.assertIs(got, ok)
 
-    def test_the_live_document_is_validated_on_every_run_before_the_install(self) -> None:
+    def test_the_candidate_is_validated_on_every_run_before_the_swap(self) -> None:
         # The copy validates replaced content only: an unchanged document after a release change,
-        # one whose owner or mode it only corrected, or one already in place would pass unvalidated.
-        name = "Validate the live resources document with the release this run installs"
+        # one whose owner or mode it only corrects, or the same one already in place would pass
+        # unvalidated. A private copy of the candidate is validated first, every run, so a failure
+        # leaves the live file (and the reload it would need) for the next run.
+        name = "Validate the resources document with the release this run installs"
         i = self.names.index(name)
-        self.assertGreater(i, self.names.index(RESOURCES_TASK))
-        self.assertLess(i, self.index_of_include("binary.yml"))
-        self.assertLess(i, self.index_of_include("container.yml"))
+        for fetch in ("binary_fetch.yml", "container_image.yml"):
+            self.assertLess(self.index_of_include(fetch), i, fetch)
+        self.assertLess(i, self.names.index(RESOURCES_TASK))
         block = self.tasks[i]
         self.assertEqual(block["when"], ["ferrum_edge_mode == 'file'", "not ansible_check_mode"])
         tmp, copy, check = block["block"]
         self.assertEqual(tmp["ansible.builtin.tempfile"]["state"], "file")
-        # A private copy: a container validation relabels its mount (SELinux Z), never the live file.
-        self.assertEqual(copy["ansible.builtin.copy"]["src"], "{{ ferrum_edge_resources_path }}")
-        self.assertIs(copy["ansible.builtin.copy"]["remote_src"], True)
+        # Edge picks its parser by the extension: the private copy keeps the document's.
+        for path, suffix in (("/etc/ferrum/resources.yaml", ".resources.yaml"), ("/etc/ferrum/r.json", ".resources.json")):
+            self.assertEqual(self.role_template(tmp["ansible.builtin.tempfile"]["suffix"], ferrum_edge_resources_path=path), suffix)
+        # The same source the install copies; a private destination, never the live file (a container
+        # validation relabels its mount with SELinux Z).
+        install = self.tasks[self.names.index(RESOURCES_TASK)]["ansible.builtin.copy"]
+        self.assertEqual(copy["ansible.builtin.copy"]["src"], install["src"])
+        self.assertNotIn("remote_src", copy["ansible.builtin.copy"])
         self.assertEqual(copy["ansible.builtin.copy"]["dest"], "{{ ferrum_edge_resources_check.path }}")
+        self.assertEqual((copy["ansible.builtin.copy"]["owner"], copy["ansible.builtin.copy"]["mode"]), ("root", "0600"))
         cmd = check["ansible.builtin.command"]
         self.assertEqual(cmd["chdir"], "/")
         self.assertEqual(check["environment"], "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}")
@@ -204,7 +212,6 @@ class ResourcesDocumentBeforeHostChanges(unittest.TestCase):
                     self.assertEqual(argv[2:], ["--mode", "file", "--spec", "/tmp/x y.resources.yaml"])
                 else:
                     self.assertIn("/tmp/x y.resources.yaml:/tmp/resources.yaml:ro", argv)
-                    self.assertNotIn(self.role_template("{{ ferrum_edge_resources_path }}"), " ".join(argv))
         # Nothing it does counts as a change (a converged host stays at changed=0), and the private
         # file is removed whatever happens.
         for task in (tmp, copy, check):
@@ -212,6 +219,12 @@ class ResourcesDocumentBeforeHostChanges(unittest.TestCase):
         (cleanup,) = block["always"]
         self.assertEqual(cleanup["ansible.builtin.file"],
                          {"path": "{{ ferrum_edge_resources_check.path }}", "state": "absent"})
+
+    def test_container_validation_keeps_the_document_extension(self) -> None:
+        cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="container",
+                                 ferrum_edge_resources_path="/etc/ferrum/resources.json")
+        self.assertIn(" --volume %s:/tmp/resources.json:ro ", cmd)
+        self.assertTrue(cmd.endswith(" validate --mode file --spec /tmp/resources.json"), cmd)
 
     def test_container_method_validates_with_the_pinned_image(self) -> None:
         cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="container")

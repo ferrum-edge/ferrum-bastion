@@ -95,8 +95,8 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    `edge-cloud-init` module installed in file mode (issue #94): Edge serves `/etc/ferrum/config.yaml`
    and `/etc/ferrum/resources.yaml` does not exist. `upgrade.yml` with a document `ferrum-edge
    validate` refuses, with a missing `ferrum_edge_config_src`, and with that invalid document
-   already in place at `/etc/ferrum/resources.yaml` (the copy changes nothing; the validation of
-   the live document refuses it, and its private copy is removed), fails at the resources document
+   already in place at `/etc/ferrum/resources.yaml` (the install would change nothing), stops at the
+   validation of a private copy of the candidate (removed afterwards), at the resources document
    before the binary, the unit or the settings files are written (their sha256 unchanged, no
    `resources.yaml`), and Edge restarts on its previous configuration and serves its route; with a
    valid document it repoints `FERRUM_FILE_CONFIG_PATH` to `/etc/ferrum/resources.yaml` and Edge
