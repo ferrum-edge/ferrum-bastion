@@ -9,9 +9,11 @@
       - ferrum_edge_mode != 'dp' or ferrum_edge_cp_grpc_urls | length > 0
       - ferrum_edge_dp_config_max_stale_seconds | string is match('^[0-9]*$')
       - ferrum_edge_dp_config_stale_action in ['', 'fail_closed', 'readiness_only']
-      # A directory would be copied recursively, without validating any document (issue #94).
-      - ferrum_edge_config_src | length == 0
-        or (not ferrum_edge_config_src.endswith('/') and ferrum_edge_config_src is not directory)
+      # A directory would be copied recursively, without validating any document (issue #94). A
+      # relative src is resolved through the role and playbook search paths, so only an absolute one
+      # is checked here; the validation of the live document below refuses what gets past this.
+      - not ferrum_edge_config_src.endswith('/')
+      - not (ferrum_edge_config_src is abs and ferrum_edge_config_src is directory)
       - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
       - >-
         ferrum_edge_env.keys()
@@ -154,50 +156,50 @@
     mode: "0640"
     validate: "{{ ferrum_edge_validate_cmd }}"
   environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
-  register: ferrum_edge_resources_install
   notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
   when: ferrum_edge_mode == 'file'
 
-# The copy validates a changed document only. When this run changes the release (another binary, or
-# a unit that runs another image), the unchanged live document is validated with the new release as
-# well, before it is installed: a release that rejects it stops the run while the host still runs,
-# and restarts on, the previous one.
-- name: Read the installed Edge binary's checksum
-  ansible.builtin.stat:
-    path: "{{ ferrum_edge_binary_path }}"
-    checksum_algorithm: sha256
-    get_mime: false
-    get_attributes: false
-  register: ferrum_edge_installed_binary
+# Every run then validates the live document with the release it installs. The copy above runs
+# `validate` only on content it replaces: an unchanged document (after a release change), one whose
+# owner or mode it only corrected, or one already in place on the host (another installer's) would
+# otherwise reach the binary, the unit and the settings unvalidated. A src that is a directory
+# (copied recursively) fails here too. The check reads a private copy, so a container validation
+# never relabels (SELinux `Z`) the file a running Edge container has mounted.
+- name: Validate the live resources document with the release this run installs
   when:
     - ferrum_edge_mode == 'file'
-    - ferrum_edge_install_method == 'binary'
-    - ferrum_edge_resources_install is not changed
+    - not ansible_check_mode
+  block:
+    - name: Create a private file for the validation
+      ansible.builtin.tempfile:
+        state: file
+        suffix: .resources.yaml
+      register: ferrum_edge_resources_check
+      changed_when: false
 
-- name: Read the installed Edge unit
-  ansible.builtin.slurp:
-    src: /etc/systemd/system/ferrum-edge.service
-  register: ferrum_edge_installed_unit
-  failed_when: false
-  when:
-    - ferrum_edge_mode == 'file'
-    - ferrum_edge_install_method == 'container'
-    - ferrum_edge_resources_install is not changed
+    - name: Copy the live resources document for the validation
+      ansible.builtin.copy:
+        src: "{{ ferrum_edge_resources_path }}"
+        dest: "{{ ferrum_edge_resources_check.path }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      changed_when: false
 
-- name: Validate the unchanged resources document with the release this run installs
-  ansible.builtin.command:
-    cmd: "{{ ferrum_edge_validate_cmd | replace('%s', ferrum_edge_resources_path | quote) }}"
-    chdir: /
-  environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
-  changed_when: false
-  when:
-    - ferrum_edge_mode == 'file'
-    - ferrum_edge_resources_install is not changed
-    - >-
-      (ferrum_edge_install_method == 'binary'
-       and (ferrum_edge_installed_binary.stat.checksum | default('')) != ferrum_edge_expected_sha256)
-      or (ferrum_edge_install_method == 'container'
-          and ferrum_edge_image not in ((ferrum_edge_installed_unit.content | default('')) | b64decode))
+    - name: Validate the live resources document
+      ansible.builtin.command:
+        cmd: "{{ ferrum_edge_validate_cmd | replace('%s', ferrum_edge_resources_check.path | quote) }}"
+        chdir: /
+      environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
+      changed_when: false
+  always:
+    - name: Remove the private file
+      ansible.builtin.file:
+        path: "{{ ferrum_edge_resources_check.path }}"
+        state: absent
+      changed_when: false
+      when: ferrum_edge_resources_check.path is defined
 
 - name: Install from the release binary
   ansible.builtin.include_tasks: binary.yml

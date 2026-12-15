@@ -13,7 +13,6 @@ Run: python -m unittest discover -s tests/unit -p 'test_*.py'
 
 from __future__ import annotations
 
-import base64
 import os
 import shlex
 import shutil
@@ -162,52 +161,57 @@ class ResourcesDocumentBeforeHostChanges(unittest.TestCase):
 
     def test_a_directory_is_refused_as_the_document(self) -> None:
         check = next(t for t in self.tasks if t.get("name") == "Validate Ferrum Edge inputs")
-        rule = next(r for r in check["ansible.builtin.assert"]["that"] if "ferrum_edge_config_src" in r)
+        rules = [r for r in check["ansible.builtin.assert"]["that"] if "ferrum_edge_config_src" in r]
+        self.assertEqual(len(rules), 2, rules)
         tmp = Path(tempfile.mkdtemp(prefix="bastion-edge-src-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         (tmp / "resources.yaml").write_text("version: '1'\n", encoding="utf-8")
-        for src, ok in (("", True), (str(tmp / "resources.yaml"), True), (str(tmp), False), (f"{tmp}/", False)):
+        # A relative src goes through Ansible's search paths; the live-document validation covers it.
+        for src, ok in (("", True), (str(tmp / "resources.yaml"), True), ("resources.yaml", True),
+                        (str(tmp), False), (f"{tmp}/", False), ("files/", False)):
             with self.subTest(src=src):
-                got = self.role_template("{{ (" + rule + ") | bool }}", ferrum_edge_config_src=src)
+                got = all(self.role_template("{{ (" + r + ") | bool }}", ferrum_edge_config_src=src) for r in rules)
                 self.assertIs(got, ok)
 
-    def test_an_unchanged_document_is_validated_when_the_release_changes(self) -> None:
-        name = "Validate the unchanged resources document with the release this run installs"
+    def test_the_live_document_is_validated_on_every_run_before_the_install(self) -> None:
+        # The copy validates replaced content only: an unchanged document after a release change,
+        # one whose owner or mode it only corrected, or one already in place would pass unvalidated.
+        name = "Validate the live resources document with the release this run installs"
         i = self.names.index(name)
         self.assertGreater(i, self.names.index(RESOURCES_TASK))
         self.assertLess(i, self.index_of_include("binary.yml"))
-        self.assertEqual(self.tasks[self.names.index(RESOURCES_TASK)]["register"], "ferrum_edge_resources_install")
-        task = self.tasks[i]
-        self.assertEqual(task["ansible.builtin.command"]["chdir"], "/")
-        cmd = self.role_template(task["ansible.builtin.command"]["cmd"], ferrum_edge_install_method="binary")
-        staged = self.role_template("{{ ferrum_edge_staged_binary }}")
-        self.assertEqual(shlex.split(cmd), [staged, "validate", "--mode", "file", "--spec", "/etc/ferrum/resources.yaml"])
-        expected = self.role_template("{{ ferrum_edge_expected_sha256 }}")
-        image = self.role_template("{{ ferrum_edge_image }}")
-        unit_with = base64.b64encode(f"ExecStart=/usr/bin/docker run {image} run\n".encode()).decode()
-        unit_without = base64.b64encode(b"ExecStart=/usr/bin/docker run old@sha256:00 run\n").decode()
-        unchanged, changed = {"changed": False}, {"changed": True}
-        cases = [
-            ("binary, same release", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=unchanged,
-                                          ferrum_edge_installed_binary={"stat": {"exists": True, "checksum": expected}}), False),
-            ("binary, other release", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=unchanged,
-                                           ferrum_edge_installed_binary={"stat": {"exists": True, "checksum": "0" * 64}}), True),
-            ("binary, none installed", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=unchanged,
-                                            ferrum_edge_installed_binary={"stat": {"exists": False}}), True),
-            ("binary, document changed", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=changed,
-                                              ferrum_edge_installed_binary={"skipped": True}), False),
-            ("container, same image", dict(ferrum_edge_install_method="container", ferrum_edge_resources_install=unchanged,
-                                           ferrum_edge_installed_unit={"content": unit_with}), False),
-            ("container, other image", dict(ferrum_edge_install_method="container", ferrum_edge_resources_install=unchanged,
-                                            ferrum_edge_installed_unit={"content": unit_without}), True),
-            ("container, no unit", dict(ferrum_edge_install_method="container", ferrum_edge_resources_install=unchanged,
-                                        ferrum_edge_installed_unit={"failed": True}), True),
-            ("dp mode", dict(ferrum_edge_mode="dp", ferrum_edge_resources_install={"skipped": True, "changed": False}), False),
-        ]
-        for label, overrides, runs in cases:
-            with self.subTest(label):
-                result = all(self.role_template("{{ (" + w + ") | bool }}", **overrides) for w in task["when"])
-                self.assertIs(result, runs)
+        self.assertLess(i, self.index_of_include("container.yml"))
+        block = self.tasks[i]
+        self.assertEqual(block["when"], ["ferrum_edge_mode == 'file'", "not ansible_check_mode"])
+        tmp, copy, check = block["block"]
+        self.assertEqual(tmp["ansible.builtin.tempfile"]["state"], "file")
+        # A private copy: a container validation relabels its mount (SELinux Z), never the live file.
+        self.assertEqual(copy["ansible.builtin.copy"]["src"], "{{ ferrum_edge_resources_path }}")
+        self.assertIs(copy["ansible.builtin.copy"]["remote_src"], True)
+        self.assertEqual(copy["ansible.builtin.copy"]["dest"], "{{ ferrum_edge_resources_check.path }}")
+        cmd = check["ansible.builtin.command"]
+        self.assertEqual(cmd["chdir"], "/")
+        self.assertEqual(check["environment"], "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}")
+        for method, expected_head in (
+            ("binary", [self.role_template("{{ ferrum_edge_staged_binary }}"), "validate"]),
+            ("container", ["/usr/bin/docker", "run"]),
+        ):
+            with self.subTest(method):
+                argv = shlex.split(self.role_template(cmd["cmd"], ferrum_edge_install_method=method,
+                                                      ferrum_edge_resources_check={"path": "/tmp/x y.resources.yaml"}))
+                self.assertEqual(argv[:2], expected_head)
+                if method == "binary":
+                    self.assertEqual(argv[2:], ["--mode", "file", "--spec", "/tmp/x y.resources.yaml"])
+                else:
+                    self.assertIn("/tmp/x y.resources.yaml:/tmp/resources.yaml:ro", argv)
+                    self.assertNotIn(self.role_template("{{ ferrum_edge_resources_path }}"), " ".join(argv))
+        # Nothing it does counts as a change (a converged host stays at changed=0), and the private
+        # file is removed whatever happens.
+        for task in (tmp, copy, check):
+            self.assertIs(task["changed_when"], False, task["name"])
+        (cleanup,) = block["always"]
+        self.assertEqual(cleanup["ansible.builtin.file"],
+                         {"path": "{{ ferrum_edge_resources_check.path }}", "state": "absent"})
 
     def test_container_method_validates_with_the_pinned_image(self) -> None:
         cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="container")

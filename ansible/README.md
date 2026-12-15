@@ -151,9 +151,10 @@ installer per host: re-rendered user data no longer applies to it.
   `site.yml`. The candidate is checked with `ferrum-edge validate --mode file --spec` of the
   release the run installs (the sha256-verified binary staged in `ferrum_edge_download_dir`, root
   only, or the pinned image) before it replaces `/etc/ferrum/resources.yaml`, and before the
-  binary, the unit or `ferrum-edge.env` change. A document the run does not change is validated
-  again when the run changes the release (another binary, or a unit that runs another image).
-  `ferrum_edge_config_src` must name a file; a directory is refused before any change. With the binary method the change is applied with SIGHUP
+  binary, the unit or `ferrum-edge.env` change. Every run also validates the live document (a
+  private copy of it) with that release, so a document the run does not replace, after a release
+  change or already in place on the host, is checked too. `ferrum_edge_config_src` must name a
+  file; a directory is refused. With the binary method the change is applied with SIGHUP
   (`systemctl reload`), without a restart. With the container method the service restarts
   (a brief interruption, Edge drains as on any restart): the container bind-mounts that single
   file, and the validated swap replaces it with a new file that a running container never sees,

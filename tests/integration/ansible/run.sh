@@ -2380,7 +2380,8 @@ record "site.yml and upgrade.yml keep an existing ferrum account's system IDs ($
 
 # 7f. First run on a host the edge-cloud-init module installed in file mode (issue #94): Edge serves
 # /etc/ferrum/config.yaml and /etc/ferrum/resources.yaml does not exist. A candidate that fails
-# `ferrum-edge validate`, or a missing ferrum_edge_config_src, stops upgrade.yml before the binary,
+# `ferrum-edge validate`, a missing ferrum_edge_config_src, or an invalid document already in place
+# at /etc/ferrum/resources.yaml stops upgrade.yml before the binary,
 # the unit or ferrum-edge.env change, and Edge restarts on its previous configuration. A valid
 # candidate then moves the host to the role's path.
 wait_for_route() {
@@ -2400,14 +2401,31 @@ wait_for_route "cloud-init file-mode host"
 host_files=(/etc/ferrum/ferrum-edge.env /etc/ferrum/ferrum-edge.secrets.env /etc/systemd/system/ferrum-edge.service
   /usr/local/bin/ferrum-edge /etc/ferrum/config.yaml)
 files_before=$(in_target sha256sum "${host_files[@]}")
-for bad in invalid missing; do
+# prestaged: the same invalid document already sits at /etc/ferrum/resources.yaml (root:ferrum 0640),
+# so the copy changes nothing and runs no validation; the validation of the live document refuses it.
+for bad in invalid missing prestaged; do
   src="$work/resources.invalid.yaml"
   [[ "$bad" == missing ]] && src="$work/resources.absent.yaml"
+  if [[ "$bad" == prestaged ]]; then
+    docker cp "$work/resources.invalid.yaml" "$container:/etc/ferrum/resources.yaml"
+    in_target chown root:ferrum /etc/ferrum/resources.yaml
+    in_target chmod 0640 /etc/ferrum/resources.yaml
+  fi
   play "cloud-init-$bad" fail upgrade.yml -e "ferrum_edge_config_src=$src"
   grep -q 'TASK \[ferrum_edge : Install the resources document (validated before the swap)\]' "$work/cloud-init-$bad.log" \
     || die "cloud-init-$bad: upgrade.yml failed before it reached the resources document"
   if [[ "$bad" == invalid ]]; then
     grep -q 'failed to validate' "$work/cloud-init-$bad.log" || die "cloud-init-invalid: the document was not refused by validate"
+  fi
+  if [[ "$bad" == prestaged ]]; then
+    grep -q 'TASK \[ferrum_edge : Validate the live resources document\]' "$work/cloud-init-$bad.log" \
+      || die "cloud-init-prestaged: the live document was not validated"
+    want_doc=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
+      "$work/resources.invalid.yaml")
+    [[ "$(in_target sha256sum /etc/ferrum/resources.yaml | awk '{print $1}')" == "$want_doc" ]] \
+      || die "cloud-init-prestaged: the pre-staged document changed"
+    in_target sh -c 'ls /tmp/*.resources.yaml 2>/dev/null' && die "cloud-init-prestaged: the private validation copy was left in /tmp"
+    in_target rm /etc/ferrum/resources.yaml
   fi
   grep -qE 'TASK \[ferrum_edge : (Install the verified binary|Install the canonical systemd unit|Write non-secret settings|Write secret settings)' \
     "$work/cloud-init-$bad.log" && die "cloud-init-$bad: the binary, unit or settings were written before the document"
@@ -2417,7 +2435,7 @@ for bad in invalid missing; do
   in_target systemctl restart ferrum-edge.service
   wait_for_route "cloud-init-$bad"
 done
-record "first upgrade.yml on a cloud-init file-mode host (/etc/ferrum/config.yaml) with an invalid or missing document: settings, unit and binary unchanged, Edge restarts and serves its route" \
+record "first upgrade.yml on a cloud-init file-mode host (/etc/ferrum/config.yaml) with an invalid, missing or pre-staged invalid document: settings, unit and binary unchanged, Edge restarts and serves its route" \
   pass "$play_seconds"
 play cloud-init-valid 0 upgrade.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
 in_target grep -qx 'FERRUM_FILE_CONFIG_PATH="/etc/ferrum/resources.yaml"' /etc/ferrum/ferrum-edge.env \
