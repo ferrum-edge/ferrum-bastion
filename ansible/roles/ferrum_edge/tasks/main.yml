@@ -121,6 +121,38 @@
           'name': (ferrum_edge_container_name | default('ferrum-edge'))}
          if (ferrum_edge_install_method == 'container') else {} }}
 
+# Fetch what this run installs, without installing it: the resources document is validated with it next.
+- name: Fetch the verified release binary
+  ansible.builtin.include_tasks: binary_fetch.yml
+  when: ferrum_edge_install_method == 'binary'
+
+- name: Fetch the pinned container image
+  ansible.builtin.include_tasks: container_image.yml
+  when: ferrum_edge_install_method == 'container'
+
+# File mode: the candidate is checked with `ferrum-edge validate` of the release this run installs
+# (the staged, sha256-verified binary or the pinned image) before it replaces the live document; a
+# change is applied with SIGHUP (ferrum-edge src/modes/file.rs:3, src/cli.rs:92-143).
+# The container method restarts instead: the unit bind-mounts the single file, and the swap below
+# is a rename, so a running container keeps the replaced inode and a SIGHUP re-reads the old
+# document. A restart creates the container again, which mounts the new file.
+# The document is installed before the binary, the unit and ferrum-edge.env change (issue #94).
+# The unit and the settings name it, so a candidate that fails validation, or a missing
+# ferrum_edge_config_src, stops the run while the host still restarts on its current binary, unit
+# and settings. That matters on a host another installer set up with another path (edge-cloud-init
+# serves /etc/ferrum/config.yaml): its settings are repointed only once the document exists.
+- name: Install the resources document (validated before the swap)
+  ansible.builtin.copy:
+    src: "{{ ferrum_edge_config_src if ferrum_edge_config_src | length > 0 else 'resources.empty.yaml' }}"
+    dest: "{{ ferrum_edge_resources_path }}"
+    owner: root
+    group: "{{ ferrum_edge_group }}"
+    mode: "0640"
+    validate: "{{ ferrum_edge_validate_cmd }}"
+  environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
+  notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
+  when: ferrum_edge_mode == 'file'
+
 - name: Install from the release binary
   ansible.builtin.include_tasks: binary.yml
   when: ferrum_edge_install_method == 'binary'
@@ -147,23 +179,6 @@
     mode: "0640"
   no_log: true
   notify: Restart ferrum-edge
-
-# File mode: the candidate is checked with `ferrum-edge validate` before it replaces the live
-# document; a change is applied with SIGHUP (ferrum-edge src/modes/file.rs:3, src/cli.rs:92-143).
-# The container method restarts instead: the unit bind-mounts the single file, and the swap below
-# is a rename, so a running container keeps the replaced inode and a SIGHUP re-reads the old
-# document. A restart creates the container again, which mounts the new file.
-- name: Install the resources document (validated before the swap)
-  ansible.builtin.copy:
-    src: "{{ ferrum_edge_config_src if ferrum_edge_config_src | length > 0 else 'resources.empty.yaml' }}"
-    dest: "{{ ferrum_edge_resources_path }}"
-    owner: root
-    group: "{{ ferrum_edge_group }}"
-    mode: "0640"
-    validate: "{{ ferrum_edge_validate_cmd }}"
-  environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
-  notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
-  when: ferrum_edge_mode == 'file'
 
 # Container method: also restart a running container whose mounted document is not the live file
 # (another inode, or nothing at that path). That covers a host where an earlier run swapped the file

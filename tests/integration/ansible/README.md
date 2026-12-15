@@ -91,7 +91,14 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
    Then a `ferrum` account created as the `edge-cloud-init` installer does when 65532 is taken
    (system IDs): `site.yml` and `upgrade.yml` (Edge running) keep its IDs, files carry its group,
    both refuse the container method on it in their preflight (record, account and Edge untouched),
-   and Edge restarts and serves its route; `remove.yml -e bastion_remove_data=true` clears it.
+   and Edge restarts and serves its route. Then the host is made to look like one the
+   `edge-cloud-init` module installed in file mode (issue #94): Edge serves `/etc/ferrum/config.yaml`
+   and `/etc/ferrum/resources.yaml` does not exist. `upgrade.yml` with a document `ferrum-edge
+   validate` refuses, and with a missing `ferrum_edge_config_src`, fails at the resources document
+   before the binary, the unit or the settings files are written (their sha256 unchanged, no
+   `resources.yaml`), and Edge restarts on its previous configuration and serves its route; with a
+   valid document it repoints `FERRUM_FILE_CONFIG_PATH` to `/etc/ferrum/resources.yaml` and Edge
+   restarts on it. `remove.yml -e bastion_remove_data=true` clears the host.
 9. `vm/cloud-init/ferrum-edge.yaml`: `cloud-init schema` (Ubuntu 24.04 cloud-init, unprivileged
    container), then its `packages`, `write_files` and `runcmd` applied by `cloud-init-apply.yml`: download and
    sha256 check, unit active, `/health` 200.
@@ -136,6 +143,9 @@ Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorde
   taken back by `site.yml` and deleted by a later `remove.yml -e bastion_remove_data=true` through
   its marker, and another stack's marker is refused (step 8; the controller scenarios of step 1).
 - Secret handling: values only from `BASTION_SECRET_*`, written 0640 root:ferrum, absent from output.
+- A first run on a host the `edge-cloud-init` module installed in file mode (simulated: its paths
+  and settings, not its user data) leaves the host restartable on its previous configuration when
+  the resources document is invalid or missing (step 8).
 - The standalone cloud-init user data installs and starts Edge (applied by a harness, see below).
 
 Not proven (lint, argument specs and syntax-check only):

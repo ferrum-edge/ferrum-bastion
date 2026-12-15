@@ -138,14 +138,20 @@ you delivered in that file for the module (for example `VAULT_TOKEN` or `AZURE_C
 (`terraform/modules/azure/edge-vmss-fleet` with `edge_secrets`), which hands Edge its secrets as
 `_FILE` settings that the role's required-secret check does not accept. Compare the result with the
 host's current `/etc/ferrum/ferrum-edge.env` and secrets file (names only) before running. The
-`ferrum` account keeps the IDs cloud-init gave it (see Security notes). After that, use one
+`ferrum` account keeps the IDs cloud-init gave it (see Security notes). The role installs and
+validates `/etc/ferrum/resources.yaml` before it rewrites the settings, the unit or the binary, so
+a first run whose document fails validation (or is missing) leaves `FERRUM_FILE_CONFIG_PATH` on
+`/etc/ferrum/config.yaml` and the host restarts as cloud-init left it; after a successful run,
+`/etc/ferrum/config.yaml` is no longer read and can be deleted. After that, use one
 installer per host: re-rendered user data no longer applies to it.
 
 ## Operations
 
 - **Resources (file mode).** Change the document behind `ferrum_edge_config_src` and run
-  `site.yml`. The candidate is checked with `ferrum-edge validate --mode file --spec` before it
-  replaces `/etc/ferrum/resources.yaml`. With the binary method the change is applied with SIGHUP
+  `site.yml`. The candidate is checked with `ferrum-edge validate --mode file --spec` of the
+  release the run installs (the sha256-verified binary staged in `ferrum_edge_download_dir`, root
+  only, or the pinned image) before it replaces `/etc/ferrum/resources.yaml`, and before the
+  binary, the unit or `ferrum-edge.env` change. With the binary method the change is applied with SIGHUP
   (`systemctl reload`), without a restart. With the container method the service restarts
   (a brief interruption, Edge drains as on any restart): the container bind-mounts that single
   file, and the validated swap replaces it with a new file that a running container never sees,
@@ -153,8 +159,11 @@ installer per host: re-rendered user data no longer applies to it.
   container whose mounted document is not the live file (for example after an earlier run that
   only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` has no `serial`, so a
   document change restarts every container-method gateway of the run at once; use
-  `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document fails the run
-  and leaves the live file (and the running service) untouched.
+  `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document, or a
+  missing `ferrum_edge_config_src`, fails the run and leaves the live file, the binary, the unit,
+  the settings files and the running service untouched, so the service still restarts on its
+  previous configuration. The staged binary runs from `ferrum_edge_download_dir`
+  (`/var/cache/ferrum-bastion`): on a host that mounts it `noexec` the validation fails, before anything Edge runs from changes.
 - **Settings and secrets.** A change to an env file, the binary or the unit restarts the service.
   Edge drains for up to 110 s on SIGTERM (canonical unit `TimeoutStopSec`). `site.yml` (and so
   `ferrum-bastion deploy`) converges Edge control planes, then gateways and data planes, one host

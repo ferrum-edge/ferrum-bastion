@@ -2377,6 +2377,58 @@ done
 [[ "$(http_code http://127.0.0.1:9000/health)" == "200" ]] || die "/health not 200 after a restart under the existing account"
 record "site.yml and upgrade.yml keep an existing ferrum account's system IDs ($ids_before) and refuse the container method on it in their preflight; Edge restarts and serves its route" \
   pass "$play_seconds"
+
+# 7f. First run on a host the edge-cloud-init module installed in file mode (issue #94): Edge serves
+# /etc/ferrum/config.yaml and /etc/ferrum/resources.yaml does not exist. A candidate that fails
+# `ferrum-edge validate`, or a missing ferrum_edge_config_src, stops upgrade.yml before the binary,
+# the unit or ferrum-edge.env change, and Edge restarts on its previous configuration. A valid
+# candidate then moves the host to the role's path.
+wait_for_route() {
+  local code=""
+  for _ in $(seq 1 40); do
+    code=$(http_code http://127.0.0.1:8000/bastion-it)
+    [[ "$code" == "502" ]] && break
+    sleep 0.5
+  done
+  [[ "$code" == "502" ]] || die "$1: Edge did not serve its route after a restart (HTTP $code)"
+  [[ "$(http_code http://127.0.0.1:9000/health)" == "200" ]] || die "$1: /health not 200 after a restart"
+}
+in_target mv /etc/ferrum/resources.yaml /etc/ferrum/config.yaml
+in_target sed -i 's|^FERRUM_FILE_CONFIG_PATH=.*|FERRUM_FILE_CONFIG_PATH="/etc/ferrum/config.yaml"|' /etc/ferrum/ferrum-edge.env
+in_target systemctl restart ferrum-edge.service
+wait_for_route "cloud-init file-mode host"
+host_files=(/etc/ferrum/ferrum-edge.env /etc/ferrum/ferrum-edge.secrets.env /etc/systemd/system/ferrum-edge.service
+  /usr/local/bin/ferrum-edge /etc/ferrum/config.yaml)
+files_before=$(in_target sha256sum "${host_files[@]}")
+for bad in invalid missing; do
+  src="$work/resources.invalid.yaml"
+  [[ "$bad" == missing ]] && src="$work/resources.absent.yaml"
+  play "cloud-init-$bad" fail upgrade.yml -e "ferrum_edge_config_src=$src"
+  grep -q 'TASK \[ferrum_edge : Install the resources document (validated before the swap)\]' "$work/cloud-init-$bad.log" \
+    || die "cloud-init-$bad: upgrade.yml failed before it reached the resources document"
+  if [[ "$bad" == invalid ]]; then
+    grep -q 'failed to validate' "$work/cloud-init-$bad.log" || die "cloud-init-invalid: the document was not refused by validate"
+  fi
+  grep -qE 'TASK \[ferrum_edge : (Install the verified binary|Install the canonical systemd unit|Write non-secret settings|Write secret settings)' \
+    "$work/cloud-init-$bad.log" && die "cloud-init-$bad: the binary, unit or settings were written before the document"
+  [[ "$(in_target sha256sum "${host_files[@]}")" == "$files_before" ]] \
+    || die "cloud-init-$bad: the settings, unit, binary or served document changed"
+  in_target test ! -e /etc/ferrum/resources.yaml || die "cloud-init-$bad: /etc/ferrum/resources.yaml was written"
+  in_target systemctl restart ferrum-edge.service
+  wait_for_route "cloud-init-$bad"
+done
+record "first upgrade.yml on a cloud-init file-mode host (/etc/ferrum/config.yaml) with an invalid or missing document: settings, unit and binary unchanged, Edge restarts and serves its route" \
+  pass "$play_seconds"
+play cloud-init-valid 0 upgrade.yml -e "ferrum_edge_config_src=$work/resources.valid.yaml"
+in_target grep -qx 'FERRUM_FILE_CONFIG_PATH="/etc/ferrum/resources.yaml"' /etc/ferrum/ferrum-edge.env \
+  || die "cloud-init-valid: ferrum-edge.env does not name /etc/ferrum/resources.yaml"
+in_target test -f /etc/ferrum/resources.yaml || die "cloud-init-valid: /etc/ferrum/resources.yaml missing"
+wait_for_route "cloud-init-valid"
+in_target systemctl restart ferrum-edge.service
+wait_for_route "cloud-init-valid (restart)"
+in_target rm -f /etc/ferrum/config.yaml
+record "upgrade.yml with a valid document then moves the cloud-init host to /etc/ferrum/resources.yaml; Edge restarts and serves its route" \
+  "pass (changed=$play_changed)" "$play_seconds"
 play account-remove 0 remove.yml -e bastion_remove_confirm=ansible -e bastion_remove_data=true
 in_target id ferrum >/dev/null 2>&1 && die "remove.yml -e bastion_remove_data=true left the ferrum user"
 in_target sh -c 'if getent group ferrum >/dev/null; then groupdel ferrum; fi'

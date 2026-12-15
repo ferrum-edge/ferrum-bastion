@@ -70,6 +70,91 @@ class ResourcesDocumentApply(unittest.TestCase):
         self.assertEqual(self.task["ansible.builtin.copy"]["validate"], "{{ ferrum_edge_validate_cmd }}")
 
 
+def _load_role_vars(loader, path: Path) -> dict:
+    """A role's variable file as Ansible loads it (its templates trusted, ansible-core 2.19+)."""
+    try:
+        return loader.load_from_file(str(path), trusted_as_template=True)
+    except TypeError:  # pragma: no cover - older ansible-core
+        return loader.load_from_file(str(path))
+
+
+@unittest.skipIf(Templar is None, "ansible-core is not installed")
+class ResourcesDocumentBeforeHostChanges(unittest.TestCase):
+    """Issue #94: the binary, the unit and ferrum-edge.env name the resources document. On a host
+    another installer set up with another path (edge-cloud-init serves /etc/ferrum/config.yaml), a
+    run that wrote them before installing the document, and then failed its validation, left a host
+    that could not restart. The document is validated with the release this run installs (the
+    staged binary or the pulled image) and installed before anything that names it changes."""
+
+    def setUp(self) -> None:
+        self.tasks = _load(ROLE / "tasks" / "main.yml")
+        self.names = [t.get("name") for t in self.tasks]
+
+    def index_of_include(self, file: str) -> int:
+        found = [i for i, t in enumerate(self.tasks) if t.get("ansible.builtin.include_tasks") == file]
+        self.assertEqual(len(found), 1, f"{file} is not included exactly once")
+        return found[0]
+
+    def test_document_is_installed_after_the_fetch_and_before_the_install(self) -> None:
+        doc = self.names.index(RESOURCES_TASK)
+        for fetch in ("binary_fetch.yml", "container_image.yml"):
+            self.assertLess(self.index_of_include(fetch), doc, fetch)
+        for later in ("binary.yml", "container.yml"):
+            self.assertGreater(self.index_of_include(later), doc, later)
+        for later in ("Write non-secret settings", "Write secret settings"):
+            self.assertGreater(self.names.index(later), doc, later)
+
+    def test_fetching_changes_nothing_edge_runs_from(self) -> None:
+        # Only the download cache and the runtime's image store: no binary, unit or settings.
+        for fetch in ("binary_fetch.yml", "container_image.yml"):
+            for task in _load(ROLE / "tasks" / fetch):
+                modules = set(task) - {"name", "register", "when", "notify", "changed_when", "failed_when", "check_mode"}
+                self.assertTrue(
+                    modules <= {"ansible.builtin.file", "ansible.builtin.get_url", "ansible.builtin.stat",
+                                "ansible.builtin.assert", "ansible.builtin.command"},
+                    f"{fetch}: {task.get('name')}: {modules}",
+                )
+                args = next(iter(task[m] for m in modules))
+                if isinstance(args, dict):
+                    for key in ("dest", "path"):
+                        if key in args:
+                            self.assertIn(args[key], ("{{ ferrum_edge_download_dir }}", "{{ ferrum_edge_staged_binary }}",
+                                                      "{{ ferrum_edge_runtime_bin }}"), f"{fetch}: {task.get('name')}")
+                    argv = args.get("argv") or []
+                    if argv:
+                        self.assertIn(argv[1], ("image", "pull"), f"{fetch}: {task.get('name')}")
+        binary = {t.get("name") for t in _load(ROLE / "tasks" / "binary.yml")}
+        self.assertIn("Install the verified binary", binary)
+        container = {t.get("name") for t in _load(ROLE / "tasks" / "container.yml")}
+        self.assertIn("Install the container systemd unit", container)
+
+    def role_template(self, expr: str, **overrides):
+        loader = DataLoader()
+        variables = {}
+        for part in ("defaults", "vars"):
+            variables.update(_load_role_vars(loader, ROLE / part / "main.yml"))
+        variables.update({"ansible_facts": {"architecture": "x86_64"}})
+        variables.update(overrides)
+        return Templar(loader=loader, variables=variables).template(trust_as_template(expr))
+
+    def test_binary_method_validates_with_the_staged_verified_binary(self) -> None:
+        cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="binary")
+        staged = self.role_template("{{ ferrum_edge_staged_binary }}")
+        self.assertEqual(cmd, f"{staged} validate --mode file --spec %s")
+        self.assertTrue(staged.startswith(self.role_template("{{ ferrum_edge_download_dir }}/")), staged)
+        # The staged file must be executable (by root only) to run the validation.
+        download = next(t for t in _load(ROLE / "tasks" / "binary_fetch.yml") if "ansible.builtin.get_url" in t)
+        self.assertEqual(download["ansible.builtin.get_url"]["mode"], "0700")
+        self.assertEqual(download["ansible.builtin.get_url"]["checksum"], "sha256:{{ ferrum_edge_expected_sha256 }}")
+        mkdir = next(t for t in _load(ROLE / "tasks" / "binary_fetch.yml") if "ansible.builtin.file" in t)
+        self.assertEqual((mkdir["ansible.builtin.file"]["owner"], mkdir["ansible.builtin.file"]["mode"]), ("root", "0700"))
+
+    def test_container_method_validates_with_the_pinned_image(self) -> None:
+        cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="container")
+        image = self.role_template("{{ ferrum_edge_image }}")
+        self.assertIn(f" {image} validate --mode file --spec /tmp/resources.yaml", cmd)
+
+
 STALE_TASKS = "Find the running Edge container's process"
 
 

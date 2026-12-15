@@ -1,0 +1,22 @@
+- name: Create the download directory
+  ansible.builtin.file:
+    path: "{{ ferrum_edge_download_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# get_url checks the sha256 of the downloaded file before it is moved into place; a staged
+# file with the right digest is not downloaded again. Nothing is installed from an unverified file.
+# Executable by root only (the directory is root's, 0700): the resources document is validated with
+# this staged binary before the binary, the unit or the settings change (tasks/main.yml).
+- name: Download the release binary and verify its sha256
+  ansible.builtin.get_url:
+    url: "{{ ferrum_edge_asset_url }}"
+    dest: "{{ ferrum_edge_staged_binary }}"
+    checksum: "sha256:{{ ferrum_edge_expected_sha256 }}"
+    owner: root
+    group: root
+    mode: "0700"
+    timeout: "{{ ferrum_edge_download_timeout }}"
+  register: ferrum_edge_download
