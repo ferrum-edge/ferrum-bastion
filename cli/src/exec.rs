@@ -4251,19 +4251,40 @@ impl<'a> Executor<'a> {
     /// Whether Helm last applied release `name` server-side (Helm 4, `applyMethod: ssa`): its
     /// upgrade then needs `--force-conflicts`, or a field another manager took over (for example
     /// `.spec.replicas` after `kubectl scale`) fails the redeploy instead of being restored as
-    /// Helm 3's three-way merge restores it (issue #33). A release that does not exist yet, Helm
-    /// 3, or a metadata read that fails answers `false`: the upgrade then runs as before.
+    /// Helm 3's three-way merge restores it (issue #33). `false` for Helm 3 metadata (no
+    /// `applyMethod`), a release not installed yet and a Helm without `get metadata`. Any other
+    /// failure is retried, then fails closed (BST-6004): guessing would either reproduce the
+    /// conflict or pass a flag Helm rejects.
     fn helm_release_server_side(&self, tc: &TargetCtx, name: &str) -> Result<bool> {
         let spec = tc.helm(&["get", "metadata", name, "--output", "json"]);
-        match self.runner.run(&spec) {
-            Ok(out) => Ok(out.success()
-                && !out.timed_out
-                && crate::plan::helm_metadata_server_side(&out.stdout)),
-            Err(e @ RunError::Interrupted(_)) => {
-                Err(BastionError::failure("BST-6005", e.to_string()))
+        let mut detail = String::new();
+        for attempt in 0..3u64 {
+            let out = self.probe(&spec)?;
+            if out.success() && !out.timed_out {
+                return Ok(crate::plan::helm_metadata_server_side(&out.stdout));
             }
-            Err(_) => Ok(false),
+            if !out.timed_out
+                && (out.stderr.contains("release: not found")
+                    || out.stderr.contains("unknown command"))
+            {
+                return Ok(false);
+            }
+            detail = if out.timed_out {
+                format!("timed out after {}s", spec.timeout.as_secs())
+            } else {
+                self.redactor.redact(out.stderr.trim())
+            };
+            if attempt < 2 && !self.runner.simulated_clock() {
+                std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+            }
         }
+        Err(BastionError::failure(
+            "BST-6004",
+            format!(
+                "{} failed: {detail}; Bastion needs the release's apply method before upgrading it",
+                spec.display()
+            ),
+        ))
     }
 
     /// Refuse to upgrade a same-named release Bastion did not install (BST-5302): `helm upgrade

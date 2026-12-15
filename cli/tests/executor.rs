@@ -1824,13 +1824,17 @@ fn kubernetes_redeploy_forces_conflicts_only_for_server_side_releases() {
             .all(|a| !a.iter().any(|x| x == "--force-conflicts"))
     );
 
-    // Helm 3 (no applyMethod), a release not installed yet, and a failed metadata read: no flag.
+    // Helm 3 (no applyMethod), a release not installed yet, and a Helm without `get metadata`
+    // (older than 3.13): no flag.
     for meta in [
         FakeResponse::Output(CommandOutput::ok(
             r#"{"name":"ferrum-edge","chart":"ferrum-gateway","revision":2,"status":"deployed"}"#,
         )),
         FakeResponse::Output(CommandOutput::failed(1, "Error: release: not found")),
-        FakeResponse::NotFound,
+        FakeResponse::Output(CommandOutput::failed(
+            1,
+            "Error: unknown command \"metadata\" for \"helm get\"",
+        )),
     ] {
         let fake = k8s_fake();
         fake.on(
@@ -1846,6 +1850,52 @@ fn kubernetes_redeploy_forces_conflicts_only_for_server_side_releases() {
             "{meta:?}: {edge:?}"
         );
     }
+
+    // A transient metadata failure is retried; one that persists stops before the upgrade
+    // (guessing would reproduce the conflict or pass a flag Helm rejects).
+    let fake = k8s_fake();
+    scaled_by_hand(&fake);
+    let tries = Arc::new(Mutex::new(0));
+    let t = tries.clone();
+    fake.on_fn(
+        &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+        move |_| {
+            let mut t = t.lock().unwrap();
+            *t += 1;
+            if *t == 1 {
+                CommandOutput::failed(1, "Error: Kubernetes cluster unreachable")
+            } else {
+                CommandOutput::ok(r#"{"name":"ferrum-edge","applyMethod":"ssa"}"#)
+            }
+        },
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(*tries.lock().unwrap(), 2);
+    assert!(
+        edge_upgrades(&fake)[0]
+            .iter()
+            .any(|a| a == "--force-conflicts")
+    );
+
+    let fake = k8s_fake();
+    fake.fail(
+        &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+        1,
+        "Error: Kubernetes cluster unreachable",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-6004") && text.contains("apply method"),
+        "{doc:#}"
+    );
+    assert_eq!(
+        find(&fake.calls(), &["helm", "get", "metadata", "ferrum-edge"]).len(),
+        3
+    );
+    assert!(edge_upgrades(&fake).is_empty(), "{:#?}", fake.lines());
 }
 
 /// Command lines that change the cluster.
@@ -6182,6 +6232,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -n "$meta" ]; then
+  if [ -f "$FAKE_STATE/objects/helm-metadata-error/$meta" ]; then
+    echo 'Error: Kubernetes cluster unreachable' >&2
+    exit 1
+  fi
   if [ -f "$FAKE_STATE/objects/helm-metadata/$meta" ]; then
     cat "$FAKE_STATE/objects/helm-metadata/$meta"
     exit 0
@@ -6205,7 +6259,7 @@ exit 0
 
 /// The rendered `deploy.sh` at `script`, run with [`FAKE_KUBECTL`] and [`FAKE_HELM`]: `objects`
 /// exist (resource, name, what the script's jsonpath prints; `helm-release` for Helm releases,
-/// `helm-metadata` for what `helm get metadata` prints),
+/// `helm-metadata` for what `helm get metadata` prints, `helm-metadata-error` to make it fail),
 /// `on_create` lists what `kubectl create -f <file name>` creates. Returns success, stderr and
 /// the call log.
 fn run_rendered_deploy(
@@ -6767,6 +6821,28 @@ fn kubernetes_rendered_deploy_script_forces_conflicts_only_for_server_side_relea
         let line = upgrade(&objects);
         assert!(!line.contains("--force-conflicts"), "{line}");
     }
+    // An unreadable release (not "not found"): retried, then the script stops before upgrading.
+    let mut objects = owned(Some(&csa));
+    objects.push(("helm-metadata-error", "ferrum-edge", String::new()));
+    let (ok, err, log) = run_rendered_deploy(
+        &script,
+        &objects,
+        &creates,
+        &[("FERRUM_EDGE_CONFIG_FILE", config)],
+    );
+    assert!(!ok, "{log}");
+    assert!(
+        err.contains("cannot read the Helm metadata of release") && err.contains("BST-6004"),
+        "{err}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("get metadata ferrum-edge"))
+            .count(),
+        3,
+        "{log}"
+    );
+    assert!(!log.contains("upgrade --install ferrum-edge"), "{log}");
 }
 
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose

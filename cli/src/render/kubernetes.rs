@@ -1429,14 +1429,19 @@ fn ownership_helpers(
     s.push_str("  if grep -qxF -- \"$name\" <<<\"$owned\"; then\n    return 0\n  fi\n");
     s.push_str(&format!("  refuse \"Helm release $NAMESPACE/$name exists and was not created by Bastion for {who} (it lacks the release labels $RELEASE_LABELS; BST-5302): uninstall or rename that release, or deploy this target to another namespace\"\n"));
     s.push_str("}\n");
-    s.push_str("# helm_force_conflicts NAME: HELM_FORCE=1 when Helm last applied release NAME server-side (Helm 4\n# reports applyMethod ssa). Its upgrade then passes --force-conflicts so the rendered values win\n# over fields another manager took over (for example .spec.replicas after `kubectl scale`), as\n# Helm 3's three-way merge does. Helm 3, client-side releases and a release not installed yet\n# get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release.\n");
+    s.push_str("# helm_force_conflicts NAME: HELM_FORCE=1 when Helm last applied release NAME server-side (Helm 4\n# reports applyMethod ssa). Its upgrade then passes --force-conflicts so the rendered values win\n# over fields another manager took over (for example .spec.replicas after `kubectl scale`), as\n# Helm 3's three-way merge does. Helm 3, client-side releases and a release not installed yet\n# get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release. Read as\n# YAML, where the top-level key is the only unindented `applyMethod:` line (labels and\n# annotations are nested). Any other read failure is retried, then stops the script.\n");
     s.push_str("helm_force_conflicts() {\n");
-    s.push_str("  local meta\n");
+    s.push_str("  local meta attempt\n");
     s.push_str("  HELM_FORCE=''\n");
-    // YAML, so the top-level key is the only unindented `applyMethod:` line (release labels and
-    // chart annotations are nested, indented maps that may hold any key).
-    s.push_str("  meta=$(helm get metadata \"$1\" --namespace \"$NAMESPACE\" --output yaml 2>/dev/null) || return 0\n");
-    s.push_str("  if grep -Eqx \"applyMethod: *['\\\"]?ssa['\\\"]?\" <<<\"$meta\"; then\n    HELM_FORCE=1\n  fi\n");
+    s.push_str("  for attempt in 1 2 3; do\n");
+    s.push_str("    if meta=$(helm get metadata \"$1\" --namespace \"$NAMESPACE\" --output yaml 2>&1); then\n");
+    s.push_str("      if grep -Eqx \"applyMethod: *['\\\"]?ssa['\\\"]?\" <<<\"$meta\"; then\n        HELM_FORCE=1\n      fi\n      return 0\n    fi\n");
+    s.push_str("    if grep -qE 'release: not found|unknown command' <<<\"$meta\"; then\n      return 0\n    fi\n");
+    s.push_str("    [ \"$attempt\" = 3 ] || sleep \"$attempt\"\n");
+    s.push_str("  done\n");
+    s.push_str(
+        "  refuse \"cannot read the Helm metadata of release $NAMESPACE/$1 (BST-6004): $meta\"\n",
+    );
     s.push_str("}\n");
     if controlled {
         s.push_str("# check_owned KIND RESOURCE NAME SECRET [present]: refuse an ExternalSecret or Certificate, or the\n# Secret its controller writes, that Bastion does not own: the Secret must be absent, carry the\n# labels, or have been written by that controller for this stack environment's object.\n");

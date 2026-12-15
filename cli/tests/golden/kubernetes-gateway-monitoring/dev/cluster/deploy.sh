@@ -435,14 +435,25 @@ check_release() {
 # reports applyMethod ssa). Its upgrade then passes --force-conflicts so the rendered values win
 # over fields another manager took over (for example .spec.replicas after `kubectl scale`), as
 # Helm 3's three-way merge does. Helm 3, client-side releases and a release not installed yet
-# get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release.
+# get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release. Read as
+# YAML, where the top-level key is the only unindented `applyMethod:` line (labels and
+# annotations are nested). Any other read failure is retried, then stops the script.
 helm_force_conflicts() {
-  local meta
+  local meta attempt
   HELM_FORCE=''
-  meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output yaml 2>/dev/null) || return 0
-  if grep -Eqx "applyMethod: *['\"]?ssa['\"]?" <<<"$meta"; then
-    HELM_FORCE=1
-  fi
+  for attempt in 1 2 3; do
+    if meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output yaml 2>&1); then
+      if grep -Eqx "applyMethod: *['\"]?ssa['\"]?" <<<"$meta"; then
+        HELM_FORCE=1
+      fi
+      return 0
+    fi
+    if grep -qE 'release: not found|unknown command' <<<"$meta"; then
+      return 0
+    fi
+    [ "$attempt" = 3 ] || sleep "$attempt"
+  done
+  refuse "cannot read the Helm metadata of release $NAMESPACE/$1 (BST-6004): $meta"
 }
 # create_absent FILE: create the objects of FILE that do not exist yet; an existing one is
 # left as it is (AlreadyExists), any other error stops the script.

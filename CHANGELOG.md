@@ -646,7 +646,8 @@ All notable changes to this project are documented here. The format follows
   `--force-conflicts` when Helm reports the release as server-side applied (`applyMethod: ssa`),
   so the rendered values win as they do with Helm 3's three-way merge. Helm 3 and releases Helm
   last applied client-side never get the flag (Helm 3 does not know it and Helm 4 rejects it for
-  them). Only fields the charts render are forced; fields they do not render (for example
+  them). Metadata that cannot be read (other than a release not installed yet) is retried, then
+  stops the deploy before the upgrade (BST-6004). Only fields the charts render are forced; fields they do not render (for example
   `replicas` when the Edge chart's own `autoscaling.enabled` is set) stay with their other managers.
 
 ### Security
