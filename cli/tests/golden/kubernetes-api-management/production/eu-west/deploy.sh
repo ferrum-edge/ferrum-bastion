@@ -411,17 +411,21 @@ check_release() {
 # Helm 3's three-way merge does. Helm 3, client-side releases and a release not installed yet
 # get no flag: Helm 3 does not know it and Helm 4 rejects it for a client-side release. Read as
 # YAML, where the top-level key is the only unindented `applyMethod:` line (labels and
-# annotations are nested). Any other read failure is retried, then stops the script.
+# annotations are nested). Bounded by LEASE_CALL_TIMEOUT; a timeout stops the script, any other
+# read failure is retried, then stops it.
 helm_force_conflicts() {
-  local meta attempt
+  local meta attempt rc
   HELM_FORCE=''
   for attempt in 1 2 3; do
-    if meta=$(helm get metadata "$1" --namespace "$NAMESPACE" --output yaml 2>&1); then
+    rc=0
+    meta=$(run_with_timeout "$LEASE_CALL_TIMEOUT" helm get metadata "$1" --namespace "$NAMESPACE" --output yaml 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ]; then
       if grep -Eqx "applyMethod: *['\"]?ssa['\"]?" <<<"$meta"; then
         HELM_FORCE=1
       fi
       return 0
     fi
+    [ "$rc" -ne 124 ] || refuse "timed out after ${LEASE_CALL_TIMEOUT}s reading the Helm metadata of release $NAMESPACE/$1 (BST-6004)"
     if grep -qE 'release: not found|unknown command' <<<"$meta"; then
       return 0
     fi
