@@ -91,7 +91,7 @@ ferrum_edge_ref_env_names: >-
 # by the release this run installs: the staged, sha256-verified binary (tasks/binary_fetch.yml) or
 # the pinned image, before either is installed (tasks/main.yml).
 ferrum_edge_validate_cmd: >-
-  {{ (ferrum_edge_staged_binary ~ ' validate --mode file --spec %s')
+  {{ ((ferrum_edge_staged_binary | quote) ~ ' validate --mode file --spec %s')
      if ferrum_edge_install_method == 'binary' else
      ([ferrum_edge_runtime_bin, 'run --rm --network none --read-only --cap-drop ALL --user 0:0']
       + ((ferrum_edge_env | combine(ferrum_edge_role_env)).keys() | sort | map('regex_replace', '^', '--env ') | list)

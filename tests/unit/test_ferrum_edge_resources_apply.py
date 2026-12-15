@@ -13,7 +13,9 @@ Run: python -m unittest discover -s tests/unit -p 'test_*.py'
 
 from __future__ import annotations
 
+import base64
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -148,6 +150,64 @@ class ResourcesDocumentBeforeHostChanges(unittest.TestCase):
         self.assertEqual(download["ansible.builtin.get_url"]["checksum"], "sha256:{{ ferrum_edge_expected_sha256 }}")
         mkdir = next(t for t in _load(ROLE / "tasks" / "binary_fetch.yml") if "ansible.builtin.file" in t)
         self.assertEqual((mkdir["ansible.builtin.file"]["owner"], mkdir["ansible.builtin.file"]["mode"]), ("root", "0700"))
+
+    def test_the_staged_binary_path_is_quoted(self) -> None:
+        # copy's validate splits the command like a shell: a download directory with a space must
+        # still name one executable.
+        cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="binary",
+                                 ferrum_edge_download_dir="/srv/Ferrum Cache")
+        argv = shlex.split(cmd % "/tmp/candidate")
+        self.assertEqual(argv[0], self.role_template("{{ ferrum_edge_staged_binary }}", ferrum_edge_download_dir="/srv/Ferrum Cache"))
+        self.assertEqual(argv[1:], ["validate", "--mode", "file", "--spec", "/tmp/candidate"])
+
+    def test_a_directory_is_refused_as_the_document(self) -> None:
+        check = next(t for t in self.tasks if t.get("name") == "Validate Ferrum Edge inputs")
+        rule = next(r for r in check["ansible.builtin.assert"]["that"] if "ferrum_edge_config_src" in r)
+        tmp = Path(tempfile.mkdtemp(prefix="bastion-edge-src-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "resources.yaml").write_text("version: '1'\n", encoding="utf-8")
+        for src, ok in (("", True), (str(tmp / "resources.yaml"), True), (str(tmp), False), (f"{tmp}/", False)):
+            with self.subTest(src=src):
+                got = self.role_template("{{ (" + rule + ") | bool }}", ferrum_edge_config_src=src)
+                self.assertIs(got, ok)
+
+    def test_an_unchanged_document_is_validated_when_the_release_changes(self) -> None:
+        name = "Validate the unchanged resources document with the release this run installs"
+        i = self.names.index(name)
+        self.assertGreater(i, self.names.index(RESOURCES_TASK))
+        self.assertLess(i, self.index_of_include("binary.yml"))
+        self.assertEqual(self.tasks[self.names.index(RESOURCES_TASK)]["register"], "ferrum_edge_resources_install")
+        task = self.tasks[i]
+        self.assertEqual(task["ansible.builtin.command"]["chdir"], "/")
+        cmd = self.role_template(task["ansible.builtin.command"]["cmd"], ferrum_edge_install_method="binary")
+        staged = self.role_template("{{ ferrum_edge_staged_binary }}")
+        self.assertEqual(shlex.split(cmd), [staged, "validate", "--mode", "file", "--spec", "/etc/ferrum/resources.yaml"])
+        expected = self.role_template("{{ ferrum_edge_expected_sha256 }}")
+        image = self.role_template("{{ ferrum_edge_image }}")
+        unit_with = base64.b64encode(f"ExecStart=/usr/bin/docker run {image} run\n".encode()).decode()
+        unit_without = base64.b64encode(b"ExecStart=/usr/bin/docker run old@sha256:00 run\n").decode()
+        unchanged, changed = {"changed": False}, {"changed": True}
+        cases = [
+            ("binary, same release", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=unchanged,
+                                          ferrum_edge_installed_binary={"stat": {"exists": True, "checksum": expected}}), False),
+            ("binary, other release", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=unchanged,
+                                           ferrum_edge_installed_binary={"stat": {"exists": True, "checksum": "0" * 64}}), True),
+            ("binary, none installed", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=unchanged,
+                                            ferrum_edge_installed_binary={"stat": {"exists": False}}), True),
+            ("binary, document changed", dict(ferrum_edge_install_method="binary", ferrum_edge_resources_install=changed,
+                                              ferrum_edge_installed_binary={"skipped": True}), False),
+            ("container, same image", dict(ferrum_edge_install_method="container", ferrum_edge_resources_install=unchanged,
+                                           ferrum_edge_installed_unit={"content": unit_with}), False),
+            ("container, other image", dict(ferrum_edge_install_method="container", ferrum_edge_resources_install=unchanged,
+                                            ferrum_edge_installed_unit={"content": unit_without}), True),
+            ("container, no unit", dict(ferrum_edge_install_method="container", ferrum_edge_resources_install=unchanged,
+                                        ferrum_edge_installed_unit={"failed": True}), True),
+            ("dp mode", dict(ferrum_edge_mode="dp", ferrum_edge_resources_install={"skipped": True, "changed": False}), False),
+        ]
+        for label, overrides, runs in cases:
+            with self.subTest(label):
+                result = all(self.role_template("{{ (" + w + ") | bool }}", **overrides) for w in task["when"])
+                self.assertIs(result, runs)
 
     def test_container_method_validates_with_the_pinned_image(self) -> None:
         cmd = self.role_template("{{ ferrum_edge_validate_cmd }}", ferrum_edge_install_method="container")

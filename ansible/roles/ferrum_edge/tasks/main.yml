@@ -9,6 +9,9 @@
       - ferrum_edge_mode != 'dp' or ferrum_edge_cp_grpc_urls | length > 0
       - ferrum_edge_dp_config_max_stale_seconds | string is match('^[0-9]*$')
       - ferrum_edge_dp_config_stale_action in ['', 'fail_closed', 'readiness_only']
+      # A directory would be copied recursively, without validating any document (issue #94).
+      - ferrum_edge_config_src | length == 0
+        or (not ferrum_edge_config_src.endswith('/') and ferrum_edge_config_src is not directory)
       - ferrum_edge_env.keys() | reject('match', '^[A-Z][A-Z0-9_]*$') | list | length == 0
       - >-
         ferrum_edge_env.keys()
@@ -23,7 +26,8 @@
       Invalid ferrum_edge inputs: need a supported architecture (x86_64/aarch64, got {{ ansible_facts['architecture'] }}),
       a 64-hex ferrum_edge_binary_sha256 for it (binary) or a repo@sha256 ferrum_edge_image (container),
       ferrum_edge_cp_grpc_urls on dp hosts, a whole number of seconds for ferrum_edge_dp_config_max_stale_seconds
-      and fail_closed|readiness_only for ferrum_edge_dp_config_stale_action (or empty), upper-case ferrum_edge_env names that are neither role-owned
+      and fail_closed|readiness_only for ferrum_edge_dp_config_stale_action (or empty), a file (not a
+      directory) for ferrum_edge_config_src, upper-case ferrum_edge_env names that are neither role-owned
       ({{ ferrum_edge_reserved_env | join(', ') }}), secret, nor container-runtime context overrides,
       and ferrum_edge_secret_refs providers vault|aws|azure|gcp.
     quiet: true
@@ -150,8 +154,50 @@
     mode: "0640"
     validate: "{{ ferrum_edge_validate_cmd }}"
   environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
+  register: ferrum_edge_resources_install
   notify: "{{ 'Restart ferrum-edge' if ferrum_edge_install_method == 'container' else 'Reload ferrum-edge' }}"
   when: ferrum_edge_mode == 'file'
+
+# The copy validates a changed document only. When this run changes the release (another binary, or
+# a unit that runs another image), the unchanged live document is validated with the new release as
+# well, before it is installed: a release that rejects it stops the run while the host still runs,
+# and restarts on, the previous one.
+- name: Read the installed Edge binary's checksum
+  ansible.builtin.stat:
+    path: "{{ ferrum_edge_binary_path }}"
+    checksum_algorithm: sha256
+    get_mime: false
+    get_attributes: false
+  register: ferrum_edge_installed_binary
+  when:
+    - ferrum_edge_mode == 'file'
+    - ferrum_edge_install_method == 'binary'
+    - ferrum_edge_resources_install is not changed
+
+- name: Read the installed Edge unit
+  ansible.builtin.slurp:
+    src: /etc/systemd/system/ferrum-edge.service
+  register: ferrum_edge_installed_unit
+  failed_when: false
+  when:
+    - ferrum_edge_mode == 'file'
+    - ferrum_edge_install_method == 'container'
+    - ferrum_edge_resources_install is not changed
+
+- name: Validate the unchanged resources document with the release this run installs
+  ansible.builtin.command:
+    cmd: "{{ ferrum_edge_validate_cmd | replace('%s', ferrum_edge_resources_path | quote) }}"
+    chdir: /
+  environment: "{{ ferrum_edge_env | combine(ferrum_edge_role_env) }}"
+  changed_when: false
+  when:
+    - ferrum_edge_mode == 'file'
+    - ferrum_edge_resources_install is not changed
+    - >-
+      (ferrum_edge_install_method == 'binary'
+       and (ferrum_edge_installed_binary.stat.checksum | default('')) != ferrum_edge_expected_sha256)
+      or (ferrum_edge_install_method == 'container'
+          and ferrum_edge_image not in ((ferrum_edge_installed_unit.content | default('')) | b64decode))
 
 - name: Install from the release binary
   ansible.builtin.include_tasks: binary.yml
