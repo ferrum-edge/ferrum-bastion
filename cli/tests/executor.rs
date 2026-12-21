@@ -8,7 +8,7 @@ mod common;
 
 use base64::Engine as _;
 use common::Fixture;
-use ferrum_bastion::runner::{CommandOutput, CommandSpec, FakeRunner};
+use ferrum_bastion::runner::{CommandOutput, CommandSpec, FakeResponse, FakeRunner};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -1738,6 +1738,164 @@ fn kubernetes_foreign_lease_is_never_taken_over_or_deleted() {
     assert_eq!(find(&fake.calls(), &["helm", "upgrade"]).len(), 1);
     assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
     assert!(cluster.lock().unwrap().lease.is_some());
+}
+
+/// Issue #33: Helm 4 installs releases with server-side apply, and a later upgrade fails on any
+/// field another manager took over (`kubectl scale` owns `.spec.replicas`) unless it forces the
+/// conflict. A release Helm reports as server-side applied is upgraded with `--force-conflicts`,
+/// so a redeploy restores the rendered replica count; Helm 3 and client-side releases, whose
+/// three-way merge already restores it, never get the flag (Helm 3 does not know it, and Helm 4
+/// rejects it for a client-side release).
+#[test]
+fn kubernetes_redeploy_forces_conflicts_only_for_server_side_releases() {
+    let f = k8s_fixture();
+    let edge_upgrades = |fake: &FakeRunner| -> Vec<Vec<String>> {
+        find(
+            &fake.calls(),
+            &["helm", "upgrade", "--install", "ferrum-edge"],
+        )
+        .iter()
+        .map(|c| c.argv())
+        .collect()
+    };
+    // The API server's answer to a server-side apply that changes `.spec.replicas` while
+    // `kubectl scale` owns it: a conflict unless the applier forces it.
+    let scaled_by_hand = |fake: &FakeRunner| {
+        fake.on_fn(&["helm", "upgrade", "--install", "ferrum-edge"], |spec| {
+            if spec.argv().iter().any(|a| a == "--force-conflicts") {
+                CommandOutput::ok("")
+            } else {
+                CommandOutput::failed(
+                    1,
+                    "Error: UPGRADE FAILED: conflict occurred while applying object ferrum/ferrum-edge-ferrum-gateway apps/v1, Kind=Deployment: Apply failed with 1 conflict: conflict with \"kubectl\" with subresource \"scale\" using apps/v1: .spec.replicas",
+                )
+            }
+        });
+    };
+
+    // Helm 4, release applied server-side: the conflict is forced and the redeploy succeeds.
+    let fake = k8s_fake();
+    scaled_by_hand(&fake);
+    fake.ok(
+        &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+        r#"{"name":"ferrum-edge","chart":"ferrum-gateway","version":"1.0.1","appVersion":"1.0.1","namespace":"ferrum","revision":2,"status":"deployed","deployedAt":"2026-12-01T00:00:00Z","applyMethod":"ssa"}"#,
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let edge = edge_upgrades(&fake);
+    assert_eq!(edge.len(), 1, "{:#?}", fake.lines());
+    assert!(edge[0].iter().any(|a| a == "--force-conflicts"), "{edge:?}");
+    // The metadata read names the kube-context and namespace like every other helm call.
+    let calls = fake.calls();
+    let meta = find(&calls, &["helm", "get", "metadata", "ferrum-edge"]);
+    assert_eq!(meta.len(), 1);
+    assert!(
+        meta[0]
+            .argv()
+            .windows(2)
+            .any(|w| w[0] == "--kube-context" && w[1] == "staging-eu-west"),
+        "{:?}",
+        meta[0].argv()
+    );
+    // Releases Helm does not report as server-side applied keep the flag off.
+    for c in find(&calls, &["helm", "upgrade"]) {
+        if c.args.get(2).map(String::as_str) != Some("ferrum-edge") {
+            assert!(
+                !c.argv().iter().any(|a| a == "--force-conflicts"),
+                "{:?}",
+                c.argv()
+            );
+        }
+    }
+
+    // Before the fix (no flag), the same cluster failed the redeploy with BST-6004.
+    let fake = k8s_fake();
+    scaled_by_hand(&fake);
+    fake.ok(
+        &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+        r#"{"name":"ferrum-edge","applyMethod":"csa"}"#,
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-6004"), "{doc:#}");
+    assert!(
+        edge_upgrades(&fake)
+            .iter()
+            .all(|a| !a.iter().any(|x| x == "--force-conflicts"))
+    );
+
+    // Helm 3 (no applyMethod), a release not installed yet, and a Helm without `get metadata`
+    // (older than 3.13): no flag.
+    for meta in [
+        FakeResponse::Output(CommandOutput::ok(
+            r#"{"name":"ferrum-edge","chart":"ferrum-gateway","revision":2,"status":"deployed"}"#,
+        )),
+        FakeResponse::Output(CommandOutput::failed(1, "Error: release: not found")),
+        FakeResponse::Output(CommandOutput::failed(
+            1,
+            "Error: unknown command \"metadata\" for \"helm get\"",
+        )),
+    ] {
+        let fake = k8s_fake();
+        fake.on(
+            &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+            meta.clone(),
+        );
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 0, "{meta:?}: {doc:#}\n{:#?}", fake.lines());
+        let edge = edge_upgrades(&fake);
+        assert_eq!(edge.len(), 1, "{meta:?}");
+        assert!(
+            !edge[0].iter().any(|a| a == "--force-conflicts"),
+            "{meta:?}: {edge:?}"
+        );
+    }
+
+    // A transient metadata failure is retried; one that persists stops before the upgrade
+    // (guessing would reproduce the conflict or pass a flag Helm rejects).
+    let fake = k8s_fake();
+    scaled_by_hand(&fake);
+    let tries = Arc::new(Mutex::new(0));
+    let t = tries.clone();
+    fake.on_fn(
+        &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+        move |_| {
+            let mut t = t.lock().unwrap();
+            *t += 1;
+            if *t == 1 {
+                CommandOutput::failed(1, "Error: Kubernetes cluster unreachable")
+            } else {
+                CommandOutput::ok(r#"{"name":"ferrum-edge","applyMethod":"ssa"}"#)
+            }
+        },
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(*tries.lock().unwrap(), 2);
+    assert!(
+        edge_upgrades(&fake)[0]
+            .iter()
+            .any(|a| a == "--force-conflicts")
+    );
+
+    let fake = k8s_fake();
+    fake.fail(
+        &["helm", "get", "metadata", "ferrum-edge", "--output", "json"],
+        1,
+        "Error: Kubernetes cluster unreachable",
+    );
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    let text = doc.to_string();
+    assert!(
+        text.contains("BST-6004") && text.contains("apply method"),
+        "{doc:#}"
+    );
+    assert_eq!(
+        find(&fake.calls(), &["helm", "get", "metadata", "ferrum-edge"]).len(),
+        3
+    );
+    assert!(edge_upgrades(&fake).is_empty(), "{:#?}", fake.lines());
 }
 
 /// Command lines that change the cluster.
@@ -6063,15 +6221,28 @@ exit 0
 const FAKE_HELM: &str = r#"#!/usr/bin/env bash
 set -u
 printf 'helm %s\n' "$*" >>"$FAKE_STATE/log"
-list='' filter='' selector=''
+list='' filter='' selector='' meta=''
 while [ $# -gt 0 ]; do
   case "$1" in
     list) list=1; shift ;;
+    metadata) meta=$2; shift 2 ;;
     --filter) filter=$2; shift 2 ;;
     --selector) selector=$2; shift 2 ;;
     *) shift ;;
   esac
 done
+if [ -n "$meta" ]; then
+  if [ -f "$FAKE_STATE/objects/helm-metadata-error/$meta" ]; then
+    echo 'Error: Kubernetes cluster unreachable' >&2
+    exit 1
+  fi
+  if [ -f "$FAKE_STATE/objects/helm-metadata/$meta" ]; then
+    cat "$FAKE_STATE/objects/helm-metadata/$meta"
+    exit 0
+  fi
+  echo 'Error: release: not found' >&2
+  exit 1
+fi
 [ -n "$list" ] || exit 0
 if [ -f "$FAKE_STATE/objects/helm/fail" ]; then
   echo 'Error: list: the server is unavailable' >&2
@@ -6087,7 +6258,8 @@ exit 0
 "#;
 
 /// The rendered `deploy.sh` at `script`, run with [`FAKE_KUBECTL`] and [`FAKE_HELM`]: `objects`
-/// exist (resource, name, what the script's jsonpath prints; `helm-release` for Helm releases),
+/// exist (resource, name, what the script's jsonpath prints; `helm-release` for Helm releases,
+/// `helm-metadata` for what `helm get metadata` prints, `helm-metadata-error` to make it fail),
 /// `on_create` lists what `kubectl create -f <file name>` creates. Returns success, stderr and
 /// the call log.
 fn run_rendered_deploy(
@@ -6572,6 +6744,105 @@ fn kubernetes_rendered_deploy_script_rolls_edge_for_a_changed_resources_document
             || l.contains("create configmap")),
         "{err}\n{log}"
     );
+}
+
+/// Issue #33, standalone `deploy.sh`: a release Helm 4 reports as server-side applied is upgraded
+/// with `--force-conflicts` (so a replica count set with `kubectl scale` is restored); Helm 3
+/// metadata, a client-side release and a release not installed yet get no flag.
+#[test]
+fn kubernetes_rendered_deploy_script_forces_conflicts_only_for_server_side_releases() {
+    let f = k8s_file_mode_fixture();
+    let (code, doc) = f.json(&FakeRunner::new(), &["render", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let script = rendered_deploy_script(&f, "staging");
+    let config = f.dir.join("gateway/resources.yaml");
+    let config = config.to_str().unwrap();
+    let cm = "ferrum-edge-resources";
+    let owned_cm = format!("{cm}|shop/staging/managed");
+    let creates = [("edge-resources.yaml", "configmap", cm, owned_cm.clone())];
+    let owned = |meta: Option<&str>| {
+        let mut o = vec![
+            (
+                "configmap",
+                "ferrum-bastion-target",
+                "ferrum-bastion-target|shop/staging/managed|eu-west".to_string(),
+            ),
+            (
+                "helm-release",
+                "ferrum-edge",
+                "bastion.ferrumedge.com/environment=staging,bastion.ferrumedge.com/ownership=managed,bastion.ferrumedge.com/stack=shop".to_string(),
+            ),
+            ("configmap", cm, owned_cm.clone()),
+        ];
+        if let Some(m) = meta {
+            o.push(("helm-metadata", "ferrum-edge", m.to_string()));
+        }
+        o
+    };
+    let upgrade = |objects: &[(&str, &str, String)]| -> String {
+        let (ok, err, log) = run_rendered_deploy(
+            &script,
+            objects,
+            &creates,
+            &[("FERRUM_EDGE_CONFIG_FILE", config)],
+        );
+        assert!(ok, "{err}\n{log}");
+        let at = |what: &str| log.lines().position(|l| l.contains(what));
+        // The metadata is read before the upgrade it decides.
+        if let Some(m) = at("get metadata ferrum-edge") {
+            assert!(Some(m) < at("upgrade --install ferrum-edge"), "{log}");
+        }
+        log.lines()
+            .find(|l| l.contains("upgrade --install ferrum-edge"))
+            .unwrap_or_else(|| panic!("no Edge upgrade: {log}"))
+            .to_string()
+    };
+
+    // Helm 4, server-side applied (`helm get metadata --output yaml`): the conflict is forced.
+    const YAML: &str = "appVersion: 1.0.1\nchart: ferrum-gateway\ndeployedAt: \"2026-12-01T00:00:00Z\"\nlabels:\n  bastion.ferrumedge.com/stack: shop\nname: ferrum-edge\nnamespace: ferrum\nrevision: 2\nstatus: deployed\nversion: 1.0.1\n";
+    for meta in [
+        format!("{YAML}applyMethod: ssa\n"),
+        format!("applyMethod: \"ssa\"\n{YAML}"),
+    ] {
+        let line = upgrade(&owned(Some(&meta)));
+        assert!(line.contains(" --force-conflicts --labels "), "{line}");
+    }
+    // Helm 4 client-side (also with a nested label or annotation that reads `applyMethod: ssa`),
+    // Helm 3 (no applyMethod), and a release not installed yet: no flag.
+    let csa = format!("{YAML}applyMethod: csa\n");
+    let nested = format!("annotations:\n  applyMethod: ssa\n{YAML}applyMethod: csa\n");
+    for objects in [
+        owned(Some(&csa)),
+        owned(Some(&nested)),
+        owned(Some(YAML)),
+        owned(None),
+        Vec::new(),
+    ] {
+        let line = upgrade(&objects);
+        assert!(!line.contains("--force-conflicts"), "{line}");
+    }
+    // An unreadable release (not "not found"): retried, then the script stops before upgrading.
+    let mut objects = owned(Some(&csa));
+    objects.push(("helm-metadata-error", "ferrum-edge", String::new()));
+    let (ok, err, log) = run_rendered_deploy(
+        &script,
+        &objects,
+        &creates,
+        &[("FERRUM_EDGE_CONFIG_FILE", config)],
+    );
+    assert!(!ok, "{log}");
+    assert!(
+        err.contains("cannot read the Helm metadata of release") && err.contains("BST-6004"),
+        "{err}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("get metadata ferrum-edge"))
+            .count(),
+        3,
+        "{log}"
+    );
+    assert!(!log.contains("upgrade --install ferrum-edge"), "{log}");
 }
 
 /// What `docker ps`, `docker network ls` and `docker volume ls` print for the demo/dev Compose

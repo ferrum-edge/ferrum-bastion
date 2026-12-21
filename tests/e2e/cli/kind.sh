@@ -309,15 +309,23 @@ t0="$(now)"
 run drift-clean 0 drift --env dev --fail-on-drift -o json
 foundry_deploy="$(k get deploy -n "$NS" -l app.kubernetes.io/instance=ferrum-foundry -o jsonpath='{.items[0].metadata.name}')"
 k scale deploy "$foundry_deploy" -n "$NS" --replicas=0 >/dev/null
+# Issue #33: Edge renders 2 replicas; 2 -> 1 by hand. With Helm 4 (server-side apply) the redeploy
+# must force kubectl's ownership of .spec.replicas instead of failing with a conflict.
+edge_deploy="$(k get deploy -n "$NS" -l app.kubernetes.io/instance=ferrum-edge -o jsonpath='{.items[0].metadata.name}')"
+edge_replicas="$(k get deploy "$edge_deploy" -n "$NS" -o jsonpath='{.spec.replicas}')"
+[ "$edge_replicas" -ge 2 ] || die "Edge renders $edge_replicas replicas; the drift scenario needs 2 or more"
+k scale deploy "$edge_deploy" -n "$NS" --replicas=$((edge_replicas - 1)) >/dev/null
 rc=0
 (cd "$WORK/stack" && "$bin" drift --env dev --fail-on-drift -o json) >"$WORK/out/drift-dirty.out" 2>"$WORK/out/drift-dirty.err" || rc=$?
 [ "$rc" != 0 ] || { cat "$WORK/out/drift-dirty.out" >&2; die "drift did not report the scaled-down Foundry"; }
 drifted="$(json_get "$WORK/out/drift-dirty.out" '"; ".join(i["resource"] + ": " + i.get("detail", "") for i in d["items"] if i["status"] != "in-sync")')"
 run deploy-3 0 deploy --env dev --non-interactive --timeout 900
 run drift-repaired 0 drift --env dev --fail-on-drift -o json
+edge_after="$(k get deploy "$edge_deploy" -n "$NS" -o jsonpath='{.spec.replicas}')"
+[ "$edge_after" = "$edge_replicas" ] || die "redeploy left Edge at $edge_after replicas (rendered $edge_replicas)"
 t1="$(now)"
-record 4 "drift: Foundry scaled to 0 by hand" PASS "$(elapsed "$t0" "$t1")" \
-  "--fail-on-drift clean (exit 0); after scale: exit $rc, drifted: $drifted; deploy repairs; clean again"
+record 4 "drift: Foundry scaled to 0 and Edge $edge_replicas -> $((edge_replicas - 1)) by hand" PASS "$(elapsed "$t0" "$t1")" \
+  "--fail-on-drift clean (exit 0); after scale: exit $rc, drifted: $drifted; deploy repairs ($(helm version --short 2>/dev/null)); clean again"
 
 log "scenario 5: secret hygiene"
 t0="$(now)"

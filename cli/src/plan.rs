@@ -159,13 +159,18 @@ impl TargetCtx {
     }
 
     pub fn helm_upgrade(&self, rel: &kubernetes::Release) -> CommandSpec {
-        self.helm_upgrade_with_sets(rel, &[])
+        self.helm_upgrade_with_sets(rel, &[], false)
     }
 
+    /// `helm upgrade --install` of `rel`. `force_conflicts` adds `--force-conflicts`: pass it
+    /// only for a release Helm last applied server-side (Helm 4 `applyMethod: ssa`, see
+    /// [`helm_metadata_server_side`]); Helm 3 has no such flag and Helm 4 rejects it for a
+    /// client-side release.
     pub fn helm_upgrade_with_sets(
         &self,
         rel: &kubernetes::Release,
         sets: &[String],
+        force_conflicts: bool,
     ) -> CommandSpec {
         let l = self.layout.as_ref();
         let mut argv = vec![
@@ -189,6 +194,9 @@ impl TargetCtx {
             argv.push("--set".into());
             argv.push(s.clone());
         }
+        if force_conflicts {
+            argv.push("--force-conflicts".into());
+        }
         argv.extend([
             "--labels".into(),
             self.owner_selector.clone(),
@@ -203,6 +211,7 @@ impl TargetCtx {
         &self,
         rel: &kubernetes::Release,
         sets: &[String],
+        force_conflicts: bool,
     ) -> CommandSpec {
         let l = self.layout.as_ref();
         let mut argv = vec![
@@ -221,6 +230,9 @@ impl TargetCtx {
         for s in sets {
             argv.push("--set".into());
             argv.push(s.clone());
+        }
+        if force_conflicts {
+            argv.push("--force-conflicts".into());
         }
         argv.extend([
             "--labels".into(),
@@ -400,6 +412,23 @@ impl TargetCtx {
         }
         Some(spec)
     }
+}
+
+/// Whether `helm get metadata --output json` reports a release Helm last applied server-side.
+/// Helm 4 records `applyMethod: ssa` for releases it installs (its default) and keeps that
+/// method on upgrade; such an upgrade fails on any field another manager took over (for example
+/// `.spec.replicas` after `kubectl scale`) unless it passes `--force-conflicts`. Helm 3, and
+/// releases Helm 3 installed, report no `applyMethod` and restore those fields with a three-way
+/// merge instead, so a redeploy repairs the drift on both.
+pub fn helm_metadata_server_side(stdout: &str) -> bool {
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("applyMethod")
+                .and_then(Value::as_str)
+                .map(|m| m == "ssa")
+        })
+        .unwrap_or(false)
 }
 
 /// ssh options for Ansible: `extra` (the operator's `ANSIBLE_SSH_EXTRA_ARGS`), then
@@ -1151,5 +1180,57 @@ mod tests {
             panic!("no tofu command for a managed target");
         };
         assert_eq!(spec.timeout.as_secs(), INFRA_DEFAULT_TIMEOUT_SECS);
+    }
+
+    /// Issue #33: `--force-conflicts` only for a release Helm 4 reports as server-side applied.
+    #[test]
+    fn helm_force_conflicts_follows_the_release_apply_method() {
+        assert!(helm_metadata_server_side(
+            r#"{"name":"ferrum-edge","revision":3,"status":"deployed","applyMethod":"ssa"}"#
+        ));
+        assert!(helm_metadata_server_side(
+            "{\n  \"name\": \"ferrum-edge\",\n  \"applyMethod\": \"ssa\"\n}\n"
+        ));
+        // Helm 4 client-side release, Helm 3 (no applyMethod), and anything unparseable.
+        assert!(!helm_metadata_server_side(r#"{"applyMethod":"csa"}"#));
+        // Only the top-level key counts, not a release label or chart annotation of that name.
+        assert!(!helm_metadata_server_side(
+            r#"{"labels":{"applyMethod":"ssa"},"annotations":{"applyMethod":"ssa"},"applyMethod":"csa"}"#
+        ));
+        assert!(!helm_metadata_server_side(
+            r#"{"name":"ferrum-edge","revision":3,"status":"deployed"}"#
+        ));
+        assert!(!helm_metadata_server_side(""));
+        assert!(!helm_metadata_server_side("Error: release: not found"));
+
+        let tc = TargetCtx {
+            target: target("aws", Value::Null),
+            dir: PathBuf::from("/state/deployed/s/e/fleet"),
+            compose: Vec::new(),
+            layout: None,
+            timeout: Duration::from_secs(45),
+            infra_timeout: Duration::from_secs(45),
+            project: None,
+            owner_selector: "o=1".into(),
+            provisioner_env: BTreeMap::new(),
+            had_prior_state: false,
+        };
+        let rel = kubernetes::Release {
+            name: "ferrum-edge".into(),
+            chart: "helm/ferrum-gateway".into(),
+            values: "values/ferrum-edge.yaml".into(),
+            product: "edge",
+            edge_mode: None,
+        };
+        let has = |spec: CommandSpec| spec.argv().iter().any(|a| a == "--force-conflicts");
+        assert!(!has(tc.helm_upgrade(&rel)));
+        assert!(!has(tc.helm_upgrade_with_sets(&rel, &[], false)));
+        assert!(has(tc.helm_upgrade_with_sets(&rel, &[], true)));
+        assert!(!has(tc.helm_upgrade_reuse_values_with_sets(
+            &rel,
+            &[],
+            false
+        )));
+        assert!(has(tc.helm_upgrade_reuse_values_with_sets(&rel, &[], true)));
     }
 }

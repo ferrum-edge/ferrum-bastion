@@ -1869,7 +1869,8 @@ impl<'a> Executor<'a> {
                 } else {
                     false
                 };
-                self.run(&tc.helm_upgrade_with_sets(rel, &helm_sets))?;
+                let force_conflicts = self.helm_release_server_side(tc, &rel.name)?;
+                self.run(&tc.helm_upgrade_with_sets(rel, &helm_sets, force_conflicts))?;
                 if l.releases.last().is_some_and(|r| &r.name == name) {
                     self.prune_stale_secret_keys(tc, l)?;
                 }
@@ -4247,6 +4248,48 @@ impl<'a> Executor<'a> {
         })
     }
 
+    /// Whether Helm last applied release `name` server-side (Helm 4, `applyMethod: ssa`): its
+    /// upgrade then needs `--force-conflicts`, or a field another manager took over (for example
+    /// `.spec.replicas` after `kubectl scale`) fails the redeploy instead of being restored as
+    /// Helm 3's three-way merge restores it (issue #33). `false` for Helm 3 metadata (no
+    /// `applyMethod`), a release not installed yet and a Helm without `get metadata`. Any other
+    /// failure is retried (a timeout, bounded at 30s, is not), then fails closed (BST-6004):
+    /// guessing would either reproduce the conflict or pass a flag Helm rejects.
+    fn helm_release_server_side(&self, tc: &TargetCtx, name: &str) -> Result<bool> {
+        // A bounded read: a stalled API server must not eat the Lease the upgrade runs under.
+        let spec = tc
+            .helm(&["get", "metadata", name, "--output", "json"])
+            .timeout(tc.timeout.min(Duration::from_secs(30)));
+        let mut detail = String::new();
+        for attempt in 0..3u64 {
+            let out = self.probe(&spec)?;
+            if out.success() && !out.timed_out {
+                return Ok(crate::plan::helm_metadata_server_side(&out.stdout));
+            }
+            if !out.timed_out
+                && (out.stderr.contains("release: not found")
+                    || out.stderr.contains("unknown command"))
+            {
+                return Ok(false);
+            }
+            if out.timed_out {
+                detail = format!("timed out after {}s", spec.timeout.as_secs());
+                break;
+            }
+            detail = self.redactor.redact(out.stderr.trim());
+            if attempt < 2 && !self.runner.simulated_clock() {
+                std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+            }
+        }
+        Err(BastionError::failure(
+            "BST-6004",
+            format!(
+                "{} failed: {detail}; Bastion needs the release's apply method before upgrading it",
+                spec.display()
+            ),
+        ))
+    }
+
     /// Refuse to upgrade a same-named release Bastion did not install (BST-5302): `helm upgrade
     /// --install` would otherwise silently take it over.
     fn check_release_owner(
@@ -6286,9 +6329,11 @@ impl<'a> Executor<'a> {
         if let Some(nexus_rel) = lay.releases.iter().find(|r| r.product == "nexus") {
             self.check_release_owner(tc, lay, &nexus_rel.name)?;
             self.k8s_renew_lease(tc)?;
+            let force_conflicts = self.helm_release_server_side(tc, &nexus_rel.name)?;
             self.run(&tc.helm_upgrade_reuse_values_with_sets(
                 nexus_rel,
                 &[format!("secretKeySecret={pinned}")],
+                force_conflicts,
             ))?;
         }
         Ok(())

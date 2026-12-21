@@ -653,6 +653,17 @@ All notable changes to this project are documented here. The format follows
   and inode); the unit itself refuses to start unless the data directory still resolves to the
   checked path and holds the `.bastion-id` recorded for it (another filesystem mounted there, or a
   missing data volume), and while a filesystem is mounted inside it.
+- A Kubernetes redeploy with Helm 4 restores a workload someone scaled by hand (issue #33). Helm 4
+  installs releases with server-side apply, so after `kubectl scale` the next upgrade failed with
+  BST-6004 (`conflict with "kubectl" with subresource "scale" ... .spec.replicas`), left the
+  Deployment below the configured replica count, and every retry failed the same way. `deploy`
+  and the rendered `deploy.sh` now read `helm get metadata` before each upgrade and pass
+  `--force-conflicts` when Helm reports the release as server-side applied (`applyMethod: ssa`),
+  so the rendered values win as they do with Helm 3's three-way merge. Helm 3 and releases Helm
+  last applied client-side never get the flag (Helm 3 does not know it and Helm 4 rejects it for
+  them). Metadata that cannot be read (other than a release not installed yet) is retried, then
+  stops the deploy before the upgrade (BST-6004). Only fields the charts render are forced; fields they do not render (for example
+  `replicas` when the Edge chart's own `autoscaling.enabled` is set) stay with their other managers.
 
 ### Security
 
