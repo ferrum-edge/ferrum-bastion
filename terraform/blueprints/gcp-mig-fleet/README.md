@@ -76,7 +76,8 @@ each declared secret resource, never project-wide. The env file holds only the r
 secret values never pass through Terraform. Database mode needs `FERRUM_DB_URL` and
 `FERRUM_ADMIN_JWT_SECRET`; dp mode needs `FERRUM_ADMIN_JWT_SECRET`,
 `FERRUM_CP_DP_GRPC_JWT_SECRET` and `edge_env.FERRUM_DP_CP_GRPC_URLS`. The plan fails when these
-are missing.
+are missing. Give a dp fleet an admin JWT secret of its own, never the control plane's: no client
+administers the fleet through a data plane.
 
 ## Network exposure and health
 

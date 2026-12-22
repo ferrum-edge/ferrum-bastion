@@ -3879,6 +3879,173 @@ fn vm_data_planes_never_receive_the_edge_database_url() {
     }
 }
 
+/// VM data planes hold an admin JWT key of their own (`edgeDpAdminJwt`), never the control plane's
+/// admin or viewer key, as a value or a reference; a target that runs both roles resolves both.
+#[test]
+fn vm_data_planes_never_receive_the_control_plane_admin_keys() {
+    let f = Fixture::new("vm-gateway");
+    std::fs::write(
+        f.stack(),
+        VM_CP_DP_STACK.replace(
+            "    edgeCpDpJwt: {file: cpdp.jwt}\n",
+            "    edgeCpDpJwt: {file: cpdp.jwt}\n    edgeDpAdminJwt: {file: dp-admin.jwt}\n    edgeAdminJwtViewer: {file: viewer.jwt}\n",
+        ),
+    )
+    .unwrap();
+    let admin = "admin-jwt-value-0123456789abcdef0123456789abcdef";
+    let viewer = "viewer-jwt-value-0123456789abcdef0123456789abcdef";
+    let dp_admin = "dp-admin-jwt-value-0123456789abcdef0123456789abcdef";
+    for (file, value) in [
+        (
+            "edge-db.url",
+            "postgres://ferrum:pw@db.internal:5432/ferrum",
+        ),
+        ("admin.jwt", admin),
+        ("viewer.jwt", viewer),
+        ("dp-admin.jwt", dp_admin),
+        (
+            "cpdp.jwt",
+            "cpdp-jwt-value-0123456789abcdef0123456789abcdef",
+        ),
+    ] {
+        std::fs::write(f.dir.join(file), value).unwrap();
+    }
+    f.lock();
+    for (target, cp, dp) in [
+        ("edge-dc", false, true),
+        ("cp", true, false),
+        ("mixed", true, true),
+    ] {
+        let fake = vm_fake();
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", target]);
+        assert_eq!(code, 0, "{target}: {doc:#}\n{:#?}", fake.lines());
+        let calls = fake.calls();
+        let site = find(&calls, &["ansible-playbook", "playbooks/site.yml"]);
+        assert_eq!(site.len(), 1, "{target}");
+        for (var, value, expected) in [
+            ("BASTION_SECRET_EDGE_ADMIN_JWT", admin, cp),
+            ("BASTION_SECRET_EDGE_ADMIN_JWT_VIEWER", viewer, cp),
+            ("BASTION_SECRET_EDGE_DP_ADMIN_JWT", dp_admin, dp),
+        ] {
+            assert_eq!(
+                site[0].env.get(var).map(String::as_str),
+                expected.then_some(value),
+                "{target} {var}"
+            );
+            assert_eq!(
+                calls.iter().any(|c| c.env.values().any(|v| v == value)),
+                expected,
+                "{target}: {var}'s value reached a command"
+            );
+        }
+    }
+
+    // The data planes' key is another store entry with the control plane's value: refused before
+    // any host is touched, on a data-plane target and on one that runs both roles.
+    for reused in [admin, viewer] {
+        std::fs::write(f.dir.join("dp-admin.jwt"), reused).unwrap();
+        for target in ["edge-dc", "mixed"] {
+            let fake = vm_fake();
+            let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", target]);
+            assert_ne!(code, 0, "{target}: {doc:#}");
+            assert!(doc.to_string().contains("BST-3045"), "{target}: {doc:#}");
+            assert!(!doc.to_string().contains(reused), "{target}: {doc:#}");
+            assert!(
+                find(&fake.calls(), &["ansible-playbook", "playbooks/site.yml"]).is_empty(),
+                "{target}: {:#?}",
+                fake.lines()
+            );
+        }
+    }
+
+    // Native references: each host group gets its own key's reference only.
+    for (from, to) in [
+        (
+            "edgeAdminJwt: {file: admin.jwt}",
+            "edgeAdminJwt: {vault: {path: secret/ferrum/cp-admin, field: key}}",
+        ),
+        (
+            "edgeAdminJwtViewer: {file: viewer.jwt}",
+            "edgeAdminJwtViewer: {vault: {path: secret/ferrum/cp-viewer, field: key}}",
+        ),
+        (
+            "edgeDpAdminJwt: {file: dp-admin.jwt}",
+            "edgeDpAdminJwt: {vault: {path: secret/ferrum/dp-admin, field: key}}",
+        ),
+    ] {
+        edit_stack(&f, from, to);
+    }
+    f.lock();
+    for (target, cp) in [("edge-dc", false), ("cp", true), ("mixed", true)] {
+        let fake = vm_fake();
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--target", target]);
+        assert_eq!(code, 0, "{target}: {doc:#}\n{:#?}", fake.lines());
+        let dir = f
+            .state()
+            .join(format!("deployed/fleet/staging/{target}/group_vars"));
+        let all = std::fs::read_to_string(dir.join("all/bastion.yml")).unwrap();
+        let dp_vars = std::fs::read_to_string(dir.join("ferrum_dp/bastion.yml")).unwrap();
+        for reference in ["secret/ferrum/cp-admin#key", "secret/ferrum/cp-viewer#key"] {
+            assert_eq!(all.contains(reference), cp, "{target}: {all}");
+            assert!(!dp_vars.contains(reference), "{target}: {dp_vars}");
+        }
+        assert!(!all.contains("dp-admin"), "{target}: {all}");
+        assert!(
+            dp_vars.contains("ferrum_edge_dp_admin_jwt_ref")
+                && dp_vars.contains("secret/ferrum/dp-admin#key"),
+            "{target}: {dp_vars}"
+        );
+    }
+}
+
+/// Foundry runs beside a control plane: its secrets, and the control plane's admin key it signs
+/// with, are not resolved for a target that runs data planes only.
+#[test]
+fn vm_data_plane_targets_resolve_no_foundry_secret() {
+    let f = Fixture::new("vm-gateway");
+    let stack = VM_CP_DP_STACK
+        .split("        - name: mixed\n")
+        .next()
+        .unwrap()
+        .replace(
+            "foundry: {enabled: false}",
+            "foundry: {enabled: true, authMode: trusted-proxy}",
+        )
+        .replace(
+            "    edgeCpDpJwt: {file: cpdp.jwt}\n",
+            "    edgeCpDpJwt: {file: cpdp.jwt}\n    foundryTrustedProxy: {generate: {}}\n",
+        )
+        .replace(
+            "{name: cp-1, address: 10.0.0.10, user: ubuntu}",
+            "{name: cp-1, address: 10.0.0.10, user: ubuntu, groups: [ferrum_cp, ferrum_foundry]}",
+        );
+    std::fs::write(f.stack(), stack).unwrap();
+    f.lock();
+    let (code, out, err) = f.run(&FakeRunner::new(), &["plan", "--env", "staging"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let line = |target: &str| {
+        out.lines()
+            .find(|l| l.contains(&format!("{target}/secrets")))
+            .unwrap_or_else(|| panic!("no {target}/secrets step in {out}"))
+            .to_string()
+    };
+    for var in [
+        "BASTION_SECRET_EDGE_ADMIN_JWT",
+        "BASTION_SECRET_FOUNDRY_TRUSTED_PROXY",
+    ] {
+        assert!(line("cp").contains(var), "{out}");
+        assert!(!line("edge-dc").contains(var), "{out}");
+    }
+    assert!(
+        line("edge-dc").contains("BASTION_SECRET_EDGE_DP_ADMIN_JWT"),
+        "{out}"
+    );
+    assert!(
+        !line("cp").contains("BASTION_SECRET_EDGE_DP_ADMIN_JWT"),
+        "{out}"
+    );
+}
+
 #[test]
 fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     let f = Fixture::new("aws-vm-fleet");
@@ -31618,6 +31785,7 @@ spec:
   secrets:
     edgeAdminJwt: {{generate: {{}}}}
     edgeCpDpJwt: {{generate: {{}}}}
+    edgeDpAdminJwt: {{generate: {{}}}}
     edgeBasicAuthHmac: {{generate: {{}}}}
     edgeMetricsBearer: {{generate: {{}}}}
     nexusSecretKey: {{generate: {{}}}}
@@ -32404,6 +32572,7 @@ spec:
   secrets:
     edgeAdminJwt: {generate: {}}
     edgeCpDpJwt: {generate: {}}
+    edgeDpAdminJwt: {generate: {}}
     edgeBasicAuthHmac: {generate: {}}
     edgeMetricsBearer: {generate: {}}
   environments:
@@ -32437,6 +32606,12 @@ spec:
     assert_ne!(code, 0, "{doc:#}");
     assert!(doc.to_string().contains("BST-3088"), "{doc:#}");
 
+    // Nor does teardown need the data planes' own admin key, which a stack deployed before VM data
+    // planes had one does not declare.
+    edit_stack(&f, "    edgeDpAdminJwt: {generate: {}}\n", "");
+    let (code, doc) = f.json(&vm_fake(), &["validate", "--env", "staging"]);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-3040"), "{doc:#}");
     let fake = vm_fake();
     let (code, doc) = f.json(
         &fake,

@@ -96,7 +96,8 @@ in task output or `--diff`. Required secrets are checked by name before anything
 
 | `BASTION_SECRET_…` | Written as | Needed by |
 |---|---|---|
-| `EDGE_ADMIN_JWT` | Edge `FERRUM_ADMIN_JWT_SECRET`, Foundry `FERRUM_JWT_SECRET`, Nexus `FERRUM_ADMIN_JWT_SECRET` | Edge database/cp/dp; Foundry; Nexus |
+| `EDGE_ADMIN_JWT` | Edge `FERRUM_ADMIN_JWT_SECRET`, Foundry `FERRUM_JWT_SECRET`, Nexus `FERRUM_ADMIN_JWT_SECRET` | Edge database/cp; Foundry; Nexus |
+| `EDGE_DP_ADMIN_JWT` | Edge `FERRUM_ADMIN_JWT_SECRET` on data planes | Edge dp |
 | `EDGE_DB_URL` | Edge `FERRUM_DB_URL` | Edge database/cp |
 | `EDGE_CP_DP_JWT` | Edge `FERRUM_CP_DP_GRPC_JWT_SECRET` | Edge cp/dp |
 | `EDGE_BASIC_AUTH_HMAC` | Edge `FERRUM_BASIC_AUTH_HMAC_SECRET` | optional (Nexus basic_auth APIs) |
@@ -116,10 +117,18 @@ from the environment only (no `_FILE` or reference support upstream).
 
 A secret that is unset on a later run is removed from the secrets file (the file is declarative).
 
-A data plane (`ferrum_edge_mode: dp`) never receives the Edge database URL: the role leaves
-`FERRUM_DB_URL` (value and native reference) out of its settings files and container environment
-(`ferrum_edge_withheld_secrets_by_mode`), and the CLI does not resolve `BASTION_SECRET_EDGE_DB_URL`
-for a target that runs data planes only. A deployment removes a value an earlier version wrote.
+Each Edge mode gets only the secrets it uses (`ferrum_edge_withheld_secrets_by_mode`). A data plane
+(`ferrum_edge_mode: dp`) never receives the Edge database URL or the control plane's admin JWT keys:
+the role leaves `FERRUM_DB_URL` and `FERRUM_ADMIN_JWT_VIEWER_SECRET` (values and native references)
+out of its settings files and container environment, and takes its `FERRUM_ADMIN_JWT_SECRET`, which
+Edge requires in dp mode, from `BASTION_SECRET_EDGE_DP_ADMIN_JWT` only (or, as a native reference,
+from `ferrum_edge_dp_admin_jwt_ref`). Without one the role stops before it changes the host, and it
+refuses one that equals `EDGE_ADMIN_JWT`, `EDGE_ADMIN_JWT_VIEWER` or `EDGE_CP_DP_JWT`. The CLI
+resolves `BASTION_SECRET_EDGE_DB_URL`, `BASTION_SECRET_EDGE_ADMIN_JWT` and
+`BASTION_SECRET_EDGE_ADMIN_JWT_VIEWER` only for targets that run a control plane, and
+`BASTION_SECRET_EDGE_DP_ADMIN_JWT` only for those that run a data plane. A deployment removes values
+an earlier version wrote. `site.yml` and `upgrade.yml` refuse a data-plane host that is also in
+`ferrum_foundry` or `ferrum_nexus`, which need the control plane's admin key and admin API.
 
 ### Hosts installed by cloud-init
 
@@ -131,7 +140,8 @@ module's `/etc/ferrum/config.yaml`. Carry the module's inputs forward before the
 stack and environment names (`bastion_stack`, `bastion_environment`, recorded in
 `/etc/ferrum/bastion.json`), `mode` and `namespace` (`ferrum_edge_mode`, `ferrum_edge_namespace`),
 `env` and `enable_http3` (`ferrum_edge_env`, `FERRUM_ENABLE_HTTP3`), `secret_env` references
-(`ferrum_edge_secret_refs`) and `resources_yaml` (`ferrum_edge_config_src`). The role also rewrites
+(`ferrum_edge_secret_refs`; the admin JWT reference of a dp host goes in
+`ferrum_edge_dp_admin_jwt_ref`) and `resources_yaml` (`ferrum_edge_config_src`). The role also rewrites
 `/etc/ferrum/ferrum-edge.secrets.env` from `BASTION_SECRET_*` only. The role cannot carry forward
 two things, so replace (reimage) such hosts instead of upgrading them in place: provider credentials
 you delivered in that file for the module (for example `VAULT_TOKEN` or `AZURE_CLIENT_SECRET` behind

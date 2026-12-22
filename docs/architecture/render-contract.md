@@ -295,7 +295,8 @@ it from inline control-plane `vm.hosts`; otherwise the external inventory sets i
 generated value would override it). `products.edge.dataPlane.configMaxStaleSeconds` and
 `configStaleAction`, when set, go to `group_vars/ferrum_dp/` as `ferrum_edge_dp_config_max_stale_seconds`
 and `ferrum_edge_dp_config_stale_action`; the `ferrum_edge` role turns them into
-`FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION` on dp hosts only.
+`FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION` on dp hosts only. It also
+carries `ferrum_edge_dp_admin_jwt_ref` when `spec.secrets.edgeDpAdminJwt` is a native reference.
 
 CP/DP gRPC on VM hosts is plaintext only. With `grpcTls.mode: disabled` (refused in protected
 environments, BST-3033) `ferrum_edge_env` carries `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true`, which Edge
@@ -323,6 +324,7 @@ ferrum_edge_namespace: ferrum
 ferrum_edge_env: {}                         # non-secret FERRUM_* settings
 ferrum_edge_config_src: ""                  # file mode resources document on the controller
 ferrum_edge_cp_grpc_urls: ""                # dp hosts
+ferrum_edge_dp_admin_jwt_ref: {}            # dp hosts: native reference of their own admin JWT key
 ferrum_foundry_image: ""
 ferrum_nexus_image: ""
 ```
@@ -333,8 +335,15 @@ Secrets reach Ansible only through the controller process environment as
 `/etc/ferrum/<service>.secrets.env` (mode 0600, owner and group root; systemd reads it as root).
 Edge may instead use its native `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes so the value never
 lands on disk.
-Data-plane hosts (`ferrum_edge_mode: dp`) never receive `FERRUM_DB_URL`, as a value or a
-reference, and a target that runs only data planes is not given `BASTION_SECRET_EDGE_DB_URL`.
+
+Data-plane hosts (`ferrum_edge_mode: dp`) hold no control-plane credential beyond the CP/DP gRPC
+key. They never receive `FERRUM_DB_URL` or `FERRUM_ADMIN_JWT_VIEWER_SECRET`, as a value or a
+reference, and their `FERRUM_ADMIN_JWT_SECRET` is a key of their own
+(`BASTION_SECRET_EDGE_DP_ADMIN_JWT`, `spec.secrets.edgeDpAdminJwt`), which must differ from the
+control plane's admin, viewer and CP/DP keys (BST-3045; the role checks the values it receives
+too). A target that runs only data planes is not given `BASTION_SECRET_EDGE_DB_URL`,
+`BASTION_SECRET_EDGE_ADMIN_JWT`, `BASTION_SECRET_EDGE_ADMIN_JWT_VIEWER` or any Foundry or Nexus
+secret; a target that runs only control planes is not given `BASTION_SECRET_EDGE_DP_ADMIN_JWT`.
 
 ## 5. Terraform / OpenTofu (`terraform/`)
 

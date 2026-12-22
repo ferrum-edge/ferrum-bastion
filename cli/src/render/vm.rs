@@ -6,7 +6,7 @@ use crate::error::{BastionError, Category, Diagnostic, Result};
 use crate::model::{EdgeMode, Effective, Ownership, Role, SecretRef, Target, TargetType, TlsMode};
 use crate::secretplan::{
     self, EDGE_ADMIN_JWT, EDGE_ADMIN_JWT_VIEWER, EDGE_BASIC_AUTH_HMAC, EDGE_CP_DP_JWT,
-    EDGE_METRICS_BEARER,
+    EDGE_DP_ADMIN_JWT, EDGE_METRICS_BEARER,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -62,7 +62,8 @@ pub fn ensure_guarded_remove_playbook(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Edge secret-capable variables and the `spec.secrets` entry feeding each.
+/// Edge secret-capable variables and the `spec.secrets` entry feeding each. On data-plane hosts
+/// the `ferrum_edge` role takes `FERRUM_ADMIN_JWT_SECRET` from [`EDGE_DP_ADMIN_JWT_VAR`] instead.
 pub const EDGE_SECRET_VARS: &[(&str, &str, &str)] = &[
     (
         EDGE_ADMIN_JWT,
@@ -90,6 +91,10 @@ pub const EDGE_SECRET_VARS: &[(&str, &str, &str)] = &[
         "BASTION_SECRET_EDGE_ADMIN_JWT_VIEWER",
     ),
 ];
+
+/// The controller variable holding the data planes' own admin JWT key (`edgeDpAdminJwt`), which
+/// the `ferrum_edge` role writes as `FERRUM_ADMIN_JWT_SECRET` on dp hosts.
+pub const EDGE_DP_ADMIN_JWT_VAR: &str = "BASTION_SECRET_EDGE_DP_ADMIN_JWT";
 
 /// A vm target without `hosts`/`inventoryFile` whose managed infrastructure blueprint
 /// installs Edge on the instances it creates (cloud-init, for example aws-vm-fleet): Bastion
@@ -366,17 +371,22 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
     }
     let used = secretplan::used_secrets(eff);
     for (secret, var, _) in EDGE_SECRET_VARS {
-        if !used.contains(secret) {
+        if !used.contains(secret) || !target_needs_edge_secret(eff, t, secret) {
             continue;
         }
         if let Some(entry) = eff.secrets.get(*secret).and_then(secret_ref_entry) {
             refs.insert((*var).to_string(), entry);
-            if let Some(SecretRef::Aws(a)) = eff.secrets.get(*secret)
-                && a.region.is_some()
-            {
-                diags.push(Diagnostic::warning("BST-4108", format!("{secret}: Edge resolves {var}_AWS with the host's AWS configuration; the ref's region is not passed")).target(&t.name));
-            }
+            diags.extend(ignored_region(eff, t, secret, var));
         }
+    }
+    if used.contains(EDGE_DP_ADMIN_JWT) && target_needs_edge_secret(eff, t, EDGE_DP_ADMIN_JWT) {
+        // The reference itself goes to the ferrum_dp group variables (`dp_role_vars`).
+        diags.extend(ignored_region(
+            eff,
+            t,
+            EDGE_DP_ADMIN_JWT,
+            "FERRUM_ADMIN_JWT_SECRET",
+        ));
     }
     if edge.mode() == EdgeMode::CpDp
         && edge.grpc_tls_mode() == TlsMode::Disabled
@@ -396,7 +406,9 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
     if !refs.is_empty() {
         v["ferrum_edge_secret_refs"] = Value::Object(refs);
     }
-    if used.contains(EDGE_ADMIN_JWT_VIEWER) {
+    if used.contains(EDGE_ADMIN_JWT_VIEWER)
+        && target_needs_edge_secret(eff, t, EDGE_ADMIN_JWT_VIEWER)
+    {
         // The role's default map has no viewer key; extend it (Edge variable -> BASTION_SECRET_ suffix).
         let mut names = Map::new();
         for (_, var, env_name) in EDGE_SECRET_VARS {
@@ -474,6 +486,17 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         );
     }
     Ok(v)
+}
+
+/// BST-4108: an `aws` reference's region, which Edge does not get.
+fn ignored_region(eff: &Effective, t: &Target, secret: &str, var: &str) -> Option<Diagnostic> {
+    match eff.secrets.get(secret) {
+        Some(SecretRef::Aws(a)) if a.region.is_some() => Some(
+            Diagnostic::warning("BST-4108", format!("{secret}: Edge resolves {var}_AWS with the host's AWS configuration; the ref's region is not passed"))
+                .target(&t.name),
+        ),
+        _ => None,
+    }
 }
 
 pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagnostic>, String)> {
@@ -588,20 +611,26 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         r.push_str("## Files\n\n| File | Origin |\n|---|---|\n| `inventory.yml` | generated from `vm.hosts` (absent when `vm.inventoryFile` is used) |\n| `group_vars/all/bastion.yml` | generated: render contract section 4 variables |\n| `playbooks/`, `roles/`, `ansible.cfg` | bundle `ansible/`, copied verbatim |\n\n");
     }
     r.push_str("## Secrets\n\nSecret values are never written here. The playbook reads them from the controller\nenvironment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0600, root:root):\n\n");
-    for name in secret_env_names(eff, t) {
+    let names = secret_env_names(eff, t);
+    for name in &names {
         r.push_str(&format!("- `{name}`\n"));
     }
+    let first = names
+        .first()
+        .copied()
+        .unwrap_or("BASTION_SECRET_EDGE_ADMIN_JWT");
     r.push_str(&format!(
-        "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.\n\n## Apply without Bastion\n\n```sh\nexport BASTION_SECRET_EDGE_ADMIN_JWT=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
+        "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.\n\n## Apply without Bastion\n\n```sh\nexport {first}=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
     ));
     Ok((files, diags, r))
 }
 
-/// Data-plane role variables from `products.edge.dataPlane` (Edge
+/// Data-plane role variables: `products.edge.dataPlane` (Edge
 /// `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` / `FERRUM_DP_CONFIG_STALE_ACTION`, which the Kubernetes
-/// renderer passes to the chart). The `ferrum_edge` role adds them to the environment of dp hosts
-/// only. Dedicated variables, not `ferrum_edge_env`: a group's `ferrum_edge_env` would replace the
-/// common one and any `ferrum_edge_env` an external inventory sets for its data planes.
+/// renderer passes to the chart) and the native reference of the data planes' own admin JWT key.
+/// The `ferrum_edge` role applies them on dp hosts only. Dedicated variables, not `ferrum_edge_env`
+/// or `ferrum_edge_secret_refs`: a group's value would replace the common one and any an external
+/// inventory sets for its data planes.
 fn dp_role_vars(eff: &Effective) -> Map<String, Value> {
     let mut vars = Map::new();
     if let Some(dp) = eff.products.edge.data_plane.as_ref() {
@@ -611,6 +640,13 @@ fn dp_role_vars(eff: &Effective) -> Map<String, Value> {
         if let Some(a) = &dp.config_stale_action {
             vars.insert("ferrum_edge_dp_config_stale_action".into(), json!(a));
         }
+    }
+    if let Some(entry) = eff
+        .secrets
+        .get(EDGE_DP_ADMIN_JWT)
+        .and_then(secret_ref_entry)
+    {
+        vars.insert("ferrum_edge_dp_admin_jwt_ref".into(), entry);
     }
     vars
 }
@@ -623,6 +659,23 @@ pub fn target_needs_edge_db(eff: &Effective, t: &Target) -> bool {
     match eff.products.edge.mode() {
         EdgeMode::File => false,
         EdgeMode::CpDp => edge_roles(eff, t).0,
+        _ => true,
+    }
+}
+
+/// Whether a target's Edge hosts need the Edge credential `secret` (a `spec.secrets` entry). In
+/// cp-dp mode the control plane's admin JWT keys (full and viewer) go only where a control plane
+/// runs and the data planes' own key only where a data plane runs, as deployed (`edge_roles`); the
+/// other Edge credentials are used by both. A target that runs both resolves both, and the
+/// `ferrum_edge` role picks per host.
+pub fn target_needs_edge_secret(eff: &Effective, t: &Target, secret: &str) -> bool {
+    if eff.products.edge.mode() != EdgeMode::CpDp {
+        return true;
+    }
+    let (cp, dp) = edge_roles(eff, t);
+    match secret {
+        EDGE_ADMIN_JWT | EDGE_ADMIN_JWT_VIEWER => cp,
+        EDGE_DP_ADMIN_JWT => dp,
         _ => true,
     }
 }
@@ -654,9 +707,22 @@ pub fn secret_env_sources(eff: &Effective, t: &Target) -> Vec<(&'static str, Env
     // secret (Foundry FERRUM_JWT_SECRET and Nexus FERRUM_ADMIN_JWT_SECRET read EDGE_ADMIN_JWT).
     if eff.edge_enabled() {
         for (secret, _, var) in EDGE_SECRET_VARS {
-            if used.contains(secret) && eff.secrets.get(*secret).and_then(native_ref).is_none() {
+            if used.contains(secret)
+                && target_needs_edge_secret(eff, t, secret)
+                && eff.secrets.get(*secret).and_then(native_ref).is_none()
+            {
                 add(var, EnvSource::Secret(secret));
             }
+        }
+        if used.contains(EDGE_DP_ADMIN_JWT)
+            && target_needs_edge_secret(eff, t, EDGE_DP_ADMIN_JWT)
+            && eff
+                .secrets
+                .get(EDGE_DP_ADMIN_JWT)
+                .and_then(native_ref)
+                .is_none()
+        {
+            add(EDGE_DP_ADMIN_JWT_VAR, EnvSource::Secret(EDGE_DP_ADMIN_JWT));
         }
         if target_needs_edge_db(eff, t)
             && let Some((key, db)) = eff.edge_database()
@@ -669,7 +735,13 @@ pub fn secret_env_sources(eff: &Effective, t: &Target) -> Vec<(&'static str, Env
             );
         }
     }
-    if eff.foundry_enabled() || eff.nexus_enabled() {
+    // Foundry and Nexus run beside a control plane in cp-dp mode (BST-3076, BST-3079), never on a
+    // target that runs data planes only: their secrets, the control plane's admin key among them,
+    // are not resolved for one.
+    let portals = eff.products.edge.mode() != EdgeMode::CpDp || edge_roles(eff, t).0;
+    let foundry = portals && eff.foundry_enabled();
+    let nexus = portals && eff.nexus_enabled();
+    if foundry || nexus {
         // Foundry and Nexus have no native reference support: they need the value even
         // when Edge reads it through a reference.
         add(
@@ -677,7 +749,7 @@ pub fn secret_env_sources(eff: &Effective, t: &Target) -> Vec<(&'static str, Env
             EnvSource::Secret(EDGE_ADMIN_JWT),
         );
     }
-    if eff.foundry_enabled() {
+    if foundry {
         match eff.products.foundry.auth_mode() {
             crate::model::FoundryAuth::TrustedProxy => add(
                 "BASTION_SECRET_FOUNDRY_TRUSTED_PROXY",
@@ -689,7 +761,7 @@ pub fn secret_env_sources(eff: &Effective, t: &Target) -> Vec<(&'static str, Env
             ),
         }
     }
-    if eff.nexus_enabled() {
+    if nexus {
         add(
             "BASTION_SECRET_NEXUS_SECRET_KEY",
             EnvSource::Secret(secretplan::NEXUS_SECRET_KEY),

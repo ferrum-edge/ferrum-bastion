@@ -7958,43 +7958,7 @@ impl<'a> Executor<'a> {
                 }
             }
         }
-        if let Some(dp) = edge_key_fps.get(secretplan::EDGE_DP_ADMIN_JWT) {
-            for other in [
-                secretplan::EDGE_ADMIN_JWT,
-                secretplan::EDGE_ADMIN_JWT_VIEWER,
-                secretplan::EDGE_CP_DP_JWT,
-            ] {
-                // A namespace that runs only data planes holds no control-plane admin key: resolve
-                // it for the comparison when its value is one Bastion reads (not a generated value,
-                // which is random, nor a `kubernetes:`/`externalSecret` reference, which Bastion
-                // never reads and validation compares by reference). Best effort: a runner that
-                // deploys only data planes need not have access to the control plane's keys.
-                let fp = match edge_key_fps.get(other) {
-                    Some(fp) => Some(fp.clone()),
-                    None => match self.ctx.eff.secrets.get(other) {
-                        None
-                        | Some(
-                            SecretRef::Generate(_)
-                            | SecretRef::Kubernetes(_)
-                            | SecretRef::ExternalSecret(_),
-                        ) => None,
-                        Some(_) => self
-                            .resolver
-                            .secret(self.ctx.eff, other)
-                            .ok()
-                            .map(|v| crate::util::sha256_hex(v.expose().as_bytes())),
-                    },
-                };
-                if fp.as_ref() == Some(dp) {
-                    return Err(BastionError::usage(
-                        "BST-3045",
-                        format!(
-                            "edgeDpAdminJwt resolves to the same value as {other}: data planes must not hold a control-plane key; give them a key of their own"
-                        ),
-                    ));
-                }
-            }
-        }
+        self.check_dp_admin_key(&edge_key_fps)?;
         let current_nexus_storage = nexus_storage_mode(self.ctx.eff, lay);
         let rank = |m: &str| match m {
             "referenced" => 4,
@@ -8350,7 +8314,66 @@ impl<'a> Executor<'a> {
             };
             out.push((var.to_string(), v));
         }
+        let mut edge_key_fps: BTreeMap<&'static str, String> = BTreeMap::new();
+        for (secret, var) in render::vm::EDGE_SECRET_VARS
+            .iter()
+            .map(|(secret, _, var)| (*secret, *var))
+            .chain([(
+                secretplan::EDGE_DP_ADMIN_JWT,
+                render::vm::EDGE_DP_ADMIN_JWT_VAR,
+            )])
+        {
+            if let Some((_, v)) = out.iter().find(|(name, _)| name == var) {
+                edge_key_fps.insert(secret, crate::util::sha256_hex(v.expose().as_bytes()));
+            }
+        }
+        self.check_dp_admin_key(&edge_key_fps)?;
         Ok(out)
+    }
+
+    /// Refuse (BST-3045) a data-plane admin key whose value is one of the control plane's keys.
+    /// `resolved` holds the SHA-256 of the Edge keys this target resolved, by `spec.secrets` name;
+    /// nothing is checked for a target that resolved no data-plane key.
+    fn check_dp_admin_key(&self, resolved: &BTreeMap<&'static str, String>) -> Result<()> {
+        let Some(dp) = resolved.get(secretplan::EDGE_DP_ADMIN_JWT) else {
+            return Ok(());
+        };
+        for other in [
+            secretplan::EDGE_ADMIN_JWT,
+            secretplan::EDGE_ADMIN_JWT_VIEWER,
+            secretplan::EDGE_CP_DP_JWT,
+        ] {
+            // A target that runs only data planes resolves no control-plane admin key: resolve it
+            // for the comparison when its value is one Bastion reads (not a generated value, which
+            // is random, nor a `kubernetes:`/`externalSecret` reference, which Bastion never reads
+            // and validation compares by reference). Best effort: a runner that deploys only data
+            // planes need not have access to the control plane's keys.
+            let fp = match resolved.get(other) {
+                Some(fp) => Some(fp.clone()),
+                None => match self.ctx.eff.secrets.get(other) {
+                    None
+                    | Some(
+                        SecretRef::Generate(_)
+                        | SecretRef::Kubernetes(_)
+                        | SecretRef::ExternalSecret(_),
+                    ) => None,
+                    Some(_) => self
+                        .resolver
+                        .secret(self.ctx.eff, other)
+                        .ok()
+                        .map(|v| crate::util::sha256_hex(v.expose().as_bytes())),
+                },
+            };
+            if fp.as_ref() == Some(dp) {
+                return Err(BastionError::usage(
+                    "BST-3045",
+                    format!(
+                        "edgeDpAdminJwt resolves to the same value as {other}: data planes must not hold a control-plane key; give them a key of their own"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     // --- infrastructure ----------------------------------------------------------------------

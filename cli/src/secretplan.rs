@@ -5,14 +5,16 @@ use crate::error::{Category, Diagnostic};
 use crate::model::{
     DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TargetType,
 };
+use crate::render::vm;
 use std::collections::BTreeSet;
 
 /// Names of `spec.secrets` entries, as used by the rest of the CLI.
 pub const EDGE_ADMIN_JWT: &str = "edgeAdminJwt";
 pub const EDGE_CP_DP_JWT: &str = "edgeCpDpJwt";
-/// The admin JWT key of Kubernetes data planes (`FERRUM_ADMIN_JWT_SECRET` of the `dp` release).
-/// Edge requires one in dp mode, but a data plane's admin API is loopback-only: it must never be
-/// the control plane's `edgeAdminJwt`, which authorizes configuration writes fleet-wide.
+/// The admin JWT key of the data planes (`FERRUM_ADMIN_JWT_SECRET` of the Kubernetes `dp` release
+/// and of VM data-plane hosts). Edge requires one in dp mode, but nothing configures the fleet
+/// through a data plane's admin API: it must never be the control plane's `edgeAdminJwt`, which
+/// authorizes configuration writes fleet-wide.
 pub const EDGE_DP_ADMIN_JWT: &str = "edgeDpAdminJwt";
 /// The Secret holding [`EDGE_DP_ADMIN_JWT`] (key `admin-jwt-secret`), mounted by data planes only.
 pub const EDGE_DP_CREDENTIALS: &str = "ferrum-edge-dp-credentials";
@@ -68,11 +70,11 @@ pub fn requirements(eff: &Effective) -> Vec<Requirement> {
                     true,
                     "Edge cp-dp mode requires FERRUM_CP_DP_GRPC_JWT_SECRET",
                 );
-                if kubernetes_dp(eff) {
+                if kubernetes_dp(eff) || vm_dp(eff) {
                     req(
                         EDGE_DP_ADMIN_JWT,
                         true,
-                        "Kubernetes data planes need their own FERRUM_ADMIN_JWT_SECRET, never the control plane's edgeAdminJwt",
+                        "data planes need their own FERRUM_ADMIN_JWT_SECRET, never the control plane's edgeAdminJwt",
                     );
                 }
             }
@@ -630,6 +632,15 @@ pub fn kubernetes_dp(eff: &Effective) -> bool {
         .targets
         .iter()
         .any(|t| t.kind == TargetType::Kubernetes && t.runs_dp())
+}
+
+/// Whether Bastion's Ansible bundle runs an Edge data plane on a VM target of the environment, as
+/// deployed (`vm::edge_roles`). A fleet its infrastructure blueprint installs is not counted:
+/// Bastion delivers no `spec.secrets` value to those instances.
+pub fn vm_dp(eff: &Effective) -> bool {
+    eff.env.targets.iter().any(|t| {
+        t.kind == TargetType::Vm && !vm::blueprint_installed(t) && vm::edge_roles(eff, t).1
+    })
 }
 
 /// Whether the effective configuration has a target of the given type.

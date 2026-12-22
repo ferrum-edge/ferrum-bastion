@@ -33,21 +33,31 @@ ferrum_edge_required_secrets_by_mode:
   database: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL]
   cp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_CP_DP_GRPC_JWT_SECRET]
   dp: [FERRUM_ADMIN_JWT_SECRET, FERRUM_CP_DP_GRPC_JWT_SECRET]
-# Secrets a mode never receives, as a value or a reference. A data plane takes its configuration
-# from the control plane over gRPC and never opens the database, so it gets no database URL
-# (ferrum-edge docs/configuration.md; the Kubernetes render gives the dp release no database block).
+# Secrets a mode never receives, as a value or a reference, because Edge does not use them in it. A
+# data plane takes its configuration from the control plane over gRPC: it never opens the database,
+# so it gets no database URL, and it verifies no token minted with the control plane's admin keys,
+# so it gets neither (its FERRUM_ADMIN_JWT_SECRET is ferrum_edge_dp_admin_jwt_env_name's; the
+# Kubernetes render separates the dp release the same way). ferrum-edge docs/configuration.md.
 ferrum_edge_withheld_secrets_by_mode:
-  file: []
-  database: []
+  file: [FERRUM_DB_URL, FERRUM_CP_DP_GRPC_JWT_SECRET]
+  database: [FERRUM_CP_DP_GRPC_JWT_SECRET]
   cp: []
-  dp: [FERRUM_DB_URL]
+  dp: [FERRUM_DB_URL, FERRUM_ADMIN_JWT_VIEWER_SECRET]
 ferrum_edge_withheld_secrets: "{{ ferrum_edge_withheld_secrets_by_mode[ferrum_edge_mode] | default([]) }}"
-# ferrum_edge_secret_env_names and ferrum_edge_secret_refs without the secrets this mode withholds:
-# what the settings files and the container unit carry.
+# BASTION_SECRET_ suffix of the data planes' own admin JWT key (dp hosts only).
+ferrum_edge_dp_admin_jwt_env_name: EDGE_DP_ADMIN_JWT
+# ferrum_edge_secret_env_names and ferrum_edge_secret_refs without the secrets this mode withholds,
+# and with the data planes' own admin key on dp hosts: what the settings files and the container
+# unit carry.
 ferrum_edge_mode_secret_env_names: >-
-  {{ ferrum_edge_secret_env_names | dict2items | rejectattr('key', 'in', ferrum_edge_withheld_secrets) | items2dict }}
+  {{ ferrum_edge_secret_env_names | dict2items | rejectattr('key', 'in', ferrum_edge_withheld_secrets) | items2dict
+     | combine({'FERRUM_ADMIN_JWT_SECRET': ferrum_edge_dp_admin_jwt_env_name} if ferrum_edge_mode == 'dp' else {}) }}
 ferrum_edge_mode_secret_refs: >-
-  {{ ferrum_edge_secret_refs | dict2items | rejectattr('key', 'in', ferrum_edge_withheld_secrets) | items2dict }}
+  {{ ferrum_edge_secret_refs | dict2items
+     | rejectattr('key', 'in', ferrum_edge_withheld_secrets + (['FERRUM_ADMIN_JWT_SECRET'] if ferrum_edge_mode == 'dp' else []))
+     | items2dict
+     | combine({'FERRUM_ADMIN_JWT_SECRET': ferrum_edge_dp_admin_jwt_ref}
+               if (ferrum_edge_mode == 'dp' and ferrum_edge_dp_admin_jwt_ref | length > 0) else {}) }}
 ferrum_edge_runtime_bin: "/usr/bin/{{ ferrum_edge_container_runtime }}"
 # Bind-mount option for SELinux hosts (RHEL family, enforcing or permissive). The container's
 # process type cannot read etc_t or admin_home_t files nor write var_lib_t, so each role-owned

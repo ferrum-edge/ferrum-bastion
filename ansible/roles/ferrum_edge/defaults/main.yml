@@ -48,6 +48,9 @@ ferrum_edge_download_timeout: 300
 # Secrets reach Ansible only through the controller environment as BASTION_SECRET_<NAME>
 # (render contract section 4; <NAME> is the stack secret id in SCREAMING_SNAKE_CASE).
 # Map: Edge variable -> <NAME>. A value is written to ferrum-edge.secrets.env (0600 root:root).
+# Each mode gets only the secrets it uses (ferrum_edge_withheld_secrets_by_mode), and a dp host
+# reads FERRUM_ADMIN_JWT_SECRET from BASTION_SECRET_EDGE_DP_ADMIN_JWT whatever this map says: the
+# data planes have an admin key of their own, never the control plane's.
 ferrum_edge_secret_env_names:
   FERRUM_ADMIN_JWT_SECRET: EDGE_ADMIN_JWT
   FERRUM_CP_DP_GRPC_JWT_SECRET: EDGE_CP_DP_JWT
@@ -59,6 +62,10 @@ ferrum_edge_secret_env_names:
 # docs/configuration.md:8-9), so the value never lands on disk. Provider credentials (AWS_*, VAULT_*)
 # go in ferrum_edge_env or the instance identity.
 ferrum_edge_secret_refs: {}
+# dp hosts: the native reference of the data planes' own admin JWT key ({aws: "<secret arn>"}),
+# instead of BASTION_SECRET_EDGE_DP_ADMIN_JWT. FERRUM_ADMIN_JWT_SECRET in ferrum_edge_secret_refs is
+# the control plane's key and is not used on dp hosts.
+ferrum_edge_dp_admin_jwt_ref: {}
 
 # Health gate after (re)start: GET /health on the admin listener must return 200 and ready.
 ferrum_edge_health_url: "http://127.0.0.1:{{ ferrum_edge_env['FERRUM_ADMIN_HTTP_PORT'] | default('9000') }}/health"

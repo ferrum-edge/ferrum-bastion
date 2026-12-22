@@ -1148,7 +1148,8 @@ record "ferrum_nexus before SELinux relabeling: refuses a symlinked data directo
   pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_edge's settings files per mode, rendered on the controller: a data plane never gets the
-# database URL (value, native reference or container --env), a control plane does.
+# database URL or a control-plane admin key (value, native reference or container --env) and gets an
+# admin key of its own; a control plane gets the database URL and its own admin key.
 t0=$(now)
 sbm="$work/secrets-by-mode"
 # render_mode <name> <mode> [scenario_refs JSON]
@@ -1157,24 +1158,31 @@ render_mode() {
   mkdir -p "$sbm/$name"
   BASTION_SECRET_EDGE_ADMIN_JWT=sbm-admin BASTION_SECRET_EDGE_CP_DP_JWT=sbm-cpdp \
     BASTION_SECRET_EDGE_DB_URL=sbm-db-url BASTION_SECRET_EDGE_METRICS_BEARER=sbm-metrics \
+    BASTION_SECRET_EDGE_DP_ADMIN_JWT=sbm-dp-own \
     ansible-playbook -i localhost, "$here/secrets-by-mode.yml" \
     -e "{\"bundle\": \"$bundle\", \"out_dir\": \"$sbm/$name\", \"scenario_mode\": \"$mode\", \"scenario_refs\": $refs}" \
     >"$log" 2>&1 || { tail -30 "$log" >&2; die "secrets-by-mode $name: render failed"; }
 }
 render_mode dp dp
-render_mode dp-ref dp '{"FERRUM_DB_URL": {"vault": "secret/ferrum/db#url"}}'
+render_mode dp-ref dp '{"FERRUM_DB_URL": {"vault": "secret/ferrum/db#url"}, "FERRUM_ADMIN_JWT_SECRET": {"vault": "secret/ferrum/cp#admin"}}'
 render_mode cp cp
 render_mode cp-ref cp '{"FERRUM_DB_URL": {"vault": "secret/ferrum/db#url"}}'
 for name in dp dp-ref; do
   ! grep -q 'FERRUM_DB_URL\|sbm-db-url' "$sbm/$name"/* || die "secrets-by-mode $name: a data plane got the database URL"
   grep -q '^FERRUM_CP_DP_GRPC_JWT_SECRET="sbm-cpdp"$' "$sbm/$name/ferrum-edge.secrets.env" \
     || die "secrets-by-mode $name: the data plane lost its gRPC JWT secret"
+  ! grep -q 'sbm-admin\|secret/ferrum/cp#admin' "$sbm/$name"/* \
+    || die "secrets-by-mode $name: a data plane got the control plane's admin key"
+  grep -q '^FERRUM_ADMIN_JWT_SECRET="sbm-dp-own"$' "$sbm/$name/ferrum-edge.secrets.env" \
+    || die "secrets-by-mode $name: the data plane has no admin key of its own"
 done
 grep -q '^FERRUM_DB_URL="sbm-db-url"$' "$sbm/cp/ferrum-edge.secrets.env" || die "secrets-by-mode cp: no database URL"
+grep -q '^FERRUM_ADMIN_JWT_SECRET="sbm-admin"$' "$sbm/cp/ferrum-edge.secrets.env" || die "secrets-by-mode cp: no admin key"
+! grep -q 'sbm-dp-own' "$sbm/cp"/* || die "secrets-by-mode cp: the control plane got the data planes' admin key"
 grep -q '^FERRUM_DB_URL_VAULT="secret/ferrum/db#url"$' "$sbm/cp-ref/ferrum-edge.env" \
   || die "secrets-by-mode cp-ref: no database URL reference"
 ! grep -q 'sbm-db-url' "$sbm/cp-ref/ferrum-edge.secrets.env" || die "secrets-by-mode cp-ref: value written beside its reference"
-record "ferrum_edge secrets by mode: dp gets no database URL, cp does (controller)" pass "$(elapsed "$t0" "$(now)")"
+record "ferrum_edge secrets by mode: dp gets no database URL and an admin key of its own, cp gets the database URL and its admin key (controller)" pass "$(elapsed "$t0" "$(now)")"
 
 # ferrum_edge's service account IDs (issue #31), on the controller: a fixture `getent` answers from
 # fixture group and passwd files. An existing account keeps its IDs (the edge-cloud-init module's
