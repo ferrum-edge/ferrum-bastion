@@ -36,6 +36,9 @@ All notable changes to this project are documented here. The format follows
   Their results files record the Bastion commit (with `+local changes` when the tree differed from
   it) and the suite release and lock digest of the stack under test. The kind test also runs
   `lock --check` and `status`.
+- CI covers the redeploy of a hand-scaled workload under Helm 4 (issue #33) on both paths:
+  `make e2e-kind` through a rendered standalone `deploy.sh`, and the new job `e2e-cli-kind`, which
+  runs `make e2e-cli-kind`, through the CLI.
 - CLI tests for `diff` (a fresh render against the last deployed render) and `doctor` (tool versions
   against the catalog minimums, an unreachable Docker Engine).
 - Several suite releases in one catalog (ADR-0012). The current suite is the newest stable,
