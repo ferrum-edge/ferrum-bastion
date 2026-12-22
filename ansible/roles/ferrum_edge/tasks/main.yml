@@ -24,6 +24,14 @@
       - ferrum_edge_secret_refs.keys() | difference(ferrum_edge_secret_env_names.keys()) | length == 0
       - ferrum_edge_secret_refs.values() | map('dict2items') | flatten | map(attribute='key')
         | difference(['vault', 'aws', 'azure', 'gcp']) | length == 0
+      - ferrum_edge_dp_admin_jwt_ref.keys() | difference(['vault', 'aws', 'azure', 'gcp']) | length == 0
+      # Withheld from data planes, so not through ferrum_edge_env either (the first intersect above
+      # covers only the names in ferrum_edge_secret_env_names, without their source suffixes).
+      - >-
+        ferrum_edge_mode != 'dp'
+        or (ferrum_edge_env.keys()
+            | select('match', '^(FERRUM_ADMIN_JWT_SECRET|FERRUM_ADMIN_JWT_VIEWER_SECRET|FERRUM_DB_URL)(_FILE|_VAULT|_AWS|_AZURE|_GCP)?$')
+            | list | length == 0)
     fail_msg: >-
       Invalid ferrum_edge inputs: need a supported architecture (x86_64/aarch64, got {{ ansible_facts['architecture'] }}),
       a 64-hex ferrum_edge_binary_sha256 for it (binary) or a repo@sha256 ferrum_edge_image (container),
@@ -31,7 +39,8 @@
       and fail_closed|readiness_only for ferrum_edge_dp_config_stale_action (or empty), a file (not a
       directory) for ferrum_edge_config_src, upper-case ferrum_edge_env names that are neither role-owned
       ({{ ferrum_edge_reserved_env | join(', ') }}), secret, nor container-runtime context overrides,
-      and ferrum_edge_secret_refs providers vault|aws|azure|gcp.
+      ferrum_edge_secret_refs and ferrum_edge_dp_admin_jwt_ref providers vault|aws|azure|gcp, and on dp hosts
+      no admin key or database URL source in ferrum_edge_env.
     quiet: true
 
 # Lookups run on the controller (render contract section 4). Only names leave this task.
@@ -39,9 +48,9 @@
   ansible.builtin.set_fact:
     ferrum_edge_missing_secrets: >-
       {%- set missing = [] -%}
-      {%- for key in ferrum_edge_required_secrets_by_mode[ferrum_edge_mode] if key not in ferrum_edge_secret_refs -%}
-      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_edge_secret_env_names[key], default='') | length == 0 -%}
-      {%- set _ = missing.append('BASTION_SECRET_' ~ ferrum_edge_secret_env_names[key] ~ ' (' ~ key ~ ')') -%}
+      {%- for key in ferrum_edge_required_secrets_by_mode[ferrum_edge_mode] if key not in ferrum_edge_mode_secret_refs -%}
+      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_edge_mode_secret_env_names[key], default='') | length == 0 -%}
+      {%- set _ = missing.append('BASTION_SECRET_' ~ ferrum_edge_mode_secret_env_names[key] ~ ' (' ~ key ~ ')') -%}
       {%- endif -%}
       {%- endfor -%}
       {{ missing }}
@@ -52,8 +61,45 @@
     that: ferrum_edge_missing_secrets | length == 0
     fail_msg: >-
       ferrum_edge_mode={{ ferrum_edge_mode }} needs {{ ferrum_edge_missing_secrets | join(', ') }} in the controller
-      environment, or a native reference in ferrum_edge_secret_refs.
+      environment, or a native reference in ferrum_edge_secret_refs (the admin key of a dp host:
+      ferrum_edge_dp_admin_jwt_ref). A data plane has an admin key of its own, never the control plane's.
     quiet: true
+
+# A data plane whose admin key is the control plane's would hold the key that authorizes
+# configuration writes fleet-wide; Edge also refuses equal admin, viewer and CP/DP keys.
+- name: Compare the data plane's admin key with the control plane's keys
+  ansible.builtin.set_fact:
+    ferrum_edge_dp_reused_keys: >-
+      {%- set reused = [] -%}
+      {%- set own = lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ ferrum_edge_dp_admin_jwt_env_name, default='') -%}
+      {%- for key, default_name in {'FERRUM_ADMIN_JWT_SECRET': 'EDGE_ADMIN_JWT',
+                                    'FERRUM_ADMIN_JWT_VIEWER_SECRET': 'EDGE_ADMIN_JWT_VIEWER',
+                                    'FERRUM_CP_DP_GRPC_JWT_SECRET': 'EDGE_CP_DP_JWT'} | dictsort -%}
+      {%- if ferrum_edge_dp_admin_jwt_ref | length > 0 -%}
+      {%- if ferrum_edge_secret_refs[key] | default({}) == ferrum_edge_dp_admin_jwt_ref -%}
+      {%- set _ = reused.append(key ~ ' in ferrum_edge_secret_refs') -%}
+      {%- endif -%}
+      {%- elif own | length > 0 -%}
+      {%- for name in [default_name, ferrum_edge_secret_env_names[key] | default(default_name)] | unique
+          if name != ferrum_edge_dp_admin_jwt_env_name -%}
+      {%- if lookup('ansible.builtin.env', 'BASTION_SECRET_' ~ name, default='') == own -%}
+      {%- set _ = reused.append('BASTION_SECRET_' ~ name) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ reused }}
+  when: ferrum_edge_mode == 'dp'
+  no_log: true
+
+- name: Require an admin key of the data plane's own
+  ansible.builtin.assert:
+    that: ferrum_edge_dp_reused_keys | length == 0
+    fail_msg: >-
+      The data plane's admin key equals {{ ferrum_edge_dp_reused_keys | join(', ') }}. Generate a key of its own for
+      the data planes (BASTION_SECRET_{{ ferrum_edge_dp_admin_jwt_env_name }} or ferrum_edge_dp_admin_jwt_ref).
+    quiet: true
+  when: ferrum_edge_mode == 'dp'
 
 - name: Refuse deploying unrecorded Edge when unmanaged Edge artifacts or containers exist
   ansible.builtin.include_role:

@@ -241,6 +241,12 @@ With `-o json` every command prints exactly one JSON object to stdout with
   `edgeAdminJwtViewer` (BST-3045). A namespace that runs only data planes gets neither
   `edgeAdminJwt` nor `edgeAdminJwtViewer`, and data-plane pods mount no admin TLS Secret (their
   admin API listens on loopback only). `destroy` does not need `edgeDpAdminJwt`.
+- VM data planes follow the same rule: a cp-dp stack that runs a data plane on Ansible-managed VM
+  hosts needs `edgeDpAdminJwt` (BST-3040), from a source a VM can use (not `kubernetes` or
+  `externalSecret`, BST-3041; not `generate` in a protected environment, BST-3031). It reaches the
+  playbook as `BASTION_SECRET_EDGE_DP_ADMIN_JWT`, or as a native reference in
+  `group_vars/ferrum_dp/`; a target that runs data planes only gets neither
+  `BASTION_SECRET_EDGE_ADMIN_JWT` nor `BASTION_SECRET_EDGE_ADMIN_JWT_VIEWER`.
 - Frontend TLS on compose is passed as inline PEM (`FERRUM_FRONTEND_TLS_CERT_SOURCE` /
   `FERRUM_FRONTEND_TLS_KEY_SOURCE`) in `edge.env`: `generated` creates a self-signed chain for
   localhost, 127.0.0.1 and the bind address; `existing` reads `certFile` and resolves `keyFile`.

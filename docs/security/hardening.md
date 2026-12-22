@@ -117,6 +117,9 @@ Compose targets are for evaluation and single hosts.
   (`-e bastion_adopt_host=true`).
 - Secret values are written to `<config dir>/<product>.secrets.env` (owner root, group of the
   service, mode 0640, `no_log`). Encrypt the disk and restrict who can log in.
+- Data-plane hosts hold none of the control plane's admin credentials: their admin JWT key is their
+  own (`edgeDpAdminJwt`), and they get neither the viewer key nor the database URL. The admin API of
+  the control plane does not need to be reachable from them.
 - Stack values that reach the inventory or group_vars may not contain Jinja delimiters (BST-3018),
   so a stack value cannot run code on the Ansible controller.
 - OS patching, SSH access control and the host firewall are yours.
@@ -148,7 +151,7 @@ from: that is where routing and authentication policy change.
 - [ ] The state directory is on an encrypted disk with restricted access, or in CI workspace storage
       that is discarded after the run.
 - [ ] Remote, encrypted Terraform/OpenTofu state for managed infrastructure.
-- [ ] Edge admin API reachable only from Foundry, Nexus, data planes and operator networks.
+- [ ] Edge admin API reachable only from Foundry, Nexus and operator networks.
 - [ ] Admin and frontend TLS from your own PKI in production.
 - [ ] Kubernetes: explicit context and namespace, NetworkPolicy enforcement, etcd encryption, Secret
       RBAC.

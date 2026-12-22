@@ -86,6 +86,9 @@ argument_specs:
       ferrum_edge_secret_refs:
         type: dict
         description: "Edge variable -> {vault|aws|azure|gcp: reference}; writes <NAME>_<PROVIDER> instead of a value."
+      ferrum_edge_dp_admin_jwt_ref:
+        type: dict
+        description: "dp hosts, {vault|aws|azure|gcp: reference} of the data planes' own FERRUM_ADMIN_JWT_SECRET, instead of BASTION_SECRET_EDGE_DP_ADMIN_JWT."
       ferrum_edge_health_url:
         type: str
       ferrum_edge_health_validate_certs:

@@ -76,7 +76,8 @@ in Key Vault, then reimage the instances or run
 
 Database mode needs `FERRUM_DB_URL` and `FERRUM_ADMIN_JWT_SECRET`. DP mode needs
 `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_CP_DP_GRPC_JWT_SECRET` and `edge_env.FERRUM_DP_CP_GRPC_URLS`.
-The plan fails before anything is created when these are missing.
+The plan fails before anything is created when these are missing. Give a dp fleet an admin JWT
+secret of its own, never the control plane's: no client administers the fleet through a data plane.
 
 ## Network exposure and health
 

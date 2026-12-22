@@ -125,7 +125,8 @@ Required references per mode are checked at plan time (`missing_required_setting
 edge-cloud-init):
 - **database**: `FERRUM_ADMIN_JWT_SECRET_*`, `FERRUM_DB_URL_*` and `FERRUM_DB_TYPE`.
 - **dp**: `FERRUM_ADMIN_JWT_SECRET_*`, `FERRUM_CP_DP_GRPC_JWT_SECRET_*` and
-  `FERRUM_DP_CP_GRPC_URLS`.
+  `FERRUM_DP_CP_GRPC_URLS`. Give a dp fleet an admin JWT secret of its own, never the control
+  plane's: no client administers the fleet through a data plane.
 
 ## Inputs and outputs
 

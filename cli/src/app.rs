@@ -144,15 +144,15 @@ impl Session<'_> {
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
         // since no release could deliver it), a managed database on a VM target (BST-3069,
         // whose infrastructure `provision` may have created before `validate` refused it), and
-        // a missing data-plane admin key (BST-3040 for edgeDpAdminJwt), which teardown never
-        // needs and which stacks deployed before Kubernetes data planes had their own key do
-        // not declare; also admin.allowedCidrs on a Compose target (BST-3110, accepted and
-        // ignored by earlier releases).
+        // a missing data-plane admin key, or one its targets cannot use (BST-3040, BST-3031 and
+        // BST-3041 for edgeDpAdminJwt), which teardown never needs and which stacks deployed
+        // before data planes had their own key do not declare; also admin.allowedCidrs on a
+        // Compose target (BST-3110, accepted and ignored by earlier releases).
         let tolerated_for_destroy = |d: &Diagnostic| {
             matches!(
                 d.code.as_ref(),
                 "BST-3076" | "BST-3079" | "BST-3088" | "BST-3069" | "BST-3110"
-            ) || (d.code == "BST-3040"
+            ) || (matches!(d.code.as_ref(), "BST-3040" | "BST-3031" | "BST-3041")
                 && d.path
                     .as_deref()
                     .and_then(|p| p.strip_prefix("/spec/secrets/"))
@@ -3976,8 +3976,8 @@ fn cmd_destroy(
     // BST-3088 or BST-3069 so operators can destroy duplicate Nexus writers, Foundry/Nexus hosts
     // placed without Edge, VM control planes deployed with gRPC TLS, or infrastructure provisioned
     // for a VM stack with a managed database, and of cp-dp stacks that predate the required
-    // data-plane admin key (BST-3040 for edgeDpAdminJwt), without first editing the stack or
-    // bypassing identity checks.
+    // data-plane admin key (BST-3040, BST-3031 and BST-3041 for edgeDpAdminJwt), without first
+    // editing the stack or bypassing identity checks.
     let p = s.prepare_with_opts(false, false, true)?;
     let ctx = p.ctx();
     let (stack, env) = (ctx.stack().to_string(), ctx.env().to_string());
