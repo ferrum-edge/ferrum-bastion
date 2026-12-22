@@ -137,7 +137,7 @@ What happens per target:
 
 - The secrets step resolves the stack's references and passes them to `ansible-playbook` only as
   `BASTION_SECRET_<NAME>` environment variables (for example `BASTION_SECRET_EDGE_ADMIN_JWT`). On
-  the hosts they land in env files under `/etc/ferrum/` (mode 0640, owner root, group `ferrum`).
+  the hosts they land in `/etc/ferrum/<service>.secrets.env` (mode 0600, owner and group root).
   In cp-dp mode a data-plane host gets an admin JWT key of its own (`edgeDpAdminJwt`, required;
   `BASTION_SECRET_EDGE_DP_ADMIN_JWT`), never the control plane's admin or viewer key.
 - `deploy` runs `ansible-playbook -i inventory.yml playbooks/site.yml`; `verify` runs

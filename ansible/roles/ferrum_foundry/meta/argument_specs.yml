@@ -21,6 +21,17 @@ argument_specs:
       ferrum_foundry_gid:
         type: int
         description: GID of the shared ferrum group when the role creates it. An existing group keeps its GID.
+      ferrum_foundry_user:
+        type: str
+        description: System account the role creates for the Foundry container.
+      ferrum_foundry_runtime_group:
+        type: str
+      ferrum_foundry_uid:
+        type: int
+        description: UID of ferrum_foundry_user and of the container. Refused if another account holds it.
+      ferrum_foundry_gid_runtime:
+        type: int
+        description: GID of ferrum_foundry_runtime_group and of the container. Refused if another group holds it.
       ferrum_foundry_bind_address:
         type: str
       ferrum_foundry_port:

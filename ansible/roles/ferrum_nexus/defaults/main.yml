@@ -7,7 +7,7 @@ ferrum_nexus_image: "" # repo@sha256:... (required)
 ferrum_nexus_container_runtime: "{{ ferrum_container_runtime_engine | default('docker') }}"
 ferrum_nexus_container_name: ferrum-nexus
 ferrum_nexus_config_dir: /etc/ferrum
-ferrum_nexus_group: ferrum # group of the env files (shared with ferrum_edge)
+ferrum_nexus_group: ferrum # group of the non-secret env file (shared with ferrum_edge)
 ferrum_nexus_gid: 65532
 # Data directory mounted at /app/data (SQLite database; docs/operations.md:1646-1647).
 ferrum_nexus_data_dir: /var/lib/ferrum-nexus

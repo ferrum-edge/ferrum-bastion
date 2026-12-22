@@ -34,18 +34,25 @@
   loop: [ferrum-edge.env, ferrum-edge.secrets.env]
   register: ferrum_edge_env_stat
 
-- name: Require 0640 root:ferrum env files
+- name: Require a 0640 root:ferrum settings file
   ansible.builtin.assert:
     that:
-      - item.stat.exists
-      - item.stat.mode == '0640'
-      - item.stat.pw_name == 'root'
-      - item.stat.gr_name == ferrum_edge_group
-    fail_msg: "{{ item.item }} must exist with mode 0640, owner root, group {{ ferrum_edge_group }}."
+      - ferrum_edge_env_stat.results[0].stat.exists
+      - ferrum_edge_env_stat.results[0].stat.mode == '0640'
+      - ferrum_edge_env_stat.results[0].stat.pw_name == 'root'
+      - ferrum_edge_env_stat.results[0].stat.gr_name == ferrum_edge_group
+    fail_msg: "ferrum-edge.env must exist with mode 0640, owner root, group {{ ferrum_edge_group }}."
     quiet: true
-  loop: "{{ ferrum_edge_env_stat.results }}"
-  loop_control:
-    label: "{{ item.item }}"
+
+- name: Require a secret settings file only root can read
+  ansible.builtin.assert:
+    that:
+      - ferrum_edge_env_stat.results[1].stat.exists
+      - ferrum_edge_env_stat.results[1].stat.mode == '0600'
+      - ferrum_edge_env_stat.results[1].stat.uid == 0
+      - ferrum_edge_env_stat.results[1].stat.gid == 0
+    fail_msg: "ferrum-edge.secrets.env must exist with mode 0600, owner and group root."
+    quiet: true
 
 - name: Probe Ferrum Edge readiness
   ansible.builtin.uri:

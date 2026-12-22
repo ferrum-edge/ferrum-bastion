@@ -115,8 +115,9 @@ Compose targets are for evaluation and single hosts.
 - The `ferrum_host` role records the owning stack and environment in `/etc/ferrum/bastion.json` and
   refuses a host recorded for another one; take a host over only deliberately
   (`-e bastion_adopt_host=true`).
-- Secret values are written to `<config dir>/<product>.secrets.env` (owner root, group of the
-  service, mode 0640, `no_log`). Encrypt the disk and restrict who can log in.
+- Secret values are written to `<config dir>/<product>.secrets.env` (owner and group root,
+  mode 0600, `no_log`); systemd reads it as root, and no service account can. Edge, Foundry and
+  Nexus each run as an account of their own. Encrypt the disk and restrict who can log in.
 - Data-plane hosts hold none of the control plane's admin credentials: their admin JWT key is their
   own (`edgeDpAdminJwt`), and they get neither the viewer key nor the database URL. The admin API of
   the control plane does not need to be reachable from them.

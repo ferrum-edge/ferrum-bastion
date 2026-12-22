@@ -610,7 +610,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
     } else {
         r.push_str("## Files\n\n| File | Origin |\n|---|---|\n| `inventory.yml` | generated from `vm.hosts` (absent when `vm.inventoryFile` is used) |\n| `group_vars/all/bastion.yml` | generated: render contract section 4 variables |\n| `playbooks/`, `roles/`, `ansible.cfg` | bundle `ansible/`, copied verbatim |\n\n");
     }
-    r.push_str("## Secrets\n\nSecret values are never written here. The playbook reads them from the controller\nenvironment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0640, root:ferrum):\n\n");
+    r.push_str("## Secrets\n\nSecret values are never written here. The playbook reads them from the controller\nenvironment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0600, root:root):\n\n");
     let names = secret_env_names(eff, t);
     for name in &names {
         r.push_str(&format!("- `{name}`\n"));

@@ -47,7 +47,7 @@ ferrum_edge_download_timeout: 300
 
 # Secrets reach Ansible only through the controller environment as BASTION_SECRET_<NAME>
 # (render contract section 4; <NAME> is the stack secret id in SCREAMING_SNAKE_CASE).
-# Map: Edge variable -> <NAME>. A value is written to ferrum-edge.secrets.env (0640 root:ferrum).
+# Map: Edge variable -> <NAME>. A value is written to ferrum-edge.secrets.env (0600 root:root).
 # Each mode gets only the secrets it uses (ferrum_edge_withheld_secrets_by_mode), and a dp host
 # reads FERRUM_ADMIN_JWT_SECRET from BASTION_SECRET_EDGE_DP_ADMIN_JWT whatever this map says: the
 # data planes have an admin key of their own, never the control plane's.

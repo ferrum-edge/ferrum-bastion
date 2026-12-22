@@ -13,6 +13,21 @@
     fail_msg: "ferrum-foundry.service is not enabled and active: {{ ferrum_foundry_unit_state.stdout_lines | join(', ') }}"
     quiet: true
 
+- name: Check the secret settings file permissions
+  ansible.builtin.stat:
+    path: "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
+  register: ferrum_foundry_secrets_file_stat
+
+- name: Require a secret settings file only root can read
+  ansible.builtin.assert:
+    that:
+      - ferrum_foundry_secrets_file_stat.stat.exists
+      - ferrum_foundry_secrets_file_stat.stat.mode == '0600'
+      - ferrum_foundry_secrets_file_stat.stat.uid == 0
+      - ferrum_foundry_secrets_file_stat.stat.gid == 0
+    fail_msg: "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env must exist with mode 0600, owner and group root."
+    quiet: true
+
 - name: Probe Foundry readiness
   ansible.builtin.uri:
     url: "http://{{ ferrum_foundry_probe_host }}:{{ ferrum_foundry_port }}/api/health/ready"

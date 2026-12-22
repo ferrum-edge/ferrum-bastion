@@ -5,7 +5,7 @@
 #   ferrum-bastion lock && ferrum-bastion deploy --env staging
 #
 # Secret values reach ansible-playbook only through its environment (BASTION_SECRET_*), and the
-# hosts only as /etc/ferrum/ferrum-edge.secrets.env (0640 root:ferrum).
+# hosts only as /etc/ferrum/ferrum-edge.secrets.env (0600 root:root).
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:

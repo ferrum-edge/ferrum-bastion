@@ -89,9 +89,10 @@ the Edge admin API to that host.
 
 Secrets reach Ansible only as `BASTION_SECRET_<NAME>` in the controller environment, are read with
 `lookup('ansible.builtin.env', …)` in `no_log` tasks and are written to
-`/etc/ferrum/<service>.secrets.env` (mode 0640, owner root, group `ferrum`), the second
-`EnvironmentFile` of each unit. Values never appear in task output or `--diff`. Required secrets are
-checked by name before anything changes.
+`/etc/ferrum/<service>.secrets.env` (mode 0600, owner and group root), the second
+`EnvironmentFile` of each unit: systemd reads it as root, so no service account can. `site.yml` also
+corrects the owner and mode of these files where an earlier version wrote them. Values never appear
+in task output or `--diff`. Required secrets are checked by name before anything changes.
 
 | `BASTION_SECRET_…` | Written as | Needed by |
 |---|---|---|
@@ -236,6 +237,11 @@ installer per host: re-rendered user data no longer applies to it.
   `ferrum` group's GID. The container method runs Edge as `ferrum_edge_uid:ferrum_edge_gid`, so it
   refuses an existing account with other IDs before changing anything; set both to that account's
   IDs, or migrate the account yourself with Edge stopped.
+- Foundry runs as `ferrum-foundry` (UID/GID 65530, `ferrum_foundry_uid` /
+  `ferrum_foundry_gid_runtime`), a system account without a login shell that the role creates and
+  that owns no file on the host, instead of the image's own UID 65532 (the `ferrum` account Edge runs
+  as). The role refuses IDs another account or group already holds, and an existing `ferrum-foundry`
+  account or group with other IDs. `remove.yml` removes the account and group.
 - Nexus runs as `ferrum-nexus` (UID/GID 65531, `ferrum_nexus_uid` / `ferrum_nexus_gid_runtime`), a
   system account without a login shell that the role creates and that owns `ferrum_nexus_data_dir`
   (mode 0750) and so the SQLite database. The role refuses IDs another account or group already

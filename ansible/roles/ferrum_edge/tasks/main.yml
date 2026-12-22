@@ -266,13 +266,15 @@
     mode: "0640"
   notify: Restart ferrum-edge
 
+# Root's alone: systemd reads the EnvironmentFile as root (for the container unit too), so the
+# service account needs no access.
 - name: Write secret settings
   ansible.builtin.template:
     src: ferrum-edge.secrets.env.j2
     dest: "{{ ferrum_edge_config_dir }}/ferrum-edge.secrets.env"
     owner: root
-    group: "{{ ferrum_edge_group }}"
-    mode: "0640"
+    group: root
+    mode: "0600"
   no_log: true
   notify: Restart ferrum-edge
 

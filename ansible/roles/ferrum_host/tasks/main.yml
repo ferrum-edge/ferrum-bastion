@@ -667,3 +667,29 @@
     owner: root
     group: root
     mode: "0644"
+
+# The product roles write these files with this mode. Corrected here for every product, so the file
+# of one this host no longer lists (its role does not run), written group-readable by an earlier
+# version, is closed too. Units keep reading them: systemd opens an EnvironmentFile as root.
+- name: Look for installed secret settings files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop:
+    - "{{ ferrum_edge_config_dir | default('/etc/ferrum') | regex_replace('/+$', '') }}/ferrum-edge.secrets.env"
+    - "{{ ferrum_foundry_config_dir | default('/etc/ferrum') | regex_replace('/+$', '') }}/ferrum-foundry.secrets.env"
+    - "{{ ferrum_nexus_config_dir | default('/etc/ferrum') | regex_replace('/+$', '') }}/ferrum-nexus.secrets.env"
+  register: ferrum_host_secrets_files
+
+- name: Keep installed secret settings files readable by root only
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: file
+    owner: root
+    group: root
+    mode: "0600"
+  loop: >-
+    {{ ferrum_host_secrets_files.results | map(attribute='stat') | selectattr('exists')
+       | selectattr('isreg') | map(attribute='path') | list }}
