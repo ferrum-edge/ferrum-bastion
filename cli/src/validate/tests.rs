@@ -626,7 +626,7 @@ fn cpdp(protected: bool, grpc: &str) -> Value {
     json!({"spec": {
         "products": {"edge": {"mode": "cp-dp", "database": "edge", "grpcTls": {"mode": grpc}}},
         "databases": {"edge": {"engine": "postgres", "ownership": "referenced", "url": {"env": "DB_URL"}}},
-        "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}},
+        "secrets": {"edgeAdminJwt": {"env": "A"}, "edgeCpDpJwt": {"env": "B"}, "edgeDpAdminJwt": {"env": "D"}},
         "environments": [{"name": "prod", "protected": protected, "targets": [
             {"name": "cp", "type": "vm", "role": "control-plane", "vm": {"hosts": [{"name": "cp1", "address": "10.0.0.1"}]}},
             {"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [{"name": "dp1", "address": "10.0.1.1"}]}}
@@ -702,8 +702,73 @@ fn cp_dp_grpc_tls_is_refused_on_vm_control_planes() {
     assert!(!has(&errors(cpdp(false, "disabled")), "BST-3088"));
 }
 
-/// Kubernetes data planes take their own admin JWT key (edgeDpAdminJwt), never the control
-/// plane's; VM-only cp-dp stacks do not need one.
+/// Data planes take their own admin JWT key (edgeDpAdminJwt), never the control plane's, on VM
+/// hosts and on Kubernetes.
+#[test]
+fn cp_dp_vm_data_planes_need_their_own_admin_key() {
+    let with = |protected: bool, dp_key: Option<Value>| {
+        // Plaintext gRPC: a VM control plane refuses gRPC TLS (BST-3088).
+        let mut p = cpdp(protected, "disabled");
+        let secrets = p["spec"]["secrets"].as_object_mut().unwrap();
+        secrets.remove("edgeDpAdminJwt");
+        if let Some(k) = dp_key {
+            secrets.insert("edgeDpAdminJwt".into(), k);
+        }
+        p
+    };
+    assert!(has(&errors(with(false, None)), "BST-3040"));
+    ok(with(false, Some(json!({"env": "D"}))));
+    ok(with(false, Some(json!({"generate": {}}))));
+    assert!(has(
+        &errors(with(false, Some(json!({"env": "A"})))),
+        "BST-3045"
+    ));
+    // A store only Kubernetes can read cannot reach a VM host, and a protected environment
+    // generates no secret for one.
+    let k8s_ref = json!({"kubernetes": {"name": "dp-admin-key", "key": "admin-jwt-secret"}});
+    assert!(has(&errors(with(false, Some(k8s_ref.clone()))), "BST-3041"));
+    assert!(has(
+        &errors(with(true, Some(json!({"generate": {}})))),
+        "BST-3031"
+    ));
+    assert!(!has(
+        &errors(with(true, Some(json!({"env": "D"})))),
+        "BST-3031"
+    ));
+    // The distributed profile generates it.
+    let mut p = with(false, None);
+    p["spec"]["profile"] = json!("distributed");
+    assert!(!has(&errors(p), "BST-3040"));
+    // An environment whose only VM target is a control plane, or a role-all target whose hosts are
+    // all control planes, gives it to no VM host: not required, and a Kubernetes data plane may
+    // read it from a Kubernetes Secret.
+    let cp_hosts = json!({"name": "fleet", "type": "vm", "vm": {"hosts": [
+        {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]}
+    ]}});
+    let dp_hosts = json!({"name": "fleet", "type": "vm", "vm": {"hosts": [
+        {"name": "cp1", "address": "10.0.0.1", "groups": ["ferrum_cp"]},
+        {"name": "dp1", "address": "10.0.1.1", "groups": ["ferrum_dp"]}
+    ]}});
+    let k8s_dp = json!({"name": "dp", "type": "kubernetes", "role": "data-plane", "kubernetes": {"context": "b", "namespace": "ferrum"}});
+    for (targets, key, code, expected) in [
+        (json!([cp_hosts]), None, "BST-3040", false),
+        (json!([dp_hosts]), None, "BST-3040", true),
+        (
+            json!([cp_hosts, k8s_dp]),
+            Some(k8s_ref.clone()),
+            "BST-3041",
+            false,
+        ),
+        (json!([dp_hosts, k8s_dp]), Some(k8s_ref), "BST-3041", true),
+    ] {
+        let mut p = with(false, key);
+        p["spec"]["environments"][0]["targets"] = targets.clone();
+        let e = errors(p);
+        assert_eq!(has(&e, code), expected, "{targets}: {e:?}");
+    }
+}
+
+/// The same on Kubernetes, where the key also has a Secret of its own.
 #[test]
 fn cp_dp_kubernetes_data_planes_need_their_own_admin_key() {
     let k8s = |p: &mut Value| {
@@ -711,11 +776,16 @@ fn cp_dp_kubernetes_data_planes_need_their_own_admin_key() {
             {"name": "all", "type": "kubernetes", "role": "all", "kubernetes": {"context": "a", "namespace": "ferrum"}}
         ]);
     };
-    // VM data planes only: not required (plaintext gRPC: a VM control plane refuses gRPC TLS,
-    // BST-3088).
-    ok(cpdp(false, "disabled"));
-    let mut p = cpdp(false, "generated");
-    k8s(&mut p);
+    let without_dp_key = || {
+        let mut p = cpdp(false, "generated");
+        k8s(&mut p);
+        p["spec"]["secrets"]
+            .as_object_mut()
+            .unwrap()
+            .remove("edgeDpAdminJwt");
+        p
+    };
+    let mut p = without_dp_key();
     assert!(has(&errors(p.clone()), "BST-3040"));
     p["spec"]["secrets"]["edgeDpAdminJwt"] = json!({"env": "C"});
     ok(p.clone());
@@ -745,8 +815,7 @@ fn cp_dp_kubernetes_data_planes_need_their_own_admin_key() {
         assert_eq!(has(&errors(q), "BST-3045"), refused, "{remote}");
     }
     // The distributed profile generates it.
-    let mut p = cpdp(false, "generated");
-    k8s(&mut p);
+    let mut p = without_dp_key();
     p["spec"]["profile"] = json!("distributed");
     ok(p);
 }

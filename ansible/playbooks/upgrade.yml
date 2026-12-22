@@ -36,6 +36,19 @@
           backup, then re-run with -e bastion_upgrade_backup_confirmed=true.
         quiet: true
 
+    # Foundry and Nexus hold the control plane's admin key and use the admin API on their own host,
+    # which on a data plane accepts neither that key nor writes.
+    - name: Refuse Foundry and Nexus on a data-plane host
+      ansible.builtin.assert:
+        that: >-
+          group_names | intersect(['ferrum_foundry', 'ferrum_nexus']) | length == 0
+          or group_names | intersect(['ferrum_edge', 'ferrum_dp']) | length == 0
+          or (ferrum_edge_mode | default('file')) != 'dp'
+        fail_msg: >-
+          {{ inventory_hostname }} runs an Edge data plane (ferrum_edge_mode=dp) and is also in ferrum_foundry or
+          ferrum_nexus. Put Foundry and Nexus on a control-plane host (ferrum_cp).
+        quiet: true
+
     - name: Read the SELinux state of hosts that relabel container mounts
       ansible.builtin.setup:
         gather_subset: ["!all", "!min", selinux]

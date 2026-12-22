@@ -30,6 +30,7 @@ all:
     #       vars:
     #         ferrum_edge_mode: dp
     #         ferrum_edge_cp_grpc_urls: https://cp-1.example.internal:50051
+    #         # Their admin JWT key is their own: export BASTION_SECRET_EDGE_DP_ADMIN_JWT.
     ferrum_foundry:
       hosts:
         edge-1.example.internal:

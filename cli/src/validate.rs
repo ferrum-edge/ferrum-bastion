@@ -1669,10 +1669,10 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
             }
         }
         if has_type(eff, TargetType::Compose) || has_type(eff, TargetType::Vm) {
-            // edgeDpAdminJwt reaches Kubernetes data planes only.
+            // Without a VM data plane, edgeDpAdminJwt reaches Kubernetes targets only.
             for name in used_secrets(eff)
                 .into_iter()
-                .filter(|n| *n != secretplan::EDGE_DP_ADMIN_JWT)
+                .filter(|n| *n != secretplan::EDGE_DP_ADMIN_JWT || secretplan::vm_dp(eff))
             {
                 if matches!(eff.secrets.get(name), Some(SecretRef::Generate(_))) {
                     push(
@@ -1816,7 +1816,8 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
     if non_k8s {
         let mut refs: Vec<(String, &SecretRef)> = used
             .iter()
-            .filter(|n| **n != secretplan::EDGE_DP_ADMIN_JWT)
+            // Without a VM data plane, edgeDpAdminJwt reaches Kubernetes targets only.
+            .filter(|n| **n != secretplan::EDGE_DP_ADMIN_JWT || secretplan::vm_dp(eff))
             .filter_map(|n| {
                 eff.secrets
                     .get(*n)
