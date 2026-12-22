@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Real end-to-end test of the Bastion Kubernetes bundle on a throwaway kind cluster.
 #
-# It drives helm and kubectl directly (not the Bastion CLI) with the api-management values
-# profiles plus the small overrides in tests/e2e/kubernetes/values/, and proves:
+# It drives helm and kubectl directly (not the Bastion CLI, except for the last item) with the
+# api-management values profiles plus the small overrides in tests/e2e/kubernetes/values/, and proves:
 #   - every pod becomes Ready (Edge database mode with admin TLS, 2 replicas; Foundry trusted-proxy;
 #     Nexus on PostgreSQL; evaluation PostgreSQL);
 #   - `ferrum-edge health` inside an Edge pod, the admin API over verified TLS, and a request proxied
@@ -13,7 +13,9 @@
 #     Service publishes TCP+UDP 443 == FERRUM_PROXY_HTTPS_PORT, the Alt-Svc header's port equals the
 #     Service port, and a QUIC datagram sent to the Service UDP port gets a Version Negotiation reply;
 #   - a no-change `helm upgrade` bumps the revision without restarting pods;
-#   - `helm uninstall` removes everything except PersistentVolumeClaims.
+#   - `helm uninstall` removes everything except PersistentVolumeClaims;
+#   - the standalone deploy.sh of `ferrum-bastion render` restores an Edge Deployment someone scaled
+#     by hand (Helm 4 server-side apply needs --force-conflicts for that, issue #33).
 #
 # The proxy created through the admin API and the one in values/http3/ferrum-edge.yaml are TEST
 # SCAFFOLDING ONLY: Bastion itself never writes gateway resources (ADR-0005).
@@ -22,8 +24,9 @@
 # the evidence. Scratch output: tests/e2e/kubernetes/.work/ (git-ignored). CI evidence:
 # tests/e2e/kubernetes/.work/evidence/. The kind cluster is always deleted on exit.
 #
-# Requirements: docker, kind, kubectl, helm (v3.14+ or v4), openssl, curl.
+# Requirements: docker, kind, kubectl, helm (v3.14+ or v4), openssl, curl, cargo (or BASTION_BIN).
 # Environment:
+#   BASTION_BIN               ferrum-bastion binary (default: cargo build --release)
 #   BASTION_E2E_NEXUS_IMAGE   local Nexus image (default ferrum-bastion/nexus:1.0.0-40e21d0); when
 #                             absent it is built with scripts/build-nexus-image.sh from the commit
 #                             pinned in catalog/products/nexus.yaml (BASTION_E2E_BUILD_NEXUS=0
@@ -43,6 +46,7 @@ CTX="kind-$CLUSTER"
 NODE="$CLUSTER-control-plane"
 NS=ferrum
 BACKEND_NS=bastion-e2e-backend
+SCALE_NS=bastion-e2e-scale
 PROFILE="$ROOT/kubernetes/helm/values-profiles/api-management"
 OVERRIDES="$HERE/values"
 CHARTS="$ROOT/kubernetes/helm/charts"
@@ -199,6 +203,10 @@ collect_evidence() {
     echo
     echo "# Backend namespace"
     k get all -n "$BACKEND_NS" -o wide 2>&1 || true
+    echo
+    echo "# Hand-scaled redeploy namespace"
+    k get all,configmap,lease -n "$SCALE_NS" -o wide 2>&1 || true
+    k logs -n "$SCALE_NS" -l app.kubernetes.io/instance=ferrum-edge --prefix --tail=100 2>&1 || true
   } >"$EVIDENCE/resources-$label.txt"
   k get events -A --sort-by=.lastTimestamp >"$EVIDENCE/events-$label.txt" 2>&1 || true
   k get pods -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.uid}{"\t"}{range .status.containerStatuses[*]}{.name}={.image} ({.imageID}) restarts={.restartCount}; {end}{"\n"}{end}' \
@@ -399,6 +407,11 @@ phase preflight
 for tool in docker kind kubectl helm openssl curl awk; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
+if [ -z "${BASTION_BIN:-}" ]; then
+  (cd "$ROOT" && cargo build --release --locked --quiet) || die "cargo build failed"
+  BASTION_BIN="$ROOT/target/release/ferrum-bastion"
+fi
+[ -x "$BASTION_BIN" ] || die "no executable at $BASTION_BIN"
 grep -q "$EDGE_DIGEST" "$PROFILE/ferrum-edge.yaml" || die "Edge digest drifted from $PROFILE/ferrum-edge.yaml"
 grep -q "$FOUNDRY_DIGEST" "$PROFILE/ferrum-foundry.yaml" || die "Foundry digest drifted from the profile"
 grep -q "$POSTGRES_DIGEST" "$PROFILE/ferrum-postgres.yaml" || die "PostgreSQL digest drifted from the profile"
@@ -413,6 +426,7 @@ fi
   echo "kind: $(kind version 2>&1)"
   echo "kubectl: $(kubectl version --client 2>&1 | head -1)"
   echo "helm: $(helm version --short 2>&1)"
+  echo "ferrum-bastion: $("$BASTION_BIN" --version 2>&1)"
   echo "docker: $(docker version --format '{{.Server.Version}}' 2>&1)"
   echo "openssl: $(openssl version 2>&1)"
   echo "kind_node_image: $KIND_NODE_IMAGE"
@@ -841,7 +855,86 @@ if [ -z "$NON_PVC" ]; then pass uninstall-removes-all-but-pvcs "remaining: $(pri
 else fail uninstall-removes-all-but-pvcs "$(printf '%s' "$NON_PVC" | tr '\n' ' ')"; fi
 if [ -n "$PVCS" ]; then pass pvcs-retained "$(printf '%s' "$PVCS" | tr '\n' ' ')"; else fail pvcs-retained "no PVC left"; fi
 collect_evidence uninstalled
-EVIDENCE_DONE=1
+
+# ================================================================================================
+phase redeploy-restores-scale
+# `kubectl scale` takes .spec.replicas over from Helm. A release Helm 4 applied server-side then
+# fails its next upgrade with a field conflict unless deploy.sh passes --force-conflicts (issue #33).
+SCALE_STACK="$WORK/rendered/scale-stack"
+SCALE_DEPLOY=ferrum-edge-ferrum-gateway
+mkdir -p "$SCALE_STACK"
+cp "$ROOT/examples/local-compose/gateway/resources.yaml" "$SCALE_STACK/resources.yaml"
+cat >"$SCALE_STACK/ferrum-stack.yaml" <<EOF
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: scale
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: gateway
+  products:
+    edge:
+      replicas: 2
+      configFile: resources.yaml
+  environments:
+    - name: dev
+      targets:
+        - name: kind
+          type: kubernetes
+          kubernetes:
+            context: $CTX
+            kubeconfig: $KCFG
+            namespace: $SCALE_NS
+            createNamespace: false   # the Secret below must exist before deploy.sh runs
+            serviceType: ClusterIP
+EOF
+(cd "$SCALE_STACK" && "$BASTION_BIN" lock --non-interactive >/dev/null \
+  && "$BASTION_BIN" render --env dev --out "$SCALE_STACK/rendered" --non-interactive >/dev/null) \
+  || die "ferrum-bastion could not render the gateway stack"
+k create namespace "$SCALE_NS" >/dev/null
+k label namespace "$SCALE_NS" pod-security.kubernetes.io/enforce=restricted >/dev/null
+NS="$SCALE_NS" apply_secret ferrum-edge-credentials admin-jwt-secret "$ADMIN_JWT_SECRET" \
+  basic-auth-hmac-secret "$HMAC_SECRET"
+# scale_deploy LOG: run the rendered deploy.sh as an operator without Bastion would.
+scale_deploy() {
+  local log="$EVIDENCE/logs/$1" rc=0
+  FERRUM_EDGE_CONFIG_FILE="$SCALE_STACK/resources.yaml" HELM_TIMEOUT=5m \
+    "$SCALE_STACK/rendered/scale/dev/kind/deploy.sh" >"$log" 2>&1 || rc=$?
+  redact_file "$log"
+  [ "$rc" = 0 ] || tail -20 "$log"
+  return "$rc"
+}
+scale_replicas() {
+  k get deployment "$SCALE_DEPLOY" -n "$SCALE_NS" -o jsonpath='{.spec.replicas}'
+}
+scale_deploy redeploy-scale-install.log || die "the rendered deploy.sh could not install the gateway stack"
+RENDERED_REPLICAS=$(scale_replicas)
+[ "$RENDERED_REPLICAS" -ge 2 ] || die "Edge renders $RENDERED_REPLICAS replicas; this scenario needs 2 or more"
+k scale deployment "$SCALE_DEPLOY" -n "$SCALE_NS" --replicas=$((RENDERED_REPLICAS - 1)) >/dev/null
+SCALED_REPLICAS=$(scale_replicas)
+[ "$SCALED_REPLICAS" = $((RENDERED_REPLICAS - 1)) ] || die "kubectl scale left $SCALED_REPLICAS replicas"
+if scale_deploy redeploy-scale-again.log; then
+  pass redeploy-after-hand-scale-succeeds "deploy.sh exit 0 with Edge scaled $RENDERED_REPLICAS -> $SCALED_REPLICAS"
+else
+  fail redeploy-after-hand-scale-succeeds "deploy.sh failed (logs/redeploy-scale-again.log)"
+fi
+REPLICAS_AFTER=$(scale_replicas)
+if [ "$REPLICAS_AFTER" = "$RENDERED_REPLICAS" ]; then
+  pass redeploy-restores-hand-scaled-replicas "$RENDERED_REPLICAS -> $SCALED_REPLICAS -> $REPLICAS_AFTER"
+else
+  fail redeploy-restores-hand-scaled-replicas "spec.replicas=$REPLICAS_AFTER, rendered $RENDERED_REPLICAS"
+fi
+# Without this the scenario could pass on a client-side release, which never conflicts.
+APPLY_METHOD=$(h get metadata ferrum-edge -n "$SCALE_NS" -o yaml | sed -n 's/^applyMethod: *//p' || true)
+case "$(helm version --short)" in
+  v3.*) note "hand-scaled redeploy" "Helm 3 has no server-side apply; --force-conflicts was not exercised" ;;
+  *)
+    if [ "$APPLY_METHOD" = ssa ]; then pass redeploy-release-is-server-side-applied "applyMethod: $APPLY_METHOD"
+    else fail redeploy-release-is-server-side-applied "applyMethod: ${APPLY_METHOD:-none}, expected ssa"; fi ;;
+esac
+# With a failed assertion, cleanup collects the cluster state once more.
+[ "$FAILURES" != 0 ] || EVIDENCE_DONE=1
 phase_end
 
 # The evidence directory is uploaded by CI: prove no generated secret value survived redaction.

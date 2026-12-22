@@ -48,6 +48,7 @@ rules:
       - examples/*/ferrum-stack.yaml
       - gitops/gitforgeops/tests/fixtures/*.yaml
       - tests/e2e/cli/*.sh
+      - tests/e2e/kubernetes/*.sh
       - tests/qualification/cloud/stacks/*.yaml
     pattern: 'suite: "?(?P<value>\d{4}\.\d{2}\.\d+)"?'
   - fact: suite

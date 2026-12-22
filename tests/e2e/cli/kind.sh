@@ -323,9 +323,17 @@ run deploy-3 0 deploy --env dev --non-interactive --timeout 900
 run drift-repaired 0 drift --env dev --fail-on-drift -o json
 edge_after="$(k get deploy "$edge_deploy" -n "$NS" -o jsonpath='{.spec.replicas}')"
 [ "$edge_after" = "$edge_replicas" ] || die "redeploy left Edge at $edge_after replicas (rendered $edge_replicas)"
+# Only a server-side applied release can conflict: under Helm 4 this scenario must have used one.
+helm_version="$(helm version --short 2>/dev/null)"
+helm --kubeconfig "$KCFG" --kube-context "$CTX" get metadata ferrum-edge -n "$NS" -o json >"$WORK/out/edge-metadata.json"
+apply_method="$(json_get "$WORK/out/edge-metadata.json" 'd.get("applyMethod", "none")')"
+case "$helm_version" in
+  v3.*) ;;
+  *) [ "$apply_method" = ssa ] || die "release ferrum-edge reports applyMethod $apply_method under Helm $helm_version, expected ssa" ;;
+esac
 t1="$(now)"
 record 4 "drift: Foundry scaled to 0 and Edge $edge_replicas -> $((edge_replicas - 1)) by hand" PASS "$(elapsed "$t0" "$t1")" \
-  "--fail-on-drift clean (exit 0); after scale: exit $rc, drifted: $drifted; deploy repairs ($(helm version --short 2>/dev/null)); clean again"
+  "--fail-on-drift clean (exit 0); after scale: exit $rc, drifted: $drifted; deploy repairs (Helm $helm_version, applyMethod $apply_method); clean again"
 
 log "scenario 5: secret hygiene"
 t0="$(now)"

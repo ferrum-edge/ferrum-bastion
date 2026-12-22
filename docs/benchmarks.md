@@ -170,8 +170,8 @@ proxy, so Bastion does not run Anvil there.
   machine; the CLI Compose results file does not record whether images were present.
 - **No managed Kubernetes, multi-node clusters, amd64 nodes or CI results.** All Kubernetes
   numbers come from a single-node kind cluster on an arm64 Mac. The CI workflow
-  (`.github/workflows/ci.yml`) runs `make e2e-compose` and `make e2e-kind` on amd64 Ubuntu
-  runners, but no CI result is recorded in this repository.
+  (`.github/workflows/ci.yml`) runs `make e2e-compose`, `make e2e-kind` and `make e2e-cli-kind`
+  on amd64 Ubuntu runners, but no CI result is recorded in this repository.
 - **No upgrades between suite releases.** The catalog holds one suite release, and `upgrade`
   does not exist.
 - **No full HTTP/3 request from a client outside the container network or cluster.** The QUIC
