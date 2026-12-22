@@ -324,6 +324,73 @@ fn init_writes_starter_and_refuses_overwrite() {
     assert!(doc.to_string().contains("BST-8001"));
 }
 
+fn mode_of(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+fn chmod(p: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn init_keeps_the_mode_of_an_existing_directory() {
+    let init = |stack: &std::path::Path| {
+        let out = bin()
+            .arg("--stack")
+            .arg(stack)
+            .args(["init", "--profile", "gateway", "--name", "edge"])
+            .args(["--target", "kubernetes", "-o", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(stack.is_file());
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    for mode in [0o700, 0o750, 0o755] {
+        let dir = tmp.path().join(format!("stack-{mode:o}"));
+        let gateway = dir.join("gateway");
+        std::fs::create_dir_all(&gateway).unwrap();
+        chmod(&gateway, 0o700);
+        chmod(&dir, mode);
+        init(&dir.join("ferrum-stack.yaml"));
+        assert!(gateway.join("resources.yaml").is_file());
+        assert_eq!(mode_of(&dir), mode, "{}", dir.display());
+        assert_eq!(mode_of(&gateway), 0o700);
+    }
+    // A directory that does not exist yet is created, with its parents.
+    init(&tmp.path().join("new/nested/ferrum-stack.yaml"));
+}
+
+#[test]
+fn render_keeps_the_mode_of_an_existing_target_directory() {
+    let f = Fixture::new("local-compose");
+    let (code, doc) = json(&f, &["render", "--env", "dev", "--update-lock"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let targets: Vec<std::path::PathBuf> = doc["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["dir"].as_str().unwrap().into())
+        .collect();
+    assert!(!targets.is_empty());
+    for t in &targets {
+        chmod(t, 0o700);
+    }
+    let (code, doc) = json(&f, &["render", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    for t in &targets {
+        assert!(t.join("bastion.render.json").is_file());
+        assert_eq!(mode_of(t), 0o700, "{}", t.display());
+    }
+}
+
 #[test]
 fn init_starters_validate_or_say_they_are_not_ready() {
     // Issue #46: for every profile/target pair init accepts, the starter either passes validate

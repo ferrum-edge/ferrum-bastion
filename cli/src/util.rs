@@ -321,7 +321,16 @@ pub fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Create a directory (and parents) and force its mode.
+/// Create a directory (and parents) if it does not exist. An existing directory keeps its mode, and
+/// a new one gets the process's default (umask): for directories the operator chooses or may have
+/// restricted, such as the stack's own directory and the render output.
+pub fn create_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path).map_err(|e| BastionError::io(path.display(), e))
+}
+
+/// Create a directory (and parents) and force its mode, also on an existing one. Only for the state
+/// directory and what is below it, which must stay private to its owner; elsewhere use
+/// [`create_dir`].
 pub fn create_dir_mode(path: &Path, mode: u32) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| BastionError::io(path.display(), e))?;
     set_mode(path, mode)

@@ -240,6 +240,12 @@ All notable changes to this project are documented here. The format follows
   on VMs), it still writes the files but lists the errors, says what to edit, reports
   `ready: false` in `InitResult` and exits as `validate` would (it exited 0). `validate` now refuses
   a managed database on a VM target (BST-3069), which only `render` refused before.
+- `init` no longer changes the mode of the directory it writes the stack file to. It set an existing
+  directory to 0755, so one restricted to its owner (0700) or its group (0750) became readable by
+  every local user. Rendering did the same to an existing target directory
+  (`<out>/<stack>/<env>/<target>`), which can also hold OpenTofu state. Existing directories now keep
+  their mode, and new ones get the process's default (umask). If you ran an earlier version in a
+  restricted directory, check its mode. The state directory (`.bastion`) is still set to 0700.
 - A first Ansible run on a host the `edge-cloud-init` module installed in file mode no longer
   repoints Edge at a resources document that was never installed. The `ferrum_edge` role wrote
   `ferrum-edge.env` (`FERRUM_FILE_CONFIG_PATH=/etc/ferrum/resources.yaml`, where cloud-init serves
