@@ -17,7 +17,7 @@ use crate::render::{self, Context};
 use crate::runner::{CommandOutput, CommandSpec, RunError, Runner};
 use crate::secrets::Resolver;
 use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
-use crate::util::{Utc, absolute, create_dir_mode, pretty_json, write_atomic};
+use crate::util::{Utc, absolute, create_dir, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -8891,7 +8891,7 @@ fn cmd_init(
         .collect();
     let text = starter_stack(&name, &org, &suite, profile, target, file_mode, &missing);
     load::parse_document(&text, &path)?;
-    create_dir_mode(&dir, 0o755)?;
+    create_dir(&dir)?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

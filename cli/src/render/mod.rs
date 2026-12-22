@@ -16,7 +16,7 @@ use crate::load::LoadedStack;
 use crate::lock::{BASTION_VERSION, Lock};
 use crate::model::{API_VERSION, Effective, Target, TargetType};
 use crate::state::StateDir;
-use crate::util::{create_dir_mode, pretty_json, sha256_hex, to_yaml, write_atomic};
+use crate::util::{create_dir, pretty_json, sha256_hex, to_yaml, write_atomic};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -554,7 +554,7 @@ pub fn write_target_scoped(
         remove_empty_dirs(dir);
     }
 
-    create_dir_mode(dir, 0o755)?;
+    create_dir(dir)?;
     for f in &files {
         if !safe_rel(&f.path) {
             return Err(BastionError::failure(
@@ -708,7 +708,7 @@ pub fn is_destroy_synthesized(dir: &Path) -> bool {
 
 /// Persist [`DESTROY_SYNTHESIZED_MARKER`] in `dir` before writing destroy-only render files.
 pub fn mark_destroy_synthesized(dir: &Path) -> Result<()> {
-    create_dir_mode(dir, 0o755)?;
+    create_dir(dir)?;
     write_atomic(
         &dir.join(DESTROY_SYNTHESIZED_MARKER),
         b"destroy-synthesized\n",
@@ -763,7 +763,7 @@ pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
             None => {}
         }
     }
-    create_dir_mode(dir, 0o755)?;
+    create_dir(dir)?;
     for f in &tr.files {
         if !safe_rel(&f.path) {
             return Err(BastionError::failure(
