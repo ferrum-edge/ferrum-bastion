@@ -103,8 +103,9 @@ authenticates depends on the backend (ferrum-edge v1.0.1, FEATURES.md "Backend A
 | `_VAULT` | `VAULT_ADDR` + `VAULT_TOKEN` | No |
 
 `AZURE_CLIENT_SECRET` and `VAULT_TOKEN` are secrets. They belong in the unit's optional
-`EnvironmentFile=-/etc/ferrum/ferrum-edge.secrets.env`, which the operator delivers; this module
-never writes that file and refuses those names in `env`.
+`EnvironmentFile=-/etc/ferrum/ferrum-edge.secrets.env`, which the operator delivers with
+mode 0600 and owner root (systemd reads it as root); this module never writes that file and refuses
+those names in `env`.
 
 For managed identity on Azure, use `terraform/modules/azure/edge-vmss-fleet` instead. It does not
 use `_AZURE`: a boot-time helper (`ferrum-edge-azure-secrets`) reads Key Vault with the managed

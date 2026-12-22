@@ -47,7 +47,7 @@ ferrum_edge_download_timeout: 300
 
 # Secrets reach Ansible only through the controller environment as BASTION_SECRET_<NAME>
 # (render contract section 4; <NAME> is the stack secret id in SCREAMING_SNAKE_CASE).
-# Map: Edge variable -> <NAME>. A value is written to ferrum-edge.secrets.env (0640 root:ferrum).
+# Map: Edge variable -> <NAME>. A value is written to ferrum-edge.secrets.env (0600 root:root).
 ferrum_edge_secret_env_names:
   FERRUM_ADMIN_JWT_SECRET: EDGE_ADMIN_JWT
   FERRUM_CP_DP_GRPC_JWT_SECRET: EDGE_CP_DP_JWT

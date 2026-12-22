@@ -143,8 +143,8 @@ write_files:
       chown root:ferrum /etc/ferrum/ferrum-edge.env /etc/ferrum/resources.yaml
       chmod 0640 /etc/ferrum/ferrum-edge.env /etc/ferrum/resources.yaml
       if [ -f /etc/ferrum/ferrum-edge.secrets.env ]; then
-        chown root:ferrum /etc/ferrum/ferrum-edge.secrets.env
-        chmod 0640 /etc/ferrum/ferrum-edge.secrets.env
+        chown root:root /etc/ferrum/ferrum-edge.secrets.env
+        chmod 0600 /etc/ferrum/ferrum-edge.secrets.env
       fi
       install -o root -g root -m 0755 "$staged" /usr/local/bin/ferrum-edge
       mode=$(sed -n 's/^FERRUM_MODE="\{0,1\}\([a-z_]*\)"\{0,1\}$/\1/p' /etc/ferrum/ferrum-edge.env)

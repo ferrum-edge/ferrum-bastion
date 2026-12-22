@@ -330,8 +330,9 @@ ferrum_nexus_image: ""
 Secrets reach Ansible only through the controller process environment as
 `BASTION_SECRET_<NAME>` (for example `BASTION_SECRET_EDGE_ADMIN_JWT`), read with
 `lookup('ansible.builtin.env', ...)` in tasks marked `no_log: true`, and written to
-`/etc/ferrum/<service>.env` (mode 0640, owner root, group `ferrum`). Edge may instead use
-its native `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes so the value never lands on disk.
+`/etc/ferrum/<service>.secrets.env` (mode 0600, owner and group root; systemd reads it as root).
+Edge may instead use its native `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes so the value never
+lands on disk.
 Data-plane hosts (`ferrum_edge_mode: dp`) never receive `FERRUM_DB_URL`, as a value or a
 reference, and a target that runs only data planes is not given `BASTION_SECRET_EDGE_DB_URL`.
 

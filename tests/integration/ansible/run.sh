@@ -44,6 +44,7 @@ mkdir -p "$work_parent" "$evidence"
 find "$evidence" -maxdepth 1 -type f \( -name '*.log' -o -name '*.md' \) -exec rm -f {} +
 work=$(mktemp -d "$work_parent/bastion-ansible-it.XXXXXX")
 container="bastion-ansible-it-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr '[:upper:]' '[:lower:]')"
+foundry_container="$container-foundry"
 results=()
 status="FAIL"
 image_built=0
@@ -90,6 +91,9 @@ cleanup() {
   fi
   if docker inspect "$container" >/dev/null 2>&1; then
     docker rm -f "$container" >/dev/null 2>&1 || log "could not remove container $container"
+  fi
+  if docker inspect "$foundry_container" >/dev/null 2>&1; then
+    docker rm -f "$foundry_container" >/dev/null 2>&1 || log "could not remove container $foundry_container"
   fi
   if [[ $image_built -eq 1 && "$keep_image" != "1" ]]; then
     docker image rm "$image" >/dev/null 2>&1 || log "could not remove image $image"
@@ -1223,6 +1227,39 @@ if [[ $static_only -eq 1 ]]; then
   exit 0
 fi
 
+# --- Foundry image as the role's account ------------------------------------------------------
+# The ferrum_foundry unit runs the pinned image with the role's own UID and GID instead of the
+# image's. Start that image with the role's identity and container restrictions (no gateway behind
+# it) and wait for the image's own health check (GET /api/health/live).
+t0=$(now)
+foundry_defaults="$bundle/roles/ferrum_foundry/defaults/main.yml"
+foundry_default() { python3 -I -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1], encoding="utf-8"))[sys.argv[2]])' "$foundry_defaults" "$1"; }
+foundry_image=$(foundry_default ferrum_foundry_image)
+foundry_user="$(foundry_default ferrum_foundry_uid):$(foundry_default ferrum_foundry_gid_runtime)"
+FERRUM_JWT_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+FERRUM_TRUSTED_PROXY_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+export FERRUM_JWT_SECRET FERRUM_TRUSTED_PROXY_SECRET
+docker run --detach --name "$foundry_container" --network bridge --health-interval 2s \
+  --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges --user "$foundry_user" \
+  --env FERRUM_ADMIN_URL=http://127.0.0.1:9000 --env FERRUM_AUTH_MODE=trusted-proxy \
+  --env FERRUM_JWT_SECRET --env FERRUM_TRUSTED_PROXY_SECRET "$foundry_image" >/dev/null
+unset FERRUM_JWT_SECRET FERRUM_TRUSTED_PROXY_SECRET
+health=starting
+for _ in $(seq 1 60); do
+  health=$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' "$foundry_container")
+  [[ "$health" == "running starting" ]] || break
+  sleep 1
+done
+if [[ "$health" != "running healthy" ]]; then
+  docker logs --tail 40 "$foundry_container" >&2
+  die "Foundry did not become healthy as $foundry_user ($health)"
+fi
+[[ "$(docker exec "$foundry_container" /nodejs/bin/node -p 'process.getuid() + ":" + process.getgid()')" == "$foundry_user" ]] \
+  || die "Foundry does not run as $foundry_user"
+docker rm -f "$foundry_container" >/dev/null
+record "ferrum_foundry image runs as the role's own account ($foundry_user, read-only, no capabilities): healthy" \
+  pass "$(elapsed "$t0" "$(now)")"
+
 # --- converge target ------------------------------------------------------------------------
 t0=$(now)
 if ! docker image inspect "$image" >/dev/null 2>&1; then
@@ -1334,7 +1371,11 @@ got=$(in_target sha256sum /usr/local/bin/ferrum-edge | awk '{print $1}')
 [[ -n "$want" && "$got" == "$want" ]] || die "installed binary sha256 $got != catalog $want"
 in_target cat /etc/systemd/system/ferrum-edge.service | cmp -s - "$repo/vm/systemd/ferrum-edge.service" \
   || die "installed unit differs from vm/systemd/ferrum-edge.service"
-[[ "$(in_target stat -c '%a %U %G' /etc/ferrum/ferrum-edge.secrets.env)" == "640 root ferrum" ]] || die "secrets file mode/owner"
+[[ "$(in_target stat -c '%a %U %G' /etc/ferrum/ferrum-edge.secrets.env)" == "600 root root" ]] || die "secrets file mode/owner"
+in_target setpriv --reuid ferrum --regid ferrum --init-groups cat /etc/ferrum/ferrum-edge.env >/dev/null \
+  || die "the ferrum account cannot read its settings file"
+! in_target setpriv --reuid ferrum --regid ferrum --init-groups cat /etc/ferrum/ferrum-edge.secrets.env >/dev/null 2>&1 \
+  || die "the ferrum account can read the secret settings file"
 [[ "$(in_target stat -c '%a %U %G' /etc/ferrum/ferrum-edge.env)" == "640 root ferrum" ]] || die "env file mode/owner"
 in_target grep -q '^FERRUM_ADMIN_JWT_SECRET=' /etc/ferrum/ferrum-edge.secrets.env || die "admin JWT secret not written"
 in_target python3 -c '
@@ -1348,13 +1389,41 @@ assert "dev" not in b and "ino" not in b, b
 assert open("/var/lib/ferrum/.bastion-id").read().strip() == b["id"]
 ' || die "/etc/ferrum/bastion.json"
 [[ "$(http_code http://127.0.0.1:8000/bastion-it)" == "404" ]] || die "unexpected route before the resources change"
-record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, env files 0640 root:ferrum)" \
+record "site.yml first converge (unit active, /health ready, sha256 = catalog, unit = canonical, settings 0640 root:ferrum, secret settings 0600 root:root)" \
   "pass (changed=$play_changed)" "$play_seconds"
 
 # 2. Idempotency.
 play site-2 0 site.yml
 [[ "$play_changed" == "0" ]] || die "second converge changed=$play_changed"
 record "site.yml second converge" "pass (changed=0)" "$play_seconds"
+
+# 2a. Secret settings files an earlier version wrote for the service group are closed by the next
+# run, also those of a product this host no longer lists (its role does not run here). A link is
+# left alone.
+# shellcheck disable=SC2016 # $product expands in the target's shell
+in_target sh -ec '
+  chown root:ferrum /etc/ferrum/ferrum-edge.secrets.env
+  chmod 0640 /etc/ferrum/ferrum-edge.secrets.env
+  for product in foundry nexus; do
+    printf "LEFTOVER=1\n" >"/etc/ferrum/ferrum-$product.secrets.env"
+    chown root:ferrum "/etc/ferrum/ferrum-$product.secrets.env"
+    chmod 0640 "/etc/ferrum/ferrum-$product.secrets.env"
+  done'
+play site-secrets-mode 0 site.yml
+for product in edge foundry nexus; do
+  [[ "$(in_target stat -c '%a %U %G' "/etc/ferrum/ferrum-$product.secrets.env")" == "600 root root" ]] \
+    || die "site.yml did not correct ferrum-$product.secrets.env"
+done
+in_target sh -ec '
+  rm -f /etc/ferrum/ferrum-foundry.secrets.env /etc/ferrum/ferrum-nexus.secrets.env
+  printf "x\n" >/root/linked && chmod 0644 /root/linked
+  ln -s /root/linked /etc/ferrum/ferrum-nexus.secrets.env'
+play site-secrets-link 0 site.yml
+[[ "$(in_target stat -c '%a' /root/linked)" == "644" ]] || die "site.yml changed the target of a linked secret settings file"
+in_target rm -f /etc/ferrum/ferrum-nexus.secrets.env /root/linked
+play site-secrets-settled 0 site.yml
+[[ "$play_changed" == "0" ]] || die "site.yml changed=$play_changed after the secret settings files were corrected"
+record "site.yml corrects secret settings files written group-readable, also for a product the host no longer lists" pass "$play_seconds"
 
 # 2b. A host recorded for another stack is refused before any change; bastion_adopt_host takes it over.
 in_target python3 -c '
@@ -2466,10 +2535,17 @@ docker run --rm -i --network bridge --entrypoint /bin/sh "$image" -c \
 capture "$work/cloud-init-schema.log" "$evidence/cloud-init-schema.log"
 record "vm/cloud-init/ferrum-edge.yaml: cloud-init schema ($(grep -m1 -o 'cloud-init [0-9][^ ]*' "$work/cloud-init-schema.log" || echo cloud-init))" \
   pass "$(elapsed "$t0" "$(now)")"
+# A secret settings file the operator delivered first; the install script closes it.
+in_target sh -ec '
+  mkdir -p /etc/ferrum
+  printf "# delivered by the operator\n" >/etc/ferrum/ferrum-edge.secrets.env
+  chmod 0644 /etc/ferrum/ferrum-edge.secrets.env'
 t0=$(now)
 (cd "$bundle" && ansible-playbook -i "$work/inventory.yml" "$here/cloud-init-apply.yml" \
   -e "cloud_init_file=$repo/vm/cloud-init/ferrum-edge.yaml") >"$work/cloud-init-apply.log" 2>&1 \
   || { tail -40 "$work/cloud-init-apply.log" >&2; die "cloud-init user data did not apply"; }
+[[ "$(in_target stat -c '%a %U %G' /etc/ferrum/ferrum-edge.secrets.env)" == "600 root root" ]] \
+  || die "cloud-init: secrets file mode/owner"
 capture "$work/cloud-init-apply.log" "$evidence/cloud-init-apply.log"
 [[ "$(in_target systemctl is-active ferrum-edge.service)" == "active" ]] || die "cloud-init: ferrum-edge.service not active"
 got=$(in_target sha256sum /usr/local/bin/ferrum-edge | awk '{print $1}')

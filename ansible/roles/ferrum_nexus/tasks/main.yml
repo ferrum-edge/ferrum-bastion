@@ -297,13 +297,14 @@
     group: "{{ ferrum_nexus_group }}"
     mode: "0640"
 
+# Root's alone: systemd reads the EnvironmentFile as root, so no service account needs access.
 - name: Write secret settings
   ansible.builtin.template:
     src: ferrum-nexus.secrets.env.j2
     dest: "{{ ferrum_nexus_config_dir }}/ferrum-nexus.secrets.env"
     owner: root
-    group: "{{ ferrum_nexus_group }}"
-    mode: "0640"
+    group: root
+    mode: "0600"
   no_log: true
   notify: Restart ferrum-nexus
 

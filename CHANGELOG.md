@@ -716,6 +716,20 @@ All notable changes to this project are documented here. The format follows
     plane runs the new release; rotate `edgeAdminJwtViewer` too if declared. With the hand-usable
     `distributed` profile, also replace the control plane's gRPC server key (`ferrum-cp-grpc-tls`).
     Bastion does not rotate secrets itself (`docs/security/secrets.md`, "Rotation").
+- VM hosts: each product's secret settings file (`/etc/ferrum/<service>.secrets.env`) is now readable
+  by root only (mode 0600, owner and group root; it was 0640 with the shared group `ferrum`).
+  systemd reads it as root, so no service account needs it. `site.yml` (the CLI's `deploy`) corrects
+  the files an earlier version wrote, also those of a product the host no longer lists, and
+  `verify.yml` requires the new owner and mode. `vm/cloud-init/ferrum-edge.yaml` sets the same.
+  - Foundry on a VM now runs as a system account of its own, `ferrum-foundry` (UID/GID 65530), which
+    the role creates, instead of the image's UID 65532, the `ferrum` account Edge runs as. Set
+    `ferrum_foundry_uid` / `ferrum_foundry_gid_runtime` if another account or group already holds
+    65530: the role refuses the host before Foundry changes.
+  - **Upgrade:** the first `deploy` restarts Edge, Foundry and Nexus once each. Until it has run,
+    `verify` fails on a host an earlier version set up. Something of yours that reads a secret
+    settings file through the `ferrum` group needs access of its own. On a host that also runs
+    Edge, rotate the Foundry and Nexus secrets that can be replaced after the first `deploy`
+    (`docs/security/secrets.md`, "Rotation"; `NEXUS_SECRET_KEY` cannot be replaced in place).
 - The Ansible roles run their inline Python helpers (as root) with `python3 -I` from `/`
   (`chdir: /`), so a `json.py` or similar file in the connecting user's working directory, or a
   `PYTHON*` variable, can no longer change what they import. `tests/unit/test_ansible_python_helpers.py`

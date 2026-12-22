@@ -63,9 +63,12 @@ It stands in for a VM; the playbooks run unchanged from `ansible/`.
 2. `site.yml` (file mode, binary method, `BASTION_SECRET_EDGE_ADMIN_JWT` and
    `BASTION_SECRET_EDGE_METRICS_BEARER` exported): `ferrum-edge.service` active, `/health` on
    `127.0.0.1:9000` reports ready, installed binary sha256 equals `catalog/products/edge.yaml`,
-   installed unit byte-identical to `vm/systemd/ferrum-edge.service`, env files 0640 root:ferrum,
-   `/etc/ferrum/bastion.json` correct.
-3. Second `site.yml`: `changed=0`. Then `/etc/ferrum/bastion.json` is edited to name another stack:
+   installed unit byte-identical to `vm/systemd/ferrum-edge.service`, settings file 0640
+   root:ferrum and secret settings file 0600 root:root (the `ferrum` account cannot read it),
+   `/etc/ferrum/bastion.json` correct. Before this, the pinned Foundry image is started with the
+   `ferrum_foundry` role's UID/GID and container restrictions and must become healthy.
+3. Second `site.yml`: `changed=0`. Secret settings files made group-readable by hand, also those of
+   products the host does not list, are corrected by the next `site.yml`. Then `/etc/ferrum/bastion.json` is edited to name another stack:
    `site.yml` refuses the host before any change (`changed=0`, record kept), `remove.yml` with
    confirmation refuses it too, and `site.yml -e bastion_adopt_host=true` takes it over (record
    rewritten to this stack).
@@ -144,7 +147,7 @@ Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorde
   refused by `site.yml` (`changed=0`, no record written); data kept by this stack's removal is
   taken back by `site.yml` and deleted by a later `remove.yml -e bastion_remove_data=true` through
   its marker, and another stack's marker is refused (step 8; the controller scenarios of step 1).
-- Secret handling: values only from `BASTION_SECRET_*`, written 0640 root:ferrum, absent from output.
+- Secret handling: values only from `BASTION_SECRET_*`, written 0600 root:root, absent from output.
 - A first run on a host the `edge-cloud-init` module installed in file mode (simulated: its paths
   and settings, not its user data) leaves the host restartable on its previous configuration when
   the resources document is invalid or missing (step 8).

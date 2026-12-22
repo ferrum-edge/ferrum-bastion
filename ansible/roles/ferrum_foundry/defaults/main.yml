@@ -6,8 +6,16 @@ ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dc
 ferrum_foundry_container_runtime: "{{ ferrum_container_runtime_engine | default('docker') }}"
 ferrum_foundry_container_name: ferrum-foundry
 ferrum_foundry_config_dir: /etc/ferrum
-ferrum_foundry_group: ferrum # group of the env files (shared with ferrum_edge)
+ferrum_foundry_group: ferrum # group of the non-secret env file (shared with ferrum_edge)
 ferrum_foundry_gid: 65532
+# Runtime identity: a system account and group the role creates for Foundry alone (no login shell).
+# Not the image's own 65532:65532: without user-namespace remapping that is the host's ferrum
+# account, which Edge runs as, and each product runs as an account of its own. The role refuses a
+# UID or GID that already belongs to another account or group.
+ferrum_foundry_user: ferrum-foundry
+ferrum_foundry_runtime_group: ferrum-foundry
+ferrum_foundry_uid: 65530
+ferrum_foundry_gid_runtime: 65530
 # FERRUM_BIND_ADDRESS / PORT (config.ts:341-347,589). Loopback: an identity-aware proxy on the
 # host (for example oauth2-proxy + nginx, upstream deploy/starter) publishes Foundry.
 ferrum_foundry_bind_address: 127.0.0.1

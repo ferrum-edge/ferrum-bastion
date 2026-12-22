@@ -18,6 +18,43 @@
     - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.env"
     - "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
 
+# Only the account and group the role creates (these names with these IDs): an installation from
+# before the dedicated account, or an unrelated account of the same name, is left alone. Foundry
+# keeps no data on the host, so the account goes with it.
+- name: Look up the Foundry runtime account before removal
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ ferrum_foundry_user }}"
+    fail_key: false
+  register: ferrum_foundry_remove_user_getent
+
+- name: Remove the Foundry runtime user
+  ansible.builtin.user:
+    name: "{{ ferrum_foundry_user }}"
+    state: absent
+  when:
+    - ferrum_foundry_remove_user | default([], true) | length > 0
+    - ferrum_foundry_remove_user[1:3] == [ferrum_foundry_uid | string, ferrum_foundry_gid_runtime | string]
+  vars:
+    ferrum_foundry_remove_user: "{{ ferrum_foundry_remove_user_getent.ansible_facts.getent_passwd[ferrum_foundry_user] }}"
+
+- name: Look up the Foundry runtime group before removal
+  ansible.builtin.getent:
+    database: group
+    key: "{{ ferrum_foundry_runtime_group }}"
+    fail_key: false
+  register: ferrum_foundry_remove_group_getent
+
+- name: Remove the Foundry runtime group
+  ansible.builtin.group:
+    name: "{{ ferrum_foundry_runtime_group }}"
+    state: absent
+  when:
+    - ferrum_foundry_remove_group | default([], true) | length > 0
+    - ferrum_foundry_remove_group[1] == (ferrum_foundry_gid_runtime | string)
+  vars:
+    ferrum_foundry_remove_group: "{{ ferrum_foundry_remove_group_getent.ansible_facts.getent_group[ferrum_foundry_runtime_group] }}"
+
 - name: Reload systemd
   ansible.builtin.systemd_service:
     daemon_reload: true

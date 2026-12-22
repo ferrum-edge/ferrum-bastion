@@ -115,8 +115,9 @@ Compose targets are for evaluation and single hosts.
 - The `ferrum_host` role records the owning stack and environment in `/etc/ferrum/bastion.json` and
   refuses a host recorded for another one; take a host over only deliberately
   (`-e bastion_adopt_host=true`).
-- Secret values are written to `<config dir>/<product>.secrets.env` (owner root, group of the
-  service, mode 0640, `no_log`). Encrypt the disk and restrict who can log in.
+- Secret values are written to `<config dir>/<product>.secrets.env` (owner and group root,
+  mode 0600, `no_log`); systemd reads it as root, and no service account can. Edge, Foundry and
+  Nexus each run as an account of their own. Encrypt the disk and restrict who can log in.
 - Stack values that reach the inventory or group_vars may not contain Jinja delimiters (BST-3018),
   so a stack value cannot run code on the Ansible controller.
 - OS patching, SSH access control and the host firewall are yours.

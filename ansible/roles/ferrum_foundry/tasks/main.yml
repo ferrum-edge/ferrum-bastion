@@ -74,6 +74,9 @@
     gid: "{{ omit if ferrum_foundry_group_entry.rc == 0 else ferrum_foundry_gid }}"
     system: true
 
+- name: Set up the Foundry runtime account
+  ansible.builtin.include_tasks: identity.yml
+
 - name: Create the configuration directory
   ansible.builtin.file:
     path: "{{ ferrum_foundry_config_dir }}"
@@ -117,13 +120,14 @@
     mode: "0640"
   notify: Restart ferrum-foundry
 
+# Root's alone: systemd reads the EnvironmentFile as root, so no service account needs access.
 - name: Write secret settings
   ansible.builtin.template:
     src: ferrum-foundry.secrets.env.j2
     dest: "{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env"
     owner: root
-    group: "{{ ferrum_foundry_group }}"
-    mode: "0640"
+    group: root
+    mode: "0600"
   no_log: true
   notify: Restart ferrum-foundry
 

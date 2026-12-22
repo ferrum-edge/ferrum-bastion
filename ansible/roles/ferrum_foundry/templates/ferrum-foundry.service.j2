@@ -17,6 +17,7 @@ EnvironmentFile=-{{ ferrum_foundry_config_dir }}/ferrum-foundry.secrets.env
 ExecStartPre=-{{ bin }} rm -f {{ ferrum_foundry_container_name }}
 ExecStart={{ bin }} run --rm --name {{ ferrum_foundry_container_name }} --network host --pull missing \
   --read-only --tmpfs /tmp:rw,mode=1777 --cap-drop ALL --security-opt no-new-privileges \
+  --user {{ ferrum_foundry_uid }}:{{ ferrum_foundry_gid_runtime }} \
 {% for name in ferrum_foundry_env_names %}
   --env {{ name }} \
 {% endfor %}

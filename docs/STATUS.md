@@ -121,6 +121,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | VM fleets installed by a blueprint (`aws-vm-fleet`, `azure-vmss-fleet`, `gcp-mig-fleet`) | experimental: the CLI passes `products.edge.mode` and the `configFile` document to the blueprint and probes its `gateway_endpoints` in `verify`; tested with mocked `tofu test` and a fake runner only. No Ansible run and no delivery of `spec.secrets` to the instances (BST-3073); Edge credentials reach the instances as cloud secret references ([secrets](security/secrets.md)). |
 | Single-instance cloud-native templates (`cloud-native/`) | experimental: rendered and linted only. |
 | Ansible role `ferrum_host` | partial: converge-tested in a systemd container. |
+| Ansible role `ferrum_foundry` | partial: role logic is unit-tested, and the pinned image is started with the role's account and container restrictions (`tests/integration/ansible`); no Foundry converge on a host. |
 | Helm charts (Foundry, Nexus, bastion-postgres) and the vendored upstream charts | partial: installed on kind. |
 | Kustomize base and overlays | experimental: built and schema-checked only. |
 | Argo CD and Flux examples (`gitops/`) | experimental: schema-checked, and the Argo CD destinations are checked to be one per environment; no sync was run. |

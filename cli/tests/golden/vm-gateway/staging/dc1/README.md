@@ -14,7 +14,7 @@ Lock digest: `<LOCK_DIGEST>`.
 ## Secrets
 
 Secret values are never written here. The playbook reads them from the controller
-environment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0640, root:ferrum):
+environment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secrets.env` (0600, root:root):
 
 - `BASTION_SECRET_EDGE_ADMIN_JWT`
 - `BASTION_SECRET_EDGE_BASIC_AUTH_HMAC`
