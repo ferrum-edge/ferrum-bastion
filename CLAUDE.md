@@ -64,7 +64,8 @@ worktrees; `.claude/skills/` holds the Claude Code entry points for them. The se
 [ferrum-edge](https://github.com/ferrum-edge/ferrum-edge)'s `.agents/skills`, adapted to this
 repository. Each skill's `scripts/dispatch-agent.sh` pins the worker model, and
 `references/agent-brief.md` and `references/continuation-brief.md` are the worker briefs. The shared
-binary resolver is `.agents/skills/_lib/resolve-agent-bin.sh`.
+binary resolver is `.agents/skills/_lib/resolve-agent-bin.sh`; `worktree-isolation.sh` beside it keeps
+CLI configuration found in the worktree out of the session.
 
 | Skill | Worker model | CLI |
 | --- | --- | --- |
