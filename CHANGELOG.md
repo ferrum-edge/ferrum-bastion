@@ -173,6 +173,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The `opus-agents` skill dispatches Claude Opus 5.6 (`claude-opus-5-6[1m]`) instead of Opus 5.5.
 - README header: the new Ferrum Bastion logo (`docs/ferrum_bastion.png`; the old `docs/ferrum_bastion.svg` source is
   removed), a bold tagline, status, edition and native-tool badges, quick links, and a Related projects
   section, matching the other Ferrum repositories. `docs/website-integration.md` now describes the published
