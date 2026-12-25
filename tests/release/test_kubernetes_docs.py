@@ -22,8 +22,9 @@ EXAMPLE = ROOT / "examples/kubernetes-evaluation"
 DIGEST = "sha256:" + "1" * 64
 RECORD = """printf '%s' "{tool}" >>"$CALLS"; printf '\\t%s' "$@" >>"$CALLS"; echo >>"$CALLS"
 for arg; do case "$arg" in
-  --from-file=*) file="${{arg##*=}}"; [ -s "$file" ] || {{ echo "no content in $file" >&2; exit 1; }} ;;
+  --from-file=*|--cert=*|--key=*) file="${{arg##*=}}"; [ -s "$file" ] || {{ echo "no content in $file" >&2; exit 1; }} ;;
 esac; done
+case "$*" in *"${{REFUSE:-nothing to refuse}}"*) echo refused >&2; exit 1 ;; esac
 """
 
 
@@ -60,24 +61,61 @@ class QuickStartTest(unittest.TestCase):
 
 
 class HandInstallTest(unittest.TestCase):
+    """The published text itself, with the settings it prints and HOME in a temporary directory."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.root = self.home / "bundles"
+        self.root.mkdir()
+        (self.root / "kubernetes").symlink_to(ROOT / "kubernetes")
+        write_stub(self.root / "scripts", "build-nexus-image.sh", BUILD_STUB)
+        for tool in ("kubectl", "helm"):
+            write_stub(self.home / "stubs", tool, RECORD.format(tool=tool))
+        (self.home / "foundry-oidc-client-secret").write_text("client secret\n")
+        for name in ("foundry.crt", "foundry.key", "portal.crt", "portal.key"):
+            (self.home / name).write_text("PEM")
+
+    def install(self, **env: str) -> tuple[subprocess.CompletedProcess, list[list[str]]]:
+        settings, block = bash_blocks(section(ROOT / "kubernetes/README.md", "## Hand install (without Bastion)"))
+        calls = self.home / "calls"
+        calls.write_text("")
+        path = f"{self.home / 'stubs'}{os.pathsep}{os.environ['PATH']}"
+        script = f"{settings}\n{block}\necho the shell is still open\n"
+        done = run_bash(script, self.root, {"PATH": path, "HOME": str(self.home), "CALLS": str(calls), **env})
+        self.assertIn("the shell is still open", done.stdout, done.stderr)
+        return done, [line.split("\t") for line in calls.read_text().splitlines()]
+
+    def test_any_failure_stops_the_installation(self) -> None:
+        secret = self.home / "foundry-oidc-client-secret"
+        for content in (None, "", " \n", "\r\n"):
+            with self.subTest(client_secret=content):
+                secret.unlink(missing_ok=True)
+                if content is not None:
+                    secret.write_text(content)
+                done, calls = self.install()
+                self.assertNotIn("\ninstalled\n", done.stdout)
+                self.assertEqual(calls, [], "the cluster was changed without a usable client secret")
+        secret.write_text("client secret")
+        (self.home / "portal.key").unlink()
+        done, calls = self.install()
+        self.assertIn("portal.key", done.stderr)
+        self.assertNotIn("helm", {c[0] for c in calls})
+        (self.home / "portal.key").write_text("PEM")
+        for refused in ("ferrum-foundry-oauth2-proxy", "get secret foundry-tls portal-tls", "install ferrum-edge"):
+            with self.subTest(refused=refused):
+                done, calls = self.install(REFUSE=refused)
+                self.assertNotIn("\ninstalled\n", done.stdout)
+                self.assertFalse([c for c in calls if "ferrum-foundry" in c and c[0] == "helm"])
+        done, calls = self.install(REFUSE_BUILD="1")
+        self.assertEqual(calls, [])
+
     def test_the_documented_block_creates_what_its_charts_read(self) -> None:
-        (block,) = bash_blocks(section(ROOT / "kubernetes/README.md", "## Hand install (without Bastion)"))
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "bundles"
-            root.mkdir()
-            (root / "kubernetes").symlink_to(ROOT / "kubernetes")
-            write_stub(root / "scripts", "build-nexus-image.sh", BUILD_STUB)
-            stubs = Path(tmp) / "stubs"
-            for tool in ("kubectl", "helm"):
-                write_stub(stubs, tool, RECORD.format(tool=tool))
-            (Path(tmp) / "foundry-oidc-client-secret").write_text("client secret\n")
-            calls = Path(tmp) / "calls"
-            env = {"PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}", "HOME": tmp, "CALLS": str(calls)}
-            done = run_bash("set -euo pipefail\n" + block, root, env)
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual((root / "secrets/oidc-client-secret").read_text(), "client secret")
-            self.assertEqual(len((root / "secrets/oidc-cookie-secret").read_text()), 44)
-            recorded = [line.split("\t") for line in calls.read_text().splitlines()]
+        done, recorded = self.install()
+        self.assertIn("\ninstalled\n", done.stdout, done.stderr)
+        self.assertEqual((self.root / "secrets/oidc-client-secret").read_text(), "client secret")
+        self.assertEqual(len((self.root / "secrets/oidc-cookie-secret").read_text()), 44)
 
         for call in recorded:
             flag = "--context" if call[0] == "kubectl" else "--kube-context"
@@ -86,7 +124,7 @@ class HandInstallTest(unittest.TestCase):
         installed = []
         for call in recorded:
             if "secret" in call and "create" in call:
-                created.add(call[call.index("generic") + 1])
+                created.add(call[call.index("generic" if "generic" in call else "tls") + 1])
             elif call[0] == "helm":
                 name, chart = call[call.index("install") + 1 :][:2]
                 values = ROOT / call[call.index("-f") + 1]
@@ -99,12 +137,10 @@ class HandInstallTest(unittest.TestCase):
 
 
 def secret_names(node: object) -> set[str]:
-    """Every Secret a values file reads. An Ingress's TLS Secrets are the user's own, not listed here."""
+    """Every Secret a values file reads, those of the Ingresses included."""
     names: set[str] = set()
     if isinstance(node, dict):
         for key, value in node.items():
-            if key == "ingress":
-                continue
             if key in ("existingSecret", "caSecret", "secretKeyRef"):
                 names.add(value["name"] if isinstance(value, dict) else value)
             elif key == "secretName":
@@ -118,7 +154,8 @@ def secret_names(node: object) -> set[str]:
 
 
 # The argument rules of scripts/build-nexus-image.sh, without the build.
-BUILD_STUB = f"""while [ "$#" -gt 0 ]; do case "$1" in
+BUILD_STUB = f"""[ -z "${{REFUSE_BUILD:-}}" ] || exit 1
+while [ "$#" -gt 0 ]; do case "$1" in
   --commit) commit="$2" ;; --tag) tag="$2" ;; --push) push="$2" ;; --platform) platform="$2" ;;
   *) exit 2 ;;
 esac; shift 2; done
