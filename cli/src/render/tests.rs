@@ -752,4 +752,16 @@ fn a_repeat_scoped_render_writes_nothing() {
     }
     write_target_scoped(&dir, &next, t, RenderScope::App).unwrap();
     assert_eq!(suites(), ("2099.01.0".into(), Some("2099.01.0".into())));
+
+    // The baseline of an infrastructure-only run keeps the application of the last deployment that
+    // succeeded, and its suite, whatever a later one that failed left in `deployed`.
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    write_target_scoped(&dir, &ctx, t, RenderScope::App).unwrap();
+    super::snapshot_files(&dir, None, RenderScope::App, &first).unwrap();
+    for scope in [RenderScope::App, RenderScope::Infra] {
+        write_target_scoped(&dir, &next, t, scope).unwrap();
+    }
+    assert_eq!(suites(), ("2099.01.0".into(), Some("2099.01.0".into())));
+    super::snapshot_files(&dir, Some(&first), RenderScope::Infra, &second).unwrap();
+    assert_eq!(super::suite_running_image(&second, "10.0.0.1"), old);
 }

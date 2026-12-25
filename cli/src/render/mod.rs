@@ -786,6 +786,18 @@ pub fn snapshot_files(
         manifest["files"] = Value::Object(files);
         manifest["generated"] = Value::Array(generated);
         manifest["identity"] = Value::Object(identity);
+        // `deployed` names the suite of the application files there. A later run that failed may
+        // have left those; the ones copied from `kept` have their own.
+        let suite = other
+            .as_ref()
+            .filter(|_| scope == RenderScope::Infra)
+            .and_then(|(_, m)| application_suite(m))
+            .filter(|s| manifest["suite"] != **s)
+            .map(|s| json!(s));
+        if let Some(m) = manifest.as_object_mut() {
+            m.remove("applicationSuite");
+            m.extend(suite.map(|s| ("applicationSuite".to_string(), s)));
+        }
         match (scope, other.is_some()) {
             (RenderScope::Infra, false) => manifest["scope"] = json!("infrastructure"),
             (RenderScope::App, _) if !has_infra => manifest["scope"] = json!("application"),
