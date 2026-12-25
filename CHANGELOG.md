@@ -6,6 +6,39 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - @DATE@
+
+The first public release. Ferrum Bastion deploys the Ferrum products on infrastructure you already
+run, from one file, `ferrum-stack.yaml`, with Docker Compose, Helm, Ansible and OpenTofu/Terraform. It
+carries the version of the products it was released with; there is no 1.0 to 1.3.
+
+What it does:
+
+- **One suite of pinned products.** New stacks start on suite `@SUITE@`: Edge, Foundry, Nexus and the
+  other Ferrum products at 1.4.0, by image digest or checksum, in a lockfile you review and commit.
+- **Plan, deploy, check.** `plan` shows the steps, `deploy` runs the native tools and can resume after a
+  failure, and `verify` and `drift` compare what runs with what was deployed. What could not be checked
+  is reported as not checked, never as healthy.
+- **Protected environments.** Promotion from another environment, maintenance windows, explicit
+  confirmation, and deletion of data only when asked.
+- **Programs** for Linux (glibc 2.28 or later) and macOS 15 on Intel and ARM, and an archive with the
+  bundles and the documentation. Checksums are signed. See
+  [installation](docs/guides/installation.md).
+
+What to know before you use it:
+
+- Docker Compose, Kubernetes and Linux hosts are **partial**: some operations ran against real ones.
+  AWS, Azure and Google Cloud are **experimental**: the project has never applied them. No target is
+  qualified. [Implementation status](docs/STATUS.md) lists what was exercised.
+- There is **no upgrade between suites** yet, and no backup or rollback command
+  ([upgrading](docs/guides/upgrading.md)).
+- Nexus publishes no image: `ferrum-bastion build nexus` builds one.
+- Only the newest release gets fixes. What stays compatible within 1.x is in the
+  [support policy](docs/support-policy.md).
+
+The entries below are the history of the work before this release. No earlier version was published, so
+they change no installation.
+
 ### Added
 
 - `verify` and `drift` list in `targets[]` which deployment each target was checked against
@@ -192,6 +225,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The evaluation PostgreSQL image is the current build of `postgres:16.16-alpine`: the same PostgreSQL
+  16.16 on Alpine Linux 3.25.1 instead of 3.24.4. The pin is shared by all suites, so a lock written
+  by a build from source before this change is stale; `ferrum-bastion lock` rewrites it.
 - `verify` and `drift` check the last successful deployment, not the stack as edited since. They
   accept a baseline only if the deployment record names it, and when that run could record the
   identity of its cluster or Docker daemon, they inspect only that one. Without a usable baseline, or
