@@ -837,13 +837,21 @@ spec:
         ] {
             let t = root.join("local");
             std::fs::create_dir_all(&t).unwrap();
-            std::fs::write(t.join("bastion.env"), format!("FERRUM_NEXUS_IMAGE={a}\n")).unwrap();
-            let manifest = |suite: &str| json!({"suite": suite, "generated": ["bastion.env"]});
+            let env = format!("FERRUM_NEXUS_IMAGE={a}\n");
+            std::fs::write(t.join("bastion.env"), &env).unwrap();
+            let sum = format!("sha256:{}", crate::util::sha256_hex(env.as_bytes()));
+            let manifest = |suite: &str| json!({"suite": suite, "generated": ["bastion.env"], "files": {"bastion.env": sum}});
             let path = t.join(render::MANIFEST_FILE);
             std::fs::write(&path, manifest("2026.12.0").to_string()).unwrap();
             assert_eq!(check(&new), Err("BST-2006".into()));
             assert!(check(&old).is_ok());
             std::fs::write(&path, manifest("2099.01.0").to_string()).unwrap();
+            assert!(check(&new).is_ok());
+            // a deploy of the new suite cut off before it wrote its manifest: the file with the
+            // new image is not what the old suite ran, so the retry may go on
+            let previous = json!({"suite": "2026.12.0", "generated": ["bastion.env"],
+                "files": {"bastion.env": format!("sha256:{}", "0".repeat(64))}});
+            std::fs::write(&path, previous.to_string()).unwrap();
             assert!(check(&new).is_ok());
             std::fs::remove_dir_all(&t).unwrap();
         }

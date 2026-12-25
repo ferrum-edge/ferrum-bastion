@@ -234,6 +234,10 @@ pub fn secrets_dir(ctx: &Context) -> PathBuf {
     }
 }
 
+/// `bastion.env`: the image ID of the build a local `FERRUM_NEXUS_IMAGE` tag was rendered from.
+/// Compose does not read it.
+pub const NEXUS_IMAGE_ID: &str = "FERRUM_NEXUS_IMAGE_ID";
+
 /// The `bastion.env` variables (sorted).
 pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>> {
     let eff = ctx.eff;
@@ -307,7 +311,14 @@ pub fn bastion_env(ctx: &Context, t: &Target) -> Result<BTreeMap<String, String>
         );
     }
     if eff.nexus_enabled() {
-        set("FERRUM_NEXUS_IMAGE", ctx.nexus_image(true)?);
+        let (image, id) = ctx.nexus_image_and_id(true)?;
+        // A local tag can move. Its build's image ID goes with it, for the check before `up`.
+        if !image.contains("@sha256:")
+            && let Some(id) = id
+        {
+            set(NEXUS_IMAGE_ID, id);
+        }
+        set("FERRUM_NEXUS_IMAGE", image);
         let port = c.ports.nexus.unwrap_or(8787);
         set("FERRUM_NEXUS_PORT", port.to_string());
         set(

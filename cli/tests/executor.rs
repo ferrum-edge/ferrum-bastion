@@ -5710,6 +5710,35 @@ fn compose_refuses_a_local_nexus_tag_that_names_another_image() {
     record(Some(&built));
     let (code, doc, up) = deploy(Some(&built));
     assert!(code == 0 && up, "{doc}");
+
+    // The tag moves and another build replaces the record after the render, before `up`: what
+    // counts is the tag and the image ID in this run's bastion.env.
+    let replacements = [
+        json!({"reference": format!("registry.example.com/nexus@{built}"), "commit": "40e21d0"}),
+        json!({"image": "acme/nexus:current", "id": other, "commit": "40e21d0"}),
+    ];
+    for replacement in replacements {
+        record(Some(&built));
+        let fake = FakeRunner::new();
+        fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+        let file = builds.join("nexus-1.0.0.json");
+        let env = f.state().join("deployed/demo/dev/local/bastion.env");
+        let id = built.clone();
+        fake.on_fn(&["docker", "network", "inspect"], move |_| {
+            let rendered = std::fs::read_to_string(&env).unwrap();
+            assert!(rendered.contains(&format!("FERRUM_NEXUS_IMAGE_ID={id}\n")));
+            std::fs::write(&file, replacement.to_string()).unwrap();
+            CommandOutput::failed(1, "no such network: demo_dev_bastion")
+        });
+        fake.ok(
+            &["docker", "image", "inspect", "acme/nexus:current"],
+            &format!("{other}\n"),
+        );
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        assert_ne!(code, 0, "{doc:#}");
+        assert!(doc.to_string().contains("is now image"), "{doc:#}");
+        assert!(!fake.lines().iter().any(|l| l.contains(" up ")), "{doc:#}");
+    }
 }
 
 #[test]

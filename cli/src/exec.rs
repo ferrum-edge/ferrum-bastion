@@ -1685,7 +1685,7 @@ impl<'a> Executor<'a> {
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
                 self.compose_network_subnet(tc)?;
-                self.compose_nexus_build()?;
+                self.compose_nexus_build(tc)?;
                 let recreated = self.compose_remove_detached(tc)?;
                 if !recreated.is_empty() {
                     // Removal can take a stop grace period: check again that the project holds
@@ -3097,21 +3097,29 @@ impl<'a> Executor<'a> {
         Ok((!id.is_empty()).then(|| id.to_string()))
     }
 
-    /// Refuse (BST-2006) a locally built Nexus image whose tag no longer names the image that was
-    /// recorded for the pinned version: a later `build nexus --tag` can reuse the tag for another
-    /// commit, and Compose runs whatever it names. A registry digest needs no such check.
-    fn compose_nexus_build(&self) -> Result<()> {
-        if !compose::profiles(self.ctx.eff).contains(&"nexus")
-            || self.ctx.lock.str_at("/products/nexus/image").is_some()
-        {
+    /// Refuse (BST-2006) a locally built Nexus image whose tag no longer names the build that
+    /// `bastion.env` was rendered from: a later `build nexus --tag` can reuse the tag for another
+    /// commit, and Compose runs whatever it names. Both the tag and the expected image ID come
+    /// from the rendered file, so a build record replaced meanwhile changes nothing. A registry
+    /// digest needs no such check.
+    fn compose_nexus_build(&self, tc: &TargetCtx) -> Result<()> {
+        if !compose::profiles(self.ctx.eff).contains(&"nexus") {
             return Ok(());
         }
-        let image = self.ctx.nexus_image(true)?;
+        let file = tc.dir.join(compose::ENV_FILE);
+        let env =
+            std::fs::read_to_string(&file).map_err(|e| BastionError::io(file.display(), e))?;
+        let value = |k: &str| {
+            env.lines()
+                .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                .map(|v| v.trim_matches('\'').to_string())
+        };
+        let image = value("FERRUM_NEXUS_IMAGE").unwrap_or_default();
         if image.contains("@sha256:") {
             return Ok(());
         }
         let version = self.ctx.product_version("nexus").unwrap_or_default();
-        let recorded = self.ctx.state.nexus_build(&version).and_then(|b| b.id);
+        let recorded = value(compose::NEXUS_IMAGE_ID);
         let spec = CommandSpec::new(
             "docker",
             ["image", "inspect", "--format", "{{.Id}}", image.as_str()],
