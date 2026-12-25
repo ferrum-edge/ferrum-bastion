@@ -4402,14 +4402,15 @@ fn the_baseline_is_what_was_deployed_not_a_later_render() {
     let builds = f.state().join("builds");
     std::fs::create_dir_all(&builds).unwrap();
     let build = builds.join("nexus-1.0.0.json");
-    let built = |tag: &str| json!({"reference": format!("example/nexus:{tag}")}).to_string();
-    std::fs::write(&build, built("first")).unwrap();
+    let image = |hex: &str| format!("example/nexus@sha256:{}", hex.repeat(64));
+    let built = |hex: &str| json!({"reference": image(hex)}).to_string();
+    std::fs::write(&build, built("a")).unwrap();
     let ps = format!(
         "{COMPOSE_PS}\n{}",
         json!({"Service": "nexus", "State": "running", "Health": "healthy", "Image": "n"})
     );
     let fake = compose_fake(&ps);
-    let (path, later, up) = (build.clone(), built("second"), ps.clone());
+    let (path, later, up) = (build.clone(), built("b"), ps.clone());
     fake.on_fn(&["ps", "--all", "--format", "json"], move |_| {
         std::fs::write(&path, &later).unwrap();
         CommandOutput::ok(&up)
@@ -4428,7 +4429,7 @@ fn the_baseline_is_what_was_deployed_not_a_later_render() {
         );
     }
     let env = std::fs::read_to_string(of("baseline").join("bastion.env")).unwrap();
-    assert!(env.contains("example/nexus:first"), "{env}");
+    assert!(env.contains(&image("a")), "{env}");
     let (_, doc) = f.json(&FakeRunner::new(), &["diff", "--env", "dev"]);
     assert_eq!(doc["hasChanges"], true, "{doc:#}");
 
