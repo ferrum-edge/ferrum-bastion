@@ -28,6 +28,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct StateDir {
@@ -422,7 +423,12 @@ pub struct RunJournal<'a> {
     /// Version of the record on disk. Held while writing, so writes are ordered; taken before
     /// `record`, never after it.
     durable: Mutex<u64>,
+    /// The first save that failed for good. A run that cannot be recorded must stop.
+    failure: Mutex<Option<BastionError>>,
 }
+
+/// Pauses before a failed save of the run record is tried again.
+const SAVE_RETRIES: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(250)];
 
 struct Versioned {
     run: RunRecord,
@@ -435,6 +441,7 @@ impl<'a> RunJournal<'a> {
             state,
             record: Mutex::new(Versioned { run, version: 1 }),
             durable: Mutex::new(0),
+            failure: Mutex::new(None),
         }
     }
 
@@ -451,20 +458,43 @@ impl<'a> RunJournal<'a> {
         r.version
     }
 
-    /// Return once the record on disk includes the update that gave `version`. After an error
-    /// the change stays in memory: a later commit writes it.
+    /// Return once the record on disk includes the update that gave `version`. A save that fails
+    /// is tried again briefly; when it still fails the change stays in memory (a later commit
+    /// writes it) and [`RunJournal::failure`] says so from then on.
     pub fn commit(&self, version: u64) -> Result<()> {
         let mut durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
         if *durable >= version {
             return Ok(());
         }
-        let (run, latest) = {
-            let r = self.record();
-            (r.run.clone(), r.version)
-        };
-        run.save(self.state)?;
-        *durable = latest;
-        Ok(())
+        let mut retries = SAVE_RETRIES.iter();
+        loop {
+            let (run, latest) = {
+                let r = self.record();
+                (r.run.clone(), r.version)
+            };
+            match run.save(self.state) {
+                Ok(()) => {
+                    *durable = latest;
+                    return Ok(());
+                }
+                Err(e) => match retries.next() {
+                    Some(pause) => std::thread::sleep(*pause),
+                    None => {
+                        self.failed().get_or_insert_with(|| e.clone());
+                        return Err(e);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Why the run must stop: a transition of it could not be saved.
+    pub fn failure(&self) -> Option<BastionError> {
+        self.failed().clone()
+    }
+
+    fn failed(&self) -> MutexGuard<'_, Option<BastionError>> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn into_record(self) -> RunRecord {
@@ -1886,14 +1916,36 @@ mod tests {
         let blocker = state.run_file("r1");
         std::fs::create_dir_all(blocker.join("x")).unwrap();
         let first = j.update(|r| r.steps[0].status = StepStatus::Succeeded);
+        assert!(j.failure().is_none());
         assert!(j.commit(first).is_err());
         assert!(j.commit(first).is_err());
+        assert!(j.failure().is_some());
         std::fs::remove_dir_all(&blocker).unwrap();
         let second = j.update(|r| r.steps[1].status = StepStatus::Running);
         j.commit(second).unwrap();
         let disk = RunRecord::load(&state, "r1").unwrap();
         assert_eq!(disk.steps[0].status, StepStatus::Succeeded);
         assert_eq!(disk.steps[1].status, StepStatus::Running);
+        // The run must stop all the same: something was started or ended unrecorded.
+        assert!(j.failure().is_some());
+    }
+
+    #[test]
+    fn a_save_that_fails_for_a_moment_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let j = RunJournal::new(&state, journal_run(1));
+        let blocker = state.run_file("r1");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::remove_dir_all(&blocker).unwrap();
+            });
+            j.commit(1).unwrap();
+        });
+        assert!(j.failure().is_none());
+        assert_eq!(RunRecord::load(&state, "r1").unwrap(), j.into_record());
     }
 
     /// Whatever the interleaving, a change is on disk when its commit returns and stays there:

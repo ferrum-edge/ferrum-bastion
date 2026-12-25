@@ -5,7 +5,7 @@ use crate::catalog::Catalog;
 use crate::cli::{
     BuildCommand, CatalogSection, Cli, Command, DeployFlags, InitTarget, OutputFormat,
 };
-use crate::deploy::{self, Prompt, RunOptions};
+use crate::deploy::{self, Prompt, RunEnd, RunOptions, Stopped};
 use crate::error::{BastionError, Diagnostic, Exit, Result, exit_for};
 use crate::exec::{self, Check, Executor};
 use crate::load::{self, LoadedStack};
@@ -347,6 +347,10 @@ impl Runner for TracingRunner<'_> {
 
     fn poll_sleep(&self, dur: Duration) -> bool {
         self.inner.poll_sleep(dur)
+    }
+
+    fn interrupted(&self) -> bool {
+        self.inner.interrupted()
     }
 
     fn simulated_clock(&self) -> bool {
@@ -1276,7 +1280,7 @@ fn cmd_deploy(
         // `finalize: false` keeps the saved run `running` (with no `finishedAt`) when every
         // planning step passes, so a crash before confirmation or apply never leaves a terminal
         // `succeeded` run on disk.
-        let (r, exit) = deploy::execute(
+        let prep = deploy::execute(
             &exec,
             &p.state,
             &tcs,
@@ -1288,7 +1292,7 @@ fn cmd_deploy(
                 ..opts_clone(&opts)
             },
         );
-        run = r;
+        run = prep.run.clone();
         // Judge this phase by its own steps: a resumed run still records the step that failed
         // before (an apply, say), which this run is about to retry.
         let prepared = infra_prep.iter().all(|st| {
@@ -1296,14 +1300,14 @@ fn cmd_deploy(
                 .iter()
                 .any(|r| r.id == st.id && r.status == StepStatus::Succeeded)
         });
-        if !prepared {
-            let exit = if exit == Exit::Success {
+        if !prepared || prep.stopped.is_some() {
+            let exit = if prep.exit == Exit::Success {
                 Exit::Failure
             } else {
-                exit
+                prep.exit
             };
             dl.consume_recovered();
-            return finish(s, &p, run, exit, &tcs);
+            return finish(s, &p, RunEnd { exit, ..prep }, &tcs);
         }
         // The plans this run just saved (a resumed run plans again; a target whose apply already
         // succeeded has nothing left to gate).
@@ -1407,30 +1411,30 @@ fn cmd_deploy(
         &env,
         &state::history_entry(&started, &names),
     )?;
-    let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
+    let end = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
     // Still under the deployment lock: what this run left running, for a later destroy, and
     // its final history entry.
     let recorded = record_deployments(
         &exec,
         &p,
-        &run,
+        &end.run,
         &tcs,
         mode,
         &clusters,
         &legacy_k8s,
         &flags.retire_vm_host,
     );
-    let (id, status) = (run.run_id.clone(), run.status.clone());
-    let report = finish(s, &p, run, exit, &tcs);
+    let (id, status) = (end.run.run_id.clone(), end.run.status.clone());
+    let report = finish(s, &p, end, &tcs);
     drop(dl);
-    let report = report?;
     if let Err(e) = recorded {
         (s.log)(&format!(
-            "run {id} finished ({status}), but the record of what it deployed could not be written"
+            "run {id} finished ({status}), but the record of what it deployed could not be written: {e}"
         ));
-        return Err(e);
+        // A run that already ends in an error keeps it.
+        return report.and(Err(e));
     }
-    Ok(report)
+    report
 }
 
 /// Before `run`'s first step, record for each target it acts on what it may create
@@ -3249,25 +3253,34 @@ fn opts_clone(o: &RunOptions) -> RunOptions {
     }
 }
 
-fn finish(
-    s: &Session,
-    p: &Prepared,
-    run: RunRecord,
-    exit: Exit,
-    tcs: &[TargetCtx],
-) -> Result<Report> {
+fn finish(s: &Session, p: &Prepared, end: RunEnd, tcs: &[TargetCtx]) -> Result<Report> {
+    let RunEnd { run, exit, stopped } = end;
     let targets: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
-    state::append_history(
+    let journaled = state::append_history(
         &p.state,
         &run.stack,
         &run.environment,
         &state::history_entry(&run, &targets),
-    )?;
-    let human = run_human(&run, !s.g().targets.is_empty());
-    let doc = run_doc(
-        &run,
-        json!({"stateDir": p.state.root.display().to_string()}),
     );
+    if let Some(Stopped::Unrecorded(e)) = stopped {
+        if let Err(h) = journaled {
+            (s.log)(&format!(
+                "the end of run {} is not in the history either: {h}",
+                run.run_id
+            ));
+        }
+        return Err(e);
+    }
+    journaled?;
+    let mut human = run_human(&run, !s.g().targets.is_empty());
+    let mut extra = json!({"stateDir": p.state.root.display().to_string()});
+    if let Some(Stopped::Interrupted) = stopped {
+        let message = "interrupted by the operator: no further step was started";
+        human.push_str(&format!("[BST-6005] {message}\n"));
+        extra["code"] = json!("BST-6005");
+        extra["message"] = json!(message);
+    }
+    let doc = run_doc(&run, extra);
     Ok(report("DeploymentRun", doc, human, exit))
 }
 

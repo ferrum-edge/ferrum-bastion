@@ -19,7 +19,7 @@ usually followed by a `hint:`. Warnings (`warning[BST-xxxx]`) never change the e
 | Exit code | Meaning | Code ranges you will see |
 |---|---|---|
 | 0 | success | |
-| 1 | runtime or tool failure | BST-5001, BST-5002, BST-6004, BST-7001 |
+| 1 | runtime or tool failure | BST-5001, BST-5002, BST-5015, BST-6004, BST-6005, BST-7001 |
 | 2 | usage or validation error | BST-1xxx, BST-3xxx, BST-6103 |
 | 3 | compatibility error: catalog, suite, lockfile missing or stale | BST-2xxx, BST-4001 |
 | 4 | partial failure: some targets succeeded, some failed; or not verified: no check of a target passed and at least one was skipped | |
@@ -307,6 +307,25 @@ conditions:
   and resuming would record them as a new success. Start a new run. The infrastructure planning
   phase keeps the run `running` on disk until apply runs, so a run refused at its infrastructure
   plan gate (BST-5104, BST-5105) or interrupted before apply has not finished and can be resumed.
+
+### `run ... was stopped: its record could not be saved` (BST-5015, exit 1)
+
+Bastion saves each step's start and outcome in `runs/<run-id>.json` of the state directory before
+it goes on. When a save fails (it is tried three times within a second), for example because the
+disk is full or the directory cannot be written, the run stops: steps that are already running
+end, no other step or target starts, and the Kubernetes Lease is released. The command fails
+even if every step had succeeded.
+
+The message gives the last saved state and names the steps whose outcome is not saved. Make the
+state directory writable, then check on the targets what those steps did. `--resume <run-id>` runs
+every step again that is not saved as succeeded. If the run's first record could not be saved, no
+step was started and there is nothing to resume (BST-5010): start a new run.
+
+### A run was interrupted (BST-6005, exit 1)
+
+After one Ctrl-C, SIGTERM or SIGHUP no other step or target starts, and the command exits 1, also
+when some targets had already succeeded. The run document then has `code` `BST-6005`; resume the
+run as above. A run whose last step had already succeeded counts as succeeded.
 
 ### Exit 4: some targets succeeded, some failed
 

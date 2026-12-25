@@ -203,6 +203,12 @@ pub trait Runner: Send + Sync {
         false
     }
 
+    /// Whether the operator interrupted Bastion: nothing new may start, also no work that runs no
+    /// command.
+    fn interrupted(&self) -> bool {
+        false
+    }
+
     /// True for fake/test runners whose polling loops advance simulated time instead of sleeping.
     fn simulated_clock(&self) -> bool {
         false
@@ -726,6 +732,10 @@ impl Runner for SystemRunner {
         }
         interrupt::interrupted()
     }
+
+    fn interrupted(&self) -> bool {
+        interrupt::interrupted()
+    }
 }
 
 /// A computed [`FakeRunner`] answer (for stateful fakes, e.g. a Lease read back after create).
@@ -762,6 +772,7 @@ pub struct FakeRunner {
     rules: Arc<Mutex<Vec<FakeRule>>>,
     poll_sleeps: Arc<Mutex<Vec<Duration>>>,
     interrupt_poll_sleep: Arc<std::sync::atomic::AtomicBool>,
+    interrupted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeRunner {
@@ -816,6 +827,12 @@ impl FakeRunner {
         self
     }
 
+    /// The operator interrupts now (an [`FakeResponse::Interrupted`] answer does the same).
+    pub fn interrupt(&self) {
+        self.interrupted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn poll_sleeps(&self) -> Vec<Duration> {
         self.poll_sleeps
             .lock()
@@ -847,7 +864,10 @@ impl Runner for FakeRunner {
         match found {
             Some(FakeResponse::Output(o)) => Ok(o),
             Some(FakeResponse::NotFound) => Err(RunError::NotFound(spec.program.clone())),
-            Some(FakeResponse::Interrupted) => Err(RunError::Interrupted(spec.program.clone())),
+            Some(FakeResponse::Interrupted) => {
+                self.interrupt();
+                Err(RunError::Interrupted(spec.program.clone()))
+            }
             Some(FakeResponse::Computed(f)) => Ok(f(spec)),
             None => Ok(CommandOutput::ok("")),
         }
@@ -858,8 +878,17 @@ impl Runner for FakeRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(dur);
-        self.interrupt_poll_sleep
-            .load(std::sync::atomic::Ordering::SeqCst)
+        let interrupted = self
+            .interrupt_poll_sleep
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if interrupted {
+            self.interrupt();
+        }
+        interrupted
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn simulated_clock(&self) -> bool {
