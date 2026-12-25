@@ -1,0 +1,79 @@
+ferrum-bastion --max-parallel <value>
+ferrum-bastion --non-interactive
+ferrum-bastion --stack <value> default ferrum-stack.yaml
+ferrum-bastion --state-dir <value>
+ferrum-bastion --target <value> repeatable
+ferrum-bastion --timeout <value>
+ferrum-bastion -e, --env <value>
+ferrum-bastion -o, --output <value> one of human|json default human
+ferrum-bastion -v, --verbose repeatable
+ferrum-bastion apply
+ferrum-bastion apply --accept-vm-host-id <value> repeatable
+ferrum-bastion apply --allow-destroy
+ferrum-bastion apply --allow-experimental
+ferrum-bastion apply --allow-load-test
+ferrum-bastion apply --confirm <value>
+ferrum-bastion apply --force-unlock
+ferrum-bastion apply --ignore-maintenance-window
+ferrum-bastion apply --resume <value>
+ferrum-bastion apply --retire-vm-host <value> repeatable
+ferrum-bastion apply --update-lock
+ferrum-bastion apply --yes
+ferrum-bastion build
+ferrum-bastion build nexus
+ferrum-bastion build nexus --platform <value>
+ferrum-bastion build nexus --push <value>
+ferrum-bastion build nexus --tag <value>
+ferrum-bastion catalog
+ferrum-bastion catalog <section> <value> one of all|suites|products|profiles|providers default all
+ferrum-bastion deploy
+ferrum-bastion deploy --accept-vm-host-id <value> repeatable
+ferrum-bastion deploy --allow-experimental
+ferrum-bastion deploy --allow-load-test
+ferrum-bastion deploy --confirm <value>
+ferrum-bastion deploy --force-unlock
+ferrum-bastion deploy --ignore-maintenance-window
+ferrum-bastion deploy --resume <value>
+ferrum-bastion deploy --retire-vm-host <value> repeatable
+ferrum-bastion deploy --update-lock
+ferrum-bastion destroy
+ferrum-bastion destroy --accept-vm-host-id <value> repeatable
+ferrum-bastion destroy --allow-protected
+ferrum-bastion destroy --confirm <value>
+ferrum-bastion destroy --delete-data
+ferrum-bastion destroy --retire-vm-host <value> repeatable
+ferrum-bastion diff
+ferrum-bastion doctor
+ferrum-bastion drift
+ferrum-bastion drift --fail-on-drift
+ferrum-bastion history
+ferrum-bastion history --limit <value> default 20
+ferrum-bastion init
+ferrum-bastion init --name <value>
+ferrum-bastion init --org <value> default example
+ferrum-bastion init --profile <value> default local
+ferrum-bastion inventory
+ferrum-bastion lock
+ferrum-bastion lock --check
+ferrum-bastion plan
+ferrum-bastion plan --update-lock
+ferrum-bastion provision
+ferrum-bastion provision --accept-vm-host-id <value> repeatable
+ferrum-bastion provision --allow-destroy
+ferrum-bastion provision --allow-experimental
+ferrum-bastion provision --allow-load-test
+ferrum-bastion provision --confirm <value>
+ferrum-bastion provision --force-unlock
+ferrum-bastion provision --ignore-maintenance-window
+ferrum-bastion provision --resume <value>
+ferrum-bastion provision --retire-vm-host <value> repeatable
+ferrum-bastion provision --update-lock
+ferrum-bastion provision --yes
+ferrum-bastion render
+ferrum-bastion render --out <value>
+ferrum-bastion render --update-lock
+ferrum-bastion status
+ferrum-bastion status --summary
+ferrum-bastion validate
+ferrum-bastion verify
+ferrum-bastion verify --allow-load-test

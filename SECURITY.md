@@ -26,8 +26,15 @@ repository; report them there.
 
 ## Supported versions
 
-Before 1.0.0, security fixes land on `main` and ship in the next release; earlier 0.x releases receive
-no backports.
+| Version | Security updates |
+|---|---|
+| Newest release of the newest major version | supported: a fix of any severity ships in the next patch or minor release, cut from `main` |
+| Every earlier release | unsupported: no backports; install the newest release |
+| `main` | development branch; fixes land here first, but it is not a release |
+
+The first public release is 1.4.0. The [support policy](docs/support-policy.md) has the full rules,
+including what a new release keeps compatible. Verify what you download as
+[the installation guide](docs/guides/installation.md) describes.
 
 ## Security model
 

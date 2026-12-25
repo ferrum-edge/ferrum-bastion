@@ -81,14 +81,17 @@ promotion evidence without exporting `.bastion/secrets/`:
     frozen artifact if a newer `main` run has superseded the current build.
   In Jenkins, back `BASTION_STATE_DIR` with shared storage across the staging and production stages.
 
-**The `ferrum-bastion` CLI is built in this repository and has no published release yet.** Pin a
-release once one exists and check the commands above against its `--help`.
+Pin one [release](https://github.com/ferrum-edge/ferrum-bastion/releases) of the CLI. Within a major
+version these commands, their flags and their exit codes stay compatible
+([support policy](../docs/support-policy.md)).
 
 ### Installing the CLI
 
 `scripts/install-ferrum-bastion.sh` installs one pinned release asset and verifies its sha256 before
 use. It fails closed when `BASTION_VERSION`, `BASTION_ASSET` or `BASTION_SHA256` is empty or malformed;
-there are no defaults. Download URL pattern (when releases are published):
+there are no defaults. Take the sha256 from the release's `SHA256SUMS` after verifying its signature
+([installation guide](../docs/guides/installation.md)). It runs with Bash 3.2 or later, so with the one
+macOS ships. Download URL pattern:
 `https://github.com/ferrum-edge/ferrum-bastion/releases/download/<BASTION_VERSION>/<BASTION_ASSET>`.
 Air-gapped runners set `BASTION_LOCAL_ASSET` to a mirrored copy (still sha256-verified). The asset may
 be a raw executable or a `.tar.gz` containing exactly one `ferrum-bastion` file.

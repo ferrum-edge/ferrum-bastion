@@ -21,10 +21,15 @@ step with this one through a reviewed pull request there.
 
 ## When to update the site
 
-- **First tagged release**: change the page's status fact, the "Build from source" hero chip and the status notice
-  to the release tag and where its artifacts are published, set the `TOOLS` status to the tag, update the why-ferrum
-  suite card, the licensing row and the install-overview note, and replace the build-from-source quick start with the
-  published install path.
+- **First published release (1.4.0)**, only after the draft is published
+  ([releasing](guides/releasing.md)): change the page's status fact, the "Build from source" hero chip and the
+  status notice to the release tag and the [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases), set
+  the `TOOLS` status to the tag, update the why-ferrum suite card, the licensing row and the install-overview note, and
+  replace the build-from-source quick start with the published install path: the block of
+  [guides/installation.md](guides/installation.md) that downloads, verifies and installs, then the Compose quick start
+  from the extracted bundles directory. State the supported platforms from the same guide, and link the
+  [support policy](support-policy.md). The three cloud providers stay labelled `experimental`.
+- **Later releases**: update the version wherever the page names it.
 - **A target changes status, or new deployment evidence is recorded**: update the targets table, the "Targets" and
   "Clouds" facts, the status notice (which says no target is qualified and no cloud provider has been applied for
   real), the "Built With" entries that name targets (the OpenTofu / Terraform entry labels all three cloud providers

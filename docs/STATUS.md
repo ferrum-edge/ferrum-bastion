@@ -82,7 +82,7 @@ From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with 
 | Target / provider | Status | Exercised | Not exercised |
 |---|---|---|---|
 | Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy, resume after a port collision). | Nexus through the CLI; the production overlay. |
-| Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
+| Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. The shipped `examples/kubernetes-evaluation` on kind: tests/e2e/cli/kind-example.sh (one local run, 2026-12-25). | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
 | Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files (any product role's configured paths) or a running or installed Ferrum unit is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories and fixture unit states; the in-container steps were added after the last recorded run). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
 | AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
 | Azure | experimental | Same as AWS. | Any real apply. |
@@ -144,6 +144,8 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Observability | configuration examples only; Bastion ships no agent or telemetry. |
 | Licensing | documented ([licensing.md](licensing.md)); no product implements license keys, so Bastion has none. |
 | Windows orchestration hosts | not tested (Linux and macOS only). |
+| Release programs and bundles archive (Linux glibc 2.28+, macOS 15+; signed checksums, provenance, SBOMs) | workflows exist, **never run**: no rehearsal and no tag. The packaging, the download commands and the draft handling have offline tests (`make test-release`). |
+| Public compatibility contract ([support-policy.md](support-policy.md), ADR-0013) | documented; commands, flags, exit codes, the stack schema and the lock rule are held by `cli/tests/contract.rs`. |
 
 ## Real-cloud qualification
 
@@ -157,10 +159,12 @@ No real-cloud run has been recorded.
 |---|---|---|
 | CLI unit, golden and integration tests | `make cli-test` | CI |
 | Catalog verification | `scripts/verify-catalog.py` | CI |
+| Release packaging, installation commands, Kubernetes documentation | `make test-release` | CI |
 | Compose bundle | `make e2e-compose` | [tests/e2e/compose/RESULTS.md](../tests/e2e/compose/RESULTS.md) |
 | Kubernetes bundle on kind | `make e2e-kind` | [tests/e2e/kubernetes/RESULTS.md](../tests/e2e/kubernetes/RESULTS.md) |
 | CLI on Compose | `make e2e-cli-compose` | [tests/e2e/cli/RESULTS.md](../tests/e2e/cli/RESULTS.md) |
 | CLI on kind | `make e2e-cli-kind` | [tests/e2e/cli/RESULTS-kind.md](../tests/e2e/cli/RESULTS-kind.md) |
+| Shipped Kubernetes example on kind | `make e2e-cli-kind-example` | [tests/e2e/cli/RESULTS-kind-example.md](../tests/e2e/cli/RESULTS-kind-example.md) |
 | Ansible role | `make test-ansible` | [tests/integration/ansible/README.md](../tests/integration/ansible/README.md) |
 | Anvil, Alloy, Migration integrations | `tests/integration/*/run.sh` | `tests/integration/*/RESULTS.md` |
 | Terraform (offline) | `tests/terraform/` | CI |

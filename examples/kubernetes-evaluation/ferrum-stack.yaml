@@ -1,0 +1,46 @@
+# Evaluation on a basic Kubernetes cluster (1.29 or later): Edge (database mode, admin API over
+# TLS) and Foundry, with an evaluation PostgreSQL in the namespace.
+#
+# It needs nothing installed in the cluster: every Service is ClusterIP (no load balancer), no
+# ServiceMonitor (no Prometheus Operator), no Ingress, no External Secrets Operator, no identity
+# provider and no container registry of your own. It needs a default StorageClass (PostgreSQL
+# claims a volume) and nodes that can pull from Docker Hub.
+#
+#   1. set kubernetes.context below to a name from `kubectl config get-contexts -o name`
+#   2. ferrum-bastion validate && ferrum-bastion lock
+#   3. ferrum-bastion plan --env evaluation
+#   4. ferrum-bastion deploy --env evaluation
+#
+# Not for production: Foundry uses static token authentication and the database is a single pod.
+# Start from examples/kubernetes-api-management for an environment that others use.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: eval
+  organization: example
+spec:
+  suite: "2026.12.0"
+  profile: api-management
+  products:
+    edge:
+      admin:
+        tls: {mode: generated}    # private CA + admin certificate, created as Secrets at deploy
+    foundry:
+      authMode: static            # evaluation only; trusted-proxy needs an identity provider
+      replicas: 1                 # static auth is single-replica (BST-3099)
+    nexus:
+      # Nexus publishes no image, so it needs a registry you can push to. To add it: run
+      #   ferrum-bastion build nexus --push registry.example.com/ferrum/ferrum-nexus
+      # then set enabled: true, a publicUrl, and image: {reference: <the printed reference>}.
+      enabled: false
+  secrets:
+    foundryBffToken: {generate: {}}   # the token you sign in to Foundry with
+  environments:
+    - name: evaluation
+      targets:
+        - name: cluster
+          type: kubernetes
+          kubernetes:
+            context: my-cluster       # CHANGE ME: Bastion never uses the current context
+            namespace: ferrum-eval
+            serviceType: ClusterIP

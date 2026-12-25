@@ -171,60 +171,127 @@ registry values before use.
 | `ai-gateway` | postgres, edge (`FERRUM_PLUGIN_SECRET_OPENAI_API_KEY` from an optional Secret), foundry | render + kubeconform only |
 
 Nexus profiles leave `image.digest: ""`: Nexus publishes no image, so you must build or supply one
-(`scripts/build-nexus-image.sh --push <registry>`) and set its digest; rendering fails otherwise.
+and set its digest; rendering fails otherwise. The [hand install](#hand-install-without-bastion) has
+the complete build command.
 Foundry and Nexus NetworkPolicies admit nothing until you list your ingress controller or Gateway
 namespace in `networkPolicy.allowedNamespaceSelectors`.
 
 ## Hand install (without Bastion)
 
+This installs the `api-management` profile with `helm` and `kubectl` only, from the root of the
+extracted bundles archive (or a checkout). For a first look without an identity provider, a load
+balancer or a registry, use the CLI with
+[`examples/kubernetes-evaluation`](../examples/kubernetes-evaluation/ferrum-stack.yaml) instead.
+
+Before you start:
+
+- Edit the files in `kubernetes/helm/values-profiles/api-management/`: `issuerUrl`, `redirectUrl`, `emailDomains`,
+  `allowedGroups` and the host names in `ferrum-foundry.yaml`, the host names in `ferrum-nexus.yaml`,
+  and your ingress controller in both files' `ingress` and `networkPolicy`. oauth2-proxy contacts the
+  issuer when it starts, so Foundry never becomes ready with the example's `idp.example.com`.
+- Register `redirectUrl` with your OIDC provider, and save the client secret to a file only you can
+  read.
+- Foundry and Nexus are published over HTTPS. You need a certificate and its key for each host name, as
+  PEM files. The block makes the Secrets `foundry-tls` and `portal-tls` from them, which the Ingresses
+  name. If cert-manager issues them instead, replace the two `create secret tls` lines with your
+  Certificates and `kubectl -n "$NS" wait --for=condition=Ready certificate --all`.
+- The gateway's Service is a `LoadBalancer`, and `helm --wait` waits for its address. On a cluster that
+  provisions none, set `service.type: ClusterIP` in `ferrum-edge.yaml`.
+- You need `docker` with buildx, logged in to a registry that your nodes can pull from.
+
+The first block holds your settings. `CTX` is a name from `kubectl config get-contexts -o name`; the
+values files name the namespace `ferrum`; every file is an absolute path; `NODE_PLATFORM` is that of
+your nodes:
+
 ```bash
+CTX=my-cluster
 NS=ferrum
-kubectl apply -f kubernetes/manifests/namespace.yaml -f kubernetes/manifests/networkpolicy-baseline.yaml
-
-# Secrets from files (values never on a command line). umask keeps them private.
-umask 077; mkdir -p secrets && cd secrets
-for f in admin-jwt-secret cp-dp-grpc-jwt-secret basic-auth-hmac-secret metrics-bearer-token \
-         trusted-proxy-secret nexus-secret-key nexus-bootstrap-token pg-password; do
-  openssl rand -hex 32 | tr -d '\n' >"$f"
-done
-printf 'postgres://postgres:%s@ferrum-postgres.%s.svc:5432/ferrum' "$(cat pg-password)" "$NS" >edge-db-url
-printf 'postgres://postgres:%s@ferrum-postgres.%s.svc:5432/nexus' "$(cat pg-password)" "$NS" >nexus-db-url
-kubectl -n $NS create secret generic ferrum-postgres-credentials --from-file=postgres-password=pg-password
-kubectl -n $NS create secret generic ferrum-edge-credentials --from-file=admin-jwt-secret \
-  --from-file=cp-dp-grpc-jwt-secret --from-file=basic-auth-hmac-secret --from-file=metrics-bearer-token
-kubectl -n $NS create secret generic ferrum-edge-db --from-file=url=edge-db-url
-kubectl -n $NS create secret generic ferrum-foundry-credentials \
-  --from-file=jwt-secret=admin-jwt-secret --from-file=trusted-proxy-secret
-kubectl -n $NS create secret generic ferrum-nexus-credentials --from-file=secret-key=nexus-secret-key \
-  --from-file=admin-jwt-secret --from-file=bootstrap-token=nexus-bootstrap-token
-kubectl -n $NS create secret generic ferrum-nexus-db --from-file=url=nexus-db-url
-
-# Admin TLS: any CA (cert-manager, your PKI). The SANs are what matters.
-SVC=ferrum-edge-ferrum-gateway-admin
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 -subj "/CN=ferrum admin CA" \
-  -keyout ca.key -out ca.crt -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$SVC" -keyout tls.key -out tls.csr
-printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s,DNS:%s.%s,DNS:%s.%s.svc,DNS:%s.%s.svc.cluster.local,DNS:localhost,IP:127.0.0.1\n' \
-  $SVC $SVC $NS $SVC $NS $SVC $NS >server.ext
-openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -extfile server.ext -out tls.crt
-kubectl -n $NS create secret generic ferrum-edge-admin-tls --type=kubernetes.io/tls \
-  --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
-cd ..
-
-P=kubernetes/helm/values-profiles/api-management
-helm install ferrum-postgres kubernetes/helm/charts/bastion-postgres -n $NS -f $P/ferrum-postgres.yaml --wait
-helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway -n $NS -f $P/ferrum-edge.yaml --wait
-helm install ferrum-foundry kubernetes/helm/charts/ferrum-foundry -n $NS -f $P/ferrum-foundry.yaml --wait
-helm install ferrum-nexus kubernetes/helm/charts/ferrum-nexus -n $NS -f $P/ferrum-nexus.yaml \
-  --set image.repository=<your registry>/ferrum-nexus --set image.digest=sha256:<digest> --wait
-
-kubectl -n $NS exec deploy/ferrum-edge-ferrum-gateway -- /app/ferrum-edge health --tls --tls-no-verify --host 127.0.0.1
+NEXUS_IMAGE=registry.example.com/ferrum/ferrum-nexus
+NODE_PLATFORM=linux/amd64
+OIDC_CLIENT_ID=ferrum-foundry
+OIDC_CLIENT_SECRET_FILE="$HOME/foundry-oidc-client-secret"
+FOUNDRY_CERT="$HOME/foundry.crt"
+FOUNDRY_KEY="$HOME/foundry.key"
+PORTAL_CERT="$HOME/portal.crt"
+PORTAL_KEY="$HOME/portal.key"
 ```
 
-The api-management profile expects an OIDC provider for oauth2-proxy (Secret
-`ferrum-foundry-oauth2-proxy` with `client-id`, `client-secret`, `cookie-secret`) and an
-ingress-nginx controller; adjust `issuerUrl`, hosts and selectors first. Keep `secrets/` out of Git
-or use ExternalSecrets.
+The second block installs everything. It stops at the first command that fails, and every command names
+the cluster, so the kubeconfig's current context is never used. In order, it checks the OIDC client
+secret; builds the pinned Nexus commit and pushes it; creates the Secrets from files in `secrets/`, so
+that no value is on a command line; makes a CA and the admin certificate (any CA will do, the names in
+it are what matters); checks that the Ingress certificates are there; and installs the charts:
+
+```bash
+(
+  set -euo pipefail
+  kubectl() { command kubectl --context "$CTX" "$@"; }
+  helm() { command helm --kube-context "$CTX" "$@"; }
+
+  umask 077
+  mkdir -p secrets
+  tr -d '\r\n' <"$OIDC_CLIENT_SECRET_FILE" >secrets/oidc-client-secret
+  grep -q '[^[:space:]]' secrets/oidc-client-secret || { echo "$OIDC_CLIENT_SECRET_FILE is empty" >&2; exit 1; }
+
+  NEXUS_REF="$(scripts/build-nexus-image.sh --commit 40e21d0fc16af459f0edb4b773d891421b61129a \
+    --tag ferrum-bastion/nexus:1.0.0-40e21d0 --push "$NEXUS_IMAGE" --platform "$NODE_PLATFORM" |
+    sed -n 's/.*"reference":"\([^"]*\)".*/\1/p')"
+  echo "${NEXUS_REF:?the Nexus build printed no reference}"
+
+  kubectl apply -f kubernetes/manifests/namespace.yaml -f kubernetes/manifests/networkpolicy-baseline.yaml
+
+  cd secrets
+  for f in admin-jwt-secret cp-dp-grpc-jwt-secret basic-auth-hmac-secret metrics-bearer-token \
+           trusted-proxy-secret nexus-secret-key nexus-bootstrap-token pg-password; do
+    openssl rand -hex 32 | tr -d '\n' >"$f"
+  done
+  printf 'postgres://postgres:%s@ferrum-postgres.%s.svc:5432/ferrum' "$(cat pg-password)" "$NS" >edge-db-url
+  printf 'postgres://postgres:%s@ferrum-postgres.%s.svc:5432/nexus' "$(cat pg-password)" "$NS" >nexus-db-url
+  printf '%s' "$OIDC_CLIENT_ID" >oidc-client-id
+  openssl rand -base64 32 | tr -- '+/' '-_' | tr -d '\n' >oidc-cookie-secret
+  kubectl -n "$NS" create secret generic ferrum-postgres-credentials --from-file=postgres-password=pg-password
+  kubectl -n "$NS" create secret generic ferrum-edge-credentials --from-file=admin-jwt-secret \
+    --from-file=cp-dp-grpc-jwt-secret --from-file=basic-auth-hmac-secret --from-file=metrics-bearer-token
+  kubectl -n "$NS" create secret generic ferrum-edge-db --from-file=url=edge-db-url
+  kubectl -n "$NS" create secret generic ferrum-foundry-credentials \
+    --from-file=jwt-secret=admin-jwt-secret --from-file=trusted-proxy-secret
+  kubectl -n "$NS" create secret generic ferrum-foundry-oauth2-proxy --from-file=client-id=oidc-client-id \
+    --from-file=client-secret=oidc-client-secret --from-file=cookie-secret=oidc-cookie-secret
+  kubectl -n "$NS" create secret generic ferrum-nexus-credentials --from-file=secret-key=nexus-secret-key \
+    --from-file=admin-jwt-secret --from-file=bootstrap-token=nexus-bootstrap-token
+  kubectl -n "$NS" create secret generic ferrum-nexus-db --from-file=url=nexus-db-url
+  kubectl -n "$NS" create secret tls foundry-tls --cert="$FOUNDRY_CERT" --key="$FOUNDRY_KEY"
+  kubectl -n "$NS" create secret tls portal-tls --cert="$PORTAL_CERT" --key="$PORTAL_KEY"
+
+  SVC=ferrum-edge-ferrum-gateway-admin
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 -subj "/CN=ferrum admin CA" \
+    -keyout ca.key -out ca.crt -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$SVC" -keyout tls.key -out tls.csr
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s,DNS:%s.%s,DNS:%s.%s.svc,DNS:%s.%s.svc.cluster.local,DNS:localhost,IP:127.0.0.1\n' \
+    "$SVC" "$SVC" "$NS" "$SVC" "$NS" "$SVC" "$NS" >server.ext
+  openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -extfile server.ext -out tls.crt
+  kubectl -n "$NS" create secret generic ferrum-edge-admin-tls --type=kubernetes.io/tls \
+    --from-file=tls.crt --from-file=tls.key --from-file=ca.crt
+  cd ..
+
+  kubectl -n "$NS" get secret foundry-tls portal-tls
+  P=kubernetes/helm/values-profiles/api-management
+  helm install ferrum-postgres kubernetes/helm/charts/bastion-postgres -n "$NS" -f "$P/ferrum-postgres.yaml" --wait
+  helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway -n "$NS" -f "$P/ferrum-edge.yaml" --wait
+  helm install ferrum-foundry kubernetes/helm/charts/ferrum-foundry -n "$NS" -f "$P/ferrum-foundry.yaml" --wait
+  helm install ferrum-nexus kubernetes/helm/charts/ferrum-nexus -n "$NS" -f "$P/ferrum-nexus.yaml" \
+    --set image.repository="${NEXUS_REF%@*}" --set image.digest="${NEXUS_REF#*@}" --wait
+
+  kubectl -n "$NS" exec deploy/ferrum-edge-ferrum-gateway -- /app/ferrum-edge health --tls --tls-no-verify --host 127.0.0.1
+  echo "installed"
+)
+```
+
+If it does not end with `installed`, read the last error. `create secret` and `helm install` refuse what
+already exists, so remove what the attempt left, or the namespace, before you run the block again.
+Keep `secrets/` out of Git, or use ExternalSecrets. `tests/release/test_kubernetes_docs.py` runs
+this block against stand-ins for `kubectl`, `helm` and the image build: it proves the order, the
+Secrets and the contexts, not the deployment.
 
 ## Plain manifests (`manifests/`)
 

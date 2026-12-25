@@ -271,15 +271,15 @@ exit "$code"
 | Kind | Command |
 |---|---|
 | `ValidationReport` | validate (`valid`, `diagnostics[]` with `code`, `severity`, `category`, `message`, `path`, `target`, `hint`) |
-| `LockResult` | lock |
+| `LockResult` | lock (`status`: with `--check` `current`, `missing` or `stale`, otherwise `unchanged` or `written`) |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
-| `Plan` | plan (`diagnostics[]`: the same as `render` gives for the selected targets, warnings of the render included) |
-| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a `provision` without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`; `code` `BST-6005` and `message` when it was interrupted) |
+| `Plan` | plan (`diagnostics[]`: the same as a render gives for the selected targets, warnings of the render included) |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a provision without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`; `code` `BST-6005` and `message` when it was interrupted) |
 | `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
-| `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`; `targets[]`, see [Baseline](#baseline-of-verify-and-drift)) |
+| `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`; `targets[]` with `name`, `inStack`, `baseline`, `runId`, `reason` and `pendingRun`, see [Baseline](#baseline-of-verify-and-drift)) |
 | `DiffReport` | diff |
-| `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items; `targets[]`, see [Baseline](#baseline-of-verify-and-drift)) |
-| `DestroyResult` | destroy (`actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
+| `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `status` `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items; `targets[]` with `name`, `inStack`, `baseline`, `runId`, `reason` and `pendingRun`, see [Baseline](#baseline-of-verify-and-drift)) |
+| `DestroyResult` | destroy (`status` `succeeded`, `partial` or `failed`; `actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
 | `InitResult` | init (`ready`: whether the starter validates as written; `false` exits non-zero with the errors in `diagnostics`) |
 | `DoctorReport` | doctor (`ok`: every required tool passed; `stack`, `null` when there is none; `tools[]` with `required`, `found`, `version`, `minimum`, `ok` and `problem`, why a tool is not `ok`) |
 | `Inventory` | inventory (`environments[]` with `targets[]` and `waves[]`, each wave a list of target names) |
