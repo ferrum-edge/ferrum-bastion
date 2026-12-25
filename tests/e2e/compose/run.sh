@@ -56,14 +56,12 @@ now() {
 elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f", b - a }'; }
 
 # ---- images (from the catalog; override with env) ----------------------------------------------
-catalog_default_digest() { # <product yaml>: digest of the first `variant: default` image
-  awk '/- variant: default/ { f = 1 } f && /digest:/ { print $2; exit }' "$1"
-}
-edge_digest="$(catalog_default_digest "$repo_root/catalog/products/edge.yaml")"
-foundry_digest="$(catalog_default_digest "$repo_root/catalog/products/foundry.yaml")"
+# shellcheck source=tests/lib/suite-pins.sh
+source "$repo_root/tests/lib/suite-pins.sh"
+edge_digest="$(suite_image_digest "$repo_root" edge)" || fail "could not read the Edge digest from the catalog"
+foundry_digest="$(suite_image_digest "$repo_root" foundry)" || fail "could not read the Foundry digest from the catalog"
+nexus_commit="$(suite_commit "$repo_root" nexus)" || fail "could not read the Nexus commit from the catalog"
 postgres_ref="$(awk '/- id: postgres/ { f = 1 } f && /reference:/ { print $2; exit }' "$repo_root/catalog/dependencies.yaml")"
-[[ "$edge_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "could not read the Edge digest from the catalog"
-[[ "$foundry_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "could not read the Foundry digest from the catalog"
 [[ "$postgres_ref" == *@sha256:* ]] || fail "could not read the postgres reference from the catalog"
 edge_image="${FERRUM_EDGE_IMAGE:-docker.io/ferrumedge/ferrum-edge@$edge_digest}"
 foundry_image="${FERRUM_FOUNDRY_IMAGE:-docker.io/ferrumedge/ferrum-foundry@$foundry_digest}"
@@ -80,9 +78,9 @@ pre_nexus="$(image_present "$nexus_image")"
 if [ "$pre_nexus" = no ]; then
   [ -z "${BASTION_E2E_NEXUS_IMAGE:-}" ] || fail "BASTION_E2E_NEXUS_IMAGE=$nexus_image is not present locally"
   log "building $nexus_image with scripts/build-nexus-image.sh"
-  nexus_commit="$(awk '/^ *commit:/ { print $2; exit }' "$repo_root/catalog/products/nexus.yaml")"
   "$repo_root/scripts/build-nexus-image.sh" --commit "$nexus_commit" --tag "$nexus_image" >/dev/null
 fi
+nexus_image_is_commit "$nexus_image" "$nexus_commit" || fail "$nexus_image is not the suite's Nexus"
 nexus_image_id="$(docker image inspect --format '{{.Id}}' "$nexus_image")"
 
 # ---- work dir, ports, cleanup -----------------------------------------------------------------

@@ -10,7 +10,8 @@ examples/ that need no network access:
   * every "requires" pin (edge version, edge image digest, alloy, contracts) of a product
     version agrees with the other products' catalog entries;
   * every suite release names existing product versions that satisfy each other's
-    requirements, and upgrades only from earlier suites;
+    requirements, and upgrades only from earlier suites, each with a recorded upgrade and
+    recovery (upgradeEvidence, scripts/upgrade_evidence.py);
   * every vendored chart a product version names is the copy UPSTREAM.md says was taken from
     a catalog version of that product: same repository, path, tag and commit, and a Chart.yaml
     with the catalog's chart version and appVersion;
@@ -48,6 +49,7 @@ except ImportError:  # pragma: no cover - exercised only on hosts without PyYAML
     sys.exit(2)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import upgrade_evidence  # noqa: E402 - scripts/upgrade_evidence.py, beside this file
 import vendored_tree  # noqa: E402 - scripts/vendored_tree.py, beside this file
 
 API_VERSION = "bastion.ferrumedge.com/v1alpha1"
@@ -221,6 +223,8 @@ def check_releases(products: dict, report: Report) -> list[dict]:
                 bool(SUITE_ID.match(str(previous)) and SUITE_ID.match(str(rid))) and suite_key(str(previous)) < suite_key(str(rid)),
                 f"{rel(path)}: upgradeFrom {previous} is not a suite older than {rid} (a move to an older suite is a restore, ADR-0011)",
             )
+        for why in upgrade_evidence.suite_problems(ROOT, doc):
+            report.check(False, f"{rel(path)}: {why}")
         releases.append(doc)
     report.check(bool(releases), "catalog/releases: no suite release found")
     return releases

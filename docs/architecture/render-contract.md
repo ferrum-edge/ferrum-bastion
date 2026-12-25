@@ -17,7 +17,9 @@ rendered/<stack>/<environment>/<target>/
   bastion.render.json        # metadata: stack, environment, target, suite, lock digest,
                              # identity (what destroy acts on: compose project, kube context
                              # and namespace, VM inventory file, infrastructure provider and
-                             # blueprint), generator version, and sha256 of every file written
+                             # blueprint), generator version, and sha256 of every file written;
+                             # `applicationSuite` when an infrastructure-only run under another
+                             # suite kept the application files: the suite those came from
   README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
   <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
   <parameter files>          # generated, listed per target type below
@@ -417,11 +419,13 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 ## 6. Plans and lockfiles
 
 - `ferrum-stack.lock` (JSON, sorted keys) pins: suite id, `suiteCatalogSha256` (the suite file,
-  the pinned entry of each member product, `dependencies.yaml` and `providers.yaml`; ADR-0012), per product the
+  without `upgradeFrom` and `upgradeEvidence`, the pinned entry of each member product,
+  `dependencies.yaml` and `providers.yaml`; ADR-0012), per product the
   version, tag, commit, image digests, binary sha256 values, chart source+sha256 of the vendored
   tree, contracts version, the Bastion version that wrote it, and the sha256 of the normalized
   stack spec. `render`, `plan` and `deploy` refuse to run if the lock is missing or stale unless
-  `--update-lock` is given (never implied in protected environments).
+  `--update-lock` is given (never implied in protected environments). They and `lock` also refuse a
+  Nexus image known to come from another commit than the pinned one (BST-2006).
 - `ferrum-bastion plan -o json` emits `{"apiVersion":"bastion.ferrumedge.com/v1alpha1","kind":"Plan", ...}`
   with `stack`, `environment`, `protected`, `lockDigest`, `renderDigest`, `waves[]`, `diagnostics[]`
   and ordered `steps[]`, each `{id, target, action, tool, command, dependsOn, ownership, destructive,

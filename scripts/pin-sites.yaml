@@ -11,7 +11,8 @@
 # so moving or deleting a pin site means updating its rule.
 #
 # Facts: suite, and for every product of the suite <product>.version, .tag, .commit and .commit7
-# (the first seven hex digits); <product>.chart.<chart> is the chart's vendoredPath;
+# (the first seven hex digits); edge.buildIdentity (`<version>+configsync.r<revision>`, identical on
+# CP and DP); <product>.chart.<chart> is the chart's vendoredPath;
 # nexus.localImageTag is "<version>-<commit7>", the tag `ferrum-bastion build nexus` gives local
 # Nexus images.
 #
@@ -35,7 +36,7 @@ historical:
   - "**/RESULTS*.md"
   - kubernetes/helm/vendor/**   # upstream bytes (ADR-0007)
   - kubernetes/helm/charts/**   # bridge charts: re-verified against each new release by hand
-  - tests/integration/migration/**   # pinned to one upstream fixture checkout; updated with it
+  - tests/integration/migration/**   # reads its pins from the catalog's current suite
   - integrations/observability/loki/README.md   # observed log format of one image
   - tests/unit/test_suite_release.py   # the tool's own test data
 
@@ -106,6 +107,14 @@ rules:
     files: [tests/terraform/common/edge_cloud_init.tftest.hcl]
     pattern: 'mirror\.example\.internal/ferrum-edge/(?P<value>[0-9][^/]*)/'
 
+  # The build identity a control plane and its data planes must share.
+  - fact: edge.buildIdentity
+    files:
+      - kubernetes/helm/values-profiles/distributed/ferrum-cp.yaml
+      - profiles/distributed/profile.yaml
+      - terraform/modules/aws/edge-vm-fleet/README.md
+    pattern: '(?P<value>\d+\.\d+\.\d+\+configsync\.r\d+)'
+
   # Image tags written without a digest (the digest-pinned forms move automatically).
   - fact: edge.tag
     files: [tests/e2e/**, integrations/observability/README.md]
@@ -133,7 +142,19 @@ rules:
   # GitForgeOps onboarding copies the template repository at its release commit.
   - fact: gitforgeops.tag
     files: [gitops/gitforgeops/bootstrap.sh]
+    pattern: 'for GitForgeOps (?P<value>v[0-9][^,]*), the copy-at-release-commit'
+  - fact: gitforgeops.tag
+    files: [gitops/gitforgeops/bootstrap.sh]
     pattern: 'GFO_TAG="(?P<value>[^"]+)"'
+  - fact: gitforgeops.tag
+    files: [gitops/gitforgeops/tests/run.sh]
+    pattern: 'GFO_TAG="(?P<value>[^"]+)"'
+  - fact: gitforgeops.tag
+    files: [gitops/gitforgeops/README.md]
+    pattern: '(?:git-forge-ops\) |that `|git-forge-ops checkout at )(?P<value>v\d+\.\d+\.\d+)'
+  - fact: gitforgeops.commit
+    files: [gitops/gitforgeops/README.md]
+    pattern: 'resolves to `(?P<value>[0-9a-f]{40})`'
   - fact: gitforgeops.commit
     files: [gitops/gitforgeops/bootstrap.sh, gitops/gitforgeops/tests/run.sh]
     pattern: 'GFO_SHA="(?P<value>[0-9a-f]{40})"'

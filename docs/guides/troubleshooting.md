@@ -83,11 +83,24 @@ suites` lists the suites your build has.
 
 A stack moves from the suite its lock names to a newer suite only when the newer suite lists it in
 `upgradeFrom` (`ferrum-bastion -o json catalog suites`). BST-2004 means there is no in-place path:
-go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock,
+go through an intermediate suite that lists yours, if there is one. A path is listed only after it was
+rehearsed. BST-2005 means the stack file names an older suite than the lock,
 whatever that suite's `upgradeFrom` lists: a rollback after a forward-only migration is a
 restore of the pre-upgrade backup, not a re-lock.
 The lock is left as it was. If no environment of the stack has ever run the suite in the lock,
 delete `ferrum-stack.lock` and lock again. See [upgrading](upgrading.md).
+
+### The Nexus image was built for another commit (BST-2006, exit 3)
+
+The stack's suite pins a Nexus commit, and `products.nexus.image.reference` names an image that the
+old lock, a recorded `build nexus` or a deployed render ties to a different one. This happens when
+`spec.suite` moves and the reference does not. Run `ferrum-bastion build nexus --push <repository>`, put
+the printed reference into the stack file and run `ferrum-bastion lock`. Another tag for the same digest
+does not help. `destroy` is not affected.
+
+A Compose deployment of a local build (no reference) fails with the same code when the local tag no
+longer names the image that `build nexus` recorded, for example after another version was built with the
+same `--tag`, or when that image is gone. Run `ferrum-bastion build nexus` again, then deploy.
 
 ### A profile, target type or provider is `planned` or `experimental` (BST-2010 to BST-2015)
 

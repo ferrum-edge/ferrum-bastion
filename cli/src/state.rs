@@ -118,6 +118,22 @@ impl StateDir {
         serde_json::from_str(&text).ok()
     }
 
+    /// Every recorded Nexus build, of any version.
+    pub fn nexus_builds(&self) -> Vec<BuildRecord> {
+        std::fs::read_dir(self.builds_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("nexus-") && name.ends_with(".json")
+            })
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|t| serde_json::from_str(&t).ok())
+            .collect()
+    }
+
     pub fn write_nexus_build(&self, version: &str, rec: &BuildRecord) -> Result<PathBuf> {
         create_dir_mode(&self.builds_dir(), 0o700)?;
         let p = self.builds_dir().join(format!("nexus-{version}.json"));

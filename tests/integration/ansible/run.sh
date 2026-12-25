@@ -17,6 +17,8 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+# shellcheck source=tests/lib/suite-pins.sh
+. "$repo/tests/lib/suite-pins.sh"
 bundle="$repo/ansible"
 image="ferrum-bastion-test/ubuntu2404-systemd:local"
 work_parent="${BASTION_IT_TMPDIR:-$here/.work}"
@@ -1374,7 +1376,7 @@ play site-1 0 site.yml
 ready=$(in_target python3 -c 'import json, urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:9000/health")).get("ready"))')
 [[ "$ready" == "True" ]] || die "/health not ready ($ready)"
 arch=$(in_target uname -m)
-want=$(awk -v a="ferrum-edge-linux-$arch" '$1 == "asset:" && $2 == a {getline; print $2; exit}' "$repo/catalog/products/edge.yaml")
+want=$(suite_binary_sha256 "$repo" edge "ferrum-edge-linux-$arch")
 got=$(in_target sha256sum /usr/local/bin/ferrum-edge | awk '{print $1}')
 [[ -n "$want" && "$got" == "$want" ]] || die "installed binary sha256 $got != catalog $want"
 in_target cat /etc/systemd/system/ferrum-edge.service | cmp -s - "$repo/vm/systemd/ferrum-edge.service" \

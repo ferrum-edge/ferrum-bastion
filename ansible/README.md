@@ -185,8 +185,9 @@ installer per host: re-rendered user data no longer applies to it.
   failed host stops the run, so the hosts behind a load balancer never all restart together.
   `-e bastion_deploy_serial=25%` (or a number) widens the batches when running the playbook by hand.
 - **Upgrade.** Change versions/digests, then `ansible-playbook playbooks/upgrade.yml`. Edge in
-  database/cp mode and Nexus run forward-only migrations: take the paired backup first and add
-  `-e bastion_upgrade_backup_confirmed=true`. `-e bastion_upgrade_serial=25%` widens batches.
+  database/cp mode runs forward-only migrations on start, and Nexus needs its own migrate command run
+  while it is stopped ([upgrading](../docs/guides/upgrading.md)): stop Nexus, take the paired backup
+  first and add `-e bastion_upgrade_backup_confirmed=true`. `-e bastion_upgrade_serial=25%` widens batches.
   Remove a host from its load balancer yourself if you need zero-error drains.
 - **Ownership.** `site.yml` reads `/etc/ferrum/bastion.json` before it changes anything and
   refuses a host whose record names another stack or environment, or an ownership other than

@@ -184,7 +184,13 @@ impl Session<'_> {
             }
         }
         let lock = if require_lock {
-            lock::ensure(&loaded, &catalog, update_lock, eff.protected())?
+            lock::ensure(
+                &loaded,
+                &catalog,
+                &self.state_for(&loaded),
+                update_lock,
+                eff.protected(),
+            )?
         } else {
             match lock::state(&loaded, &catalog)? {
                 LockState::Current(l) => l,
@@ -592,6 +598,10 @@ fn cmd_lock(s: &Session, check: bool) -> Result<Report> {
     }
     let path = lock::lock_path(&loaded);
     let st = lock::state(&loaded, &catalog)?;
+    let state = s.state_for(&loaded);
+    if let LockState::Current(l) = &st {
+        lock::check_nexus_image(&loaded, &catalog, l, &state)?;
+    }
     if check {
         let (status, reasons, exit, digest) = match &st {
             LockState::Missing => ("missing", vec![], Exit::Compatibility, None),
@@ -616,7 +626,7 @@ fn cmd_lock(s: &Session, check: bool) -> Result<Report> {
     }
     let (status, l) = match st {
         LockState::Current(l) => ("unchanged", l),
-        _ => ("written", lock::update_lock(&loaded, &catalog)?),
+        _ => ("written", lock::update_lock(&loaded, &catalog, &state)?),
     };
     // Name a newer current suite the stack can move to (ADR-0012); never move it.
     let newer = catalog

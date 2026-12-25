@@ -2,6 +2,8 @@
 # Image helpers shared by tests/e2e/kubernetes/run.sh and tests/e2e/cli/kind.sh: load local copies
 # of digest-pinned images into a kind node. The caller defines ROOT, WORK, NODE, log and die, and
 # sets NODE_ARCH before calling load_pinned/load_built. load_built sets NEXUS_REPO/NEXUS_DIGEST.
+# shellcheck source=tests/lib/suite-pins.sh
+. "$ROOT/tests/lib/suite-pins.sh"
 normalize_ref() {   # docker-style short name -> fully qualified (docker.io/library/...)
   local ref=$1 first=${1%%/*}
   case "$ref" in
@@ -78,15 +80,15 @@ load_pinned() {
 # load_built SRC: import a locally built image (Nexus) and pin it by the digest the node stores.
 load_built() {
   local src=$1 name digest before commit
+  # The commit the current suite pins (catalog/releases, catalog/products/nexus.yaml).
+  commit=$(suite_commit "$ROOT" nexus) || die "could not read the suite's Nexus commit from the catalog"
   if ! docker image inspect "$src" >/dev/null 2>&1; then
     [ "${BASTION_E2E_BUILD_NEXUS:-1}" = 1 ] \
       || die "Nexus image $src not found locally (BASTION_E2E_BUILD_NEXUS=0): build it with scripts/build-nexus-image.sh"
-    # The commit pinned by the catalog (catalog/products/nexus.yaml, versions[0].commit).
-    commit=$(awk '$1 == "commit:" {print $2; exit}' "$ROOT/catalog/products/nexus.yaml")
-    case "$commit" in [0-9a-f]*) ;; *) die "could not read the Nexus commit from catalog/products/nexus.yaml" ;; esac
     log "Nexus image $src not found locally; building it from ferrum-nexus@$commit"
     "$ROOT/scripts/build-nexus-image.sh" --commit "$commit" --tag "$src" --platform "linux/$NODE_ARCH" >/dev/null
   fi
+  nexus_image_is_commit "$src" "$commit" || die "$src is not the suite's Nexus"
   name=$(normalize_ref "$src")
   before=$(node_names)
   docker save "$src" | node_import
