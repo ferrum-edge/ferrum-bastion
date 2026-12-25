@@ -373,10 +373,13 @@ verification. When no check passed and at least one was skipped (for example eve
 fleet behind an internal load balancer), the target is reported as not verified (`skipped`), and
 `verify` and `deploy` exit 4. Run `verify` from a machine that can reach the endpoints.
 
-BST-7002 means the state directory holds no deployment of this stack and environment. `verify`
-and `drift` compare with the last deployment recorded there, as do `status`, `diff` and
-`destroy`, so run them with the same `--state-dir` (default `.bastion/` next to the stack file)
-as the deploy. `destroy` fails with it (and removes nothing) when there is neither a deployed
+BST-7002 means the state directory holds no deployment of this stack and environment. `verify`,
+`drift` and `diff` compare with the last successful deployment recorded there, whatever the stack
+says since, and `status` and `destroy` need that state too, so run them with the same
+`--state-dir` (default `.bastion/` next to the stack file) as the deploy. When a deployment is
+recorded but what it deployed cannot be established (files missing, changed, or written by another
+version), `verify` exits 4 and `drift` reports `not-checked`, both with the reason; the next
+successful `deploy` repairs it. `destroy` fails with it (and removes nothing) when there is neither a deployed
 render of a selected target nor a deployment in the history, instead of reporting a success
 that left the real deployment running; a renamed stack or environment has its own state.
 

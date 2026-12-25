@@ -125,8 +125,9 @@ For this target `deploy`:
 1. generates the secrets the stack needs (admin JWT, basic-auth HMAC, metrics bearer token,
    PostgreSQL password, Foundry token) once, and writes the per-service env files with mode 0600
    into `.bastion/secrets/demo/dev/`;
-2. writes the rendered bundle into `.bastion/deployed/` (the copy that `diff`, `drift`, `status`
-   and `destroy` work from);
+2. writes the rendered bundle into `.bastion/deployed/` (the copy that `status` and
+   `destroy` work from; after success also into `.bastion/baseline/`, which `diff`, `verify` and
+   `drift` compare with);
 3. checks that every container, network and volume of the project `demo_dev` carries Bastion's
    ownership labels for `demo`/`dev` (anything else in the project refuses the run, BST-5307,
    because `up` would recreate or adopt it), removes any of its containers that an earlier failed
@@ -165,7 +166,8 @@ curl -sS http://127.0.0.1:3000/api/health/ready  # Foundry readiness
   ferrum-stack.lock          exact artifacts (commit it)
   .bastion/                  local state (never commit it)
     secrets/demo/dev/        directory 0700; generated.env, edge.env, foundry.env, postgres.env (files 0600)
-    deployed/                the rendered bundle last deployed (used by diff, drift, status, destroy)
+    deployed/                the rendered bundle of the last run (used by status, destroy)
+    baseline/                what the last successful run deployed (used by diff, verify, drift)
     locks/                   deployment lock: one deploy per stack and environment at a time
     runs/                    resumable run records (no secret values)
     history/                 one JSON line per finished run
@@ -181,11 +183,13 @@ moves it elsewhere.
 - To see exactly what Compose runs without deploying, `ferrum-bastion render --env dev` writes
   `rendered/demo/dev/local/`: the bundle files, the generated `bastion.env` and a `README.md` with
   the plain `docker compose` commands to apply it without Bastion.
-- `ferrum-bastion diff --env dev` compares a fresh render with what was last deployed.
+- `ferrum-bastion diff --env dev` compares a fresh render with what was last deployed
+  successfully.
 
 ## 8. Drift
 
-`drift` compares the live Compose project with the last deployment (images and services):
+`drift` compares the live Compose project with the last successful deployment (images and services),
+not with edits of the stack that are not deployed yet:
 
 ```bash
 ferrum-bastion drift --env dev                    # report only

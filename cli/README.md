@@ -37,20 +37,20 @@ are a usage error (exit 2): only the later ones would count.
 | `validate` | JSON Schema, precedence merge (catalog < profile < spec < environment < target) and semantic rules; exit 2 on errors |
 | `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, `suiteCatalogSha256` of that suite's catalog facts, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale. A suite change must follow the new suite's `upgradeFrom` (BST-2004) and never go back (BST-2005); the lock is then left untouched. Reports a newer current suite (`newerSuite` in JSON) without changing the stack ([upgrading](../docs/guides/upgrading.md)) |
 | `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
-| `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves |
+| `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves, with the diagnostics `render` shows for the same targets |
 | `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, the saved plan's owner check (`tofu show -json`; another stack's, environment's or target's state is refused, BST-5204/5205), `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
 | `deploy --env E` | per target, in waves: secrets, database, Edge, Foundry, Nexus, verify (see below) |
 | `apply --env E [--yes] [--allow-destroy]` | `provision` then `deploy` |
 | `status --env E [--summary]` | live state of what was deployed (`compose ps`, `helm list`; VM hosts are listed, not queried) |
-| `verify --env E [--allow-load-test]` | health checks of a deployed environment (blueprint fleets: every `gateway_endpoints` entry is probed from this machine); Anvil acceptance when the profile asks for it (Compose and VM targets; reported `skipped` on Kubernetes, where this machine has no route to the in-cluster proxy). A target in which no check passed and at least one was skipped is not verified: status `skipped`, `ok: false`, exit 4 |
+| `verify --env E [--allow-load-test]` | health checks of what the last successful run deployed, not of the stack as edited since ([Baseline](#baseline-of-verify-and-drift)) (blueprint fleets: every `gateway_endpoints` entry is probed from this machine); Anvil acceptance when the profile asks for it (Compose and VM targets; reported `skipped` on Kubernetes, where this machine has no route to the in-cluster proxy). A target in which no check passed and at least one was skipped is not verified: status `skipped`, `ok: false`, exit 4 |
 | `diff --env E` | unified diff between a fresh render and the last deployed render |
-| `drift --env E [--fail-on-drift]` | live state against the last deployment, read-only (compose images/services; per Helm release the live values and the release's Deployments/StatefulSets: missing workloads, `spec.replicas`, container images; `tofu plan -detailed-exitcode`); VM hosts are reported `not-checked`. `--fail-on-drift` exits 1 on any `drifted` item and also on any `not-checked` one (fail closed: what could not be read, for example workloads RBAC does not let this machine list, may have drifted), naming them |
+| `drift --env E [--fail-on-drift]` | live state against the last successful deployment ([Baseline](#baseline-of-verify-and-drift)), read-only (compose images/services; per Helm release the live values and the release's Deployments/StatefulSets: missing workloads, `spec.replicas`, container images; `tofu plan -detailed-exitcode`); VM hosts are reported `not-checked`. A release is `drifted` when Helm answers `release: not found` or its values differ; when `helm` or `kubectl` fails otherwise, times out or prints something else, it is `not-checked` with the reason. `--fail-on-drift` exits 1 on any `drifted` item and also on any `not-checked` one (fail closed: what could not be read, for example workloads RBAC does not let this machine list, may have drifted), naming them |
 | `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`, only when everything in it carries the ownership labels, BST-5307; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
 | `doctor [--env E] [--target T]` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses). A tool the selected environments and targets run is `required` (Ansible not for hosts a blueprint installs, `anvil` not for Kubernetes, a secret-store CLI only for values this machine reads: not for references Edge resolves on a VM); exit 6 when a required tool is missing, its version command fails or does not finish within 20 s, or it does not show a version at or above the minimum. The stack must pass `validate`, and an unknown `--env` or `--target` is an error (BST-1010, BST-1021). Without `--stack`, `--env` and `--target`, and with no `ferrum-stack.yaml` in the current directory, it only lists the tools: nothing is required |
 | `inventory [--env E] [--target T]` | environments, targets and rollout waves (the order `plan` shows; targets no wave names come last). With `--target`, only those targets and the environments that have them; an unknown environment or target is an error (BST-1010, BST-1021) |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
 | `history [--env E] [--limit N]` | runs (of every environment without `--env`): finished ones, and as `running` those cut off before they recorded their end |
-| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
+| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest. The commit is that of the stack's suite. Only when no stack is named (`--stack`, `FERRUM_STACK`) and the directory has no `ferrum-stack.yaml` is it the current suite's; a stack that is missing, unreadable or invalid, or an unknown `--env`, stops the command before anything is built or pushed |
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
@@ -179,6 +179,35 @@ verified**, never `ok`: `verify` reports it `skipped` (`ok: false`, `status: ski
 for promotion), and with `rollout.haltOnFailure` later waves do not start. Verify from inside the
 network, or resume the run there.
 
+### Baseline of `verify` and `drift`
+
+`verify` and `drift` check the last successful deployment of each target: its services, releases,
+hosts, cluster and images. An edit of the stack changes neither until it is deployed (`diff` shows
+it). Every successful `provision`, `deploy` or `apply` of a target replaces this baseline, a failed
+or partial run does not. Only the Anvil acceptance settings come from the stack as it is now: they
+say how to check, not what is deployed. Both reports list the baselines in `targets[]`:
+
+| Field | Meaning |
+|---|---|
+| `name` | the target |
+| `inStack` | `false`: the stack no longer has the target, but it was not destroyed. It is checked as it was deployed, unless `--target` selects others |
+| `baseline` | `available`, `not-deployed` (no run succeeded yet) or `unavailable` (what was deployed cannot be established) |
+| `runId` | with `available`: the last run that succeeded for the target |
+| `reason` | with `not-deployed` and `unavailable`: why |
+| `pendingRun` | a later run that has not succeeded for the target; live state may be partly its work |
+
+| Situation | `verify` | `drift` |
+|---|---|---|
+| `not-deployed`, or only the infrastructure was provisioned | check `deployed` with `ok: false`; `failed`, exit 1 | item `deployment`, `not-checked` |
+| `unavailable`: the baseline or the deployment record is missing, unreadable, changed since, or written by another version | check `baseline` with `skipped: true` and an entry in `unverified[]`; `skipped`, exit 4 (1 when another target failed) | item `baseline`, `not-checked` |
+| A later `provision` that did not succeed replaced the infrastructure files | as deployed | item `infrastructure`, `not-checked` |
+| Nothing was deployed from this state directory | `Error` BST-7002, exit 1 | the same |
+| The state directory cannot be read | `Error` BST-9001, exit 1 | the same |
+| The stack no longer has the environment or the selected target | `Error` BST-1010 or BST-1021, exit 2; the hint names what is still recorded | the same |
+
+A target without a usable baseline is never reported in sync, and `--fail-on-drift` fails on it.
+The next successful `deploy` or `apply` writes a new baseline.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -244,12 +273,12 @@ exit "$code"
 | `ValidationReport` | validate (`valid`, `diagnostics[]` with `code`, `severity`, `category`, `message`, `path`, `target`, `hint`) |
 | `LockResult` | lock |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
-| `Plan` | plan |
+| `Plan` | plan (`diagnostics[]`: the same as `render` gives for the selected targets, warnings of the render included) |
 | `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a `provision` without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`; `code` `BST-6005` and `message` when it was interrupted) |
 | `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
-| `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
+| `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`; `targets[]`, see [Baseline](#baseline-of-verify-and-drift)) |
 | `DiffReport` | diff |
-| `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items) |
+| `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items; `targets[]`, see [Baseline](#baseline-of-verify-and-drift)) |
 | `DestroyResult` | destroy (`actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
 | `InitResult` | init (`ready`: whether the starter validates as written; `false` exits non-zero with the errors in `diagnostics`) |
 | `DoctorReport` | doctor (`ok`: every required tool passed; `stack`, `null` when there is none; `tools[]` with `required`, `found`, `version`, `minimum`, `ok` and `problem`, why a tool is not `ok`) |
@@ -306,7 +335,10 @@ exit "$code"
   history/<stack>/<env>.jsonl one JSON object when a run starts changing anything (status
                               `running`, written under the deployment lock) and one when it ends;
                               `history` shows one entry per run (the start of a run cut off)
-  deployed/<stack>/<env>/     the rendered output last deployed (diff, drift, status, destroy; provision renders only targets with managed infrastructure)
+  deployed/<stack>/<env>/     the rendered output of the last run, successful or not (status, destroy, the infrastructure plan of drift; provision renders only targets with managed infrastructure)
+  baseline/<stack>/<env>/<target>/  the render of the last successful run (diff, verify, drift) and
+                              `bastion.deployed.json` (0600), the effective stack it came from
+                              (secret references, no values)
   deployments/<stack>/<env>/<target>.json  what this stack environment may have running on the target (deploy, destroy)
   outputs/<stack>/<env>/<target>.json   blueprint outputs (`tofu output -json`), no secret values
   reports/<run-id>/<target>/  Anvil acceptance reports

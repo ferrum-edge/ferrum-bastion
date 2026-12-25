@@ -310,7 +310,7 @@ it between CI jobs. The CI templates and the approved-plan comparison are descri
 
 ## 9. Drift, diff and redeploys
 
-- `ferrum-bastion drift --env staging` compares live Helm values with the last deployment;
+- `ferrum-bastion drift --env staging` compares live Helm values with the last successful deployment;
   `--fail-on-drift` exits 1 when something drifted. A redeploy repairs drift.
 - A redeploy also restores fields someone changed by hand on the rendered objects, for example a
   replica count set with `kubectl scale`, with Helm 3.14+ and Helm 4 alike. Helm 4 installs

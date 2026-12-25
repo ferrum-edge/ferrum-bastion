@@ -209,7 +209,7 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 | `status` | Shows what is deployed |
 | `verify` | Health-checks a deployed environment |
 | `diff` | Compares a fresh render with what was last deployed |
-| `drift` | Compares live state with the last deployment; reports only, never repairs |
+| `drift` | Compares live state with the last successful deployment; reports only, never repairs |
 | `destroy` | Removes managed resources only, after confirmation; data only with `--delete-data`. Managed infrastructure goes as a whole blueprint, so it needs `--delete-data` too |
 | `doctor` | Checks local tools against the catalog minimums; exits 6 when a tool the stack needs does not meet its minimum or cannot be checked |
 | `inventory` | Lists environments, targets and rollout waves |

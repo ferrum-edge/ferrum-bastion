@@ -261,6 +261,87 @@ fn render_and_plan_documents() {
     assert!(!text.contains("BEGIN"), "{text}");
 }
 
+/// A plan shows what `render` warns about for the selected targets, in text and JSON.
+#[test]
+fn plan_shows_the_render_diagnostics() {
+    let mut codes = std::collections::BTreeSet::new();
+    for (fixture, env) in [
+        ("distributed-monitoring", "production"),
+        ("kubernetes-gateway-monitoring", "dev"),
+        ("kubernetes-api-management", "staging"),
+    ] {
+        let f = Fixture::new(fixture);
+        json(&f, &["lock"]);
+        let (_, inventory) = json(&f, &["inventory", "--env", env]);
+        let targets: Vec<String> = inventory["environments"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let mut selections = vec![vec!["--env", env]];
+        selections.extend(targets.iter().map(|t| vec!["--env", env, "--target", t]));
+        for sel in &selections {
+            let (code, render) = json(&f, &[&["render"][..], sel].concat());
+            assert_eq!(code, 0, "{render:#}");
+            let (code, plan) = json(&f, &[&["plan"][..], sel].concat());
+            assert_eq!(code, 0, "{plan:#}");
+            assert_eq!(plan["diagnostics"], render["diagnostics"], "{sel:?}");
+            let out = bin()
+                .args(["--stack", f.stack().to_str().unwrap()])
+                .args(["--state-dir", f.state().to_str().unwrap()])
+                .arg("plan")
+                .args(sel)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            for d in plan["diagnostics"].as_array().unwrap() {
+                let (code, message) = (d["code"].as_str().unwrap(), d["message"].as_str().unwrap());
+                assert!(
+                    text.contains(code) && text.contains(message),
+                    "{d:#}\n{text}"
+                );
+                codes.insert(code.to_string());
+            }
+        }
+    }
+    assert!(
+        codes.contains("BST-4106") && codes.contains("BST-4107"),
+        "{codes:?}"
+    );
+}
+
+/// `build nexus` works in a directory without a stack, for the current suite; naming a stack that
+/// is not there, even the default one, is an error.
+#[test]
+fn build_nexus_takes_the_current_suite_only_without_a_stack() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let (bash, called) = (tools.path().join("bash"), tools.path().join("called"));
+    let script = format!("#!/bin/sh\necho called > '{}'\nexit 1\n", called.display());
+    std::fs::write(&bash, script).unwrap();
+    std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let build = |args: &[&str]| {
+        let out = bin()
+            .current_dir(dir.path())
+            .env("PATH", &path)
+            .env_remove("FERRUM_STACK")
+            .args(["-o", "json", "build", "nexus"])
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let doc = build(&["--stack", "ferrum-stack.yaml"]);
+    assert_eq!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(!called.exists(), "{doc:#}");
+    let doc = build(&[]);
+    assert_ne!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(called.exists(), "{doc:#}");
+}
+
 #[test]
 fn missing_env_and_unknown_target_are_usage_errors() {
     let f = Fixture::new("kubernetes-api-management");

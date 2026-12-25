@@ -3445,6 +3445,708 @@ fn kubernetes_drift_reads_the_workloads_of_a_target_once() {
     }
 }
 
+/// `docker compose ps` of the services the baseline of demo/dev deployed, with their images.
+fn deployed_compose_ps(f: &Fixture, services: &[&str]) -> String {
+    let env =
+        std::fs::read_to_string(f.state().join("baseline/demo/dev/local/bastion.env")).unwrap();
+    let image = |svc: &str| {
+        let key = match svc {
+            "postgres" => "POSTGRES_IMAGE=".to_string(),
+            s => format!("FERRUM_{}_IMAGE=", s.to_uppercase()),
+        };
+        env.lines()
+            .find_map(|l| l.strip_prefix(&key))
+            .unwrap()
+            .to_string()
+    };
+    services
+        .iter()
+        .map(|s| {
+            json!({"Service": s, "State": "running", "Health": "healthy", "Image": image(s)})
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn compose_fake(ps: &str) -> FakeRunner {
+    let fake = FakeRunner::new();
+    fake.ok(&["ps", "--all", "--format", "json"], ps);
+    fake
+}
+
+/// `resource -> status` of a DriftReport (or `name -> ok` of a VerifyReport's checks).
+fn results(doc: &Value) -> BTreeMap<String, String> {
+    let of = |list: &str, name: &str, value: &str| {
+        doc[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                let v = &i[value];
+                (
+                    format!(
+                        "{} {}",
+                        i["target"].as_str().unwrap(),
+                        i[name].as_str().unwrap()
+                    ),
+                    v.as_str().map_or_else(|| v.to_string(), str::to_string),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    if doc["kind"] == "DriftReport" {
+        of("items", "resource", "status")
+    } else {
+        of("checks", "name", "ok")
+    }
+}
+
+const FOUNDRY_ON: &str = "      enabled: true           # static auth";
+const FOUNDRY_OFF: &str = "      enabled: false          # static auth";
+
+/// `verify` and `drift` check what the last successful run deployed: a service removed from the
+/// stack, and not from the deployment, stays in both reports, also after a deployment of the
+/// edited stack failed.
+#[test]
+fn verify_and_drift_check_the_deployment_not_the_edited_stack() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    // Nothing deployed yet.
+    for cmd in ["verify", "drift"] {
+        let (code, doc) = f.json(&FakeRunner::new(), &[cmd, "--env", "dev"]);
+        assert_eq!(code, 1, "{doc:#}");
+        assert_eq!(doc["code"], "BST-7002", "{doc:#}");
+    }
+    let (code, doc) = f.json(&compose_fake(COMPOSE_PS), &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let run = doc["runId"].clone();
+    let healthy = deployed_compose_ps(&f, &["edge", "postgres", "foundry"]);
+    let stopped = deployed_compose_ps(&f, &["edge", "postgres"]);
+
+    let check = |pending: &Value| {
+        let target =
+            json!({"name": "local", "inStack": true, "baseline": "available", "runId": run});
+        let fake = compose_fake(&healthy);
+        let (code, doc) = f.json(&fake, &["verify", "--env", "dev"]);
+        assert_eq!(code, 0, "{doc:#}");
+        assert_eq!(results(&doc)["local service foundry"], "true", "{doc:#}");
+        let mut want = target.clone();
+        if pending.is_string() {
+            want["pendingRun"] = pending.clone();
+        }
+        assert_eq!(doc["targets"], json!([want]), "{doc:#}");
+        // Compose reads the deployed project, not the files of a later attempt.
+        let calls = fake.calls();
+        let ps = find(&calls, &["ps", "--all"])[0].argv();
+        assert!(
+            after(&ps, "--project-directory", 1).ends_with("baseline/demo/dev/local"),
+            "{ps:?}"
+        );
+        let (code, doc) = f.json(
+            &compose_fake(&healthy),
+            &["drift", "--env", "dev", "--fail-on-drift"],
+        );
+        assert_eq!(code, 0, "{doc:#}");
+        assert_eq!(results(&doc)["local service foundry"], "in-sync", "{doc:#}");
+        assert_eq!(doc["targets"], json!([want]), "{doc:#}");
+
+        let (code, doc) = f.json(&compose_fake(&stopped), &["verify", "--env", "dev"]);
+        assert_eq!(code, 1, "{doc:#}");
+        assert_eq!(results(&doc)["local service foundry"], "false", "{doc:#}");
+        let (code, doc) = f.json(
+            &compose_fake(&stopped),
+            &["drift", "--env", "dev", "--fail-on-drift"],
+        );
+        assert_eq!(code, 1, "{doc:#}");
+        assert_eq!(results(&doc)["local service foundry"], "drifted", "{doc:#}");
+    };
+    check(&Value::Null);
+
+    // Edited, not deployed (no lock either).
+    edit_stack(&f, FOUNDRY_ON, FOUNDRY_OFF);
+    check(&Value::Null);
+
+    // The deployment of the edited stack fails: the earlier one is still what is checked.
+    f.lock();
+    let fake = compose_fake(&healthy);
+    fake.fail(&["docker", "up"], 1, "boom");
+    let (code, failed) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{failed:#}");
+    check(&failed["runId"]);
+    let (_, out, _) = f.run(&compose_fake(&healthy), &["drift", "--env", "dev"]);
+    assert!(
+        out.contains(&format!(
+            "note: local is checked against run {}; the later run {} has not succeeded",
+            run.as_str().unwrap(),
+            failed["runId"].as_str().unwrap()
+        )),
+        "{out}"
+    );
+
+    // Once it succeeds, Foundry is no longer part of the deployment.
+    let (code, doc) = f.json(&compose_fake(&stopped), &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(
+        &compose_fake(&stopped),
+        &["drift", "--env", "dev", "--fail-on-drift"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        !results(&doc).contains_key("local service foundry"),
+        "{doc:#}"
+    );
+    let (code, doc) = f.json(&compose_fake(&stopped), &["verify", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        !results(&doc).contains_key("local service foundry"),
+        "{doc:#}"
+    );
+}
+
+/// A first deployment that failed is no deployment to check: reported as such, never in sync.
+#[test]
+fn verify_and_drift_after_a_failed_first_deployment() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let fake = compose_fake(COMPOSE_PS);
+    fake.fail(&["docker", "up"], 1, "boom");
+    let (code, failed) = f.json(&fake, &["deploy", "--env", "dev"]);
+    assert_ne!(code, 0, "{failed:#}");
+    let fake = compose_fake(COMPOSE_PS);
+    let (code, doc) = f.json(&fake, &["drift", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["targets"][0]["baseline"], "not-deployed", "{doc:#}");
+    assert_eq!(doc["targets"][0]["pendingRun"], failed["runId"], "{doc:#}");
+    assert_eq!(doc["notChecked"], 1, "{doc:#}");
+    assert_eq!(results(&doc)["local deployment"], "not-checked", "{doc:#}");
+    let (code, doc) = f.json(&fake, &["drift", "--env", "dev", "--fail-on-drift"]);
+    assert_eq!(code, 1, "{doc:#}");
+    let (code, doc) = f.json(&fake, &["verify", "--env", "dev"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(doc["status"], "failed", "{doc:#}");
+    assert_eq!(results(&doc)["local deployed"], "false", "{doc:#}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.lines());
+}
+
+/// A target or environment that leaves the stack does not leave the reports: the target is
+/// checked as it was deployed, the environment is an error that names what is recorded.
+#[test]
+fn verify_and_drift_keep_a_target_the_stack_no_longer_has() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let (code, doc) = f.json(&compose_fake(COMPOSE_PS), &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let healthy = deployed_compose_ps(&f, &["edge", "postgres", "foundry"]);
+    let stopped = deployed_compose_ps(&f, &["edge", "postgres"]);
+    edit_stack(&f, "        - name: local\n", "        - name: other\n");
+
+    let (code, doc) = f.json(&compose_fake(&stopped), &["drift", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["drifted"], true, "{doc:#}");
+    let items = results(&doc);
+    assert_eq!(items["local service foundry"], "drifted", "{doc:#}");
+    assert_eq!(items["other deployment"], "not-checked", "{doc:#}");
+    assert_eq!(doc["targets"][0]["name"], "other", "{doc:#}");
+    assert_eq!(doc["targets"][0]["baseline"], "not-deployed", "{doc:#}");
+    assert_eq!(doc["targets"][1]["name"], "local", "{doc:#}");
+    assert_eq!(doc["targets"][1]["inStack"], false, "{doc:#}");
+    let (code, doc) = f.json(&compose_fake(&healthy), &["verify", "--env", "dev"]);
+    assert_eq!(code, 1, "{doc:#}");
+    let checks = results(&doc);
+    assert_eq!(checks["local service foundry"], "true", "{doc:#}");
+    assert_eq!(checks["other deployed"], "false", "{doc:#}");
+    let (_, out, _) = f.run(&compose_fake(&healthy), &["verify", "--env", "dev"]);
+    assert!(
+        out.contains("note: local is no longer in the stack"),
+        "{out}"
+    );
+
+    // Only the selected target with --target; the removed one cannot be selected.
+    let (_, doc) = f.json(
+        &compose_fake(&healthy),
+        &["drift", "--env", "dev", "--target", "other"],
+    );
+    assert_eq!(doc["targets"].as_array().unwrap().len(), 1, "{doc:#}");
+    for cmd in ["verify", "drift"] {
+        let (code, doc) = f.json(
+            &compose_fake(&healthy),
+            &[cmd, "--env", "dev", "--target", "local"],
+        );
+        assert_eq!(code, 2, "{doc:#}");
+        assert_eq!(doc["code"], "BST-1021", "{doc:#}");
+        assert!(
+            doc["hint"].as_str().unwrap().contains("without --target"),
+            "{doc:#}"
+        );
+    }
+
+    edit_stack(&f, "    - name: dev\n", "    - name: qa\n");
+    for cmd in ["verify", "drift"] {
+        let (code, doc) = f.json(&compose_fake(&healthy), &[cmd, "--env", "dev"]);
+        assert_eq!(code, 2, "{doc:#}");
+        assert_eq!(doc["code"], "BST-1010", "{doc:#}");
+        assert!(
+            doc["hint"].as_str().unwrap().contains("(targets local)"),
+            "{doc:#}"
+        );
+    }
+
+    // Destroyed with the stack as it was deployed: what is left is a record of kept data.
+    edit_stack(&f, "    - name: qa\n", "    - name: dev\n");
+    edit_stack(&f, "        - name: other\n", "        - name: local\n");
+    let (code, doc) = f.json(
+        &compose_fake(&healthy),
+        &["destroy", "--env", "dev", "--confirm", "dev"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(&compose_fake(&healthy), &["drift", "--env", "dev"]);
+    assert_eq!((code, &doc["code"]), (1, &json!("BST-7002")), "{doc:#}");
+}
+
+/// A baseline that is missing, unreadable, changed or written by another version establishes
+/// nothing: said in both reports, never in sync, and repaired by a deployment.
+#[test]
+fn verify_and_drift_without_a_usable_baseline_check_nothing() {
+    let f = Fixture::new("local-compose");
+    f.lock();
+    let deploy = || {
+        let (code, doc) = f.json(&compose_fake(COMPOSE_PS), &["deploy", "--env", "dev"]);
+        assert_eq!(code, 0, "{doc:#}");
+    };
+    deploy();
+    let healthy = deployed_compose_ps(&f, &["edge", "postgres", "foundry"]);
+    let dir = f.state().join("baseline/demo/dev/local");
+    let spec = dir.join("bastion.deployed.json");
+    assert_eq!(mode(&spec), 0o600);
+    let edit_spec = |change: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&spec).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(&spec, v.to_string()).unwrap();
+    };
+    let record = f.state().join("deployments/demo/dev/local.json");
+    type Break<'a> = Box<dyn Fn() + 'a>;
+    let cases: Vec<(&str, Break)> = vec![
+        (
+            "is missing",
+            Box::new(|| std::fs::remove_dir_all(&dir).unwrap()),
+        ),
+        (
+            "nothing records a successful deployment",
+            Box::new(|| {
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::fs::remove_file(&record).unwrap();
+            }),
+        ),
+        (
+            "bastion.deployed.json",
+            Box::new(|| std::fs::remove_file(&spec).unwrap()),
+        ),
+        (
+            "bastion.deployed.json",
+            Box::new(|| std::fs::write(&spec, "{\"apiVersion\":").unwrap()),
+        ),
+        (
+            "does not read",
+            Box::new(|| {
+                edit_spec(&|v| v["apiVersion"] = json!("bastion.ferrumedge.com/v2"));
+            }),
+        ),
+        (
+            "cannot be read by this version",
+            Box::new(|| {
+                edit_spec(&|v| v["application"]["spec"]["products"]["future"] = json!({}));
+            }),
+        ),
+        (
+            "describes run run-other",
+            Box::new(|| edit_spec(&|v| v["runId"] = json!("run-other"))),
+        ),
+        (
+            "describes other/dev/local",
+            Box::new(|| edit_spec(&|v| v["stack"] = json!("other"))),
+        ),
+        (
+            "does not describe the application",
+            Box::new(|| {
+                edit_spec(&|v| {
+                    v.as_object_mut().unwrap().remove("application");
+                });
+            }),
+        ),
+        (
+            "is not the file that was deployed",
+            Box::new(|| std::fs::write(dir.join("bastion.env"), "").unwrap()),
+        ),
+        // Another version derives other services from the same stack.
+        (
+            "was deployed with [edge, foundry, nexus, postgres]",
+            Box::new(|| {
+                let env = dir.join("bastion.env");
+                let text = std::fs::read_to_string(&env).unwrap().replace(
+                    "COMPOSE_PROFILES=edge,postgres,foundry",
+                    "COMPOSE_PROFILES=edge,postgres,foundry,nexus",
+                );
+                std::fs::write(&env, &text).unwrap();
+                let file = dir.join("bastion.render.json");
+                let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                v["files"]["bastion.env"] = json!(format!(
+                    "sha256:{}",
+                    ferrum_bastion::util::sha256_hex(text.as_bytes())
+                ));
+                std::fs::write(&file, v.to_string()).unwrap();
+            }),
+        ),
+        (
+            "local.json",
+            Box::new(|| std::fs::write(&record, "{").unwrap()),
+        ),
+    ];
+    for (why, damage) in &cases {
+        damage();
+        let fake = compose_fake(&healthy);
+        let (code, doc) = f.json(&fake, &["drift", "--env", "dev"]);
+        assert_eq!(code, 0, "{why}: {doc:#}");
+        assert_eq!(
+            results(&doc),
+            BTreeMap::from([("local baseline".to_string(), "not-checked".to_string())]),
+            "{why}: {doc:#}"
+        );
+        assert_eq!(doc["notChecked"], 1, "{why}: {doc:#}");
+        let target = &doc["targets"][0];
+        assert_eq!(target["baseline"], "unavailable", "{why}: {doc:#}");
+        assert!(
+            target["reason"].as_str().unwrap().contains(why),
+            "{why}: {doc:#}"
+        );
+        let (code, out, _) = f.run(&fake, &["drift", "--env", "dev", "--fail-on-drift"]);
+        assert_eq!(code, 1, "{why}: {out}");
+        assert!(out.contains("not-checked") && out.contains(why), "{out}");
+        assert!(!out.contains("in-sync"), "{out}");
+
+        let (code, doc) = f.json(&fake, &["verify", "--env", "dev"]);
+        assert_eq!(code, 4, "{why}: {doc:#}");
+        assert_eq!(doc["ok"], false, "{why}: {doc:#}");
+        assert_eq!(doc["status"], "skipped", "{why}: {doc:#}");
+        assert_eq!(doc["checks"][0]["name"], "baseline", "{why}: {doc:#}");
+        assert_eq!(doc["checks"][0]["skipped"], true, "{why}: {doc:#}");
+        assert_eq!(doc["unverified"][0]["target"], "local", "{why}: {doc:#}");
+        assert_eq!(doc["targets"][0], *target, "{why}: {doc:#}");
+        assert!(fake.calls().is_empty(), "{why}: {:?}", fake.lines());
+
+        if *why == "local.json" {
+            std::fs::remove_file(&record).unwrap();
+        }
+        deploy();
+        let (code, doc) = f.json(&compose_fake(&healthy), &["verify", "--env", "dev"]);
+        assert_eq!(code, 0, "{why}: {doc:#}");
+    }
+
+    // A state directory that cannot be read is an error, not "nothing has been deployed".
+    let chmod = |m| {
+        std::fs::set_permissions(f.state(), std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    chmod(0o000);
+    let readable = std::fs::read_dir(f.state()).is_ok();
+    let results: Vec<(u8, Value)> = ["verify", "drift"]
+        .iter()
+        .map(|cmd| f.json(&compose_fake(&healthy), &[cmd, "--env", "dev"]))
+        .collect();
+    chmod(0o700);
+    if !readable {
+        for (code, doc) in results {
+            assert_eq!(code, 1, "{doc:#}");
+            assert_eq!(doc["code"], "BST-9001", "{doc:#}");
+        }
+    }
+}
+
+/// Kubernetes: the releases, and the cluster they are looked for in, are those of the deployment.
+#[test]
+fn kubernetes_verify_and_drift_check_the_deployed_releases() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    edit_stack(&f, "    foundry:\n", "    foundry:\n      enabled: false\n");
+    edit_stack(&f, "context: staging-eu-west", "context: staging-next");
+
+    let fake = k8s_fake_on(&cluster);
+    fake.fail(
+        &["helm", "get", "values", "ferrum-foundry"],
+        1,
+        "Error: release: not found\n",
+    );
+    let (code, doc) = f.json(&fake, &["drift", "--env", "staging", "--fail-on-drift"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(
+        results(&doc)["eu-west release ferrum-foundry"],
+        "drifted",
+        "{doc:#}"
+    );
+    let fake2 = k8s_fake_on(&cluster);
+    fake2.fail(
+        &["kubectl", "exec", "deploy/ferrum-foundry"],
+        1,
+        "deployments.apps \"ferrum-foundry\" not found",
+    );
+    let (code, doc) = f.json(&fake2, &["verify", "--env", "staging"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(
+        results(&doc)["eu-west ferrum-foundry /api/health/ready"],
+        "false",
+        "{doc:#}"
+    );
+    for c in fake.calls().iter().chain(&fake2.calls()) {
+        let argv = c.argv();
+        assert!(argv.iter().any(|a| a == "staging-eu-west"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "staging-next"), "{argv:?}");
+    }
+}
+
+/// Only Helm's own "release: not found" says that a release is gone. Every other failure, and
+/// values that are none, leave it unknown: `not-checked` with the reason, which
+/// `--fail-on-drift` still fails on.
+#[test]
+fn kubernetes_drift_tells_a_failed_inspection_from_a_missing_release() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let values = |release: &str| -> Value {
+        let file = format!("baseline/shop/staging/eu-west/values/{release}.yaml");
+        let text = std::fs::read_to_string(f.state().join(file)).unwrap();
+        ferrum_bastion::util::parse_yaml(&text, release).unwrap()
+    };
+    let releases = [
+        "ferrum-postgres",
+        "ferrum-edge",
+        "ferrum-foundry",
+        "ferrum-nexus",
+    ];
+    let fake = |resp: FakeResponse| {
+        let fake = k8s_fake_on(&cluster);
+        for r in releases {
+            fake.ok(&["helm", "get", "values", r], &values(r).to_string());
+        }
+        fake.ok(
+            &["kubectl", "get", "deployments,statefulsets"],
+            r#"{"items": []}"#,
+        );
+        fake.on(&["helm", "get", "values", "ferrum-foundry"], resp);
+        fake
+    };
+    let failed = |stderr: &str| FakeResponse::Output(CommandOutput::failed(1, stderr));
+    let printed = |stdout: &str| FakeResponse::Output(CommandOutput::ok(stdout));
+    let mut late = CommandOutput::failed(1, "");
+    late.timed_out = true;
+    for (resp, status, detail) in [
+        (
+            printed(&values("ferrum-foundry").to_string()),
+            "in-sync",
+            "values match",
+        ),
+        (
+            failed("Error: release: not found\n"),
+            "drifted",
+            "release not found",
+        ),
+        (
+            failed(
+                "Error: kubernetes cluster unreachable: context \"staging-eu-west\" not found\n",
+            ),
+            "not-checked",
+            "cluster unreachable",
+        ),
+        (
+            failed("Error: query: failed to query with labels: secrets is forbidden\n"),
+            "not-checked",
+            "secrets is forbidden",
+        ),
+        (FakeResponse::Output(late), "not-checked", "timed out"),
+        (printed("not json"), "not-checked", "printed no JSON"),
+        (printed(""), "not-checked", "printed no JSON"),
+        (printed("[1]"), "not-checked", "printed no JSON object"),
+        // A release without values is readable, and differs from the one deployed.
+        (printed("null\n"), "drifted", "live Helm values differ"),
+    ] {
+        let fake = fake(resp);
+        let (code, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+        assert_eq!(code, 0, "{doc:#}");
+        for r in releases {
+            let item = doc["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["resource"] == format!("release {r}"))
+                .unwrap_or_else(|| panic!("{r}: {doc:#}"));
+            if r == "ferrum-foundry" {
+                assert_eq!(item["status"], status, "{item:#}");
+                assert!(
+                    item["detail"].as_str().unwrap().contains(detail),
+                    "{item:#}"
+                );
+            } else {
+                assert_eq!(item["status"], "in-sync", "{item:#}");
+            }
+        }
+        assert_eq!(doc["drifted"], status == "drifted", "{doc:#}");
+        let (code, doc) = f.json(&fake, &["drift", "--env", "staging", "--fail-on-drift"]);
+        assert_eq!(code, u8::from(status != "in-sync"), "{doc:#}");
+    }
+    // An interrupt ends the command, it is no finding.
+    let (code, doc) = f.json(
+        &fake(FakeResponse::Interrupted),
+        &["drift", "--env", "staging"],
+    );
+    assert_eq!((code, &doc["code"]), (1, &json!("BST-6005")), "{doc:#}");
+}
+
+/// VM: `verify` runs the deployed playbooks against the deployed inventory.
+#[test]
+fn vm_verify_covers_the_deployed_hosts() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let (code, doc) = f.json(&vm_fake(), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    edit_stack(
+        &f,
+        "              - {name: gw-2, address: 10.20.0.12, user: ubuntu}\n",
+        "",
+    );
+    let fake = vm_fake();
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let calls = fake.calls();
+    let playbooks = find(&calls, &["ansible-playbook", "playbooks/verify.yml"]);
+    assert_eq!(playbooks.len(), 2, "{:?}", fake.lines());
+    let inventory = after(&playbooks[0].argv(), "-i", 1).to_string();
+    assert!(
+        inventory.ends_with("baseline/edge-gw/staging/dc1/inventory.yml"),
+        "{inventory}"
+    );
+    assert!(inventory_hosts(&inventory).contains(&"gw-2".to_string()));
+}
+
+/// Managed infrastructure is planned where it was applied, from the files that were applied: a
+/// later provision that did not get that far leaves nothing to compare with.
+#[test]
+fn drift_of_infrastructure_compares_what_was_provisioned() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let plan = "Plan: 1 to add, 0 to change, 0 to destroy.\n";
+    let (code, doc) = f.json(
+        &fleet_fake(plan),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let run = doc["runId"].clone();
+    // An edit that is not provisioned changes nothing, removing the infrastructure included.
+    edit_stack(&f, "min_size: 2", "min_size: 3");
+    let fake = fleet_fake(plan);
+    let (code, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        results(&doc)["eu-west-1 infrastructure"],
+        "in-sync",
+        "{doc:#}"
+    );
+    assert_eq!(doc["targets"][0]["runId"], run, "{doc:#}");
+    let calls = fake.calls();
+    let chdir = find(&calls, &["tofu", "plan"])[0].argv()[1].clone();
+    assert!(
+        chdir.ends_with("deployed/shop/staging/eu-west-1/infrastructure/blueprints/aws-vm-fleet"),
+        "{chdir}"
+    );
+
+    // Refused before apply (no --yes): the rendered files are no longer the applied ones.
+    f.lock();
+    let (code, doc) = f.json(&fleet_fake(plan), &["provision", "--env", "staging"]);
+    assert_eq!(code, 5, "{doc:#}");
+    let fake = fleet_fake(plan);
+    let (_, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+    assert_eq!(
+        results(&doc)["eu-west-1 infrastructure"],
+        "not-checked",
+        "{doc:#}"
+    );
+    assert!(doc["targets"][0]["pendingRun"].is_string(), "{doc:#}");
+    assert!(
+        find(&fake.calls(), &["tofu"]).is_empty(),
+        "{:?}",
+        fake.lines()
+    );
+
+    // Provisioned again: in sync again.
+    let (code, doc) = f.json(
+        &fleet_fake(plan),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let (_, doc) = f.json(&fleet_fake(plan), &["drift", "--env", "staging"]);
+    assert_eq!(
+        results(&doc)["eu-west-1 infrastructure"],
+        "in-sync",
+        "{doc:#}"
+    );
+}
+
+/// `provision` and `deploy` each replace their own part of the baseline.
+#[test]
+fn drift_knows_which_part_of_a_target_was_deployed() {
+    let f = k8s_fixture();
+    let infra = "          region: eu-west-1\n          infrastructure:\n            provider: aws\n            ownership: managed\n            blueprint: aws-rds-postgres\n";
+    edit_stack(
+        &f,
+        "          kubernetes:\n",
+        &format!("{infra}          kubernetes:\n"),
+    );
+    f.lock();
+    let tofu = |fake: FakeRunner| {
+        fake.ok(
+            &["tofu", "plan"],
+            "Plan: 1 to add, 0 to change, 0 to destroy.\n",
+        );
+        show_apply_plan(&fake, FRESH_APPLY_PLAN);
+        fake.ok(&["tofu", "output", "-json"], "{}");
+        fake
+    };
+    let cluster = Shared::default();
+    let (code, doc) = f.json(
+        &tofu(FakeRunner::new()),
+        &["provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let fake = tofu(k8s_fake_on(&cluster));
+    let (_, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+    assert_eq!(
+        results(&doc),
+        BTreeMap::from([
+            ("eu-west deployment".to_string(), "not-checked".to_string()),
+            ("eu-west infrastructure".to_string(), "in-sync".to_string()),
+        ]),
+        "{doc:#}"
+    );
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging"]);
+    assert_eq!(code, 1, "{doc:#}");
+    assert_eq!(results(&doc)["eu-west deployed"], "false", "{doc:#}");
+
+    // The application, then the infrastructure block leaves the stack: both parts stay checked.
+    let (code, doc) = f.json(
+        &tofu(k8s_fake_on(&cluster)),
+        &["deploy", "--env", "staging"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    edit_stack(&f, infra, "");
+    let (_, doc) = f.json(&tofu(k8s_fake_on(&cluster)), &["drift", "--env", "staging"]);
+    let items = results(&doc);
+    assert_eq!(items["eu-west infrastructure"], "in-sync", "{doc:#}");
+    assert!(
+        items.contains_key("eu-west release ferrum-foundry"),
+        "{doc:#}"
+    );
+}
+
 #[test]
 fn secret_values_never_reach_output_untrimmed_or_encoded() {
     use base64::Engine as _;
@@ -6121,6 +6823,11 @@ fn blueprint_verify_probes_each_gateway_endpoint() {
 
     // Behind an internal load balancer an unreachable endpoint is skipped with the reason.
     edit_stack(&f, "lb_internal: false", "lb_internal: true");
+    // Not before it is provisioned: what is verified is what was deployed.
+    assert_eq!(verify(&f).0, 1);
+    f.lock();
+    let (code, doc) = f.json(&fake, &["provision", "--env", "staging", "--yes"]);
+    assert_eq!(code, 0, "{doc:#}");
     let (code, doc) = verify(&f);
     let https = doc["checks"]
         .as_array()
@@ -6335,6 +7042,34 @@ fn build_nexus_honours_an_explicit_timeout() {
         assert_eq!(bash.len(), 1, "{args:?}");
         assert_eq!(bash[0].timeout.as_secs(), want, "{args:?}");
     }
+}
+
+/// `build nexus` builds (and pushes) the commit of the stack's suite. Only without a stack does it
+/// take the current suite: a stack that is named, unreadable or invalid is never passed over.
+#[test]
+fn build_nexus_never_replaces_a_stack_it_cannot_use() {
+    let refused = |f: &Fixture, args: &[&str], code: &str| {
+        let fake = FakeRunner::new();
+        let (exit, doc) = f.json(&fake, args);
+        assert_ne!(exit, 0, "{args:?}: {doc:#}");
+        assert_eq!(doc["kind"], "Error", "{args:?}: {doc:#}");
+        assert_eq!(doc["code"], code, "{args:?}: {doc:#}");
+        assert!(fake.calls().is_empty(), "{args:?}: {:?}", fake.lines());
+    };
+    let build = &["build", "nexus", "--push", "registry.example.com/nexus"][..];
+    let f = Fixture::new("local-compose");
+    refused(&f, &["build", "nexus", "--env", "nope"], "BST-1010");
+    std::fs::write(f.stack(), "not: [yaml\n").unwrap();
+    refused(&f, build, "BST-1003");
+    std::fs::write(f.stack(), "kind: FerrumStack\n").unwrap();
+    refused(&f, build, "BST-1001");
+    std::fs::remove_file(f.stack()).unwrap();
+    refused(&f, build, "BST-1004");
+    let f = Fixture::new("semantic-error");
+    let (_, report) = f.json(&FakeRunner::new(), &["validate"]);
+    let (_, doc) = f.json(&FakeRunner::new(), build);
+    assert_eq!(doc["kind"], "Error", "{doc:#}");
+    assert_eq!(doc["diagnostics"], report["diagnostics"], "{doc:#}");
 }
 
 #[test]
