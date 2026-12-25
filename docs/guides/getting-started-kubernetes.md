@@ -1,10 +1,12 @@
 # Getting started: Kubernetes (an existing cluster)
 
-This guide deploys Ferrum Edge, Foundry and Nexus into a Kubernetes cluster you already run, using
-[`examples/kubernetes-api-management`](../../examples/kubernetes-api-management/ferrum-stack.yaml)
-as the starting point. Bastion does not create clusters. It installs Helm releases (the vendored
-upstream `ferrum-gateway` chart and Bastion's bridge charts for Foundry, Nexus and an evaluation
-PostgreSQL) and the Secrets they read.
+This guide deploys Ferrum Edge and Foundry into a Kubernetes cluster you already run, with nothing to
+install in the cluster first ([quick start](#1-quick-start-a-basic-cluster)). It then builds the
+environments others would use, with Nexus, from
+[`examples/kubernetes-api-management`](../../examples/kubernetes-api-management/ferrum-stack.yaml).
+Bastion does not create clusters. It installs Helm releases (the vendored upstream `ferrum-gateway`
+chart and Bastion's bridge charts for Foundry, Nexus and an evaluation PostgreSQL) and the Secrets they
+read.
 
 What has been exercised: the Kubernetes bundle on a throwaway kind cluster
 ([`tests/e2e/kubernetes/RESULTS.md`](../../tests/e2e/kubernetes/RESULTS.md)) and the CLI against a
@@ -23,13 +25,69 @@ CD/Flux syncs have not been exercised. The target's status is in
 | Kubernetes 1.29 or later (the gateway chart's preStop hook uses the `sleep` action) | `catalog/providers.yaml` (`minimumKubernetes`), `kubernetes/README.md` |
 | `kubectl` 1.29+ and `helm` 3.14+ on the machine running the CLI | `catalog/dependencies.yaml`; check with `ferrum-bastion doctor` |
 | A kubeconfig context name for every target | the stack names it; Bastion never uses the current context |
-| A container registry you can push to, and Docker with buildx | Nexus publishes no image |
-| For the example as written: an OIDC provider for Foundry (oauth2-proxy) and, for `production`, External Secrets Operator with a `ClusterSecretStore` named `aws-secrets` | the example's `foundry.oidc` and `externalSecret` references |
+| A default StorageClass, and nodes that can pull from Docker Hub | the evaluation PostgreSQL claims a volume; images are pinned by digest |
 
-Build the CLI from source first (`cargo build --release --locked`, see the
-[README](../../README.md#installation)).
+The quick start needs nothing else. `examples/kubernetes-api-management` also needs, in the cluster:
 
-## 1. Start from the example
+| Requirement | Why |
+|---|---|
+| A load-balancer implementation (a managed cluster's own, or one such as MetalLB) | `serviceType: LoadBalancer`. Without one the gateway's Service never gets an address, and the Helm release fails when its `--wait` times out |
+| The Prometheus Operator's `ServiceMonitor` CRD (`monitoring.coreos.com/v1`) | `observability.prometheus.serviceMonitor: true`. Without the CRD Helm refuses the Edge release |
+| An OIDC provider with a registered client | `foundry.oidc`: oauth2-proxy contacts the issuer when it starts |
+| A container registry you can push to, and Docker with buildx on your machine | Nexus publishes no image |
+| For `production`: External Secrets Operator with a `ClusterSecretStore` named `aws-secrets`, and an existing namespace `ferrum` | its `externalSecret` references and `createNamespace: false` |
+
+To do without the first two, set `serviceType: ClusterIP` and remove the `observability` block.
+
+Install the CLI first: [installation guide](installation.md). It leaves you in the extracted bundles
+directory, where the commands below start.
+
+## 1. Quick start: a basic cluster
+
+```bash
+cp -R examples/kubernetes-evaluation ~/ferrum-k8s-eval
+cd ~/ferrum-k8s-eval
+kubectl config get-contexts -o name       # choose the cluster
+```
+
+[`examples/kubernetes-evaluation`](../../examples/kubernetes-evaluation/ferrum-stack.yaml) runs Edge
+(database mode, 2 replicas, admin API over TLS), Foundry and the evaluation PostgreSQL. Every Service
+is `ClusterIP`. In `ferrum-stack.yaml`, replace `my-cluster` with your context, then:
+
+```bash
+ferrum-bastion validate
+ferrum-bastion lock
+ferrum-bastion plan --env evaluation      # reads no cluster; shows every step
+ferrum-bastion deploy --env evaluation
+ferrum-bastion verify --env evaluation
+ferrum-bastion status --env evaluation
+```
+
+`deploy` creates the namespace `ferrum-eval`. To reach the services from your machine, forward their
+ports, with the same context name:
+
+```bash
+kubectl --context my-cluster -n ferrum-eval port-forward svc/ferrum-foundry 3000:80
+kubectl --context my-cluster -n ferrum-eval port-forward svc/ferrum-edge-ferrum-gateway 8000:80
+```
+
+Foundry asks for a token: the value of `bff-auth-token` in the Secret `ferrum-foundry-credentials`. The
+gateway has no routes yet. Bastion never writes gateway resources (ADR-0005); create them through
+Foundry.
+
+Remove everything, the database included:
+
+```bash
+ferrum-bastion destroy --env evaluation --confirm evaluation --delete-data
+```
+
+This is not a production setup: Foundry uses static token authentication, which protected environments
+refuse (BST-3011), and the database is a single pod. What is tested: the render and plan of this exact
+example (`cli/tests/kubernetes_evaluation.rs`) and that its charts use only built-in Kubernetes APIs
+(`tests/release/test_kubernetes_docs.py`). The CLI kind test deploys the same settings plus HTTP/3 and
+Nexus, from its own stack file; this example and the port-forward commands have no recorded run.
+
+## 2. Start from the API management example
 
 ```bash
 cp -R examples/kubernetes-api-management ~/ferrum-k8s
@@ -41,7 +99,7 @@ The example (`profile: api-management`) declares:
 - Edge in database mode, 2 replicas, admin API over TLS with a generated private CA
   (`products.edge.admin.tls.mode: generated`);
 - Foundry with trusted-proxy authentication behind oauth2-proxy (`foundry.oidc`), 2 replicas;
-- Nexus, one replica, from an image you build (section 3);
+- Nexus, one replica, from an image you build (section 4);
 - `staging`: the evaluation PostgreSQL inside the namespace (profile default `ownership: managed`);
 - `production`: `protected: true`, `promotesFrom: staging`, a maintenance window, `createNamespace:
   false`, and both databases `ownership: referenced` with URLs synced by External Secrets.
@@ -49,7 +107,7 @@ The example (`profile: api-management`) declares:
 Edit the context names (`staging-eu-west`, `prod-eu-west`), namespaces, URLs, OIDC settings and
 external secret keys to match your environment. Every value in the example is a placeholder.
 
-## 2. Kube contexts are always explicit
+## 3. Kube contexts are always explicit
 
 `kubernetes.context` and `kubernetes.namespace` are required by the schema; a target without a
 context fails validation (BST-1001, `"context" is a required property`). Every `kubectl` call gets
@@ -60,7 +118,7 @@ collide).
 
 The `deploy.sh` that `render` writes also pins the context (`KUBE_CONTEXT` overrides it).
 
-## 3. Build and reference the Nexus image
+## 4. Build and reference the Nexus image
 
 Nexus publishes no container image (`catalog/products/nexus.yaml`). Build it from the commit the
 catalog pins and push it to your registry:
@@ -84,7 +142,7 @@ environment's `overrides` may not set `products.nexus.image` (BST-3026). A stack
 image gets warning BST-3091 from `validate`, and render stops with BST-4011 (exit 6). Kubernetes
 targets need a digest-pinned registry image; a local build is not enough.
 
-## 4. Secrets on Kubernetes
+## 5. Secrets on Kubernetes
 
 The stack only holds references (ADR-0006). At deploy time the CLI resolves them and creates these
 Secrets in the target namespace (names are fixed by the render contract, section 3.4):
@@ -151,7 +209,7 @@ The example reads the OIDC client secret from the environment of the deploying p
 export FOUNDRY_OIDC_CLIENT_SECRET=...     # foundryOidcClientSecret: {env: FOUNDRY_OIDC_CLIENT_SECRET}
 ```
 
-## 5. Validate, plan and deploy `staging`
+## 6. Validate, plan and deploy `staging`
 
 ```bash
 ferrum-bastion validate
@@ -216,7 +274,7 @@ BST-3040. Remove the `foundry.oidc` block as well: OIDC settings require
 environments (for example, drop `production` from your copy): `validate` checks every
 environment, and a protected one refuses static auth (BST-3011, exit 5).
 
-## 6. Reaching the services
+## 7. Reaching the services
 
 | Service | Address | Notes |
 |---|---|---|
@@ -236,7 +294,7 @@ A manual health check inside an Edge pod needs
 against public roots and has no CA option, so a plain `ferrum-edge health` fails with a private-CA
 admin certificate (`kubernetes/README.md`, findings 1 and 2).
 
-## 7. HTTP/3 on port 443
+## 8. HTTP/3 on port 443
 
 Set both in the stack:
 
@@ -273,7 +331,7 @@ Outside kind:
 - Provider notes: [AWS](../providers/aws.md), [Azure](../providers/azure.md),
   [GCP](../providers/gcp.md).
 
-## 8. Protected environments
+## 9. Protected environments
 
 The example's `production` environment:
 
@@ -308,7 +366,7 @@ from the same state directory (`.bastion/` next to the stack file, or `--state-d
 it between CI jobs. The CI templates and the approved-plan comparison are described in
 [`pipelines/README.md`](../../pipelines/README.md).
 
-## 9. Drift, diff and redeploys
+## 10. Drift, diff and redeploys
 
 - `ferrum-bastion drift --env staging` compares live Helm values with the last deployment;
   `--fail-on-drift` exits 1 when something drifted. A redeploy repairs drift.
@@ -326,7 +384,7 @@ it between CI jobs. The CI templates and the approved-plan comparison are descri
 - A second `deploy` with no change restarts no pod. Helm still records a new revision for each
   release.
 
-## 10. Hand-off to GitOps (Argo CD, Flux)
+## 11. Hand-off to GitOps (Argo CD, Flux)
 
 If you want Argo CD or Flux to own the application releases, render the environment into your
 deployment repository and commit the output:
@@ -417,7 +475,7 @@ Before you use them:
   you, never to Argo CD, Flux or Bastion (ADR-0005).
 - No Argo CD or Flux sync has been exercised by a test in this repository.
 
-## 11. Tear down
+## 12. Tear down
 
 ```bash
 ferrum-bastion destroy --env staging --confirm staging
