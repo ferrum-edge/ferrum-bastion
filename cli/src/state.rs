@@ -599,6 +599,11 @@ pub struct DeploymentRecord {
     /// created. Cleared when a run's steps of the target all succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_run: Option<String>,
+    /// SHA-256 of the `bastion.deployed.json` of the run named by `runId` ([`crate::baseline`]):
+    /// `verify` and `drift` accept no other baseline. Absent for a target no run deployed yet, and
+    /// after a destroy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_digest: Option<String>,
     /// True when only `provision` has ever acted on this target (no `deploy` or `apply` and no
     /// kept application data): `destroy` skips application teardown and destroys only the
     /// managed infrastructure.
@@ -929,6 +934,7 @@ impl DeploymentRecord {
             vm_hosts_retired: false,
             data_kept_by: None,
             pending_run: None,
+            baseline_digest: None,
             infra_only: false,
             app_never_deployed: false,
             compose_daemon_id: None,

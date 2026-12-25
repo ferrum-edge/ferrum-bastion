@@ -50,7 +50,7 @@ are a usage error (exit 2): only the later ones would count.
 | `inventory [--env E] [--target T]` | environments, targets and rollout waves (the order `plan` shows; targets no wave names come last). With `--target`, only those targets and the environments that have them; an unknown environment or target is an error (BST-1010, BST-1021) |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
 | `history [--env E] [--limit N]` | runs (of every environment without `--env`): finished ones, and as `running` those cut off before they recorded their end |
-| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest. The commit is that of the stack's suite. Only when no stack is named (`--stack`, `FERRUM_STACK`) and the directory has no `ferrum-stack.yaml` is it the current suite's; a stack that is missing, unreadable or invalid, or an unknown `--env`, stops the command before anything is built or pushed |
+| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest. The commit is that of the stack's suite. Only without `--stack` and `--env`, in a directory that has no `ferrum-stack.yaml`, is it the current suite's; a stack that is missing (also with `--env` alone), unreadable or invalid, or an unknown `--env`, stops the command before anything is built or pushed |
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,
@@ -183,30 +183,46 @@ network, or resume the run there.
 
 `verify` and `drift` check the last successful deployment of each target: its services, releases,
 hosts, cluster and images. An edit of the stack changes neither until it is deployed (`diff` shows
-it). Every successful `provision`, `deploy` or `apply` of a target replaces this baseline, a failed
-or partial run does not. Only the Anvil acceptance settings come from the stack as it is now: they
-say how to check, not what is deployed. Both reports list the baselines in `targets[]`:
+it). Only the Anvil acceptance settings come from the stack as it is now: they say how to check, not
+what is deployed.
+
+A `provision`, `deploy` or `apply` replaces the baseline of each target whose steps in it all
+succeeded, or were skipped as not verified. That holds per target: a run that is `partial` or
+`failed` because of other targets, or only because this one could not be verified, still advances it;
+a target with a failed or pending step keeps its earlier baseline. `runId` therefore names the last
+run that **deployed** the target, not one that found it healthy. `deploy` replaces the application
+part and `provision` the infrastructure part; the other part stays as it was. The baseline holds the
+files the run used, with the cluster, Docker daemon, hosts and `gateway_endpoints` it deployed to:
+what a later run that failed added or replaced is not expected.
+
+Both commands read the deployment record again after inspecting a target, and discard its results
+when a run started or ended in the meantime.
+
+Both reports list the baselines in `targets[]`:
 
 | Field | Meaning |
 |---|---|
 | `name` | the target |
 | `inStack` | `false`: the stack no longer has the target, but it was not destroyed. It is checked as it was deployed, unless `--target` selects others |
 | `baseline` | `available`, `not-deployed` (no run succeeded yet) or `unavailable` (what was deployed cannot be established) |
-| `runId` | with `available`: the last run that succeeded for the target |
+| `runId` | with `available`: the last run that deployed the target successfully (or only provisioned it); not a statement that it was verified |
 | `reason` | with `not-deployed` and `unavailable`: why |
 | `pendingRun` | a later run that has not succeeded for the target; live state may be partly its work |
 
 | Situation | `verify` | `drift` |
 |---|---|---|
 | `not-deployed`, or only the infrastructure was provisioned | check `deployed` with `ok: false`; `failed`, exit 1 | item `deployment`, `not-checked` |
-| `unavailable`: the baseline or the deployment record is missing, unreadable, changed since, or written by another version | check `baseline` with `skipped: true` and an entry in `unverified[]`; `skipped`, exit 4 (1 when another target failed) | item `baseline`, `not-checked` |
-| A later `provision` that did not succeed replaced the infrastructure files | as deployed | item `infrastructure`, `not-checked` |
+| `unavailable`: the baseline or the deployment record is missing, unreadable, changed since, of another run than the other (restored, or a run was cut off), or written by another version; the kube context or Docker client now selects another cluster or daemon than was deployed to, or one whose identity cannot be read (as in `deploy`, BST-5207; the reason has the recorded one, and nothing is inspected there); or another run changed the deployment during the inspection | check `baseline` with `skipped: true` and an entry in `unverified[]`; `skipped`, exit 4 (1 when another target failed) | item `baseline`, `not-checked` |
+| A later run that did not succeed replaced or changed the infrastructure files | as deployed | item `infrastructure`, `not-checked` |
+| The target may have infrastructure, but what was provisioned is not known (its part of the baseline was lost) | as deployed; a fleet the blueprint installs: check `baseline`, `skipped`, exit 4 | item `infrastructure`, `not-checked` |
 | Nothing was deployed from this state directory | `Error` BST-7002, exit 1 | the same |
 | The state directory cannot be read | `Error` BST-9001, exit 1 | the same |
 | The stack no longer has the environment or the selected target | `Error` BST-1010 or BST-1021, exit 2; the hint names what is still recorded | the same |
 
 A target without a usable baseline is never reported in sync, and `--fail-on-drift` fails on it.
-The next successful `deploy` or `apply` writes a new baseline.
+The next successful `deploy` or `apply` writes a new baseline; for the infrastructure part it takes a
+`provision` or `apply`. A `provision` alone does not bring back an application part that was lost.
+A deployment whose run could not identify its cluster or daemon is checked without that comparison.
 
 ## Exit codes
 
@@ -338,8 +354,10 @@ exit "$code"
   deployed/<stack>/<env>/     the rendered output of the last run, successful or not (status, destroy, the infrastructure plan of drift; provision renders only targets with managed infrastructure)
   baseline/<stack>/<env>/<target>/  the render of the last successful run (diff, verify, drift) and
                               `bastion.deployed.json` (0600), the effective stack it came from
-                              (secret references, no values)
-  deployments/<stack>/<env>/<target>.json  what this stack environment may have running on the target (deploy, destroy)
+                              (secret references, no values), and the SHA-256 of the render's
+                              `bastion.render.json`, which has those of its files
+  deployments/<stack>/<env>/<target>.json  what this stack environment may have running on the target (deploy, destroy);
+                              `baselineDigest`, the SHA-256 of the `bastion.deployed.json` that belongs to it
   outputs/<stack>/<env>/<target>.json   blueprint outputs (`tofu output -json`), no secret values
   reports/<run-id>/<target>/  Anvil acceptance reports
   summaries/<stack>/<env>.md  `status --summary` output
@@ -685,6 +703,7 @@ Rules worth knowing:
 | BST-4104 | frontend TLS cert-manager is not rendered on Kubernetes targets (refused by `validate` and `render`) |
 | BST-4106 | `observability.prometheus.serviceMonitor` is not rendered for a release whose admin API cannot be scraped: the data-plane release (data planes keep the admin API on loopback and hold no admin TLS key), or a release without admin TLS when the chart would need it |
 | BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus pods; data planes reach the control plane on the CP/DP gRPC port (50051) only, through Bastion's `ferrum-cp-grpc-from-dp` NetworkPolicy |
+| BST-4110 | the files of a finished run in `deployed/` are no longer as they were rendered, so they do not become the baseline of `verify`, `drift` and `diff`; the deployment itself is recorded. Deploy again |
 | BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
 | BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
 | BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |

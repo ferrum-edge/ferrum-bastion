@@ -327,7 +327,6 @@ fn build_nexus_takes_the_current_suite_only_without_a_stack() {
         let out = bin()
             .current_dir(dir.path())
             .env("PATH", &path)
-            .env_remove("FERRUM_STACK")
             .args(["-o", "json", "build", "nexus"])
             .args(args)
             .output()
@@ -335,6 +334,10 @@ fn build_nexus_takes_the_current_suite_only_without_a_stack() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let doc = build(&["--stack", "ferrum-stack.yaml"]);
+    assert_eq!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(!called.exists(), "{doc:#}");
+    // An environment of which stack?
+    let doc = build(&["--env", "dev"]);
     assert_eq!(doc["code"], "BST-1004", "{doc:#}");
     assert!(!called.exists(), "{doc:#}");
     let doc = build(&[]);

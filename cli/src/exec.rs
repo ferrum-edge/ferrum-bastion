@@ -742,6 +742,10 @@ pub struct Executor<'a> {
     /// inventory resolution before `identify.yml`/`site.yml` and passed as
     /// `bastion_allowed_nexus_hosts` so a dynamic inventory change cannot add Nexus writers.
     pub allowed_vm_nexus_hosts: BTreeMap<String, Vec<String>>,
+    /// Standalone `verify` and `drift`: the deployment they check. Its gateway endpoints and VM
+    /// hosts are those of the run that deployed it; the outputs file and the deployment record
+    /// may already hold those of a later run that failed. `None` in a run, which checks its own.
+    pub checked: Option<&'a crate::baseline::Deployed>,
     pub log: &'a (dyn Fn(&str) + Sync),
 }
 
@@ -8688,7 +8692,7 @@ impl<'a> Executor<'a> {
             }
             TargetType::Vm if render::vm::blueprint_installed(t) => {
                 let p = self.outputs_file(&t.name);
-                let endpoints = gateway_endpoints(&p);
+                let endpoints = self.endpoints(&t.name);
                 if endpoints.is_empty() {
                     check(
                         "blueprint gateway_endpoints",
@@ -8717,7 +8721,19 @@ impl<'a> Executor<'a> {
                         "the Ansible bundle (ansible/playbooks/verify.yml) is not part of this ferrum-bastion build",
                     ));
                 }
-                let o = self.probe(&tc.ansible(self.ctx, render::vm::VERIFY_PLAYBOOK))?;
+                let external = t.vm.as_ref().is_some_and(|v| v.inventory_file.is_some());
+                // An external inventory may have gained hosts that were not deployed yet.
+                let limit = self
+                    .checked
+                    .filter(|d| external && !d.place.vm_hosts.is_empty())
+                    .map(|d| d.place.vm_hosts.join(","));
+                let o = self.probe(&tc.ansible_with_opts(
+                    self.ctx,
+                    render::vm::VERIFY_PLAYBOOK,
+                    &[],
+                    None,
+                    limit.as_deref(),
+                ))?;
                 let completed = ansible_completed_host_ids(&o.stdout, "verify");
                 let completed_names: BTreeSet<String> = completed.keys().cloned().collect();
                 let mut expected: BTreeSet<String> = tc
@@ -8726,16 +8742,12 @@ impl<'a> Executor<'a> {
                     .as_ref()
                     .map(|v| v.hosts.iter().map(|h| h.name.clone()).collect())
                     .unwrap_or_default();
-                let ext_err = if tc
-                    .target
-                    .vm
-                    .as_ref()
-                    .and_then(|v| v.inventory_file.as_ref())
-                    .is_some()
-                {
+                let ext_err = if external {
                     match self.resolve_external_vm_hosts(tc, false) {
                         Ok(hosts) => {
-                            expected.extend(hosts);
+                            if limit.is_none() {
+                                expected.extend(hosts);
+                            }
                             None
                         }
                         Err(e) => Some(e.message),
@@ -8743,17 +8755,18 @@ impl<'a> Executor<'a> {
                 } else {
                     None
                 };
-                let rec = crate::state::DeploymentRecord::load(
-                    self.ctx.state,
-                    self.ctx.stack(),
-                    self.ctx.env(),
-                    &tc.target.name,
-                )?;
-                let mut recorded_ids = BTreeMap::new();
-                if let Some(r) = rec {
-                    expected.extend(r.vm_hosts);
-                    recorded_ids = r.vm_host_ids;
-                }
+                let (hosts, recorded_ids) = match self.checked {
+                    Some(d) => (d.place.vm_hosts.clone(), d.place.vm_host_ids.clone()),
+                    None => crate::state::DeploymentRecord::load(
+                        self.ctx.state,
+                        self.ctx.stack(),
+                        self.ctx.env(),
+                        &tc.target.name,
+                    )?
+                    .map(|r| (r.vm_hosts, r.vm_host_ids))
+                    .unwrap_or_default(),
+                };
+                expected.extend(hosts);
                 let missing: Vec<String> = expected.difference(&completed_names).cloned().collect();
                 let id_mismatch = vm_host_id_mismatch(&recorded_ids, &completed, &[]);
                 check(
@@ -8869,6 +8882,14 @@ impl<'a> Executor<'a> {
         })
     }
 
+    /// The blueprint's gateway endpoints: of the deployment being checked, else as last applied.
+    fn endpoints(&self, target: &str) -> Vec<Endpoint> {
+        match self.checked {
+            Some(d) => d.endpoints.clone(),
+            None => gateway_endpoints(&self.outputs_file(target)),
+        }
+    }
+
     /// Gateway proxy base URL reachable from this machine, when there is one.
     pub fn proxy_url(&self, tc: &TargetCtx) -> Option<String> {
         let t = &tc.target;
@@ -8887,12 +8908,11 @@ impl<'a> Executor<'a> {
                 ))
             }
             // The first `http` endpoint of the blueprint's load balancer.
-            TargetType::Vm if render::vm::blueprint_installed(t) => {
-                gateway_endpoints(&self.outputs_file(&t.name))
-                    .into_iter()
-                    .find(|e| e.name == "http" && !e.udp())
-                    .map(|e| e.url("http"))
-            }
+            TargetType::Vm if render::vm::blueprint_installed(t) => self
+                .endpoints(&t.name)
+                .into_iter()
+                .find(|e| e.name == "http" && !e.udp())
+                .map(|e| e.url("http")),
             TargetType::Vm => {
                 t.vm.as_ref()
                     .and_then(|v| v.hosts.first())
@@ -8978,7 +8998,7 @@ impl<'a> Executor<'a> {
 }
 
 /// One `gateway_endpoints` entry of a blueprint (render contract section 5).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Endpoint {
     pub name: String,
     pub address: String,
