@@ -193,7 +193,7 @@ blueprint variables instead.
 ```yaml
 - name: eu-west-1
   type: vm
-  region: eu-west-1
+  region: eu-west-1             # the blueprint's `region` variable (the backend's region is separate)
   infrastructure:
     provider: aws               # aws | azure | gcp
     ownership: managed          # managed: Bastion runs the blueprint; existing: renders nothing
@@ -217,9 +217,10 @@ blueprint variables instead.
 Bastion has no cross-cloud abstraction (ADR-0008). `infrastructure.variables` are the blueprint's
 own inputs; their names and meaning are in each blueprint README. `validate` does not check them:
 a missing required variable surfaces in `tofu plan` during `provision`. The common variables
-(`stack_name`, `environment`, `region`, `labels`, `ferrum_edge_image`, `ferrum_edge_version`,
-`ferrum_edge_binary_sha256`, `enable_http3`) are set by Bastion and may not be overridden in
-`variables` (BST-3093).
+(`stack_name`, `environment`, `target_name`, `region`, `labels`, `ferrum_edge_image`,
+`ferrum_edge_version`, `ferrum_edge_binary_sha256`, `enable_http3`) are set by Bastion and may not be
+overridden in `variables` (BST-3093). `region` comes from the target's own `region` field, never from
+the backend's: every blueprint requires it, so set it on each target with managed infrastructure.
 
 ### Provision, deploy, verify, destroy
 

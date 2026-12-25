@@ -16,7 +16,9 @@ use crate::load::LoadedStack;
 use crate::lock::{BASTION_VERSION, Lock};
 use crate::model::{API_VERSION, Effective, Target, TargetType};
 use crate::state::StateDir;
-use crate::util::{create_dir, pretty_json, sha256_hex, to_yaml, write_atomic};
+use crate::util::{
+    create_dir, is_file_with, pretty_json, sha256_hex, to_yaml, write_atomic, write_if_changed,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,10 @@ impl RenderedFile {
             executable: true,
             generated: true,
         }
+    }
+    /// The mode it is written with.
+    fn mode(&self) -> u32 {
+        if self.executable { 0o755 } else { 0o644 }
     }
 }
 
@@ -129,16 +135,20 @@ impl Context<'_> {
     /// Nexus image: the stack's `products.nexus.image.reference`, else a pushed build
     /// record (`reference`), else (compose only) the local build (`image`).
     pub fn nexus_image(&self, allow_local: bool) -> Result<String> {
+        self.nexus_image_and_id(allow_local).map(|(image, _)| image)
+    }
+    /// [`Self::nexus_image`] and the image ID its build record gives, from one read of the record.
+    pub fn nexus_image_and_id(&self, allow_local: bool) -> Result<(String, Option<String>)> {
         if let Some(r) = self.lock.str_at("/products/nexus/image") {
-            return Ok(r.to_string());
+            return Ok((r.to_string(), None));
         }
         let version = self.product_version("nexus").unwrap_or_default();
         if let Some(rec) = self.state.nexus_build(&version) {
             if let Some(r) = rec.reference {
-                return Ok(r);
+                return Ok((r, rec.id));
             }
             if allow_local && let Some(i) = rec.image {
-                return Ok(i);
+                return Ok((i, rec.id));
             }
         }
         Err(BastionError::missing(
@@ -360,6 +370,41 @@ pub fn recorded_identity(dir: &Path) -> Option<Value> {
     Some(id.clone())
 }
 
+/// Suite the application files of a render manifest were rendered from. An infrastructure-only
+/// write keeps those files and names their suite as `applicationSuite`, beside its own `suite`.
+fn application_suite(manifest: &Value) -> Option<&str> {
+    manifest
+        .get("applicationSuite")
+        .or_else(|| manifest.get("suite"))
+        .and_then(Value::as_str)
+}
+
+/// Suite of the deployed application render in `dir` when one of its generated files names `image`
+/// (an image digest). Only a file the manifest describes counts: an interrupted render leaves new
+/// files beside the previous manifest. `None` too for a render `destroy` synthesized: no
+/// deployment ran that.
+pub fn suite_running_image(dir: &Path, image: &str) -> Option<String> {
+    if is_destroy_synthesized(dir) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let names_image = v
+        .get("generated")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|f| !f.starts_with("infrastructure/"))
+        .any(|f| {
+            std::fs::read_to_string(dir.join(f)).is_ok_and(|t| {
+                let sum = format!("sha256:{}", sha256_hex(t.as_bytes()));
+                t.contains(image) && v["files"][f].as_str() == Some(sum.as_str())
+            })
+        });
+    let suite = application_suite(&v)?;
+    names_image.then(|| suite.to_string())
+}
+
 fn manifest(ctx: &Context, t: &Target, files: &[RenderedFile]) -> Value {
     let mut sums = Map::new();
     for f in files {
@@ -545,10 +590,7 @@ pub fn write_target_scoped(
                 RenderScope::Full => true,
             };
             if remove && safe_rel(f) {
-                let p = dir.join(f);
-                if p.is_file() {
-                    std::fs::remove_file(&p).map_err(|e| BastionError::io(p.display(), e))?;
-                }
+                remove_stale(dir, f, &files)?;
             }
         }
         remove_empty_dirs(dir);
@@ -562,12 +604,7 @@ pub fn write_target_scoped(
                 format!("refusing to write outside the render directory: {}", f.path),
             ));
         }
-        let p = dir.join(&f.path);
-        write_atomic(
-            &p,
-            &f.contents,
-            Some(if f.executable { 0o755 } else { 0o644 }),
-        )?;
+        write_if_changed(&dir.join(&f.path), &f.contents, f.mode())?;
     }
 
     let mut sums = Map::new();
@@ -659,6 +696,13 @@ pub fn write_target_scoped(
         "generated": generated,
         "files": Value::Object(sums),
     });
+    if scope == RenderScope::Infra
+        && has_prev_app
+        && let Some(suite) = old_manifest.as_ref().and_then(application_suite)
+        && suite != ctx.eff.suite
+    {
+        mf["applicationSuite"] = json!(suite);
+    }
     match (scope, has_prev_app, has_infra_files) {
         (RenderScope::Infra, false, _) => {
             mf["scope"] = json!("infrastructure");
@@ -668,12 +712,117 @@ pub fn write_target_scoped(
         }
         _ => {}
     }
-    write_atomic(
-        &dir.join(MANIFEST_FILE),
-        pretty_json(&mf).as_bytes(),
-        Some(0o644),
-    )?;
+    write_if_changed(&dir.join(MANIFEST_FILE), pretty_json(&mf).as_bytes(), 0o644)?;
     Ok(diags)
+}
+
+/// Copy the files a run of `scope` used from `deployed`, and with `kept` the other part of the
+/// target from there, into the new directory `out`. Only files their manifests list are copied,
+/// and only as listed. Writes the manifest of the result, as [`write_target_scoped`] would, and
+/// returns its text.
+pub fn snapshot_files(
+    deployed: &Path,
+    kept: Option<&Path>,
+    scope: RenderScope,
+    out: &Path,
+) -> Result<Vec<u8>> {
+    let changed = |file: &Path, why: &str| {
+        BastionError::failure("BST-4110", format!("{} {why}", file.display()))
+    };
+    let read_manifest = |dir: &Path| -> Result<(Vec<u8>, Value)> {
+        let file = dir.join(MANIFEST_FILE);
+        let text = std::fs::read(&file).map_err(|e| BastionError::io(file.display(), e))?;
+        match serde_json::from_slice::<Value>(&text) {
+            Ok(v) if v.get("files").is_some_and(Value::is_object) => Ok((text, v)),
+            _ => Err(changed(&file, "lists no files")),
+        }
+    };
+    let (text, mut manifest) = read_manifest(deployed)?;
+    let other = kept
+        .map(|d| read_manifest(d).map(|(_, m)| (d, m)))
+        .transpose()?;
+    // The README describes the application, or the infrastructure when there is only that.
+    let in_scope = |p: &str| match scope {
+        RenderScope::Full => true,
+        RenderScope::App => !p.starts_with("infrastructure/"),
+        RenderScope::Infra => {
+            p.starts_with("infrastructure/") || (p == "README.md" && other.is_none())
+        }
+    };
+    let (mut files, mut generated) = (Map::new(), Vec::new());
+    let mut identity = Map::new();
+    let parts = std::iter::once((deployed, &manifest, true))
+        .chain(other.iter().map(|(d, m)| (*d, m, false)));
+    for (dir, m, new) in parts {
+        for (rel, sum) in m["files"].as_object().into_iter().flatten() {
+            if in_scope(rel) != new {
+                continue;
+            }
+            let (from, to) = (dir.join(rel), out.join(rel));
+            if !safe_rel(rel) {
+                return Err(changed(&from, "is outside the render directory"));
+            }
+            if let Some(parent) = to.parent() {
+                create_dir(parent)?;
+            }
+            std::fs::copy(&from, &to).map_err(|e| BastionError::io(from.display(), e))?;
+            let bytes = std::fs::read(&to).map_err(|e| BastionError::io(to.display(), e))?;
+            if sum.as_str() != Some(&format!("sha256:{}", sha256_hex(&bytes))) {
+                return Err(changed(&from, "is no longer as it was rendered"));
+            }
+            files.insert(rel.clone(), sum.clone());
+        }
+        let listed = m["generated"].as_array().into_iter().flatten();
+        generated.extend(
+            listed
+                .filter(|g| g.as_str().is_some_and(|g| in_scope(g) == new))
+                .cloned(),
+        );
+        for (k, v) in m["identity"].as_object().into_iter().flatten() {
+            if ((k == "infrastructure") == (scope == RenderScope::Infra)) == new {
+                identity.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    // Everything in `deployed` is this run's: its manifest stays as it is.
+    let whole = other.is_none()
+        && manifest["files"]
+            .as_object()
+            .is_some_and(|f| f.len() == files.len());
+    let text = if whole {
+        text
+    } else {
+        let has_infra = files.keys().any(|k| k.starts_with("infrastructure/"));
+        generated.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        manifest["files"] = Value::Object(files);
+        manifest["generated"] = Value::Array(generated);
+        manifest["identity"] = Value::Object(identity);
+        // `deployed` names the suite of the application files there. A later run that failed may
+        // have left those; the ones copied from `kept` have their own.
+        let suite = other
+            .as_ref()
+            .filter(|_| scope == RenderScope::Infra)
+            .and_then(|(_, m)| application_suite(m))
+            .filter(|s| manifest["suite"] != **s)
+            .map(|s| json!(s));
+        if let Some(m) = manifest.as_object_mut() {
+            m.remove("applicationSuite");
+            m.extend(suite.map(|s| ("applicationSuite".to_string(), s)));
+        }
+        match (scope, other.is_some()) {
+            (RenderScope::Infra, false) => manifest["scope"] = json!("infrastructure"),
+            (RenderScope::App, _) if !has_infra => manifest["scope"] = json!("application"),
+            _ => {
+                if let Some(m) = manifest.as_object_mut() {
+                    m.remove("scope");
+                }
+            }
+        }
+        pretty_json(&manifest).into_bytes()
+    };
+    create_dir(out)?;
+    write_if_changed(&out.join(MANIFEST_FILE), &text, 0o644)?;
+    Ok(text)
 }
 
 /// Directory of one target below an output root.
@@ -732,8 +881,21 @@ fn has_non_marker_entries(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Remove the file `rel` of a previous render, unless `files` holds it exactly as it is on disk
+/// (content, mode and file type): that one is left alone, neither removed nor written again.
+fn remove_stale(dir: &Path, rel: &str, files: &[RenderedFile]) -> Result<()> {
+    let p = dir.join(rel);
+    let current = files
+        .iter()
+        .any(|f| f.path == rel && is_file_with(&p, &f.contents, f.mode()));
+    if !current && p.is_file() {
+        std::fs::remove_file(&p).map_err(|e| BastionError::io(p.display(), e))?;
+    }
+    Ok(())
+}
+
 /// Write a target render into `dir`. Files of a previous Bastion render (listed in its
-/// `bastion.render.json`) are replaced; other files (Terraform state, `.terraform/`) are
+/// `bastion.render.json`) are replaced, those that already are as rendered kept; other files (Terraform state, `.terraform/`) are
 /// kept. A non-empty directory without `bastion.render.json` is never touched.
 pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
     if dir.exists() {
@@ -742,11 +904,7 @@ pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
             Some(old) => {
                 for f in old {
                     if safe_rel(&f) {
-                        let p = dir.join(&f);
-                        if p.is_file() {
-                            std::fs::remove_file(&p)
-                                .map_err(|e| BastionError::io(p.display(), e))?;
-                        }
+                        remove_stale(dir, &f, &tr.files)?;
                     }
                 }
                 remove_empty_dirs(dir);
@@ -771,12 +929,7 @@ pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
                 format!("refusing to write outside the render directory: {}", f.path),
             ));
         }
-        let p = dir.join(&f.path);
-        write_atomic(
-            &p,
-            &f.contents,
-            Some(if f.executable { 0o755 } else { 0o644 }),
-        )?;
+        write_if_changed(&dir.join(&f.path), &f.contents, f.mode())?;
     }
     Ok(())
 }

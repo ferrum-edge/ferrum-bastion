@@ -32,7 +32,7 @@ variable "target_name" {
 }
 
 variable "region" {
-  description = "AWS region."
+  description = "AWS region. Bastion sets it from the target's region in the stack file."
   type        = string
 }
 

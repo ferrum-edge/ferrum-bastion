@@ -17,7 +17,9 @@ rendered/<stack>/<environment>/<target>/
   bastion.render.json        # metadata: stack, environment, target, suite, lock digest,
                              # identity (what destroy acts on: compose project, kube context
                              # and namespace, VM inventory file, infrastructure provider and
-                             # blueprint), generator version, and sha256 of every file written
+                             # blueprint), generator version, and sha256 of every file written;
+                             # `applicationSuite` when an infrastructure-only run under another
+                             # suite kept the application files: the suite those came from
   README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
   <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
   <parameter files>          # generated, listed per target type below
@@ -34,7 +36,7 @@ Rules:
 
 ## 2. Compose target (`containers/compose/`)
 
-Bundle files: `compose.yaml` plus any `config/` it references. The compose file is static and
+Bundle files: `compose.yaml`, its `compose.*.yaml` overlays and the `config/` they reference. The compose file is static and
 selects services with Compose profiles. All tunables come from `bastion.env` (non-secret) and
 per-service secret env files in `BASTION_SECRETS_DIR` (outside `rendered/`).
 
@@ -59,6 +61,7 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document (file mode) | `./config/resources.yaml` |
 | `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | — / `3000` |
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin | — / `8787` / `http://127.0.0.1:8787` |
+| `FERRUM_NEXUS_IMAGE_ID` | image ID recorded for a locally built `FERRUM_NEXUS_IMAGE`; not read by Compose, `deploy` compares it with the tag before `up` (BST-2006) | unset |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` or `postgres` | `sqlite` |
 | `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS`; written only when `products.nexus.allowPrivateUpstreams` is set | `true` (evaluation) |
 | `POSTGRES_IMAGE` | digest-pinned postgres image | `postgres:16-alpine@sha256:…` |
@@ -96,9 +99,11 @@ Releases, installed in this order (Helm release names are fixed):
 | 2 | `ferrum-foundry` | `kubernetes/helm/charts/ferrum-foundry` (Bastion bridge chart) | |
 | 3 | `ferrum-nexus` | `kubernetes/helm/charts/ferrum-nexus` (Bastion bridge chart) | |
 
-Generated parameter files: `values/<release>.yaml`, plus `manifests/*.yaml` for objects the
-charts do not own (Namespace, ExternalSecret, Lease, NetworkPolicy additions), and
-`deploy.sh` containing the exact `helm upgrade --install` commands in order. Every value it takes
+The charts are copied to `helm/charts/` and `helm/vendor/`. Generated parameter files:
+`values/<release>.yaml`; `manifests/` for objects the charts do not own, each file only when the
+target needs it (`namespace.yaml`, `certificates.yaml`, `external-secrets.yaml`,
+`network-policies.yaml`; the coordination Lease has no file); `deploy.sh`, containing the exact
+`helm upgrade --install` commands in order; and `uninstall.sh`. Every value it takes
 from the stack (context, kubeconfig, namespace, file and release names) is a single-quoted shell
 literal, never shell source: `kubernetes.context` is free text, so it is assigned on its own line
 after `KUBE_CONTEXT`, not as the default of a parameter expansion.
@@ -285,7 +290,8 @@ plane's admin API (the data plane is not trusted to author configuration):
 
 ## 4. VM target (`ansible/`)
 
-Bundle files: `ansible/playbooks/`, `ansible/roles/`, `ansible/ansible.cfg`.
+Bundle files, copied from `ansible/` to the top of the target directory: `playbooks/`, `roles/`,
+`inventories/examples/`, `ansible.cfg`.
 Generated parameter files: `inventory.yml` and `group_vars/all/bastion.yml` (plus
 `group_vars/ferrum_cp/` and `group_vars/ferrum_dp/` in cp-dp mode). With `vm.inventoryFile` there is
 no `inventory.yml` and the group variables go to `playbooks/group_vars/` instead: Ansible reads
@@ -307,7 +313,8 @@ address (the Kubernetes path sets the chart's `grpc.allowPlaintext` instead). Th
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:
-`playbooks/verify.yml`, `playbooks/upgrade.yml` (serial, health-gated), `playbooks/remove.yml`.
+`playbooks/identify.yml` (read-only host identity), `playbooks/verify.yml`, `playbooks/drift.yml`,
+`playbooks/upgrade.yml` (serial, health-gated), `playbooks/remove.yml`.
 
 Variables the CLI writes (role defaults document the rest):
 
@@ -349,25 +356,30 @@ secret; a target that runs only control planes is not given `BASTION_SECRET_EDGE
 
 Bastion does not invent a cross-cloud abstraction. Each provider has small composable modules
 under `terraform/modules/<provider>/<module>` and runnable root configurations ("blueprints")
-under `terraform/blueprints/<blueprint>`. Generated parameter files for a target with
-`infrastructure:` set:
+under `terraform/blueprints/<blueprint>`. A target whose `infrastructure:` has
+`ownership: managed` gets, in its rendered directory (section 1):
 
 ```
 infrastructure/
-  <blueprint files, copied>
-  bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
-  backend.tf                 # only if the spec declares a backend; documented non-secret parameters only (BST-3023/3024)
+  blueprints/<blueprint>/      # the working directory (root module) of every tofu/terraform command
+    <blueprint files>          # copied
+    bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
+    backend.tf                 # only if the spec declares a backend; documented non-secret parameters only (BST-3023/3024)
+  modules/<provider>/<module>/ # every module, copied: blueprints refer to ../../modules/
 ```
 
-Common variables every blueprint accepts (and may ignore if irrelevant):
+With `ownership: existing` nothing is rendered under `infrastructure/`.
+
+Common variables every blueprint accepts (and may ignore if irrelevant). Bastion sets them; a value
+in `infrastructure.variables` is refused (BST-3093):
 
 | Variable | Type | Meaning |
 |---|---|---|
 | `stack_name` | string | metadata.name |
 | `environment` | string | environment name |
 | `target_name` | string | the target's name as a cloud label (lowercase letters, digits, `-`; at most 63), tagged `bastion-target` |
-| `region` | string | target region / location |
-| `labels` | map(string) | merged tags/labels, always including `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` |
+| `region` | string | the target's `region` (`spec.environments[].targets[].region`): the provider region or location. Written only when the target sets it. Every shipped blueprint requires it, and `validate`, `plan` and `render` do not check that: without it, `tofu plan` fails during `provision`, unless another OpenTofu/Terraform input supplies the region: a `TF_VAR_region` variable in the environment of `ferrum-bastion` is passed on, and the infrastructure then goes to that region. Always set the target's `region`. `infrastructure.backend.config.region` is the region of the state bucket and does not set it; `infrastructure.variables.region` is refused (BST-3093) |
+| `labels` | map(string) | `metadata.labels` plus `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`. The blueprint adds the `bastion-target` tag from `target_name` |
 | `ferrum_edge_image` | string | digest-pinned image reference |
 | `ferrum_edge_version` | string | e.g. `1.0.1` |
 | `ferrum_edge_binary_sha256` | map(string) | arch -> sha256 (VM blueprints installing the binary) |
@@ -408,11 +420,13 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 ## 6. Plans and lockfiles
 
 - `ferrum-stack.lock` (JSON, sorted keys) pins: suite id, `suiteCatalogSha256` (the suite file,
-  the pinned entry of each member product, `dependencies.yaml` and `providers.yaml`; ADR-0012), per product the
+  without `upgradeFrom` and `upgradeEvidence`, the pinned entry of each member product,
+  `dependencies.yaml` and `providers.yaml`; ADR-0012), per product the
   version, tag, commit, image digests, binary sha256 values, chart source+sha256 of the vendored
   tree, contracts version, the Bastion version that wrote it, and the sha256 of the normalized
   stack spec. `render`, `plan` and `deploy` refuse to run if the lock is missing or stale unless
-  `--update-lock` is given (never implied in protected environments).
+  `--update-lock` is given (never implied in protected environments). They and `lock` also refuse a
+  Nexus image known to come from another commit than the pinned one (BST-2006).
 - `ferrum-bastion plan -o json` emits `{"apiVersion":"bastion.ferrumedge.com/v1alpha1","kind":"Plan", ...}`
   with `stack`, `environment`, `protected`, `lockDigest`, `renderDigest`, `waves[]`, `diagnostics[]`
   and ordered `steps[]`, each `{id, target, action, tool, command, dependsOn, ownership, destructive,

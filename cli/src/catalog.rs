@@ -432,7 +432,29 @@ mod tests {
         assert!(c.database_engines("edge").contains(&"postgres".to_string()));
         assert!(c.database_engines("nexus").contains(&"sqlite".to_string()));
         assert!(c.sizing("edge", "small").is_some());
-        assert_eq!(c.current_suite().unwrap().metadata.id, "2026.12.0");
+    }
+
+    /// The embedded catalog has a current suite, whichever it is: every other stable, supported
+    /// suite is older, and its products resolve.
+    #[test]
+    fn the_embedded_catalog_has_a_current_suite() {
+        let c = Catalog::load().unwrap();
+        let current = c.current_suite().unwrap();
+        assert_eq!(current.metadata.channel.as_deref(), Some("stable"));
+        assert_eq!(current.spec.support_status.as_deref(), Some("supported"));
+        for s in c.suites.values() {
+            assert!(
+                s.metadata.id == current.metadata.id
+                    || s.metadata.channel.as_deref() != Some("stable")
+                    || s.spec.support_status.as_deref() != Some("supported")
+                    || suite_order(&s.metadata.id) < suite_order(&current.metadata.id),
+                "{} is newer than the current suite",
+                s.metadata.id
+            );
+        }
+        for id in current.spec.products.keys() {
+            assert!(c.product_version(current, id).is_some(), "{id}");
+        }
     }
 
     #[test]
@@ -461,7 +483,9 @@ mod tests {
     #[test]
     fn current_suite_is_the_newest_stable_supported_one() {
         let mut c = Catalog::load().unwrap();
+        c.suites.clear(); // only the suites below, whatever the catalog ships
         for s in [
+            suite("2026.12.0", "stable", "supported"),
             suite("2026.12.9", "stable", "supported"),
             suite("2026.12.10", "stable", "supported"),
             suite("2027.01.0", "candidate", "supported"),

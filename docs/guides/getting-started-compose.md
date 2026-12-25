@@ -21,7 +21,7 @@ BST-3097).
 | Docker Engine 25 or later | Health checks use `start_interval` (`catalog/dependencies.yaml`, `containers/compose/README.md`) |
 | Docker Compose v2: the `docker compose` plugin 2.24 or later, or a standalone `docker-compose` | The CLI uses `docker compose` when it is available and falls back to `docker-compose`; with neither it stops with BST-6001 (exit 6) |
 | A Linux x86_64 or arm64 Docker host | All images are multi-arch. On macOS, Docker Desktop or colima provides the Linux VM (see below) |
-| A Rust toolchain (stable; the workspace declares `rust-version = "1.89"`) | The CLI is built from source; there is no published release yet |
+| The `ferrum-bastion` CLI and the bundles of the same version | Section 1 |
 | Free host ports 8000, 8443, 9000 and 3000 | The example publishes Edge HTTP/HTTPS, the Edge admin API and Foundry on them |
 
 `ferrum-bastion doctor` compares the installed tools against the catalog minimums.
@@ -42,23 +42,20 @@ Two problems were observed while running this repository's end-to-end tests on m
    HTTP/2) is not affected. To test HTTP/3, use a VM port forwarder that carries UDP, a Linux host,
    or a client inside the Compose network (section 8).
 
-## 1. Build the CLI
+## 1. Install the CLI
+
+Follow [the installation guide](installation.md): it downloads, verifies and installs a release and
+leaves you in the extracted bundles directory. Continue there. If you
+[built from source](installation.md#build-from-source), continue in the root of the checkout.
 
 ```bash
-git clone https://github.com/ferrum-edge/ferrum-bastion.git
-cd ferrum-bastion
-cargo build --release --locked          # writes target/release/ferrum-bastion
-export PATH="$PWD/target/release:$PATH"
-ferrum-bastion --version                # ferrum-bastion 0.1.0
+ferrum-bastion --version
+ls examples
 ```
-
-The build embeds `catalog/`, `profiles/`, `schemas/` and the native bundles (`containers/`,
-`kubernetes/`, `ansible/`, `terraform/`, `vm/`, `integrations/`) into the binary (`cli/build.rs`).
-Rebuild after you pull changes to any of them.
 
 ## 2. Create a stack directory
 
-Copy the example out of the checkout so the lockfile and state do not land in the repository:
+Copy the example, so that the lockfile and state do not land in the bundles directory:
 
 ```bash
 cp -R examples/local-compose ~/ferrum-demo
@@ -125,8 +122,9 @@ For this target `deploy`:
 1. generates the secrets the stack needs (admin JWT, basic-auth HMAC, metrics bearer token,
    PostgreSQL password, Foundry token) once, and writes the per-service env files with mode 0600
    into `.bastion/secrets/demo/dev/`;
-2. writes the rendered bundle into `.bastion/deployed/` (the copy that `diff`, `drift`, `status`
-   and `destroy` work from);
+2. writes the rendered bundle into `.bastion/deployed/` (the copy that `status` and
+   `destroy` work from; after success also into `.bastion/baseline/`, which `diff`, `verify` and
+   `drift` compare with);
 3. checks that every container, network and volume of the project `demo_dev` carries Bastion's
    ownership labels for `demo`/`dev` (anything else in the project refuses the run, BST-5307,
    because `up` would recreate or adopt it), removes any of its containers that an earlier failed
@@ -165,7 +163,8 @@ curl -sS http://127.0.0.1:3000/api/health/ready  # Foundry readiness
   ferrum-stack.lock          exact artifacts (commit it)
   .bastion/                  local state (never commit it)
     secrets/demo/dev/        directory 0700; generated.env, edge.env, foundry.env, postgres.env (files 0600)
-    deployed/                the rendered bundle last deployed (used by diff, drift, status, destroy)
+    deployed/                the rendered bundle of the last run (used by status, destroy)
+    baseline/                what the last successful run deployed (used by diff, verify, drift)
     locks/                   deployment lock: one deploy per stack and environment at a time
     runs/                    resumable run records (no secret values)
     history/                 one JSON line per finished run
@@ -181,11 +180,13 @@ moves it elsewhere.
 - To see exactly what Compose runs without deploying, `ferrum-bastion render --env dev` writes
   `rendered/demo/dev/local/`: the bundle files, the generated `bastion.env` and a `README.md` with
   the plain `docker compose` commands to apply it without Bastion.
-- `ferrum-bastion diff --env dev` compares a fresh render with what was last deployed.
+- `ferrum-bastion diff --env dev` compares a fresh render with what was last deployed
+  successfully.
 
 ## 8. Drift
 
-`drift` compares the live Compose project with the last deployment (images and services):
+`drift` compares the live Compose project with the last successful deployment (images and services),
+not with edits of the stack that are not deployed yet:
 
 ```bash
 ferrum-bastion drift --env dev                    # report only

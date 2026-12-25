@@ -19,7 +19,7 @@ usually followed by a `hint:`. Warnings (`warning[BST-xxxx]`) never change the e
 | Exit code | Meaning | Code ranges you will see |
 |---|---|---|
 | 0 | success | |
-| 1 | runtime or tool failure | BST-5001, BST-5002, BST-6004, BST-7001 |
+| 1 | runtime or tool failure | BST-5001, BST-5002, BST-5015, BST-6004, BST-6005, BST-7001 |
 | 2 | usage or validation error | BST-1xxx, BST-3xxx, BST-6103 |
 | 3 | compatibility error: catalog, suite, lockfile missing or stale | BST-2xxx, BST-4001 |
 | 4 | partial failure: some targets succeeded, some failed; or not verified: no check of a target passed and at least one was skipped | |
@@ -33,8 +33,12 @@ Three switches help with any failure:
 
 - `-v` prints every external command line (`docker`, `helm`, `kubectl`, `ansible-playbook`,
   `tofu`) to stderr. Secret values are never on a command line, so this is safe to share.
-- `-o json` prints one JSON object per command; errors have `"kind": "Error"`.
-- `ferrum-bastion doctor` compares your installed tools with the catalog minimums.
+- `-o json` prints one JSON object per command; a command that could not run has `"kind": "Error"`,
+  and a wrong command line prints only text to stderr
+  ([all cases](../../cli/README.md#json-output)).
+- `ferrum-bastion doctor --env <env>` compares your installed tools with the catalog minimums. It
+  needs a stack that passes `validate`. To list the tools only, run plain `ferrum-bastion doctor`
+  (no `--stack`, `--env` or `--target`) in a directory without a `ferrum-stack.yaml`.
 
 ## Validation and the lockfile
 
@@ -48,8 +52,9 @@ declare fails with BST-1010 (`environment '<name>' is not defined in ...`).
 ### A schema error such as `"context" is a required property` (BST-1001, exit 2)
 
 The stack does not match [`schemas/ferrum-stack.v1alpha1.schema.json`](../../schemas/ferrum-stack.v1alpha1.schema.json). The message names the missing or
-wrong property and its path. A Kubernetes target without `kubernetes.context` fails this way:
-Bastion never falls back to your kubeconfig's current context.
+wrong property and its path, never the rejected value: it may be a secret. A Kubernetes target
+without `kubernetes.context` fails this way: Bastion never falls back to your kubeconfig's current
+context.
 
 ### `ferrum-stack.lock is missing` or `is stale (changed: ...)` (BST-4001, exit 3)
 
@@ -78,11 +83,24 @@ suites` lists the suites your build has.
 
 A stack moves from the suite its lock names to a newer suite only when the newer suite lists it in
 `upgradeFrom` (`ferrum-bastion -o json catalog suites`). BST-2004 means there is no in-place path:
-go through an intermediate suite. BST-2005 means the stack file names an older suite than the lock,
+go through an intermediate suite that lists yours, if there is one. A path is listed only after it was
+rehearsed. BST-2005 means the stack file names an older suite than the lock,
 whatever that suite's `upgradeFrom` lists: a rollback after a forward-only migration is a
 restore of the pre-upgrade backup, not a re-lock.
 The lock is left as it was. If no environment of the stack has ever run the suite in the lock,
 delete `ferrum-stack.lock` and lock again. See [upgrading](upgrading.md).
+
+### The Nexus image was built for another commit (BST-2006, exit 3)
+
+The stack's suite pins a Nexus commit, and `products.nexus.image.reference` names an image that the
+old lock, a recorded `build nexus` or a deployed render ties to a different one. This happens when
+`spec.suite` moves and the reference does not. Run `ferrum-bastion build nexus --push <repository>`, put
+the printed reference into the stack file and run `ferrum-bastion lock`. Another tag for the same digest
+does not help. `destroy` is not affected.
+
+A Compose deployment of a local build (no reference) fails with the same code when the local tag no
+longer names the image that `build nexus` recorded, for example after another version was built with the
+same `--tag`, or when that image is gone. Run `ferrum-bastion build nexus` again, then deploy.
 
 ### A profile, target type or provider is `planned` or `experimental` (BST-2010 to BST-2015)
 
@@ -308,6 +326,25 @@ conditions:
   phase keeps the run `running` on disk until apply runs, so a run refused at its infrastructure
   plan gate (BST-5104, BST-5105) or interrupted before apply has not finished and can be resumed.
 
+### `run ... was stopped: its record could not be saved` (BST-5015, exit 1)
+
+Bastion saves each step's start and outcome in `runs/<run-id>.json` of the state directory before
+it goes on. When a save fails (it is tried three times within a second), for example because the
+disk is full or the directory cannot be written, the run stops: steps that are already running
+end, no other step or target starts, and the Kubernetes Lease is released. The command fails
+even if every step had succeeded.
+
+The message gives the last saved state and names the steps whose outcome is not saved. Make the
+state directory writable, then check on the targets what those steps did. `--resume <run-id>` runs
+every step again that is not saved as succeeded. If the run's first record could not be saved, no
+step was started and there is nothing to resume (BST-5010): start a new run.
+
+### A run was interrupted (BST-6005, exit 1)
+
+After one Ctrl-C, SIGTERM or SIGHUP no other step or target starts, and the command exits 1, also
+when some targets had already succeeded. The run document then has `code` `BST-6005`; resume the
+run as above. A run whose last step had already succeeded counts as succeeded.
+
 ### Exit 4: some targets succeeded, some failed
 
 With several targets, `deploy` runs them in waves (`rollout.waves`), up to `rollout.maxParallel`
@@ -349,10 +386,18 @@ verification. When no check passed and at least one was skipped (for example eve
 fleet behind an internal load balancer), the target is reported as not verified (`skipped`), and
 `verify` and `deploy` exit 4. Run `verify` from a machine that can reach the endpoints.
 
-BST-7002 means the state directory holds no deployment of this stack and environment. `verify`
-and `drift` compare with the last deployment recorded there, as do `status`, `diff` and
-`destroy`, so run them with the same `--state-dir` (default `.bastion/` next to the stack file)
-as the deploy. `destroy` fails with it (and removes nothing) when there is neither a deployed
+A skipped check named `baseline` means that `verify` does not know what was deployed, or that the
+kube context or Docker client now selects another cluster or daemon than the one deployed to; the
+detail says which. Select the right one, or deploy again
+([Baseline](../../cli/README.md#baseline-of-verify-and-drift)).
+
+BST-7002 means the state directory holds no deployment of this stack and environment. `verify`,
+`drift` and `diff` compare with the last successful deployment recorded there, whatever the stack
+says since, and `status` and `destroy` need that state too, so run them with the same
+`--state-dir` (default `.bastion/` next to the stack file) as the deploy. When a deployment is
+recorded but what it deployed cannot be established (files missing, changed, or written by another
+version), `verify` exits 4 and `drift` reports `not-checked`, both with the reason; the next
+successful `deploy` repairs it. `destroy` fails with it (and removes nothing) when there is neither a deployed
 render of a selected target nor a deployment in the history, instead of reporting a success
 that left the real deployment running; a renamed stack or environment has its own state.
 
@@ -768,11 +813,13 @@ label, or if legacy untargeted objects exist on a different Docker daemon (for e
 changing `DOCKER_HOST` or the active Docker context) or without prior local target state. Point
 Docker back to the original daemon or remove the conflicting project first.
 
-### `deployment record ... cannot be read` (BST-5013, exit 1)
+### `deployment record ... cannot be read`, or `... is of ..., not of ...` (BST-5013, exit 1)
 
 A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (truncated, or
-edited by hand). Deploy and destroy stop rather than guess what runs. Restore it from a backup
-of the state directory, or deploy the target again, which writes it anew.
+edited by hand), or it is the record of another stack, environment or target (copied or restored
+into the wrong place). Deploy, destroy and status stop rather than guess what runs or act on what
+another environment runs. Restore the target's own record from a backup of the state directory.
+Without one, check what is running, move the file away and deploy the target again.
 
 ### Retiring or replacing a VM host (`BST-6015`, `BST-5014`)
 

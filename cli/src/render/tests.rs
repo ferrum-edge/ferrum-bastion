@@ -532,3 +532,236 @@ fn data_planes_hold_no_control_plane_admin_credential_or_path() {
         );
     }
 }
+
+/// A render of `files` (path, contents, executable), with the manifest listing them.
+#[cfg(unix)]
+fn target_render(files: &[(&str, &str, bool)]) -> super::TargetRender {
+    let mut out: Vec<super::RenderedFile> = files
+        .iter()
+        .map(|(path, contents, executable)| super::RenderedFile {
+            path: (*path).into(),
+            contents: contents.as_bytes().to_vec(),
+            executable: *executable,
+            generated: false,
+        })
+        .collect();
+    let sums: Value = files
+        .iter()
+        .map(|(p, c, _)| (p.to_string(), json!(crate::util::sha256_hex(c.as_bytes()))))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    out.push(super::RenderedFile::generated(
+        super::MANIFEST_FILE,
+        json!({"files": sums}).to_string(),
+    ));
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    super::TargetRender {
+        target: "t".into(),
+        target_type: crate::model::TargetType::Compose,
+        files: out,
+        diagnostics: Vec::new(),
+    }
+}
+
+/// Every entry below `dir`: file type, mode, contents and inode (a replaced file has a new one).
+#[cfg(unix)]
+fn tree(dir: &std::path::Path) -> std::collections::BTreeMap<String, (String, u32, Vec<u8>, u64)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            if m.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            out.insert(
+                p.strip_prefix(dir).unwrap().display().to_string(),
+                (
+                    format!("{:?}", m.file_type().is_symlink()),
+                    m.permissions().mode() & 0o7777,
+                    std::fs::read(&p).unwrap(),
+                    m.ino(),
+                ),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repeat_render_replaces_only_what_differs() {
+    use super::write_target_dir;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("t");
+    let files = [
+        ("a.txt", "a", false),
+        ("charts/x/values.yaml", "v: 1", false),
+        ("deploy.sh", "#!/bin/sh", true),
+        ("gone/later.txt", "l", false),
+        ("z.txt", "z", false),
+    ];
+    let first = target_render(&files);
+    write_target_dir(&dir, &first).unwrap();
+    // Not Bastion's: kept.
+    std::fs::write(dir.join("terraform.tfstate"), "state").unwrap();
+    let before = tree(&dir);
+    write_target_dir(&dir, &first).unwrap();
+    assert_eq!(tree(&dir), before, "an identical render writes nothing");
+
+    // What differs from the render in any way is repaired; the rest is left alone.
+    let expect_repaired = |changed: &[&str]| {
+        write_target_dir(&dir, &first).unwrap();
+        let after = tree(&dir);
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>()
+        );
+        for (p, old) in &before {
+            let new = &after[p];
+            assert_eq!((&new.0, new.1, &new.2), (&old.0, old.1, &old.2), "{p}");
+            if !changed.contains(&p.as_str()) {
+                assert_eq!(new.3, old.3, "{p} was replaced");
+            }
+        }
+    };
+    std::fs::write(dir.join("a.txt"), "b").unwrap(); // same length
+    expect_repaired(&["a.txt"]);
+    std::fs::set_permissions(dir.join("deploy.sh"), PermissionsExt::from_mode(0o644)).unwrap();
+    expect_repaired(&["a.txt", "deploy.sh"]);
+    // A symlink to a file with the right content is not the rendered file.
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::write(&elsewhere, "z").unwrap();
+    std::fs::remove_file(dir.join("z.txt")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("z.txt")).unwrap();
+    expect_repaired(&["a.txt", "deploy.sh", "z.txt"]);
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "z");
+    // A second link: the file here is replaced, the other one is not Bastion's.
+    std::fs::hard_link(dir.join("z.txt"), tmp.path().join("second")).unwrap();
+    let linked = tree(&dir)["z.txt"].3;
+    expect_repaired(&["a.txt", "deploy.sh", "z.txt"]);
+    assert_ne!(tree(&dir)["z.txt"].3, linked);
+    // A render that was cut off: some files missing, one half written.
+    std::fs::remove_dir_all(dir.join("charts")).unwrap();
+    std::fs::write(dir.join("gone/later.txt"), "").unwrap();
+    expect_repaired(&[
+        "a.txt",
+        "deploy.sh",
+        "z.txt",
+        "charts/x/values.yaml",
+        "gone/later.txt",
+    ]);
+
+    // Obsolete files go, a directory may become a file and a file a directory: the result is
+    // that of a clean render, plus what is not Bastion's.
+    let second = target_render(&[
+        ("a.txt/nested", "n", false),
+        ("deploy.sh", "#!/bin/sh", true),
+        ("gone", "now a file", false),
+        ("z.txt", "z2", false),
+    ]);
+    write_target_dir(&dir, &second).unwrap();
+    let clean = tmp.path().join("clean");
+    write_target_dir(&clean, &second).unwrap();
+    let plain = |d: &std::path::Path| {
+        let mut t = tree(d);
+        t.remove("terraform.tfstate");
+        t.into_iter()
+            .map(|(p, (l, m, c, _))| (p, l, m, c))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plain(&dir), plain(&clean));
+    assert!(dir.join("terraform.tfstate").is_file());
+}
+
+/// Scoped renders (deploy, provision) also leave their unchanged files alone, and end in the
+/// same tree as a full one.
+#[cfg(unix)]
+#[test]
+fn a_repeat_scoped_render_writes_nothing() {
+    use super::{Context, RenderScope, write_target_scoped};
+    let doc = json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "demo", "organization": "acme"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": "custom",
+            "products": {"edge": {"enabled": true, "mode": "file", "configFile": "gateway/resources.yaml"}},
+            "secrets": {"edgeAdminJwt": {"env": "A"}},
+            "environments": [{"name": "dev", "targets": [{"name": "fleet", "type": "vm", "region": "eu-west-1",
+                "vm": {"hosts": [{"name": "a", "address": "10.0.0.1"}]},
+                "infrastructure": {"provider": "aws", "ownership": "managed", "blueprint": "aws-vm-fleet"}}]}]
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("gateway")).unwrap();
+    std::fs::write(
+        tmp.path().join("gateway/resources.yaml"),
+        "version: \"1\"\n",
+    )
+    .unwrap();
+    let path = tmp.path().join("ferrum-stack.yaml");
+    let loaded = parse_document(&serde_norway::to_string(&doc).unwrap(), &path).unwrap();
+    let catalog = Catalog::load().unwrap();
+    let eff = effective(&loaded, &catalog, "dev").unwrap();
+    let lock = crate::lock::compute(&loaded, &catalog).unwrap();
+    let state = crate::state::StateDir::new(tmp.path().join(".bastion"));
+    let ctx = Context {
+        eff: &eff,
+        catalog: &catalog,
+        lock: &lock,
+        loaded: &loaded,
+        state: &state,
+        portable_state_display: false,
+    };
+    let t = &eff.env.targets[0];
+    let dir = tmp.path().join("out");
+    for scope in [RenderScope::Infra, RenderScope::App] {
+        write_target_scoped(&dir, &ctx, t, scope).unwrap();
+    }
+    let before = tree(&dir);
+    assert!(before.keys().any(|k| k.starts_with("infrastructure/")));
+    assert!(before.contains_key(super::MANIFEST_FILE));
+    for scope in [RenderScope::App, RenderScope::Infra] {
+        write_target_scoped(&dir, &ctx, t, scope).unwrap();
+        assert_eq!(tree(&dir), before, "{scope:?}");
+    }
+
+    // An infrastructure-only run under a newer suite keeps the application files, and says which
+    // suite they were rendered from until an application render replaces them.
+    let mut newer = eff.clone();
+    newer.suite = "2099.01.0".into();
+    let next = Context { eff: &newer, ..ctx };
+    let suites = || {
+        let text = std::fs::read_to_string(dir.join(super::MANIFEST_FILE)).unwrap();
+        let m: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (
+            m["suite"].as_str().unwrap().to_string(),
+            super::suite_running_image(&dir, "10.0.0.1"),
+        )
+    };
+    let old = Some("2026.12.0".to_string());
+    for _ in 0..2 {
+        write_target_scoped(&dir, &next, t, RenderScope::Infra).unwrap();
+        assert_eq!(suites(), ("2099.01.0".into(), old.clone()));
+    }
+    write_target_scoped(&dir, &next, t, RenderScope::App).unwrap();
+    assert_eq!(suites(), ("2099.01.0".into(), Some("2099.01.0".into())));
+
+    // The baseline of an infrastructure-only run keeps the application of the last deployment that
+    // succeeded, and its suite, whatever a later one that failed left in `deployed`.
+    let (first, second) = (tmp.path().join("first"), tmp.path().join("second"));
+    write_target_scoped(&dir, &ctx, t, RenderScope::App).unwrap();
+    super::snapshot_files(&dir, None, RenderScope::App, &first).unwrap();
+    for scope in [RenderScope::App, RenderScope::Infra] {
+        write_target_scoped(&dir, &next, t, scope).unwrap();
+    }
+    assert_eq!(suites(), ("2099.01.0".into(), Some("2099.01.0".into())));
+    super::snapshot_files(&dir, Some(&first), RenderScope::Infra, &second).unwrap();
+    assert_eq!(super::suite_running_image(&second, "10.0.0.1"), old);
+}

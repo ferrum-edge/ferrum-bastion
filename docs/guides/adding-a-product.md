@@ -82,14 +82,16 @@ compatibility evidence. Put the new version in a new suite release,
 - `spec.products` pins one version per product;
 - `spec.evidence` lists, per product, what it declares at its release tag (`edge`,
   `edgeImageDigest`, `contracts`, ...) and the `source` file you read it from;
-- `spec.upgradeFrom` lists earlier suite releases (each needs a release file);
+- `spec.upgradeFrom` lists earlier suite releases a stack may move from in place. Leave it empty until
+  the upgrade was rehearsed; `suite-release.py allow-upgrade` adds an entry with its record in
+  `spec.upgradeEvidence` ([new suite release](new-suite-release.md), section 7);
 - `spec.supportStatus` and `spec.notes`.
 
-`scripts/verify-catalog.py` checks four things:
+`scripts/verify-catalog.py` checks these things:
 - every member exists in the catalog;
 - each member's `requires` and `contracts` agree with the versions the release pins;
 - every `edgeImageDigest` equals the default image digest of the pinned Edge version;
-- every `upgradeFrom` suite is older than the release.
+- every `upgradeFrom` suite is older than the release and has recorded evidence.
 
 Stacks adopt a new suite only when someone changes `spec.suite` and runs `ferrum-bastion lock`.
 Nothing upgrades automatically.

@@ -25,8 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct StateDir {
@@ -114,6 +116,22 @@ impl StateDir {
         let p = self.builds_dir().join(format!("nexus-{version}.json"));
         let text = std::fs::read_to_string(p).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    /// Every recorded Nexus build, of any version.
+    pub fn nexus_builds(&self) -> Vec<BuildRecord> {
+        std::fs::read_dir(self.builds_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("nexus-") && name.ends_with(".json")
+            })
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter_map(|t| serde_json::from_str(&t).ok())
+            .collect()
     }
 
     pub fn write_nexus_build(&self, version: &str, rec: &BuildRecord) -> Result<PathBuf> {
@@ -408,6 +426,105 @@ impl RunRecord {
     }
 }
 
+/// The [`RunRecord`] of a run in progress, shared by the threads that execute its targets.
+///
+/// A transition is made in two parts: [`RunJournal::update`] changes the record in memory and
+/// [`RunJournal::commit`] returns once a file holding that change is on disk. The file is always
+/// the whole record, replaced atomically, so it is a state the run was really in. Transitions
+/// that are waiting while another thread writes share the next write: each commit still returns
+/// only after its own change is durable, and an older record never replaces a newer one.
+pub struct RunJournal<'a> {
+    state: &'a StateDir,
+    record: Mutex<Versioned>,
+    /// Version of the record on disk. Held while writing, so writes are ordered; taken before
+    /// `record`, never after it.
+    durable: Mutex<u64>,
+    /// The first save that failed for good. A run that cannot be recorded must stop.
+    failure: Mutex<Option<BastionError>>,
+}
+
+/// Pauses before a failed save of the run record is tried again.
+const SAVE_RETRIES: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(250)];
+
+struct Versioned {
+    run: RunRecord,
+    version: u64,
+}
+
+impl<'a> RunJournal<'a> {
+    pub fn new(state: &'a StateDir, run: RunRecord) -> Self {
+        RunJournal {
+            state,
+            record: Mutex::new(Versioned { run, version: 1 }),
+            durable: Mutex::new(0),
+            failure: Mutex::new(None),
+        }
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&RunRecord) -> R) -> R {
+        f(&self.record().run)
+    }
+
+    /// Change the record in memory. Pass the returned version to [`RunJournal::commit`] before
+    /// acting on the change.
+    pub fn update(&self, f: impl FnOnce(&mut RunRecord)) -> u64 {
+        let mut r = self.record();
+        f(&mut r.run);
+        r.version += 1;
+        r.version
+    }
+
+    /// Return once the record on disk includes the update that gave `version`. A save that fails
+    /// is tried again briefly; when it still fails the change stays in memory (a later commit
+    /// writes it) and [`RunJournal::failure`] says so from then on.
+    pub fn commit(&self, version: u64) -> Result<()> {
+        let mut durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
+        if *durable >= version {
+            return Ok(());
+        }
+        let mut retries = SAVE_RETRIES.iter();
+        loop {
+            let (run, latest) = {
+                let r = self.record();
+                (r.run.clone(), r.version)
+            };
+            match run.save(self.state) {
+                Ok(()) => {
+                    *durable = latest;
+                    return Ok(());
+                }
+                Err(e) => match retries.next() {
+                    Some(pause) => std::thread::sleep(*pause),
+                    None => {
+                        self.failed().get_or_insert_with(|| e.clone());
+                        return Err(e);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Why the run must stop: a transition of it could not be saved.
+    pub fn failure(&self) -> Option<BastionError> {
+        self.failed().clone()
+    }
+
+    fn failed(&self) -> MutexGuard<'_, Option<BastionError>> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn into_record(self) -> RunRecord {
+        self.record
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .run
+    }
+
+    fn record(&self) -> MutexGuard<'_, Versioned> {
+        self.record.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// What this stack environment may have running on a target
 /// (`deployments/<stack>/<env>/<target>.json`): what `destroy` compares the stack with and
 /// looks for. A deployment writes it before its first step (marked
@@ -498,6 +615,11 @@ pub struct DeploymentRecord {
     /// created. Cleared when a run's steps of the target all succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_run: Option<String>,
+    /// SHA-256 of the `bastion.deployed.json` of the run named by `runId` ([`crate::baseline`]):
+    /// `verify` and `drift` accept no other baseline. Absent for a target no run deployed yet, and
+    /// after a destroy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_digest: Option<String>,
     /// True when only `provision` has ever acted on this target (no `deploy` or `apply` and no
     /// kept application data): `destroy` skips application teardown and destroys only the
     /// managed infrastructure.
@@ -828,6 +950,7 @@ impl DeploymentRecord {
             vm_hosts_retired: false,
             data_kept_by: None,
             pending_run: None,
+            baseline_digest: None,
             infra_only: false,
             app_never_deployed: false,
             compose_daemon_id: None,
@@ -899,8 +1022,9 @@ impl DeploymentRecord {
                 .any(|s| s == "referenced" || s == "unknown-legacy")
     }
 
-    /// The record of `target`; `None` when there is none. A record that cannot be read is an
-    /// error (BST-5013): what is running is never guessed.
+    /// The record of `target`; `None` when there is none. A record that cannot be read, or that is
+    /// of another target (restored or copied into the wrong place), is an error (BST-5013): what is
+    /// running is never guessed, and nothing acts on what another environment runs.
     pub fn load(
         state: &StateDir,
         stack: &str,
@@ -913,13 +1037,19 @@ impl DeploymentRecord {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(BastionError::io(p.display(), e)),
         };
-        serde_json::from_str(&text).map(Some).map_err(|e| {
-            BastionError::failure(
-                "BST-5013",
-                format!("deployment record {} cannot be read: {e}", p.display()),
-            )
-            .with_hint("restore it from a backup of the state directory, or deploy the target again, which writes it anew")
-        })
+        let refused = |why: String| {
+            BastionError::failure("BST-5013", format!("deployment record {} {why}", p.display()))
+                .with_hint("restore the target's own record from a backup of the state directory. Without one, check what is running, move the file away and deploy the target again")
+        };
+        let rec: DeploymentRecord =
+            serde_json::from_str(&text).map_err(|e| refused(format!("cannot be read: {e}")))?;
+        if (&*rec.stack, &*rec.environment, &*rec.target) != (stack, env, target) {
+            return Err(refused(format!(
+                "is of {}/{}/{}, not of {stack}/{env}/{target}",
+                rec.stack, rec.environment, rec.target
+            )));
+        }
+        Ok(Some(rec))
     }
 
     pub fn save(&self, state: &StateDir) -> Result<()> {
@@ -974,18 +1104,106 @@ pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -
         .map_err(|e| BastionError::io(p.display(), e))
 }
 
+/// Every entry of the environment's history, oldest first.
 pub fn read_history(state: &StateDir, stack: &str, env: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for_each_history_entry(state, stack, env, |e| out.push(e))?;
+    Ok(out)
+}
+
+/// The last entry of the environment's history, without keeping the others.
+pub fn last_history_entry(state: &StateDir, stack: &str, env: &str) -> Result<Option<Value>> {
+    let mut last = None;
+    for_each_history_entry(state, stack, env, |e| last = Some(e))?;
+    Ok(last)
+}
+
+/// Pass every entry of the environment's history to `f`, oldest first, reading one line at a
+/// time. A line that is not JSON (one cut off while it was appended) is left out; a file that
+/// is not UTF-8 is an error, whichever line it is on.
+fn for_each_history_entry(
+    state: &StateDir,
+    stack: &str,
+    env: &str,
+    mut f: impl FnMut(Value),
+) -> Result<()> {
     let p = state.history_file(stack, env);
-    let text = match std::fs::read_to_string(&p) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let file = match File::open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(BastionError::io(p.display(), e)),
     };
-    Ok(text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect())
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| BastionError::io(p.display(), e))?;
+        if n == 0 {
+            return Ok(());
+        }
+        if let Ok(e) = serde_json::from_str(&line) {
+            f(e);
+        }
+    }
+}
+
+/// The latest runs of one or more environments: what sorting [`without_finished_starts`] of all
+/// of them by `startedAt` (stable) and keeping the last `limit` gives, while holding only that
+/// many entries and the start entries that have no end yet.
+pub struct RecentRuns {
+    limit: usize,
+    /// Keyed by `startedAt`, then by position across the environments added.
+    kept: BTreeMap<(Option<String>, usize), Value>,
+    read: usize,
+}
+
+impl RecentRuns {
+    pub fn new(limit: usize) -> Self {
+        RecentRuns {
+            limit,
+            kept: BTreeMap::new(),
+            read: 0,
+        }
+    }
+
+    pub fn add_environment(&mut self, state: &StateDir, stack: &str, env: &str) -> Result<()> {
+        // Start entries by run: dropped by a later end of the same run, else kept in the end.
+        let mut open: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
+        for_each_history_entry(state, stack, env, |e| {
+            let at = self.read;
+            self.read += 1;
+            if is_start(&e) {
+                open.entry(run_id_of(&e).to_string())
+                    .or_default()
+                    .push((at, e));
+            } else {
+                open.remove(run_id_of(&e));
+                self.keep(at, e);
+            }
+        })?;
+        for (at, e) in open.into_values().flatten() {
+            self.keep(at, e);
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, at: usize, e: Value) {
+        let started = e
+            .get("startedAt")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.kept.insert((started, at), e);
+        if self.kept.len() > self.limit {
+            self.kept.pop_first();
+        }
+    }
+
+    /// The runs kept, oldest first.
+    pub fn into_entries(self) -> Vec<Value> {
+        self.kept.into_values().collect()
+    }
 }
 
 /// Why one target of a source environment is not promotion evidence for a lock.
@@ -1015,6 +1233,10 @@ fn is_start(entry: &Value) -> bool {
     entry.get("status").and_then(Value::as_str) == Some(RUN_STARTED)
 }
 
+fn run_id_of(entry: &Value) -> &str {
+    entry.get("runId").and_then(Value::as_str).unwrap_or("")
+}
+
 /// The history without the start entries of runs that recorded an end after them: what remains
 /// of a run is its final entry or, for a run cut off before it finished, its start entry, which
 /// stands for whatever that run may have changed. A resumed run that is cut off again keeps its
@@ -1023,11 +1245,7 @@ pub fn without_finished_starts(history: Vec<Value>) -> Vec<Value> {
     let mut ended: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut out: Vec<Value> = Vec::with_capacity(history.len());
     for e in history.into_iter().rev() {
-        let id = e
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let id = run_id_of(&e).to_string();
         if is_start(&e) {
             if ended.contains(&id) {
                 continue;
@@ -1318,7 +1536,22 @@ mod tests {
             recorded_targets(&state, "shop", "staging").unwrap(),
             vec!["eu".to_string()]
         );
-        std::fs::write(state.deployment_record_file("shop", "staging", "eu"), "{").unwrap();
+        // Of another stack, environment or target, it is nobody's.
+        let file = state.deployment_record_file("shop", "staging", "eu");
+        for (stack, env, target) in [
+            ("shop", "production", "eu"),
+            ("shop", "staging", "us"),
+            ("blog", "staging", "eu"),
+        ] {
+            let copy = state.deployment_record_file(stack, env, target);
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(&file, copy).unwrap();
+            let e = DeploymentRecord::load(&state, stack, env, target).unwrap_err();
+            assert_eq!(e.code, "BST-5013");
+            let why = format!("is of shop/staging/eu, not of {stack}/{env}/{target}");
+            assert!(e.message.ends_with(&why), "{}", e.message);
+        }
+        std::fs::write(&file, "{").unwrap();
         let e = DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap_err();
         assert_eq!(e.code, "BST-5013");
     }
@@ -1683,6 +1916,111 @@ mod tests {
         assert!(gaps(true).is_empty());
     }
 
+    fn journal_run(steps: usize) -> RunRecord {
+        let mut run = RunRecord::new("r1", "deploy", "s", "dev", "sha256:x");
+        for i in 0..steps {
+            run.steps.push(step(&format!("t/{i}"), StepStatus::Pending));
+        }
+        run
+    }
+
+    #[test]
+    fn a_commit_covers_every_earlier_change_and_is_not_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let j = RunJournal::new(&state, journal_run(2));
+        let set = |i: usize, s: StepStatus| j.update(|r| r.steps[i].status = s);
+        let first = set(0, StepStatus::Succeeded);
+        let second = set(1, StepStatus::Running);
+        assert!(
+            RunRecord::load(&state, "r1").is_err(),
+            "nothing committed yet"
+        );
+        j.commit(second).unwrap();
+        let disk = RunRecord::load(&state, "r1").unwrap();
+        assert_eq!(disk.steps[0].status, StepStatus::Succeeded);
+        assert_eq!(disk.steps[1].status, StepStatus::Running);
+        // Both changes are durable: committing the first one writes nothing.
+        std::fs::remove_file(state.run_file("r1")).unwrap();
+        j.commit(first).unwrap();
+        assert!(!state.run_file("r1").exists());
+        let third = set(1, StepStatus::Failed);
+        j.commit(third).unwrap();
+        assert_eq!(RunRecord::load(&state, "r1").unwrap(), j.into_record());
+    }
+
+    /// A write that fails is reported to whoever needed it, never counted as durable, and the
+    /// change is in the next one that succeeds.
+    #[test]
+    fn a_failed_commit_is_not_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let j = RunJournal::new(&state, journal_run(2));
+        // The record cannot replace a directory.
+        let blocker = state.run_file("r1");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        let first = j.update(|r| r.steps[0].status = StepStatus::Succeeded);
+        assert!(j.failure().is_none());
+        assert!(j.commit(first).is_err());
+        assert!(j.commit(first).is_err());
+        assert!(j.failure().is_some());
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let second = j.update(|r| r.steps[1].status = StepStatus::Running);
+        j.commit(second).unwrap();
+        let disk = RunRecord::load(&state, "r1").unwrap();
+        assert_eq!(disk.steps[0].status, StepStatus::Succeeded);
+        assert_eq!(disk.steps[1].status, StepStatus::Running);
+        // The run must stop all the same: something was started or ended unrecorded.
+        assert!(j.failure().is_some());
+    }
+
+    #[test]
+    fn a_save_that_fails_for_a_moment_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let j = RunJournal::new(&state, journal_run(1));
+        let blocker = state.run_file("r1");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                std::fs::remove_dir_all(&blocker).unwrap();
+            });
+            j.commit(1).unwrap();
+        });
+        assert!(j.failure().is_none());
+        assert_eq!(RunRecord::load(&state, "r1").unwrap(), j.into_record());
+    }
+
+    /// Whatever the interleaving, a change is on disk when its commit returns and stays there:
+    /// the file never goes back to an older record.
+    #[test]
+    fn concurrent_commits_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let (threads, each) = (6, 15);
+        let j = RunJournal::new(&state, journal_run(threads * each));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (j, state) = (&j, &state);
+                s.spawn(move || {
+                    for k in 0..each {
+                        for status in [StepStatus::Running, StepStatus::Succeeded] {
+                            let v = j.update(|r| r.steps[t * each + k].status = status);
+                            j.commit(v).unwrap();
+                            let disk = RunRecord::load(state, "r1").unwrap();
+                            let own = &disk.steps[t * each..(t + 1) * each];
+                            assert_eq!(own[k].status, status);
+                            assert!(own[..k].iter().all(|s| s.status == StepStatus::Succeeded));
+                            assert!(own[k + 1..].iter().all(|s| s.status == StepStatus::Pending));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(RunRecord::load(&state, "r1").unwrap(), j.into_record());
+    }
+
     #[test]
     fn a_run_that_never_ended_stands_for_a_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -1740,6 +2078,101 @@ mod tests {
             later_run(&state, &r3).unwrap(),
             Some(("r4".into(), "deploy".into()))
         );
+    }
+
+    /// The bounded readers give what the whole history gives: finished, interrupted, resumed and
+    /// interleaved runs, equal, missing and out-of-order start times, damaged lines.
+    #[test]
+    fn bounded_history_equals_the_whole_history() {
+        let mut seed = 7u64;
+        let mut rand = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for round in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let state = StateDir::new(dir.path());
+            // "none" has no history file.
+            let envs = ["dev", "none", "prod"];
+            for env in ["dev", "prod"] {
+                let p = state.history_file("s", env);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                let mut text = String::new();
+                for line in 0..rand(30) {
+                    let status = [RUN_STARTED, "failed", "succeeded"][rand(3) as usize];
+                    let mut e = json!({"environment": env, "line": line, "status": status});
+                    if rand(8) > 0 {
+                        e["runId"] = json!(format!("r{}", rand(6)));
+                    }
+                    if rand(8) > 0 {
+                        e["startedAt"] = json!(format!("2026-12-07T0{}:00:00Z", rand(5)));
+                    }
+                    text.push_str(&match rand(10) {
+                        0 => "  \n".to_string(),
+                        1 => format!("{}\n", &e.to_string()[..10]),
+                        2 => format!("{e}\r\n"),
+                        _ => format!("{e}\n"),
+                    });
+                }
+                // Cut off while the last line was appended.
+                if rand(2) == 0 {
+                    text.push_str("{\"runId\": \"r1\", \"status\": \"succ");
+                }
+                std::fs::write(p, text).unwrap();
+            }
+            let mut all = Vec::new();
+            for env in envs {
+                let h = read_history(&state, "s", env).unwrap();
+                assert_eq!(
+                    last_history_entry(&state, "s", env).unwrap().as_ref(),
+                    h.last()
+                );
+                all.extend(without_finished_starts(h));
+            }
+            let started = |e: &Value| {
+                e.get("startedAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            all.sort_by_key(started);
+            for limit in [0, 1, 5, 20, 1000] {
+                let mut recent = RecentRuns::new(limit);
+                for env in envs {
+                    recent.add_environment(&state, "s", env).unwrap();
+                    assert!(recent.kept.len() <= limit);
+                }
+                assert_eq!(
+                    recent.into_entries(),
+                    all[all.len().saturating_sub(limit)..],
+                    "round {round}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_that_is_not_utf8_is_an_error_wherever_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let p = state.history_file("s", "dev");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        for text in [
+            &b"\xff\n{\"runId\": \"r1\"}\n"[..],
+            b"{\"runId\": \"r1\"}\n\xff",
+        ] {
+            std::fs::write(&p, text).unwrap();
+            let whole = std::fs::read_to_string(&p).unwrap_err();
+            let expected = BastionError::io(p.display(), whole).to_string();
+            for e in [
+                read_history(&state, "s", "dev").unwrap_err(),
+                last_history_entry(&state, "s", "dev").unwrap_err(),
+                RecentRuns::new(1)
+                    .add_environment(&state, "s", "dev")
+                    .unwrap_err(),
+            ] {
+                assert_eq!(e.to_string(), expected);
+            }
+        }
     }
 
     #[test]

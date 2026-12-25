@@ -22,7 +22,7 @@ variable "target_name" {
 }
 
 variable "region" {
-  description = "Azure location."
+  description = "Azure location. Bastion sets it from the target's region in the stack file."
   type        = string
 }
 
