@@ -366,8 +366,17 @@ pub fn recorded_identity(dir: &Path) -> Option<Value> {
     Some(id.clone())
 }
 
-/// Suite of the deployed render in `dir` when one of its generated files names `image` (an image
-/// digest). `None` too for a render `destroy` synthesized: no deployment ran that.
+/// Suite the application files of a render manifest were rendered from. An infrastructure-only
+/// write keeps those files and names their suite as `applicationSuite`, beside its own `suite`.
+fn application_suite(manifest: &Value) -> Option<&str> {
+    manifest
+        .get("applicationSuite")
+        .or_else(|| manifest.get("suite"))
+        .and_then(Value::as_str)
+}
+
+/// Suite of the deployed application render in `dir` when one of its generated files names `image`
+/// (an image digest). `None` too for a render `destroy` synthesized: no deployment ran that.
 pub fn suite_running_image(dir: &Path, image: &str) -> Option<String> {
     if is_destroy_synthesized(dir) {
         return None;
@@ -379,8 +388,9 @@ pub fn suite_running_image(dir: &Path, image: &str) -> Option<String> {
         .as_array()?
         .iter()
         .filter_map(Value::as_str)
+        .filter(|f| !f.starts_with("infrastructure/"))
         .any(|f| std::fs::read_to_string(dir.join(f)).is_ok_and(|t| t.contains(image)));
-    let suite = v.get("suite")?.as_str()?;
+    let suite = application_suite(&v)?;
     names_image.then(|| suite.to_string())
 }
 
@@ -675,6 +685,13 @@ pub fn write_target_scoped(
         "generated": generated,
         "files": Value::Object(sums),
     });
+    if scope == RenderScope::Infra
+        && has_prev_app
+        && let Some(suite) = old_manifest.as_ref().and_then(application_suite)
+        && suite != ctx.eff.suite
+    {
+        mf["applicationSuite"] = json!(suite);
+    }
     match (scope, has_prev_app, has_infra_files) {
         (RenderScope::Infra, false, _) => {
             mf["scope"] = json!("infrastructure");

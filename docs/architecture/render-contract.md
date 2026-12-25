@@ -17,7 +17,9 @@ rendered/<stack>/<environment>/<target>/
   bastion.render.json        # metadata: stack, environment, target, suite, lock digest,
                              # identity (what destroy acts on: compose project, kube context
                              # and namespace, VM inventory file, infrastructure provider and
-                             # blueprint), generator version, and sha256 of every file written
+                             # blueprint), generator version, and sha256 of every file written;
+                             # `applicationSuite` when an infrastructure-only run under another
+                             # suite kept the application files: the suite those came from
   README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
   <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
   <parameter files>          # generated, listed per target type below

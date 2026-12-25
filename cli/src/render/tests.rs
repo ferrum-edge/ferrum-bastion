@@ -731,4 +731,25 @@ fn a_repeat_scoped_render_writes_nothing() {
         write_target_scoped(&dir, &ctx, t, scope).unwrap();
         assert_eq!(tree(&dir), before, "{scope:?}");
     }
+
+    // An infrastructure-only run under a newer suite keeps the application files, and says which
+    // suite they were rendered from until an application render replaces them.
+    let mut newer = eff.clone();
+    newer.suite = "2099.01.0".into();
+    let next = Context { eff: &newer, ..ctx };
+    let suites = || {
+        let text = std::fs::read_to_string(dir.join(super::MANIFEST_FILE)).unwrap();
+        let m: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (
+            m["suite"].as_str().unwrap().to_string(),
+            super::suite_running_image(&dir, "10.0.0.1"),
+        )
+    };
+    let old = Some("2026.12.0".to_string());
+    for _ in 0..2 {
+        write_target_scoped(&dir, &next, t, RenderScope::Infra).unwrap();
+        assert_eq!(suites(), ("2099.01.0".into(), old.clone()));
+    }
+    write_target_scoped(&dir, &next, t, RenderScope::App).unwrap();
+    assert_eq!(suites(), ("2099.01.0".into(), Some("2099.01.0".into())));
 }
