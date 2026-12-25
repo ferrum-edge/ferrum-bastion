@@ -18,7 +18,7 @@ PID 1, run as a privileged container and reached with the `community.docker.dock
 It stands in for a VM; the playbooks run unchanged from `ansible/`.
 
 1. `yamllint` (ansible/, vm/, this directory), `ansible-lint --offline --strict --profile production`
-   in `ansible/`, `ansible-playbook --syntax-check` of all five playbooks. Then
+   in `ansible/`, `ansible-playbook --syntax-check` of every playbook in `ansible/playbooks/`. Then
    `existing-install.yml` runs `ferrum_host`'s check for a host without an ownership record on the
    controller, against fixture directories and fixture unit states (no target, no Docker): empty
    directories pass; a configuration file (also in a custom `ferrum_edge_config_dir`), a data file
