@@ -218,7 +218,11 @@ impl Session<'_> {
 
     /// The effective environments `--env` selects (all without it) that hold a target `--target`
     /// selects. An unknown environment (BST-1010) or target (BST-1021) is an error.
-    fn environments(&self, loaded: &LoadedStack, catalog: &Catalog) -> Result<Vec<Effective>> {
+    fn environments(
+        &self,
+        loaded: &LoadedStack,
+        effectives: &mut load::Effectives,
+    ) -> Result<Vec<Effective>> {
         let env = self.g().env.as_deref();
         if let Some(env) = env {
             loaded.environment(env)?;
@@ -226,7 +230,7 @@ impl Session<'_> {
         let mut effs = Vec::new();
         for e in &loaded.stack.spec.environments {
             if env.is_none_or(|x| x == e.name) {
-                effs.push(load::effective(loaded, catalog, &e.name)?);
+                effs.push(effectives.take(&e.name)?);
             }
         }
         for t in &self.g().targets {
@@ -1492,7 +1496,8 @@ fn cmd_deploy(
 /// under other names is refused (BST-5207) and destroy finds it. What the record said of an
 /// earlier successful deployment (its run, lock and time) and of data a destroy kept stays
 /// until this run succeeds for the target ([`record_deployments`]); a record of attempts only
-/// names this run.
+/// names this run. A target that `run`, now resumed, has already deployed is no attempt: its
+/// steps are done, and the record keeps saying so, also when the resumed run is cut off again.
 #[allow(clippy::too_many_arguments)]
 fn record_attempts(
     ex: &Executor,
@@ -1570,7 +1575,10 @@ fn record_attempts(
         } else {
             Some(this_attempt_nexus || prior_live_nexus)
         };
-        let nexus_unresolved = this_attempt_nexus || prior_unresolved;
+        let deployed_by_this_run = previous
+            .as_ref()
+            .is_some_and(|r| r.run_id == run.run_id && r.pending_run.is_none());
+        let nexus_unresolved = (this_attempt_nexus && !deployed_by_this_run) || prior_unresolved;
         let vm_nexus_hosts = merged_vm_nexus_hosts(
             &p.eff,
             t,
@@ -1615,7 +1623,7 @@ fn record_attempts(
                 r
             }
         };
-        record.pending_run = Some(run.run_id.clone());
+        record.pending_run = (!deployed_by_this_run).then(|| run.run_id.clone());
         record.save(&p.state)?;
     }
     Ok(())
@@ -2414,6 +2422,8 @@ fn next_kubernetes_record(
 /// ([`state::DeploymentRecord`]), replacing what [`record_attempts`] wrote before the first
 /// step: a target with a failed, pending or interrupted step keeps that record. A verification
 /// in which no check passed (`skipped`) does not undo what the target's other steps deployed.
+/// The run cannot be resumed once it succeeded, so a target that cannot be recorded does not keep
+/// the others from it: the errors are returned together at the end.
 #[allow(clippy::too_many_arguments)]
 fn record_deployments(
     ex: &Executor,
@@ -2425,7 +2435,7 @@ fn record_deployments(
     legacy_k8s: &BTreeMap<String, state::KubernetesRecord>,
     retire_vm_host: &[String],
 ) -> Result<()> {
-    let (stack, env) = (run.stack.as_str(), run.environment.as_str());
+    let mut errors = Vec::new();
     for tc in tcs {
         let t = &tc.target;
         let steps: Vec<&state::StepRecord> =
@@ -2437,104 +2447,135 @@ fn record_deployments(
         {
             continue;
         }
-        let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
-        let (identity, kubernetes, infra_only) = record_parts(
-            ex,
-            p,
-            tc,
-            mode,
-            clusters.get(&t.name).cloned(),
-            previous.as_ref(),
-            legacy_k8s.get(&t.name),
-            true,
-        )?;
-        let vm_hosts = merged_vm_hosts(t, previous.as_ref(), retire_vm_host);
-        // `identify.yml` / `site.yml` already persisted the new host_id for any host accepted via
-        // `--accept-vm-host-id` into `previous.vm_host_ids`, so preserve them here.
-        let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
-        let vm_verified_host_ids = (t.kind == TargetType::Vm)
-            .then(|| merged_vm_verified_host_ids(previous.as_ref(), retire_vm_host));
-        let nexus_key_fingerprint = previous
-            .as_ref()
-            .and_then(|r| r.nexus_key_fingerprint.clone());
-        let mut nexus_storages = previous
-            .as_ref()
-            .map(|r| r.nexus_storages.clone())
-            .unwrap_or_default();
-        if nexus_key_fingerprint.is_some() && nexus_storages.is_empty() {
-            nexus_storages.push("unknown-legacy".to_string());
+        if let Err(e) =
+            record_deployment(ex, p, run, tc, mode, clusters, legacy_k8s, retire_vm_host)
+        {
+            errors.push((&t.name, e));
         }
-        let compose_postgres_created = previous
-            .as_ref()
-            .is_some_and(|r| r.compose_postgres_created);
-        let compose_daemon_id = previous.as_ref().and_then(|r| r.compose_daemon_id.clone());
-        let mut record = state::DeploymentRecord::new(run, &t.name, identity);
-        record.kubernetes = kubernetes;
-        record.vm_hosts = vm_hosts;
-        record.vm_host_ids = vm_host_ids;
-        record.vm_verified_host_ids = vm_verified_host_ids;
-        record.nexus_key_fingerprint = nexus_key_fingerprint;
-        record.nexus_storages = nexus_storages;
-        record.compose_postgres_created = compose_postgres_created;
-        record.compose_daemon_id = compose_daemon_id;
-        // `record_attempts` already resolved any legacy unresolved attempt (and cleared prior
-        // writer state if `--retire-vm-host` retired every recorded VM Nexus host) before setting
-        // this run's `pending_run`, so read the persisted flags directly here.
-        let retired_all_vm_nexus = previous.as_ref().is_some_and(|r| {
-            !r.vm_nexus_hosts.is_empty()
-                && r.vm_nexus_hosts.iter().all(|h| retire_vm_host.contains(h))
-        });
-        let prior_unresolved =
-            !retired_all_vm_nexus && previous.as_ref().is_some_and(|r| r.nexus_unresolved);
-        let deployed_nexus = mode != Mode::Provision
-            && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
-        let prior_live_nexus = !retired_all_vm_nexus
-            && previous
-                .as_ref()
-                .is_some_and(|r| r.nexus_attempted == Some(true));
-        record.nexus_attempted = if mode == Mode::Provision {
-            if retired_all_vm_nexus {
-                Some(false)
-            } else {
-                previous.as_ref().and_then(|r| r.nexus_attempted)
-            }
-        } else {
-            Some(deployed_nexus || prior_live_nexus)
-        };
-        record.nexus_unresolved = if deployed_nexus {
-            false
-        } else {
-            prior_unresolved
-        };
-        record.vm_nexus_hosts = merged_vm_nexus_hosts(
-            &p.eff,
-            t,
-            previous.as_ref(),
-            &ex.allowed_vm_nexus_hosts,
-            retire_vm_host,
-            mode,
-        );
-        record.vm_hosts_retired = if mode == Mode::Provision {
-            previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
-        } else {
-            false
-        };
-        let prior_app_completed = previous.as_ref().is_some_and(|prev| {
-            !never_deployed(prev) && !prev.infra_only && !prev.app_never_deployed
-        });
-        record.infra_only = infra_only;
-        record.app_never_deployed = mode == Mode::Provision && !prior_app_completed;
-        // A provision deploys no application: data a destroy kept is still only kept data.
-        if mode == Mode::Provision {
-            record.data_kept_by = previous.as_ref().and_then(|r| r.data_kept_by.clone());
-        }
-        // Before the record that names it. Without a baseline the record is still what destroy needs.
-        let written = baseline::write(&p.ctx(), t, mode.render_scope(), &record, previous.as_ref());
-        record.baseline_digest = written.as_ref().ok().cloned();
-        record.save(&p.state)?;
-        written?;
     }
-    Ok(())
+    if errors.len() < 2 {
+        return errors.pop().map_or(Ok(()), |(_, e)| Err(e));
+    }
+    let all: Vec<String> = errors
+        .iter()
+        .map(|(name, e)| format!("{name}: {e}"))
+        .collect();
+    let (_, first) = errors.swap_remove(0);
+    Err(BastionError {
+        message: all.join("; "),
+        ..first
+    })
+}
+
+/// [`record_deployments`] of one target.
+#[allow(clippy::too_many_arguments)]
+fn record_deployment(
+    ex: &Executor,
+    p: &Prepared,
+    run: &RunRecord,
+    tc: &TargetCtx,
+    mode: Mode,
+    clusters: &BTreeMap<String, String>,
+    legacy_k8s: &BTreeMap<String, state::KubernetesRecord>,
+    retire_vm_host: &[String],
+) -> Result<()> {
+    let (stack, env) = (run.stack.as_str(), run.environment.as_str());
+    let t = &tc.target;
+    let previous = state::DeploymentRecord::load(&p.state, stack, env, &t.name)?;
+    let (identity, kubernetes, infra_only) = record_parts(
+        ex,
+        p,
+        tc,
+        mode,
+        clusters.get(&t.name).cloned(),
+        previous.as_ref(),
+        legacy_k8s.get(&t.name),
+        true,
+    )?;
+    let vm_hosts = merged_vm_hosts(t, previous.as_ref(), retire_vm_host);
+    // `identify.yml` / `site.yml` already persisted the new host_id for any host accepted via
+    // `--accept-vm-host-id` into `previous.vm_host_ids`, so preserve them here.
+    let vm_host_ids = merged_vm_host_ids(previous.as_ref(), retire_vm_host);
+    let vm_verified_host_ids = (t.kind == TargetType::Vm)
+        .then(|| merged_vm_verified_host_ids(previous.as_ref(), retire_vm_host));
+    let nexus_key_fingerprint = previous
+        .as_ref()
+        .and_then(|r| r.nexus_key_fingerprint.clone());
+    let mut nexus_storages = previous
+        .as_ref()
+        .map(|r| r.nexus_storages.clone())
+        .unwrap_or_default();
+    if nexus_key_fingerprint.is_some() && nexus_storages.is_empty() {
+        nexus_storages.push("unknown-legacy".to_string());
+    }
+    let compose_postgres_created = previous
+        .as_ref()
+        .is_some_and(|r| r.compose_postgres_created);
+    let compose_daemon_id = previous.as_ref().and_then(|r| r.compose_daemon_id.clone());
+    let mut record = state::DeploymentRecord::new(run, &t.name, identity);
+    record.kubernetes = kubernetes;
+    record.vm_hosts = vm_hosts;
+    record.vm_host_ids = vm_host_ids;
+    record.vm_verified_host_ids = vm_verified_host_ids;
+    record.nexus_key_fingerprint = nexus_key_fingerprint;
+    record.nexus_storages = nexus_storages;
+    record.compose_postgres_created = compose_postgres_created;
+    record.compose_daemon_id = compose_daemon_id;
+    // `record_attempts` already resolved any legacy unresolved attempt (and cleared prior
+    // writer state if `--retire-vm-host` retired every recorded VM Nexus host) before setting
+    // this run's `pending_run`, so read the persisted flags directly here.
+    let retired_all_vm_nexus = previous.as_ref().is_some_and(|r| {
+        !r.vm_nexus_hosts.is_empty() && r.vm_nexus_hosts.iter().all(|h| retire_vm_host.contains(h))
+    });
+    let prior_unresolved =
+        !retired_all_vm_nexus && previous.as_ref().is_some_and(|r| r.nexus_unresolved);
+    let deployed_nexus =
+        mode != Mode::Provision && target_may_deploy_nexus(&p.eff, t, &ex.allowed_vm_nexus_hosts);
+    let prior_live_nexus = !retired_all_vm_nexus
+        && previous
+            .as_ref()
+            .is_some_and(|r| r.nexus_attempted == Some(true));
+    record.nexus_attempted = if mode == Mode::Provision {
+        if retired_all_vm_nexus {
+            Some(false)
+        } else {
+            previous.as_ref().and_then(|r| r.nexus_attempted)
+        }
+    } else {
+        Some(deployed_nexus || prior_live_nexus)
+    };
+    record.nexus_unresolved = if deployed_nexus {
+        false
+    } else {
+        prior_unresolved
+    };
+    record.vm_nexus_hosts = merged_vm_nexus_hosts(
+        &p.eff,
+        t,
+        previous.as_ref(),
+        &ex.allowed_vm_nexus_hosts,
+        retire_vm_host,
+        mode,
+    );
+    record.vm_hosts_retired = if mode == Mode::Provision {
+        previous.as_ref().is_some_and(|r| r.vm_hosts_retired)
+    } else {
+        false
+    };
+    let prior_app_completed = previous
+        .as_ref()
+        .is_some_and(|prev| !never_deployed(prev) && !prev.infra_only && !prev.app_never_deployed);
+    record.infra_only = infra_only;
+    record.app_never_deployed = mode == Mode::Provision && !prior_app_completed;
+    // A provision deploys no application: data a destroy kept is still only kept data.
+    if mode == Mode::Provision {
+        record.data_kept_by = previous.as_ref().and_then(|r| r.data_kept_by.clone());
+    }
+    // Before the record that names it. Without a baseline the record is still what destroy needs.
+    let written = baseline::write(&p.ctx(), t, mode.render_scope(), &record, previous.as_ref());
+    record.baseline_digest = written.as_ref().ok().cloned();
+    record.save(&p.state)?;
+    written.map(|_| ())
 }
 
 /// Positively verify that a legacy pre-`baseline/` `deployed/` directory on disk matches the last
@@ -8694,7 +8735,8 @@ fn doctor_stack(s: &Session, catalog: &Catalog) -> Result<Option<(LoadedStack, V
     if let Some(env) = &g.env {
         loaded.environment(env)?;
     }
-    let diags = validate::validate_stack(&loaded, catalog, g.env.as_deref());
+    let mut effectives = load::Effectives::new(&loaded, catalog);
+    let diags = validate::validate_stack_with(&loaded, catalog, g.env.as_deref(), &mut effectives);
     if diags.iter().any(Diagnostic::is_error) {
         return Err(BastionError::from_diagnostics(
             format!(
@@ -8704,7 +8746,7 @@ fn doctor_stack(s: &Session, catalog: &Catalog) -> Result<Option<(LoadedStack, V
             diags,
         ));
     }
-    let effs = s.environments(&loaded, catalog)?;
+    let effs = s.environments(&loaded, &mut effectives)?;
     Ok(Some((loaded, effs)))
 }
 
@@ -8893,7 +8935,7 @@ fn cmd_inventory(s: &Session) -> Result<Report> {
     let (loaded, catalog) = s.load()?;
     let mut envs = Vec::new();
     let mut human = String::new();
-    for eff in s.environments(&loaded, &catalog)? {
+    for eff in s.environments(&loaded, &mut load::Effectives::new(&loaded, &catalog))? {
         let name = &eff.env.name;
         human.push_str(&format!(
             "{name}{}\n",
@@ -9482,6 +9524,34 @@ fn cmd_init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `doctor` selects from the environments its validation merged.
+    #[test]
+    fn doctor_merges_each_environment_once() {
+        use clap::Parser as _;
+        let stack = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kubernetes-api-management/ferrum-stack.yaml");
+        for env in [None, Some("staging")] {
+            let mut args = vec![
+                "ferrum-bastion",
+                "--stack",
+                stack.to_str().unwrap(),
+                "doctor",
+            ];
+            args.extend(env.iter().flat_map(|e| ["--env", *e]));
+            let cli = crate::cli::Cli::try_parse_from(args).unwrap();
+            let runner = crate::runner::FakeRunner::new();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            load::MERGES.take();
+            run(&cli, &runner, &mut out, &mut err, false, &|_| None);
+            let merged = load::MERGES.take();
+            let mut once = merged.clone();
+            once.sort();
+            once.dedup();
+            assert!(!merged.is_empty());
+            assert_eq!(merged.len(), once.len(), "{merged:?}");
+        }
+    }
 
     #[test]
     fn a_run_records_the_identity_parts_it_deployed() {

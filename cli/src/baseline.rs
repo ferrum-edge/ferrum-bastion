@@ -163,7 +163,7 @@ pub fn write(
     let dir = ctx.state.baseline_dir(stack, env).join(&t.name);
     let earlier = previous
         .ok_or_else(|| "there was no deployment record".to_string())
-        .and_then(|r| read(&dir, r));
+        .and_then(|r| read(&dir, r, (stack, env, &t.name)));
     let outputs = ctx.state.outputs_file(stack, env, &t.name);
     let endpoints = gateway_endpoints(&outputs);
 
@@ -389,6 +389,7 @@ fn establish(
             if found { &dir } else { &deployed }.display()
         ));
     };
+    belongs(rec, (stack, env, name)).map_err(|e| format!("{e}; {REDEPLOY}"))?;
     if never_deployed(rec) {
         if found {
             return Err(format!(
@@ -420,7 +421,7 @@ fn establish(
         ));
     }
     let file = dir.join(SPEC_FILE);
-    let spec = read(&dir, rec).map_err(|e| format!("{e}; {REDEPLOY}"))?;
+    let spec = read(&dir, rec, (stack, env, name)).map_err(|e| format!("{e}; {REDEPLOY}"))?;
     if let Some(why) = &spec.application_unknown {
         return Err(format!(
             "what was deployed is not known: when run {} provisioned the infrastructure, {why}; {REDEPLOY}",
@@ -491,10 +492,27 @@ fn establish(
     })))
 }
 
+/// `rec` is the record of the target asked for (stack, environment, name), not one that was
+/// restored or copied from elsewhere.
+fn belongs(rec: &DeploymentRecord, asked: (&str, &str, &str)) -> std::result::Result<(), String> {
+    if (&*rec.stack, &*rec.environment, &*rec.target) == asked {
+        return Ok(());
+    }
+    Err(format!(
+        "the deployment record is of {}/{}/{}, not of {}/{}/{}",
+        rec.stack, rec.environment, rec.target, asked.0, asked.1, asked.2
+    ))
+}
+
 /// The spec of the baseline in `dir` when that is, unchanged, the one `rec` names: the record is
-/// of a successful run and has the digest of the spec, the spec that of the manifest, and the
-/// manifest those of the files.
-fn read(dir: &Path, rec: &DeploymentRecord) -> std::result::Result<DeployedSpec, String> {
+/// of a successful run of the target `asked` for and has the digest of the spec, the spec that of
+/// the manifest, and the manifest those of the files.
+fn read(
+    dir: &Path,
+    rec: &DeploymentRecord,
+    asked: (&str, &str, &str),
+) -> std::result::Result<DeployedSpec, String> {
+    belongs(rec, asked)?;
     if rec.api_version != API_VERSION || rec.kind != "DeploymentRecord" {
         return Err(format!(
             "the deployment record is a {} {}, which this version of ferrum-bastion does not read",
@@ -542,6 +560,20 @@ fn read(dir: &Path, rec: &DeploymentRecord) -> std::result::Result<DeployedSpec,
             named.2,
             named.3
         ));
+    }
+    let application = spec.application.as_ref().map(|a| &a.document);
+    let infrastructure = spec.infrastructure.as_ref().map(|i| &i.document);
+    for doc in application.into_iter().chain(infrastructure) {
+        let of = |pointer| doc.pointer(pointer).and_then(Value::as_str).unwrap_or("?");
+        let (stack, env) = (of("/metadata/name"), of("/spec/environments/0/name"));
+        if (stack, env) != (asked.0, asked.1) {
+            return Err(format!(
+                "{} holds the stack of {stack}/{env}, not of {}/{}",
+                file.display(),
+                asked.0,
+                asked.1
+            ));
+        }
     }
     let manifest = dir.join(render::MANIFEST_FILE);
     if digest_of(&manifest)? != spec.manifest_digest {

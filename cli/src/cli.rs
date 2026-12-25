@@ -25,6 +25,8 @@ With -o json a command prints exactly one JSON object with
 \"apiVersion\": \"bastion.ferrumedge.com/v1alpha1\" and a \"kind\" to stdout. On a nonzero exit it is
   - the command's own report when the command completed and found a problem (for example
     ValidationReport, DoctorReport or VerifyReport);
+  - DeploymentRun with \"code\": \"BST-6005\" and exit 1 when provision, deploy or apply was
+    interrupted once its steps had begun, whatever its \"status\" (also \"partial\");
   - kind Error when the command could not run or complete.
 A wrong command line (exit 2) and a killed process (exit 130) print nothing to stdout.
 Check the exit status first, then whether stdout is empty, then the kind.";

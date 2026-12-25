@@ -212,7 +212,7 @@ Both reports list the baselines in `targets[]`:
 | Situation | `verify` | `drift` |
 |---|---|---|
 | `not-deployed`, or only the infrastructure was provisioned | check `deployed` with `ok: false`; `failed`, exit 1 | item `deployment`, `not-checked` |
-| `unavailable`: the baseline or the deployment record is missing, unreadable, changed since, of another run than the other (restored, or a run was cut off), or written by another version; the kube context or Docker client now selects another cluster or daemon than was deployed to, or one whose identity cannot be read (as in `deploy`, BST-5207; the reason has the recorded one, and nothing is inspected there); or another run changed the deployment during the inspection | check `baseline` with `skipped: true` and an entry in `unverified[]`; `skipped`, exit 4 (1 when another target failed) | item `baseline`, `not-checked` |
+| `unavailable`: the baseline or the deployment record is missing, unreadable, changed since, of another run than the other (restored, or a run was cut off), of another stack, environment or target, or written by another version; the kube context or Docker client now selects another cluster or daemon than was deployed to, or one whose identity cannot be read (as in `deploy`, BST-5207; the reason has the recorded one, and nothing is inspected there); or another run changed the deployment during the inspection | check `baseline` with `skipped: true` and an entry in `unverified[]`; `skipped`, exit 4 (1 when another target failed) | item `baseline`, `not-checked` |
 | A later run that did not succeed replaced or changed the infrastructure files | as deployed | item `infrastructure`, `not-checked` |
 | The target may have infrastructure, but what was provisioned is not known (its part of the baseline was lost) | as deployed; a fleet the blueprint installs: check `baseline`, `skipped`, exit 4 | item `infrastructure`, `not-checked` |
 | Nothing was deployed from this state directory | `Error` BST-7002, exit 1 | the same |
@@ -222,7 +222,12 @@ Both reports list the baselines in `targets[]`:
 A target without a usable baseline is never reported in sync, and `--fail-on-drift` fails on it.
 The next successful `deploy` or `apply` writes a new baseline; for the infrastructure part it takes a
 `provision` or `apply`. A `provision` alone does not bring back an application part that was lost.
-A deployment whose run could not identify its cluster or daemon is checked without that comparison.
+
+**Limit.** The cluster or daemon is compared only when the run that deployed the target could record
+its identity. An account that may not read the `kube-system` namespace records no `clusterUid`, and
+Docker may give no daemon ID. Such a target is checked in whatever its kube context or the Docker
+client selects now: if that was repointed, `verify` and `drift` inspect the wrong place without
+saying so. Deploy with an account that may `get` that namespace to have it compared.
 
 ## Exit codes
 
@@ -232,7 +237,7 @@ A deployment whose run could not identify its cluster or daemon is checked witho
 | 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003), a run record that could not be saved (BST-5015: the run stops, nothing further starts) and a single interrupt (BST-6005), whatever succeeded before |
 | 2 | usage or validation error |
 | 3 | compatibility error (catalog, suite, lockfile missing or stale) |
-| 4 | partial failure (some targets succeeded, some failed), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
+| 4 | partial failure (some targets succeeded, some failed; 1 when the run was interrupted), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
 | 5 | safety policy refused or approval required (protected environment, maintenance window, promotion, destructive confirmation) |
 | 6 | missing dependency (docker, helm, kubectl, ansible-playbook, tofu, a secret-store CLI, or a bundle not embedded in this build) |
 | 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005) |
@@ -246,7 +251,7 @@ exit does not always mean `kind: Error`:
 | What happened | Exit | stdout |
 |---|---|---|
 | The command line is wrong (unknown command or option, invalid value such as `--timeout 1`, no command) | 2 | empty; the message is text on stderr |
-| The command could not run or complete (stack not readable, unknown environment, stale lock, refused by policy, interrupted) | 1, 2, 3, 5 or 6 | `Error`, with the same number in `exit` |
+| The command could not run or complete (stack not readable, unknown environment, stale lock, refused by policy, interrupted; but see `DeploymentRun` below) | 1, 2, 3, 5 or 6 | `Error`, with the same number in `exit` |
 | The command completed and reports a problem | see below | the command's own report |
 | The process was killed (second interrupt, or a signal it cannot handle) | 130, or the signal's | empty |
 
@@ -260,8 +265,9 @@ These reports come with a nonzero exit. Every other report means exit 0 (`diff` 
 | `ValidationReport` with `valid: false` | 2, 3 or 5, by the category of the errors. A file that cannot be read or is not YAML, and an unknown `--env`, give `Error` |
 | `InitResult` with `ready: false` | as `validate` would exit |
 | `LockResult` of `lock --check` with `status` `missing` or `stale` | 3 |
-| `DeploymentRun` with `status` `partial` | 4 |
-| `DeploymentRun` with `status` `failed` or `halted` | the exit of the first failed step (1 when it has none of its own). A refusal before the first step gives `Error` |
+| `DeploymentRun` with `code` `BST-6005`: interrupted once its steps had begun, whatever its `status` (`partial` when a target had succeeded) | 1 |
+| `DeploymentRun` with `status` `partial`, not interrupted | 4 |
+| `DeploymentRun` with `status` `failed` or `halted`, not interrupted | the exit of the first failed step (1 when it has none of its own). A refusal before the first step gives `Error` |
 | `VerifyReport` with `status` `failed`; `skipped` | 1; 4 |
 | `DriftReport` with `--fail-on-drift`, when `drifted` is `true` or `notChecked` is above 0 (0 when everything was checked and is in sync) | 1 |
 | `DestroyResult` with `status` `partial`; `failed` | 4; 1 |
@@ -290,7 +296,7 @@ exit "$code"
 | `LockResult` | lock (`status`: with `--check` `current`, `missing` or `stale`, otherwise `unchanged` or `written`) |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
 | `Plan` | plan (`diagnostics[]`: the same as a render gives for the selected targets, warnings of the render included) |
-| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a provision without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`; `code` `BST-6005` and `message` when it was interrupted) |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a provision without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`; `code` `BST-6005` and `message` when it was interrupted: then exit 1, also with `partial`) |
 | `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`; `targets[]` with `name`, `inStack`, `baseline`, `runId`, `reason` and `pendingRun`, see [Baseline](#baseline-of-verify-and-drift)) |
 | `DiffReport` | diff |
@@ -704,7 +710,7 @@ Rules worth knowing:
 | BST-4104 | frontend TLS cert-manager is not rendered on Kubernetes targets (refused by `validate` and `render`) |
 | BST-4106 | `observability.prometheus.serviceMonitor` is not rendered for a release whose admin API cannot be scraped: the data-plane release (data planes keep the admin API on loopback and hold no admin TLS key), or a release without admin TLS when the chart would need it |
 | BST-4107 | Edge NetworkPolicy admits the admin port only from Foundry/Nexus pods; data planes reach the control plane on the CP/DP gRPC port (50051) only, through Bastion's `ferrum-cp-grpc-from-dp` NetworkPolicy |
-| BST-4110 | the files of a finished run in `deployed/` are no longer as they were rendered, so they do not become the baseline of `verify`, `drift` and `diff`; the deployment itself is recorded. Deploy again |
+| BST-4110 | the files of a finished run in `deployed/` are no longer as they were rendered, so they do not become the baseline of `verify`, `drift` and `diff`; the deployment itself and the other targets of the run are recorded. Deploy again |
 | BST-4111 | the lock names no gateway chart under `kubernetes/helm/vendor/` for the Edge version |
 | BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
 | BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |
