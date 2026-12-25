@@ -319,13 +319,12 @@ pub fn check_nexus_image(
             )));
         }
     }
-    for env in &loaded.stack.spec.environments {
-        for root in [
-            state.deployed_dir(loaded.name(), &env.name),
-            state.baseline_dir(loaded.name(), &env.name),
-        ] {
-            // every directory, so a target since removed from the stack still counts
-            for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+    // Every recorded environment and target: one since renamed or removed from the stack still
+    // tells which commit its image was built from.
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for root in ["deployed", "baseline"] {
+        for env in entries(&state.root.join(root).join(loaded.name())) {
+            for entry in entries(&env.path()) {
                 let dir = entry.path();
                 let Some(suite) = render::suite_running_image(&dir, image) else {
                     continue;
@@ -337,7 +336,7 @@ pub fn check_nexus_image(
                 if ran.is_some_and(|c| c != commit) {
                     return Err(nexus_image_conflict(format!(
                         "Nexus image {image} is what {}/{} runs on suite {suite}, which pins another Nexus commit than the lock ({commit})",
-                        env.name,
+                        env.file_name().to_string_lossy(),
                         entry.file_name().to_string_lossy()
                     )));
                 }
@@ -832,6 +831,9 @@ spec:
         for root in [
             state.deployed_dir("demo", "dev"),
             state.baseline_dir("demo", "dev"),
+            // environments the stack no longer names
+            state.deployed_dir("demo", "renamed"),
+            state.baseline_dir("demo", "renamed"),
         ] {
             let t = root.join("local");
             std::fs::create_dir_all(&t).unwrap();
