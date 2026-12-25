@@ -132,7 +132,7 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin (`NEXUS_PUBLIC_URL`) | none / `8787` / `http://127.0.0.1:8787` |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` (volume `nexus-data`) or `postgres` (`NEXUS_DB_URL` in `nexus.env`) | `sqlite` |
 | `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS` (ferrum-nexus v1.0.0 `server/src/config/index.ts:703`, Nexus default `false`). With `false`, Nexus publishes only while Edge allows public backends only (`FERRUM_EDGE_BACKEND_ALLOW_IPS=public`) | `true` (evaluation); `false` with `compose.production.yaml` |
-| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:f2f98726…` |
+| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:e7642ac3…` |
 
 Product settings this bundle fixes, with their upstream source, are commented inline in
 `compose.yaml`. Notable ones:
