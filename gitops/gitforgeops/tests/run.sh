@@ -3,7 +3,7 @@
 # the dry-run cases run the real script, and T8 runs --execute only with a PATH that holds stubs instead of
 # gh, git, docker, python3 and tar (no real networked tool is reachable), to check step-failure handling.
 #
-#   gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>
+#   gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at GFO_TAG below>
 #
 # Needs: docker with the pinned GitForgeOps image (catalog digest), git, tar. Optional: PYTHON_YAML (an
 # interpreter with PyYAML, for the --stack cases) and PYTHON_JSONSCHEMA (jsonschema + PyYAML, to check the
@@ -13,6 +13,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../../.." && pwd)"
 bootstrap="$repo_root/gitops/gitforgeops/bootstrap.sh"
+readonly GFO_TAG="v1.0.1"
 readonly GFO_SHA="a8e5757b1092228a3aa8e8e170c020801f76e476"
 readonly GFO_IMAGE="docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6"
 
@@ -24,7 +25,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -f "$checkout/.github/scripts/bootstrap_repo_settings.py" ] || { echo "run.sh: --gfo-checkout must be a GitForgeOps checkout" >&2; exit 2; }
-[ "$(git -C "$checkout" rev-parse HEAD)" = "$GFO_SHA" ] || { echo "run.sh: checkout is not at $GFO_SHA (v1.0.1)" >&2; exit 2; }
+[ "$(git -C "$checkout" rev-parse HEAD)" = "$GFO_SHA" ] || { echo "run.sh: checkout is not at $GFO_SHA ($GFO_TAG)" >&2; exit 2; }
 
 # Docker Desktop shares the repository volume but not /private/tmp: keep mounted files under .work/.
 work="$here/.work"
@@ -77,7 +78,7 @@ set -e
 check "T1 dry run exits 0" 0 "$rc"
 check "T1 dry run invoked no gh/git/docker/curl/python/tar/ssh" 0 "$( [ -f "$work/calls.log" ] && wc -l <"$work/calls.log" | tr -d ' ' || echo 0)"
 expect_true "T1 plan: copy at release commit (not gh repo create --template)" has t1 "archive $GFO_SHA | tar -x"
-expect_true "T1 plan: tag-to-SHA check" has t1 "rev-parse 'v1.0.1^{commit}')\" = $GFO_SHA"
+expect_true "T1 plan: tag-to-SHA check" has t1 "rev-parse '$GFO_TAG^{commit}')\" = $GFO_SHA"
 expect_true "T1 plan: gh repo create from the copy" has t1 "gh repo create example-org/gateway-config --private --source . --push"
 expect_true "T1 plan: bootstrap_repo_settings.py plan" has t1 "bootstrap_repo_settings.py --repo example-org/gateway-config --state-writer-app-id 123456 --environment staging --environment production --reviewer second-maintainer            # plan"
 expect_true "T1 plan: bootstrap_repo_settings.py --apply" has t1 "--reviewer second-maintainer --apply"

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Integration test for integrations/migration/onboard.sh on the bundled upstream examples
-# (ferrum-migration v1.0.1 tests/fixtures; examples/README.md lists them as the examples).
+# (tests/fixtures of the current suite's ferrum-migration release; examples/README.md lists them as the
+# examples). Versions, commits and images come from the catalog's current suite.
 #
-#   tests/integration/migration/run.sh --migration-checkout <ferrum-migration checkout at v1.0.1>
+#   tests/integration/migration/run.sh --migration-checkout <ferrum-migration checkout at the suite's tag>
 #
-# Requires: docker, curl, openssl, ferrum-migrate 1.0.1 on PATH (or FERRUM_MIGRATE), the Edge image of
-# catalog/products/edge.yaml. Optional: ANVIL_BIN (Anvil 1.0.0 CLI) for the Anvil acceptance case;
-# PYTHON_JSONSCHEMA (a Python with jsonschema + PyYAML) for the stack-schema check; PYTHON_YAML (PyYAML)
-# for reading the catalog (defaults to PYTHON_JSONSCHEMA, then python3).
+# Requires: docker, curl, openssl, the suite's ferrum-migrate on PATH (or FERRUM_MIGRATE), the Edge image of
+# catalog/products/edge.yaml. Optional: ANVIL_BIN (the suite's Anvil CLI) for the Anvil acceptance case;
+# PYTHON_JSONSCHEMA (a Python with jsonschema + PyYAML) for the stack-schema check.
 #
 # Cases (real containers, everything bound to 127.0.0.1, all removed on exit):
 #   A  NGINX example, steps 1-8, direct-container path, backends simulated at the addresses the example
 #      names (10.0.0.11/12:8080, uploads.internal:9000) on a throwaway Docker network -> expect exit 0
 #   B  NGINX example, same, but backends unreachable -> expect exit 7 (acceptance fails honestly)
 #   C  Kong example (contains refused routes) without --accept-review-required -> expect exit 4, no deploy
-#   D  v1.0.1 env-precedence evidence: validate WITHOUT ferrum.env runs in database mode (fails), and the
+#   D  env-precedence evidence: validate WITHOUT ferrum.env runs in database mode (fails), and the
 #      evaluation container of case A logs the plaintext listener as disabled
 #   E  generated ferrum-stack.yaml validates against schemas/ferrum-stack.v1alpha1.schema.json
 #   F  the source files are unchanged (sha256)
@@ -22,9 +22,9 @@
 #   H  Kong example WITH --accept-review-required, plaintext listener, host-based route, refused route;
 #      backends simulated by Docker network aliases -> expect exit 0, refused placeholder answers 503
 #   I  hand-off to GitForgeOps: `gitforgeops import --from-file` of case A's resources.yaml into a scratch
-#      resource tree, then `gitforgeops validate` on it (pinned GitForgeOps v1.0.1 image, --network none)
+#      resource tree, then `gitforgeops validate` on it (the suite's GitForgeOps image, --network none)
 #      passes, as for the Traefik examples; Envoy, Istio and Kong import, then fail validate on retry.backoff
-#      (GitForgeOps #800)
+#      with GitForgeOps 1.0.1 (GitForgeOps #800, fixed in 1.1.0) and pass with later releases
 #   J  (BASTION_BIN set) Kong example through `--deploy-via bastion`: ferrum-bastion lock + deploy of the
 #      generated stack, curl acceptance through Edge, teardown with ferrum-bastion destroy. The stub
 #      backends are not on the Bastion project network, so the two routes that need them answer 502 and
@@ -43,8 +43,13 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 readonly here repo
 onboard="$repo/integrations/migration/onboard.sh"
-# Pinned fixtures: ferrum-migration v1.0.1 (commit 77d5f430e4c46913db709c200ed7e820552c95e2).
-readonly NGINX_FIXTURE_SHA="0c583df0806b1bdc9785d9a3c3d3122a7298a7df78871440116c623d5d03faa8"
+# shellcheck source=tests/lib/suite-pins.sh
+. "$repo/tests/lib/suite-pins.sh"
+migration_version="$(suite_version "$repo" migration)"
+migration_commit="$(suite_commit "$repo" migration)"
+gfo_version="$(suite_version "$repo" gitforgeops)"
+gfo_image="docker.io/ferrumedge/ferrum-edge-git-forge-ops@$(suite_image_digest "$repo" gitforgeops)"
+readonly migration_version migration_commit gfo_version gfo_image
 # Stub backend image (digest-pinned): python:3.13-alpine.
 readonly STUB_IMAGE="python:3.13-alpine@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8"
 readonly STUB_UID="65532:65532"
@@ -57,7 +62,12 @@ while [ "$#" -gt 0 ]; do
     *) echo "usage: run.sh --migration-checkout DIR" >&2; exit 2 ;;
   esac
 done
-[ -d "$checkout/tests/fixtures/nginx" ] || { echo "run.sh: --migration-checkout must be a ferrum-migration v1.0.1 checkout" >&2; exit 2; }
+[ -d "$checkout/tests/fixtures/nginx" ] || { echo "run.sh: --migration-checkout must be a ferrum-migration v$migration_version checkout" >&2; exit 2; }
+# The fixtures are the ones of the suite's release: its commit is checked out and they are unmodified.
+[ "$(git -C "$checkout" rev-parse HEAD)" = "$migration_commit" ] \
+  || { echo "run.sh: $checkout is not at $migration_commit (ferrum-migration v$migration_version)" >&2; exit 2; }
+[ -z "$(git -C "$checkout" status --porcelain -- tests/fixtures)" ] \
+  || { echo "run.sh: tests/fixtures in $checkout differ from the release commit" >&2; exit 2; }
 
 mkdir -p "$here/.work"
 work="$(mktemp -d "$here/.work/run.XXXXXX")"   # per-invocation under the repository: Docker Desktop does not share every temp directory
@@ -105,15 +115,11 @@ nginx_src="$checkout/tests/fixtures/nginx/nginx.conf"
 kong_src="$checkout/tests/fixtures/kong/kong.yaml"
 # Copy the fixtures so the checkout is never touched; the copies are the "source configuration".
 cp "$nginx_src" "$work/nginx.conf"; cp "$kong_src" "$work/kong.yaml"
-check fixture "$NGINX_FIXTURE_SHA" "$(shasum256 "$work/nginx.conf")" "NGINX fixture is the pinned v1.0.1 file"
+note "INFO fixtures: ferrum-migration v$migration_version at $migration_commit"
 nginx_sha="$(shasum256 "$work/nginx.conf")"; kong_sha="$(shasum256 "$work/kong.yaml")"
 
 note "ferrum-migrate: $("${FERRUM_MIGRATE:-ferrum-migrate}" --version)"
 note "docker: $(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')"
-
-# A Python with PyYAML (ferrum-migrate's own interpreter has it) for reading catalog files.
-PYTHON_YAML="${PYTHON_YAML:-${PYTHON_JSONSCHEMA:-python3}}"
-"$PYTHON_YAML" -I -c 'import yaml' || { echo "run.sh: set PYTHON_YAML to a Python with PyYAML" >&2; exit 2; }
 
 # --- simulated backends at the addresses the NGINX example names -----------------------------------
 created_net_id="$(docker network create --driver bridge --subnet 10.0.0.0/24 --label com.ferrumedge.bastion.purpose=integration-test "$NET")"
@@ -233,8 +239,15 @@ rc="$(run_case it-h "$work/case-h.log" --from kong --input "$work/kong.yaml" --a
 check H 0 "$rc" "Kong example with --accept-review-required: plaintext listener, Host-based and refused routes"
 expect_true H "refused placeholder kong-legacy-admin-refused answered 503" \
   grep -q "^kong-legacy-admin-refused$(printf '\t')refused.*PASS$(printf '\t')503" "$work/it-h/06-acceptance/results.tsv"
-expect_true H "cutover plan names the Kong proxy whose retry policy GitForgeOps v1.0.1 rejects" \
-  grep -q 'This conversion has proxies with a retry policy.* (kong-orders-api)' "$work/it-h/cutover-plan.md"
+# GitForgeOps 1.0.1 rejects imported retry policies (#800); 1.1.0 fixed it. The plan must not repeat
+# the 1.0.1 warning for a suite whose GitForgeOps accepts them (integrations/migration/onboard.sh).
+if [ "$gfo_version" = 1.0.1 ]; then
+  expect_true H "cutover plan names the Kong proxy whose retry policy GitForgeOps v1.0.1 rejects" \
+    grep -q 'This conversion has proxies with a retry policy.* (kong-orders-api)' "$work/it-h/cutover-plan.md"
+else
+  expect_true H "cutover plan does not repeat the GitForgeOps v1.0.1 retry warning for v$gfo_version" \
+    lacks 'so GitForgeOps v1.0.1' "$work/it-h/cutover-plan.md"
+fi
 expect_true H "summary records review-required output accepted for evaluation only" \
   grep -q 'for evaluation only' "$work/it-h/onboarding-summary.md"
 if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
@@ -251,12 +264,6 @@ expect_true H "Kong settings are expressible by ferrum-stack.yaml (ferrum-bastio
   grep -qx yes "$work/it-h/05-evaluation/expressible.txt"
 
 # --- case I ------------------------------------------------------------------------------------------
-gfo_image="$("$PYTHON_YAML" -I -c '
-import sys, yaml
-d = yaml.safe_load(open(sys.argv[1]))
-v = [x for x in d["spec"]["versions"] if x["version"] == "1.0.1"][0]
-i = [x for x in v["images"] if x["variant"] == "default"][0]
-print(i["repositories"][0] + "@" + i["digest"])' "$repo/catalog/products/gitforgeops.yaml")"
 mkdir -p "$work/gfo/repo/resources"
 cp "$work/it-a/02-convert/resources.yaml" "$work/gfo/resources.yaml"
 chmod 0644 "$work/gfo/resources.yaml"
@@ -279,10 +286,11 @@ if [ "$i_rc" = 0 ]; then
 fi
 # The other bundled examples. The Traefik ones validate. Envoy, Istio and Kong carry a retry policy:
 # GitForgeOps v1.0.1 imports them but its validator rejects every proxy with `retry`
-# (`retry.backoff: invalid type: map`, GitForgeOps #800, fixed after v1.0.1); the cutover plan and
-# docs/migration/README.md say so. This pins those statements: a FAIL here means the pinned GitForgeOps
-# changed and the hand-off guidance must be revisited.
-for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 envoy/envoy.yaml:1 istio/istio.yaml:1 kong/kong.yaml:1; do
+# (`retry.backoff: invalid type: map`, GitForgeOps #800, fixed in v1.1.0); the cutover plan and
+# docs/migration/README.md say so. With a later GitForgeOps the same trees must validate, and that
+# guidance must be revised with the suite (docs/guides/new-suite-release.md, section 6).
+if [ "$gfo_version" = 1.0.1 ]; then retry_rc=1; else retry_rc=0; fi
+for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 "envoy/envoy.yaml:$retry_rc" "istio/istio.yaml:$retry_rc" "kong/kong.yaml:$retry_rc"; do
   ex="${item%:*}"; want="${item##*:}"
   pf="${ex%%/*}"
   gd="$work/gfo-$(printf '%s' "$ex" | tr '/.' '--')"
@@ -310,9 +318,9 @@ for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 envoy/envoy.yaml:1 ist
   i_rc=$?
   set -e
   if [ "$want" = 0 ]; then
-    check I 0 "$i_rc" "gitforgeops validate accepts the imported $ex tree (no retry policy)"
+    check I 0 "$i_rc" "gitforgeops validate accepts the imported $ex tree"
   else
-    check I 1 "$i_rc" "gitforgeops v1.0.1 validate rejects the imported $ex tree (known retry.backoff issue)"
+    check I 1 "$i_rc" "gitforgeops v$gfo_version validate rejects the imported $ex tree (known retry.backoff issue)"
     expect_true I "$ex validation fails on retry.backoff" grep -q 'retry.backoff: invalid type: map' "$gd/validate.log"
   fi
 done

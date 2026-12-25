@@ -39,9 +39,10 @@ KIND_NODE_IMAGE="kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553
 EDGE_REPO=docker.io/ferrumedge/ferrum-edge
 FOUNDRY_REPO=docker.io/ferrumedge/ferrum-foundry
 POSTGRES_REPO=docker.io/library/postgres
-catalog_digest() { awk '/- variant: default/ { f = 1 } f && /digest:/ { print $2; exit }' "$1"; }
-EDGE_DIGEST="$(catalog_digest "$ROOT/catalog/products/edge.yaml")"
-FOUNDRY_DIGEST="$(catalog_digest "$ROOT/catalog/products/foundry.yaml")"
+# shellcheck source=tests/lib/suite-pins.sh
+. "$ROOT/tests/lib/suite-pins.sh"
+EDGE_DIGEST="$(suite_image_digest "$ROOT" edge)"
+FOUNDRY_DIGEST="$(suite_image_digest "$ROOT" foundry)"
 POSTGRES_DIGEST="$(awk '/- id: postgres/ { f = 1 } f && /reference:/ { sub(/.*@/, "", $2); print $2; exit }' "$ROOT/catalog/dependencies.yaml")"
 NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.0.0-40e21d0}"
 NEXUS_REPO=""
