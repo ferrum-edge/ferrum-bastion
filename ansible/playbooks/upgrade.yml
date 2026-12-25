@@ -3,8 +3,10 @@
 # Order: control planes one at a time, then gateways/data planes in batches, then Foundry and
 # Nexus. Every host must pass the role's health gate (/health ready) before the next batch
 # starts; max_fail_percentage 0 stops the rollout at the first failure.
-# Database and cp modes and Nexus run forward-only migrations: take the paired backup first
+# Database and cp modes run forward-only migrations on start: take the paired backup first
 # (Edge GET /backup + database dump, Nexus database) and confirm with -e bastion_upgrade_backup_confirmed=true.
+# This playbook neither stops Nexus for that backup nor migrates its database: a Nexus release with
+# migrations refuses to start until its migrate command ran (docs/guides/upgrading.md, section 5).
 # Only hosts whose /etc/ferrum/bastion.json records this stack and environment as managed are upgraded.
 - name: Check host ownership
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus

@@ -20,6 +20,8 @@ repository disagree with what runs, and the change would escape review.
   - New upstream releases never upgrade a stack automatically (ADR-0004).
   - On VMs the Ansible upgrade playbook additionally requires a confirmed backup for components with
     forward-only migrations.
+  - Nexus does not migrate its database on start. The operator stops it, backs up, and runs its
+    migrate command ([docs/guides/upgrading.md](../guides/upgrading.md)); Bastion does none of these.
 - **rollback**: revert the commit that changed the stack and lock, then `deploy`.
   - Edge database mode, the control plane and Nexus run forward-only schema migrations. After one
     has run, rolling back needs the database backup taken before the upgrade; Bastion does not

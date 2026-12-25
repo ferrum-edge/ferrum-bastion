@@ -29,15 +29,24 @@ The CLI also assumed a single suite:
     non-production environment.
 - **`upgradeFrom` defines the upgrade paths.** A suite's `upgradeFrom` lists the older suites a
   stack may move from in place; `verify-catalog.py` refuses a suite that is not older.
+  - It is empty unless the upgrade was run. Each entry needs an `upgradeEvidence` entry naming a dated
+    record in `docs/qualification/` whose section for that move states that the upgrade and the
+    recovery from the backup both passed (`scripts/upgrade_evidence.py`). `allow-upgrade` adds the
+    pair; `promote` and `verify-catalog.py` refuse an entry without it.
   - `ferrum-bastion lock` refuses any other change of `spec.suite` and leaves the lock untouched,
     with exit 3:
     - BST-2004: no supported path;
     - BST-2005: a downgrade.
+  - Nexus publishes no image, so a stack names one built from the pinned commit. When the commit
+    moves, the image digest must move too (BST-2006, exit 3). `lock`, `render`, `plan` and `deploy`
+    compare the digest with the lock on disk, with recorded builds and with the renders deployed for
+    the stack. `destroy`, `status` and `verify` do not, so a wrong image never blocks a removal.
   - `lock` reports a newer current suite (`newerSuite` in `-o json`). It never changes
     `spec.suite` itself (ADR-0004: no automatic upgrades).
 - **`suiteCatalogSha256` replaces `catalogSha256` in the lock.** It covers the selected suite
   file, the pinned version entry of each member product, `dependencies.yaml` and
-  `providers.yaml`. Adding suites or product versions no longer makes other suites' locks stale.
+  `providers.yaml`. It leaves out `upgradeFrom` and `upgradeEvidence`, which say who may move to the
+  suite, not what it deploys. Adding suites or product versions no longer makes other suites' locks stale.
   A lock written before this change reports as stale; `ferrum-bastion lock` rewrites it.
 - **The gateway chart comes from the lock.** Its path is the Edge version's
   `charts[].vendoredPath`, which must lie under `kubernetes/helm/vendor/` (BST-4111).
@@ -56,14 +65,18 @@ The CLI also assumed a single suite:
     - image digests: both registry mirrors must agree, and every platform is checked;
     - release asset checksums, from the release's own checksum files;
     - chart versions and chart git trees;
-    - each product's machine-readable compatibility declarations.
+    - each product's machine-readable compatibility declarations;
+    - Edge's build identity, image users and the Nexus runtime base image, from upstream sources
+      and images.
   - It fails closed: a value it cannot resolve stops it, with nothing guessed. Facts upstream
     publishes only in prose are carried from the previous version and listed under "verify by
     hand".
   - What it writes: only `catalog/` files and, on `promote` and `sync`, the pin sites.
   - What it never does: push, tag, publish, pull images or authenticate.
-  - `new` writes a `candidate` suite with `upgradeFrom: [<current suite>]` and the evidence of
-    each pairing. It refuses a suite whose members do not declare each other.
+  - `new` writes a `candidate` suite with an empty `upgradeFrom` and the evidence of each pairing. It
+    refuses a suite whose members do not declare each other, and writes nothing until every value is
+    resolved. Migration's Edge version, stated only in prose, is given with `--migration-edge`. The
+    checklist covers every product that moved, whichever run added its entry.
   - `promote` makes a candidate stable, which makes it the current suite.
 - **Pins and records.** A pin is a value that must equal the current suite. `scripts/pin-sites.yaml`
   lists the pin sites with a rule each. Image digests, checksums and asset names are unique enough to
@@ -80,7 +93,8 @@ The CLI also assumed a single suite:
     - vendored upstream bytes.
   - Records change only when the tests run again.
 - **Citations are re-verified, not rewritten.** `review` lists Bastion lines citing upstream
-  files (`ferrum-edge@v1.0.1 docs/x.md`) whose files changed between the two tags.
+  files (`ferrum-edge@v1.0.1 docs/x.md`) whose files changed between the two tags. It compares the
+  complete git trees and fails when GitHub returns an incomplete one.
 - `make suite-status` and the scheduled catalog-drift workflow report newer upstream releases.
   Neither edits the catalog nor opens pull requests.
 

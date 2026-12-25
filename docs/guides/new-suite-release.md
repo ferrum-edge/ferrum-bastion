@@ -11,7 +11,8 @@ The commands use `<new>` for the new suite id (`YYYY.MM.N`, newer than every exi
 
 ## Requirements
 
-- Python with `scripts/ci/requirements.txt`.
+- Python with `scripts/ci/requirements.txt`, first on `PATH` as `python3` (a virtual environment
+  will do); `make PYTHON=<python>` for the make targets.
 - `docker buildx` (for `imagetools inspect`; it reads registries and pulls nothing).
 - Network access to GitHub, Docker Hub and GHCR.
 - `gh`, signed in, avoids GitHub's anonymous rate limit; without it the tool uses anonymous HTTPS.
@@ -50,8 +51,14 @@ scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout at <tag>> --tag
 ## 3. Write the candidate suite
 
 ```bash
-scripts/suite-release.py new <new> --latest
+python3 scripts/suite-release.py new <new> --latest --migration-edge <version>
 ```
+
+`--migration-edge` is the Edge version a new Migration release was verified against. Migration states
+it only in prose ([upstream proposal 17](../upstream-proposals.md)): read the release's `README.md` and
+`docs/compatibility.md` and pass what they say. The tool stops without it, and refuses a value that
+the README's "verified against Ferrum Edge" sentence contradicts. Leave it out when Migration does
+not move.
 
 What the tool does:
 - **Adds catalog entries.** Each missing product version is added to
@@ -60,16 +67,22 @@ What the tool does:
   - image digests, checked across both registry mirrors and every platform;
   - binary, CLI archive and wheel checksums from the release's own checksum files;
   - chart versions;
+  - Edge's `buildIdentity`, from the ConfigSync protocol revision in its source;
+  - the user of each published image, and the Nexus runtime base image, from its Dockerfile;
   - the product's machine-readable compatibility declarations, noted in `declaredIn`:
     - Foundry and Alloy: `docs/compatibility.json`;
     - Nexus: `release/compatibility.env`;
     - the contracts `PIN` files;
     - the contracts tag name.
 - **Writes the suite.** `catalog/releases/<new>.yaml` gets `channel: candidate`,
-  `upgradeFrom: [<current suite>]`, and the evidence for each pairing.
+  `upgradeFrom: []` (no upgrade path; see section 7), and the evidence for each pairing.
 - **Regenerates the generated docs** (`scripts/gen-docs.py`): the compatibility matrix lists
   candidates, so `make catalog` passes with the candidate in place. The command fails if the
   generator fails.
+
+**Nothing is written unless everything resolves and forms one compatible set.** A refused run leaves
+the catalog as it was. An entry already in the catalog (from `add-version`, or a hand edit) is
+resolved again and must agree with upstream.
 
 The tool refuses when:
 - a value cannot be resolved (nothing is guessed);
@@ -78,30 +91,28 @@ The tool refuses when:
 - the products do not declare one compatible set.
 
 For example, if Foundry's new release still pins the old Edge, wait for the lagging product's
-release, or pin a matching version with `--set <product>=<version>`. `scripts/suite-release.py derive
-<product> <version>` prints one entry without writing anything.
+release, or pin a matching version with `--set <product>=<version>`.
+`python3 scripts/suite-release.py derive <product> <version>` prints one entry without writing anything.
 
 A candidate is not the current suite: CI stays green, pins stay where they are, and `init` does
 not offer it. A test stack can name it explicitly.
 
 ## 4. Verify by hand
 
-`new` ends with a checklist. Work through it in the same pull request:
+`new` ends with a checklist of every product that moved, whichever run or command added its entry.
+Work through it in the same pull request, with the release notes and the upstream files open, and
+correct the entry where it is wrong:
 
-- **Carried fields.** Some fields have no machine-readable source upstream, so the tool copies them
-  from the previous version and lists them. Today:
-  - Edge's `buildIdentity`;
-  - the Nexus build base image digest;
-  - migration lists;
-  - Migration's Edge pairing, which Migration states only in prose
-    ([upstream proposal 17](../upstream-proposals.md)).
+- **Carried fields.** They have no machine-readable source upstream, so the tool copies them from the
+  previous version: migration lists, and the `base` of the Edge images.
+- **Resolved fields that need a look:** Edge's `buildIdentity` (compare a control plane's log line),
+  image users and the Nexus runtime base when they changed.
+- **Migration's Edge pairing**, as you passed it with `--migration-edge`.
 - **Anvil's Alloy pairing.** Anvil declares none ([upstream proposal 18](../upstream-proposals.md)).
   Its Alloy fixture `PIN` names the Alloy that produced a stored example report: provenance, not a
   requirement, so the tool does not turn it into `requires.alloy` and lists it here. Import a
   diagnostic report from the suite's Alloy into the suite's Anvil before promoting; record the
   result in the pull request.
-
-  Read the release notes and the upstream files, and correct the entry.
 - **Re-resolve independently:**
 
   ```bash
@@ -111,26 +122,30 @@ not offer it. A test stack can name it explicitly.
   It also compares every vendored chart's git tree with the upstream tree at its version's tag.
 
 - **Re-verify citations.** Bastion's docs, bundles and bridge charts cite upstream files at a tag
-  (`ferrum-nexus@v1.0.0 src/index.ts`). For each product that moved:
+  (`ferrum-nexus@v1.0.0 src/index.ts`). For each product that moved (the checklist prints the exact
+  commands):
 
   ```bash
-  scripts/suite-release.py review <product> <old-tag> <new-tag>
+  python3 scripts/suite-release.py review <product> <old-tag> <new-tag>
   ```
 
-  It lists every Bastion line citing a file that changed between the two tags. Re-check each claim
+  It compares the complete file trees of the two tags and lists every Bastion line citing a file that
+  changed. If GitHub does not return a complete tree, it says "incomplete review" and exits 2: that is
+  not a review, so run it again. Re-check each claim
   (environment variables, ports, defaults, endpoints) against the new tag. Update the line, and
   the bundle it describes, when the fact changed.
 - **Bridge charts.** `kubernetes/helm/charts/ferrum-foundry` and `ferrum-nexus` encode upstream
   environment variables and ports. `review` points at their citations; confirm nothing else changed
   in the release notes.
-- **Upgrade paths.** Keep `upgradeFrom` only if every product supports an in-place upgrade from the
-  previous suite's versions. Add older suites only when the release notes say so.
+- **Upgrade notes.** Read whether every product supports an in-place upgrade from the previous suite's
+  versions, and correct [upgrading](upgrading.md) where the products' procedures changed. Leave
+  `upgradeFrom` empty.
 - **Requirements.** Check minimum tool and runtime versions against `catalog/dependencies.yaml`.
 
 ## 5. Promote
 
 ```bash
-scripts/suite-release.py promote <new>
+python3 scripts/suite-release.py promote <new>
 ```
 
 `promote` makes the suite `stable`, so it is current, and runs `sync`. `sync` does three things:
@@ -150,7 +165,7 @@ kubernetes/kustomize/regenerate-base.sh
 make check
 ```
 
-`make catalog` runs `scripts/suite-release.py sync --check`, so a pin left on the old suite fails CI.
+`make catalog` runs `suite-release.py sync --check`, so a pin left on the old suite fails CI.
 - **A rule that matches nothing** also fails. When a pin site moves, update its rule in
   `scripts/pin-sites.yaml`.
 - **A new pin site** (a file that writes a version, tag, commit or suite id) needs a rule in the
@@ -163,28 +178,86 @@ What `sync` never touches:
 
 ## 6. Test the new suite and record it
 
-Run every local suite on the promoted tree. Each results file records the suite and lock digest:
+Run every local suite on the promoted tree. The tests read versions, commits, digests and checksums
+of the current suite from the catalog (`tests/lib/suite-pins.sh`), so a candidate in the catalog does
+not change what they test, and `promote` does. Each results file records the suite and lock digest:
 
 ```bash
 make e2e-compose e2e-kind e2e-cli-compose e2e-cli-kind test-ansible
-tests/integration/migration/run.sh
 ```
+
+Two integration tests need more:
+
+```bash
+# Upstream checkouts at the suite's tags (`python3 scripts/suite-release.py status` lists them).
+git clone --branch <migration-tag> https://github.com/ferrum-edge/ferrum-migration <migration-checkout>
+git clone --branch <gitforgeops-tag> https://github.com/ferrum-edge/ferrum-edge-git-forge-ops <gfo-checkout>
+
+tests/integration/migration/run.sh --migration-checkout <migration-checkout>
+gitops/gitforgeops/tests/run.sh --gfo-checkout <gfo-checkout>
+```
+
+- **Tools.** The Migration test runs the `ferrum-migrate` on `PATH` (or `FERRUM_MIGRATE`): install the
+  suite's version (`docs/migration/README.md`). `ANVIL_BIN`, `BASTION_BIN` and `PYTHON_JSONSCHEMA` add
+  its optional cases.
+- **Checkouts.** The Migration test refuses a checkout at another commit or with changed fixtures.
+- **GitForgeOps retry guidance.** GitForgeOps 1.0.1 rejects an imported `retry.backoff`; later releases
+  accept it (GitForgeOps #800). The test expects whichever fits the suite's release, and fails while the
+  cutover plan still names v1.0.1. When GitForgeOps moves past 1.0.1, remove the limitation from
+  `integrations/migration/onboard.sh`, `integrations/migration/lib/onboard_lib.py` and
+  `docs/migration/README.md`.
 
 Then, in the same pull request:
 
 - **Qualification.** Add a dated record under `docs/qualification/`. Statuses for the new suite rest
   only on that record (ADR-0009).
-- **Upgrade evidence.** Run the [upgrade procedure](upgrading.md) once from the previous suite: a
-  stack deployed on `<from>`, re-locked to `<new>`, deployed and verified. Record it; this is the
-  upgrade evidence ADR-0011 waits for.
 - **Status.** Update the product rows and header of `docs/STATUS.md`, and `docs/benchmarks.md` if
   the measurements were rerun.
 - **Changelog.** Add a `CHANGELOG.md` entry naming the suite and its product versions.
 
 The CLI goldens and fixtures under `cli/tests/` stay on the suite they name, which stays in the
-catalog. Add fixtures for the new suite when its rendered output differs in a way worth pinning.
+catalog. They do not record Bastion's own version, so a version bump leaves them alone. Add fixtures
+for the new suite when its rendered output differs in a way worth pinning. The suite tool's own tests
+rewind a copy of the repository to the first suite, so they do not depend on which suite is current.
 
-## 7. Older suites
+## 7. Offer an upgrade path
+
+A suite starts with `upgradeFrom: []`: `lock` refuses every existing stack that names it (BST-2004), and
+new stacks can use it. That is a complete release. A path is added only after someone ran it:
+
+1. Run the [upgrade procedure](upgrading.md) from `<from>` to `<new>` on a disposable deployment that
+   holds data: a stack deployed on `<from>`, upgraded and verified. Then go back: restore the backup
+   and redeploy `<from>`. Include Edge with a database, and Nexus. `lock` refuses the move until the
+   path is listed, so rehearse with a Bastion built from a local, unmerged edit of `upgradeFrom`.
+2. Record it in `docs/qualification/<YYYY-MM-DD>-<name>.md`, with this section for the move. Write
+   `pass` only for what passed:
+
+   ```markdown
+   ## Suite upgrade <from> to <new>
+
+   - Commit: `<40 hex digits: the Bastion commit that ran it>`
+   - Target: kubernetes (<what it ran on>)
+   - Lock before: `sha256:<64 hex digits>`
+   - Lock after: `sha256:<64 hex digits>`
+   - Upgrade: pass
+   - Recovery: pass
+   ```
+
+   `Target` starts with `compose`, `kubernetes` or `vm`.
+3. List the path:
+
+   ```bash
+   python3 scripts/suite-release.py allow-upgrade <new> <from> --evidence docs/qualification/<record>.md
+   ```
+
+   It checks the record and writes `upgradeFrom` and `upgradeEvidence` into the suite file. `promote`
+   and `make catalog` make the same check, so a hand-written `upgradeFrom` without a record fails CI.
+   The check reads the record; it cannot tell whether the record is true. That is the reviewer's job.
+4. Update `docs/STATUS.md` and the last section of [upgrading](upgrading.md).
+
+Adding a path later does not make the lock of a stack already on `<new>` stale.
+
+## 8. Older suites
 
 Older suites stay in the catalog while stacks may run them. When a suite leaves support:
 - set its `supportStatus` to `deprecated` (`validate` then warns, BST-2003) and fill `endOfSupport`;
