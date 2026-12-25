@@ -171,14 +171,47 @@ registry values before use.
 | `ai-gateway` | postgres, edge (`FERRUM_PLUGIN_SECRET_OPENAI_API_KEY` from an optional Secret), foundry | render + kubeconform only |
 
 Nexus profiles leave `image.digest: ""`: Nexus publishes no image, so you must build or supply one
-(`scripts/build-nexus-image.sh --push <registry>`) and set its digest; rendering fails otherwise.
+and set its digest; rendering fails otherwise. The [hand install](#hand-install-without-bastion) has
+the complete build command.
 Foundry and Nexus NetworkPolicies admit nothing until you list your ingress controller or Gateway
 namespace in `networkPolicy.allowedNamespaceSelectors`.
 
 ## Hand install (without Bastion)
 
+This installs the `api-management` profile with `helm` and `kubectl` only, from the root of the
+extracted bundles archive (or a checkout). For a first look without an identity provider, a load
+balancer or a registry, use the CLI with
+[`examples/kubernetes-evaluation`](../examples/kubernetes-evaluation/ferrum-stack.yaml) instead.
+
+Before you start:
+
+- Edit the files in `kubernetes/helm/values-profiles/api-management/`: `issuerUrl`, `redirectUrl`, `emailDomains`,
+  `allowedGroups` and the host names in `ferrum-foundry.yaml`, the host names in `ferrum-nexus.yaml`,
+  and your ingress controller in both files' `ingress` and `networkPolicy`. oauth2-proxy contacts the
+  issuer when it starts, so Foundry never becomes ready with the example's `idp.example.com`.
+- Register `redirectUrl` with your OIDC provider, and save the client secret to a file only you can
+  read.
+- The gateway's Service is a `LoadBalancer`, and `helm --wait` waits for its address. On a cluster that
+  provisions none, set `service.type: ClusterIP` in `ferrum-edge.yaml`.
+- You need `docker` with buildx, logged in to a registry that your nodes can pull from.
+
 ```bash
-NS=ferrum
+CTX=my-cluster                                              # from `kubectl config get-contexts -o name`
+NS=ferrum                                                   # the values files name this namespace
+NEXUS_IMAGE=registry.example.com/ferrum/ferrum-nexus        # a repository you can push to
+OIDC_CLIENT_ID=ferrum-foundry
+OIDC_CLIENT_SECRET_FILE="$HOME/foundry-oidc-client-secret"  # an absolute path
+
+# Every command below names the cluster; the kubeconfig's current context is never used.
+kubectl() { command kubectl --context "$CTX" "$@"; }
+helm() { command helm --kube-context "$CTX" "$@"; }
+
+# Nexus publishes no image: build the pinned commit for your nodes' platform and push it.
+NEXUS_REF="$(scripts/build-nexus-image.sh --commit 40e21d0fc16af459f0edb4b773d891421b61129a \
+  --tag ferrum-bastion/nexus:1.0.0-40e21d0 --push "$NEXUS_IMAGE" --platform linux/amd64 |
+  sed -n 's/.*"reference":"\([^"]*\)".*/\1/p')"
+echo "${NEXUS_REF:?the Nexus build failed}"
+
 kubectl apply -f kubernetes/manifests/namespace.yaml -f kubernetes/manifests/networkpolicy-baseline.yaml
 
 # Secrets from files (values never on a command line). umask keeps them private.
@@ -195,6 +228,11 @@ kubectl -n $NS create secret generic ferrum-edge-credentials --from-file=admin-j
 kubectl -n $NS create secret generic ferrum-edge-db --from-file=url=edge-db-url
 kubectl -n $NS create secret generic ferrum-foundry-credentials \
   --from-file=jwt-secret=admin-jwt-secret --from-file=trusted-proxy-secret
+printf '%s' "$OIDC_CLIENT_ID" >oidc-client-id
+tr -d '\r\n' <"$OIDC_CLIENT_SECRET_FILE" >oidc-client-secret
+openssl rand -base64 32 | tr -- '+/' '-_' | tr -d '\n' >oidc-cookie-secret
+kubectl -n $NS create secret generic ferrum-foundry-oauth2-proxy --from-file=client-id=oidc-client-id \
+  --from-file=client-secret=oidc-client-secret --from-file=cookie-secret=oidc-cookie-secret
 kubectl -n $NS create secret generic ferrum-nexus-credentials --from-file=secret-key=nexus-secret-key \
   --from-file=admin-jwt-secret --from-file=bootstrap-token=nexus-bootstrap-token
 kubectl -n $NS create secret generic ferrum-nexus-db --from-file=url=nexus-db-url
@@ -216,15 +254,15 @@ helm install ferrum-postgres kubernetes/helm/charts/bastion-postgres -n $NS -f $
 helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway -n $NS -f $P/ferrum-edge.yaml --wait
 helm install ferrum-foundry kubernetes/helm/charts/ferrum-foundry -n $NS -f $P/ferrum-foundry.yaml --wait
 helm install ferrum-nexus kubernetes/helm/charts/ferrum-nexus -n $NS -f $P/ferrum-nexus.yaml \
-  --set image.repository=<your registry>/ferrum-nexus --set image.digest=sha256:<digest> --wait
+  --set image.repository="${NEXUS_REF%@*}" --set image.digest="${NEXUS_REF#*@}" --wait
 
 kubectl -n $NS exec deploy/ferrum-edge-ferrum-gateway -- /app/ferrum-edge health --tls --tls-no-verify --host 127.0.0.1
 ```
 
-The api-management profile expects an OIDC provider for oauth2-proxy (Secret
-`ferrum-foundry-oauth2-proxy` with `client-id`, `client-secret`, `cookie-secret`) and an
-ingress-nginx controller; adjust `issuerUrl`, hosts and selectors first. Keep `secrets/` out of Git
-or use ExternalSecrets.
+The functions `kubectl` and `helm` last until you close the shell; `unset -f kubectl helm` removes
+them. Keep `secrets/` out of Git, or use ExternalSecrets. `tests/release/test_kubernetes_docs.py` runs
+this block against stand-ins for `kubectl`, `helm` and the image build: it proves the order, the
+Secrets and the contexts, not the deployment.
 
 ## Plain manifests (`manifests/`)
 

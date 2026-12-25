@@ -1,6 +1,7 @@
 # Profile: api-management - release ferrum-nexus. PostgreSQL (database nexus).
 # Nexus publishes no image. Build it from the tagged commit (scripts/build-nexus-image.sh
-# --commit 40e21d0fc16af459f0edb4b773d891421b61129a --push <your registry>/ferrum-nexus) and put
+# --commit 40e21d0fc16af459f0edb4b773d891421b61129a --tag ferrum-bastion/nexus:1.0.0-40e21d0
+# --push <your registry>/ferrum-nexus) and put
 # YOUR registry repository and the printed digest here.
 image:
   repository: registry.example.com/ferrum/ferrum-nexus
