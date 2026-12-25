@@ -640,6 +640,11 @@ fn a_repeat_render_replaces_only_what_differs() {
     std::os::unix::fs::symlink(&elsewhere, dir.join("z.txt")).unwrap();
     expect_repaired(&["a.txt", "deploy.sh", "z.txt"]);
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "z");
+    // A second link: the file here is replaced, the other one is not Bastion's.
+    std::fs::hard_link(dir.join("z.txt"), tmp.path().join("second")).unwrap();
+    let linked = tree(&dir)["z.txt"].3;
+    expect_repaired(&["a.txt", "deploy.sh", "z.txt"]);
+    assert_ne!(tree(&dir)["z.txt"].3, linked);
     // A render that was cut off: some files missing, one half written.
     std::fs::remove_dir_all(dir.join("charts")).unwrap();
     std::fs::write(dir.join("gone/later.txt"), "").unwrap();

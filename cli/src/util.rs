@@ -280,8 +280,8 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// [`write_atomic`], unless `path` already is that file: a regular file (not a symlink to one)
-/// with exactly this content and mode. Returns whether it was written.
+/// [`write_atomic`], unless `path` already is that file ([`is_file_with`]). Returns whether it
+/// was written.
 pub fn write_if_changed(path: &Path, data: &[u8], mode: u32) -> Result<bool> {
     if is_file_with(path, data, mode) {
         return Ok(false);
@@ -289,23 +289,30 @@ pub fn write_if_changed(path: &Path, data: &[u8], mode: u32) -> Result<bool> {
     write_atomic(path, data, Some(mode)).map(|()| true)
 }
 
-/// Whether `path` is a regular file (symlinks are not followed) with exactly this content and
-/// mode. What cannot be read is not.
+/// Whether `path` is what [`write_atomic`] would leave there: a regular file (symlinks are not
+/// followed) with exactly this content and mode, owned by the current user and without another
+/// link, through which it could be changed. What cannot be read is not.
 pub fn is_file_with(path: &Path, data: &[u8], mode: u32) -> bool {
     fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64 && has_mode(&m, mode))
+        .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64 && is_own(&m, mode))
         && fs::read(path).is_ok_and(|b| b == data)
 }
 
 #[cfg(unix)]
-fn has_mode(m: &fs::Metadata, mode: u32) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    m.permissions().mode() & 0o7777 == mode
+fn is_own(m: &fs::Metadata, mode: u32) -> bool {
+    is_own_of(m, mode, rustix::process::geteuid().as_raw())
+}
+
+#[cfg(unix)]
+fn is_own_of(m: &fs::Metadata, mode: u32, user: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    m.permissions().mode() & 0o7777 == mode && m.uid() == user && m.nlink() == 1
 }
 
 #[cfg(not(unix))]
-fn has_mode(_m: &fs::Metadata, _mode: u32) -> bool {
-    true
+fn is_own(_m: &fs::Metadata, _mode: u32) -> bool {
+    // Neither owner nor links can be told: write the file anew.
+    false
 }
 
 /// Sequence number of [`write_atomic`]'s temp files within this process.
@@ -467,6 +474,26 @@ mod tests {
             let m = fs::metadata(&same).unwrap().permissions().mode();
             assert_eq!(m & 0o777, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_own_file_with_one_link_is_left_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        assert!(write_if_changed(&p, b"x", 0o644).unwrap());
+        assert!(!write_if_changed(&p, b"x", 0o644).unwrap());
+        // Another user's file (no test can create one: judge this one as another user would).
+        let m = fs::symlink_metadata(&p).unwrap();
+        assert!(is_own_of(&m, 0o644, m.uid()));
+        assert!(!is_own_of(&m, 0o644, m.uid() + 1));
+        // Another link: the file is replaced, and a change through the link no longer reaches it.
+        let link = dir.path().join("link");
+        fs::hard_link(&p, &link).unwrap();
+        assert!(write_if_changed(&p, b"x", 0o644).unwrap());
+        fs::write(&link, b"changed").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"x");
     }
 
     #[test]
