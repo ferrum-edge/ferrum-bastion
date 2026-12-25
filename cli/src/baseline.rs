@@ -282,8 +282,8 @@ fn establish(
             .ok_or_else(|| unreadable(format!("it has no target {name}")))?;
         Ok((eff, t))
     };
-    let application = spec.application.as_ref().map(&read).transpose()?;
-    let infrastructure = spec.infrastructure.as_ref().map(&read).transpose()?;
+    let application = spec.application.as_ref().map(read).transpose()?;
+    let infrastructure = spec.infrastructure.as_ref().map(read).transpose()?;
     let flags = (application.is_some(), infrastructure.is_some());
     let (eff, target) = match (application, infrastructure) {
         // `deploy` and `provision` succeeded with different stacks: each part as it was deployed.
