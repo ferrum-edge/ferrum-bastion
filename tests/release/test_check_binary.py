@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -70,6 +71,28 @@ class CheckBinaryTest(unittest.TestCase):
         ):
             self.assertEqual(done.returncode, 1, done.stdout)
             self.assertIn(message, done.stderr)
+
+    def test_a_failing_inspection_tool_is_never_a_pass(self) -> None:
+        """The tool prints everything that would pass, and then fails."""
+        good = READELF.format(machine="AArch64", needed="libc.so.6", versions="GLIBC_2.28")
+        for option in ("-hW", "-dW", "-VW"):
+            done = self.check("aarch64-unknown-linux-gnu", {"readelf": f'{good}[ "$1" != {option} ]\n'})
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn(f"readelf {option} failed", done.stderr)
+        good = OTOOL.format(load=BUILD_VERSION.format("11.0"), libraries=SYSTEM)
+        for option in ("-l", "-L"):
+            stubs = {"lipo": "echo arm64\n", "otool": f'{good}[ "$1" != {option} ]\n'}
+            done = self.check("aarch64-apple-darwin", stubs)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn(f"otool {option} failed", done.stderr)
+
+    def test_a_missing_tool_is_never_a_pass(self) -> None:
+        bash = shutil.which("bash")
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+            argv = [bash, ROOT / "scripts/release/check-binary.sh", __file__, target]
+            done = subprocess.run(argv, env={"PATH": "/nonexistent"}, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1, done.stdout)
+            self.assertIn("awk is required", done.stderr)
 
 
 if __name__ == "__main__":

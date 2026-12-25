@@ -16,14 +16,27 @@ binary="$1"
 target="$2"
 die() { echo "check-binary: $binary: $*" >&2; exit 1; }
 [ -f "$binary" ] || die "not a file"
+need() { local tool; for tool; do command -v "$tool" >/dev/null 2>&1 || die "$tool is required to inspect it"; done; }
+# inspect <command...>: its output in $report. A failing tool may have printed only a part, so its
+# status is checked before anything is read from the output.
+inspect() { report="$("$@" "$binary")" || die "$* failed"; }
 # newer <a> <b>: version a is higher than version b (major.minor, further parts ignored).
-newer() { awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, "."); exit !(x[1]+0 > y[1]+0 || (x[1]+0 == y[1]+0 && x[2]+0 > y[2]+0)) }'; }
+newer() {
+  local a="$1.0" b="$2.0" a_minor b_minor
+  a_minor="${a#*.}" b_minor="${b#*.}"
+  a="${a%%.*}" b="${b%%.*}" a_minor="${a_minor%%.*}" b_minor="${b_minor%%.*}"
+  [ "$a" -gt "$b" ] || { [ "$a" -eq "$b" ] && [ "$a_minor" -gt "$b_minor" ]; }
+}
+need awk sort
 
 case "$target" in
   *-unknown-linux-gnu)
+    need readelf
     case "$target" in x86_64-*) machine='X86-64' ;; *) machine='AArch64' ;; esac
-    readelf -hW "$binary" | grep -q "Machine:.*$machine" || die "not built for $target"
-    needed="$(readelf -dW "$binary" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+    inspect readelf -hW
+    case "$report" in *Machine:*"$machine"*) ;; *) die "not built for $target" ;; esac
+    inspect readelf -dW
+    needed="$(awk -F'[][]' '/\(NEEDED\)/ { print $2 }' <<<"$report")"
     [ -n "$needed" ] || die "readelf lists no shared libraries"
     for lib in $needed; do
       case "$lib" in
@@ -31,7 +44,8 @@ case "$target" in
         *) die "needs $lib, which a minimal system may not have" ;;
       esac
     done
-    versions="$(readelf -VW "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u | sed 's/^GLIBC_//' || true)"
+    inspect readelf -VW
+    versions="$(awk '{ while (match($0, /GLIBC_[0-9][0-9.]*/)) { print substr($0, RSTART + 6, RLENGTH - 6); $0 = substr($0, RSTART + RLENGTH) } }' <<<"$report" | sort -u)"
     [ -n "$versions" ] || die "readelf lists no glibc symbol versions"
     highest=0.0
     for v in $versions; do if newer "$v" "$highest"; then highest="$v"; fi; done
@@ -39,12 +53,18 @@ case "$target" in
     echo "check-binary: $target needs glibc $highest (limit $MAX_GLIBC) and $(echo "$needed" | tr '\n' ' ')"
     ;;
   *-apple-darwin)
+    need lipo otool
     case "$target" in x86_64-*) arch=x86_64 ;; *) arch=arm64 ;; esac
-    [ "$(lipo -archs "$binary")" = "$arch" ] || die "not built for $target"
-    minimum="$(otool -l "$binary" | awk '$1 == "minos" || (vm && $1 == "version") { print $2; exit } $2 == "LC_VERSION_MIN_MACOSX" { vm = 1 }')"
+    inspect lipo -archs
+    [ "$report" = "$arch" ] || die "not built for $target"
+    inspect otool -l
+    minimum="$(awk '!found && ($1 == "minos" || (vm && $1 == "version")) { print $2; found = 1 } $2 == "LC_VERSION_MIN_MACOSX" { vm = 1 }' <<<"$report")"
     [ -n "$minimum" ] || die "otool shows no deployment target"
     if newer "$minimum" "$MAX_MACOS"; then die "needs macOS $minimum; the limit is $MAX_MACOS"; fi
-    foreign="$(otool -L "$binary" | sed 1d | awk '{ print $1 }' | grep -v -e '^/usr/lib/' -e '^/System/Library/' || true)"
+    inspect otool -L
+    libraries="$(awk 'NR > 1 { print $1 }' <<<"$report")"
+    [ -n "$libraries" ] || die "otool lists no libraries"
+    foreign="$(awk '$1 !~ "^/(usr/lib|System/Library)/"' <<<"$libraries")"
     [ -z "$foreign" ] || die "links $foreign, which macOS does not ship"
     echo "check-binary: $target has deployment target macOS $minimum (limit $MAX_MACOS) and links only system libraries"
     ;;
