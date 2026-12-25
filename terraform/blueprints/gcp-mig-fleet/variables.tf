@@ -22,7 +22,7 @@ variable "target_name" {
 }
 
 variable "region" {
-  description = "GCP region, for example europe-west1."
+  description = "GCP region, for example europe-west1. Bastion sets it from the target's region in the stack file."
   type        = string
 }
 

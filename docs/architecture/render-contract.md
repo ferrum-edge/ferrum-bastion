@@ -34,7 +34,7 @@ Rules:
 
 ## 2. Compose target (`containers/compose/`)
 
-Bundle files: `compose.yaml` plus any `config/` it references. The compose file is static and
+Bundle files: `compose.yaml`, its `compose.*.yaml` overlays and the `config/` they reference. The compose file is static and
 selects services with Compose profiles. All tunables come from `bastion.env` (non-secret) and
 per-service secret env files in `BASTION_SECRETS_DIR` (outside `rendered/`).
 
@@ -96,9 +96,11 @@ Releases, installed in this order (Helm release names are fixed):
 | 2 | `ferrum-foundry` | `kubernetes/helm/charts/ferrum-foundry` (Bastion bridge chart) | |
 | 3 | `ferrum-nexus` | `kubernetes/helm/charts/ferrum-nexus` (Bastion bridge chart) | |
 
-Generated parameter files: `values/<release>.yaml`, plus `manifests/*.yaml` for objects the
-charts do not own (Namespace, ExternalSecret, Lease, NetworkPolicy additions), and
-`deploy.sh` containing the exact `helm upgrade --install` commands in order. Every value it takes
+The charts are copied to `helm/charts/` and `helm/vendor/`. Generated parameter files:
+`values/<release>.yaml`; `manifests/` for objects the charts do not own, each file only when the
+target needs it (`namespace.yaml`, `certificates.yaml`, `external-secrets.yaml`,
+`network-policies.yaml`; the coordination Lease has no file); `deploy.sh`, containing the exact
+`helm upgrade --install` commands in order; and `uninstall.sh`. Every value it takes
 from the stack (context, kubeconfig, namespace, file and release names) is a single-quoted shell
 literal, never shell source: `kubernetes.context` is free text, so it is assigned on its own line
 after `KUBE_CONTEXT`, not as the default of a parameter expansion.
@@ -285,7 +287,8 @@ plane's admin API (the data plane is not trusted to author configuration):
 
 ## 4. VM target (`ansible/`)
 
-Bundle files: `ansible/playbooks/`, `ansible/roles/`, `ansible/ansible.cfg`.
+Bundle files, copied from `ansible/` to the top of the target directory: `playbooks/`, `roles/`,
+`inventories/examples/`, `ansible.cfg`.
 Generated parameter files: `inventory.yml` and `group_vars/all/bastion.yml` (plus
 `group_vars/ferrum_cp/` and `group_vars/ferrum_dp/` in cp-dp mode). With `vm.inventoryFile` there is
 no `inventory.yml` and the group variables go to `playbooks/group_vars/` instead: Ansible reads
@@ -307,7 +310,8 @@ address (the Kubernetes path sets the chart's `grpc.allowPlaintext` instead). Th
 
 Inventory groups: `ferrum_edge` (all gateway hosts), `ferrum_cp`, `ferrum_dp` (cp-dp mode),
 `ferrum_foundry`, `ferrum_nexus`. Entry playbook: `playbooks/site.yml`. Other playbooks:
-`playbooks/verify.yml`, `playbooks/upgrade.yml` (serial, health-gated), `playbooks/remove.yml`.
+`playbooks/identify.yml` (read-only host identity), `playbooks/verify.yml`, `playbooks/drift.yml`,
+`playbooks/upgrade.yml` (serial, health-gated), `playbooks/remove.yml`.
 
 Variables the CLI writes (role defaults document the rest):
 
@@ -349,25 +353,30 @@ secret; a target that runs only control planes is not given `BASTION_SECRET_EDGE
 
 Bastion does not invent a cross-cloud abstraction. Each provider has small composable modules
 under `terraform/modules/<provider>/<module>` and runnable root configurations ("blueprints")
-under `terraform/blueprints/<blueprint>`. Generated parameter files for a target with
-`infrastructure:` set:
+under `terraform/blueprints/<blueprint>`. A target whose `infrastructure:` has
+`ownership: managed` gets, in its rendered directory (section 1):
 
 ```
 infrastructure/
-  <blueprint files, copied>
-  bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
-  backend.tf                 # only if the spec declares a backend; documented non-secret parameters only (BST-3023/3024)
+  blueprints/<blueprint>/      # the working directory (root module) of every tofu/terraform command
+    <blueprint files>          # copied
+    bastion.auto.tfvars.json   # common variables below + spec `variables:` verbatim (+ Edge variables, below)
+    backend.tf                 # only if the spec declares a backend; documented non-secret parameters only (BST-3023/3024)
+  modules/<provider>/<module>/ # every module, copied: blueprints refer to ../../modules/
 ```
 
-Common variables every blueprint accepts (and may ignore if irrelevant):
+With `ownership: existing` nothing is rendered under `infrastructure/`.
+
+Common variables every blueprint accepts (and may ignore if irrelevant). Bastion sets them; a value
+in `infrastructure.variables` is refused (BST-3093):
 
 | Variable | Type | Meaning |
 |---|---|---|
 | `stack_name` | string | metadata.name |
 | `environment` | string | environment name |
 | `target_name` | string | the target's name as a cloud label (lowercase letters, digits, `-`; at most 63), tagged `bastion-target` |
-| `region` | string | target region / location |
-| `labels` | map(string) | merged tags/labels, always including `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` |
+| `region` | string | the target's `region` (`spec.environments[].targets[].region`): the provider region or location. Written only when the target sets it. Every shipped blueprint requires it, and `validate`, `plan` and `render` do not check that: without it, `tofu plan` fails during `provision`. `infrastructure.backend.config.region` is the region of the state bucket and does not set it; `infrastructure.variables.region` is refused (BST-3093) |
+| `labels` | map(string) | `metadata.labels` plus `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`. The blueprint adds the `bastion-target` tag from `target_name` |
 | `ferrum_edge_image` | string | digest-pinned image reference |
 | `ferrum_edge_version` | string | e.g. `1.0.1` |
 | `ferrum_edge_binary_sha256` | map(string) | arch -> sha256 (VM blueprints installing the binary) |
