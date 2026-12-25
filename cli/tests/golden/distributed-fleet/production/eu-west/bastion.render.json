@@ -13,7 +13,7 @@
   ],
   "generator": {
     "name": "ferrum-bastion",
-    "version": "0.1.0"
+    "version": "<BASTION_VERSION>"
   },
   "identity": {
     "context": "prod-eu-west-1",
