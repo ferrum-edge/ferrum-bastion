@@ -1681,6 +1681,7 @@ impl<'a> Executor<'a> {
             StepKind::ComposeUp => {
                 self.compose_ownership(tc)?;
                 self.compose_network_subnet(tc)?;
+                self.compose_nexus_build()?;
                 let recreated = self.compose_remove_detached(tc)?;
                 if !recreated.is_empty() {
                     // Removal can take a stop grace period: check again that the project holds
@@ -3090,6 +3091,43 @@ impl<'a> Executor<'a> {
         }
         let id = out.stdout.trim();
         Ok((!id.is_empty()).then(|| id.to_string()))
+    }
+
+    /// Refuse (BST-2006) a locally built Nexus image whose tag no longer names the image that was
+    /// recorded for the pinned version: a later `build nexus --tag` can reuse the tag for another
+    /// commit, and Compose runs whatever it names. A registry digest needs no such check.
+    fn compose_nexus_build(&self) -> Result<()> {
+        if !compose::profiles(self.ctx.eff).contains(&"nexus")
+            || self.ctx.lock.str_at("/products/nexus/image").is_some()
+        {
+            return Ok(());
+        }
+        let image = self.ctx.nexus_image(true)?;
+        if image.contains("@sha256:") {
+            return Ok(());
+        }
+        let version = self.ctx.product_version("nexus").unwrap_or_default();
+        let recorded = self.ctx.state.nexus_build(&version).and_then(|b| b.id);
+        let spec = CommandSpec::new(
+            "docker",
+            ["image", "inspect", "--format", "{{.Id}}", image.as_str()],
+        )
+        .timeout(COMPOSE_LISTING_TIMEOUT);
+        let out = self.probe(&spec)?;
+        let actual = (!out.timed_out && out.success()).then(|| out.stdout.trim().to_string());
+        let why = match (&recorded, &actual) {
+            (Some(want), Some(got)) if want == got => return Ok(()),
+            (_, None) => format!("the local image {image} cannot be read"),
+            (None, _) => format!("the build record of Nexus {version} names no image ID"),
+            (Some(want), Some(got)) => {
+                format!("{image} is now image {got}, not the {want} that was built")
+            }
+        };
+        Err(BastionError::compat(
+            "BST-2006",
+            format!("the local Nexus {version} image is not known to be the recorded build: {why}"),
+        )
+        .with_hint("run `ferrum-bastion build nexus` again, then deploy"))
     }
 
     /// Refuse (BST-6016) when the project's existing `bastion` network has another subnet than

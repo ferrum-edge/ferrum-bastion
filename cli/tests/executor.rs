@@ -4919,6 +4919,118 @@ fn promotion_needs_every_source_target_deployed_with_the_lock() {
     assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
 }
 
+/// Rolling production back after staging moved on needs staging redeployed and verified under the
+/// reverted lock first (docs/guides/upgrading.md, "Going back").
+#[test]
+fn a_production_rollback_needs_staging_back_on_the_reverted_lock() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let lock = f.dir.join("ferrum-stack.lock");
+    let old = std::fs::read_to_string(&lock).unwrap();
+    let staging = ["deploy", "--env", "staging"];
+    let production = ["deploy", "--env", "production", "--confirm", "production"];
+    for args in [&staging[..], &production[..]] {
+        let (code, doc) = f.json(&vm_fake(), args);
+        assert_eq!(code, 0, "{doc:#}");
+    }
+    // Staging's latest run used another lock, as after an upgrade there.
+    let history = f.state().join("history/edge-gw/staging.jsonl");
+    let before = std::fs::read_to_string(&history).unwrap();
+    let digest =
+        serde_json::from_str::<Value>(before.lines().last().unwrap()).unwrap()["lockDigest"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let newer = format!("sha256:{}", "9".repeat(64));
+    let upgraded = before
+        .replace(&digest, &newer)
+        .replace("\"runId\":\"", "\"runId\":\"upgrade-");
+    std::fs::write(&history, format!("{before}{upgraded}")).unwrap();
+    let fake = FakeRunner::new();
+    let (code, doc) = f.json(&fake, &production);
+    assert_eq!(code, 5, "{doc:#}");
+    assert!(
+        doc.to_string()
+            .contains(&format!("was last deployed with lock {newer}")),
+        "{doc:#}"
+    );
+    assert!(fake.calls().is_empty(), "{:#?}", fake.lines());
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), old);
+    for args in [&staging[..], &production[..]] {
+        let (code, doc) = f.json(&vm_fake(), args);
+        assert_eq!(code, 0, "{doc:#}");
+    }
+}
+
+/// `build nexus --tag` can move a tag to an image of another version. Compose runs whatever the
+/// tag names, so a deployment first compares it with the image ID in the build record.
+#[test]
+fn compose_refuses_a_local_nexus_tag_that_names_another_image() {
+    let f = Fixture::new("local-compose");
+    let key_file = f.dir.join("nexus-key.txt");
+    std::fs::write(&key_file, "compose-nexus-master-key-32-characters!!\n").unwrap();
+    edit_stack(
+        &f,
+        "    foundry:\n      enabled: true           # static auth: refused in protected environments\n",
+        &format!(
+            "    foundry:\n      enabled: true           # static auth: refused in protected environments\n    nexus:\n      enabled: true\n      publicUrl: http://127.0.0.1:8787\n  secrets:\n    nexusSecretKey:\n      file: {}\n",
+            key_file.display()
+        ),
+    );
+    f.lock();
+    let (built, other) = (
+        format!("sha256:{}", "a".repeat(64)),
+        format!("sha256:{}", "b".repeat(64)),
+    );
+    let builds = f.state().join("builds");
+    std::fs::create_dir_all(&builds).unwrap();
+    let record = |id: Option<&str>| {
+        let rec = json!({"product": "nexus", "version": "1.0.0", "commit": "40e21d0",
+            "image": "acme/nexus:current", "id": id, "builtAt": "2026-12-07T00:00:00Z"});
+        std::fs::write(builds.join("nexus-1.0.0.json"), rec.to_string()).unwrap();
+    };
+    let deploy = |tag_names: Option<&str>| {
+        let fake = FakeRunner::new();
+        fake.ok(&["docker", "compose", "version"], "Docker Compose v2.29.0");
+        fake.ok(
+            &["ps", "--all", "--format", "json"],
+            r#"{"Service":"edge","State":"running","Health":"healthy"}
+{"Service":"postgres","State":"running","Health":"healthy"}
+{"Service":"foundry","State":"running","Health":"healthy"}
+{"Service":"nexus","State":"running","Health":"healthy"}
+"#,
+        );
+        let inspect = ["docker", "image", "inspect", "acme/nexus:current"];
+        match tag_names {
+            Some(id) => fake.ok(&inspect, &format!("{id}\n")),
+            None => fake.fail(&inspect, 1, "No such image"),
+        };
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev"]);
+        let up = fake.lines().iter().any(|l| l.contains(" up "));
+        (code, doc.to_string(), up)
+    };
+    record(Some(&built));
+    for (tag_names, why) in [
+        (Some(other.as_str()), "is now image"),
+        (None, "cannot be read"),
+    ] {
+        let (code, doc, up) = deploy(tag_names);
+        assert_ne!(code, 0, "{doc}");
+        assert!(doc.contains("BST-2006") && doc.contains(why), "{doc}");
+        assert!(doc.contains("ferrum-bastion build nexus"), "{doc}");
+        assert!(!up, "{doc}");
+    }
+    record(None);
+    let (code, doc, up) = deploy(Some(&built));
+    assert!(
+        code != 0 && !up && doc.contains("names no image ID"),
+        "{doc}"
+    );
+    record(Some(&built));
+    let (code, doc, up) = deploy(Some(&built));
+    assert!(code == 0 && up, "{doc}");
+}
+
 #[test]
 fn a_run_resumes_only_under_its_own_command_and_targets() {
     let f = vm_gateway_with_two_staging_targets();

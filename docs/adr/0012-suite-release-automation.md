@@ -40,7 +40,8 @@ The CLI also assumed a single suite:
   - Nexus publishes no image, so a stack names one built from the pinned commit. When the commit
     moves, the image digest must move too (BST-2006, exit 3). `lock`, `render`, `plan` and `deploy`
     compare the digest with the lock on disk, with recorded builds and with the renders deployed for
-    the stack. `destroy`, `status` and `verify` do not, so a wrong image never blocks a removal.
+    the stack. A local Compose build has no such digest: `deploy` compares the image ID behind its tag
+    with the build record. `destroy`, `status` and `verify` do not, so a wrong image never blocks a removal.
   - `lock` reports a newer current suite (`newerSuite` in `-o json`). It never changes
     `spec.suite` itself (ADR-0004: no automatic upgrades).
 - **`suiteCatalogSha256` replaces `catalogSha256` in the lock.** It covers the selected suite

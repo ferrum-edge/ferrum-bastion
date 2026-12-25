@@ -98,6 +98,10 @@ old lock, a recorded `build nexus` or a deployed render ties to a different one.
 the printed reference into the stack file and run `ferrum-bastion lock`. Another tag for the same digest
 does not help. `destroy` is not affected.
 
+A Compose deployment of a local build (no reference) fails with the same code when the local tag no
+longer names the image that `build nexus` recorded, for example after another version was built with the
+same `--tag`, or when that image is gone. Run `ferrum-bastion build nexus` again, then deploy.
+
 ### A profile, target type or provider is `planned` or `experimental` (BST-2010 to BST-2015)
 
 `planned` and `unsupported` entries are refused (BST-2010 for profiles, BST-2013 for target types,
