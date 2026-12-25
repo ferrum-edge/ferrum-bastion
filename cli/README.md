@@ -34,7 +34,7 @@ ferrum-bastion deploy --env dev
 | `validate` | JSON Schema, precedence merge (catalog < profile < spec < environment < target) and semantic rules; exit 2 on errors |
 | `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, `suiteCatalogSha256` of that suite's catalog facts, image digests, binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale. A suite change must follow the new suite's `upgradeFrom` (BST-2004) and never go back (BST-2005); the lock is then left untouched. Reports a newer current suite (`newerSuite` in JSON) without changing the stack ([upgrading](../docs/guides/upgrading.md)) |
 | `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
-| `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves |
+| `plan --env E` | ordered steps with `id, target, action, tool, command, dependsOn, ownership, destructive` and waves, with the diagnostics `render` shows for the same targets |
 | `provision --env E [--yes] [--allow-destroy]` | managed infrastructure: `tofu init`, `plan -out=<file>` (in the deployed infrastructure directory), confirmation, the saved plan's owner check (`tofu show -json`; another stack's, environment's or target's state is refused, BST-5204/5205), `apply` of that saved plan; outputs saved for deploy/verify. Protected environments take the confirmation before `init` (BST-5101) and stop after the plan only for one that destroys or replaces resources (BST-5105) |
 | `deploy --env E` | per target, in waves: secrets, database, Edge, Foundry, Nexus, verify (see below) |
 | `apply --env E [--yes] [--allow-destroy]` | `provision` then `deploy` |
@@ -240,7 +240,7 @@ fi
 | `ValidationReport` | validate (`valid`, `diagnostics[]` with `code`, `severity`, `category`, `message`, `path`, `target`, `hint`) |
 | `LockResult` | lock |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
-| `Plan` | plan |
+| `Plan` | plan (`diagnostics[]`: the same as `render` gives for the selected targets, warnings of the render included) |
 | `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a `provision` without managed infrastructure; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
 | `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |

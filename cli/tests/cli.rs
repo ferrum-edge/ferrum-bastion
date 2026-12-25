@@ -261,6 +261,56 @@ fn render_and_plan_documents() {
     assert!(!text.contains("BEGIN"), "{text}");
 }
 
+/// A plan shows what `render` warns about for the selected targets, in text and JSON.
+#[test]
+fn plan_shows_the_render_diagnostics() {
+    let mut codes = std::collections::BTreeSet::new();
+    for (fixture, env) in [
+        ("distributed-monitoring", "production"),
+        ("kubernetes-gateway-monitoring", "dev"),
+        ("kubernetes-api-management", "staging"),
+    ] {
+        let f = Fixture::new(fixture);
+        json(&f, &["lock"]);
+        let (_, inventory) = json(&f, &["inventory", "--env", env]);
+        let targets: Vec<String> = inventory["environments"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let mut selections = vec![vec!["--env", env]];
+        selections.extend(targets.iter().map(|t| vec!["--env", env, "--target", t]));
+        for sel in &selections {
+            let (code, render) = json(&f, &[&["render"][..], sel].concat());
+            assert_eq!(code, 0, "{render:#}");
+            let (code, plan) = json(&f, &[&["plan"][..], sel].concat());
+            assert_eq!(code, 0, "{plan:#}");
+            assert_eq!(plan["diagnostics"], render["diagnostics"], "{sel:?}");
+            let out = bin()
+                .args(["--stack", f.stack().to_str().unwrap()])
+                .args(["--state-dir", f.state().to_str().unwrap()])
+                .arg("plan")
+                .args(sel)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            for d in plan["diagnostics"].as_array().unwrap() {
+                let (code, message) = (d["code"].as_str().unwrap(), d["message"].as_str().unwrap());
+                assert!(
+                    text.contains(code) && text.contains(message),
+                    "{d:#}\n{text}"
+                );
+                codes.insert(code.to_string());
+            }
+        }
+    }
+    assert!(
+        codes.contains("BST-4106") && codes.contains("BST-4107"),
+        "{codes:?}"
+    );
+}
+
 #[test]
 fn missing_env_and_unknown_target_are_usage_errors() {
     let f = Fixture::new("kubernetes-api-management");

@@ -696,7 +696,7 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
         st.command = plan::normalize_portable_base(&st.command, &base);
     }
     let waves = plan::schedule(&p.eff, &s.g().targets);
-    let render_digest = plan::render_digest(&ctx, &s.selected(&p.eff), &base)?;
+    let (render_digest, rendered) = plan::render_digest(&ctx, &s.selected(&p.eff), &base)?;
     let mut human = format!(
         "Plan for {}/{} (lock {}, render {})\n",
         ctx.stack(),
@@ -714,10 +714,13 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
             st.command
         ));
     }
-    human.push_str(&diag_lines(&p.warnings));
+    // What `render` reports: findings about the stack, then those of rendering each target.
+    let mut diags = p.warnings.clone();
+    diags.extend(rendered);
+    human.push_str(&diag_lines(&diags));
     let mut doc = plan::plan_document(&ctx, &steps, &waves);
     doc["renderDigest"] = json!(render_digest);
-    doc["diagnostics"] = json!(p.warnings);
+    doc["diagnostics"] = json!(diags);
     let body = doc
         .as_object()
         .cloned()
@@ -1006,7 +1009,7 @@ fn cmd_deploy(
     let selected_targets = s.selected(&p.eff);
     let selected: Vec<String> = selected_targets.iter().map(|t| t.name.clone()).collect();
     let base = format!("{}/", p.loaded.dir.display());
-    let render_digest =
+    let (render_digest, _) =
         plan::render_digest_for_scope(&ctx, &selected_targets, &base, mode.render_scope())?;
     let run = match &flags.resume {
         Some(id) => {
