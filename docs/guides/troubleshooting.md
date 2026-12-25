@@ -386,6 +386,11 @@ verification. When no check passed and at least one was skipped (for example eve
 fleet behind an internal load balancer), the target is reported as not verified (`skipped`), and
 `verify` and `deploy` exit 4. Run `verify` from a machine that can reach the endpoints.
 
+A skipped check named `baseline` means that `verify` does not know what was deployed, or that the
+kube context or Docker client now selects another cluster or daemon than the one deployed to; the
+detail says which. Select the right one, or deploy again
+([Baseline](../../cli/README.md#baseline-of-verify-and-drift)).
+
 BST-7002 means the state directory holds no deployment of this stack and environment. `verify`,
 `drift` and `diff` compare with the last successful deployment recorded there, whatever the stack
 says since, and `status` and `destroy` need that state too, so run them with the same

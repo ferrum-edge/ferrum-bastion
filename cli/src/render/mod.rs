@@ -705,6 +705,103 @@ pub fn write_target_scoped(
     Ok(diags)
 }
 
+/// Copy the files a run of `scope` used from `deployed`, and with `kept` the other part of the
+/// target from there, into the new directory `out`. Only files their manifests list are copied,
+/// and only as listed. Writes the manifest of the result, as [`write_target_scoped`] would, and
+/// returns its text.
+pub fn snapshot_files(
+    deployed: &Path,
+    kept: Option<&Path>,
+    scope: RenderScope,
+    out: &Path,
+) -> Result<Vec<u8>> {
+    let changed = |file: &Path, why: &str| {
+        BastionError::failure("BST-4110", format!("{} {why}", file.display()))
+    };
+    let read_manifest = |dir: &Path| -> Result<(Vec<u8>, Value)> {
+        let file = dir.join(MANIFEST_FILE);
+        let text = std::fs::read(&file).map_err(|e| BastionError::io(file.display(), e))?;
+        match serde_json::from_slice::<Value>(&text) {
+            Ok(v) if v.get("files").is_some_and(Value::is_object) => Ok((text, v)),
+            _ => Err(changed(&file, "lists no files")),
+        }
+    };
+    let (text, mut manifest) = read_manifest(deployed)?;
+    let other = kept
+        .map(|d| read_manifest(d).map(|(_, m)| (d, m)))
+        .transpose()?;
+    // The README describes the application, or the infrastructure when there is only that.
+    let in_scope = |p: &str| match scope {
+        RenderScope::Full => true,
+        RenderScope::App => !p.starts_with("infrastructure/"),
+        RenderScope::Infra => {
+            p.starts_with("infrastructure/") || (p == "README.md" && other.is_none())
+        }
+    };
+    let (mut files, mut generated) = (Map::new(), Vec::new());
+    let mut identity = Map::new();
+    let parts = std::iter::once((deployed, &manifest, true))
+        .chain(other.iter().map(|(d, m)| (*d, m, false)));
+    for (dir, m, new) in parts {
+        for (rel, sum) in m["files"].as_object().into_iter().flatten() {
+            if in_scope(rel) != new {
+                continue;
+            }
+            let (from, to) = (dir.join(rel), out.join(rel));
+            if !safe_rel(rel) {
+                return Err(changed(&from, "is outside the render directory"));
+            }
+            if let Some(parent) = to.parent() {
+                create_dir(parent)?;
+            }
+            std::fs::copy(&from, &to).map_err(|e| BastionError::io(from.display(), e))?;
+            let bytes = std::fs::read(&to).map_err(|e| BastionError::io(to.display(), e))?;
+            if sum.as_str() != Some(&format!("sha256:{}", sha256_hex(&bytes))) {
+                return Err(changed(&from, "is no longer as it was rendered"));
+            }
+            files.insert(rel.clone(), sum.clone());
+        }
+        let listed = m["generated"].as_array().into_iter().flatten();
+        generated.extend(
+            listed
+                .filter(|g| g.as_str().is_some_and(|g| in_scope(g) == new))
+                .cloned(),
+        );
+        for (k, v) in m["identity"].as_object().into_iter().flatten() {
+            if ((k == "infrastructure") == (scope == RenderScope::Infra)) == new {
+                identity.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    // Everything in `deployed` is this run's: its manifest stays as it is.
+    let whole = other.is_none()
+        && manifest["files"]
+            .as_object()
+            .is_some_and(|f| f.len() == files.len());
+    let text = if whole {
+        text
+    } else {
+        let has_infra = files.keys().any(|k| k.starts_with("infrastructure/"));
+        generated.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        manifest["files"] = Value::Object(files);
+        manifest["generated"] = Value::Array(generated);
+        manifest["identity"] = Value::Object(identity);
+        match (scope, other.is_some()) {
+            (RenderScope::Infra, false) => manifest["scope"] = json!("infrastructure"),
+            (RenderScope::App, _) if !has_infra => manifest["scope"] = json!("application"),
+            _ => {
+                if let Some(m) = manifest.as_object_mut() {
+                    m.remove("scope");
+                }
+            }
+        }
+        pretty_json(&manifest).into_bytes()
+    };
+    create_dir(out)?;
+    write_if_changed(&out.join(MANIFEST_FILE), &text, 0o644)?;
+    Ok(text)
+}
+
 /// Directory of one target below an output root.
 pub fn target_dir(out: &Path, stack: &str, env: &str, target: &str) -> PathBuf {
     out.join(stack).join(env).join(target)
