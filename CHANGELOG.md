@@ -310,6 +310,10 @@ All notable changes to this project are documented here. The format follows
 - Resuming a partly failed run no longer marks the targets it had already deployed as attempts.
 - When the files of one target cannot be kept as its baseline (BST-4110), the other targets of the
   run are still recorded.
+- A Compose deployment checks the local Nexus image that its rendered `bastion.env` names, so a build
+  recorded meanwhile cannot make the check (BST-2006) pass or be skipped.
+- A retry after an interrupted deployment is no longer refused with BST-2006 because of files that the
+  interrupted run left behind.
 - `build nexus` no longer falls back to the current suite when the stack is missing where named
   (also with `--env` alone), unreadable or invalid.
 - The upgrade guide: Foundry has no database, Nexus needs an explicit migration with every instance
