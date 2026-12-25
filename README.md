@@ -32,9 +32,10 @@ Ansible, OpenTofu/Terraform) and runs those tools.
 
 ## Status
 
-The first public release is 1.4.0. The [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases)
-lists what is published: programs for Linux and macOS and an archive of the bundles. There is no
-container image and no package. The [support policy](docs/support-policy.md) says which releases are
+Version 1.4.0 is the first public release. A version is available only when the
+[releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists it; until 1.4.0 is there,
+[build from source](docs/guides/installation.md#build-from-source). A release has programs for Linux and
+macOS and an archive of the bundles; there is no container image and no package. The [support policy](docs/support-policy.md) says which releases are
 supported and what stays compatible.
 
 No target is `qualified`. Some targets were exercised against real Docker Compose and a real kind
@@ -133,8 +134,8 @@ This deploys Edge (database mode, with an evaluation PostgreSQL) and Foundry on 
 You need Docker Engine 25 or later with Compose v2 (the `docker compose` plugin 2.24 or later, or
 a standalone `docker-compose`), and free ports 8000, 8443, 9000 and 3000 on `127.0.0.1`.
 
-[Install the CLI](docs/guides/installation.md) first. That leaves you in the extracted bundles
-directory, where these commands start:
+[Install the CLI](docs/guides/installation.md) first, from a release or from source. That leaves you in the extracted bundles
+directory or in the checkout, where these commands start:
 
 ```bash
 cp -R examples/local-compose ~/ferrum-demo
@@ -168,7 +169,9 @@ run, follow the [Kubernetes quick start](docs/guides/getting-started-kubernetes.
 ## Installation
 
 [Installing the CLI from a release](docs/guides/installation.md) has the commands to download, verify
-and install it, without a Git checkout or a Rust toolchain:
+and install it, without a Git checkout or a Rust toolchain. They work for the versions that the
+[releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists; for anything else,
+[build from source](docs/guides/installation.md#build-from-source).
 
 | Platform | Minimum system |
 |---|---|
@@ -178,7 +181,6 @@ and install it, without a Git checkout or a Rust toolchain:
 - `SHA256SUMS` lists every file and is signed by this repository's release workflow for one exact tag;
   each archive also has SLSA build provenance. The guide verifies both.
 - The bundles archive holds the examples, the native bundles and the documentation of that version.
-- To run unreleased code, [build from source](docs/guides/installation.md#build-from-source).
 
 The CLI calls these tools; it never bundles them. Minimum versions come from
 [`catalog/dependencies.yaml`](catalog/dependencies.yaml):
