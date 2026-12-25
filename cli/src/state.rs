@@ -1022,8 +1022,9 @@ impl DeploymentRecord {
                 .any(|s| s == "referenced" || s == "unknown-legacy")
     }
 
-    /// The record of `target`; `None` when there is none. A record that cannot be read is an
-    /// error (BST-5013): what is running is never guessed.
+    /// The record of `target`; `None` when there is none. A record that cannot be read, or that is
+    /// of another target (restored or copied into the wrong place), is an error (BST-5013): what is
+    /// running is never guessed, and nothing acts on what another environment runs.
     pub fn load(
         state: &StateDir,
         stack: &str,
@@ -1036,13 +1037,19 @@ impl DeploymentRecord {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(BastionError::io(p.display(), e)),
         };
-        serde_json::from_str(&text).map(Some).map_err(|e| {
-            BastionError::failure(
-                "BST-5013",
-                format!("deployment record {} cannot be read: {e}", p.display()),
-            )
-            .with_hint("restore it from a backup of the state directory, or deploy the target again, which writes it anew")
-        })
+        let refused = |why: String| {
+            BastionError::failure("BST-5013", format!("deployment record {} {why}", p.display()))
+                .with_hint("restore the target's own record from a backup of the state directory. Without one, check what is running, move the file away and deploy the target again")
+        };
+        let rec: DeploymentRecord =
+            serde_json::from_str(&text).map_err(|e| refused(format!("cannot be read: {e}")))?;
+        if (&*rec.stack, &*rec.environment, &*rec.target) != (stack, env, target) {
+            return Err(refused(format!(
+                "is of {}/{}/{}, not of {stack}/{env}/{target}",
+                rec.stack, rec.environment, rec.target
+            )));
+        }
+        Ok(Some(rec))
     }
 
     pub fn save(&self, state: &StateDir) -> Result<()> {
@@ -1529,7 +1536,22 @@ mod tests {
             recorded_targets(&state, "shop", "staging").unwrap(),
             vec!["eu".to_string()]
         );
-        std::fs::write(state.deployment_record_file("shop", "staging", "eu"), "{").unwrap();
+        // Of another stack, environment or target, it is nobody's.
+        let file = state.deployment_record_file("shop", "staging", "eu");
+        for (stack, env, target) in [
+            ("shop", "production", "eu"),
+            ("shop", "staging", "us"),
+            ("blog", "staging", "eu"),
+        ] {
+            let copy = state.deployment_record_file(stack, env, target);
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(&file, copy).unwrap();
+            let e = DeploymentRecord::load(&state, stack, env, target).unwrap_err();
+            assert_eq!(e.code, "BST-5013");
+            let why = format!("is of shop/staging/eu, not of {stack}/{env}/{target}");
+            assert!(e.message.ends_with(&why), "{}", e.message);
+        }
+        std::fs::write(&file, "{").unwrap();
         let e = DeploymentRecord::load(&state, "shop", "staging", "eu").unwrap_err();
         assert_eq!(e.code, "BST-5013");
     }

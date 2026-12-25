@@ -491,7 +491,7 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   - when destroying the whole environment, a record or deployed render of a target the stack no
     longer has.
 
-  A record that cannot be read stops deploy and destroy (BST-5013). A target destroyed without
+  A record that cannot be read, or that is of another target, stops deploy and destroy (BST-5013). A target destroyed without
   a failed action loses its deployed render (`.bastion/deployed/<stack>/<env>/<target>`), so a
   targeted or partial destroy leaves nothing that a later destroy, `status`, `drift` or `diff`
   would take for a running deployment. With `--delete-data` it loses its record too. Without
@@ -715,7 +715,7 @@ Rules worth knowing:
 | BST-4112 | render refuses a cp-dp gRPC TLS Secret it cannot name (server or data-plane CA) instead of falling back to plaintext or the server Secret |
 | BST-4113 | render refuses a data-plane target with no control-plane URL (validate reports the topology, BST-3072) |
 | BST-5002 / 5003 | Kubernetes Lease held by another run, lost race, or lost during the run ("Lease lost": taken by another run, gone, or a renewal Conflict) / Lease unreadable |
-| BST-5013 | a deployment record (`.bastion/deployments/<stack>/<env>/<target>.json`) cannot be read; deploy and destroy stop (exit 1) |
+| BST-5013 | a deployment record (`.bastion/deployments/<stack>/<env>/<target>.json`) cannot be read, or is of another stack, environment or target (copied or restored into the wrong place); deploy, destroy and status stop (exit 1) |
 | BST-5014 | `--retire-vm-host`: invalid hostname, used with `provision` or without a selected Ansible-managed VM target, or names a host still declared in inline `vm.hosts` or external `vm.inventoryFile` |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |

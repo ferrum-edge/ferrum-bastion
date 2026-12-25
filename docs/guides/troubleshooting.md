@@ -813,11 +813,13 @@ label, or if legacy untargeted objects exist on a different Docker daemon (for e
 changing `DOCKER_HOST` or the active Docker context) or without prior local target state. Point
 Docker back to the original daemon or remove the conflicting project first.
 
-### `deployment record ... cannot be read` (BST-5013, exit 1)
+### `deployment record ... cannot be read`, or `... is of ..., not of ...` (BST-5013, exit 1)
 
 A file under `.bastion/deployments/<stack>/<env>/` is not a deployment record (truncated, or
-edited by hand). Deploy and destroy stop rather than guess what runs. Restore it from a backup
-of the state directory, or deploy the target again, which writes it anew.
+edited by hand), or it is the record of another stack, environment or target (copied or restored
+into the wrong place). Deploy, destroy and status stop rather than guess what runs or act on what
+another environment runs. Restore the target's own record from a backup of the state directory.
+Without one, check what is running, move the file away and deploy the target again.
 
 ### Retiring or replacing a VM host (`BST-6015`, `BST-5014`)
 

@@ -305,6 +305,11 @@ All notable changes to this project are documented here. The format follows
   workload list without items, and infrastructure it cannot compare. It compares workloads also when
   the Helm values cannot be read.
 - `verify` after a failed run expects the hosts and endpoints of the last successful one.
+- Every command refuses a deployment record of another stack, environment or target, such as one
+  restored into the wrong place (BST-5013). `status` took it for a deployment.
+- Resuming a partly failed run no longer marks the targets it had already deployed as attempts.
+- When the files of one target cannot be kept as its baseline (BST-4110), the other targets of the
+  run are still recorded.
 - `build nexus` no longer falls back to the current suite when the stack is missing where named
   (also with `--env` alone), unreadable or invalid.
 - The upgrade guide: Foundry has no database, Nexus needs an explicit migration with every instance

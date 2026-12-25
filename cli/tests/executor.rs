@@ -4127,6 +4127,19 @@ fn a_baseline_restored_into_another_environment_is_none() {
         "qa",
         "is of demo/dev/local, not of demo/qa/local",
     );
+    assert!(fake.calls().is_empty(), "{:?}", fake.lines());
+    // Every other command names the same cause; `status` would report it as deployed.
+    for args in [
+        &["destroy", "--env", "qa", "--confirm", "qa"][..],
+        &["deploy", "--env", "qa"],
+        &["status", "--env", "qa"],
+    ] {
+        let (code, doc) = f.json(&fake, args);
+        assert_eq!((code, &doc["code"]), (1, &json!("BST-5013")), "{doc:#}");
+    }
+    let changed = |l: &String| l.contains(" up ") || l.contains(" down ");
+    assert!(!fake.lines().iter().any(changed), "{:?}", fake.lines());
+    let fake = compose_fake(&healthy);
     // Nor when only the stacks in it are of the other environment.
     edit_json(&record, &|v| v["environment"] = json!("qa"));
     edit_json(&dir.join("bastion.deployed.json"), &|v| {
