@@ -4898,7 +4898,7 @@ impl Actions<'_> {
 
     /// Run `spec` as an action; whether it succeeded.
     fn run(&mut self, target: &str, spec: &CommandSpec) -> bool {
-        let r = self.ex.run(spec).map(|_| ());
+        let r = self.ex.run_for_status(spec.clone());
         let ok = r.is_ok();
         self.act(target, spec.display(), r);
         ok
@@ -6052,7 +6052,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
     let init = tc.tofu(&["init", "-input=false"]);
     let mut apply_succeeded = false;
     let r = init
-        .map(|i| ex.run(&i).map(|_| ()))
+        .map(|i| ex.run_for_status(i))
         .unwrap_or(Ok(()))
         .and_then(|_| {
             // If `backend "local"` used an HCL interpolation (`${...}`), OpenTofu resolved the
@@ -6065,7 +6065,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             }
             Ok(())
         })
-        .and_then(|_| ex.run(&pl).map(|_| ()))
+        .and_then(|_| ex.run_for_status(pl))
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
         .and_then(|out| {
@@ -6099,7 +6099,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             if deleted == 0 && destroy_applied {
                 Ok(())
             } else {
-                ex.run(&ap).and_then(|_| {
+                ex.run_for_status(ap).and_then(|_| {
                     apply_succeeded = true;
                     // Immediately persist `<target>/infra-destroy-apply` (bound to this target's
                     // infrastructure identity) before `tofu state list` or any later target runs,

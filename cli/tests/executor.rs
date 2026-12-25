@@ -876,6 +876,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 stderr: "psql: error: connection to server failed".into(),
                 timed_out: false,
                 duration_ms: 0,
+                ..Default::default()
             };
         }
         let argv = spec.argv();
@@ -15407,6 +15408,7 @@ fn retrying_destroy_never_treats_synthesized_sqlite_render_as_deployment_history
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(
         &fake_fail,
@@ -15968,6 +15970,7 @@ fn failed_deploy_never_promotes_destroy_synthesized_sqlite_render_to_history() {
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(
         &fake_destroy_fail,
@@ -15995,6 +15998,7 @@ fn failed_deploy_never_promotes_destroy_synthesized_sqlite_render_to_history() {
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(&fake_deploy_fail, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
@@ -16416,6 +16420,7 @@ fn failed_fresh_runner_sqlite_deploy_never_erases_storage_less_marker_on_destroy
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(&fake_fail, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
@@ -16777,6 +16782,7 @@ fn failed_fresh_runner_sqlite_deploy_on_pre_marker_cluster_preserves_key_on_dest
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(&fake_fail, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");

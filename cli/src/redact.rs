@@ -128,6 +128,35 @@ impl Redactor {
         out
     }
 
+    /// The part of `text` that is safe to redact and show when an unknown beginning of it was cut
+    /// off. The cut may have gone through a registered value, whose remaining end matches nothing:
+    /// as many bytes as such a remainder can have are dropped, and the rest of any whole value
+    /// that would then be cut in turn. Text too short to tell is dropped altogether.
+    pub fn after_cut<'t>(&self, text: &'t str) -> &'t str {
+        let values = self.ordered();
+        let Some(longest) = values.first().map(String::len) else {
+            return text;
+        };
+        if text.len() < longest.saturating_mul(2) {
+            return "";
+        }
+        let bytes = text.as_bytes();
+        let mut start = longest - 1;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        // Move past every value that begins before `start` and ends after it.
+        while let Some(end) = values.iter().find_map(|v| {
+            let v = v.as_bytes();
+            (start.saturating_sub(v.len() - 1)..start)
+                .find(|a| bytes[*a..].starts_with(v))
+                .map(|a| a + v.len())
+        }) {
+            start = end;
+        }
+        text.get(start..).unwrap_or_default()
+    }
+
     /// Redact every string (and object key) of a JSON document.
     pub fn redact_value(&self, v: &serde_json::Value) -> serde_json::Value {
         use serde_json::Value;
@@ -294,5 +323,42 @@ mod tests {
             }
         });
         assert_eq!(r.ordered().len(), r.len());
+    }
+
+    /// Wherever output is cut, no part of a value (or of its base64 form, or of a short line of
+    /// a multi-line value) that was whole in the output is shown.
+    #[test]
+    fn no_part_of_a_value_survives_a_cut() {
+        let r = Redactor::new();
+        let secret = "S3CR3T-abcdefghij-0123456789"; // gitleaks:allow (test stand-in, not a key)
+        let key = "KEYLINE-aaaaaaaaaaaaaaaa\nKEYLINE-bbbbbbbbbbbbbbbb\nKEYEND";
+        r.add(secret);
+        r.add(key);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        let filler = "plain words ".repeat(40);
+        let whole = format!("{filler}{secret}{key}{b64}{secret}{filler}\u{20ac} done");
+        let traces: Vec<String> = [secret, key, b64.as_str()]
+            .iter()
+            .flat_map(|v| {
+                let n = v.len();
+                (0..=n - 4).map(move |i| v[i..i + 4].to_string())
+            })
+            .collect();
+        let mut shown_some = false;
+        for cut in (0..whole.len()).filter(|i| whole.is_char_boundary(*i)) {
+            let safe = r.after_cut(&whole[cut..]);
+            assert!(whole.ends_with(safe));
+            let shown = r.redact(safe);
+            for t in &traces {
+                assert!(
+                    !shown.contains(t.as_str()),
+                    "cut at {cut}: {t:?} in {shown:?}"
+                );
+            }
+            shown_some |= shown.ends_with("done");
+        }
+        assert!(shown_some);
+        // Nothing registered: nothing to hide.
+        assert_eq!(Redactor::new().after_cut("abc"), "abc");
     }
 }
