@@ -211,7 +211,7 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 | `diff` | Compares a fresh render with what was last deployed |
 | `drift` | Compares live state with the last deployment; reports only, never repairs |
 | `destroy` | Removes managed resources only, after confirmation; data only with `--delete-data`. Managed infrastructure goes as a whole blueprint, so it needs `--delete-data` too |
-| `doctor` | Checks local tools against the catalog minimums |
+| `doctor` | Checks local tools against the catalog minimums; exits 6 when a tool the stack needs does not meet its minimum or cannot be checked |
 | `inventory` | Lists environments, targets and rollout waves |
 | `catalog` | Shows the embedded catalog |
 | `history` | Shows finished deployment runs |
@@ -243,7 +243,11 @@ Exit codes:
 | 6 | missing dependency (a tool, a secret-store CLI, or a bundle not embedded in this build) |
 | 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires). A single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005) |
 
-With `-o json`, every command prints one JSON object to stdout.
+With `-o json`, a command prints one JSON object to stdout. On a nonzero exit it is the command's own
+report when the command completed and found a problem (`validate`, `doctor`, `verify`), or an object
+of kind `Error` when it could not run or complete. A wrong command line (exit 2) prints text to
+stderr and nothing to stdout. The [CLI reference](cli/README.md#json-output) lists every case and
+shows how a script tells them apart.
 
 ## Documentation
 

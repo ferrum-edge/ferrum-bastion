@@ -26,6 +26,9 @@ ferrum-bastion deploy --env dev
 | `--max-parallel <N>` | targets deployed concurrently within a wave (default `rollout.maxParallel` or 4) |
 | `-v, --verbose` | print each external command line to stderr (argv only; secret values never reach argv) |
 
+Global options go before or after the command. `--stack`, `--env` and `--target` given on both sides
+are a usage error (exit 2): only the later ones would count.
+
 ## Commands
 
 | Command | What it does |
@@ -43,8 +46,8 @@ ferrum-bastion deploy --env dev
 | `diff --env E` | unified diff between a fresh render and the last deployed render |
 | `drift --env E [--fail-on-drift]` | live state against the last deployment, read-only (compose images/services; per Helm release the live values and the release's Deployments/StatefulSets: missing workloads, `spec.replicas`, container images; `tofu plan -detailed-exitcode`); VM hosts are reported `not-checked`. `--fail-on-drift` exits 1 on any `drifted` item and also on any `not-checked` one (fail closed: what could not be read, for example workloads RBAC does not let this machine list, may have drifted), naming them |
 | `destroy --env E --confirm E [--allow-protected] [--delete-data]` | removes managed resources only (Compose: `docker compose down --remove-orphans` of the Bastion project, `<stack>_<env>` or `compose.projectName`, only when everything in it carries the ownership labels, BST-5307; Kubernetes: objects carrying this stack environment's ownership labels, under the coordination Lease; anything else is reported `skipped`); data (volumes, PVCs of Bastion-owned releases, a namespace Bastion created and that holds nothing of another owner) only with `--delete-data`. A target with managed infrastructure is destroyed as a whole blueprint, database and disks included, so it also needs `--delete-data` (BST-5203; see Safety rules) |
-| `doctor` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses) |
-| `inventory` | environments, targets, waves |
+| `doctor [--env E] [--target T]` | local tools against the catalog minimums (Docker Engine, Compose, Helm, kubectl, Ansible, tofu/terraform, secret-store CLIs the stack uses). A tool the selected environments and targets run is `required` (Ansible not for hosts a blueprint installs, `anvil` not for Kubernetes, a secret-store CLI only for values this machine reads: not for references Edge resolves on a VM); exit 6 when a required tool is missing, its version command fails or does not finish within 20 s, or it does not show a version at or above the minimum. The stack must pass `validate`, and an unknown `--env` or `--target` is an error (BST-1010, BST-1021). Without `--stack`, `--env` and `--target`, and with no `ferrum-stack.yaml` in the current directory, it only lists the tools: nothing is required |
+| `inventory [--env E] [--target T]` | environments, targets and rollout waves (the order `plan` shows; targets no wave names come last). With `--target`, only those targets and the environments that have them; an unknown environment or target is an error (BST-1010, BST-1021) |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
 | `history [--env E] [--limit N]` | runs (of every environment without `--env`): finished ones, and as `running` those cut off before they recorded their end |
 | `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
@@ -191,8 +194,50 @@ network, or resume the run there.
 
 ## JSON output
 
-With `-o json` every command prints exactly one JSON object to stdout with
-`"apiVersion": "bastion.ferrumedge.com/v1alpha1"` and a `kind`; progress goes to stderr.
+With `-o json` a command that starts prints exactly one JSON object to stdout with
+`"apiVersion": "bastion.ferrumedge.com/v1alpha1"` and a `kind`; progress goes to stderr. A nonzero
+exit does not always mean `kind: Error`:
+
+| What happened | Exit | stdout |
+|---|---|---|
+| The command line is wrong (unknown command or option, invalid value such as `--timeout 1`, no command) | 2 | empty; the message is text on stderr |
+| The command could not run or complete (stack not readable, unknown environment, stale lock, refused by policy, interrupted) | 1, 2, 3, 5 or 6 | `Error`, with the same number in `exit` |
+| The command completed and reports a problem | see below | the command's own report |
+| The process was killed (second interrupt, or a signal it cannot handle) | 130, or the signal's | empty |
+
+`--help` and `--version` print text and exit 0, with `-o json` too.
+
+These reports come with a nonzero exit. Every other report means exit 0 (`diff` with changes and
+`drift` without `--fail-on-drift` included):
+
+| Report | Nonzero exit |
+|---|---|
+| `ValidationReport` with `valid: false` | 2, 3 or 5, by the category of the errors. A file that cannot be read or is not YAML, and an unknown `--env`, give `Error` |
+| `InitResult` with `ready: false` | as `validate` would exit |
+| `LockResult` of `lock --check` with `status` `missing` or `stale` | 3 |
+| `DeploymentRun` with `status` `partial` | 4 |
+| `DeploymentRun` with `status` `failed` or `halted` | the exit of the first failed step (1 when it has none of its own). A refusal before the first step gives `Error` |
+| `VerifyReport` with `status` `failed`; `skipped` | 1; 4 |
+| `DriftReport` with `--fail-on-drift`, when `drifted` is `true` or `notChecked` is above 0 (0 when everything was checked and is in sync) | 1 |
+| `DestroyResult` with `status` `partial`; `failed` | 4; 1 |
+| `DoctorReport` with `ok: false` | 6 |
+
+So check the exit status first, then whether there is output, then its `kind`:
+
+```bash
+code=0
+out=$(ferrum-bastion verify --env staging -o json) || code=$?
+if [ "$code" -eq 0 ]; then
+  echo "verified"
+elif [ -z "$out" ]; then
+  echo "wrong command line, or killed (exit $code): see stderr" >&2
+elif [ "$(jq -r .kind <<<"$out")" = Error ]; then
+  jq -r '"\(.code): \(.message)"' <<<"$out" >&2
+else
+  jq -r '.checks[] | select(.ok | not) | "\(.target) \(.name): \(.detail)"' <<<"$out" >&2
+fi
+exit "$code"
+```
 
 | Kind | Command |
 |---|---|
@@ -200,19 +245,19 @@ With `-o json` every command prints exactly one JSON object to stdout with
 | `LockResult` | lock |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
 | `Plan` | plan |
-| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed` or `halted`; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a `provision` without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
 | `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
 | `DiffReport` | diff |
 | `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items) |
 | `DestroyResult` | destroy (`actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
 | `InitResult` | init (`ready`: whether the starter validates as written; `false` exits non-zero with the errors in `diagnostics`) |
-| `DoctorReport` | doctor |
-| `Inventory` | inventory |
+| `DoctorReport` | doctor (`ok`: every required tool passed; `stack`, `null` when there is none; `tools[]` with `required`, `found`, `version`, `minimum`, `ok` and `problem`, why a tool is not `ok`) |
+| `Inventory` | inventory (`environments[]` with `targets[]` and `waves[]`, each wave a list of target names) |
 | `Catalog` | catalog |
 | `History` | history |
 | `BuildResult` | build |
-| `Error` | any failure (`code`, `exit`, `message`, `hint`, `diagnostics`) |
+| `Error` | any command that could not run or complete, instead of its own kind (`code`, `exit`, `message`, `hint`, `diagnostics`) |
 
 ## Secret handling
 

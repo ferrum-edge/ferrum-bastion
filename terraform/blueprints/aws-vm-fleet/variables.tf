@@ -35,7 +35,7 @@ variable "target_name" {
 }
 
 variable "region" {
-  description = "AWS region, e.g. eu-west-1."
+  description = "AWS region, e.g. eu-west-1. Bastion sets it from the target's region in the stack file."
   type        = string
 
   validation {

@@ -33,8 +33,12 @@ Three switches help with any failure:
 
 - `-v` prints every external command line (`docker`, `helm`, `kubectl`, `ansible-playbook`,
   `tofu`) to stderr. Secret values are never on a command line, so this is safe to share.
-- `-o json` prints one JSON object per command; errors have `"kind": "Error"`.
-- `ferrum-bastion doctor` compares your installed tools with the catalog minimums.
+- `-o json` prints one JSON object per command; a command that could not run has `"kind": "Error"`,
+  and a wrong command line prints only text to stderr
+  ([all cases](../../cli/README.md#json-output)).
+- `ferrum-bastion doctor --env <env>` compares your installed tools with the catalog minimums. It
+  needs a stack that passes `validate`. To list the tools only, run plain `ferrum-bastion doctor`
+  (no `--stack`, `--env` or `--target`) in a directory without a `ferrum-stack.yaml`.
 
 ## Validation and the lockfile
 
@@ -48,8 +52,9 @@ declare fails with BST-1010 (`environment '<name>' is not defined in ...`).
 ### A schema error such as `"context" is a required property` (BST-1001, exit 2)
 
 The stack does not match [`schemas/ferrum-stack.v1alpha1.schema.json`](../../schemas/ferrum-stack.v1alpha1.schema.json). The message names the missing or
-wrong property and its path. A Kubernetes target without `kubernetes.context` fails this way:
-Bastion never falls back to your kubeconfig's current context.
+wrong property and its path, never the rejected value: it may be a secret. A Kubernetes target
+without `kubernetes.context` fails this way: Bastion never falls back to your kubeconfig's current
+context.
 
 ### `ferrum-stack.lock is missing` or `is stale (changed: ...)` (BST-4001, exit 3)
 

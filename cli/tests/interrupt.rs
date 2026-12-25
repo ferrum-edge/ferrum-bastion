@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 
 /// A fake `docker`/`docker-compose`. Version probes answer at once; any other invocation records
 /// its start and any SIGINT it receives (`@ON_INT@` decides what it then does), then waits until
-/// it is interrupted. `@MARKS@` is replaced by a directory (Bastion passes only an allow-listed
+/// it is interrupted. The start is recorded once the trap is set: a test may interrupt from then on. `@MARKS@` is replaced by a directory (Bastion passes only an allow-listed
 /// environment to tools, so the path is baked in).
 const FAKE_TOOL: &str = r#"#!/bin/sh
 for a in "$@"; do
   if [ "$a" = version ]; then echo "Docker Compose version v2.30.0"; exit 0; fi
 done
-echo started >> "@MARKS@/started"
 trap 'echo sigint >> "@MARKS@/sigint"; @ON_INT@' INT
+echo started >> "@MARKS@/started"
 i=0
 while [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
 exit 0

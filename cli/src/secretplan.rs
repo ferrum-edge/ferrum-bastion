@@ -3,7 +3,7 @@
 
 use crate::error::{Category, Diagnostic};
 use crate::model::{
-    DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TargetType,
+    DbEngine, EdgeMode, Effective, FoundryAuth, Ownership, SecretRef, Target, TargetType, TlsMode,
 };
 use crate::render::vm;
 use std::collections::BTreeSet;
@@ -192,6 +192,50 @@ pub fn used_databases(eff: &Effective) -> Vec<(String, &'static str)> {
         out.push((db.clone(), "nexus"));
     }
     out
+}
+
+/// The references whose values Bastion itself reads to deploy target `t`, through the secret
+/// store's CLI for a cloud store. Not among them: references a host or the cluster resolves on its
+/// own (Edge's native ones on VMs, `kubernetes:` and `externalSecret`), entries the target does not
+/// use, and everything for a VM target its blueprint installs.
+pub fn read_refs<'a>(eff: &'a Effective, t: &Target) -> Vec<&'a SecretRef> {
+    let secret = |n: &str| eff.secrets.get(n);
+    let url = |db: &str| eff.databases.get(db).and_then(|d| d.url.as_ref());
+    match t.kind {
+        TargetType::Compose => {
+            let key_file = eff
+                .products
+                .edge
+                .frontend_tls
+                .as_ref()
+                .filter(|f| f.mode == TlsMode::Existing)
+                .and_then(|f| f.key_file.as_ref());
+            used_secrets(eff)
+                .into_iter()
+                .filter_map(secret)
+                .chain(used_databases(eff).iter().filter_map(|(db, _)| url(db)))
+                .chain(key_file)
+                .collect()
+        }
+        TargetType::Vm if vm::blueprint_installed(t) => Vec::new(),
+        TargetType::Vm => vm::secret_env_sources(eff, t)
+            .into_iter()
+            .filter_map(|(_, source)| match source {
+                vm::EnvSource::Secret(n) => secret(n),
+                vm::EnvSource::DatabaseUrl(db) => url(&db),
+            })
+            .collect(),
+        TargetType::Kubernetes => kubernetes_secrets_for_target(eff, t)
+            .0
+            .iter()
+            .filter(|s| s.mode == K8sSecretMode::Managed)
+            .flat_map(|s| &s.keys)
+            .filter_map(|k| match &k.source {
+                KeySource::ManagedDatabaseUrl { .. } => secret(POSTGRES_PASSWORD),
+                source => source_ref(eff, source),
+            })
+            .collect(),
+    }
 }
 
 /// Whether any used database is a managed PostgreSQL (compose `postgres` service or the

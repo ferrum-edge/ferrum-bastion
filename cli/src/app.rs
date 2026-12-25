@@ -15,10 +15,12 @@ use crate::plan::{self, Step, StepKind, TargetCtx};
 use crate::redact::Redactor;
 use crate::render::{self, Context};
 use crate::runner::{CommandOutput, CommandSpec, RunError, Runner};
+use crate::secretplan;
 use crate::secrets::Resolver;
 use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
 use crate::util::{Utc, absolute, create_dir, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
+use crate::yaml;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -204,6 +206,36 @@ impl Session<'_> {
             .iter()
             .filter(|t| self.g().targets.is_empty() || self.g().targets.contains(&t.name))
             .collect()
+    }
+
+    /// The effective environments `--env` selects (all without it) that hold a target `--target`
+    /// selects. An unknown environment (BST-1010) or target (BST-1021) is an error.
+    fn environments(&self, loaded: &LoadedStack, catalog: &Catalog) -> Result<Vec<Effective>> {
+        let env = self.g().env.as_deref();
+        if let Some(env) = env {
+            loaded.environment(env)?;
+        }
+        let mut effs = Vec::new();
+        for e in &loaded.stack.spec.environments {
+            if env.is_none_or(|x| x == e.name) {
+                effs.push(load::effective(loaded, catalog, &e.name)?);
+            }
+        }
+        for t in &self.g().targets {
+            if !effs.iter().any(|e| e.env.target(t).is_some()) {
+                return Err(BastionError::usage(
+                    "BST-1021",
+                    match env {
+                        Some(env) => format!("environment {env} has no target '{t}'"),
+                        None => format!("no environment has a target '{t}'"),
+                    },
+                ));
+            }
+        }
+        if !self.g().targets.is_empty() {
+            effs.retain(|e| !self.selected(e).is_empty());
+        }
+        Ok(effs)
     }
 
     /// Per-command timeout of this run's targets ([`plan::command_timeout`]): `--timeout` when
@@ -1135,7 +1167,7 @@ fn cmd_deploy(
     if mode == Mode::Provision && infra_prep.is_empty() {
         return Ok(report(
             "DeploymentRun",
-            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "steps": []}),
+            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "targets": [], "steps": []}),
             "no target of this environment has managed infrastructure\n".into(),
             Exit::Success,
         ));
@@ -8150,35 +8182,153 @@ fn version_of(text: &str) -> Option<String> {
         })
 }
 
+/// The ansible-core version in `ansible-playbook --version`: the first line is `ansible-playbook
+/// [core 2.17.1]` (`ansible-playbook 2.9.27` before ansible-core). The other lines name paths and
+/// the Python version, which say nothing about Ansible.
+fn ansible_version(text: &str) -> Option<String> {
+    let rest = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ansible-playbook "))?
+        .trim_start();
+    let rest = rest.strip_prefix("[core").unwrap_or(rest).trim_start();
+    version_of(rest.split([' ', ']']).next()?)
+}
+
+/// The client version in `kubectl version --client -o json`.
+fn kubectl_version(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    version_of(v.pointer("/clientVersion/gitVersion")?.as_str()?)
+}
+
+/// Time limit of each version command `doctor` runs.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a tool's version command showed.
+struct ToolProbe {
+    found: bool,
+    version: Option<String>,
+    /// Why the tool does not meet its requirement; `None` when it does.
+    problem: Option<String>,
+}
+
+/// Run a tool's version command. Only a command that succeeds, and prints a version at or above
+/// `minimum` when there is one, meets the requirement: whatever cannot be read is a problem.
+fn probe_tool(
+    s: &Session,
+    program: &str,
+    args: &[&str],
+    minimum: Option<&str>,
+    read: fn(&str) -> Option<String>,
+) -> Result<ToolProbe> {
+    let spec = CommandSpec::new(program, args.iter().copied()).timeout(PROBE_TIMEOUT);
+    let failed = |found: bool, problem: String| ToolProbe {
+        found,
+        version: None,
+        problem: Some(problem),
+    };
+    let out = match s.runner.run(&spec) {
+        Ok(out) => out,
+        Err(e @ RunError::NotFound(_)) => return Ok(failed(false, e.to_string())),
+        Err(e @ RunError::Io(_)) => {
+            return Ok(failed(
+                true,
+                format!("`{}` cannot run: {e}", spec.display()),
+            ));
+        }
+        // The operator stopped doctor: that says nothing about the tool.
+        Err(e @ RunError::Interrupted(_)) => {
+            return Err(BastionError::failure("BST-6005", e.to_string()));
+        }
+    };
+    if !out.success() {
+        let why = match out.status {
+            _ if out.timed_out => format!("did not finish within {} s", PROBE_TIMEOUT.as_secs()),
+            Some(code) => format!("failed with exit status {code}"),
+            None => "was killed".to_string(),
+        };
+        return Ok(failed(true, format!("`{}` {why}", spec.display())));
+    }
+    let version = read(&out.stdout).or_else(|| match minimum {
+        // A number in a warning is not evidence that a minimum is met.
+        Some(_) => None,
+        None => read(&out.stderr),
+    });
+    let problem = match (&version, minimum) {
+        (Some(v), Some(m)) if !crate::util::version_at_least(v, m) => {
+            Some(format!("version {v} is older than the minimum {m}"))
+        }
+        (None, Some(m)) => Some(format!(
+            "`{}` printed no version to compare with the minimum {m}",
+            spec.display()
+        )),
+        _ => None,
+    };
+    Ok(ToolProbe {
+        found: true,
+        version,
+        problem,
+    })
+}
+
+/// The stack whose requirements `doctor` checks, with its selected environments. `None` (a plain
+/// tool inventory, nothing required) only when no stack was asked for: no `--stack`, `--env` or
+/// `--target`, and no stack file at the default path. Any other stack that cannot be read or is
+/// invalid is an error, because its requirements are not known.
+fn doctor_stack(s: &Session, catalog: &Catalog) -> Result<Option<(LoadedStack, Vec<Effective>)>> {
+    let g = s.g();
+    let requested = g.stack_given
+        || g.stack != Path::new(crate::cli::DEFAULT_STACK)
+        || g.env.is_some()
+        || !g.targets.is_empty();
+    let absent = std::fs::symlink_metadata(&g.stack)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if absent && !requested {
+        return Ok(None);
+    }
+    let loaded = load::load(&g.stack)?;
+    if let Some(env) = &g.env {
+        loaded.environment(env)?;
+    }
+    let diags = validate::validate_stack(&loaded, catalog, g.env.as_deref());
+    if diags.iter().any(Diagnostic::is_error) {
+        return Err(BastionError::from_diagnostics(
+            format!(
+                "{} is not valid, so the tools it requires are not known",
+                loaded.path.display()
+            ),
+            diags,
+        ));
+    }
+    let effs = s.environments(&loaded, catalog)?;
+    Ok(Some((loaded, effs)))
+}
+
 fn cmd_doctor(s: &Session) -> Result<Report> {
     let catalog = Catalog::load()?;
-    let stack = load::load(&s.g().stack).ok();
-    let effs: Vec<Effective> = stack
-        .as_ref()
-        .map(|l| {
-            l.stack
-                .spec
-                .environments
-                .iter()
-                .filter(|e| s.g().env.as_deref().is_none_or(|x| x == e.name))
-                .filter_map(|e| load::effective(l, &catalog, &e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let uses = |t: TargetType| effs.iter().any(|e| e.has_target_type(t));
-    let infra_tools: Vec<String> = effs
+    let (stack, effs) = match doctor_stack(s, &catalog)? {
+        Some((l, e)) => (Some(l), e),
+        None => (None, Vec::new()),
+    };
+    let targets: Vec<&Target> = effs.iter().flat_map(|e| s.selected(e)).collect();
+    let uses = |t: TargetType| targets.iter().any(|x| x.kind == t);
+    let infra_tools: Vec<String> = targets
         .iter()
-        .flat_map(|e| {
-            e.env
-                .targets
-                .iter()
-                .filter_map(|t| t.managed_infra().map(|i| i.tool().to_string()))
-        })
+        .filter_map(|t| t.managed_infra().map(|i| i.tool().to_string()))
         .collect();
     let secret_kinds: Vec<&str> = effs
         .iter()
-        .flat_map(|e| e.secrets.values().map(|r| r.kind()))
+        .flat_map(|e| s.selected(e).into_iter().map(move |t| (e, t)))
+        .flat_map(|(e, t)| secretplan::read_refs(e, t))
+        .map(|r| r.kind())
         .collect();
+    // Verification runs Anvil only where this machine can reach the proxy (`Exec::proxy_url`):
+    // never on Kubernetes.
+    let anvil = effs.iter().any(|e| {
+        e.products.anvil.acceptance.unwrap_or(false)
+            && s.selected(e)
+                .iter()
+                .any(|t| t.kind != TargetType::Kubernetes)
+    });
     let tools: Vec<(&str, &str, Vec<&str>, bool)> = vec![
         (
             "docker",
@@ -8203,7 +8353,10 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             "ansible-core",
             "ansible-playbook",
             vec!["--version"],
-            uses(TargetType::Vm),
+            // Not for the hosts a blueprint installs through cloud-init.
+            targets
+                .iter()
+                .any(|t| t.kind == TargetType::Vm && !render::vm::blueprint_installed(t)),
         ),
         (
             "tofu",
@@ -8242,125 +8395,86 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             vec!["--version"],
             secret_kinds.contains(&"sops"),
         ),
-        (
-            "anvil",
-            "anvil",
-            vec!["--version"],
-            effs.iter()
-                .any(|e| e.products.anvil.acceptance.unwrap_or(false)),
-        ),
+        ("anvil", "anvil", vec!["--version"], anvil),
     ];
     let mut rows = Vec::new();
+    let mut human = String::new();
     let mut fail = false;
-    for (id, prog, args, required) in tools {
-        let o = s
-            .runner
-            .run(&CommandSpec::new(prog, args.iter().copied()).timeout(Duration::from_secs(20)));
-        let (found, version) = match &o {
-            Ok(out) if out.success() => {
-                let text = if id == "kubectl" {
-                    serde_json::from_str::<Value>(&out.stdout)
-                        .ok()
-                        .and_then(|v| {
-                            v.pointer("/clientVersion/gitVersion")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_default()
-                } else {
-                    format!("{} {}", out.stdout, out.stderr)
-                };
-                (true, version_of(&text))
+    let mut add = |id: &str, program: &str, required: bool, minimum: Option<&str>, p: ToolProbe| {
+        let ok = p.problem.is_none();
+        fail |= required && !ok;
+        human.push_str(&format!(
+            "{:<4} {:<14} {:<10} {:<12} min {:<8} {program}{}\n",
+            match &p {
+                _ if ok => "ok",
+                ToolProbe { found: false, .. } => "--",
+                ToolProbe {
+                    version: Some(_), ..
+                } => "OLD",
+                _ => "FAIL",
+            },
+            id,
+            if required { "required" } else { "optional" },
+            p.version
+                .as_deref()
+                .unwrap_or(if p.found { "?" } else { "missing" }),
+            minimum.unwrap_or("-"),
+            match &p.problem {
+                Some(why) if p.found => format!(" ({why})"),
+                _ => String::new(),
             }
-            Ok(_) => (true, None),
-            Err(_) => (false, None),
-        };
-        // `docker version` fails when the Engine is unreachable: the tool is unusable.
-        let engine_down = id == "docker" && found && !o.as_ref().is_ok_and(|x| x.success());
-        let minimum = catalog.tool_minimum(id).map(str::to_string);
-        let ok = found
-            && !engine_down
-            && match (&version, &minimum) {
-                (Some(v), Some(m)) => crate::util::version_at_least(v, m),
-                _ => true,
-            };
-        if required && !ok {
-            fail = true;
-        }
-        rows.push(json!({"tool": id, "program": prog, "required": required, "found": found, "version": version, "minimum": minimum, "ok": ok}));
-    }
-    let compose_probed = uses(TargetType::Compose) || stack.is_none();
-    let compose = if compose_probed {
-        exec::detect_compose(s.runner).ok()
-    } else {
-        None
+        ));
+        rows.push(json!({"tool": id, "program": program, "required": required, "found": p.found, "version": p.version, "minimum": minimum, "ok": ok, "problem": p.problem}));
     };
-    if compose_probed {
+    for (id, prog, args, required) in tools {
+        let read = match id {
+            "kubectl" => kubectl_version,
+            "ansible-core" => ansible_version,
+            _ => version_of,
+        };
+        let minimum = catalog.tool_minimum(id);
+        let probe = probe_tool(s, prog, &args, minimum, read)?;
+        add(id, prog, required, minimum, probe);
+    }
+    let mut compose = None;
+    if uses(TargetType::Compose) || stack.is_none() {
         // The Compose version (plugin or standalone binary) against the catalog minimum: the
         // bundle relies on Compose features newer than the Engine check alone guarantees.
-        let required = uses(TargetType::Compose);
-        let minimum = catalog.tool_minimum("compose").map(str::to_string);
-        let (program, version) = match compose.as_deref() {
-            Some([prog, pre @ ..]) => {
-                let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
+        let minimum = catalog.tool_minimum("compose");
+        let probe = match exec::detect_compose(s.runner) {
+            Ok(c) => {
+                let mut args: Vec<&str> = c.iter().skip(1).map(String::as_str).collect();
                 args.extend(["version", "--short"]);
-                let version = s
-                    .runner
-                    .run(&CommandSpec::new(prog, args).timeout(Duration::from_secs(20)))
-                    .ok()
-                    .filter(CommandOutput::success)
-                    .and_then(|o| version_of(&o.stdout));
-                (compose.as_ref().map(|c| c.join(" ")), version)
+                let program = c.first().map_or("docker-compose", String::as_str);
+                let probe = probe_tool(s, program, &args, minimum, version_of)?;
+                compose = Some(c.join(" "));
+                probe
             }
-            _ => (None, None),
+            Err(e) if e.code == "BST-6005" => return Err(e),
+            Err(e) => ToolProbe {
+                found: false,
+                version: None,
+                problem: Some(e.message),
+            },
         };
-        let found = program.is_some();
-        // Fail closed: a Compose whose version cannot be read is not known to meet the minimum.
-        let ok = found
-            && match (&version, &minimum) {
-                (Some(v), Some(m)) => crate::util::version_at_least(v, m),
-                (None, Some(_)) => false,
-                (_, None) => true,
-            };
-        if required && !ok {
-            fail = true;
-        }
-        rows.push(json!({"tool": "compose", "program": program.unwrap_or_else(|| "docker compose".into()), "required": required, "found": found, "version": version, "minimum": minimum, "ok": ok}));
-    }
-    let mut human = String::new();
-    for r in &rows {
-        human.push_str(&format!(
-            "{:<4} {:<14} {:<10} {:<12} min {:<8} {}\n",
-            if r["ok"] == true {
-                "ok"
-            } else if r["found"] == true {
-                "OLD"
-            } else {
-                "--"
-            },
-            r["tool"].as_str().unwrap_or(""),
-            if r["required"] == true {
-                "required"
-            } else {
-                "optional"
-            },
-            r["version"]
-                .as_str()
-                .unwrap_or(if r["found"] == true { "?" } else { "missing" }),
-            r["minimum"].as_str().unwrap_or("-"),
-            r["program"].as_str().unwrap_or("")
-        ));
+        add(
+            "compose",
+            compose.as_deref().unwrap_or("docker compose"),
+            uses(TargetType::Compose),
+            minimum,
+            probe,
+        );
     }
     human.push_str(&format!(
         "compose: {}\n",
-        compose
-            .as_ref()
-            .map(|c| c.join(" "))
-            .unwrap_or_else(|| "not found".into())
+        compose.as_deref().unwrap_or("not found")
     ));
+    if stack.is_none() {
+        human.push_str("no stack file: tool versions only, nothing is required\n");
+    }
     Ok(report(
         "DoctorReport",
-        json!({"stack": stack.as_ref().map(|l| l.name().to_string()), "ok": !fail, "compose": compose.map(|c| c.join(" ")), "tools": rows}),
+        json!({"stack": stack.as_ref().map(|l| l.name().to_string()), "ok": !fail, "compose": compose, "tools": rows}),
         human,
         if fail {
             Exit::MissingDependency
@@ -8374,18 +8488,14 @@ fn cmd_inventory(s: &Session) -> Result<Report> {
     let (loaded, catalog) = s.load()?;
     let mut envs = Vec::new();
     let mut human = String::new();
-    for e in &loaded.stack.spec.environments {
-        if s.g().env.as_deref().is_some_and(|x| x != e.name) {
-            continue;
-        }
-        let eff = load::effective(&loaded, &catalog, &e.name)?;
+    for eff in s.environments(&loaded, &catalog)? {
+        let name = &eff.env.name;
         human.push_str(&format!(
-            "{}{}\n",
-            e.name,
+            "{name}{}\n",
             if eff.protected() { " (protected)" } else { "" }
         ));
         let mut targets = Vec::new();
-        for t in &eff.env.targets {
+        for t in s.selected(&eff) {
             let mut d = json!({"name": t.name, "type": t.kind.as_str(), "role": t.role().as_str(), "region": t.region});
             match t.kind {
                 TargetType::Compose => {
@@ -8417,7 +8527,12 @@ fn cmd_inventory(s: &Session) -> Result<Report> {
             ));
             targets.push(d);
         }
-        envs.push(json!({"name": e.name, "protected": eff.protected(), "promotesFrom": eff.env.promotes_from, "targets": targets}));
+        // The order `plan` and `deploy` use, limited to the selected targets.
+        let waves = plan::schedule(&eff, &s.g().targets);
+        for (i, w) in waves.iter().enumerate() {
+            human.push_str(&format!("  wave {}: {}\n", i + 1, w.join(", ")));
+        }
+        envs.push(json!({"name": name, "protected": eff.protected(), "promotesFrom": eff.env.promotes_from, "targets": targets, "waves": waves}));
     }
     Ok(report(
         "Inventory",
@@ -8768,15 +8883,20 @@ fn starter_stack(
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:
-  name: {name}
-  organization: {org}
+  name: {name_yaml}
+  organization: {org_yaml}
 spec:
-  suite: "{suite}"          # catalog/releases/{suite}.yaml pins every product version
-  profile: {profile}
+  suite: {suite_yaml}          # catalog/releases/{suite}.yaml pins every product version
+  profile: {profile_yaml}
   products:
     edge:
       enabled: true
-"#
+"#,
+        // Quoted: a name such as `null`, `true` or `no` is a string, not a YAML literal.
+        name_yaml = yaml::quoted(name),
+        org_yaml = yaml::quoted(org),
+        suite_yaml = yaml::quoted(suite),
+        profile_yaml = yaml::quoted(profile),
     );
     if file_mode {
         s.push_str("      # Gateway resources stay yours (ADR-0005); Bastion only mounts this file.\n      configFile: gateway/resources.yaml\n");
