@@ -19,6 +19,7 @@ use crate::secrets::Resolver;
 use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
 use crate::util::{Utc, absolute, create_dir, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
+use crate::yaml;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -8768,15 +8769,20 @@ fn starter_stack(
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:
-  name: {name}
-  organization: {org}
+  name: {name_yaml}
+  organization: {org_yaml}
 spec:
-  suite: "{suite}"          # catalog/releases/{suite}.yaml pins every product version
-  profile: {profile}
+  suite: {suite_yaml}          # catalog/releases/{suite}.yaml pins every product version
+  profile: {profile_yaml}
   products:
     edge:
       enabled: true
-"#
+"#,
+        // Quoted: a name such as `null`, `true` or `no` is a string, not a YAML literal.
+        name_yaml = yaml::quoted(name),
+        org_yaml = yaml::quoted(org),
+        suite_yaml = yaml::quoted(suite),
+        profile_yaml = yaml::quoted(profile),
     );
     if file_mode {
         s.push_str("      # Gateway resources stay yours (ADR-0005); Bastion only mounts this file.\n      configFile: gateway/resources.yaml\n");
