@@ -83,7 +83,10 @@ check() {  # check <case> <expected> <actual> <text>
   if [ "$2" = "$3" ]; then note "PASS $1: $4 (expected $2, got $3)"; else note "FAIL $1: $4 (expected $2, got $3)"; failures=$((failures + 1)); fi
 }
 
-lacks() { ! grep -q -- "$1" "$2"; }
+lacks() { [ -r "$2" ] && ! grep -q -- "$1" "$2"; }  # a file that cannot be read proves nothing
+# The plan says, in whatever words around it, that GitForgeOps v1.0.1 rejects retry policies (lines joined first).
+warns_of_retry() { tr -s '\n ' '  ' <"$1" | grep -Eq 'GitForgeOps v1\.0\.1 [^.]*rejects?([^a-z]|$)'; }
+lacks_retry_warning() { [ -s "$1" ] && [ -r "$1" ] && ! warns_of_retry "$1"; }
 shasum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
 foreign_cid=""
@@ -246,7 +249,7 @@ if [ "$gfo_version" = 1.0.1 ]; then
     grep -q 'This conversion has proxies with a retry policy.* (kong-orders-api)' "$work/it-h/cutover-plan.md"
 else
   expect_true H "cutover plan does not repeat the GitForgeOps v1.0.1 retry warning for v$gfo_version" \
-    lacks 'so GitForgeOps v1.0.1' "$work/it-h/cutover-plan.md"
+    lacks_retry_warning "$work/it-h/cutover-plan.md"
 fi
 expect_true H "summary records review-required output accepted for evaluation only" \
   grep -q 'for evaluation only' "$work/it-h/onboarding-summary.md"

@@ -22,7 +22,7 @@ suite_current() {
   id="$(for f in "$1"/catalog/releases/*.yaml; do
     awk '
       $1 == "id:" && !id { id = $2 } $1 == "channel:" { channel = $2 } $1 == "supportStatus:" { status = $2 }
-      END { gsub(/["\047]/, "", id); if (channel == "stable" && status == "supported") print id }' "$f"
+      END { q = "[\"\047]"; gsub(q, "", id); gsub(q, "", channel); gsub(q, "", status); if (channel == "stable" && status == "supported") print id }' "$f"
   done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
   [ -n "$id" ] || { _suite_fail "no stable, supported suite in $1/catalog/releases"; return 1; }
   printf '%s\n' "$id"
