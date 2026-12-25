@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -37,7 +37,22 @@ impl fmt::Display for SecretValue {
 /// base64 forms, as printed by `kubectl`) from any text before display or recording.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    values: Arc<Mutex<BTreeSet<String>>>,
+    values: Arc<Mutex<Values>>,
+}
+
+#[derive(Debug, Default)]
+struct Values {
+    set: BTreeSet<String>,
+    /// `set`, longest first; dropped when a value is registered and made again on the next use.
+    ordered: Option<Arc<Vec<String>>>,
+}
+
+impl Values {
+    fn insert(&mut self, v: String) {
+        if self.set.insert(v) {
+            self.ordered = None;
+        }
+    }
 }
 
 /// Values shorter than this are not redacted (they would mangle unrelated output); every
@@ -65,7 +80,7 @@ impl Redactor {
             return;
         }
         let b64 = |x: &str| base64::engine::general_purpose::STANDARD.encode(x.as_bytes());
-        let mut set = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self.lock();
         set.insert(v.to_string());
         set.insert(b64(v));
         if v != value {
@@ -85,13 +100,27 @@ impl Redactor {
         self.add(s.expose());
     }
 
+    fn lock(&self) -> MutexGuard<'_, Values> {
+        self.values.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every value registered so far, longest first, so a secret containing another secret is
+    /// fully replaced. Sorted once per set of values; the lock is not held while text is scanned.
+    fn ordered(&self) -> Arc<Vec<String>> {
+        let mut values = self.lock();
+        if let Some(o) = &values.ordered {
+            return Arc::clone(o);
+        }
+        let mut v: Vec<String> = values.set.iter().cloned().collect();
+        v.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        let o = Arc::new(v);
+        values.ordered = Some(Arc::clone(&o));
+        o
+    }
+
     pub fn redact(&self, text: &str) -> String {
-        let set = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        let mut values: Vec<&String> = set.iter().collect();
-        // Longest first so a secret containing another secret is fully replaced.
-        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         let mut out = text.to_string();
-        for v in values {
+        for v in self.ordered().iter() {
             if out.contains(v.as_str()) {
                 out = out.replace(v.as_str(), REDACTED);
             }
@@ -117,7 +146,7 @@ impl Redactor {
     }
 
     pub fn len(&self) -> usize {
-        self.values.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().set.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -226,5 +255,44 @@ mod tests {
         let c = r.clone();
         c.add("shared-secret-value");
         assert_eq!(r.redact("shared-secret-value"), REDACTED);
+    }
+
+    /// The ordered values are shared by every use until another value is registered, which the
+    /// next use sees, from any clone.
+    #[test]
+    fn values_are_sorted_once_per_registration() {
+        let r = Redactor::new();
+        r.add("first-secret-value");
+        let doc = serde_json::json!({"a first-secret-value": ["first-secret-value", {"b": "x"}]});
+        let before = r.ordered();
+        let out = r.redact_value(&doc).to_string();
+        assert!(!out.contains("first-secret"), "{out}");
+        assert!(Arc::ptr_eq(&before, &r.ordered()));
+        // Registering a known value again changes nothing.
+        r.add("first-secret-value");
+        assert!(Arc::ptr_eq(&before, &r.ordered()));
+        r.clone().add("second-secret-value-longer");
+        assert!(!Arc::ptr_eq(&before, &r.ordered()));
+        assert_eq!(r.redact("second-secret-value-longer"), REDACTED);
+        assert!(r.ordered().windows(2).all(|w| w[0].len() >= w[1].len()));
+    }
+
+    /// A value is redacted by every use that starts after its registration returned.
+    #[test]
+    fn concurrent_registrations_are_visible_at_once() {
+        let r = Redactor::new();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let r = r.clone();
+                s.spawn(move || {
+                    for i in 0..50 {
+                        let v = format!("secret-of-thread-{t}-number-{i:03}");
+                        r.add(&v);
+                        assert_eq!(r.redact(&v), REDACTED);
+                    }
+                });
+            }
+        });
+        assert_eq!(r.ordered().len(), r.len());
     }
 }
