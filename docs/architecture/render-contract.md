@@ -375,7 +375,7 @@ in `infrastructure.variables` is refused (BST-3093):
 | `stack_name` | string | metadata.name |
 | `environment` | string | environment name |
 | `target_name` | string | the target's name as a cloud label (lowercase letters, digits, `-`; at most 63), tagged `bastion-target` |
-| `region` | string | the target's `region` (`spec.environments[].targets[].region`): the provider region or location. Written only when the target sets it. Every shipped blueprint requires it, and `validate`, `plan` and `render` do not check that: without it, `tofu plan` fails during `provision`. `infrastructure.backend.config.region` is the region of the state bucket and does not set it; `infrastructure.variables.region` is refused (BST-3093) |
+| `region` | string | the target's `region` (`spec.environments[].targets[].region`): the provider region or location. Written only when the target sets it. Every shipped blueprint requires it, and `validate`, `plan` and `render` do not check that: without it, `tofu plan` fails during `provision`, unless another OpenTofu/Terraform input supplies the region: a `TF_VAR_region` variable in the environment of `ferrum-bastion` is passed on, and the infrastructure then goes to that region. Always set the target's `region`. `infrastructure.backend.config.region` is the region of the state bucket and does not set it; `infrastructure.variables.region` is refused (BST-3093) |
 | `labels` | map(string) | `metadata.labels` plus `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`. The blueprint adds the `bastion-target` tag from `target_name` |
 | `ferrum_edge_image` | string | digest-pinned image reference |
 | `ferrum_edge_version` | string | e.g. `1.0.1` |
