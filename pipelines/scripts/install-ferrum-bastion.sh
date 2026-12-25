@@ -2,14 +2,14 @@
 # Install a pinned ferrum-bastion CLI release asset after verifying its sha256. Fails closed.
 #
 # Required environment (no defaults on purpose; fill them from your pinned release):
-#   BASTION_VERSION   release tag, for example v0.1.0
+#   BASTION_VERSION   release tag, for example v1.4.0
 #   BASTION_ASSET     asset file name for this runner (raw executable, or .tar.gz containing ferrum-bastion)
 #   BASTION_SHA256    expected sha256 of that asset (64 lowercase hex characters)
 # Optional:
 #   BASTION_LOCAL_ASSET  path to an already-mirrored copy of the asset (air-gapped runners); still verified
 #   BASTION_BIN_DIR      install directory (default: $HOME/.local/bin)
 #
-# Download URL (when ferrum-bastion releases are published):
+# Runs with Bash 3.2 or later. Download URL:
 #   https://github.com/ferrum-edge/ferrum-bastion/releases/download/<BASTION_VERSION>/<BASTION_ASSET>
 set -euo pipefail
 
@@ -48,7 +48,8 @@ case "$asset" in
   *.tar.gz|*.tgz)
     mkdir "$work/x"
     tar -xzf "$work/$asset" -C "$work/x"
-    mapfile -t found < <(find "$work/x" -type f -name ferrum-bastion)
+    found=() # filled by a loop: mapfile needs Bash 4, and macOS ships 3.2
+    while IFS= read -r file; do found+=("$file"); done < <(find "$work/x" -type f -name ferrum-bastion)
     [[ "${#found[@]}" -eq 1 ]] || die "expected exactly one ferrum-bastion executable in $asset, found ${#found[@]}"
     src="${found[0]}"
     ;;
