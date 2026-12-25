@@ -5912,6 +5912,34 @@ fn build_nexus_honours_an_explicit_timeout() {
     }
 }
 
+/// `build nexus` builds (and pushes) the commit of the stack's suite. Only without a stack does it
+/// take the current suite: a stack that is named, unreadable or invalid is never passed over.
+#[test]
+fn build_nexus_never_replaces_a_stack_it_cannot_use() {
+    let refused = |f: &Fixture, args: &[&str], code: &str| {
+        let fake = FakeRunner::new();
+        let (exit, doc) = f.json(&fake, args);
+        assert_ne!(exit, 0, "{args:?}: {doc:#}");
+        assert_eq!(doc["kind"], "Error", "{args:?}: {doc:#}");
+        assert_eq!(doc["code"], code, "{args:?}: {doc:#}");
+        assert!(fake.calls().is_empty(), "{args:?}: {:?}", fake.lines());
+    };
+    let build = &["build", "nexus", "--push", "registry.example.com/nexus"][..];
+    let f = Fixture::new("local-compose");
+    refused(&f, &["build", "nexus", "--env", "nope"], "BST-1010");
+    std::fs::write(f.stack(), "not: [yaml\n").unwrap();
+    refused(&f, build, "BST-1003");
+    std::fs::write(f.stack(), "kind: FerrumStack\n").unwrap();
+    refused(&f, build, "BST-1001");
+    std::fs::remove_file(f.stack()).unwrap();
+    refused(&f, build, "BST-1004");
+    let f = Fixture::new("semantic-error");
+    let (_, report) = f.json(&FakeRunner::new(), &["validate"]);
+    let (_, doc) = f.json(&FakeRunner::new(), build);
+    assert_eq!(doc["kind"], "Error", "{doc:#}");
+    assert_eq!(doc["diagnostics"], report["diagnostics"], "{doc:#}");
+}
+
 #[test]
 fn diff_compares_a_fresh_render_with_the_last_deployment() {
     let f = Fixture::new("local-compose");

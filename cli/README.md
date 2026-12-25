@@ -47,7 +47,7 @@ ferrum-bastion deploy --env dev
 | `inventory [--env E] [--target T]` | environments, targets and rollout waves (the order `plan` shows; targets no wave names come last). With `--target`, only those targets and the environments that have them; an unknown environment or target is an error (BST-1010, BST-1021) |
 | `catalog [all\|suites\|products\|profiles\|providers]` | the embedded catalog; suites in numeric order with the current one marked (JSON: `current`, `upgradeFrom`) |
 | `history [--env E] [--limit N]` | runs (of every environment without `--env`): finished ones, and as `running` those cut off before they recorded their end |
-| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest |
+| `build nexus [--tag T] [--push REPO] [--platform P]` | builds the Nexus image from the catalog-pinned commit (`scripts/build-nexus-image.sh`, git with `GIT_TERMINAL_PROMPT=0`); records the digest. The commit is that of the stack's suite. Only when no stack is named (`--stack`, `FERRUM_STACK`) and the directory has no `ferrum-stack.yaml` is it the current suite's; a stack that is missing, unreadable or invalid, or an unknown `--env`, stops the command before anything is built or pushed |
 
 Deployment flags shared by `provision`, `deploy` and `apply`: `--update-lock` (never in protected
 environments), `--confirm <env>` (protected environments), `--ignore-maintenance-window`,

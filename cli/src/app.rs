@@ -8643,6 +8643,32 @@ fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
 
 // --- build -------------------------------------------------------------------------------
 
+/// The stack whose suite pins the Nexus commit; `None`, for the current suite, only when no stack
+/// was named and the directory has none. Any other stack problem is an error: another commit than
+/// the stack's would be built, and pushed.
+fn stack_to_build(s: &Session, catalog: &Catalog) -> Result<Option<LoadedStack>> {
+    let g = s.g();
+    let named = g.stack_given || g.stack != Path::new(crate::cli::DEFAULT_STACK);
+    if !named
+        && std::fs::symlink_metadata(&g.stack)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let loaded = load::load(&g.stack)?;
+    if let Some(env) = &g.env {
+        loaded.environment(env)?;
+    }
+    let diags = validate::validate_stack(&loaded, catalog, g.env.as_deref());
+    if diags.iter().any(Diagnostic::is_error) {
+        return Err(BastionError::from_diagnostics(
+            format!("{} is not valid; nothing was built", loaded.path.display()),
+            diags,
+        ));
+    }
+    Ok(Some(loaded))
+}
+
 fn cmd_build_nexus(
     s: &Session,
     tag: Option<&str>,
@@ -8650,7 +8676,7 @@ fn cmd_build_nexus(
     platform: Option<&str>,
 ) -> Result<Report> {
     let catalog = Catalog::load()?;
-    let loaded = load::load(&s.g().stack).ok();
+    let loaded = stack_to_build(s, &catalog)?;
     let suite_id = loaded
         .as_ref()
         .map(|l| l.stack.spec.suite.clone())
