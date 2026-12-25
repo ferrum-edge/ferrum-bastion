@@ -71,6 +71,12 @@ def rewind(root: Path) -> None:
     tool's own sync, while the catalog still knows the newer values), then the catalog, the
     vendored charts and the generated docs."""
     releases = root / "catalog/releases"
+    first = releases / f"{FIRST_SUITE}.yaml"
+    text = first.read_text(encoding="utf-8")  # it was the current suite, whatever its status is now
+    for key, value in (("channel", "stable"), ("supportStatus", "supported")):
+        text, n = re.subn(rf"(?m)^(  {key}: )[^\s#]+", rf"\g<1>{value}", text)
+        assert n == 1, key
+    first.write_text(text, encoding="utf-8")
     newer = [p for p in releases.glob("*.yaml") if p.stem != FIRST_SUITE]
     for path in newer:
         path.write_text(path.read_text(encoding="utf-8").replace("channel: stable", "channel: candidate"), encoding="utf-8")
@@ -159,6 +165,8 @@ class FakeUpstream(sr.Upstream):
         for repo, tag in NEW_TAGS.items():
             self.known[(repo, tag)] = {"commit": commit(repo, tag), "tagObject": h("tag", repo, tag)[:40], "date": "2027-01-10T12:00:00Z"}
         self.edge_digest = "sha256:" + h("image", "ferrumedge/ferrum-edge:v1.1.0")
+        self.declared_edge_digest = self.edge_digest  # what the other products say they were tested with
+        self.resolved: dict[str, str] = {}
 
     def releases(self, repo):
         return [
@@ -208,13 +216,17 @@ class FakeUpstream(sr.Upstream):
             return "sha256:" + h("other", reference)
         name = reference.split("/", 1)[1] if reference.startswith(("docker.io/", "ghcr.io/")) else reference
         name = name.replace("ferrum-edge/", "ferrumedge/", 1)
-        return "sha256:" + h("image", name)
+        digest = "sha256:" + h("image", name)
+        self.resolved[digest] = name
+        return digest
 
     def image_platforms(self, reference):
+        self.resolved[reference.split("@")[1]]  # read by the digest that was resolved, never by tag
         return ["linux/amd64", "linux/arm64"]
 
-    def image_user(self, reference):
-        return "0" if reference.endswith("-ebpf-tools") else "65532:65532"
+    def image_user(self, reference, platforms):
+        assert platforms == ["linux/amd64", "linux/arm64"], platforms
+        return "0" if self.resolved[reference.split("@")[1]].endswith("-ebpf-tools") else "65532:65532"
 
     def text(self, url):
         if "/v1.1.0/" in url and "ferrum-edge/ferrum-edge" in url:
@@ -229,7 +241,7 @@ class FakeUpstream(sr.Upstream):
         return None
 
     def file(self, repo, ref, path):
-        edge_new = f"ferrumedge/ferrum-edge@{self.edge_digest}"
+        edge_new = f"ferrumedge/ferrum-edge@{self.declared_edge_digest}"
         if repo == EDGE and path.startswith("charts/") and (repo, ref) in self.known:
             try:
                 return git(self.edge_checkout(), "show", f"{ref}:{path}")
@@ -318,6 +330,81 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertRegex(out, r"edge\s+pinned 1\.0\.1\s+latest 1\.1\.0\s+NEWER RELEASE")
         self.assertRegex(out, r"contracts\s+pinned contracts-edge-1\.0\.1\s+latest contracts-edge-1\.1\.0")
         self.assertNotIn("latest latest", out)  # prereleases are ignored
+        self.assertRegex(out, r"migration .*, pinned tag v1\.0\.1\n")  # what a checkout needs
+        self.assertRegex(out, r"anvil .*, pinned tag anvil-v1\.0\.0\n")
+
+    def test_the_first_suite_can_be_restored_after_its_support_ended(self):
+        self.adopt_everything()
+        self.assertEqual(self.tool("promote", "2027.01.0")[0], 0)
+        path = self.root / "catalog/releases/2026.12.0.yaml"
+        path.write_text(path.read_text(encoding="utf-8").replace("supportStatus: supported", "supportStatus: unsupported"), encoding="utf-8")
+        rewind(self.root)
+        cat = sr.Catalog.load(self.root)
+        self.assertEqual(list(cat.suites), [FIRST_SUITE])
+        self.assertEqual(cat.current_suite()["metadata"]["id"], FIRST_SUITE)
+        self.assertEqual(self.tool("sync", "--check")[0], 0)
+
+    def test_an_image_user_needs_the_configuration_of_every_platform(self):
+        def user(raw: dict, platforms: list[str]) -> str:
+            up = sr.Upstream.__new__(sr.Upstream)
+            up._imagetools = lambda args: json.dumps(raw)
+            return up.image_user("repo@sha256:x", platforms)
+
+        amd, arm = {"config": {"User": "65532"}}, {"config": {"User": "0"}}
+        both = ["linux/amd64", "linux/arm64/v8"]
+        self.assertEqual(user({"linux/amd64": amd, "linux/arm64": amd, "unknown/unknown": {}}, both), "65532")
+        self.assertEqual(user({**amd, "os": "linux", "architecture": "amd64"}, both[:1]), "65532")
+        for raw, why in (
+            ({"linux/amd64": amd}, "no configuration for linux/arm64/v8"),
+            ({"linux/amd64": amd, "linux/arm64": None}, "no configuration for linux/arm64/v8"),
+            ({**amd, "os": "linux", "architecture": "amd64"}, "no configuration for linux/arm64/v8"),
+            ({"linux/amd64": amd, "linux/arm64": arm}, "platforms run as different users"),
+        ):
+            with self.assertRaisesRegex(sr.Failure, why):
+                user(raw, both)
+
+    def test_new_refuses_products_tested_with_another_edge_image(self):
+        before = {p: p.read_bytes() for p in (self.root / "catalog").rglob("*.yaml")}
+        self.up.declared_edge_digest = "sha256:" + "7" * 64
+        code, out = self.tool("new", "2027.01.0", "--latest", "--migration-edge", "1.1.0")
+        self.assertEqual(code, 2, out)
+        self.assertIn(f"foundry 1.1.0 declares Edge image sha256:{'7' * 64}, the Edge 1.1.0 image is {self.up.edge_digest}", out)
+        self.assertEqual({p: p.read_bytes() for p in (self.root / "catalog").rglob("*.yaml")}, before)
+
+    def test_new_refuses_an_entry_that_still_names_the_previous_release(self):
+        for pid, version in (("contracts", "contracts-edge-1.1.0"), ("edge", "1.1.0"), ("foundry", "1.1.0")):
+            self.assertEqual(self.tool("add-version", pid, version)[0], 0)
+        path = self.root / "catalog/products/foundry.yaml"
+        clean = path.read_text(encoding="utf-8")
+        new, old = (sr.Catalog.load(self.root).entry("foundry", v)["images"][0] for v in ("1.1.0", "1.0.0"))
+        # the old tag with the digest upstream gives for it: consistent, but the old image
+        stale = "sha256:" + h("image", "ferrumedge/ferrum-foundry:v1.0.0")
+        path.write_text(clean.replace(f"tag: {new['tag']}\n          digest: {new['digest']}", f"tag: {old['tag']}\n          digest: {stale}", 1), encoding="utf-8")
+        self.assertNotEqual(path.read_text(encoding="utf-8"), clean)
+        code, out = self.tool("new", "2027.01.0", "--latest", "--migration-edge", "1.1.0")
+        self.assertEqual(code, 2, out)
+        self.assertIn("images.default.tag: catalog has 'v1.0.0', 1.1.0 should have 'v1.1.0'", out)
+        path.write_text(clean, encoding="utf-8")
+        self.adopt_everything()
+
+    def test_the_retry_check_of_the_migration_test_reads_the_whole_warning(self):
+        """tests/integration/migration/run.sh, case H, for suites after GitForgeOps 1.0.1."""
+        script = self.read("tests/integration/migration/run.sh")
+        functions = "\n".join(re.findall(r"(?m)^(?:lacks|warns_of_retry|lacks_retry_warning)\(\) .*$", script))
+        onboard = self.read("integrations/migration/onboard.sh")
+        section = onboard[onboard.index("## 0. Not in scope of the evaluation"):onboard.index("$retry_note\n")].replace("\\`", "`")
+        note = onboard[onboard.index("**This conversion has proxies"):onboard.index("qualified for this suite.'")]
+        plan = Path(self.tmp.name) / "plan.md"
+
+        def accepted(text: str | None) -> bool:
+            plan.unlink(missing_ok=True)
+            if text is not None:
+                plan.write_text(text, encoding="utf-8")
+            return subprocess.run(["bash", "-c", f'{functions}\nlacks_retry_warning "$0"', str(plan)], capture_output=True, check=False).returncode == 0
+
+        for text in (section, note, None, ""):
+            self.assertFalse(accepted(text), text)
+        self.assertTrue(accepted("GitForgeOps v1.1.0 accepts retry policies.\nGitForgeOps v1.0.1 rejected them.\n"))
 
     def test_derive_resolves_every_pinned_value_from_upstream(self):
         cat = sr.Catalog.load(self.root)
@@ -654,6 +741,26 @@ class ReleaseFlowTest(CheckoutCase):
             self.assertEqual(code, 2, out)
             self.assertIn(why, out)
             self.assertEqual(self.read(rel), clean)
+        good = self.record()
+        passed = self.read(good)
+        section = passed[passed.index("## Suite upgrade"):passed.index("## Other")]
+        failed = section.replace("Recovery: pass", "Recovery: fail")
+        for text, why in (
+            (passed.replace(section, f"<!--\n{section}-->\n"), "has no section"),
+            (passed.replace(section, f"```markdown\n{section}```\n"), "has no section"),
+            (passed.replace(section, f"~~~\n{section}"), "has no section"),
+            (passed.replace("- Recovery: pass", "<!-- - Recovery: pass -->"), "'- Recovery: ...'"),
+            (passed + failed, "has 2 headings"),
+            (passed + failed.replace("2027.01.0\n", "2027.01.0 (second attempt)\n", 1), "has 2 headings"),
+        ):
+            (self.root / good).write_text(text, encoding="utf-8")
+            code, out = allow(good)
+            self.assertEqual(code, 2, out)
+            self.assertIn(why, out)
+            self.assertEqual(self.read(rel), clean)
+        # an example or a commented copy beside the one real section changes nothing
+        (self.root / good).write_text(f"{passed}\n<!-- {failed} -->\n\n```\n{failed}```\n", encoding="utf-8")
+        self.assertIsNone(sr.upgrade_evidence.problem(self.root, good, "2026.12.0", "2027.01.0"))
         code, out = self.tool("allow-upgrade", "2026.12.0", "2027.01.0", "--evidence", self.record())
         self.assertEqual(code, 2, out)
         self.assertIn("is a restore", out)
@@ -680,6 +787,15 @@ class ReleaseFlowTest(CheckoutCase):
         for script, args in (("verify-catalog.py", ()), ("gen-docs.py", ("--check",))):
             result = self.script(script, *args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # several sources stay one per line, within the line length of .yamllint.yaml
+        (self.root / rel).write_text(self.read(rel).replace(
+            f'    "2026.12.0": "{record}"\n', "".join(f'    "2026.12.{n}": "docs/qualification/2027-01-12-a-rather-long-record-name-{n}.md"\n' for n in (1, 2))
+        ).replace('upgradeFrom: ["2026.12.0"]', 'upgradeFrom: ["2026.12.1", "2026.12.2"]'), encoding="utf-8")
+        self.assertEqual(allow(record)[0], 0)
+        spec = yaml.safe_load(self.read(rel))["spec"]
+        self.assertEqual(spec["upgradeFrom"], ["2026.12.1", "2026.12.2", "2026.12.0"])
+        self.assertEqual(list(spec["upgradeEvidence"]), spec["upgradeFrom"])
+        self.assertLessEqual(max(map(len, self.read(rel).splitlines())), 160)
         # and refused again once the record is gone
         (self.root / record).unlink()
         self.assertEqual(self.script("verify-catalog.py").returncode, 1)
@@ -733,6 +849,12 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertIn("no default image digest", pins('suite_image_digest "$0" nexus'))
         self.tool("promote", "2027.01.0")
         self.assertEqual(pins('suite_current "$0"'), "2027.01.0")
+        # quoted scalars are the same YAML values
+        for sid in ("2026.12.0", "2027.01.0"):
+            path = self.root / f"catalog/releases/{sid}.yaml"
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("channel: stable", 'channel: "stable"').replace("supportStatus: supported", "supportStatus: 'supported'"), encoding="utf-8")
+            self.assertEqual(pins('suite_current "$0"'), "2027.01.0")
         self.assertEqual([pins(e) for e in exprs], expected("1.1.0"))
 
     def test_a_cached_nexus_image_must_be_built_from_the_pinned_commit(self):

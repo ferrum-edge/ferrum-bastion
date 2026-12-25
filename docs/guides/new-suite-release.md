@@ -191,7 +191,7 @@ make e2e-compose e2e-kind e2e-cli-compose e2e-cli-kind test-ansible
 Two integration tests need more:
 
 ```bash
-# Upstream checkouts at the suite's tags (`python3 scripts/suite-release.py status` lists them).
+# Upstream checkouts at the suite's tags (`python3 scripts/suite-release.py status` prints each pinned tag).
 git clone --branch <migration-tag> https://github.com/ferrum-edge/ferrum-migration <migration-checkout>
 git clone --branch <gitforgeops-tag> https://github.com/ferrum-edge/ferrum-edge-git-forge-ops <gfo-checkout>
 

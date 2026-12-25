@@ -204,11 +204,17 @@ class Upstream:
             out.append("/".join(x for x in (p.get("os"), p.get("architecture"), p.get("variant")) if x))
         return sorted(set(out))
 
-    def image_user(self, reference: str) -> str:
-        """The USER of an image's configuration, equal on every platform ('0' when unset)."""
+    def image_user(self, reference: str, platforms: list[str]) -> str:
+        """The USER of an image's configuration, equal on every one of `platforms` ('0' when unset)."""
         raw = json.loads(self._imagetools(["--format", "{{json .Image}}", reference]))
-        configs = [raw] if "config" in raw else [v for k, v in raw.items() if not k.startswith("unknown")]
-        users = {str((c.get("config") or {}).get("User") or "0") for c in configs}
+        if "config" in raw:  # a single-platform image
+            raw = {"/".join(x for x in (raw.get("os"), raw.get("architecture")) if x): raw}
+        # buildx leaves out the default variant (linux/arm64), an index may name it (linux/arm64/v8)
+        configs = {k.removesuffix("/v8"): v for k, v in raw.items() if v and not k.startswith("unknown")}
+        missing = [p for p in platforms if p.removesuffix("/v8") not in configs]
+        if missing or not configs:
+            raise Failure(f"image {reference}: no configuration for {', '.join(missing) or 'any platform'}")
+        users = {str((c.get("config") or {}).get("User") or "0") for c in configs.values()}
         if len(users) != 1:
             raise Failure(f"image {reference}: platforms run as different users: {sorted(users)}")
         return users.pop()
@@ -513,10 +519,13 @@ def derive(cat: Catalog, up: Upstream, pid: str, version: str, migration_edge: s
         if len(set(digests.values())) != 1:
             raise Failure(f"{pid} {image['variant']} image: mirrors disagree: {digests}")
         image["digest"] = next(iter(digests.values()))
+        # by digest: a tag can move between two reads
+        pinned = f"{image['repositories'][0]}@{image['digest']}"
+        platforms = up.image_platforms(pinned) if "platforms" in image or "user" in image else []
         if "platforms" in image:
-            image["platforms"] = up.image_platforms(f"{image['repositories'][0]}:{image['tag']}")
+            image["platforms"] = platforms
         if "user" in image:
-            before, image["user"] = str(image["user"]), up.image_user(f"{image['repositories'][0]}:{image['tag']}")
+            before, image["user"] = str(image["user"]), up.image_user(pinned, platforms)
             changed = "" if before == image["user"] else f" (was {before} at {template['tag']})"
             d.verify.append(f"images.{image['variant']}.user = {image['user']}{changed}, read from the image: confirm the bundles and charts run it as that user")
         if "base" in image:
@@ -873,6 +882,37 @@ def differences(old, new, path: str = "") -> list[str]:
     return [] if str(old) == str(new) else [f"{path}: catalog has {old!r}, upstream gives {new!r}"]
 
 
+def versioned_names(entry: dict) -> dict[str, str]:
+    """The names in a catalog entry that say which release they belong to."""
+    dist = entry.get("distribution") or {}
+    named = {"tag": entry.get("tag"), "binaryReleaseUrl": entry.get("binaryReleaseUrl"), "releaseUrl": entry.get("releaseUrl"),
+             "signature.certificateIdentity": (entry.get("signature") or {}).get("certificateIdentity")}
+    named |= {f"images.{i.get('variant')}.tag": i.get("tag") for i in entry.get("images") or []}
+    for key in ("binaries", "cliArchives"):
+        named |= {f"{key}.{a.get('os')}-{a.get('arch')}": a.get("asset") for a in entry.get(key) or []}
+    named |= {f"distribution.{k}": dist[k].get("asset") for k in ("wheel", "sdist") if isinstance(dist.get(k), dict)}
+    return {k: str(v) for k, v in named.items() if v}
+
+
+def misnamed(cat: Catalog, pid: str, entry: dict) -> list[str]:
+    """Names in an entry already in the catalog that are not those of its own version. `derive`
+    reads upstream under the names the entry gives, so an image tag left on the previous release
+    would resolve and compare equal. The expected names come from the next older entry. An asset
+    upstream renamed is accepted when its name carries this version."""
+    version = str(entry["version"])
+    older = [v for v in cat.versions(pid) if version_key(v["version"]) < version_key(version)]
+    if not older:
+        return []
+    previous = max(older, key=lambda v: version_key(v["version"]))
+    want = versioned_names(substitute(copy.deepcopy(previous), str(previous["version"]), version))
+    have = versioned_names(entry)
+    def wrong(k: str) -> bool:
+        exact = k == "tag" or k.startswith("images.")
+        return have[k] != want[k] and version in want[k] and (exact or version not in have[k])
+
+    return [f"{k}: catalog has {have[k]!r}, {version} should have {want[k]!r}" for k in want if k in have and wrong(k)]
+
+
 def add_version(root: Path, up: Upstream, pid: str, version: str, migration_edge: str | None = None) -> Derivation:
     cat = Catalog.load(root)
     if cat.entry(pid, version) is not None:
@@ -911,7 +951,8 @@ def cmd_status(root: Path, up: Upstream) -> int:
         if version_key(latest) > version_key(str(pins[pid])):
             newer += 1
             state = "NEWER RELEASE" + (" (already in the catalog)" if cat.entry(pid, latest) else "")
-        print(f"  {pid:12} pinned {str(pins[pid]):22} latest {latest:22} {state}")
+        tag = (cat.entry(pid, str(pins[pid])) or {}).get("tag")
+        print(f"  {pid:12} pinned {str(pins[pid]):22} latest {latest:22} {state}, pinned tag {tag}")
     if newer:
         print(f"\n{newer} product(s) have a newer release: see docs/guides/new-suite-release.md")
     return 1 if newer else 0
@@ -952,6 +993,11 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
         if pid not in wanted or wanted[pid] == members[pid]:
             continue
         existing = cat.entry(pid, wanted[pid])
+        wrong = misnamed(cat, pid, existing) if existing else []
+        if wrong:
+            blocked += [f"{pid} {wanted[pid]}: catalog/products/{pid}.yaml names another release at {x}; correct or remove the entry" for x in wrong]
+            members[pid] = wanted[pid]
+            continue
         d = derive(cat, up, pid, wanted[pid], migration_edge)
         need = d.entry.get("contracts")
         if pid not in ("contracts", "edge") and need not in (None, "none", members.get("contracts")):
@@ -976,6 +1022,8 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
         for dep, need in (e.get("requires") or {}).items():
             if dep in members and str(members[dep]) != str(need):
                 problems.append(f"{pid} {version} requires {dep} {need}, the suite would pin {members[dep]}")
+            if dep == "edgeImageDigest" and str(need) != str(cat.edge_default_digest(members["edge"])):
+                problems.append(f"{pid} {version} declares Edge image {need}, the Edge {members['edge']} image is {cat.edge_default_digest(members['edge'])}")
         if e.get("contracts") not in (None, "none") and "contracts" in members and e["contracts"] != members["contracts"]:
             problems.append(f"{pid} {version} uses {e['contracts']}, the suite would pin {members['contracts']}")
     if problems:
@@ -1057,7 +1105,8 @@ def cmd_allow_upgrade(root: Path, sid: str, from_id: str, record: str) -> int:
     proven = {**{str(k): v for k, v in (spec.get("upgradeEvidence") or {}).items()}, from_id: record}
     path = root / "catalog" / "releases" / f"{sid}.yaml"
     text = re.sub(r"(?m)^  upgradeEvidence:.*\n(?:    .*\n)*", "", path.read_text(encoding="utf-8"))
-    block = f"  upgradeFrom: {json.dumps(listed)}\n  upgradeEvidence: {json.dumps(proven)}\n"
+    block = f"  upgradeFrom: {json.dumps(listed)}\n  upgradeEvidence:\n" + "".join(
+        f"    {json.dumps(k)}: {json.dumps(v)}\n" for k, v in proven.items())
     text, n = re.subn(r"(?m)^  upgradeFrom:.*\n(?:  +- .*\n)*", lambda _: block, text)
     if n != 1:
         raise Failure(f"{path.relative_to(root)} has no single 'upgradeFrom:' line")

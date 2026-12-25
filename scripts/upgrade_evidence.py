@@ -6,7 +6,7 @@ the outcome of both halves of the rehearsal: the upgrade, and the recovery from 
 before it. scripts/suite-release.py (allow-upgrade, promote) and scripts/verify-catalog.py use the
 same check, so neither the tool nor a hand edit can advertise an upgrade nobody ran.
 
-The section, anywhere in the record:
+The section, anywhere in the record, exactly once (HTML comments and fenced blocks do not count):
 
     ## Suite upgrade 2026.12.0 to 2027.01.0
 
@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 
 RECORD = re.compile(r"^docs/qualification/\d{4}-\d{2}-\d{2}-[a-z0-9][a-z0-9.-]*\.md$")
+# HTML comments and fenced code blocks: not part of what the record states.
+INACTIVE = re.compile(r"(?ms)<!--.*?(?:-->|\Z)|^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n.*?)??(?:\n {0,3}\1[`~]*[ \t]*$|\Z)")
 FACTS = {
     "Commit": re.compile(r"^`?[0-9a-f]{40}`?$"),
     "Target": re.compile(r"^(compose|kubernetes|vm)\b"),
@@ -42,10 +44,14 @@ def problem(root: Path, record: str, from_id: str, to_id: str) -> str | None:
     if path.is_symlink() or not path.is_file():
         return f"{record} does not exist"
     heading = f"## Suite upgrade {from_id} to {to_id}"
-    sections = re.split(r"(?m)^(?=## )", path.read_text(encoding="utf-8"))
-    section = next((s for s in sections if s.splitlines()[:1] == [heading]), None)
-    if section is None:
+    text = INACTIVE.sub("", path.read_text(encoding="utf-8"))
+    move = rf"(?m)^ {{0,3}}#+[ \t]+Suite upgrade {re.escape(from_id)} to {re.escape(to_id)}(?!\d).*$"
+    headings = [m.rstrip() for m in re.findall(move, text)]
+    if heading not in headings:
         return f"{record} has no section '{heading}'"
+    if len(headings) != 1:
+        return f"{record} has {len(headings)} headings for {from_id} to {to_id}: keep one section with the final outcome"
+    section = next(s for s in re.split(r"(?m)^(?=## )", text) if s.splitlines()[:1] and s.splitlines()[0].rstrip() == heading)
     facts: dict[str, list[str]] = {}
     for name, value in re.findall(r"(?m)^- ([A-Z][a-z]+(?: [a-z]+)?): +(.*?) *$", section):
         facts.setdefault(name, []).append(value)
