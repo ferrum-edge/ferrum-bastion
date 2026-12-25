@@ -1,0 +1,41 @@
+name: Release rehearsal
+
+# Runs, by hand and on any branch, exactly the build that a version tag runs (release-build.yml) and
+# keeps the unsigned files as workflow artifacts. It has no job that signs, attests or writes, and its
+# token is read-only: a rehearsal cannot create a release. See docs/guides/releasing.md.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: Read the CLI version
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version of the CLI crate; a missing CHANGELOG section only warns here
+        id: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli/Cargo.toml | head -n1)"
+          test -n "$version"
+          grep -qF "## [$version]" CHANGELOG.md || echo "::warning::CHANGELOG.md has no [$version] section; the tag v$version would be refused"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  release-build:
+    name: Release build
+    needs: version
+    uses: ./.github/workflows/release-build.yml
+    with:
+      version: ${{ needs.version.outputs.version }}

@@ -23,7 +23,7 @@ help: ## List targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
 .PHONY: check
-check: catalog test-unit cli-test lint security ## Run every static check that is installed locally
+check: catalog test-unit cli-test test-release lint security ## Run every static check that is installed locally
 
 .PHONY: catalog
 catalog: ## Verify catalog, profiles, examples, vendored charts, generated docs and suite pins
@@ -119,6 +119,10 @@ test-unit: ## Fast repository invariants, offline helper tests and the suite-rel
 	tests/unit/systemd_unit_parity.sh
 	tests/unit/qualification_helpers.sh
 	$(PYTHON) -m unittest discover -s tests/unit -p 'test_*.py'
+
+.PHONY: test-release
+test-release: cli-build ## Release tooling, packaged archives and the documented installation (no network, no containers)
+	$(PYTHON) -m unittest discover -s tests/release -p 'test_*.py'
 
 .PHONY: test-ansible
 test-ansible: ## Converge, drift, upgrade and remove against a systemd container (Docker required)
