@@ -27,9 +27,10 @@ What it does:
 
 What to know before you use it:
 
-- Docker Compose, Kubernetes and Linux hosts are **partial**: some operations ran against real ones.
-  AWS, Azure and Google Cloud are **experimental**: the project has never applied them. No target is
-  qualified. [Implementation status](docs/STATUS.md) lists what was exercised.
+- Docker Compose, Kubernetes and Linux hosts are **partial**: some operations ran on real Docker and on
+  a real kind cluster, and the Ansible role for Linux hosts ran in a systemd container. AWS, Azure and
+  Google Cloud are **experimental**: the project has never applied them. No target is qualified.
+  [Implementation status](docs/STATUS.md) lists what was exercised.
 - There is **no upgrade between suites** yet, and no backup or rollback command
   ([upgrading](docs/guides/upgrading.md)).
 - Nexus publishes no image: `ferrum-bastion build nexus` builds one.
