@@ -138,7 +138,8 @@ impl Session<'_> {
         let (loaded, catalog) = self.load()?;
         let env = self.env_name()?;
         loaded.environment(&env)?;
-        let diags = validate::validate_stack(&loaded, &catalog, Some(&env));
+        let mut effectives = load::Effectives::new(&loaded, &catalog);
+        let diags = validate::validate_stack_with(&loaded, &catalog, Some(&env), &mut effectives);
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076), Foundry/Nexus
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
@@ -170,7 +171,7 @@ impl Session<'_> {
                 diags,
             ));
         }
-        let eff = load::effective(&loaded, &catalog, &env)?;
+        let eff = effectives.take(&env)?;
         for t in &self.g().targets {
             if eff.env.target(t).is_none() {
                 return Err(BastionError::usage(

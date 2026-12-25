@@ -127,9 +127,25 @@ pub fn validate_stack(
     catalog: &Catalog,
     only_env: Option<&str>,
 ) -> Vec<Diagnostic> {
+    validate_stack_with(
+        loaded,
+        catalog,
+        only_env,
+        &mut load::Effectives::new(loaded, catalog),
+    )
+}
+
+/// [`validate_stack`], leaving the effective configurations it built in `effectives` (of the same
+/// stack and catalog) for the caller to use.
+pub fn validate_stack_with(
+    loaded: &LoadedStack,
+    catalog: &Catalog,
+    only_env: Option<&str>,
+    effectives: &mut load::Effectives,
+) -> Vec<Diagnostic> {
     let mut out = load::structural_diagnostics(loaded);
     out.extend(stack_rules(loaded, catalog));
-    compose_subnet_rules(loaded, catalog, only_env, &mut out);
+    compose_subnet_rules(loaded, only_env, effectives, &mut out);
     let names: Vec<String> = match only_env {
         Some(e) => vec![e.to_string()],
         None => loaded
@@ -141,8 +157,8 @@ pub fn validate_stack(
             .collect(),
     };
     for name in names {
-        match load::effective(loaded, catalog, &name) {
-            Ok(eff) => out.extend(env_rules(loaded, catalog, &eff)),
+        match effectives.get(&name) {
+            Ok(eff) => out.extend(env_rules(loaded, catalog, eff)),
             Err(e) => {
                 if e.diagnostics.is_empty() {
                     out.push(
@@ -150,7 +166,7 @@ pub fn validate_stack(
                             .env(&name),
                     );
                 } else {
-                    out.extend(e.diagnostics);
+                    out.extend(e.diagnostics.iter().cloned());
                 }
             }
         }
@@ -355,22 +371,30 @@ pub fn stack_rules(loaded: &LoadedStack, catalog: &Catalog) -> Vec<Diagnostic> {
 /// `only_env`, only pairs involving that environment are reported.
 fn compose_subnet_rules(
     loaded: &LoadedStack,
-    catalog: &Catalog,
     only_env: Option<&str>,
+    effectives: &mut load::Effectives,
     out: &mut Vec<Diagnostic>,
 ) {
     // (env index, env name, target index, target name, project, subnet)
     let mut seen: Vec<(usize, String, usize, String, String, String)> = Vec::new();
     for (i, e) in loaded.stack.spec.environments.iter().enumerate() {
-        let Ok(eff) = load::effective(loaded, catalog, &e.name) else {
+        // Targets are never merged or overridden: an environment without a Compose target has
+        // nothing to compare.
+        let has_compose = loaded
+            .environment(&e.name)
+            .is_ok_and(|e| e.targets.iter().any(|t| t.kind == TargetType::Compose));
+        if !has_compose {
+            continue;
+        }
+        let Ok(eff) = effectives.get(&e.name) else {
             continue;
         };
         for (j, t) in eff.env.targets.iter().enumerate() {
             if t.kind != TargetType::Compose {
                 continue;
             }
-            let project = crate::render::compose::project_name(&eff, t);
-            let subnet = crate::render::compose::network_subnet(&eff, t);
+            let project = crate::render::compose::project_name(eff, t);
+            let subnet = crate::render::compose::network_subnet(eff, t);
             for (oi, oenv, _, otarget, oproject, osubnet) in &seen {
                 let in_scope = only_env.is_none_or(|x| x == e.name || x == oenv);
                 // Same project in one environment is BST-3063's; across environments it is a

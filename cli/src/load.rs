@@ -7,6 +7,7 @@ use crate::model::{Effective, Environment, Stack};
 use crate::schema;
 use crate::util::{canonical_json, deep_merge, parse_yaml, sha256_hex};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// A parsed and schema-valid stack file.
@@ -89,8 +90,7 @@ pub fn load(path: &Path) -> Result<LoadedStack> {
 /// Parse and validate stack text (exposed for tests).
 pub fn parse_document(text: &str, abs: &Path) -> Result<LoadedStack> {
     let raw = parse_yaml(text, &abs.display().to_string())?;
-    let schema = schema::stack_schema()?;
-    let diags = schema::validate(&schema, &raw, "BST-1001", "schema")?;
+    let diags = schema::validate_stack_document(&raw, "BST-1001", "schema")?;
     if !diags.is_empty() {
         return Err(BastionError::from_diagnostics(
             format!(
@@ -220,6 +220,43 @@ pub fn merged_sections(loaded: &LoadedStack, catalog: &Catalog, env: &str) -> Re
     Ok(merged)
 }
 
+/// The effective configurations of one loaded stack, each merged and validated at most once and
+/// only when first asked for.
+pub struct Effectives<'a> {
+    loaded: &'a LoadedStack,
+    catalog: &'a Catalog,
+    built: BTreeMap<String, Result<Effective>>,
+}
+
+impl<'a> Effectives<'a> {
+    pub fn new(loaded: &'a LoadedStack, catalog: &'a Catalog) -> Self {
+        Effectives {
+            loaded,
+            catalog,
+            built: BTreeMap::new(),
+        }
+    }
+
+    /// [`effective`] of `env`.
+    pub fn get(&mut self, env: &str) -> &Result<Effective> {
+        self.built
+            .entry(env.to_string())
+            .or_insert_with(|| effective(self.loaded, self.catalog, env))
+    }
+
+    /// [`effective`] of `env`, given away.
+    pub fn take(&mut self, env: &str) -> Result<Effective> {
+        self.built
+            .remove(env)
+            .unwrap_or_else(|| effective(self.loaded, self.catalog, env))
+    }
+
+    /// The environments merged so far.
+    pub fn built(&self) -> Vec<&str> {
+        self.built.keys().map(String::as_str).collect()
+    }
+}
+
 /// Build and re-validate the effective configuration of one environment.
 pub fn effective(loaded: &LoadedStack, catalog: &Catalog, env_name: &str) -> Result<Effective> {
     loaded.environment(env_name)?;
@@ -263,9 +300,8 @@ pub fn effective(loaded: &LoadedStack, catalog: &Catalog, env_name: &str) -> Res
         "spec": Value::Object(spec),
     });
 
-    let schema = schema::stack_schema()?;
     let diags: Vec<Diagnostic> =
-        schema::validate(&schema, &document, "BST-1002", "effective spec")?
+        schema::validate_stack_document(&document, "BST-1002", "effective spec")?
             .into_iter()
             .map(|d| {
                 d.env(env_name).hint(
