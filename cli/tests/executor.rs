@@ -3425,6 +3425,111 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
     }
 }
 
+/// The staging target whose rendered directory a command runs in.
+fn target_of(spec: &CommandSpec) -> String {
+    spec.cwd
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// [`vm_gateway_with_two_staging_targets`] with dc3 as well, in the first wave, and dc4 in the
+/// second.
+fn vm_gateway_with_two_waves() -> Fixture {
+    let f = vm_gateway_with_two_staging_targets();
+    let gw3 = "              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n";
+    let more: String = [("dc3", "gw-4", 22), ("dc4", "gw-5", 23)]
+        .iter()
+        .map(|(dc, gw, net)| {
+            format!(
+                "        - name: {dc}\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {{name: {gw}, address: 10.{net}.0.11, user: ubuntu}}\n"
+            )
+        })
+        .collect();
+    edit_stack(&f, gw3, &format!("{gw3}{more}"));
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      rollout: {waves: [[dc1, dc2, dc3], [dc4]], maxParallel: 2}\n",
+    );
+    f.lock();
+    f
+}
+
+#[test]
+fn a_wave_refills_its_slots_and_the_next_one_waits() {
+    use ferrum_bastion::runner::Runner as _;
+    let f = vm_gateway_with_two_waves();
+    // Events: (target, playbook started / ended). dc1's site.yml ends only once dc3's started.
+    type Events = Arc<(Mutex<Vec<(String, bool)>>, std::sync::Condvar)>;
+    let deploy = |fail: Option<&'static str>| {
+        let events: Events = Arc::default();
+        let fake = vm_fake();
+        let (seen, answer) = (events.clone(), vm_fake());
+        fake.on_fn(&["ansible-playbook", "playbooks/site.yml"], move |spec| {
+            let target = target_of(spec);
+            let (log, changed) = &*seen;
+            log.lock().unwrap().push((target.clone(), true));
+            changed.notify_all();
+            if target == "dc1" {
+                let started = |l: &mut Vec<(String, bool)>| !l.contains(&("dc3".into(), true));
+                let (_l, timeout) = changed
+                    .wait_timeout_while(
+                        log.lock().unwrap(),
+                        std::time::Duration::from_secs(30),
+                        started,
+                    )
+                    .unwrap();
+                assert!(!timeout.timed_out(), "dc3 waits for dc1");
+            }
+            let out = if fail == Some(target.as_str()) {
+                CommandOutput::failed(2, "fatal: unreachable")
+            } else {
+                answer.run(spec).unwrap()
+            };
+            log.lock().unwrap().push((target, false));
+            out
+        });
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        let log = events.0.lock().unwrap().clone();
+        (code, doc, log)
+    };
+    let position = |log: &[(String, bool)], t: &str, start: bool| {
+        log.iter().position(|e| e.0 == t && e.1 == start)
+    };
+
+    // dc2 fails: the rest of its wave still runs, the next wave does not start.
+    let (code, doc, log) = deploy(Some("dc2"));
+    assert_eq!(code, 4, "{doc:#}");
+    assert!(position(&log, "dc3", false).is_some(), "{log:?}");
+    assert_eq!(position(&log, "dc4", true), None, "{log:?}");
+    // Resumed: only what has not succeeded runs.
+    let run_id = doc["runId"].as_str().unwrap().to_string();
+    let fake = vm_fake();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
+    assert_eq!(code, 0, "{doc:#}");
+    let mut resumed: Vec<String> = find(&fake.calls(), &["ansible-playbook", "playbooks/site.yml"])
+        .into_iter()
+        .map(target_of)
+        .collect();
+    resumed.sort();
+    assert_eq!(resumed, ["dc2", "dc4"]);
+
+    // Every target succeeds: at most two at a time, dc4 only after the whole first wave.
+    let (code, doc, log) = deploy(None);
+    assert_eq!(code, 0, "{doc:#}");
+    let mut running = 0;
+    for (_, start) in &log {
+        running += if *start { 1 } else { -1 };
+        assert!(running <= 2, "{log:?}");
+    }
+    let last_wave = position(&log, "dc4", true).unwrap();
+    for t in ["dc1", "dc2", "dc3"] {
+        assert!(position(&log, t, false).unwrap() < last_wave, "{log:?}");
+    }
+}
+
 #[test]
 fn promotion_needs_every_source_target_deployed_with_the_lock() {
     let f = vm_gateway_with_two_staging_targets();

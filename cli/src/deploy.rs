@@ -7,7 +7,9 @@ use crate::model::{MaintenanceWindow, TargetType};
 use crate::plan::{Step, StepKind, TargetCtx};
 use crate::state::{RunRecord, StateDir, StepRecord, StepStatus};
 use crate::util::Utc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How to ask the operator (returns `None` when not interactive).
@@ -152,25 +154,9 @@ pub fn execute(
                 break;
             }
         }
-        let mut wave_failed = false;
-        for chunk in targets.chunks(opts.max_parallel.max(1)) {
-            let results: Vec<bool> = std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|name| {
-                        let shared = &shared;
-                        scope.spawn(move || run_target(exec, state, tcs, steps, name, shared))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or(false))
-                    .collect()
-            });
-            if results.iter().any(|ok| !ok) {
-                wave_failed = true;
-            }
-        }
+        let wave_failed = !run_all(&targets, opts.max_parallel, |name| {
+            run_target(exec, state, tcs, steps, name, &shared)
+        });
         if wave_failed && opts.halt_on_failure {
             halted = true;
         }
@@ -221,6 +207,27 @@ pub fn execute(
     run.finished_at = Some(Utc::now().rfc3339());
     let _ = run.save(state);
     (run, exit)
+}
+
+/// Run `job` for every target of a wave, in order, at most `max_parallel` at a time: the next
+/// target starts as soon as one ends. Returns once all of them ended, true when every one
+/// succeeded; a job that panics counts as failed and does not keep the others from running.
+fn run_all(targets: &[&str], max_parallel: usize, job: impl Fn(&str) -> bool + Sync) -> bool {
+    let next = AtomicUsize::new(0);
+    let all_ok = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        for _ in 0..max_parallel.clamp(1, targets.len().max(1)) {
+            scope.spawn(|| {
+                while let Some(name) = targets.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let ok = catch_unwind(AssertUnwindSafe(|| job(name))).unwrap_or(false);
+                    if !ok {
+                        all_ok.store(false, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    all_ok.load(Ordering::SeqCst)
 }
 
 /// Whether `target`'s infrastructure apply step succeeded in `run`.
@@ -399,6 +406,53 @@ mod tests {
         // window opened Saturday 22:00 for 24h: still open Sunday 18:30
         assert!(within_window(&mw(&["sat"], "22:00", 1440), now));
         assert!(!within_window(&mw(&["sat"], "22:00", 60), now));
+    }
+
+    #[test]
+    fn a_free_slot_takes_the_next_target_at_once() {
+        use std::sync::mpsc;
+        // Two slots: `a` ends only once `c` has started, which needs the slot `b` leaves.
+        let (c_started, wait_for_c) = mpsc::channel();
+        let wait_for_c = Mutex::new(wait_for_c);
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let order = Mutex::new(Vec::new());
+        let ok = run_all(&["a", "b", "c", "d"], 2, |name| {
+            peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            order.lock().unwrap().push(name.to_string());
+            let ok = match name {
+                "a" => wait_for_c
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .is_ok(),
+                "c" => c_started.send(()).is_ok(),
+                _ => true,
+            };
+            running.fetch_sub(1, Ordering::SeqCst);
+            ok
+        });
+        assert!(ok, "c did not start while a was running");
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        let mut order = order.into_inner().unwrap();
+        assert_eq!(order[2..], ["c", "d"]);
+        order.sort();
+        assert_eq!(order, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_failed_or_panicking_target_leaves_the_others_running() {
+        for slots in [0, 1, 3, 64] {
+            let ran = AtomicUsize::new(0);
+            let ok = run_all(&["a", "b", "c", "d"], slots, |name| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(name, "b", "b panics");
+                name != "c"
+            });
+            assert!(!ok);
+            assert_eq!(ran.load(Ordering::SeqCst), 4, "{slots} slots");
+        }
+        assert!(run_all(&[], 4, |_| false));
     }
 
     #[test]
