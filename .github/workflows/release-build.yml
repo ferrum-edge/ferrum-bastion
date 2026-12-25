@@ -131,7 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [compose, kind]
+        suite: [compose, kind, kind-example]
     env:
       SUITE: ${{ matrix.suite }}
     steps:
@@ -152,7 +152,7 @@ jobs:
           tar -C "$RUNNER_TEMP/release" -xzf "dist/ferrum-bastion-linux-x86_64-$VERSION.tar.gz"
           tar -C "$RUNNER_TEMP/release" -xzf "dist/ferrum-bastion-bundles-$VERSION.tar.gz"
       - name: Install pinned kind, kubectl and helm (sha256-verified)
-        if: matrix.suite == 'kind'
+        if: matrix.suite != 'compose'
         run: scripts/ci/install-tools.sh kind kubectl helm
       - name: Deploy, verify, drift and destroy with the packaged binary
         run: |

@@ -47,27 +47,34 @@ directory, where the commands below start.
 ```bash
 cp -R examples/kubernetes-evaluation ~/ferrum-k8s-eval
 cd ~/ferrum-k8s-eval
-kubectl config get-contexts -o name       # choose the cluster
+kubectl config get-contexts -o name
 ```
 
 [`examples/kubernetes-evaluation`](../../examples/kubernetes-evaluation/ferrum-stack.yaml) runs Edge
 (database mode, 2 replicas, admin API over TLS), Foundry and the evaluation PostgreSQL. Every Service
-is `ClusterIP`. In `ferrum-stack.yaml`, replace `my-cluster` with your context, then:
+is `ClusterIP`. In `ferrum-stack.yaml`, replace `my-cluster` with one of the context names just listed,
+then run (`plan` reads no cluster and shows every step):
 
 ```bash
 ferrum-bastion validate
 ferrum-bastion lock
-ferrum-bastion plan --env evaluation      # reads no cluster; shows every step
+ferrum-bastion plan --env evaluation
 ferrum-bastion deploy --env evaluation
 ferrum-bastion verify --env evaluation
 ferrum-bastion status --env evaluation
 ```
 
 `deploy` creates the namespace `ferrum-eval`. To reach the services from your machine, forward their
-ports, with the same context name:
+ports, with the same context name. Each command runs until you press Ctrl-C, so give each its own
+terminal. Foundry is then at <http://127.0.0.1:3000>:
 
 ```bash
 kubectl --context my-cluster -n ferrum-eval port-forward svc/ferrum-foundry 3000:80
+```
+
+and the gateway at <http://127.0.0.1:8000>:
+
+```bash
 kubectl --context my-cluster -n ferrum-eval port-forward svc/ferrum-edge-ferrum-gateway 8000:80
 ```
 
@@ -75,19 +82,23 @@ Foundry asks for a token: the value of `bff-auth-token` in the Secret `ferrum-fo
 gateway has no routes yet. Bastion never writes gateway resources (ADR-0005); create them through
 Foundry.
 
-Remove everything, the database included:
+Remove everything, the database included (in the terminal where you deployed):
 
 ```bash
 ferrum-bastion destroy --env evaluation --confirm evaluation --delete-data
 ```
 
 This is not a production setup: Foundry uses static token authentication, which protected environments
-refuse (BST-3011), and the database is a single pod. What is tested: the render and plan of this exact
-example (`cli/tests/kubernetes_evaluation.rs`) and that its charts use only built-in Kubernetes APIs
-(`tests/release/test_kubernetes_docs.py`). The CLI kind test deploys the same settings plus HTTP/3 and
-Nexus, from its own stack file; this example and the port-forward commands have no recorded run.
+refuse (BST-3011), and the database is a single pod. `tests/e2e/cli/kind-example.sh` runs exactly these
+steps, port-forwards included, on a new kind cluster; the only change to the example is the context
+name. [One run on one machine](../../tests/e2e/cli/RESULTS-kind-example.md) is recorded, on arm64; the
+release workflow runs it again with the files it is about to release. No other kind of cluster has a
+recorded run.
 
 ## 2. Start from the API management example
+
+Go back to the extracted bundles directory (or the checkout) first; section 1 left you in
+`~/ferrum-k8s-eval`. In that terminal, `cd "$OLDPWD"` does it.
 
 ```bash
 cp -R examples/kubernetes-api-management ~/ferrum-k8s
