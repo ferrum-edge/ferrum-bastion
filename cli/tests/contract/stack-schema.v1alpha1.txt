@@ -1,215 +1,740 @@
-/apiVersion required const="bastion.ferrumedge.com/v1alpha1"
-/backup/directory type="string"
-/backup/enabled type="boolean"
-/backup/retentionDays type="integer"
-/backup/schedule type="string"
-/composeTarget/bindAddress type="string"
-/composeTarget/networkSubnet $ref="#/$defs/cidr"
-/composeTarget/ports type="object"
-/composeTarget/ports/admin $ref="#/$defs/port"
-/composeTarget/ports/foundry $ref="#/$defs/port"
-/composeTarget/ports/nexus $ref="#/$defs/port"
-/composeTarget/ports/proxyHttp $ref="#/$defs/port"
-/composeTarget/ports/proxyHttps $ref="#/$defs/port"
-/composeTarget/projectName $ref="#/$defs/dnsLabel"
-/database/engine required enum=["postgres","mysql","sqlite","mongodb"]
-/database/ownership required enum=["managed","referenced"]
-/database/storageSize type="string" pattern="^[0-9]+(Mi|Gi|Ti)$"
-/database/url $ref="#/$defs/secretRef"
-/database/version type="string"
-/environment/inherits $ref="#/$defs/dnsLabel"
-/environment/maintenanceWindow $ref="#/$defs/maintenanceWindow"
-/environment/name required $ref="#/$defs/dnsLabel"
-/environment/overrides $ref="#/$defs/overrides"
-/environment/promotesFrom $ref="#/$defs/dnsLabel"
-/environment/protected type="boolean"
-/environment/rollout $ref="#/$defs/rollout"
-/environment/targets required type="array"
-/infrastructure/backend type="object"
-/infrastructure/backend/config type="object"
-/infrastructure/backend/type required enum=["local","s3","azurerm","gcs"]
-/infrastructure/blueprint type="string" pattern="^[a-z0-9-]+$"
-/infrastructure/ownership required enum=["managed","existing"]
-/infrastructure/provider required enum=["aws","azure","gcp"]
-/infrastructure/tool enum=["tofu","terraform"]
-/infrastructure/variables type="object"
-/kind required const="FerrumStack"
-/kubernetesTarget/context required type="string"
-/kubernetesTarget/createNamespace type="boolean"
-/kubernetesTarget/imagePullSecrets type="array"
-/kubernetesTarget/imageRegistryMirror type="string"
-/kubernetesTarget/kubeconfig type="string"
-/kubernetesTarget/namespace required $ref="#/$defs/dnsLabel"
-/kubernetesTarget/serviceAnnotations type="object"
-/kubernetesTarget/serviceType enum=["ClusterIP","NodePort","LoadBalancer"]
-/kubernetesTarget/storageClass type="string"
-/maintenanceWindow/days required type="array"
-/maintenanceWindow/durationMinutes required type="integer"
-/maintenanceWindow/start required type="string" pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$"
-/maintenanceWindow/timezone const="UTC"
-/metadata required type="object"
+ additionalProperties=false
+ required="apiVersion"
+ required="kind"
+ required="metadata"
+ required="spec"
+ type="object"
+#backup
+#backup additionalProperties=false
+#backup type="object"
+#backup/directory
+#backup/directory type="string"
+#backup/enabled
+#backup/enabled type="boolean"
+#backup/retentionDays
+#backup/retentionDays maximum=3650
+#backup/retentionDays minimum=1
+#backup/retentionDays type="integer"
+#backup/schedule
+#backup/schedule type="string"
+#cidr
+#cidr pattern="^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$|^[0-9a-fA-F:]+/[0-9]{1,3}$"
+#cidr type="string"
+#composeTarget
+#composeTarget additionalProperties=false
+#composeTarget type="object"
+#composeTarget/bindAddress
+#composeTarget/bindAddress type="string"
+#composeTarget/networkSubnet
+#composeTarget/networkSubnet $ref="#/$defs/cidr"
+#composeTarget/ports
+#composeTarget/ports additionalProperties=false
+#composeTarget/ports type="object"
+#composeTarget/ports/admin
+#composeTarget/ports/admin $ref="#/$defs/port"
+#composeTarget/ports/foundry
+#composeTarget/ports/foundry $ref="#/$defs/port"
+#composeTarget/ports/nexus
+#composeTarget/ports/nexus $ref="#/$defs/port"
+#composeTarget/ports/proxyHttp
+#composeTarget/ports/proxyHttp $ref="#/$defs/port"
+#composeTarget/ports/proxyHttps
+#composeTarget/ports/proxyHttps $ref="#/$defs/port"
+#composeTarget/projectName
+#composeTarget/projectName $ref="#/$defs/dnsLabel"
+#database
+#database additionalProperties=false
+#database required="engine"
+#database required="ownership"
+#database type="object"
+#database/engine
+#database/engine enum="mongodb"
+#database/engine enum="mysql"
+#database/engine enum="postgres"
+#database/engine enum="sqlite"
+#database/ownership
+#database/ownership enum="managed"
+#database/ownership enum="referenced"
+#database/storageSize
+#database/storageSize pattern="^[0-9]+(Mi|Gi|Ti)$"
+#database/storageSize type="string"
+#database/url
+#database/url $ref="#/$defs/secretRef"
+#database/version
+#database/version type="string"
+#dnsLabel
+#dnsLabel pattern="^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"
+#dnsLabel type="string"
+#envName
+#envName pattern="^[A-Z_][A-Z0-9_]*$"
+#envName type="string"
+#environment
+#environment additionalProperties=false
+#environment required="name"
+#environment required="targets"
+#environment type="object"
+#environment/inherits
+#environment/inherits $ref="#/$defs/dnsLabel"
+#environment/maintenanceWindow
+#environment/maintenanceWindow $ref="#/$defs/maintenanceWindow"
+#environment/name
+#environment/name $ref="#/$defs/dnsLabel"
+#environment/overrides
+#environment/overrides $ref="#/$defs/overrides"
+#environment/promotesFrom
+#environment/promotesFrom $ref="#/$defs/dnsLabel"
+#environment/protected
+#environment/protected type="boolean"
+#environment/rollout
+#environment/rollout $ref="#/$defs/rollout"
+#environment/targets
+#environment/targets minItems=1
+#environment/targets type="array"
+#environment/targets(items) $ref="#/$defs/target"
+#hostname
+#hostname pattern="^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$|^localhost$"
+#hostname type="string"
+#httpUrl
+#httpUrl pattern="^https?://[^\\s/?#@]+(/[^\\s?#]*)?$"
+#httpUrl type="string"
+#httpsUrl
+#httpsUrl pattern="^https://[^\\s/?#@]+(/[^\\s?#]*)?$"
+#httpsUrl type="string"
+#infrastructure
+#infrastructure additionalProperties=false
+#infrastructure required="ownership"
+#infrastructure required="provider"
+#infrastructure type="object"
+#infrastructure/backend
+#infrastructure/backend additionalProperties=false
+#infrastructure/backend required="type"
+#infrastructure/backend type="object"
+#infrastructure/backend/config
+#infrastructure/backend/config type="object"
+#infrastructure/backend/config(additionalProperties)(oneOf 0) type="string"
+#infrastructure/backend/config(additionalProperties)(oneOf 1) type="boolean"
+#infrastructure/backend/config(additionalProperties)(oneOf 2) type="number"
+#infrastructure/backend/config(additionalProperties)(oneOf 3) type="array"
+#infrastructure/backend/config(additionalProperties)(oneOf 3)(items) type="string"
+#infrastructure/backend/type
+#infrastructure/backend/type enum="azurerm"
+#infrastructure/backend/type enum="gcs"
+#infrastructure/backend/type enum="local"
+#infrastructure/backend/type enum="s3"
+#infrastructure/blueprint
+#infrastructure/blueprint pattern="^[a-z0-9-]+$"
+#infrastructure/blueprint type="string"
+#infrastructure/ownership
+#infrastructure/ownership enum="existing"
+#infrastructure/ownership enum="managed"
+#infrastructure/provider
+#infrastructure/provider enum="aws"
+#infrastructure/provider enum="azure"
+#infrastructure/provider enum="gcp"
+#infrastructure/tool
+#infrastructure/tool enum="terraform"
+#infrastructure/tool enum="tofu"
+#infrastructure/variables
+#infrastructure/variables type="object"
+#kubernetesTarget
+#kubernetesTarget additionalProperties=false
+#kubernetesTarget required="context"
+#kubernetesTarget required="namespace"
+#kubernetesTarget type="object"
+#kubernetesTarget/context
+#kubernetesTarget/context minLength=1
+#kubernetesTarget/context type="string"
+#kubernetesTarget/createNamespace
+#kubernetesTarget/createNamespace type="boolean"
+#kubernetesTarget/imagePullSecrets
+#kubernetesTarget/imagePullSecrets type="array"
+#kubernetesTarget/imagePullSecrets(items) type="string"
+#kubernetesTarget/imageRegistryMirror
+#kubernetesTarget/imageRegistryMirror type="string"
+#kubernetesTarget/kubeconfig
+#kubernetesTarget/kubeconfig type="string"
+#kubernetesTarget/namespace
+#kubernetesTarget/namespace $ref="#/$defs/dnsLabel"
+#kubernetesTarget/serviceAnnotations
+#kubernetesTarget/serviceAnnotations type="object"
+#kubernetesTarget/serviceAnnotations(additionalProperties) type="string"
+#kubernetesTarget/serviceType
+#kubernetesTarget/serviceType enum="ClusterIP"
+#kubernetesTarget/serviceType enum="LoadBalancer"
+#kubernetesTarget/serviceType enum="NodePort"
+#kubernetesTarget/storageClass
+#kubernetesTarget/storageClass type="string"
+#labels
+#labels type="object"
+#labels(additionalProperties) maxLength=63
+#labels(additionalProperties) type="string"
+#labels(propertyNames) pattern="^[a-z0-9]([a-z0-9._-]{0,61}[a-z0-9])?$"
+#maintenanceWindow
+#maintenanceWindow additionalProperties=false
+#maintenanceWindow required="days"
+#maintenanceWindow required="durationMinutes"
+#maintenanceWindow required="start"
+#maintenanceWindow type="object"
+#maintenanceWindow/days
+#maintenanceWindow/days minItems=1
+#maintenanceWindow/days type="array"
+#maintenanceWindow/days uniqueItems=true
+#maintenanceWindow/days(items) enum="fri"
+#maintenanceWindow/days(items) enum="mon"
+#maintenanceWindow/days(items) enum="sat"
+#maintenanceWindow/days(items) enum="sun"
+#maintenanceWindow/days(items) enum="thu"
+#maintenanceWindow/days(items) enum="tue"
+#maintenanceWindow/days(items) enum="wed"
+#maintenanceWindow/durationMinutes
+#maintenanceWindow/durationMinutes maximum=1440
+#maintenanceWindow/durationMinutes minimum=15
+#maintenanceWindow/durationMinutes type="integer"
+#maintenanceWindow/start
+#maintenanceWindow/start pattern="^([01][0-9]|2[0-3]):[0-5][0-9]$"
+#maintenanceWindow/start type="string"
+#maintenanceWindow/timezone
+#maintenanceWindow/timezone const="UTC"
+#observability
+#observability additionalProperties=false
+#observability type="object"
+#observability/prometheus
+#observability/prometheus additionalProperties=false
+#observability/prometheus type="object"
+#observability/prometheus/alerts
+#observability/prometheus/alerts type="boolean"
+#observability/prometheus/allowedCidrs
+#observability/prometheus/allowedCidrs type="array"
+#observability/prometheus/allowedCidrs(items) $ref="#/$defs/cidr"
+#observability/prometheus/dashboards
+#observability/prometheus/dashboards type="boolean"
+#observability/prometheus/enabled
+#observability/prometheus/enabled type="boolean"
+#observability/prometheus/serviceMonitor
+#observability/prometheus/serviceMonitor type="boolean"
+#overrides
+#overrides additionalProperties=false
+#overrides type="object"
+#overrides/backup
+#overrides/backup type="object"
+#overrides/databases
+#overrides/databases type="object"
+#overrides/observability
+#overrides/observability type="object"
+#overrides/products
+#overrides/products type="object"
+#overrides/secrets
+#overrides/secrets type="object"
+#port
+#port maximum=65535
+#port minimum=1
+#port type="integer"
+#products
+#products additionalProperties=false
+#products type="object"
+#products/anvil
+#products/anvil additionalProperties=false
+#products/anvil type="object"
+#products/anvil/acceptance
+#products/anvil/acceptance type="boolean"
+#products/anvil/load
+#products/anvil/load additionalProperties=false
+#products/anvil/load type="object"
+#products/anvil/load/durationSeconds
+#products/anvil/load/durationSeconds maximum=3600
+#products/anvil/load/durationSeconds minimum=1
+#products/anvil/load/durationSeconds type="integer"
+#products/anvil/load/enabled
+#products/anvil/load/enabled type="boolean"
+#products/anvil/load/maxRequestsPerSecond
+#products/anvil/load/maxRequestsPerSecond maximum=10000
+#products/anvil/load/maxRequestsPerSecond minimum=1
+#products/anvil/load/maxRequestsPerSecond type="integer"
+#products/anvil/load/virtualUsers
+#products/anvil/load/virtualUsers maximum=500
+#products/anvil/load/virtualUsers minimum=1
+#products/anvil/load/virtualUsers type="integer"
+#products/edge
+#products/edge additionalProperties=false
+#products/edge type="object"
+#products/edge/admin
+#products/edge/admin additionalProperties=false
+#products/edge/admin type="object"
+#products/edge/admin/allowedCidrs
+#products/edge/admin/allowedCidrs type="array"
+#products/edge/admin/allowedCidrs uniqueItems=true
+#products/edge/admin/allowedCidrs(items) $ref="#/$defs/cidr"
+#products/edge/admin/jwtAudience
+#products/edge/admin/jwtAudience type="string"
+#products/edge/admin/readOnly
+#products/edge/admin/readOnly type="boolean"
+#products/edge/admin/tls
+#products/edge/admin/tls $ref="#/$defs/tlsSource"
+#products/edge/backendAllowIps
+#products/edge/backendAllowIps enum="both"
+#products/edge/backendAllowIps enum="private"
+#products/edge/backendAllowIps enum="public"
+#products/edge/configFile
+#products/edge/configFile $ref="#/$defs/relativePath"
+#products/edge/dataPlane
+#products/edge/dataPlane additionalProperties=false
+#products/edge/dataPlane type="object"
+#products/edge/dataPlane/configMaxStaleSeconds
+#products/edge/dataPlane/configMaxStaleSeconds minimum=0
+#products/edge/dataPlane/configMaxStaleSeconds type="integer"
+#products/edge/dataPlane/configStaleAction
+#products/edge/dataPlane/configStaleAction enum="fail_closed"
+#products/edge/dataPlane/configStaleAction enum="readiness_only"
+#products/edge/dataPlane/replicas
+#products/edge/dataPlane/replicas maximum=1000
+#products/edge/dataPlane/replicas minimum=1
+#products/edge/dataPlane/replicas type="integer"
+#products/edge/database
+#products/edge/database type="string"
+#products/edge/enabled
+#products/edge/enabled type="boolean"
+#products/edge/env
+#products/edge/env type="object"
+#products/edge/env(additionalProperties) type="string"
+#products/edge/env(propertyNames) pattern="^FERRUM_[A-Z0-9_]+$"
+#products/edge/frontendTls
+#products/edge/frontendTls $ref="#/$defs/tlsSource"
+#products/edge/grpcTls
+#products/edge/grpcTls $ref="#/$defs/tlsSource"
+#products/edge/http3
+#products/edge/http3 type="boolean"
+#products/edge/logLevel
+#products/edge/logLevel enum="debug"
+#products/edge/logLevel enum="error"
+#products/edge/logLevel enum="info"
+#products/edge/logLevel enum="trace"
+#products/edge/logLevel enum="warn"
+#products/edge/mode
+#products/edge/mode enum="cp-dp"
+#products/edge/mode enum="database"
+#products/edge/mode enum="file"
+#products/edge/namespace
+#products/edge/namespace pattern="^[a-z0-9]([a-z0-9_-]{0,62})$"
+#products/edge/namespace type="string"
+#products/edge/replicas
+#products/edge/replicas maximum=1000
+#products/edge/replicas minimum=1
+#products/edge/replicas type="integer"
+#products/edge/size
+#products/edge/size $ref="#/$defs/size"
+#products/edge/variant
+#products/edge/variant enum="default"
+#products/foundry
+#products/foundry additionalProperties=false
+#products/foundry type="object"
+#products/foundry/authMode
+#products/foundry/authMode enum="static"
+#products/foundry/authMode enum="trusted-proxy"
+#products/foundry/enabled
+#products/foundry/enabled type="boolean"
+#products/foundry/hostname
+#products/foundry/hostname $ref="#/$defs/hostname"
+#products/foundry/oidc
+#products/foundry/oidc additionalProperties=false
+#products/foundry/oidc required="clientId"
+#products/foundry/oidc required="issuerUrl"
+#products/foundry/oidc type="object"
+#products/foundry/oidc/clientId
+#products/foundry/oidc/clientId minLength=1
+#products/foundry/oidc/clientId type="string"
+#products/foundry/oidc/emailDomains
+#products/foundry/oidc/emailDomains type="array"
+#products/foundry/oidc/emailDomains(items) minLength=1
+#products/foundry/oidc/emailDomains(items) type="string"
+#products/foundry/oidc/issuerUrl
+#products/foundry/oidc/issuerUrl $ref="#/$defs/httpsUrl"
+#products/foundry/oidc/namespacesClaim
+#products/foundry/oidc/namespacesClaim minLength=1
+#products/foundry/oidc/namespacesClaim type="string"
+#products/foundry/oidc/redirectUrl
+#products/foundry/oidc/redirectUrl $ref="#/$defs/httpsUrl"
+#products/foundry/oidc/role
+#products/foundry/oidc/role default="viewer"
+#products/foundry/oidc/role enum="admin"
+#products/foundry/oidc/role enum="operator"
+#products/foundry/oidc/role enum="viewer"
+#products/foundry/oidc/roleClaim
+#products/foundry/oidc/roleClaim minLength=1
+#products/foundry/oidc/roleClaim type="string"
+#products/foundry/replicas
+#products/foundry/replicas maximum=20
+#products/foundry/replicas minimum=1
+#products/foundry/replicas type="integer"
+#products/gitforgeops
+#products/gitforgeops additionalProperties=false
+#products/gitforgeops type="object"
+#products/gitforgeops/enabled
+#products/gitforgeops/enabled type="boolean"
+#products/gitforgeops/environments
+#products/gitforgeops/environments type="array"
+#products/gitforgeops/environments uniqueItems=true
+#products/gitforgeops/environments(items) $ref="#/$defs/dnsLabel"
+#products/gitforgeops/ownershipMode
+#products/gitforgeops/ownershipMode enum="exclusive"
+#products/gitforgeops/ownershipMode enum="shared"
+#products/gitforgeops/repository
+#products/gitforgeops/repository additionalProperties=false
+#products/gitforgeops/repository required="name"
+#products/gitforgeops/repository required="owner"
+#products/gitforgeops/repository type="object"
+#products/gitforgeops/repository/name
+#products/gitforgeops/repository/name pattern="^[A-Za-z0-9._-]{1,100}$"
+#products/gitforgeops/repository/name type="string"
+#products/gitforgeops/repository/owner
+#products/gitforgeops/repository/owner pattern="^[A-Za-z0-9-]{1,39}$"
+#products/gitforgeops/repository/owner type="string"
+#products/gitforgeops/repository/visibility
+#products/gitforgeops/repository/visibility enum="internal"
+#products/gitforgeops/repository/visibility enum="private"
+#products/gitforgeops/repository/visibility enum="public"
+#products/nexus
+#products/nexus additionalProperties=false
+#products/nexus type="object"
+#products/nexus/allowPrivateUpstreams
+#products/nexus/allowPrivateUpstreams type="boolean"
+#products/nexus/database
+#products/nexus/database type="string"
+#products/nexus/enabled
+#products/nexus/enabled type="boolean"
+#products/nexus/hostname
+#products/nexus/hostname $ref="#/$defs/hostname"
+#products/nexus/image
+#products/nexus/image additionalProperties=false
+#products/nexus/image required="reference"
+#products/nexus/image type="object"
+#products/nexus/image/reference
+#products/nexus/image/reference pattern="^[^\\s@]+@sha256:[0-9a-f]{64}$"
+#products/nexus/image/reference type="string"
+#products/nexus/publicUrl
+#products/nexus/publicUrl $ref="#/$defs/httpUrl"
+#products/nexus/smtp
+#products/nexus/smtp additionalProperties=false
+#products/nexus/smtp required="from"
+#products/nexus/smtp required="host"
+#products/nexus/smtp type="object"
+#products/nexus/smtp/from
+#products/nexus/smtp/from type="string"
+#products/nexus/smtp/host
+#products/nexus/smtp/host type="string"
+#products/nexus/smtp/port
+#products/nexus/smtp/port maximum=65535
+#products/nexus/smtp/port minimum=1
+#products/nexus/smtp/port type="integer"
+#products/nexus/smtp/secure
+#products/nexus/smtp/secure type="boolean"
+#products/nexus/smtp/username
+#products/nexus/smtp/username type="string"
+#relativePath
+#relativePath minLength=1
+#relativePath type="string"
+#relativePath(not) pattern="(^|/)\\.\\.(/|$)"
+#rollout
+#rollout additionalProperties=false
+#rollout type="object"
+#rollout/haltOnFailure
+#rollout/haltOnFailure type="boolean"
+#rollout/healthTimeoutSeconds
+#rollout/healthTimeoutSeconds maximum=7200
+#rollout/healthTimeoutSeconds minimum=10
+#rollout/healthTimeoutSeconds type="integer"
+#rollout/maxParallel
+#rollout/maxParallel maximum=64
+#rollout/maxParallel minimum=1
+#rollout/maxParallel type="integer"
+#rollout/pauseBetweenWavesSeconds
+#rollout/pauseBetweenWavesSeconds maximum=86400
+#rollout/pauseBetweenWavesSeconds minimum=0
+#rollout/pauseBetweenWavesSeconds type="integer"
+#rollout/waves
+#rollout/waves type="array"
+#rollout/waves(items) minItems=1
+#rollout/waves(items) type="array"
+#rollout/waves(items)(items) $ref="#/$defs/dnsLabel"
+#secretRef
+#secretRef additionalProperties=false
+#secretRef maxProperties=1
+#secretRef minProperties=1
+#secretRef type="object"
+#secretRef/aws
+#secretRef/aws additionalProperties=false
+#secretRef/aws required="secretId"
+#secretRef/aws type="object"
+#secretRef/aws/jsonKey
+#secretRef/aws/jsonKey type="string"
+#secretRef/aws/region
+#secretRef/aws/region type="string"
+#secretRef/aws/secretId
+#secretRef/aws/secretId minLength=1
+#secretRef/aws/secretId type="string"
+#secretRef/azure
+#secretRef/azure additionalProperties=false
+#secretRef/azure required="secretName"
+#secretRef/azure required="vaultName"
+#secretRef/azure type="object"
+#secretRef/azure/secretName
+#secretRef/azure/secretName minLength=1
+#secretRef/azure/secretName type="string"
+#secretRef/azure/vaultName
+#secretRef/azure/vaultName minLength=1
+#secretRef/azure/vaultName type="string"
+#secretRef/env
+#secretRef/env $ref="#/$defs/envName"
+#secretRef/externalSecret
+#secretRef/externalSecret additionalProperties=false
+#secretRef/externalSecret required="remoteKey"
+#secretRef/externalSecret required="storeName"
+#secretRef/externalSecret type="object"
+#secretRef/externalSecret/property
+#secretRef/externalSecret/property type="string"
+#secretRef/externalSecret/remoteKey
+#secretRef/externalSecret/remoteKey minLength=1
+#secretRef/externalSecret/remoteKey type="string"
+#secretRef/externalSecret/storeKind
+#secretRef/externalSecret/storeKind default="ClusterSecretStore"
+#secretRef/externalSecret/storeKind enum="ClusterSecretStore"
+#secretRef/externalSecret/storeKind enum="SecretStore"
+#secretRef/externalSecret/storeName
+#secretRef/externalSecret/storeName minLength=1
+#secretRef/externalSecret/storeName type="string"
+#secretRef/file
+#secretRef/file minLength=1
+#secretRef/file type="string"
+#secretRef/gcp
+#secretRef/gcp additionalProperties=false
+#secretRef/gcp required="project"
+#secretRef/gcp required="secret"
+#secretRef/gcp type="object"
+#secretRef/gcp/project
+#secretRef/gcp/project minLength=1
+#secretRef/gcp/project type="string"
+#secretRef/gcp/secret
+#secretRef/gcp/secret minLength=1
+#secretRef/gcp/secret type="string"
+#secretRef/gcp/version
+#secretRef/gcp/version default="latest"
+#secretRef/gcp/version type="string"
+#secretRef/generate
+#secretRef/generate additionalProperties=false
+#secretRef/generate type="object"
+#secretRef/generate/length
+#secretRef/generate/length maximum=128
+#secretRef/generate/length minimum=32
+#secretRef/generate/length type="integer"
+#secretRef/kubernetes
+#secretRef/kubernetes additionalProperties=false
+#secretRef/kubernetes required="key"
+#secretRef/kubernetes required="name"
+#secretRef/kubernetes type="object"
+#secretRef/kubernetes/key
+#secretRef/kubernetes/key minLength=1
+#secretRef/kubernetes/key type="string"
+#secretRef/kubernetes/name
+#secretRef/kubernetes/name minLength=1
+#secretRef/kubernetes/name type="string"
+#secretRef/sops
+#secretRef/sops additionalProperties=false
+#secretRef/sops required="file"
+#secretRef/sops required="key"
+#secretRef/sops type="object"
+#secretRef/sops/file
+#secretRef/sops/file minLength=1
+#secretRef/sops/file type="string"
+#secretRef/sops/key
+#secretRef/sops/key minLength=1
+#secretRef/sops/key type="string"
+#secretRef/vault
+#secretRef/vault additionalProperties=false
+#secretRef/vault required="field"
+#secretRef/vault required="path"
+#secretRef/vault type="object"
+#secretRef/vault/field
+#secretRef/vault/field minLength=1
+#secretRef/vault/field type="string"
+#secretRef/vault/path
+#secretRef/vault/path minLength=1
+#secretRef/vault/path type="string"
+#secrets
+#secrets additionalProperties=false
+#secrets type="object"
+#secrets/edgeAdminJwt
+#secrets/edgeAdminJwt $ref="#/$defs/secretRef"
+#secrets/edgeAdminJwtViewer
+#secrets/edgeAdminJwtViewer $ref="#/$defs/secretRef"
+#secrets/edgeBasicAuthHmac
+#secrets/edgeBasicAuthHmac $ref="#/$defs/secretRef"
+#secrets/edgeCpDpJwt
+#secrets/edgeCpDpJwt $ref="#/$defs/secretRef"
+#secrets/edgeDpAdminJwt
+#secrets/edgeDpAdminJwt $ref="#/$defs/secretRef"
+#secrets/edgeMetricsBearer
+#secrets/edgeMetricsBearer $ref="#/$defs/secretRef"
+#secrets/foundryBffToken
+#secrets/foundryBffToken $ref="#/$defs/secretRef"
+#secrets/foundryOidcClientSecret
+#secrets/foundryOidcClientSecret $ref="#/$defs/secretRef"
+#secrets/foundryOidcCookieSecret
+#secrets/foundryOidcCookieSecret $ref="#/$defs/secretRef"
+#secrets/foundryTrustedProxy
+#secrets/foundryTrustedProxy $ref="#/$defs/secretRef"
+#secrets/nexusBootstrapToken
+#secrets/nexusBootstrapToken $ref="#/$defs/secretRef"
+#secrets/nexusSecretKey
+#secrets/nexusSecretKey $ref="#/$defs/secretRef"
+#secrets/nexusSmtpPassword
+#secrets/nexusSmtpPassword $ref="#/$defs/secretRef"
+#secrets/postgresPassword
+#secrets/postgresPassword $ref="#/$defs/secretRef"
+#size
+#size enum="large"
+#size enum="medium"
+#size enum="small"
+#stackSpec
+#stackSpec additionalProperties=false
+#stackSpec required="environments"
+#stackSpec required="profile"
+#stackSpec required="suite"
+#stackSpec type="object"
+#stackSpec/backup
+#stackSpec/backup $ref="#/$defs/backup"
+#stackSpec/databases
+#stackSpec/databases type="object"
+#stackSpec/databases(additionalProperties) $ref="#/$defs/database"
+#stackSpec/databases(propertyNames) $ref="#/$defs/dnsLabel"
+#stackSpec/environments
+#stackSpec/environments minItems=1
+#stackSpec/environments type="array"
+#stackSpec/environments(items) $ref="#/$defs/environment"
+#stackSpec/observability
+#stackSpec/observability $ref="#/$defs/observability"
+#stackSpec/products
+#stackSpec/products $ref="#/$defs/products"
+#stackSpec/profile
+#stackSpec/profile enum="ai-gateway"
+#stackSpec/profile enum="air-gapped"
+#stackSpec/profile enum="api-management"
+#stackSpec/profile enum="custom"
+#stackSpec/profile enum="distributed"
+#stackSpec/profile enum="enterprise"
+#stackSpec/profile enum="gateway"
+#stackSpec/profile enum="hybrid"
+#stackSpec/profile enum="local"
+#stackSpec/profile enum="mesh"
+#stackSpec/profile enum="migration-evaluation"
+#stackSpec/secrets
+#stackSpec/secrets $ref="#/$defs/secrets"
+#stackSpec/suite
+#stackSpec/suite pattern="^[0-9]{4}\\.[0-9]{2}\\.[0-9]+$"
+#stackSpec/suite type="string"
+#target
+#target additionalProperties=false
+#target required="name"
+#target required="type"
+#target type="object"
+#target/compose
+#target/compose $ref="#/$defs/composeTarget"
+#target/infrastructure
+#target/infrastructure $ref="#/$defs/infrastructure"
+#target/kubernetes
+#target/kubernetes $ref="#/$defs/kubernetesTarget"
+#target/name
+#target/name $ref="#/$defs/dnsLabel"
+#target/region
+#target/region type="string"
+#target/role
+#target/role default="all"
+#target/role enum="all"
+#target/role enum="control-plane"
+#target/role enum="data-plane"
+#target/type
+#target/type enum="compose"
+#target/type enum="kubernetes"
+#target/type enum="vm"
+#target/vm
+#target/vm $ref="#/$defs/vmTarget"
+#target/zone
+#target/zone type="string"
+#tlsSource
+#tlsSource additionalProperties=false
+#tlsSource required="mode"
+#tlsSource type="object"
+#tlsSource/caFile
+#tlsSource/caFile type="string"
+#tlsSource/caKubernetesSecret
+#tlsSource/caKubernetesSecret minLength=1
+#tlsSource/caKubernetesSecret type="string"
+#tlsSource/certFile
+#tlsSource/certFile type="string"
+#tlsSource/issuerRef
+#tlsSource/issuerRef additionalProperties=false
+#tlsSource/issuerRef required="name"
+#tlsSource/issuerRef type="object"
+#tlsSource/issuerRef/kind
+#tlsSource/issuerRef/kind default="ClusterIssuer"
+#tlsSource/issuerRef/kind enum="ClusterIssuer"
+#tlsSource/issuerRef/kind enum="Issuer"
+#tlsSource/issuerRef/name
+#tlsSource/issuerRef/name type="string"
+#tlsSource/keyFile
+#tlsSource/keyFile $ref="#/$defs/secretRef"
+#tlsSource/kubernetesSecret
+#tlsSource/kubernetesSecret type="string"
+#tlsSource/mode
+#tlsSource/mode enum="cert-manager"
+#tlsSource/mode enum="disabled"
+#tlsSource/mode enum="existing"
+#tlsSource/mode enum="generated"
+#vmTarget
+#vmTarget additionalProperties=false
+#vmTarget type="object"
+#vmTarget/become
+#vmTarget/become type="boolean"
+#vmTarget/hosts
+#vmTarget/hosts type="array"
+#vmTarget/hosts(items) additionalProperties=false
+#vmTarget/hosts(items) required="address"
+#vmTarget/hosts(items) required="name"
+#vmTarget/hosts(items) type="object"
+#vmTarget/hosts(items)/address
+#vmTarget/hosts(items)/address type="string"
+#vmTarget/hosts(items)/groups
+#vmTarget/hosts(items)/groups type="array"
+#vmTarget/hosts(items)/groups(items) enum="ferrum_cp"
+#vmTarget/hosts(items)/groups(items) enum="ferrum_dp"
+#vmTarget/hosts(items)/groups(items) enum="ferrum_edge"
+#vmTarget/hosts(items)/groups(items) enum="ferrum_foundry"
+#vmTarget/hosts(items)/groups(items) enum="ferrum_nexus"
+#vmTarget/hosts(items)/name
+#vmTarget/hosts(items)/name type="string"
+#vmTarget/hosts(items)/port
+#vmTarget/hosts(items)/port $ref="#/$defs/port"
+#vmTarget/hosts(items)/user
+#vmTarget/hosts(items)/user type="string"
+#vmTarget/installMethod
+#vmTarget/installMethod enum="binary"
+#vmTarget/installMethod enum="container"
+#vmTarget/inventoryFile
+#vmTarget/inventoryFile type="string"
+/apiVersion
+/apiVersion const="bastion.ferrumedge.com/v1alpha1"
+/kind
+/kind const="FerrumStack"
+/metadata
+/metadata additionalProperties=false
+/metadata required="name"
+/metadata required="organization"
+/metadata type="object"
+/metadata/businessUnit
 /metadata/businessUnit $ref="#/$defs/dnsLabel"
+/metadata/labels
 /metadata/labels $ref="#/$defs/labels"
-/metadata/name required $ref="#/$defs/dnsLabel"
-/metadata/organization required $ref="#/$defs/dnsLabel"
-/observability/prometheus type="object"
-/observability/prometheus/alerts type="boolean"
-/observability/prometheus/allowedCidrs type="array"
-/observability/prometheus/dashboards type="boolean"
-/observability/prometheus/enabled type="boolean"
-/observability/prometheus/serviceMonitor type="boolean"
-/overrides/backup type="object"
-/overrides/databases type="object"
-/overrides/observability type="object"
-/overrides/products type="object"
-/overrides/secrets type="object"
-/products/anvil type="object"
-/products/anvil/acceptance type="boolean"
-/products/anvil/load type="object"
-/products/anvil/load/durationSeconds type="integer"
-/products/anvil/load/enabled type="boolean"
-/products/anvil/load/maxRequestsPerSecond type="integer"
-/products/anvil/load/virtualUsers type="integer"
-/products/edge type="object"
-/products/edge/admin type="object"
-/products/edge/admin/allowedCidrs type="array"
-/products/edge/admin/jwtAudience type="string"
-/products/edge/admin/readOnly type="boolean"
-/products/edge/admin/tls $ref="#/$defs/tlsSource"
-/products/edge/backendAllowIps enum=["public","private","both"]
-/products/edge/configFile $ref="#/$defs/relativePath"
-/products/edge/dataPlane type="object"
-/products/edge/dataPlane/configMaxStaleSeconds type="integer"
-/products/edge/dataPlane/configStaleAction enum=["fail_closed","readiness_only"]
-/products/edge/dataPlane/replicas type="integer"
-/products/edge/database type="string"
-/products/edge/enabled type="boolean"
-/products/edge/env type="object"
-/products/edge/frontendTls $ref="#/$defs/tlsSource"
-/products/edge/grpcTls $ref="#/$defs/tlsSource"
-/products/edge/http3 type="boolean"
-/products/edge/logLevel enum=["error","warn","info","debug","trace"]
-/products/edge/mode enum=["file","database","cp-dp"]
-/products/edge/namespace type="string" pattern="^[a-z0-9]([a-z0-9_-]{0,62})$"
-/products/edge/replicas type="integer"
-/products/edge/size $ref="#/$defs/size"
-/products/edge/variant enum=["default"]
-/products/foundry type="object"
-/products/foundry/authMode enum=["trusted-proxy","static"]
-/products/foundry/enabled type="boolean"
-/products/foundry/hostname $ref="#/$defs/hostname"
-/products/foundry/oidc type="object"
-/products/foundry/oidc/clientId required type="string"
-/products/foundry/oidc/emailDomains type="array"
-/products/foundry/oidc/issuerUrl required $ref="#/$defs/httpsUrl"
-/products/foundry/oidc/namespacesClaim type="string"
-/products/foundry/oidc/redirectUrl $ref="#/$defs/httpsUrl"
-/products/foundry/oidc/role enum=["viewer","operator","admin"]
-/products/foundry/oidc/roleClaim type="string"
-/products/foundry/replicas type="integer"
-/products/gitforgeops type="object"
-/products/gitforgeops/enabled type="boolean"
-/products/gitforgeops/environments type="array"
-/products/gitforgeops/ownershipMode enum=["shared","exclusive"]
-/products/gitforgeops/repository type="object"
-/products/gitforgeops/repository/name required type="string" pattern="^[A-Za-z0-9._-]{1,100}$"
-/products/gitforgeops/repository/owner required type="string" pattern="^[A-Za-z0-9-]{1,39}$"
-/products/gitforgeops/repository/visibility enum=["private","internal","public"]
-/products/nexus type="object"
-/products/nexus/allowPrivateUpstreams type="boolean"
-/products/nexus/database type="string"
-/products/nexus/enabled type="boolean"
-/products/nexus/hostname $ref="#/$defs/hostname"
-/products/nexus/image type="object"
-/products/nexus/image/reference required type="string" pattern="^[^\\s@]+@sha256:[0-9a-f]{64}$"
-/products/nexus/publicUrl $ref="#/$defs/httpUrl"
-/products/nexus/smtp type="object"
-/products/nexus/smtp/from required type="string"
-/products/nexus/smtp/host required type="string"
-/products/nexus/smtp/port type="integer"
-/products/nexus/smtp/secure type="boolean"
-/products/nexus/smtp/username type="string"
-/rollout/haltOnFailure type="boolean"
-/rollout/healthTimeoutSeconds type="integer"
-/rollout/maxParallel type="integer"
-/rollout/pauseBetweenWavesSeconds type="integer"
-/rollout/waves type="array"
-/secretRef/aws type="object"
-/secretRef/aws/jsonKey type="string"
-/secretRef/aws/region type="string"
-/secretRef/aws/secretId required type="string"
-/secretRef/azure type="object"
-/secretRef/azure/secretName required type="string"
-/secretRef/azure/vaultName required type="string"
-/secretRef/env $ref="#/$defs/envName"
-/secretRef/externalSecret type="object"
-/secretRef/externalSecret/property type="string"
-/secretRef/externalSecret/remoteKey required type="string"
-/secretRef/externalSecret/storeKind enum=["ClusterSecretStore","SecretStore"]
-/secretRef/externalSecret/storeName required type="string"
-/secretRef/file type="string"
-/secretRef/gcp type="object"
-/secretRef/gcp/project required type="string"
-/secretRef/gcp/secret required type="string"
-/secretRef/gcp/version type="string"
-/secretRef/generate type="object"
-/secretRef/generate/length type="integer"
-/secretRef/kubernetes type="object"
-/secretRef/kubernetes/key required type="string"
-/secretRef/kubernetes/name required type="string"
-/secretRef/sops type="object"
-/secretRef/sops/file required type="string"
-/secretRef/sops/key required type="string"
-/secretRef/vault type="object"
-/secretRef/vault/field required type="string"
-/secretRef/vault/path required type="string"
-/secrets/edgeAdminJwt $ref="#/$defs/secretRef"
-/secrets/edgeAdminJwtViewer $ref="#/$defs/secretRef"
-/secrets/edgeBasicAuthHmac $ref="#/$defs/secretRef"
-/secrets/edgeCpDpJwt $ref="#/$defs/secretRef"
-/secrets/edgeDpAdminJwt $ref="#/$defs/secretRef"
-/secrets/edgeMetricsBearer $ref="#/$defs/secretRef"
-/secrets/foundryBffToken $ref="#/$defs/secretRef"
-/secrets/foundryOidcClientSecret $ref="#/$defs/secretRef"
-/secrets/foundryOidcCookieSecret $ref="#/$defs/secretRef"
-/secrets/foundryTrustedProxy $ref="#/$defs/secretRef"
-/secrets/nexusBootstrapToken $ref="#/$defs/secretRef"
-/secrets/nexusSecretKey $ref="#/$defs/secretRef"
-/secrets/nexusSmtpPassword $ref="#/$defs/secretRef"
-/secrets/postgresPassword $ref="#/$defs/secretRef"
-/spec required $ref="#/$defs/stackSpec"
-/stackSpec/backup $ref="#/$defs/backup"
-/stackSpec/databases type="object"
-/stackSpec/environments required type="array"
-/stackSpec/observability $ref="#/$defs/observability"
-/stackSpec/products $ref="#/$defs/products"
-/stackSpec/profile required enum=["local","gateway","api-management","ai-gateway","enterprise","distributed","mesh","hybrid","migration-evaluation","air-gapped","custom"]
-/stackSpec/secrets $ref="#/$defs/secrets"
-/stackSpec/suite required type="string" pattern="^[0-9]{4}\\.[0-9]{2}\\.[0-9]+$"
-/target/compose $ref="#/$defs/composeTarget"
-/target/infrastructure $ref="#/$defs/infrastructure"
-/target/kubernetes $ref="#/$defs/kubernetesTarget"
-/target/name required $ref="#/$defs/dnsLabel"
-/target/region type="string"
-/target/role enum=["all","control-plane","data-plane"]
-/target/type required enum=["compose","kubernetes","vm"]
-/target/vm $ref="#/$defs/vmTarget"
-/target/zone type="string"
-/tlsSource/caFile type="string"
-/tlsSource/caKubernetesSecret type="string"
-/tlsSource/certFile type="string"
-/tlsSource/issuerRef type="object"
-/tlsSource/issuerRef/kind enum=["Issuer","ClusterIssuer"]
-/tlsSource/issuerRef/name required type="string"
-/tlsSource/keyFile $ref="#/$defs/secretRef"
-/tlsSource/kubernetesSecret type="string"
-/tlsSource/mode required enum=["disabled","generated","existing","cert-manager"]
-/vmTarget/become type="boolean"
-/vmTarget/hosts type="array"
-/vmTarget/hosts/items/address required type="string"
-/vmTarget/hosts/items/groups type="array"
-/vmTarget/hosts/items/name required type="string"
-/vmTarget/hosts/items/port $ref="#/$defs/port"
-/vmTarget/hosts/items/user type="string"
-/vmTarget/installMethod enum=["binary","container"]
-/vmTarget/inventoryFile type="string"
+/metadata/name
+/metadata/name $ref="#/$defs/dnsLabel"
+/metadata/organization
+/metadata/organization $ref="#/$defs/dnsLabel"
+/spec
+/spec $ref="#/$defs/stackSpec"
