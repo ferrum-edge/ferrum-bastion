@@ -15,6 +15,7 @@ use crate::util::{Utc, create_dir_mode, parse_rfc3339, write_atomic};
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -756,22 +757,28 @@ pub fn tail(redactor: &Redactor, text: &str, n: usize) -> String {
 /// First line of output whose beginning was not kept ([`CommandSpec::diagnostics_only`]).
 const TRUNCATED: &str = "[earlier output truncated]";
 
+/// In place of truncated output of which no part is known to be free of secret values.
+const LEFT_OUT: &str =
+    "[output left out: it was truncated, and what is left may hold part of a secret value]";
+
 /// The last lines of a failed command's output, redacted; never a sensitive stdout. When the
-/// lines shown reach back to where the output was cut, [`TRUNCATED`] says so.
+/// lines shown reach back to where the output was cut, [`TRUNCATED`] or [`LEFT_OUT`] says so.
 fn failure_detail(redactor: &Redactor, spec: &CommandSpec, out: &CommandOutput) -> String {
-    let kept = |text: &str, truncated: bool| {
-        if truncated {
-            format!("{TRUNCATED}\n{}", redactor.after_cut(text))
-        } else {
-            text.to_string()
+    fn kept<'t>(redactor: &Redactor, text: &'t str, truncated: bool) -> Cow<'t, str> {
+        if !truncated {
+            return Cow::Borrowed(text);
         }
-    };
+        match redactor.after_cut(text) {
+            Some(rest) => Cow::Owned(format!("{TRUNCATED}\n{rest}")),
+            None => Cow::Borrowed(LEFT_OUT),
+        }
+    }
     let stdout = if spec.sensitive_stdout {
-        String::new()
+        Cow::Borrowed("")
     } else {
-        kept(&out.stdout, out.stdout_truncated)
+        kept(redactor, &out.stdout, out.stdout_truncated)
     };
-    let stderr = kept(&out.stderr, out.stderr_truncated);
+    let stderr = kept(redactor, &out.stderr, out.stderr_truncated);
     tail(redactor, &format!("{stdout}\n{stderr}"), 15)
 }
 
@@ -10014,6 +10021,21 @@ mod tests {
                 "part of the secret is shown"
             );
         }
+        // What a cut left of overlapping matches takes too long to judge: left out, and said so.
+        let zeros = Redactor::new();
+        zeros.add(&"0".repeat(16));
+        zeros.add(&format!("{}1", "0".repeat(4096)));
+        let out = CommandOutput {
+            status: Some(1),
+            stdout: "0".repeat(DIAGNOSTIC_TAIL),
+            stdout_truncated: true,
+            stderr: "why".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            failure_detail(&zeros, &CommandSpec::new("x", ["y"]), &out),
+            format!("{LEFT_OUT}\nwhy")
+        );
         // A sensitive stdout is never shown, cut or not.
         let out = CommandOutput {
             status: Some(1),

@@ -63,6 +63,33 @@ const MIN_LEN: usize = 6;
 /// line, like the tail of a PEM body, would mangle unrelated output).
 const MIN_LINE_LEN: usize = 16;
 
+/// Bytes [`Redactor::after_cut`] compares at most (a few milliseconds): thousands of values of
+/// usual length fit in many times over.
+const MAX_CUT_WORK: usize = 16 * 1024 * 1024;
+
+/// The end of a value that begins before `start` and ends after it, if there is one. `None` when
+/// `work`, the bytes compared so far, passes [`MAX_CUT_WORK`].
+fn value_across(
+    text: &[u8],
+    values: &[String],
+    start: usize,
+    work: &mut usize,
+) -> Option<Option<usize>> {
+    for v in values.iter().map(String::as_bytes) {
+        for at in start.saturating_sub(v.len() - 1)..start {
+            let same = text[at..].iter().zip(v).take_while(|(a, b)| a == b).count();
+            *work += same + 1;
+            if *work > MAX_CUT_WORK {
+                return None;
+            }
+            if same == v.len() {
+                return Some(Some(at + same));
+            }
+        }
+    }
+    Some(None)
+}
+
 impl Redactor {
     pub fn new() -> Self {
         Self::default()
@@ -131,30 +158,28 @@ impl Redactor {
     /// The part of `text` that is safe to redact and show when an unknown beginning of it was cut
     /// off. The cut may have gone through a registered value, whose remaining end matches nothing:
     /// as many bytes as such a remainder can have are dropped, and the rest of any whole value
-    /// that would then be cut in turn. Text too short to tell is dropped altogether.
-    pub fn after_cut<'t>(&self, text: &'t str) -> &'t str {
+    /// that would then be cut in turn. `None` when no such part is found: the text is too short
+    /// to tell, or the search (values that overlap each other again and again) reached
+    /// [`MAX_CUT_WORK`]. Nothing of the text may be shown then.
+    pub fn after_cut<'t>(&self, text: &'t str) -> Option<&'t str> {
         let values = self.ordered();
         let Some(longest) = values.first().map(String::len) else {
-            return text;
+            return Some(text);
         };
         if text.len() < longest.saturating_mul(2) {
-            return "";
+            return None;
         }
         let bytes = text.as_bytes();
         let mut start = longest - 1;
         while !text.is_char_boundary(start) {
             start += 1;
         }
+        let mut work = 0usize;
         // Move past every value that begins before `start` and ends after it.
-        while let Some(end) = values.iter().find_map(|v| {
-            let v = v.as_bytes();
-            (start.saturating_sub(v.len() - 1)..start)
-                .find(|a| bytes[*a..].starts_with(v))
-                .map(|a| a + v.len())
-        }) {
+        while let Some(end) = value_across(bytes, &values, start, &mut work)? {
             start = end;
         }
-        text.get(start..).unwrap_or_default()
+        text.get(start..)
     }
 
     /// Redact every string (and object key) of a JSON document.
@@ -346,7 +371,7 @@ mod tests {
             .collect();
         let mut shown_some = false;
         for cut in (0..whole.len()).filter(|i| whole.is_char_boundary(*i)) {
-            let safe = r.after_cut(&whole[cut..]);
+            let safe = r.after_cut(&whole[cut..]).unwrap_or_default();
             assert!(whole.ends_with(safe));
             let shown = r.redact(safe);
             for t in &traces {
@@ -359,6 +384,34 @@ mod tests {
         }
         assert!(shown_some);
         // Nothing registered: nothing to hide.
-        assert_eq!(Redactor::new().after_cut("abc"), "abc");
+        assert_eq!(Redactor::new().after_cut("abc"), Some("abc"));
+    }
+
+    /// Sixteen zeros and a long other value make every offset of a stream of zeros a cut through
+    /// a value: the search gives up after a fixed amount of work instead of moving on byte by
+    /// byte, and nothing is shown.
+    #[test]
+    fn the_search_for_a_safe_cut_is_bounded() {
+        let r = Redactor::new();
+        r.add("0000000000000000");
+        r.add(&format!("{}1", "0".repeat(4096)));
+        let started = std::time::Instant::now();
+        assert_eq!(r.after_cut(&"0".repeat(1024 * 1024)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // An unrelated long value: the same stream, cheap to compare, but as many steps.
+        let r = Redactor::new();
+        r.add("0000000000000000");
+        r.add(&"x9".repeat(4096));
+        assert_eq!(r.after_cut(&"0".repeat(1024 * 1024)), None);
+        // Many usual values stay far below the bound.
+        let r = Redactor::new();
+        for i in 0..2000 {
+            r.add(&format!("secret-value-number-{i:05}-0123456789abcdef"));
+        }
+        let text = "plain output\n".repeat(80_000);
+        assert!(
+            r.after_cut(&text)
+                .is_some_and(|t| t.ends_with("plain output\n"))
+        );
     }
 }
