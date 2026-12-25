@@ -618,7 +618,8 @@ class _Dumper(yaml.SafeDumper):
 
 
 def _represent_list(dumper, data):
-    flow = bool(data) and all(isinstance(x, (str, int, float, bool)) for x in data) and len(data) <= 8
+    # short values on one line, prose one item per line
+    flow = bool(data) and len(data) <= 8 and all(isinstance(x, (int, float, bool)) or (isinstance(x, str) and " " not in x) for x in data)
     return dumper.represent_sequence("tag:yaml.org,2002:seq", data, flow_style=flow or not data)
 
 
@@ -626,7 +627,9 @@ _Dumper.add_representer(list, _represent_list)
 
 
 def dump(data) -> str:
-    return yaml.dump(data, Dumper=_Dumper, sort_keys=False, width=150, allow_unicode=True)
+    # PyYAML breaks a line after the word that passes `width`, and insert_version indents by 4:
+    # 130 stays below yamllint's 160.
+    return yaml.dump(data, Dumper=_Dumper, sort_keys=False, width=130, allow_unicode=True)
 
 
 def insert_version(path: Path, entry: dict) -> None:

@@ -14,6 +14,8 @@ The commands use `<new>` for the new suite id (`YYYY.MM.N`, newer than every exi
 - Python with `scripts/ci/requirements.txt`, first on `PATH` as `python3` (a virtual environment
   will do); `make PYTHON=<python>` for the make targets.
 - `docker buildx` (for `imagetools inspect`; it reads registries and pulls nothing).
+  Docker Hub limits anonymous reads: one full `new` plus `make catalog-online` can reach the limit
+  (`429 Too Many Requests`). Run `docker login` first, or wait and repeat; a refused run wrote nothing.
 - Network access to GitHub, Docker Hub and GHCR.
 - `gh`, signed in, avoids GitHub's anonymous rate limit; without it the tool uses anonymous HTTPS.
 - The tool never pushes, tags, publishes or authenticates anywhere.

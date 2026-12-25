@@ -451,6 +451,8 @@ class ReleaseFlowTest(CheckoutCase):
         self.adopt_everything()
         suite = yaml.safe_load(self.read("catalog/releases/2027.01.0.yaml"))
         self.assertEqual(suite["metadata"]["channel"], "candidate")
+        for path in (self.root / "catalog").rglob("*.yaml"):  # .yamllint.yaml: line-length
+            self.assertLessEqual(max(map(len, path.read_text(encoding="utf-8").splitlines())), 160, path)
         # no upgrade path is advertised until one was rehearsed
         self.assertEqual(suite["spec"]["upgradeFrom"], [])
         self.assertTrue(any("1.1.0+configsync.r12" in n for n in suite["spec"]["notes"]), suite["spec"]["notes"])
