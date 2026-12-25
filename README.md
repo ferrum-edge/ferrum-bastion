@@ -7,7 +7,7 @@
 <p align="center"><b>Deploy anywhere. Orchestrate everything.</b></p>
 
 <p align="center">
-  <a href="#status"><img src="https://img.shields.io/badge/status-build%20from%20source-orange" alt="Status: build from source, no published release" /></a>
+  <a href="https://github.com/ferrum-edge/ferrum-bastion/releases"><img src="https://img.shields.io/github/v/release/ferrum-edge/ferrum-bastion?label=release" alt="Latest published release" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-bastion/actions/workflows/ci.yml"><img src="https://github.com/ferrum-edge/ferrum-bastion/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-bastion/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust" alt="Rust 1.89 or later" />
@@ -32,8 +32,10 @@ Ansible, OpenTofu/Terraform) and runs those tools.
 
 ## Status
 
-Bastion is pre-release. The CLI is version 0.1.0 and has no published release: no binaries, no
-container image and no package. Build it from source (see [Installation](#installation)).
+The first public release is 1.4.0. The [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases)
+lists what is published: programs for Linux and macOS and an archive of the bundles. There is no
+container image and no package. The [support policy](docs/support-policy.md) says which releases are
+supported and what stays compatible.
 
 No target is `qualified`. Some targets were exercised against real Docker Compose and a real kind
 cluster; no cloud provider has been applied for real. `upgrade` and `rollback` do not exist.
@@ -129,15 +131,12 @@ Profiles are starting points for a stack. Their statuses are in [`docs/profiles.
 
 This deploys Edge (database mode, with an evaluation PostgreSQL) and Foundry on one workstation.
 You need Docker Engine 25 or later with Compose v2 (the `docker compose` plugin 2.24 or later, or
-a standalone `docker-compose`), a Rust toolchain, and free ports 8000, 8443, 9000 and 3000 on
-`127.0.0.1`.
+a standalone `docker-compose`), and free ports 8000, 8443, 9000 and 3000 on `127.0.0.1`.
+
+[Install the CLI](docs/guides/installation.md) first. That leaves you in the extracted bundles
+directory, where these commands start:
 
 ```bash
-git clone https://github.com/ferrum-edge/ferrum-bastion.git
-cd ferrum-bastion
-cargo build --release --locked
-export PATH="$PWD/target/release:$PATH"
-
 cp -R examples/local-compose ~/ferrum-demo
 cd ~/ferrum-demo
 
@@ -163,21 +162,23 @@ ferrum-bastion destroy --env dev --confirm dev
   colima do not share `/tmp` with their VM, so bind mounts from it fail.
 
 The [Compose guide](docs/guides/getting-started-compose.md) explains each step, the state
-directory, drift detection and an HTTP/3 variant.
+directory, drift detection and an HTTP/3 variant. To evaluate on a Kubernetes cluster you already
+run, follow the [Kubernetes quick start](docs/guides/getting-started-kubernetes.md#1-quick-start-a-basic-cluster).
 
 ## Installation
 
-There is no published release. Build the CLI from source:
+[Installing the CLI from a release](docs/guides/installation.md) has the commands to download, verify
+and install it, without a Git checkout or a Rust toolchain:
 
-```bash
-git clone https://github.com/ferrum-edge/ferrum-bastion.git
-cd ferrum-bastion
-cargo build --release --locked          # writes target/release/ferrum-bastion
-```
+| Platform | Minimum system |
+|---|---|
+| Linux x86_64 and 64-bit Arm | glibc 2.28 |
+| macOS on Apple silicon and Intel | macOS 15 |
 
-The workspace uses the stable Rust toolchain and declares `rust-version = "1.89"`. The build
-embeds `catalog/`, `profiles/`, `schemas/` and the native bundles into the binary, so rebuild after
-you pull changes to any of them.
+- `SHA256SUMS` lists every file and is signed by this repository's release workflow for one exact tag;
+  each archive also has SLSA build provenance. The guide verifies both.
+- The bundles archive holds the examples, the native bundles and the documentation of that version.
+- To run unreleased code, [build from source](docs/guides/installation.md#build-from-source).
 
 The CLI calls these tools; it never bundles them. Minimum versions come from
 [`catalog/dependencies.yaml`](catalog/dependencies.yaml):
@@ -249,6 +250,7 @@ With `-o json`, every command prints one JSON object to stdout.
 
 Guides:
 
+- [Installing the CLI](docs/guides/installation.md)
 - [Getting started with Docker Compose](docs/guides/getting-started-compose.md)
 - [Getting started with Kubernetes](docs/guides/getting-started-kubernetes.md)
 - [VM fleets and cloud infrastructure](docs/guides/fleet-and-cloud.md)
@@ -257,6 +259,7 @@ Guides:
 Reference:
 
 - [Implementation status](docs/STATUS.md)
+- [Support, versioning and deprecation policy](docs/support-policy.md)
 - [CLI reference](cli/README.md): options, commands, diagnostics (BST codes), state directory
 - [Profiles](docs/profiles.md), [provider matrix](docs/matrices/providers.md),
   [compatibility matrix](docs/matrices/compatibility.md)
@@ -279,6 +282,7 @@ Contributing:
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [CLAUDE.md](CLAUDE.md)
 - [Adding a provider or target](docs/guides/adding-a-provider.md)
 - [Adding a Ferrum product](docs/guides/adding-a-product.md)
+- [Making a Bastion release](docs/guides/releasing.md)
 - [Changelog](CHANGELOG.md)
 
 ## Related projects

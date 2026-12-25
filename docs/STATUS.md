@@ -144,6 +144,8 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Observability | configuration examples only; Bastion ships no agent or telemetry. |
 | Licensing | documented ([licensing.md](licensing.md)); no product implements license keys, so Bastion has none. |
 | Windows orchestration hosts | not tested (Linux and macOS only). |
+| Release programs and bundles archive (Linux glibc 2.28+, macOS 15+; signed checksums, provenance, SBOMs) | workflows exist, **never run**: no rehearsal and no tag. The packaging, the download commands and the draft handling have offline tests (`make test-release`). |
+| Public compatibility contract ([support-policy.md](support-policy.md), ADR-0013) | documented; commands, flags, exit codes, the stack schema and the lock rule are held by `cli/tests/contract.rs`. |
 
 ## Real-cloud qualification
 
@@ -157,6 +159,7 @@ No real-cloud run has been recorded.
 |---|---|---|
 | CLI unit, golden and integration tests | `make cli-test` | CI |
 | Catalog verification | `scripts/verify-catalog.py` | CI |
+| Release packaging, installation commands, Kubernetes documentation | `make test-release` | CI |
 | Compose bundle | `make e2e-compose` | [tests/e2e/compose/RESULTS.md](../tests/e2e/compose/RESULTS.md) |
 | Kubernetes bundle on kind | `make e2e-kind` | [tests/e2e/kubernetes/RESULTS.md](../tests/e2e/kubernetes/RESULTS.md) |
 | CLI on Compose | `make e2e-cli-compose` | [tests/e2e/cli/RESULTS.md](../tests/e2e/cli/RESULTS.md) |

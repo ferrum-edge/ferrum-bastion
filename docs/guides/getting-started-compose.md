@@ -21,7 +21,7 @@ BST-3097).
 | Docker Engine 25 or later | Health checks use `start_interval` (`catalog/dependencies.yaml`, `containers/compose/README.md`) |
 | Docker Compose v2: the `docker compose` plugin 2.24 or later, or a standalone `docker-compose` | The CLI uses `docker compose` when it is available and falls back to `docker-compose`; with neither it stops with BST-6001 (exit 6) |
 | A Linux x86_64 or arm64 Docker host | All images are multi-arch. On macOS, Docker Desktop or colima provides the Linux VM (see below) |
-| A Rust toolchain (stable; the workspace declares `rust-version = "1.89"`) | The CLI is built from source; there is no published release yet |
+| The `ferrum-bastion` CLI and the bundles of the same version | Section 1 |
 | Free host ports 8000, 8443, 9000 and 3000 | The example publishes Edge HTTP/HTTPS, the Edge admin API and Foundry on them |
 
 `ferrum-bastion doctor` compares the installed tools against the catalog minimums.
@@ -42,23 +42,20 @@ Two problems were observed while running this repository's end-to-end tests on m
    HTTP/2) is not affected. To test HTTP/3, use a VM port forwarder that carries UDP, a Linux host,
    or a client inside the Compose network (section 8).
 
-## 1. Build the CLI
+## 1. Install the CLI
+
+Follow [the installation guide](installation.md): it downloads, verifies and installs a release and
+leaves you in the extracted bundles directory. Continue there. If you
+[built from source](installation.md#build-from-source), continue in the root of the checkout.
 
 ```bash
-git clone https://github.com/ferrum-edge/ferrum-bastion.git
-cd ferrum-bastion
-cargo build --release --locked          # writes target/release/ferrum-bastion
-export PATH="$PWD/target/release:$PATH"
-ferrum-bastion --version                # ferrum-bastion 0.1.0
+ferrum-bastion --version
+ls examples
 ```
-
-The build embeds `catalog/`, `profiles/`, `schemas/` and the native bundles (`containers/`,
-`kubernetes/`, `ansible/`, `terraform/`, `vm/`, `integrations/`) into the binary (`cli/build.rs`).
-Rebuild after you pull changes to any of them.
 
 ## 2. Create a stack directory
 
-Copy the example out of the checkout so the lockfile and state do not land in the repository:
+Copy the example, so that the lockfile and state do not land in the bundles directory:
 
 ```bash
 cp -R examples/local-compose ~/ferrum-demo
