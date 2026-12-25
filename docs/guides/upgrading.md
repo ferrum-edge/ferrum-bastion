@@ -10,8 +10,9 @@ The examples below write `<from>` for the suite the stack runs now and `<to>` fo
 to, both `YYYY.MM.N` ids.
 
 **No upgrade path is offered today**, and Bastion 1.4.0 offers none. No suite in the catalog lists
-another in `upgradeFrom`, so `lock` refuses every move between suites (BST-2004). A path is listed only after the upgrade and
-the recovery were rehearsed and recorded ([new suite release](new-suite-release.md), section 7).
+another in `upgradeFrom`, so `lock` refuses every move between suites (BST-2004). A path is listed only
+after the upgrade and the recovery were rehearsed and recorded
+([new suite release](new-suite-release.md), section 7).
 This page is the procedure for that rehearsal, and for stacks once a path is listed.
 
 ## Before you start
@@ -42,7 +43,7 @@ This page is the procedure for that rehearsal, and for stacks once a path is lis
 - **Rehearse on a copy** of the production databases first.
 - **State written before 1.4.0** has no record of what was deployed. With such a state directory
   `verify` exits with 4 and `drift` reports `not-checked` until the next successful `deploy` or `apply`
-  writes that record. Neither result says that something is wrong. To have a verified starting point,
+  writes that record (for managed infrastructure, `provision` or `apply`). Neither result says that something is wrong. To have a verified starting point,
   deploy the suite you run now with the new Bastion build before you change `spec.suite`.
 - **Fleets that a blueprint installs have no in-place procedure.** This is a `vm` target with managed
   infrastructure and neither `vm.hosts` nor `vm.inventoryFile`, for example `aws-vm-fleet`: its instances
