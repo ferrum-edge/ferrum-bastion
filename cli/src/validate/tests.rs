@@ -1627,6 +1627,61 @@ fn compose_targets_need_distinct_networks() {
     assert!(!has(&e, "BST-3084"), "{e:?}");
 }
 
+/// Each environment is merged at most once per validation, only when it is needed, and the
+/// configuration left for the caller is the one a merge of its own gives.
+#[test]
+fn validation_merges_each_needed_environment_once() {
+    let c = Catalog::load().unwrap();
+    let env = |i: usize, kind: &str| {
+        let mut t = json!({"name": "t", "type": kind});
+        if kind == "kubernetes" {
+            t["kubernetes"] = json!({"context": format!("c{i}"), "namespace": "edge"});
+        }
+        json!({"name": format!("e{i}"), "targets": [t]})
+    };
+    for n in [1, 10] {
+        // Kubernetes only: a filtered validation needs its own environment and no other.
+        let envs: Vec<Value> = (0..n).map(|i| env(i, "kubernetes")).collect();
+        let f = fixture(json!({"spec": {"environments": envs}}));
+        let mut eff = load::Effectives::new(&f.loaded, &c);
+        let shared = validate_stack_with(&f.loaded, &c, Some("e0"), &mut eff);
+        assert_eq!(eff.built(), ["e0"]);
+        assert_eq!(shared, validate_stack(&f.loaded, &c, Some("e0")));
+        // Compose networks are compared across environments: those are merged, once each.
+        let envs: Vec<Value> = (0..n).map(|i| env(i, "compose")).collect();
+        let f = fixture(json!({"spec": {"environments": envs}}));
+        let mut eff = load::Effectives::new(&f.loaded, &c);
+        validate_stack_with(&f.loaded, &c, Some("e0"), &mut eff);
+        assert_eq!(eff.built().len(), n);
+        let own = load::effective(&f.loaded, &c, "e0").unwrap();
+        assert_eq!(format!("{:?}", eff.take("e0").unwrap()), format!("{own:?}"));
+    }
+}
+
+/// An environment whose merge is invalid is reported once, with its own diagnostics, and only
+/// when it is validated; the others are still checked.
+#[test]
+fn an_invalid_merge_is_reported_for_its_environment_only() {
+    let c = Catalog::load().unwrap();
+    let f = fixture(json!({"spec": {"environments": [
+        {"name": "bad", "overrides": {"products": {"edge": {"replicas": "many"}}},
+         "targets": [{"name": "local", "type": "compose"}]},
+        {"name": "good", "targets": [{"name": "local", "type": "compose",
+            "compose": {"ports": {"proxyHttp": 18000, "proxyHttps": 18443, "admin": 19000}}}]}
+    ]}}));
+    let count = |only| {
+        validate_stack(&f.loaded, &c, only)
+            .iter()
+            .filter(|d| d.code == "BST-1002")
+            .count()
+    };
+    let own = load::effective(&f.loaded, &c, "bad").unwrap_err();
+    assert!(!own.diagnostics.is_empty());
+    assert_eq!(count(None), own.diagnostics.len());
+    assert_eq!(count(Some("bad")), own.diagnostics.len());
+    assert_eq!(count(Some("good")), 0);
+}
+
 #[test]
 fn cidr_overlap() {
     assert!(cidrs_overlap("10.231.0.0/24", "10.231.0.0/24"));

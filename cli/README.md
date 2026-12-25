@@ -184,7 +184,7 @@ network, or resume the run there.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003) and a single interrupt (BST-6005) |
+| 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003), a run record that could not be saved (BST-5015: the run stops, nothing further starts) and a single interrupt (BST-6005), whatever succeeded before |
 | 2 | usage or validation error |
 | 3 | compatibility error (catalog, suite, lockfile missing or stale) |
 | 4 | partial failure (some targets succeeded, some failed), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
@@ -245,7 +245,7 @@ exit "$code"
 | `LockResult` | lock |
 | `RenderResult` | render (`lockDigest`, `outDir`, `targets[]` with `dir` and `generated`, `diagnostics`) |
 | `Plan` | plan |
-| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a `provision` without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`) |
+| `DeploymentRun` | provision, deploy, apply (`runId`, `status` `succeeded`, `partial`, `failed`, `halted`, or `nothing-to-do` for a `provision` without managed infrastructure, which starts no run: `runId` is `null`, `targets` and `steps` are empty; `targets[]`, the selected targets; `steps[]` with `status` `succeeded`, `failed`, `skipped` (not verified) or `pending`; `code` `BST-6005` and `message` when it was interrupted) |
 | `StatusReport` | status (`targets[]` with `deployed`; `dataKeptBy`, the destroy run, for a target whose data a destroy without `--delete-data` kept and no deployment has taken up since; `pendingRun`, the run that set out to deploy the target and has not succeeded for it) |
 | `VerifyReport` | verify (`ok`, `status` `succeeded`, `failed` or `skipped`, `unverified[]` with `target` and `reason`, `checks[]` with `ok` and, when it could not run, `skipped: true`) |
 | `DiffReport` | diff |

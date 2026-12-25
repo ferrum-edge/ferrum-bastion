@@ -5,7 +5,7 @@ use crate::catalog::Catalog;
 use crate::cli::{
     BuildCommand, CatalogSection, Cli, Command, DeployFlags, InitTarget, OutputFormat,
 };
-use crate::deploy::{self, Prompt, RunOptions};
+use crate::deploy::{self, Prompt, RunEnd, RunOptions, Stopped};
 use crate::error::{BastionError, Diagnostic, Exit, Result, exit_for};
 use crate::exec::{self, Check, Executor};
 use crate::load::{self, LoadedStack};
@@ -140,7 +140,8 @@ impl Session<'_> {
         let (loaded, catalog) = self.load()?;
         let env = self.env_name()?;
         loaded.environment(&env)?;
-        let diags = validate::validate_stack(&loaded, &catalog, Some(&env));
+        let mut effectives = load::Effectives::new(&loaded, &catalog);
+        let diags = validate::validate_stack_with(&loaded, &catalog, Some(&env), &mut effectives);
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076), Foundry/Nexus
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
@@ -172,7 +173,7 @@ impl Session<'_> {
                 diags,
             ));
         }
-        let eff = load::effective(&loaded, &catalog, &env)?;
+        let eff = effectives.take(&env)?;
         for t in &self.g().targets {
             if eff.env.target(t).is_none() {
                 return Err(BastionError::usage(
@@ -378,6 +379,10 @@ impl Runner for TracingRunner<'_> {
 
     fn poll_sleep(&self, dur: Duration) -> bool {
         self.inner.poll_sleep(dur)
+    }
+
+    fn interrupted(&self) -> bool {
+        self.inner.interrupted()
     }
 
     fn simulated_clock(&self) -> bool {
@@ -1307,7 +1312,7 @@ fn cmd_deploy(
         // `finalize: false` keeps the saved run `running` (with no `finishedAt`) when every
         // planning step passes, so a crash before confirmation or apply never leaves a terminal
         // `succeeded` run on disk.
-        let (r, exit) = deploy::execute(
+        let prep = deploy::execute(
             &exec,
             &p.state,
             &tcs,
@@ -1319,7 +1324,7 @@ fn cmd_deploy(
                 ..opts_clone(&opts)
             },
         );
-        run = r;
+        run = prep.run.clone();
         // Judge this phase by its own steps: a resumed run still records the step that failed
         // before (an apply, say), which this run is about to retry.
         let prepared = infra_prep.iter().all(|st| {
@@ -1327,14 +1332,14 @@ fn cmd_deploy(
                 .iter()
                 .any(|r| r.id == st.id && r.status == StepStatus::Succeeded)
         });
-        if !prepared {
-            let exit = if exit == Exit::Success {
+        if !prepared || prep.stopped.is_some() {
+            let exit = if prep.exit == Exit::Success {
                 Exit::Failure
             } else {
-                exit
+                prep.exit
             };
             dl.consume_recovered();
-            return finish(s, &p, run, exit, &tcs);
+            return finish(s, &p, RunEnd { exit, ..prep }, &tcs);
         }
         // The plans this run just saved (a resumed run plans again; a target whose apply already
         // succeeded has nothing left to gate).
@@ -1438,30 +1443,30 @@ fn cmd_deploy(
         &env,
         &state::history_entry(&started, &names),
     )?;
-    let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
+    let end = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
     // Still under the deployment lock: what this run left running, for a later destroy, and
     // its final history entry.
     let recorded = record_deployments(
         &exec,
         &p,
-        &run,
+        &end.run,
         &tcs,
         mode,
         &clusters,
         &legacy_k8s,
         &flags.retire_vm_host,
     );
-    let (id, status) = (run.run_id.clone(), run.status.clone());
-    let report = finish(s, &p, run, exit, &tcs);
+    let (id, status) = (end.run.run_id.clone(), end.run.status.clone());
+    let report = finish(s, &p, end, &tcs);
     drop(dl);
-    let report = report?;
     if let Err(e) = recorded {
         (s.log)(&format!(
-            "run {id} finished ({status}), but the record of what it deployed could not be written"
+            "run {id} finished ({status}), but the record of what it deployed could not be written: {e}"
         ));
-        return Err(e);
+        // A run that already ends in an error keeps it.
+        return report.and(Err(e));
     }
-    Ok(report)
+    report
 }
 
 /// Before `run`'s first step, record for each target it acts on what it may create
@@ -3280,25 +3285,34 @@ fn opts_clone(o: &RunOptions) -> RunOptions {
     }
 }
 
-fn finish(
-    s: &Session,
-    p: &Prepared,
-    run: RunRecord,
-    exit: Exit,
-    tcs: &[TargetCtx],
-) -> Result<Report> {
+fn finish(s: &Session, p: &Prepared, end: RunEnd, tcs: &[TargetCtx]) -> Result<Report> {
+    let RunEnd { run, exit, stopped } = end;
     let targets: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
-    state::append_history(
+    let journaled = state::append_history(
         &p.state,
         &run.stack,
         &run.environment,
         &state::history_entry(&run, &targets),
-    )?;
-    let human = run_human(&run, !s.g().targets.is_empty());
-    let doc = run_doc(
-        &run,
-        json!({"stateDir": p.state.root.display().to_string()}),
     );
+    if let Some(Stopped::Unrecorded(e)) = stopped {
+        if let Err(h) = journaled {
+            (s.log)(&format!(
+                "the end of run {} is not in the history either: {h}",
+                run.run_id
+            ));
+        }
+        return Err(e);
+    }
+    journaled?;
+    let mut human = run_human(&run, !s.g().targets.is_empty());
+    let mut extra = json!({"stateDir": p.state.root.display().to_string()});
+    if let Some(Stopped::Interrupted) = stopped {
+        let message = "interrupted by the operator: no further step was started";
+        human.push_str(&format!("[BST-6005] {message}\n"));
+        extra["code"] = json!("BST-6005");
+        extra["message"] = json!(message);
+    }
+    let doc = run_doc(&run, extra);
     Ok(report("DeploymentRun", doc, human, exit))
 }
 
@@ -3425,8 +3439,7 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
         &p.state.secrets_dir(&stack, &env),
     );
     let ex = executor(s, &ctx, &resolver, false);
-    let history = state::read_history(&p.state, &stack, &env)?;
-    let last = history.last().cloned();
+    let last = state::last_history_entry(&p.state, &stack, &env)?;
     let mut targets = Vec::new();
     for tc in &tcs {
         let t = &tc.target;
@@ -3820,6 +3833,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {
+                    let mut live_workloads = exec::LiveWorkloads::default();
                     for r in &l.releases {
                         let o = ex
                             .probe_pub(&tc.helm(&["get", "values", &r.name, "--output", "json"]))?;
@@ -3900,7 +3914,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         }
                         // Hand edits bypass Helm (`kubectl scale`, `kubectl set image`): compare
                         // the live workloads with the release's rendered manifest too.
-                        match ex.workload_drift(tc, &r.name) {
+                        match ex.workload_drift(tc, &r.name, &mut live_workloads) {
                             Ok(found) => {
                                 for (resource, status, detail) in found {
                                     item(&t.name, &resource, status, detail);
@@ -4929,7 +4943,7 @@ impl Actions<'_> {
 
     /// Run `spec` as an action; whether it succeeded.
     fn run(&mut self, target: &str, spec: &CommandSpec) -> bool {
-        let r = self.ex.run(spec).map(|_| ());
+        let r = self.ex.run_for_status(spec.clone());
         let ok = r.is_ok();
         self.act(target, spec.display(), r);
         ok
@@ -6083,7 +6097,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
     let init = tc.tofu(&["init", "-input=false"]);
     let mut apply_succeeded = false;
     let r = init
-        .map(|i| ex.run(&i).map(|_| ()))
+        .map(|i| ex.run_for_status(i))
         .unwrap_or(Ok(()))
         .and_then(|_| {
             // If `backend "local"` used an HCL interpolation (`${...}`), OpenTofu resolved the
@@ -6096,7 +6110,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             }
             Ok(())
         })
-        .and_then(|_| ex.run(&pl).map(|_| ()))
+        .and_then(|_| ex.run_for_status(pl))
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
         .and_then(|out| {
@@ -6130,7 +6144,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             if deleted == 0 && destroy_applied {
                 Ok(())
             } else {
-                ex.run(&ap).and_then(|_| {
+                ex.run_for_status(ap).and_then(|_| {
                     apply_succeeded = true;
                     // Immediately persist `<target>/infra-destroy-apply` (bound to this target's
                     // infrastructure identity) before `tofu state list` or any later target runs,
@@ -8625,25 +8639,15 @@ fn cmd_catalog(section: CatalogSection) -> Result<Report> {
 fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
     let (loaded, _) = s.load()?;
     let st = s.state_for(&loaded);
-    let mut entries = Vec::new();
+    let mut recent = state::RecentRuns::new(limit);
     for e in &loaded.stack.spec.environments {
         if s.g().env.as_deref().is_some_and(|x| x != e.name) {
             continue;
         }
         // One entry per run: its final entry, or the start entry of a run cut off before it.
-        entries.extend(state::without_finished_starts(state::read_history(
-            &st,
-            loaded.name(),
-            &e.name,
-        )?));
+        recent.add_environment(&st, loaded.name(), &e.name)?;
     }
-    entries.sort_by(|a, b| {
-        a.get("startedAt")
-            .and_then(Value::as_str)
-            .cmp(&b.get("startedAt").and_then(Value::as_str))
-    });
-    let skip = entries.len().saturating_sub(limit);
-    let entries: Vec<Value> = entries.into_iter().skip(skip).collect();
+    let entries = recent.into_entries();
     let mut human = String::new();
     for e in &entries {
         human.push_str(&format!(

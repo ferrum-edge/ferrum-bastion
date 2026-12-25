@@ -876,6 +876,7 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
                 stderr: "psql: error: connection to server failed".into(),
                 timed_out: false,
                 duration_ms: 0,
+                ..Default::default()
             };
         }
         let argv = spec.argv();
@@ -3251,6 +3252,199 @@ fn kubernetes_drift_names_hand_edited_workloads() {
     );
 }
 
+/// The live workloads of a target's releases come from one kubectl read. A release whose
+/// workloads are not all in it, and every release when that read fails, is read on its own, so
+/// nothing is reported differently than with a read per release.
+#[test]
+fn kubernetes_drift_reads_the_workloads_of_a_target_once() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let manifest = |name: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - {{name: main, image: i}}\n"
+        )
+    };
+    let live = |release: &str, name: &str, replicas: u64| {
+        json!({"kind": "Deployment",
+            "metadata": {"name": name, "labels": {"app.kubernetes.io/instance": release}},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": [{"name": "main", "image": "i"}]}}}})
+    };
+    let list = |items: &[Value]| json!({"items": items}).to_string();
+    let read = ["kubectl", "get", "deployments,statefulsets", "-l"];
+    let one = |r: &str| format!("app.kubernetes.io/instance={r}");
+    let fake = || {
+        let fake = k8s_fake_on(&cluster);
+        for r in ["ferrum-edge", "ferrum-foundry", "ferrum-nexus"] {
+            fake.ok(&["helm", "get", "manifest", r], &manifest(r));
+        }
+        fake
+    };
+    let drift = |fake: &FakeRunner| {
+        let (_, doc) = f.json(fake, &["drift", "--env", "staging"]);
+        let items: Vec<(String, String, String)> = doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                let s = |k: &str| i[k].as_str().unwrap().to_string();
+                (s("resource"), s("status"), s("detail"))
+            })
+            .filter(|(r, ..)| r.starts_with("deployment ") || r.ends_with(" workloads"))
+            .collect();
+        let selectors: Vec<String> = find(&fake.calls(), &read)
+            .iter()
+            .map(|c| after(&c.argv(), "-l", 1).to_string())
+            .collect();
+        (items, selectors)
+    };
+    let resources = |items: &[(String, String, String)]| -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(r, s, _)| (r.clone(), s.clone()))
+            .collect()
+    };
+
+    // Everything there, one scaled by hand, and a workload of the same name under another label.
+    let edge = live("ferrum-edge", "ferrum-edge", 2);
+    let foundry = live("ferrum-foundry", "ferrum-foundry", 0);
+    let nexus = live("ferrum-nexus", "ferrum-nexus", 2);
+    let stranger = live("other", "ferrum-foundry", 2);
+    let shared = fake();
+    shared.ok(
+        &read,
+        &list(&[
+            stranger.clone(),
+            edge.clone(),
+            foundry.clone(),
+            nexus.clone(),
+        ]),
+    );
+    let (items, selectors) = drift(&shared);
+    assert_eq!(selectors.len(), 1, "{selectors:?}");
+    assert!(
+        selectors[0].starts_with("app.kubernetes.io/instance in (ferrum-"),
+        "{selectors:?}"
+    );
+    for (name, status, detail) in &items {
+        if name == "deployment ferrum-foundry" {
+            assert_eq!(
+                (status.as_str(), detail.as_str()),
+                ("drifted", "replicas 0, rendered 2")
+            );
+        } else {
+            assert_eq!(status, "in-sync", "{items:?}");
+        }
+    }
+    let order = resources(&items);
+    assert!(order.len() >= 2, "{items:?}");
+
+    // The shared read fails: each release is read on its own; the one that is forbidden, and
+    // only that one, is not checked, with its own error.
+    let split = fake();
+    split.fail(
+        &read,
+        1,
+        "Error from server (Forbidden): shared read refused",
+    );
+    split.ok(
+        &[&read[..], &[&one("ferrum-edge")]].concat(),
+        &list(&[edge]),
+    );
+    split.ok(
+        &[&read[..], &[&one("ferrum-foundry")]].concat(),
+        &list(std::slice::from_ref(&foundry)),
+    );
+    split.ok(
+        &[&read[..], &[&one("ferrum-postgres")]].concat(),
+        &list(&[]),
+    );
+    split.fail(
+        &[&read[..], &[&one("ferrum-nexus")]].concat(),
+        1,
+        "Error from server (Forbidden): nexus refused",
+    );
+    let (items, _) = drift(&split);
+    for (name, status, detail) in &items {
+        match name.as_str() {
+            "release ferrum-nexus workloads" => {
+                assert_eq!(status, "not-checked");
+                assert!(detail.contains("nexus refused"), "{detail}");
+            }
+            "deployment ferrum-foundry" => assert_eq!(status, "drifted"),
+            _ => assert_eq!(status, "in-sync", "{items:?}"),
+        }
+        assert!(!detail.contains("shared read"), "{detail}");
+    }
+    assert_eq!(items.len(), order.len(), "{items:?}");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.0 == "release ferrum-nexus workloads")
+    );
+
+    // Missing from the shared read: confirmed by the release's own read before it is reported.
+    let missing = fake();
+    missing.ok(&read, &list(std::slice::from_ref(&foundry)));
+    missing.ok(&[&read[..], &[&one("ferrum-nexus")]].concat(), &list(&[]));
+    let (items, selectors) = drift(&missing);
+    let nexus = items
+        .iter()
+        .find(|i| i.0 == "deployment ferrum-nexus")
+        .unwrap();
+    assert_eq!(nexus.1, "drifted");
+    assert_eq!(nexus.2, "missing (rendered by release ferrum-nexus)");
+    assert!(selectors.contains(&one("ferrum-nexus")), "{selectors:?}");
+    assert!(!selectors.contains(&one("ferrum-foundry")), "{selectors:?}");
+
+    // An object without a field that is compared proves nothing: the release's own read decides,
+    // and when that lacks it too, the workload is not checked, never drifted.
+    let whole = live("ferrum-nexus", "ferrum-nexus", 2);
+    for (field, path, value) in [
+        ("spec.replicas", "/spec/replicas", Value::Null),
+        ("containers", "/spec/template/spec/containers", Value::Null),
+        ("containers", "/spec/template/spec/containers", json!([])),
+        (
+            "containers",
+            "/spec/template/spec/containers",
+            json!([{"name": "main"}]),
+        ),
+        ("containers", "/spec/template", Value::Null),
+    ] {
+        let mut part = whole.clone();
+        *part.pointer_mut(path).unwrap() = value;
+        for own_read_is_whole in [true, false] {
+            let own = if own_read_is_whole { &whole } else { &part };
+            let fake = fake();
+            fake.ok(
+                &read,
+                &list(&[
+                    live("ferrum-edge", "ferrum-edge", 2),
+                    foundry.clone(),
+                    part.clone(),
+                ]),
+            );
+            fake.ok(
+                &[&read[..], &[&one("ferrum-nexus")]].concat(),
+                &list(std::slice::from_ref(own)),
+            );
+            let (items, selectors) = drift(&fake);
+            let nexus = items
+                .iter()
+                .find(|i| i.0 == "deployment ferrum-nexus")
+                .unwrap();
+            assert!(selectors.contains(&one("ferrum-nexus")), "{selectors:?}");
+            if own_read_is_whole {
+                assert_eq!(nexus.1, "in-sync", "{path}: {nexus:?}");
+            } else {
+                assert_eq!(nexus.1, "not-checked", "{path}: {nexus:?}");
+                assert!(nexus.2.contains(field), "{path}: {nexus:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn secret_values_never_reach_output_untrimmed_or_encoded() {
     use base64::Engine as _;
@@ -3422,6 +3616,564 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
         assert!(name.ends_with(&format!("-{target}")), "{name}");
         assert!(!cwd.exists(), "runtime copy left behind: {cwd:?}");
     }
+}
+
+/// The staging target whose rendered directory a command runs in.
+fn target_of(spec: &CommandSpec) -> String {
+    spec.cwd
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+/// [`vm_gateway_with_two_staging_targets`] with dc3 as well, in the first wave, and dc4 in the
+/// second.
+fn vm_gateway_with_two_waves() -> Fixture {
+    let f = vm_gateway_with_two_staging_targets();
+    let gw3 = "              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n";
+    let more: String = [("dc3", "gw-4", 22), ("dc4", "gw-5", 23)]
+        .iter()
+        .map(|(dc, gw, net)| {
+            format!(
+                "        - name: {dc}\n          type: vm\n          vm:\n            installMethod: binary\n            hosts:\n              - {{name: {gw}, address: 10.{net}.0.11, user: ubuntu}}\n"
+            )
+        })
+        .collect();
+    edit_stack(&f, gw3, &format!("{gw3}{more}"));
+    edit_stack(
+        &f,
+        "    - name: staging\n",
+        "    - name: staging\n      rollout: {waves: [[dc1, dc2, dc3], [dc4]], maxParallel: 2}\n",
+    );
+    f.lock();
+    f
+}
+
+#[test]
+fn a_wave_refills_its_slots_and_the_next_one_waits() {
+    use ferrum_bastion::runner::Runner as _;
+    let f = vm_gateway_with_two_waves();
+    // Events: (target, playbook started / ended). dc1's site.yml ends only once dc3's started.
+    type Events = Arc<(Mutex<Vec<(String, bool)>>, std::sync::Condvar)>;
+    let deploy = |fail: Option<&'static str>| {
+        let events: Events = Arc::default();
+        let fake = vm_fake();
+        let (seen, answer) = (events.clone(), vm_fake());
+        fake.on_fn(&["ansible-playbook", "playbooks/site.yml"], move |spec| {
+            let target = target_of(spec);
+            let (log, changed) = &*seen;
+            log.lock().unwrap().push((target.clone(), true));
+            changed.notify_all();
+            if target == "dc1" {
+                let started = |l: &mut Vec<(String, bool)>| !l.contains(&("dc3".into(), true));
+                let (_l, timeout) = changed
+                    .wait_timeout_while(
+                        log.lock().unwrap(),
+                        std::time::Duration::from_secs(30),
+                        started,
+                    )
+                    .unwrap();
+                assert!(!timeout.timed_out(), "dc3 waits for dc1");
+            }
+            let out = if fail == Some(target.as_str()) {
+                CommandOutput::failed(2, "fatal: unreachable")
+            } else {
+                answer.run(spec).unwrap()
+            };
+            log.lock().unwrap().push((target, false));
+            out
+        });
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        let log = events.0.lock().unwrap().clone();
+        (code, doc, log)
+    };
+    let position = |log: &[(String, bool)], t: &str, start: bool| {
+        log.iter().position(|e| e.0 == t && e.1 == start)
+    };
+
+    // dc2 fails: the rest of its wave still runs, the next wave does not start.
+    let (code, doc, log) = deploy(Some("dc2"));
+    assert_eq!(code, 4, "{doc:#}");
+    assert!(position(&log, "dc3", false).is_some(), "{log:?}");
+    assert_eq!(position(&log, "dc4", true), None, "{log:?}");
+    // Resumed: only what has not succeeded runs.
+    let run_id = doc["runId"].as_str().unwrap().to_string();
+    let fake = vm_fake();
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
+    assert_eq!(code, 0, "{doc:#}");
+    let mut resumed: Vec<String> = find(&fake.calls(), &["ansible-playbook", "playbooks/site.yml"])
+        .into_iter()
+        .map(target_of)
+        .collect();
+    resumed.sort();
+    assert_eq!(resumed, ["dc2", "dc4"]);
+
+    // Every target succeeds: at most two at a time, dc4 only after the whole first wave.
+    let (code, doc, log) = deploy(None);
+    assert_eq!(code, 0, "{doc:#}");
+    let mut running = 0;
+    for (_, start) in &log {
+        running += if *start { 1 } else { -1 };
+        assert!(running <= 2, "{log:?}");
+    }
+    let last_wave = position(&log, "dc4", true).unwrap();
+    for t in ["dc1", "dc2", "dc3"] {
+        assert!(position(&log, t, false).unwrap() < last_wave, "{log:?}");
+    }
+}
+
+/// One interrupt: what runs is allowed to end, no further target or step starts, also none that
+/// runs no command, and the exit is 1 with BST-6005 however many targets succeeded.
+#[test]
+fn an_interrupt_starts_nothing_new_and_exits_1() {
+    use ferrum_bastion::runner::Runner as _;
+    let f = vm_gateway_with_two_waves();
+    let statuses = |doc: &Value, target: &str| -> Vec<String> {
+        doc["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["target"] == target)
+            .map(|s| s["status"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let site = ["ansible-playbook", "playbooks/site.yml"];
+
+    // In the first wave, while dc1 and dc2 both run: each ends its step, neither goes on to the
+    // next one, and the free slots do not take dc3.
+    let fake = vm_fake();
+    let (interrupted, answer) = (fake.clone(), vm_fake());
+    let both = std::sync::Barrier::new(2);
+    fake.on_fn(&site, move |spec| {
+        both.wait();
+        interrupted.interrupt();
+        answer.run(spec).unwrap()
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!((code, &doc["code"]), (1, &json!("BST-6005")), "{doc:#}");
+    assert_eq!(find(&fake.calls(), &site).len(), 2);
+    for t in ["dc1", "dc2"] {
+        let st = statuses(&doc, t);
+        assert!(st.contains(&"succeeded".into()), "{t}: {st:?}");
+        assert_eq!(st.last().unwrap(), "pending", "{t}: {st:?}");
+        assert!(!st.contains(&"running".into()), "{t}: {st:?}");
+    }
+    for t in ["dc3", "dc4"] {
+        assert!(statuses(&doc, t).iter().all(|s| s == "pending"), "{doc:#}");
+    }
+
+    // In the second wave, after three targets have succeeded.
+    let run_id = doc["runId"].as_str().unwrap().to_string();
+    let fake = vm_fake();
+    let (interrupted, answer) = (fake.clone(), vm_fake());
+    fake.on_fn(&site, move |spec| {
+        if target_of(spec) == "dc4" {
+            interrupted.interrupt();
+            return CommandOutput::failed(130, "interrupted");
+        }
+        answer.run(spec).unwrap()
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
+    assert_eq!(
+        (code, &doc["code"], &doc["status"]),
+        (1, &json!("BST-6005"), &json!("partial")),
+        "{doc:#}"
+    );
+    for t in ["dc1", "dc2", "dc3"] {
+        assert!(statuses(&doc, t).iter().all(|s| s == "succeeded"));
+    }
+
+    // Interrupted while the very last step ends: everything was done, so the run succeeded.
+    let fake = vm_fake();
+    let (interrupted, answer) = (fake.clone(), vm_fake());
+    fake.on_fn(&["ansible-playbook"], move |spec| {
+        if spec.argv().iter().any(|a| a == "playbooks/verify.yml") {
+            interrupted.interrupt();
+        }
+        answer.run(spec).unwrap()
+    });
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging", "--resume", &run_id]);
+    assert_eq!((code, &doc["status"]), (0, &json!("succeeded")), "{doc:#}");
+}
+
+/// Makes every save of a run record fail, as an unwritable state directory does, until dropped:
+/// `runs` is a link to nothing. What was saved is set aside and put back.
+struct RunsBlocked {
+    runs: std::path::PathBuf,
+}
+
+impl RunsBlocked {
+    fn aside(runs: &Path) -> std::path::PathBuf {
+        runs.with_file_name("runs-aside")
+    }
+
+    /// Blocks once; later calls change nothing.
+    fn block(runs: &Path) {
+        if runs.is_symlink() {
+            return;
+        }
+        if runs.is_dir() {
+            std::fs::rename(runs, Self::aside(runs)).unwrap();
+        }
+        std::fs::create_dir_all(runs.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(runs.with_file_name("missing"), runs).unwrap();
+    }
+}
+
+impl Drop for RunsBlocked {
+    fn drop(&mut self) {
+        if self.runs.is_symlink() {
+            std::fs::remove_file(&self.runs).unwrap();
+        }
+        let aside = Self::aside(&self.runs);
+        if aside.is_dir() {
+            std::fs::rename(aside, &self.runs).unwrap();
+        }
+    }
+}
+
+/// `err` of a run whose record can no longer be saved once a progress line contains `at`.
+struct BlockAt {
+    at: String,
+    runs: std::path::PathBuf,
+    text: String,
+}
+
+impl std::io::Write for BlockAt {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.text.push_str(&String::from_utf8_lossy(b));
+        if self.text.contains(&self.at) {
+            RunsBlocked::block(&self.runs);
+        }
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The statuses of the steps of the only run on disk, by id, and the run's id and status.
+fn saved_run(f: &Fixture) -> (String, String, BTreeMap<String, String>) {
+    let mut runs: Vec<_> = std::fs::read_dir(f.state().join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run: Value =
+        serde_json::from_str(&std::fs::read_to_string(runs.remove(0)).unwrap()).unwrap();
+    let s = |v: &Value| v.as_str().unwrap().to_string();
+    let steps = run["steps"].as_array().unwrap();
+    (
+        s(&run["runId"]),
+        s(&run["status"]),
+        steps
+            .iter()
+            .map(|st| (s(&st["id"]), s(&st["status"])))
+            .collect(),
+    )
+}
+
+/// The steps that were started, from the progress lines.
+fn started_steps(err: &str) -> Vec<String> {
+    err.lines()
+        .filter(|l| l.ends_with(" ..."))
+        .filter_map(|l| {
+            l.strip_prefix('[')?
+                .split_once(']')
+                .map(|(id, _)| id.into())
+        })
+        .collect()
+}
+
+fn last_history_status(f: &Fixture) -> String {
+    let history = f.state().join("history");
+    let file = common::files_under(&history)
+        .into_iter()
+        .find(|p| p.ends_with("staging.jsonl"))
+        .unwrap();
+    let text = std::fs::read_to_string(history.join(file)).unwrap();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    last["status"].as_str().unwrap().to_string()
+}
+
+/// A run record that cannot be saved stops the run at each transition: nothing starts that is
+/// not recorded, the command fails with BST-5015 and never reports success, and `--resume` goes
+/// on from what was saved.
+#[test]
+fn a_run_that_cannot_be_recorded_stops() {
+    /// `at`: the progress line after which no save succeeds. Returns exit code and stderr.
+    fn deploy(f: &Fixture, fake: &FakeRunner, at: &str) -> (u8, String) {
+        use clap::Parser as _;
+        let _unblock = RunsBlocked {
+            runs: f.state().join("runs"),
+        };
+        let mut err = BlockAt {
+            at: at.into(),
+            runs: f.state().join("runs"),
+            text: String::new(),
+        };
+        let args = f.args(&["deploy", "--env", "staging", "--max-parallel", "1"]);
+        let cli = ferrum_bastion::cli::Cli::try_parse_from(args).unwrap();
+        let mut out = Vec::new();
+        let code = ferrum_bastion::app::run(&cli, fake, &mut out, &mut err, false, &|_| None);
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("succeeded"), "{out}");
+        (code, format!("{}{out}", err.text))
+    }
+    let two_waves = || {
+        let f = vm_gateway_with_two_staging_targets();
+        edit_stack(
+            &f,
+            "    - name: staging\n",
+            "    - name: staging\n      rollout: {waves: [[dc1], [dc2]]}\n",
+        );
+        f.lock();
+        f
+    };
+    let resume = |f: &Fixture, id: &str| {
+        let args = ["deploy", "--env", "staging", "--max-parallel", "1"];
+        let fake = vm_fake();
+        let (code, out, err) = f.run(&fake, &[&args[..], &["--resume", id]].concat());
+        (code, started_steps(&err), format!("{out}{err}"))
+    };
+    // The steps in the order they run, from a run that nothing disturbs.
+    let f = two_waves();
+    let args = ["deploy", "--env", "staging", "--max-parallel", "1"];
+    let (code, _, err) = f.run(&vm_fake(), &args);
+    assert_eq!(code, 0, "{err}");
+    let all = started_steps(&err);
+    let last_of_wave_1 = all.iter().rposition(|s| !s.starts_with("dc2/")).unwrap();
+    assert!(
+        last_of_wave_1 > 1 && last_of_wave_1 + 2 < all.len(),
+        "{all:?}"
+    );
+
+    let start_of = |i: usize| format!("[{}] ", all[i]);
+    let end_of = |i: usize| format!("[{}] ok", all[i]);
+    let last = all.len() - 1;
+    // (transition, progress line, steps that were started, steps saved as succeeded)
+    let cases = [
+        // The end of the first step and the start of the second are one save.
+        ("a step completed, the next starts", start_of(0), 1, 0),
+        ("a later step completed", start_of(1), 2, 1),
+        (
+            "the last step of a wave completed",
+            start_of(last_of_wave_1),
+            last_of_wave_1 + 1,
+            last_of_wave_1,
+        ),
+        (
+            "the next wave starts",
+            end_of(last_of_wave_1),
+            last_of_wave_1 + 1,
+            last_of_wave_1 + 1,
+        ),
+        ("the last step completed", start_of(last), last + 1, last),
+        ("the final record", end_of(last), last + 1, last + 1),
+    ];
+    let check = |what: &str, at: &str, ran: usize, saved: usize| {
+        let f = two_waves();
+        let (code, err) = deploy(&f, &vm_fake(), at);
+        assert_eq!(code, 1, "{what}: {err}");
+        assert!(err.contains("error[BST-5015]"), "{what}: {err}");
+        assert_eq!(started_steps(&err), all[..ran], "{what}");
+        assert_ne!(last_history_status(&f), "succeeded", "{what}");
+        let (id, status, steps) = saved_run(&f);
+        assert!(err.contains(&id), "{what}: {err}");
+        assert_eq!(status, "running", "{what}");
+        for (i, step) in all.iter().enumerate() {
+            let expect = match i {
+                i if i < saved => "succeeded",
+                i if i < ran => "running",
+                _ => "pending",
+            };
+            assert_eq!(steps[step], expect, "{what}: {step}");
+        }
+        // Everything that is not saved as succeeded runs, and nothing else.
+        let (code, again, text) = resume(&f, &id);
+        assert_eq!(code, 0, "{what}: {text}");
+        assert_eq!(again, all[saved..], "{what}");
+        assert_eq!(saved_run(&f).1, "succeeded", "{what}");
+        assert_eq!(last_history_status(&f), "succeeded", "{what}");
+    };
+    std::thread::scope(|s| {
+        for (what, at, ran, saved) in &cases {
+            s.spawn(|| check(what, at, *ran, *saved));
+        }
+    });
+
+    // The first record: no step starts, and there is nothing to resume.
+    let f = two_waves();
+    let runs = f.state().join("runs");
+    let blocked = RunsBlocked { runs: runs.clone() };
+    RunsBlocked::block(&runs);
+    let fake = vm_fake();
+    let (code, out, err) = f.run(&fake, &args);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.contains("error[BST-5015]"), "{err}");
+    assert!(err.contains("start a new run"), "{err}");
+    assert_eq!(started_steps(&err), Vec::<String>::new());
+    let site = ["ansible-playbook", "playbooks/site.yml"];
+    assert!(find(&fake.calls(), &site).is_empty());
+    drop(blocked);
+    let id = err.split("run ").nth(1).unwrap().split(' ').next().unwrap();
+    let (code, _, text) = resume(&f, id);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("BST-5010"), "{text}");
+    let (code, _, err) = f.run(&vm_fake(), &args);
+    assert_eq!(code, 0, "{err}");
+}
+
+/// Interrupted, or no longer recordable, while the infrastructure is planned: nothing is applied,
+/// and the run can be resumed.
+#[test]
+fn a_run_stopped_while_planning_infrastructure_applies_nothing() {
+    use ferrum_bastion::runner::Runner as _;
+    const PLAN: &str = "Plan: 3 to add, 0 to change, 0 to destroy.\n";
+    for unrecorded in [false, true] {
+        let f = Fixture::new("aws-vm-fleet");
+        f.lock();
+        let runs = f.state().join("runs");
+        let blocked = RunsBlocked { runs: runs.clone() };
+        let fake = fleet_fake(PLAN);
+        let (stopped, answer) = (fake.clone(), fleet_fake(PLAN));
+        fake.on_fn(&["tofu", "plan"], move |spec| {
+            if unrecorded {
+                RunsBlocked::block(&runs);
+            } else {
+                stopped.interrupt();
+            }
+            answer.run(spec).unwrap()
+        });
+        let args = ["provision", "--env", "staging", "--yes"];
+        let (code, out, err) = f.run(&fake, &args);
+        assert_eq!(code, 1, "{out}{err}");
+        let expect = if unrecorded { "BST-5015" } else { "BST-6005" };
+        assert!(format!("{out}{err}").contains(expect), "{out}{err}");
+        assert!(find(&fake.calls(), &["tofu", "apply"]).is_empty());
+        drop(blocked);
+        let (id, status, _) = saved_run(&f);
+        assert_ne!(status, "succeeded");
+        let fake = fleet_fake(PLAN);
+        let (code, out, err) = f.run(&fake, &[&args[..], &["--resume", &id]].concat());
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(find(&fake.calls(), &["tofu", "apply"]).len(), 1);
+    }
+}
+
+/// A Kubernetes run that can no longer be recorded still releases its Lease.
+#[test]
+fn a_run_that_cannot_be_recorded_releases_its_lease() {
+    use ferrum_bastion::runner::Runner as _;
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let runs = f.state().join("runs");
+    let blocked = RunsBlocked { runs: runs.clone() };
+    let fake = k8s_fake_on(&cluster);
+    let answer = k8s_fake_on(&cluster);
+    fake.on_fn(&["helm", "upgrade"], move |spec| {
+        RunsBlocked::block(&runs);
+        answer.run(spec).unwrap()
+    });
+    let (code, _, err) = f.run(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("error[BST-5015]"), "{err}");
+    let calls = fake.calls();
+    assert_eq!(find(&calls, LEASE_RELEASE).len(), 1, "{err}");
+    let upgraded = calls
+        .iter()
+        .rposition(|c| c.argv().iter().any(|a| a == "upgrade"))
+        .unwrap();
+    let released = calls
+        .iter()
+        .position(|c| find(std::slice::from_ref(c), LEASE_RELEASE).len() == 1)
+        .unwrap();
+    assert!(upgraded < released);
+    let interrupted_at = started_steps(&err).pop().unwrap();
+    drop(blocked);
+    let (id, _, steps) = saved_run(&f);
+    assert_eq!(steps[&interrupted_at], "running");
+    let (code, _, err) = f.run(
+        &k8s_fake_on(&cluster),
+        &["deploy", "--env", "staging", "--resume", &id],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(started_steps(&err).contains(&interrupted_at), "{err}");
+}
+
+/// Whenever a tool runs (when Bastion could be killed with something half done), the run record on
+/// disk says which step of its target is running, that every step before it is finished and that
+/// none after it was started: `--resume` neither skips nor repeats a step wrongly.
+#[test]
+fn the_run_on_disk_is_true_while_any_tool_runs() {
+    use ferrum_bastion::runner::Runner as _;
+    fn watch(fake: &FakeRunner, inner: FakeRunner, f: &Fixture) -> Arc<Mutex<Vec<String>>> {
+        let runs = f.state().join("runs");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = seen.clone();
+        fake.on_fn(&[], move |spec| {
+            // Before the run's first save there is no step to check (read-only preparation).
+            let record = std::fs::read_dir(&runs)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| std::fs::read(e.unwrap().path()).ok())
+                .filter_map(|t| serde_json::from_slice::<Value>(&t).ok())
+                .find(|r| r["status"] == "running");
+            if let Some(r) = record {
+                let steps = r["steps"].as_array().unwrap();
+                let own: Vec<(&str, &str)> = steps
+                    .iter()
+                    .filter(|s| {
+                        steps.iter().all(|o| o["target"] == steps[0]["target"])
+                            || s["target"] == target_of(spec).as_str()
+                    })
+                    .map(|s| (s["id"].as_str().unwrap(), s["status"].as_str().unwrap()))
+                    .collect();
+                if let Some(at) = own.iter().position(|(_, st)| *st == "running") {
+                    let true_ = own[..at].iter().all(|(_, st)| *st == "succeeded")
+                        && own[at + 1..].iter().all(|(_, st)| *st == "pending");
+                    if !true_ {
+                        log.lock().unwrap().push(format!("WRONG: {own:?}"));
+                    }
+                    log.lock().unwrap().push(own[at].0.to_string());
+                }
+            }
+            inner.run(spec).unwrap()
+        });
+        seen
+    }
+    let check = |f: &Fixture, inner: FakeRunner, expect: &[&str]| {
+        let fake = FakeRunner::new();
+        let seen = watch(&fake, inner, f);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 0, "{doc:#}");
+        let seen = seen.lock().unwrap();
+        let wrong: Vec<&String> = seen.iter().filter(|s| s.starts_with("WRONG")).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for step in expect {
+            assert!(seen.iter().any(|s| s == step), "{step} not seen: {seen:?}");
+        }
+        // The finished run on disk holds every step's outcome.
+        let id = doc["runId"].as_str().unwrap();
+        let text = std::fs::read_to_string(f.state().join(format!("runs/{id}.json"))).unwrap();
+        let run: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(run["status"], "succeeded");
+        for s in run["steps"].as_array().unwrap() {
+            assert_eq!(s["status"], "succeeded", "{s:#}");
+            assert_eq!(s["attempts"], 1, "{s:#}");
+            assert!(s["finishedAt"].is_string(), "{s:#}");
+        }
+    };
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    check(
+        &f,
+        k8s_fake_on(&cluster),
+        &["eu-west/lease", "eu-west/verify"],
+    );
+    let f = vm_gateway_with_two_waves();
+    check(&f, vm_fake(), &["dc1/deploy", "dc3/deploy", "dc4/verify"]);
 }
 
 #[test]
@@ -15717,6 +16469,7 @@ fn retrying_destroy_never_treats_synthesized_sqlite_render_as_deployment_history
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(
         &fake_fail,
@@ -16278,6 +17031,7 @@ fn failed_deploy_never_promotes_destroy_synthesized_sqlite_render_to_history() {
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(
         &fake_destroy_fail,
@@ -16305,6 +17059,7 @@ fn failed_deploy_never_promotes_destroy_synthesized_sqlite_render_to_history() {
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(&fake_deploy_fail, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
@@ -16726,6 +17481,7 @@ fn failed_fresh_runner_sqlite_deploy_never_erases_storage_less_marker_on_destroy
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(&fake_fail, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
@@ -17087,6 +17843,7 @@ fn failed_fresh_runner_sqlite_deploy_on_pre_marker_cluster_preserves_key_on_dest
         stderr: "Error: Kubernetes cluster unreachable".into(),
         timed_out: false,
         duration_ms: 0,
+        ..Default::default()
     });
     let (code, doc) = f.json(&fake_fail, &["deploy", "--env", "staging"]);
     assert_ne!(code, 0, "{doc:#}");
@@ -31486,8 +32243,8 @@ spec:
 
     let (exit, out, err) = f.run(&r, &["deploy", "--env", "dev", "-o", "json"]);
     assert_eq!(
-        exit, 4,
-        "expected partial exit after wave 0 interrupted during pause: out={out} err={err}"
+        exit, 1,
+        "a single interrupt exits 1, also when a wave succeeded: out={out} err={err}"
     );
     assert!(
         r.poll_sleeps()
@@ -31497,6 +32254,7 @@ spec:
     );
     let doc: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(doc["status"], "partial");
+    assert_eq!(doc["code"], "BST-6005");
     let steps = doc["steps"].as_array().unwrap();
     assert!(
         steps
