@@ -1663,7 +1663,7 @@ impl<'a> Executor<'a> {
         &self,
         tc: &TargetCtx,
         s: &Step,
-        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+        shared_run: &crate::state::RunJournal,
     ) -> Result<StepOutcome> {
         let done: Result<String> = match &s.kind {
             StepKind::Verify => return self.verify_step(tc),
@@ -6828,7 +6828,7 @@ impl<'a> Executor<'a> {
         &self,
         tc: &TargetCtx,
         ns: &str,
-        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+        shared_run: &crate::state::RunJournal,
     ) -> Result<()> {
         let desired_eso_ref = nexus_eso_ref(self.ctx.eff);
         let mut bound = self.nexus_key_marker_fingerprint(tc, ns)?.is_some();
@@ -7028,17 +7028,14 @@ impl<'a> Executor<'a> {
                 ));
             }
             if pre_helm_unusable_eso_key {
-                // Journal the authorized remap to the scheduler's shared RunRecord under its
-                // mutex BEFORE removing the stale invalid Secret so neither a parallel target's
+                // Journal the authorized remap to the scheduler's shared RunRecord BEFORE removing the stale invalid Secret so neither a parallel target's
                 // step save nor a crash before `k8s_manifests` can lose the authorization, and
                 // abort before deleting the Secret if the journal write fails.
-                {
-                    let mut run_rec = shared_run.lock().unwrap_or_else(|e| e.into_inner());
-                    run_rec
-                        .remapped_nexus_eso_targets
+                let authorized = shared_run.update(|run| {
+                    run.remapped_nexus_eso_targets
                         .insert(tc.target.name.clone());
-                    run_rec.save(self.ctx.state)?;
-                }
+                });
+                shared_run.commit(authorized)?;
                 self.remapped_nexus_eso
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -7786,7 +7783,7 @@ impl<'a> Executor<'a> {
     pub fn k8s_secrets(
         &self,
         tc: &TargetCtx,
-        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+        shared_run: &crate::state::RunJournal,
     ) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();

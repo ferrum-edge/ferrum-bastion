@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Clone)]
 pub struct StateDir {
@@ -405,6 +406,76 @@ impl RunRecord {
 
     pub fn step_mut(&mut self, id: &str) -> Option<&mut StepRecord> {
         self.steps.iter_mut().find(|s| s.id == id)
+    }
+}
+
+/// The [`RunRecord`] of a run in progress, shared by the threads that execute its targets.
+///
+/// A transition is made in two parts: [`RunJournal::update`] changes the record in memory and
+/// [`RunJournal::commit`] returns once a file holding that change is on disk. The file is always
+/// the whole record, replaced atomically, so it is a state the run was really in. Transitions
+/// that are waiting while another thread writes share the next write: each commit still returns
+/// only after its own change is durable, and an older record never replaces a newer one.
+pub struct RunJournal<'a> {
+    state: &'a StateDir,
+    record: Mutex<Versioned>,
+    /// Version of the record on disk. Held while writing, so writes are ordered; taken before
+    /// `record`, never after it.
+    durable: Mutex<u64>,
+}
+
+struct Versioned {
+    run: RunRecord,
+    version: u64,
+}
+
+impl<'a> RunJournal<'a> {
+    pub fn new(state: &'a StateDir, run: RunRecord) -> Self {
+        RunJournal {
+            state,
+            record: Mutex::new(Versioned { run, version: 1 }),
+            durable: Mutex::new(0),
+        }
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&RunRecord) -> R) -> R {
+        f(&self.record().run)
+    }
+
+    /// Change the record in memory. Pass the returned version to [`RunJournal::commit`] before
+    /// acting on the change.
+    pub fn update(&self, f: impl FnOnce(&mut RunRecord)) -> u64 {
+        let mut r = self.record();
+        f(&mut r.run);
+        r.version += 1;
+        r.version
+    }
+
+    /// Return once the record on disk includes the update that gave `version`. After an error
+    /// the change stays in memory: a later commit writes it.
+    pub fn commit(&self, version: u64) -> Result<()> {
+        let mut durable = self.durable.lock().unwrap_or_else(|e| e.into_inner());
+        if *durable >= version {
+            return Ok(());
+        }
+        let (run, latest) = {
+            let r = self.record();
+            (r.run.clone(), r.version)
+        };
+        run.save(self.state)?;
+        *durable = latest;
+        Ok(())
+    }
+
+    pub fn into_record(self) -> RunRecord {
+        self.record
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .run
+    }
+
+    fn record(&self) -> MutexGuard<'_, Versioned> {
+        self.record.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1681,6 +1752,89 @@ mod tests {
         // A deploy only verifies such a fleet: it changes nothing, so r2 remains the evidence.
         record("r3", "deploy", &["f/verify"]);
         assert!(gaps(true).is_empty());
+    }
+
+    fn journal_run(steps: usize) -> RunRecord {
+        let mut run = RunRecord::new("r1", "deploy", "s", "dev", "sha256:x");
+        for i in 0..steps {
+            run.steps.push(step(&format!("t/{i}"), StepStatus::Pending));
+        }
+        run
+    }
+
+    #[test]
+    fn a_commit_covers_every_earlier_change_and_is_not_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let j = RunJournal::new(&state, journal_run(2));
+        let set = |i: usize, s: StepStatus| j.update(|r| r.steps[i].status = s);
+        let first = set(0, StepStatus::Succeeded);
+        let second = set(1, StepStatus::Running);
+        assert!(
+            RunRecord::load(&state, "r1").is_err(),
+            "nothing committed yet"
+        );
+        j.commit(second).unwrap();
+        let disk = RunRecord::load(&state, "r1").unwrap();
+        assert_eq!(disk.steps[0].status, StepStatus::Succeeded);
+        assert_eq!(disk.steps[1].status, StepStatus::Running);
+        // Both changes are durable: committing the first one writes nothing.
+        std::fs::remove_file(state.run_file("r1")).unwrap();
+        j.commit(first).unwrap();
+        assert!(!state.run_file("r1").exists());
+        let third = set(1, StepStatus::Failed);
+        j.commit(third).unwrap();
+        assert_eq!(RunRecord::load(&state, "r1").unwrap(), j.into_record());
+    }
+
+    /// A write that fails is reported to whoever needed it, never counted as durable, and the
+    /// change is in the next one that succeeds.
+    #[test]
+    fn a_failed_commit_is_not_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let j = RunJournal::new(&state, journal_run(2));
+        // The record cannot replace a directory.
+        let blocker = state.run_file("r1");
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        let first = j.update(|r| r.steps[0].status = StepStatus::Succeeded);
+        assert!(j.commit(first).is_err());
+        assert!(j.commit(first).is_err());
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let second = j.update(|r| r.steps[1].status = StepStatus::Running);
+        j.commit(second).unwrap();
+        let disk = RunRecord::load(&state, "r1").unwrap();
+        assert_eq!(disk.steps[0].status, StepStatus::Succeeded);
+        assert_eq!(disk.steps[1].status, StepStatus::Running);
+    }
+
+    /// Whatever the interleaving, a change is on disk when its commit returns and stays there:
+    /// the file never goes back to an older record.
+    #[test]
+    fn concurrent_commits_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let (threads, each) = (6, 15);
+        let j = RunJournal::new(&state, journal_run(threads * each));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (j, state) = (&j, &state);
+                s.spawn(move || {
+                    for k in 0..each {
+                        for status in [StepStatus::Running, StepStatus::Succeeded] {
+                            let v = j.update(|r| r.steps[t * each + k].status = status);
+                            j.commit(v).unwrap();
+                            let disk = RunRecord::load(state, "r1").unwrap();
+                            let own = &disk.steps[t * each..(t + 1) * each];
+                            assert_eq!(own[k].status, status);
+                            assert!(own[..k].iter().all(|s| s.status == StepStatus::Succeeded));
+                            assert!(own[k + 1..].iter().all(|s| s.status == StepStatus::Pending));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(RunRecord::load(&state, "r1").unwrap(), j.into_record());
     }
 
     #[test]

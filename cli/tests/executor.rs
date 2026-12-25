@@ -3530,6 +3530,80 @@ fn a_wave_refills_its_slots_and_the_next_one_waits() {
     }
 }
 
+/// Whenever a tool runs (when Bastion could be killed with something half done), the run record on
+/// disk says which step of its target is running, that every step before it is finished and that
+/// none after it was started: `--resume` neither skips nor repeats a step wrongly.
+#[test]
+fn the_run_on_disk_is_true_while_any_tool_runs() {
+    use ferrum_bastion::runner::Runner as _;
+    fn watch(fake: &FakeRunner, inner: FakeRunner, f: &Fixture) -> Arc<Mutex<Vec<String>>> {
+        let runs = f.state().join("runs");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = seen.clone();
+        fake.on_fn(&[], move |spec| {
+            // Before the run's first save there is no step to check (read-only preparation).
+            let record = std::fs::read_dir(&runs)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| std::fs::read(e.unwrap().path()).ok())
+                .filter_map(|t| serde_json::from_slice::<Value>(&t).ok())
+                .find(|r| r["status"] == "running");
+            if let Some(r) = record {
+                let steps = r["steps"].as_array().unwrap();
+                let own: Vec<(&str, &str)> = steps
+                    .iter()
+                    .filter(|s| {
+                        steps.iter().all(|o| o["target"] == steps[0]["target"])
+                            || s["target"] == target_of(spec).as_str()
+                    })
+                    .map(|s| (s["id"].as_str().unwrap(), s["status"].as_str().unwrap()))
+                    .collect();
+                if let Some(at) = own.iter().position(|(_, st)| *st == "running") {
+                    let true_ = own[..at].iter().all(|(_, st)| *st == "succeeded")
+                        && own[at + 1..].iter().all(|(_, st)| *st == "pending");
+                    if !true_ {
+                        log.lock().unwrap().push(format!("WRONG: {own:?}"));
+                    }
+                    log.lock().unwrap().push(own[at].0.to_string());
+                }
+            }
+            inner.run(spec).unwrap()
+        });
+        seen
+    }
+    let check = |f: &Fixture, inner: FakeRunner, expect: &[&str]| {
+        let fake = FakeRunner::new();
+        let seen = watch(&fake, inner, f);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 0, "{doc:#}");
+        let seen = seen.lock().unwrap();
+        let wrong: Vec<&String> = seen.iter().filter(|s| s.starts_with("WRONG")).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for step in expect {
+            assert!(seen.iter().any(|s| s == step), "{step} not seen: {seen:?}");
+        }
+        // The finished run on disk holds every step's outcome.
+        let id = doc["runId"].as_str().unwrap();
+        let text = std::fs::read_to_string(f.state().join(format!("runs/{id}.json"))).unwrap();
+        let run: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(run["status"], "succeeded");
+        for s in run["steps"].as_array().unwrap() {
+            assert_eq!(s["status"], "succeeded", "{s:#}");
+            assert_eq!(s["attempts"], 1, "{s:#}");
+            assert!(s["finishedAt"].is_string(), "{s:#}");
+        }
+    };
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    check(
+        &f,
+        k8s_fake_on(&cluster),
+        &["eu-west/lease", "eu-west/verify"],
+    );
+    let f = vm_gateway_with_two_waves();
+    check(&f, vm_fake(), &["dc1/deploy", "dc3/deploy", "dc4/verify"]);
+}
+
 #[test]
 fn promotion_needs_every_source_target_deployed_with_the_lock() {
     let f = vm_gateway_with_two_staging_targets();
