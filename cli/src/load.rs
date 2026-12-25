@@ -316,13 +316,16 @@ pub fn effective(loaded: &LoadedStack, catalog: &Catalog, env_name: &str) -> Res
             diags,
         ));
     }
-    let typed: Stack = serde_json::from_value(document.clone()).map_err(|e| {
-        BastionError::new(
-            Exit::Usage,
-            "BST-1002",
-            format!("effective spec of '{env_name}': {e}"),
-        )
-    })?;
+    effective_from_document(document).map_err(|e| BastionError {
+        message: format!("effective spec of '{env_name}': {}", e.message),
+        ..e
+    })
+}
+
+/// The effective configuration an [`Effective::document`] holds (one environment).
+pub fn effective_from_document(document: Value) -> Result<Effective> {
+    let typed: Stack = serde_json::from_value(document.clone())
+        .map_err(|e| BastionError::usage("BST-1002", e.to_string()))?;
     let spec = typed.spec;
     let env =
         spec.environments.into_iter().next().ok_or_else(|| {
