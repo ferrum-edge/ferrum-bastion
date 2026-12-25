@@ -391,9 +391,17 @@ class ReleaseFlowTest(CheckoutCase):
         """tests/integration/migration/run.sh, case H, for suites after GitForgeOps 1.0.1."""
         script = self.read("tests/integration/migration/run.sh")
         functions = "\n".join(re.findall(r"(?m)^(?:lacks|warns_of_retry|lacks_retry_warning)\(\) .*$", script))
-        onboard = self.read("integrations/migration/onboard.sh")
-        section = onboard[onboard.index("## 0. Not in scope of the evaluation"):onboard.index("$retry_note\n")].replace("\\`", "`")
-        note = onboard[onboard.index("**This conversion has proxies"):onboard.index("qualified for this suite.'")]
+        # what onboard.sh wrote for the first suite; a suite with a later GitForgeOps removes it there
+        section = (
+            "  v1.0.1, documented for gateway backup files) imports the bundled ferrum-migration examples, but\n"
+            "  `gitforgeops validate` accepts the result only for the NGINX and Traefik examples: the Envoy, Istio and Kong\n"
+            "  examples carry a retry policy, and GitForgeOps v1.0.1 rejects every imported proxy with `retry`\n"
+            "  (`retry.backoff: invalid type: map`, GitForgeOps issue #800, fixed after v1.0.1;\n"
+        )
+        note = (
+            "- **This conversion has proxies with a retry policy** (kong-orders-api), so GitForgeOps v1.0.1 `validate`\n"
+            "  will reject the imported tree. Do not drop or edit the retry policy to get a passing validation (that\n"
+        )
         plan = Path(self.tmp.name) / "plan.md"
 
         def accepted(text: str | None) -> bool:
