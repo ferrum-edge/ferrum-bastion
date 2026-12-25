@@ -12,3 +12,4 @@
 - [ADR-0010](0010-licensing.md): License Bastion like the rest of the Ferrum suite (pending legal confirmation)
 - [ADR-0011](0011-lifecycle-through-the-stack-file.md): Lifecycle changes go through the stack file, not dedicated commands
 - [ADR-0012](0012-suite-release-automation.md): Several suite releases in one catalog, and a tool that adopts new upstream releases
+- [ADR-0013](0013-public-compatibility-contract.md): The public compatibility contract from the first release
