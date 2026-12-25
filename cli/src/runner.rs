@@ -28,7 +28,14 @@ pub struct CommandSpec {
     /// Runs even after an operator interrupt, and is not signalled by it: for releasing what the
     /// run holds (the Kubernetes Lease). Give it a short timeout.
     pub after_interrupt: bool,
+    /// The output only explains a failure: no caller reads it. At most the last
+    /// [`DIAGNOSTIC_TAIL`] bytes of each stream are kept ([`CommandOutput::stdout_truncated`]).
+    /// Never set it on a command whose output is parsed.
+    pub diagnostics_only: bool,
 }
+
+/// Bytes kept of each stream of a [`CommandSpec::diagnostics_only`] command.
+pub const DIAGNOSTIC_TAIL: usize = 1024 * 1024;
 
 impl CommandSpec {
     pub fn new<I, S>(program: &str, args: I) -> Self
@@ -45,6 +52,7 @@ impl CommandSpec {
             timeout: Duration::from_secs(600),
             sensitive_stdout: false,
             after_interrupt: false,
+            diagnostics_only: false,
         }
     }
 
@@ -76,6 +84,12 @@ impl CommandSpec {
     /// See [`CommandSpec::after_interrupt`].
     pub fn after_interrupt(mut self) -> Self {
         self.after_interrupt = true;
+        self
+    }
+
+    /// See [`CommandSpec::diagnostics_only`].
+    pub fn diagnostics_only(mut self) -> Self {
+        self.diagnostics_only = true;
         self
     }
 
@@ -129,6 +143,12 @@ pub struct CommandOutput {
     pub status: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// The beginning of `stdout` was dropped ([`CommandSpec::diagnostics_only`]). The cut may have
+    /// gone through a secret value: pass the text through
+    /// [`crate::redact::Redactor::after_cut`] before showing it.
+    pub stdout_truncated: bool,
+    /// The same for `stderr`.
+    pub stderr_truncated: bool,
     pub timed_out: bool,
     pub duration_ms: u64,
 }
@@ -454,16 +474,69 @@ pub use interrupt::install as install_interrupt_handler;
 /// rest of its process group is killed and the pipes are abandoned.
 const PIPE_GRACE: Duration = Duration::from_secs(3);
 
+/// The bytes of one pipe, or its end when `limit` is set.
+struct Collected {
+    data: Vec<u8>,
+    limit: Option<usize>,
+    truncated: bool,
+}
+
+impl Collected {
+    fn push(&mut self, chunk: &[u8]) {
+        // Cut at twice the limit, so that the kept bytes are moved once per `limit` bytes read.
+        if let Some(limit) = self.limit
+            && self.data.len() + chunk.len() > limit.saturating_mul(2)
+        {
+            self.cut_to(limit);
+        }
+        self.data.extend_from_slice(chunk);
+    }
+
+    fn cut_to(&mut self, limit: usize) {
+        if let Some(excess) = self.data.len().checked_sub(limit)
+            && excess > 0
+        {
+            self.data.drain(..excess);
+            self.truncated = true;
+        }
+    }
+
+    /// The text (invalid UTF-8 replaced) and whether its beginning was dropped.
+    fn into_text(mut self) -> (String, bool) {
+        if let Some(limit) = self.limit {
+            self.cut_to(limit);
+        }
+        if self.truncated {
+            // The rest of a character the cut went through.
+            let rest = self
+                .data
+                .iter()
+                .take(3)
+                .take_while(|b| **b & 0xC0 == 0x80)
+                .count();
+            self.data.drain(..rest);
+        }
+        let text = String::from_utf8(self.data)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        (text, self.truncated)
+    }
+}
+
 /// Output of one pipe, collected by a reader thread. The buffer stays readable even when the
-/// thread is abandoned (a process outside our control still holds the pipe).
+/// thread is abandoned (a process outside our control still holds the pipe): once it is taken,
+/// the thread keeps draining the pipe and drops what it reads.
 struct PipeReader {
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<Option<Collected>>>,
     done: mpsc::Receiver<()>,
 }
 
 impl PipeReader {
-    fn spawn<R: Read + Send + 'static>(mut r: R) -> Self {
-        let buf = Arc::new(Mutex::new(Vec::new()));
+    fn spawn<R: Read + Send + 'static>(mut r: R, limit: Option<usize>) -> Self {
+        let buf = Arc::new(Mutex::new(Some(Collected {
+            data: Vec::new(),
+            limit,
+            truncated: false,
+        })));
         let (tx, done) = mpsc::channel();
         let b = Arc::clone(&buf);
         std::thread::spawn(move || {
@@ -471,10 +544,11 @@ impl PipeReader {
             loop {
                 match r.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => b
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        if let Some(c) = b.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            c.push(&chunk[..n]);
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
@@ -493,9 +567,9 @@ impl PipeReader {
         )
     }
 
-    fn take(&self) -> String {
-        let b = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        String::from_utf8_lossy(&b).into_owned()
+    fn take(&self) -> (String, bool) {
+        let taken = self.buf.lock().unwrap_or_else(|e| e.into_inner()).take();
+        taken.map(Collected::into_text).unwrap_or_default()
     }
 }
 
@@ -585,8 +659,9 @@ impl Runner for SystemRunner {
                 let _ = pipe.write_all(&data);
             });
         }
-        let out = child.stdout.take().map(PipeReader::spawn);
-        let err = child.stderr.take().map(PipeReader::spawn);
+        let limit = spec.diagnostics_only.then_some(DIAGNOSTIC_TAIL);
+        let out = child.stdout.take().map(|p| PipeReader::spawn(p, limit));
+        let err = child.stderr.take().map(|p| PipeReader::spawn(p, limit));
         let pgid = i32::try_from(child.id()).unwrap_or(0);
         if honors_interrupt && !interrupt::track(pgid) {
             // The interrupt arrived between the check above and the spawn.
@@ -627,10 +702,14 @@ impl Runner for SystemRunner {
         if honors_interrupt && interrupt::interrupted() {
             return Err(RunError::Interrupted(spec.program.clone()));
         }
+        let (stdout, stdout_truncated) = out.as_ref().map(PipeReader::take).unwrap_or_default();
+        let (stderr, stderr_truncated) = err.as_ref().map(PipeReader::take).unwrap_or_default();
         Ok(CommandOutput {
             status,
-            stdout: out.as_ref().map(PipeReader::take).unwrap_or_default(),
-            stderr: err.as_ref().map(PipeReader::take).unwrap_or_default(),
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
             timed_out,
             duration_ms: started.elapsed().as_millis() as u64,
         })
@@ -940,6 +1019,69 @@ mod tests {
             text.contains("warning: cannot install the interrupt handler (no signal pipe)"),
             "{text}"
         );
+    }
+
+    /// Only the end of a diagnostics-only command's streams is kept, both are drained to the
+    /// end, and the cut is reported; any other command's output stays complete.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostic_output_is_bounded_and_marked() {
+        // About 3 MB on each stream at once, on long lines, with a distinct last line.
+        let script = "gen() { i=0; while [ $i -lt 30 ]; do printf '%0100000d\\n' $i; i=$((i+1)); done; echo last-$1; }; gen err >&2 & gen out; wait";
+        let spec = CommandSpec::new("sh", ["-c", script]).timeout(Duration::from_secs(60));
+        let full = SystemRunner.run(&spec).unwrap();
+        assert!(full.success());
+        assert!(!full.stdout_truncated && !full.stderr_truncated);
+        assert_eq!(full.stdout.len(), 30 * 100_001 + "last-out\n".len());
+        let cut = SystemRunner.run(&spec.diagnostics_only()).unwrap();
+        assert!(cut.success());
+        assert!(cut.stdout_truncated && cut.stderr_truncated);
+        for (cut, full) in [(&cut.stdout, &full.stdout), (&cut.stderr, &full.stderr)] {
+            assert_eq!(cut.len(), DIAGNOSTIC_TAIL);
+            assert!(full.ends_with(cut.as_str()));
+        }
+        // Short output of such a command is whole.
+        let out = SystemRunner
+            .run(&CommandSpec::new("sh", ["-c", "echo hi"]).diagnostics_only())
+            .unwrap();
+        assert_eq!((out.stdout.as_str(), out.stdout_truncated), ("hi\n", false));
+    }
+
+    #[test]
+    fn collected_output_never_grows_past_twice_its_limit() {
+        let mut c = Collected {
+            data: Vec::new(),
+            limit: Some(10),
+            truncated: false,
+        };
+        let all: Vec<u8> = (0..100u8).map(|i| b'a' + i % 26).collect();
+        for chunk in all.chunks(7) {
+            c.push(chunk);
+            assert!(c.data.len() <= 20, "{}", c.data.len());
+        }
+        let (text, truncated) = c.into_text();
+        assert!(truncated);
+        assert_eq!(text.as_bytes(), &all[90..]);
+        let collected = |data: &[u8], limit| {
+            Collected {
+                data: data.to_vec(),
+                limit,
+                truncated: false,
+            }
+            .into_text()
+        };
+        // Exactly the limit: nothing dropped.
+        assert_eq!(
+            collected(b"0123456789", Some(10)),
+            ("0123456789".into(), false)
+        );
+        // A character the cut went through is dropped, not shown as invalid.
+        assert_eq!(
+            collected("x\u{20ac}yz".as_bytes(), Some(4)),
+            ("yz".into(), true)
+        );
+        // Invalid UTF-8 is replaced, as in complete output.
+        assert_eq!(collected(b"a\xffb", None), ("a\u{fffd}b".into(), false));
     }
 
     /// Commands have no terminal: git must not prompt for credentials.

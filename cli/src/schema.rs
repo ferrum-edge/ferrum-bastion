@@ -3,7 +3,9 @@
 
 use crate::embedded;
 use crate::error::{BastionError, Category, Diagnostic, Result};
+use jsonschema::Validator;
 use serde_json::Value;
+use std::sync::OnceLock;
 
 pub const STACK_SCHEMA_PATH: &str = "schemas/ferrum-stack.v1alpha1.schema.json";
 
@@ -21,6 +23,41 @@ pub fn validate(
             format!("{prefix}: schema does not compile: {e}"),
         )
     })?;
+    Ok(violations(&validator, instance, code, prefix))
+}
+
+/// [`validate`] against the embedded stack schema, which is parsed and compiled once per process.
+pub fn validate_stack_document(
+    instance: &Value,
+    code: &str,
+    prefix: &str,
+) -> Result<Vec<Diagnostic>> {
+    Ok(violations(stack_validator()?, instance, code, prefix))
+}
+
+/// The compiled stack schema. The embedded text never changes within a process, so neither does
+/// the validator (or the error, were the schema missing or broken).
+fn stack_validator() -> Result<&'static Validator> {
+    static VALIDATOR: OnceLock<Result<Validator>> = OnceLock::new();
+    VALIDATOR
+        .get_or_init(|| {
+            jsonschema::validator_for(&stack_schema()?).map_err(|e| {
+                BastionError::failure(
+                    "BST-9020",
+                    format!("{STACK_SCHEMA_PATH}: schema does not compile: {e}"),
+                )
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn violations(
+    validator: &Validator,
+    instance: &Value,
+    code: &str,
+    prefix: &str,
+) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = validator
         .iter_errors(instance)
         .map(|err| {
@@ -35,7 +72,7 @@ pub fn validate(
         .collect();
     out.sort_by(|a, b| a.path.cmp(&b.path).then(a.message.cmp(&b.message)));
     out.dedup();
-    Ok(out)
+    out
 }
 
 /// The embedded stack schema.
@@ -73,5 +110,15 @@ mod tests {
             "{paths:?}"
         );
         assert!(paths.contains(&"/spec".to_string()), "{paths:?}");
+        // The shared validator reports exactly the same.
+        let shared = validate_stack_document(&doc, "BST-1001", "schema").unwrap();
+        assert_eq!(shared, d);
+    }
+
+    #[test]
+    fn the_stack_schema_is_compiled_once() {
+        let a = stack_validator().unwrap();
+        let b = stack_validator().unwrap();
+        assert!(std::ptr::eq(a, b));
     }
 }

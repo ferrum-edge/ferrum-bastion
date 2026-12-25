@@ -753,6 +753,28 @@ pub fn tail(redactor: &Redactor, text: &str, n: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// First line of output whose beginning was not kept ([`CommandSpec::diagnostics_only`]).
+const TRUNCATED: &str = "[earlier output truncated]";
+
+/// The last lines of a failed command's output, redacted; never a sensitive stdout. When the
+/// lines shown reach back to where the output was cut, [`TRUNCATED`] says so.
+fn failure_detail(redactor: &Redactor, spec: &CommandSpec, out: &CommandOutput) -> String {
+    let kept = |text: &str, truncated: bool| {
+        if truncated {
+            format!("{TRUNCATED}\n{}", redactor.after_cut(text))
+        } else {
+            text.to_string()
+        }
+    };
+    let stdout = if spec.sensitive_stdout {
+        String::new()
+    } else {
+        kept(&out.stdout, out.stdout_truncated)
+    };
+    let stderr = kept(&out.stderr, out.stderr_truncated);
+    tail(redactor, &format!("{stdout}\n{stderr}"), 15)
+}
+
 /// Name of the coordination Lease of a stack environment: `bastion.<stack>.<env>`. Stack and
 /// environment are DNS labels (no dots), so distinct pairs never share a Lease.
 pub fn lease_name(stack: &str, env: &str) -> String {
@@ -1419,19 +1441,7 @@ impl<'a> Executor<'a> {
             ));
         }
         if !out.success() {
-            let detail = tail(
-                &self.redactor,
-                &format!(
-                    "{}\n{}",
-                    if spec.sensitive_stdout {
-                        ""
-                    } else {
-                        &out.stdout
-                    },
-                    out.stderr
-                ),
-                15,
-            );
+            let detail = failure_detail(&self.redactor, spec, &out);
             return Err(BastionError::failure(
                 "BST-6004",
                 format!(
@@ -1449,6 +1459,12 @@ impl<'a> Executor<'a> {
             ));
         }
         Ok(out)
+    }
+
+    /// [`Executor::run`] for a command whose output nobody reads: only the end of it is kept, to
+    /// explain a failure.
+    pub fn run_for_status(&self, spec: CommandSpec) -> Result<()> {
+        self.run(&spec.diagnostics_only()).map(|_| ())
     }
 
     /// Idempotent read: retried up to twice on failure (never for mutations).
@@ -1647,7 +1663,7 @@ impl<'a> Executor<'a> {
         &self,
         tc: &TargetCtx,
         s: &Step,
-        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+        shared_run: &crate::state::RunJournal,
     ) -> Result<StepOutcome> {
         let done: Result<String> = match &s.kind {
             StepKind::Verify => return self.verify_step(tc),
@@ -1664,7 +1680,7 @@ impl<'a> Executor<'a> {
                     // only this target's objects before `up --remove-orphans` acts on all of it.
                     self.compose_ownership(tc)?;
                 }
-                self.run(&tc.compose_up()).map_err(|e| {
+                self.run_for_status(tc.compose_up()).map_err(|e| {
                     if e.message.contains("Pool overlaps") {
                         let subnet = compose::network_subnet(self.ctx.eff, &tc.target);
                         e.with_hint(format!(
@@ -1870,7 +1886,7 @@ impl<'a> Executor<'a> {
                     false
                 };
                 let force_conflicts = self.helm_release_server_side(tc, &rel.name)?;
-                self.run(&tc.helm_upgrade_with_sets(rel, &helm_sets, force_conflicts))?;
+                self.run_for_status(tc.helm_upgrade_with_sets(rel, &helm_sets, force_conflicts))?;
                 if l.releases.last().is_some_and(|r| &r.name == name) {
                     self.prune_stale_secret_keys(tc, l)?;
                 }
@@ -3259,9 +3275,11 @@ impl<'a> Executor<'a> {
         for (id, _) in &detached {
             // `docker stop` waits the container's own stop timeout (Compose sets it from
             // stop_grace_period) before it kills; bound the command by the deploy timeout.
-            self.run(&CommandSpec::new("docker", ["stop", id.as_str()]).timeout(tc.timeout))?;
-            self.run(
-                &CommandSpec::new("docker", ["rm", id.as_str()]).timeout(COMPOSE_LISTING_TIMEOUT),
+            self.run_for_status(
+                CommandSpec::new("docker", ["stop", id.as_str()]).timeout(tc.timeout),
+            )?;
+            self.run_for_status(
+                CommandSpec::new("docker", ["rm", id.as_str()]).timeout(COMPOSE_LISTING_TIMEOUT),
             )?;
         }
         Ok(detached.into_iter().map(|(_, name)| name).collect())
@@ -3987,7 +4005,7 @@ impl<'a> Executor<'a> {
         })
         .to_string()
         .into_bytes();
-        self.run(&tc.kubectl_apply(&["-"]).stdin(doc))?;
+        self.run_for_status(tc.kubectl_apply(&["-"]).stdin(doc))?;
         Ok(())
     }
 
@@ -4182,7 +4200,7 @@ impl<'a> Executor<'a> {
             .display()
             .to_string();
         let update = || -> Result<String> {
-            self.run(&tc.kubectl_apply(&[&file]))?;
+            self.run_for_status(tc.kubectl_apply(&[&file]))?;
             Ok(format!("namespace {ns} (created by Bastion) updated"))
         };
         match self.live_owner(tc, "namespace", ns)? {
@@ -6330,7 +6348,7 @@ impl<'a> Executor<'a> {
             self.check_release_owner(tc, lay, &nexus_rel.name)?;
             self.k8s_renew_lease(tc)?;
             let force_conflicts = self.helm_release_server_side(tc, &nexus_rel.name)?;
-            self.run(&tc.helm_upgrade_reuse_values_with_sets(
+            self.run_for_status(tc.helm_upgrade_reuse_values_with_sets(
                 nexus_rel,
                 &[format!("secretKeySecret={pinned}")],
                 force_conflicts,
@@ -6810,7 +6828,7 @@ impl<'a> Executor<'a> {
         &self,
         tc: &TargetCtx,
         ns: &str,
-        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+        shared_run: &crate::state::RunJournal,
     ) -> Result<()> {
         let desired_eso_ref = nexus_eso_ref(self.ctx.eff);
         let mut bound = self.nexus_key_marker_fingerprint(tc, ns)?.is_some();
@@ -7010,22 +7028,19 @@ impl<'a> Executor<'a> {
                 ));
             }
             if pre_helm_unusable_eso_key {
-                // Journal the authorized remap to the scheduler's shared RunRecord under its
-                // mutex BEFORE removing the stale invalid Secret so neither a parallel target's
+                // Journal the authorized remap to the scheduler's shared RunRecord BEFORE removing the stale invalid Secret so neither a parallel target's
                 // step save nor a crash before `k8s_manifests` can lose the authorization, and
                 // abort before deleting the Secret if the journal write fails.
-                {
-                    let mut run_rec = shared_run.lock().unwrap_or_else(|e| e.into_inner());
-                    run_rec
-                        .remapped_nexus_eso_targets
+                let authorized = shared_run.update(|run| {
+                    run.remapped_nexus_eso_targets
                         .insert(tc.target.name.clone());
-                    run_rec.save(self.ctx.state)?;
-                }
+                });
+                shared_run.commit(authorized)?;
                 self.remapped_nexus_eso
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(tc.target.name.clone());
-                self.run(&tc.kubectl(&[
+                self.run_for_status(tc.kubectl(&[
                     "delete",
                     "secret",
                     "ferrum-nexus-credentials",
@@ -7049,7 +7064,7 @@ impl<'a> Executor<'a> {
             // Safely roll back the staged Bastion-owned Secret from the aborted migration so ESO
             // can materialize an ESO-owned Secret whose fingerprint `verify_eso_synced_nexus_key`
             // still verifies before `helm upgrade ferrum-nexus`.
-            self.run(&tc.kubectl(&[
+            self.run_for_status(tc.kubectl(&[
                 "delete",
                 "secret",
                 "ferrum-nexus-credentials",
@@ -7391,7 +7406,14 @@ impl<'a> Executor<'a> {
                 "value": kept.join(","),
             }));
             let patch = Value::Array(ops).to_string();
-            self.run(&tc.kubectl(&["patch", "secret", s.name, "--type=json", "-p", &patch]))?;
+            self.run_for_status(tc.kubectl(&[
+                "patch",
+                "secret",
+                s.name,
+                "--type=json",
+                "-p",
+                &patch,
+            ]))?;
             (self.log)(&format!(
                 "removed keys no longer used from Secret {}/{}: {}",
                 l.namespace,
@@ -7472,7 +7494,7 @@ impl<'a> Executor<'a> {
         let (kind, name, display) = what;
         let ours = |m: Vec<u8>| -> Result<bool> {
             if update {
-                self.run(&tc.kubectl_apply(&["-"]).stdin(m))?;
+                self.run_for_status(tc.kubectl_apply(&["-"]).stdin(m))?;
             }
             Ok(update)
         };
@@ -7761,7 +7783,7 @@ impl<'a> Executor<'a> {
     pub fn k8s_secrets(
         &self,
         tc: &TargetCtx,
-        shared_run: &std::sync::Mutex<crate::state::RunRecord>,
+        shared_run: &crate::state::RunJournal,
     ) -> Result<String> {
         let lay = self.layout(tc)?;
         let ns = lay.namespace.as_str();
@@ -8221,44 +8243,77 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// The live workloads of every release of the target, by release: one read for all of them,
+    /// made on first use. Empty when there is nothing to share (a single release) or the read
+    /// failed; each release then does its own, which also gives it its own error.
+    fn shared_workloads<'l>(
+        &self,
+        tc: &TargetCtx,
+        live: &'l mut LiveWorkloads,
+    ) -> &'l BTreeMap<String, Vec<Value>> {
+        live.0.get_or_insert_with(|| {
+            let mut by_release: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let names: BTreeSet<&str> = tc
+                .layout
+                .iter()
+                .flat_map(|l| l.releases.iter().map(|r| r.name.as_str()))
+                .collect();
+            if names.len() < 2 {
+                return by_release;
+            }
+            let names: Vec<&str> = names.into_iter().collect();
+            let selector = format!("{INSTANCE_LABEL} in ({})", names.join(","));
+            let Ok(items) = self
+                .run(&live_workloads_cmd(tc, &selector))
+                .and_then(|out| parse_live_workloads(&out.stdout))
+            else {
+                return by_release;
+            };
+            by_release.extend(names.iter().map(|n| (n.to_string(), Vec::new())));
+            for i in items {
+                let release = i
+                    .pointer("/metadata/labels")
+                    .and_then(|l| l.get(INSTANCE_LABEL))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(r) = release {
+                    by_release.entry(r).or_default().push(i);
+                }
+            }
+            by_release
+        })
+    }
+
     /// Drift of a release's workloads (read-only): the Deployments and StatefulSets of
     /// `helm get manifest` (what was rendered for the release) against the live ones selected
     /// with `app.kubernetes.io/instance=<release>`: missing workloads, `spec.replicas` and
-    /// container images. Items: (resource, status, detail).
+    /// container images. Items: (resource, status, detail). `live` holds what earlier releases
+    /// of the same target read.
     pub fn workload_drift(
         &self,
         tc: &TargetCtx,
         release: &str,
+        live: &mut LiveWorkloads,
     ) -> Result<Vec<(String, &'static str, String)>> {
         let manifest = self.run_read(&tc.helm(&["get", "manifest", release]))?;
         let rendered = rendered_workloads(&manifest.stdout)?;
-        let selector = format!("app.kubernetes.io/instance={release}");
-        let live = self.run_read(&tc.kubectl(&[
-            "get",
-            "deployments,statefulsets",
-            "-l",
-            &selector,
-            "-o",
-            "json",
-        ]))?;
-        let live: Value = serde_json::from_str(live.stdout.trim()).map_err(|e| {
-            BastionError::failure(
-                "BST-6013",
-                format!("kubectl get deployments,statefulsets printed no JSON list: {e}"),
-            )
-        })?;
-        let items = live
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        // The target's shared read answers for the release only when it holds every rendered
+        // workload: a missing one, like a shared read that failed, is judged by the release's own.
+        let shared = self.shared_workloads(tc, live).get(release);
+        let items = match shared {
+            Some(items) if rendered.iter().all(|w| find_workload(items, w).is_some()) => {
+                items.clone()
+            }
+            _ => {
+                let selector = format!("{INSTANCE_LABEL}={release}");
+                let out = self.run_read(&live_workloads_cmd(tc, &selector))?;
+                parse_live_workloads(&out.stdout)?
+            }
+        };
         let mut out = Vec::new();
         for w in rendered {
             let resource = format!("{} {}", w.kind.to_ascii_lowercase(), w.name);
-            let Some(l) = items.iter().find(|i| {
-                i.get("kind").and_then(Value::as_str) == Some(w.kind.as_str())
-                    && i.pointer("/metadata/name").and_then(Value::as_str) == Some(w.name.as_str())
-            }) else {
+            let Some(l) = find_workload(&items, &w) else {
                 out.push((
                     resource,
                     "drifted",
@@ -8387,7 +8442,7 @@ impl<'a> Executor<'a> {
         };
         match kind {
             StepKind::InfraInit => {
-                self.run(&tc.tofu(&["init", "-input=false"]).ok_or_else(none)?)?;
+                self.run_for_status(tc.tofu(&["init", "-input=false"]).ok_or_else(none)?)?;
                 Ok("initialized".into())
             }
             StepKind::InfraPlan => {
@@ -8424,7 +8479,7 @@ impl<'a> Executor<'a> {
                             &render::infra::target_label(&tc.target.name),
                         )
                     })
-                    .and_then(|()| self.run(&apply));
+                    .and_then(|()| self.run_for_status(apply));
                 // Applied, refused or failed, the saved plan is spent (OpenTofu refuses a stale
                 // plan) and can hold sensitive values: remove it.
                 let _ = std::fs::remove_file(wd.join(&plan_file));
@@ -9000,6 +9055,45 @@ pub struct Workload {
     pub name: String,
     pub replicas: Option<i64>,
     pub containers: Vec<(String, String)>,
+}
+
+/// The live workloads of one target, read once for all of its releases (see
+/// [`Executor::workload_drift`]). Start each target with a new one.
+#[derive(Debug, Default)]
+pub struct LiveWorkloads(Option<BTreeMap<String, Vec<Value>>>);
+
+/// The label Helm charts name their release with.
+const INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
+
+fn live_workloads_cmd(tc: &TargetCtx, selector: &str) -> CommandSpec {
+    tc.kubectl(&[
+        "get",
+        "deployments,statefulsets",
+        "-l",
+        selector,
+        "-o",
+        "json",
+    ])
+}
+
+fn parse_live_workloads(stdout: &str) -> Result<Vec<Value>> {
+    let mut live: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        BastionError::failure(
+            "BST-6013",
+            format!("kubectl get deployments,statefulsets printed no JSON list: {e}"),
+        )
+    })?;
+    Ok(match live.get_mut("items").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    })
+}
+
+fn find_workload<'v>(items: &'v [Value], w: &Workload) -> Option<&'v Value> {
+    items.iter().find(|i| {
+        i.get("kind").and_then(Value::as_str) == Some(w.kind.as_str())
+            && i.pointer("/metadata/name").and_then(Value::as_str) == Some(w.name.as_str())
+    })
 }
 
 fn workload_of(v: &Value) -> Workload {
@@ -9834,6 +9928,59 @@ mod tests {
         assert!(!t.contains("key-material"), "{t}");
         assert!(!t.contains("END PRIVATE KEY"), "{t}");
         assert!(t.starts_with("error: bad input"), "{t}");
+    }
+
+    /// A failure of a diagnostics-only command: the lines shown are those of the whole output,
+    /// a secret cut by the limit never shows its remainder, and a cut in sight is marked.
+    #[cfg(unix)]
+    #[test]
+    fn truncated_failure_output_is_marked_and_redacted() {
+        use crate::runner::{DIAGNOSTIC_TAIL, SystemRunner};
+        let redactor = Redactor::new();
+        let secret = "split-secret-0123456789abcdefghijklmnop"; // gitleaks:allow (test stand-in, not a key)
+        redactor.add(secret);
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let fail_with = |text: &str| {
+            let p = dir.path().join("out");
+            std::fs::write(&p, text).unwrap_or_else(|e| panic!("{e}"));
+            let spec = CommandSpec::new("sh", ["-c", "cat \"$0\" >&2; exit 3"])
+                .timeout(Duration::from_secs(30));
+            let args = [spec.args.clone(), vec![p.display().to_string()]].concat();
+            let spec = CommandSpec { args, ..spec };
+            [spec.clone(), spec.diagnostics_only()].map(|s| {
+                let out = SystemRunner.run(&s).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(out.status, Some(3));
+                failure_detail(&redactor, &s, &out)
+            })
+        };
+        // The cut is out of sight: the same text as with complete output.
+        let lines = format!("noise {secret}\n").repeat(40_000);
+        let [whole, bounded] = fail_with(&format!("{lines}the error\n"));
+        assert_eq!(whole, bounded);
+        assert!(whole.ends_with("the error"));
+        // One long line, cut in the middle of the secret, at every kind of offset.
+        for keep in [1, 7, secret.len() - 1] {
+            let rest = "x".repeat(DIAGNOSTIC_TAIL - keep);
+            let [_, bounded] = fail_with(&format!("{secret}{rest}"));
+            assert!(bounded.starts_with(TRUNCATED), "{}", &bounded[..80]);
+            assert!(
+                bounded[TRUNCATED.len()..]
+                    .trim_start()
+                    .chars()
+                    .all(|c| c == 'x'),
+                "part of the secret is shown"
+            );
+        }
+        // A sensitive stdout is never shown, cut or not.
+        let out = CommandOutput {
+            status: Some(1),
+            stdout: "state".into(),
+            stdout_truncated: true,
+            stderr: "why".into(),
+            ..Default::default()
+        };
+        let spec = CommandSpec::new("x", ["y"]).sensitive();
+        assert_eq!(failure_detail(&redactor, &spec, &out), "why");
     }
 
     #[test]

@@ -138,7 +138,8 @@ impl Session<'_> {
         let (loaded, catalog) = self.load()?;
         let env = self.env_name()?;
         loaded.environment(&env)?;
-        let diags = validate::validate_stack(&loaded, &catalog, Some(&env));
+        let mut effectives = load::Effectives::new(&loaded, &catalog);
+        let diags = validate::validate_stack_with(&loaded, &catalog, Some(&env), &mut effectives);
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076), Foundry/Nexus
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
@@ -170,7 +171,7 @@ impl Session<'_> {
                 diags,
             ));
         }
-        let eff = load::effective(&loaded, &catalog, &env)?;
+        let eff = effectives.take(&env)?;
         for t in &self.g().targets {
             if eff.env.target(t).is_none() {
                 return Err(BastionError::usage(
@@ -3393,8 +3394,7 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
         &p.state.secrets_dir(&stack, &env),
     );
     let ex = executor(s, &ctx, &resolver, false);
-    let history = state::read_history(&p.state, &stack, &env)?;
-    let last = history.last().cloned();
+    let last = state::last_history_entry(&p.state, &stack, &env)?;
     let mut targets = Vec::new();
     for tc in &tcs {
         let t = &tc.target;
@@ -3788,6 +3788,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {
+                    let mut live_workloads = exec::LiveWorkloads::default();
                     for r in &l.releases {
                         let o = ex
                             .probe_pub(&tc.helm(&["get", "values", &r.name, "--output", "json"]))?;
@@ -3868,7 +3869,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         }
                         // Hand edits bypass Helm (`kubectl scale`, `kubectl set image`): compare
                         // the live workloads with the release's rendered manifest too.
-                        match ex.workload_drift(tc, &r.name) {
+                        match ex.workload_drift(tc, &r.name, &mut live_workloads) {
                             Ok(found) => {
                                 for (resource, status, detail) in found {
                                     item(&t.name, &resource, status, detail);
@@ -4897,7 +4898,7 @@ impl Actions<'_> {
 
     /// Run `spec` as an action; whether it succeeded.
     fn run(&mut self, target: &str, spec: &CommandSpec) -> bool {
-        let r = self.ex.run(spec).map(|_| ());
+        let r = self.ex.run_for_status(spec.clone());
         let ok = r.is_ok();
         self.act(target, spec.display(), r);
         ok
@@ -6051,7 +6052,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
     let init = tc.tofu(&["init", "-input=false"]);
     let mut apply_succeeded = false;
     let r = init
-        .map(|i| ex.run(&i).map(|_| ()))
+        .map(|i| ex.run_for_status(i))
         .unwrap_or(Ok(()))
         .and_then(|_| {
             // If `backend "local"` used an HCL interpolation (`${...}`), OpenTofu resolved the
@@ -6064,7 +6065,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             }
             Ok(())
         })
-        .and_then(|_| ex.run(&pl).map(|_| ()))
+        .and_then(|_| ex.run_for_status(pl))
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
         .and_then(|out| {
@@ -6098,7 +6099,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             if deleted == 0 && destroy_applied {
                 Ok(())
             } else {
-                ex.run(&ap).and_then(|_| {
+                ex.run_for_status(ap).and_then(|_| {
                     apply_succeeded = true;
                     // Immediately persist `<target>/infra-destroy-apply` (bound to this target's
                     // infrastructure identity) before `tofu state list` or any later target runs,
@@ -8510,25 +8511,15 @@ fn cmd_catalog(section: CatalogSection) -> Result<Report> {
 fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
     let (loaded, _) = s.load()?;
     let st = s.state_for(&loaded);
-    let mut entries = Vec::new();
+    let mut recent = state::RecentRuns::new(limit);
     for e in &loaded.stack.spec.environments {
         if s.g().env.as_deref().is_some_and(|x| x != e.name) {
             continue;
         }
         // One entry per run: its final entry, or the start entry of a run cut off before it.
-        entries.extend(state::without_finished_starts(state::read_history(
-            &st,
-            loaded.name(),
-            &e.name,
-        )?));
+        recent.add_environment(&st, loaded.name(), &e.name)?;
     }
-    entries.sort_by(|a, b| {
-        a.get("startedAt")
-            .and_then(Value::as_str)
-            .cmp(&b.get("startedAt").and_then(Value::as_str))
-    });
-    let skip = entries.len().saturating_sub(limit);
-    let entries: Vec<Value> = entries.into_iter().skip(skip).collect();
+    let entries = recent.into_entries();
     let mut human = String::new();
     for e in &entries {
         human.push_str(&format!(

@@ -5,9 +5,10 @@ use crate::error::{BastionError, Exit, Result};
 use crate::exec::{Executor, StepOutcome};
 use crate::model::{MaintenanceWindow, TargetType};
 use crate::plan::{Step, StepKind, TargetCtx};
-use crate::state::{RunRecord, StateDir, StepRecord, StepStatus};
+use crate::state::{RunJournal, RunRecord, StateDir, StepRecord, StepStatus};
 use crate::util::Utc;
-use std::sync::Mutex;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How to ask the operator (returns `None` when not interactive).
@@ -122,8 +123,8 @@ pub fn execute(
             }),
         }
     }
-    let _ = run.save(state);
-    let shared = Mutex::new(run);
+    let journal = RunJournal::new(state, run);
+    let _ = journal.commit(1);
     let max_wave = steps.iter().map(|s| s.wave).max().unwrap_or(0);
     let mut halted = false;
     for wave in 0..=max_wave {
@@ -152,30 +153,14 @@ pub fn execute(
                 break;
             }
         }
-        let mut wave_failed = false;
-        for chunk in targets.chunks(opts.max_parallel.max(1)) {
-            let results: Vec<bool> = std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|name| {
-                        let shared = &shared;
-                        scope.spawn(move || run_target(exec, state, tcs, steps, name, shared))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or(false))
-                    .collect()
-            });
-            if results.iter().any(|ok| !ok) {
-                wave_failed = true;
-            }
-        }
+        let wave_failed = !run_all(&targets, opts.max_parallel, |name| {
+            run_target(exec, tcs, steps, name, &journal)
+        });
         if wave_failed && opts.halt_on_failure {
             halted = true;
         }
     }
-    let mut run = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut run = journal.into_record();
     let phase_ok = steps.iter().all(|st| {
         run.steps
             .iter()
@@ -223,10 +208,36 @@ pub fn execute(
     (run, exit)
 }
 
+/// Run `job` for every target of a wave, in order, at most `max_parallel` at a time: the next
+/// target starts as soon as one ends. Returns once all of them ended, true when every one
+/// succeeded; a job that panics counts as failed and does not keep the others from running.
+fn run_all(targets: &[&str], max_parallel: usize, job: impl Fn(&str) -> bool + Sync) -> bool {
+    let next = AtomicUsize::new(0);
+    let all_ok = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        for _ in 0..max_parallel.clamp(1, targets.len().max(1)) {
+            scope.spawn(|| {
+                while let Some(name) = targets.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    let ok = catch_unwind(AssertUnwindSafe(|| job(name))).unwrap_or(false);
+                    if !ok {
+                        all_ok.store(false, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+    all_ok.load(Ordering::SeqCst)
+}
+
+fn step_succeeded(run: &RunRecord, id: &str) -> bool {
+    run.steps
+        .iter()
+        .any(|r| r.id == id && r.status == StepStatus::Succeeded)
+}
+
 /// Whether `target`'s infrastructure apply step succeeded in `run`.
-fn infra_apply_succeeded(run: &mut RunRecord, target: &str) -> bool {
-    run.step_mut(&format!("{target}/infra-apply"))
-        .is_some_and(|r| r.status == StepStatus::Succeeded)
+fn infra_apply_succeeded(run: &RunRecord, target: &str) -> bool {
+    step_succeeded(run, &format!("{target}/infra-apply"))
 }
 
 fn targets_succeeded(run: &RunRecord) -> usize {
@@ -244,13 +255,17 @@ fn targets_succeeded(run: &RunRecord) -> usize {
         .count()
 }
 
+/// Execute the steps of one target. On disk (`journal`), a step is `running` before anything of it
+/// is done, and its outcome is there before the next step does anything: the end of a step is
+/// written together with the start of the next one, or alone when none follows. A run killed in
+/// between finds the finished step still `running`, as one killed while it ran, and `--resume`
+/// executes it again.
 fn run_target(
     exec: &Executor,
-    state: &StateDir,
     tcs: &[TargetCtx],
     steps: &[Step],
     name: &str,
-    shared: &Mutex<RunRecord>,
+    journal: &RunJournal,
 ) -> bool {
     let Some(tc) = tcs.iter().find(|t| t.target.name == name) else {
         return false;
@@ -261,33 +276,31 @@ fn run_target(
     let mut lease_attempted = false;
     let mut lease_held = false;
     let mut ok = true;
+    // The end of the previous step (version, progress line), reported once it is durable.
+    let mut ended: Option<(u64, String)> = None;
     for s in steps.iter().filter(|s| s.target == name) {
-        {
-            let mut run = shared.lock().unwrap_or_else(|e| e.into_inner());
-            if run
-                .step_mut(&s.id)
-                .is_some_and(|r| r.status == StepStatus::Succeeded)
-            {
-                if matches!(s.kind, StepKind::K8sLease | StepKind::K8sPreflight)
-                    || (matches!(s.kind, StepKind::InfraInit | StepKind::InfraPlan)
-                        && !infra_apply_succeeded(&mut run, name))
-                {
-                    drop(run);
-                    // A resumed run re-checks ownership and re-acquires the cluster lock, and
-                    // plans its infrastructure again so the caller gates the plan it applies.
-                } else {
-                    continue;
-                }
-            }
+        // A resumed run re-checks ownership and re-acquires the cluster lock, and plans its
+        // infrastructure again so the caller gates the plan it applies.
+        let done = journal.read(|run| {
+            step_succeeded(run, &s.id)
+                && !matches!(s.kind, StepKind::K8sLease | StepKind::K8sPreflight)
+                && !(matches!(s.kind, StepKind::InfraInit | StepKind::InfraPlan)
+                    && !infra_apply_succeeded(run, name))
+        });
+        if done {
+            continue;
         }
-        {
-            let mut run = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let started = journal.update(|run| {
             if let Some(r) = run.step_mut(&s.id) {
                 r.status = StepStatus::Running;
                 r.attempts += 1;
                 r.started_at = Some(Utc::now().rfc3339());
             }
-            let _ = run.save(state);
+        });
+        // Includes the end of the previous step, an earlier version.
+        let _ = journal.commit(started);
+        if let Some((_, line)) = ended.take() {
+            (exec.log)(&line);
         }
         (exec.log)(&format!("[{}] {} ...", s.id, s.action));
         if s.kind == StepKind::K8sLease {
@@ -297,67 +310,59 @@ fn run_target(
         // it before every later step, and stop (BST-5002) once it is lost.
         let res = if lease_held && k8s {
             exec.k8s_renew_lease(tc)
-                .and_then(|()| exec.run_step(tc, s, shared))
+                .and_then(|()| exec.run_step(tc, s, journal))
         } else {
-            exec.run_step(tc, s, shared)
+            exec.run_step(tc, s, journal)
         };
         if s.kind == StepKind::K8sLease && res.is_ok() {
             lease_held = true;
         }
-        let mut run = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if exec
+        let remapped = exec
             .remapped_nexus_eso
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(name)
-        {
-            run.remapped_nexus_eso_targets.insert(name.to_string());
-        }
-        if let Some(r) = run.step_mut(&s.id) {
-            r.finished_at = Some(Utc::now().rfc3339());
-            match &res {
-                Ok(StepOutcome::Done(m)) => {
-                    r.status = StepStatus::Succeeded;
-                    r.message = Some(exec.redactor.redact(m));
-                    r.code = None;
-                    r.exit = None;
-                }
-                Ok(StepOutcome::Skipped(m)) => {
-                    r.status = StepStatus::Skipped;
-                    r.message = Some(exec.redactor.redact(m));
-                    r.code = None;
-                    r.exit = None;
-                }
-                Err(e) => {
-                    r.status = StepStatus::Failed;
-                    r.message = Some(exec.redactor.redact(&step_error(e)));
-                    r.code = Some(e.code.clone());
-                    r.exit = Some(e.exit);
-                }
+            .contains(name);
+        let (status, message, error) = match &res {
+            Ok(StepOutcome::Done(m)) => (StepStatus::Succeeded, exec.redactor.redact(m), None),
+            Ok(StepOutcome::Skipped(m)) => (StepStatus::Skipped, exec.redactor.redact(m), None),
+            Err(e) => (
+                StepStatus::Failed,
+                exec.redactor.redact(&step_error(e)),
+                Some(e),
+            ),
+        };
+        let line = match status {
+            StepStatus::Succeeded => format!("[{}] ok: {message}", s.id),
+            StepStatus::Skipped => format!("[{}] SKIPPED: {message}", s.id),
+            _ => format!("[{}] FAILED: {message}", s.id),
+        };
+        let version = journal.update(|run| {
+            if remapped {
+                run.remapped_nexus_eso_targets.insert(name.to_string());
             }
-        }
-        let _ = run.save(state);
-        drop(run);
-        match res {
-            Ok(StepOutcome::Done(m)) => {
-                (exec.log)(&format!("[{}] ok: {}", s.id, exec.redactor.redact(&m)))
+            if let Some(r) = run.step_mut(&s.id) {
+                r.finished_at = Some(Utc::now().rfc3339());
+                r.status = status;
+                r.message = Some(message);
+                r.code = error.map(|e| e.code.clone());
+                r.exit = error.map(|e| e.exit);
             }
+        });
+        ended = Some((version, line));
+        match status {
+            StepStatus::Succeeded => {}
             // Not verified: reported, and the target does not count as succeeded (with
             // `rollout.haltOnFailure`, later waves do not start).
-            Ok(StepOutcome::Skipped(m)) => {
-                (exec.log)(&format!("[{}] SKIPPED: {}", s.id, exec.redactor.redact(&m)));
-                ok = false;
-            }
-            Err(e) => {
-                (exec.log)(&format!(
-                    "[{}] FAILED: {}",
-                    s.id,
-                    exec.redactor.redact(&step_error(&e))
-                ));
+            StepStatus::Skipped => ok = false,
+            _ => {
                 ok = false;
                 break;
             }
         }
+    }
+    if let Some((version, line)) = ended {
+        let _ = journal.commit(version);
+        (exec.log)(&line);
     }
     // Holder-checked: a Lease this run never got, or lost, is left in place.
     if lease_attempted && k8s {
@@ -378,6 +383,7 @@ fn step_error(e: &crate::error::BastionError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn mw(days: &[&str], start: &str, dur: u32) -> MaintenanceWindow {
         MaintenanceWindow {
@@ -399,6 +405,53 @@ mod tests {
         // window opened Saturday 22:00 for 24h: still open Sunday 18:30
         assert!(within_window(&mw(&["sat"], "22:00", 1440), now));
         assert!(!within_window(&mw(&["sat"], "22:00", 60), now));
+    }
+
+    #[test]
+    fn a_free_slot_takes_the_next_target_at_once() {
+        use std::sync::mpsc;
+        // Two slots: `a` ends only once `c` has started, which needs the slot `b` leaves.
+        let (c_started, wait_for_c) = mpsc::channel();
+        let wait_for_c = Mutex::new(wait_for_c);
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let order = Mutex::new(Vec::new());
+        let ok = run_all(&["a", "b", "c", "d"], 2, |name| {
+            peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            order.lock().unwrap().push(name.to_string());
+            let ok = match name {
+                "a" => wait_for_c
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .is_ok(),
+                "c" => c_started.send(()).is_ok(),
+                _ => true,
+            };
+            running.fetch_sub(1, Ordering::SeqCst);
+            ok
+        });
+        assert!(ok, "c did not start while a was running");
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        let mut order = order.into_inner().unwrap();
+        assert_eq!(order[2..], ["c", "d"]);
+        order.sort();
+        assert_eq!(order, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_failed_or_panicking_target_leaves_the_others_running() {
+        for slots in [0, 1, 3, 64] {
+            let ran = AtomicUsize::new(0);
+            let ok = run_all(&["a", "b", "c", "d"], slots, |name| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(name, "b", "b panics");
+                name != "c"
+            });
+            assert!(!ok);
+            assert_eq!(ran.load(Ordering::SeqCst), 4, "{slots} slots");
+        }
+        assert!(run_all(&[], 4, |_| false));
     }
 
     #[test]
