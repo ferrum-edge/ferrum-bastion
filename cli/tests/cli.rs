@@ -125,7 +125,16 @@ fn every_example_validates() {
 
 #[test]
 fn fixtures_match_examples() {
-    // The polished examples and the test fixtures are the same stacks.
+    // The polished examples and the test fixtures are the same stacks. Only the suite may differ:
+    // `suite-release.py promote` moves the examples to the new one, the fixtures stay on theirs.
+    let without_suite = |text: String| {
+        let (suite, rest): (Vec<_>, Vec<_>) = text
+            .lines()
+            .map(str::to_string)
+            .partition(|l| l.starts_with("  suite: "));
+        assert_eq!(suite.len(), 1, "{suite:?}");
+        rest
+    };
     for name in [
         "local-compose",
         "kubernetes-api-management",
@@ -138,7 +147,11 @@ fn fixtures_match_examples() {
         let b =
             std::fs::read_to_string(common::fixtures_dir().join(name).join("ferrum-stack.yaml"))
                 .unwrap();
-        assert_eq!(a, b, "{name}: examples/ and tests/fixtures/ diverged");
+        assert_eq!(
+            without_suite(a),
+            without_suite(b),
+            "{name}: examples/ and tests/fixtures/ diverged"
+        );
     }
 }
 
