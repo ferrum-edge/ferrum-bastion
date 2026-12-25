@@ -5844,6 +5844,31 @@ fn doctor_fails_a_required_tool_whose_version_is_not_established() {
             "printed no version",
         ),
         (
+            "only the Python version",
+            FakeResponse::Output(CommandOutput::ok(
+                "ansible-playbook [core unknown]\n  config file = /etc/ansible.d/2.99/ansible.cfg\n  python version = 3.12.3 (main, Feb  4 2025) [GCC 13.3.0]\n  jinja version = 3.1.2\n",
+            )),
+            true,
+            Value::Null,
+            "printed no version",
+        ),
+        (
+            "no line of its own",
+            FakeResponse::Output(CommandOutput::ok("Python 3.12.3\n")),
+            true,
+            Value::Null,
+            "printed no version",
+        ),
+        (
+            "ansible 2.9",
+            FakeResponse::Output(CommandOutput::ok(
+                "ansible-playbook 2.9.27\n  python version = 3.12.3\n",
+            )),
+            true,
+            json!("2.9.27"),
+            "older than the minimum 2.17",
+        ),
+        (
             "too old",
             FakeResponse::Output(CommandOutput::ok("ansible-playbook [core 2.16.4]\n")),
             true,
@@ -5886,6 +5911,134 @@ fn doctor_fails_a_required_tool_whose_version_is_not_established() {
     let (code, doc) = f.json(&fake, &args);
     assert_eq!(code, 1, "{doc:#}");
     assert_eq!(doc["code"], "BST-6005", "{doc:#}");
+}
+
+/// `provision` without managed infrastructure reports the same fields as a run.
+#[test]
+fn provision_with_nothing_to_do_reports_empty_lists() {
+    let f = Fixture::new("vm-gateway");
+    f.lock();
+    let (code, doc) = f.json(&FakeRunner::new(), &["provision", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "DeploymentRun", "{doc:#}");
+    assert_eq!(doc["status"], "nothing-to-do", "{doc:#}");
+    assert_eq!(doc["runId"], Value::Null, "{doc:#}");
+    assert_eq!(doc["targets"], json!([]), "{doc:#}");
+    assert_eq!(doc["steps"], json!([]), "{doc:#}");
+}
+
+/// Issue #104: only what the selected targets run is required.
+#[test]
+fn doctor_requires_only_the_tools_the_selected_targets_run() {
+    let required = |f: &Fixture, args: &[&str]| -> (u8, Vec<String>) {
+        // Every tool is missing: the exit is 6 exactly when one is required.
+        let fake = FakeRunner::new();
+        for tool in [
+            "docker",
+            "docker-compose",
+            "helm",
+            "kubectl",
+            "ansible-playbook",
+            "tofu",
+            "terraform",
+            "aws",
+            "az",
+            "gcloud",
+            "vault",
+            "sops",
+            "anvil",
+        ] {
+            fake.missing(tool);
+        }
+        let (code, doc) = f.json(&fake, args);
+        assert_eq!(doc["kind"], "DoctorReport", "{doc:#}");
+        let tools = doc["tools"].as_array().unwrap();
+        let required = tools
+            .iter()
+            .filter(|t| t["required"] == true)
+            .map(|t| t["tool"].as_str().unwrap().to_string())
+            .collect();
+        (code, required)
+    };
+    let edit = |f: &Fixture, from: &str, to: &str| {
+        let text = std::fs::read_to_string(f.stack()).unwrap();
+        assert!(text.contains(from), "{from}");
+        std::fs::write(f.stack(), text.replace(from, to)).unwrap();
+    };
+    // cloud-init installs Edge on the fleet: no Ansible.
+    let f = Fixture::new("aws-vm-fleet");
+    assert_eq!(required(&f, &["doctor"]), (6, vec!["tofu".into()]));
+    // The profile enables the acceptance suite, which verification skips on Kubernetes.
+    let f = Fixture::new("kubernetes-api-management");
+    assert_eq!(
+        required(&f, &["doctor"]),
+        (6, vec!["helm".into(), "kubectl".into()])
+    );
+    // The hosts of a vm target without a blueprint need Ansible, and there the suite runs.
+    let f = Fixture::new("vm-gateway");
+    let staging = ["doctor", "--env", "staging"];
+    assert_eq!(required(&f, &staging), (6, vec!["ansible-core".into()]));
+    edit(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    assert_eq!(
+        required(&f, &staging),
+        (6, vec!["ansible-core".into(), "anvil".into()])
+    );
+    // Edge on a VM reads a cloud reference itself; Compose needs the value here.
+    let vm = Fixture::new("vm-gateway");
+    let compose = Fixture::new("local-compose");
+    for f in [&vm, &compose] {
+        edit(
+            f,
+            "  environments:\n",
+            "  secrets:\n    edgeAdminJwt: {vault: {path: secret/edge, field: jwt}}\n    edgeMetricsBearer: {sops: {file: s.yaml, key: bearer}}\n  environments:\n",
+        );
+    }
+    assert_eq!(
+        required(&vm, &staging),
+        (6, vec!["ansible-core".into(), "sops".into()])
+    );
+    assert_eq!(
+        required(&compose, &["doctor"]),
+        (
+            6,
+            vec![
+                "docker".into(),
+                "vault".into(),
+                "sops".into(),
+                "compose".into()
+            ]
+        )
+    );
+}
+
+/// The URL of a referenced database is a secret like any other: `doctor` requires the CLI that
+/// reads it, for the targets that need it.
+#[test]
+fn doctor_requires_the_cli_of_a_database_url() {
+    let f = Fixture::new("kubernetes-api-management");
+    let text = std::fs::read_to_string(f.stack()).unwrap();
+    let from = "url: {externalSecret: {storeName: aws-secrets, storeKind: ClusterSecretStore, remoteKey: prod/ferrum/edge-db-url}}";
+    assert!(text.contains(from));
+    std::fs::write(
+        f.stack(),
+        text.replace(from, "url: {aws: {secretId: prod/ferrum/edge-db-url}}"),
+    )
+    .unwrap();
+    for (env, required) in [("staging", false), ("production", true)] {
+        let (_, doc) = f.json(&FakeRunner::new(), &["doctor", "--env", env]);
+        let aws = doc["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tool"] == "aws")
+            .cloned()
+            .unwrap();
+        assert_eq!(aws["required"], required, "{env}: {doc:#}");
+    }
 }
 
 /// Issue #105: requirements that cannot be read from the stack are an error, not "none".

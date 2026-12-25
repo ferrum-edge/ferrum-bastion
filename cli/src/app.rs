@@ -15,6 +15,7 @@ use crate::plan::{self, Step, StepKind, TargetCtx};
 use crate::redact::Redactor;
 use crate::render::{self, Context};
 use crate::runner::{CommandOutput, CommandSpec, RunError, Runner};
+use crate::secretplan;
 use crate::secrets::Resolver;
 use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
 use crate::util::{Utc, absolute, create_dir, create_dir_mode, pretty_json, write_atomic};
@@ -1166,7 +1167,7 @@ fn cmd_deploy(
     if mode == Mode::Provision && infra_prep.is_empty() {
         return Ok(report(
             "DeploymentRun",
-            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "steps": []}),
+            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "targets": [], "steps": []}),
             "no target of this environment has managed infrastructure\n".into(),
             Exit::Success,
         ));
@@ -8181,6 +8182,18 @@ fn version_of(text: &str) -> Option<String> {
         })
 }
 
+/// The ansible-core version in `ansible-playbook --version`: the first line is `ansible-playbook
+/// [core 2.17.1]` (`ansible-playbook 2.9.27` before ansible-core). The other lines name paths and
+/// the Python version, which say nothing about Ansible.
+fn ansible_version(text: &str) -> Option<String> {
+    let rest = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ansible-playbook "))?
+        .trim_start();
+    let rest = rest.strip_prefix("[core").unwrap_or(rest).trim_start();
+    version_of(rest.split([' ', ']']).next()?)
+}
+
 /// The client version in `kubectl version --client -o json`.
 fn kubectl_version(text: &str) -> Option<String> {
     let v: Value = serde_json::from_str(text).ok()?;
@@ -8304,8 +8317,18 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
         .collect();
     let secret_kinds: Vec<&str> = effs
         .iter()
-        .flat_map(|e| e.secrets.values().map(|r| r.kind()))
+        .flat_map(|e| s.selected(e).into_iter().map(move |t| (e, t)))
+        .flat_map(|(e, t)| secretplan::read_refs(e, t))
+        .map(|r| r.kind())
         .collect();
+    // Verification runs Anvil only where this machine can reach the proxy (`Exec::proxy_url`):
+    // never on Kubernetes.
+    let anvil = effs.iter().any(|e| {
+        e.products.anvil.acceptance.unwrap_or(false)
+            && s.selected(e)
+                .iter()
+                .any(|t| t.kind != TargetType::Kubernetes)
+    });
     let tools: Vec<(&str, &str, Vec<&str>, bool)> = vec![
         (
             "docker",
@@ -8330,7 +8353,10 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             "ansible-core",
             "ansible-playbook",
             vec!["--version"],
-            uses(TargetType::Vm),
+            // Not for the hosts a blueprint installs through cloud-init.
+            targets
+                .iter()
+                .any(|t| t.kind == TargetType::Vm && !render::vm::blueprint_installed(t)),
         ),
         (
             "tofu",
@@ -8369,13 +8395,7 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             vec!["--version"],
             secret_kinds.contains(&"sops"),
         ),
-        (
-            "anvil",
-            "anvil",
-            vec!["--version"],
-            effs.iter()
-                .any(|e| e.products.anvil.acceptance.unwrap_or(false)),
-        ),
+        ("anvil", "anvil", vec!["--version"], anvil),
     ];
     let mut rows = Vec::new();
     let mut human = String::new();
@@ -8407,10 +8427,10 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
         rows.push(json!({"tool": id, "program": program, "required": required, "found": p.found, "version": p.version, "minimum": minimum, "ok": ok, "problem": p.problem}));
     };
     for (id, prog, args, required) in tools {
-        let read = if id == "kubectl" {
-            kubectl_version
-        } else {
-            version_of
+        let read = match id {
+            "kubectl" => kubectl_version,
+            "ansible-core" => ansible_version,
+            _ => version_of,
         };
         let minimum = catalog.tool_minimum(id);
         let probe = probe_tool(s, prog, &args, minimum, read)?;

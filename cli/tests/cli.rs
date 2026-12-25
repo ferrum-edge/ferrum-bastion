@@ -686,6 +686,178 @@ fn json_output_of_nonzero_exits() {
     assert_eq!(doc["ok"], false, "{doc:#}");
 }
 
+/// A credential written where a reference belongs is reported by its path, never by its value.
+#[test]
+fn a_literal_secret_is_never_printed() {
+    let f = Fixture::new("local-compose");
+    let literal = "literal-credential-0123456789abcdef";
+    edit(
+        &f,
+        "  environments:\n",
+        &format!("  secrets:\n    edgeAdminJwt: {literal}\n  environments:\n"),
+    );
+    for args in [
+        &["validate"][..],
+        &["lock"][..],
+        &["plan", "--env", "dev"][..],
+        &["render", "--env", "dev"][..],
+        &["deploy", "--env", "dev"][..],
+        &["status", "--env", "dev"][..],
+        &["doctor"][..],
+        &["inventory"][..],
+    ] {
+        for format in ["human", "json"] {
+            let out = bin()
+                .arg("--stack")
+                .arg(f.stack())
+                .args(["--non-interactive", "-o", format])
+                .args(args)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.code(), Some(2), "{args:?} {format}: {text}");
+            assert!(!text.contains(literal), "{args:?} {format}: {text}");
+            assert!(
+                text.contains("/spec/secrets/edgeAdminJwt") && text.contains("is not of type"),
+                "{args:?} {format}: {text}"
+            );
+        }
+    }
+    // The same for a value that only the merge with an environment's overrides makes invalid.
+    let f = Fixture::new("local-compose");
+    edit(
+        &f,
+        "    - name: dev\n",
+        &format!(
+            "    - name: dev\n      overrides:\n        secrets:\n          edgeAdminJwt: {literal}\n"
+        ),
+    );
+    for args in [&["validate"][..], &["doctor"][..]] {
+        let (code, doc) = json(&f, args);
+        assert_eq!(code, 2, "{doc:#}");
+        assert!(!doc.to_string().contains(literal), "{doc:#}");
+    }
+}
+
+/// clap keeps only the later value of a global option given on both sides of the command: a
+/// selection split that way is refused, so none is lost.
+#[test]
+fn a_selection_split_around_the_command_is_refused() {
+    let f = Fixture::new("distributed-fleet");
+    let stack = f.stack().display().to_string();
+    let run = |args: &[&str]| {
+        let out = bin()
+            .current_dir(f.stack().parent().unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    for (args, option) in [
+        (
+            &["--target", "wrong", "inventory", "--target", "us-east"][..],
+            "--target",
+        ),
+        (
+            &["--target=us-east", "doctor", "--target=us-east"][..],
+            "--target",
+        ),
+        (
+            &["--env", "a", "deploy", "--confirm", "b", "-e", "b"][..],
+            "--env",
+        ),
+        (&["-ea", "-ojson", "inventory", "-eb"][..], "--env"),
+        (&["--stack", "a", "validate", "--stack", "b"][..], "--stack"),
+        (
+            &["--stack", "a", "build", "nexus", "--stack", "b"][..],
+            "--stack",
+        ),
+        (
+            &["build", "--target", "a", "nexus", "--target", "b"][..],
+            "--target",
+        ),
+    ] {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(
+            stderr.contains(&format!(
+                "{option} is given both before and after the command"
+            )),
+            "{args:?}: {stderr}"
+        );
+    }
+    // On one side, every target counts, and an unknown one is still an error.
+    let selected = |args: &[&str]| -> Vec<String> {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        let doc: Value = serde_json::from_str(&stdout).unwrap();
+        doc["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["targets"].as_array().unwrap())
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let all = selected(&["inventory", "-o", "json"]);
+    let (a, b) = (all[0].as_str(), all[1].as_str());
+    let two = selected(&["inventory", "-o", "json", "--target", a, "--target", b]);
+    assert!(two.contains(&a.to_string()) && two.contains(&b.to_string()));
+    assert_eq!(
+        selected(&[
+            "--target",
+            a,
+            "--target",
+            b,
+            "--stack",
+            &stack,
+            "inventory",
+            "-o",
+            "json"
+        ]),
+        two
+    );
+    let (code, _, stderr) = run(&["--target", "wrong", "--target", a, "inventory"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("BST-1021"), "{stderr}");
+}
+
+/// A string that YAML 1.1 reads as a time, with a tab in it, reaches the generated files as it is.
+#[test]
+fn a_timestamp_with_a_tab_is_rendered_unchanged() {
+    let f = Fixture::new("kubernetes-api-management");
+    edit(
+        &f,
+        "        tls: {mode: generated}",
+        "        jwtAudience: \"2026-12-25\\t10:00:00Z\"\n        tls: {mode: generated}",
+    );
+    json(&f, &["lock"]);
+    let out = f.root().join("out");
+    let (code, doc) = json(
+        &f,
+        &["render", "--env", "staging", "--out", out.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let mut seen = 0;
+    for rel in common::files_under(&out) {
+        let text = std::fs::read_to_string(out.join(&rel)).unwrap_or_default();
+        assert!(!text.contains(": quote "), "{rel}: {text}");
+        if rel.ends_with(".yaml") && text.contains(r#""2026-12-25\t10:00:00Z""#) {
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the audience is in no generated file");
+}
+
 /// `doctor` without any stack is a tool inventory; a stack that was asked for must exist.
 #[test]
 fn doctor_without_a_stack_requires_nothing() {

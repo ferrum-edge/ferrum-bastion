@@ -1,5 +1,6 @@
 //! Command-line interface definition (clap derive).
 
+use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::ffi::OsString;
@@ -99,19 +100,73 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Parse a command line, recording whether `--stack` was given.
+    /// Parse a command line, recording whether `--stack` was given. `--stack`, `--env` and
+    /// `--target` given both before and after the command are refused: clap would keep only the
+    /// later ones, and the command would act on another selection than the one asked for.
     pub fn try_from_args<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
+        let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
         let mut command = Cli::command();
-        let mut matches = command.try_get_matches_from_mut(args)?;
+        let mut matches = command.try_get_matches_from_mut(&args)?;
+        if let Some(option) = split_selection(&args)? {
+            return Err(command.error(
+                ErrorKind::ArgumentConflict,
+                format!(
+                    "{option} is given both before and after the command, where only the later one would count; give it in one place"
+                ),
+            ));
+        }
         let stack_given = matches.value_source("stack") == Some(ValueSource::CommandLine);
         let mut cli =
             Cli::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut command))?;
         cli.global.stack_given = stack_given;
         Ok(cli)
+    }
+}
+
+/// The first selection option that a valid command line gives at more than one level (before and
+/// after a command name). clap merges global options into one value per option and does not tell,
+/// so each level is parsed on its own here.
+fn split_selection(args: &[OsString]) -> Result<Option<&'static str>, clap::Error> {
+    let mut level = Cli::command();
+    let mut rest = args.to_vec();
+    let mut seen: Vec<&str> = Vec::new();
+    loop {
+        let leaf = !level.has_subcommands();
+        let parser = if leaf {
+            level.clone()
+        } else {
+            clap::Command::new("level").allow_external_subcommands(true)
+        };
+        let matches = Global::augment_args(parser)
+            .mut_args(|a| a.global(false))
+            .try_get_matches_from(&rest)?;
+        for (id, option) in [
+            ("stack", "--stack"),
+            ("env", "--env"),
+            ("targets", "--target"),
+        ] {
+            if matches.value_source(id) == Some(ValueSource::CommandLine) {
+                if seen.contains(&option) {
+                    return Ok(Some(option));
+                }
+                seen.push(option);
+            }
+        }
+        let next = matches.subcommand().filter(|_| !leaf);
+        let Some((name, sub)) = next else {
+            return Ok(None);
+        };
+        let Some(command) = level.find_subcommand(name).cloned() else {
+            return Ok(None);
+        };
+        level = command;
+        rest = std::iter::once(OsString::from(name))
+            .chain(sub.get_many::<OsString>("").into_iter().flatten().cloned())
+            .collect();
     }
 }
 
