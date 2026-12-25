@@ -9097,16 +9097,19 @@ fn live_workloads_cmd(tc: &TargetCtx, selector: &str) -> CommandSpec {
 }
 
 fn parse_live_workloads(stdout: &str) -> Result<Vec<Value>> {
-    let mut live: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+    let no_list = |why: &str| {
         BastionError::failure(
             "BST-6013",
-            format!("kubectl get deployments,statefulsets printed no JSON list: {e}"),
+            format!("kubectl get deployments,statefulsets printed no JSON list: {why}"),
         )
-    })?;
-    Ok(match live.get_mut("items").map(Value::take) {
-        Some(Value::Array(items)) => items,
-        _ => Vec::new(),
-    })
+    };
+    let mut live: Value =
+        serde_json::from_str(stdout.trim()).map_err(|e| no_list(&e.to_string()))?;
+    // Without `items` nothing is known: an empty list would report every workload as missing.
+    match live.get_mut("items").map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(no_list("it has no `items` array")),
+    }
 }
 
 fn find_workload<'v>(items: &'v [Value], w: &Workload) -> Option<&'v Value> {
@@ -9892,6 +9895,15 @@ mod tests {
 
     /// The names Compose gives the bundle's networks and volumes, an explicit `name:`, an
     /// overlay from `COMPOSE_FILE`, and the failures that must not be read as "no names".
+    #[test]
+    fn a_workload_list_without_items_is_an_error() {
+        assert!(parse_live_workloads(r#"{"items": []}"#).unwrap().is_empty());
+        for out in ["", "x", "null", "[]", "{}", r#"{"items": null}"#] {
+            let e = parse_live_workloads(out).unwrap_err();
+            assert_eq!(e.code, "BST-6013", "{out:?}");
+        }
+    }
+
     #[test]
     fn compose_resource_names_resolve_like_compose() {
         let dir = tempfile::tempdir().unwrap();
