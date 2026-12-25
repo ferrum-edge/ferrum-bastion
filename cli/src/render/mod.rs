@@ -135,16 +135,20 @@ impl Context<'_> {
     /// Nexus image: the stack's `products.nexus.image.reference`, else a pushed build
     /// record (`reference`), else (compose only) the local build (`image`).
     pub fn nexus_image(&self, allow_local: bool) -> Result<String> {
+        self.nexus_image_and_id(allow_local).map(|(image, _)| image)
+    }
+    /// [`Self::nexus_image`] and the image ID its build record gives, from one read of the record.
+    pub fn nexus_image_and_id(&self, allow_local: bool) -> Result<(String, Option<String>)> {
         if let Some(r) = self.lock.str_at("/products/nexus/image") {
-            return Ok(r.to_string());
+            return Ok((r.to_string(), None));
         }
         let version = self.product_version("nexus").unwrap_or_default();
         if let Some(rec) = self.state.nexus_build(&version) {
             if let Some(r) = rec.reference {
-                return Ok(r);
+                return Ok((r, rec.id));
             }
             if allow_local && let Some(i) = rec.image {
-                return Ok(i);
+                return Ok((i, rec.id));
             }
         }
         Err(BastionError::missing(
@@ -376,7 +380,9 @@ fn application_suite(manifest: &Value) -> Option<&str> {
 }
 
 /// Suite of the deployed application render in `dir` when one of its generated files names `image`
-/// (an image digest). `None` too for a render `destroy` synthesized: no deployment ran that.
+/// (an image digest). Only a file the manifest describes counts: an interrupted render leaves new
+/// files beside the previous manifest. `None` too for a render `destroy` synthesized: no
+/// deployment ran that.
 pub fn suite_running_image(dir: &Path, image: &str) -> Option<String> {
     if is_destroy_synthesized(dir) {
         return None;
@@ -389,7 +395,12 @@ pub fn suite_running_image(dir: &Path, image: &str) -> Option<String> {
         .iter()
         .filter_map(Value::as_str)
         .filter(|f| !f.starts_with("infrastructure/"))
-        .any(|f| std::fs::read_to_string(dir.join(f)).is_ok_and(|t| t.contains(image)));
+        .any(|f| {
+            std::fs::read_to_string(dir.join(f)).is_ok_and(|t| {
+                let sum = format!("sha256:{}", sha256_hex(t.as_bytes()));
+                t.contains(image) && v["files"][f].as_str() == Some(sum.as_str())
+            })
+        });
     let suite = application_suite(&v)?;
     names_image.then(|| suite.to_string())
 }

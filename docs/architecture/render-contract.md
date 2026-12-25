@@ -61,6 +61,7 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document (file mode) | `./config/resources.yaml` |
 | `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | — / `3000` |
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin | — / `8787` / `http://127.0.0.1:8787` |
+| `FERRUM_NEXUS_IMAGE_ID` | image ID recorded for a locally built `FERRUM_NEXUS_IMAGE`; not read by Compose, `deploy` compares it with the tag before `up` (BST-2006) | unset |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` or `postgres` | `sqlite` |
 | `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS`; written only when `products.nexus.allowPrivateUpstreams` is set | `true` (evaluation) |
 | `POSTGRES_IMAGE` | digest-pinned postgres image | `postgres:16-alpine@sha256:…` |

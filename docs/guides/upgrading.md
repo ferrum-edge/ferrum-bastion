@@ -293,7 +293,11 @@ staging runs the new suite, the reverted lock is refused in production until sta
    Its databases can be restored (step 2 below) while the other environments go back.
 2. Take the environments production promotes from, starting with the one that promotes from none. For
    each one do all of the steps below, with **its own** paired backup, up to a successful `verify`.
-   Skip one only if its latest successful run already used the reverted lock.
+   Skip one only if, for **every** target, the latest run that changed it deployed and verified the
+   reverted lock. An older successful run is not enough: an upgrade that failed or was cut off after it
+   can have migrated the databases, and it blocks production. The entries of
+   `ferrum-bastion history --env <environment> -o json` give each run's targets, steps, status and lock
+   digest. If in doubt, do not skip.
 3. Do the steps for production last. Use the same state directory throughout: it holds the evidence.
 
 If staging cannot go back, production cannot either. There is no flag that skips BST-5103.

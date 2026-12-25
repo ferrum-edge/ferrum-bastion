@@ -55,8 +55,10 @@ that an alpha version usually keeps. A `v1` schema can appear beside it in a min
   `bastionVersion` may differ. Any other difference exits with 3.
 - Only `lock`, and `--update-lock` on the commands that have it, write the file. They replace a lock of
   the same suite whole, also one in a format this release does not know: nothing of the old content is
-  kept or interpreted, apart from its `suite`, which decides whether the move to the stack's suite is
-  allowed. `--update-lock` is refused in protected environments (exit 5).
+  kept, and only two things are interpreted. Its `suite` decides whether the move to the stack's suite is
+  allowed. Its Nexus commit and image digest decide whether a new Nexus commit still names the image of
+  the old one, which is refused with BST-2006 (exit 3), also when the suite stays the same.
+  `--update-lock` is refused in protected environments (exit 5).
 - `status`, `verify`, `diff`, `drift` and `destroy` do not enforce the lock. With a stale or missing one
   they work from the lock this release computes, and write nothing to the file.
 - A file that is not JSON is refused with exit 3 by all of these commands, `lock` included.

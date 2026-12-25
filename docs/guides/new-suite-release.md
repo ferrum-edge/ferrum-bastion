@@ -207,7 +207,8 @@ gitops/gitforgeops/tests/run.sh --gfo-checkout <gfo-checkout>
   accept it (GitForgeOps #800). The test expects whichever fits the suite's release, and fails while the
   cutover plan still names v1.0.1. When GitForgeOps moves past 1.0.1, remove the limitation from
   `integrations/migration/onboard.sh`, `integrations/migration/lib/onboard_lib.py` and
-  `docs/migration/README.md`.
+  `docs/migration/README.md`. `tests/unit/test_migration_retry_proxies.py` tests only the function
+  `retry_proxies` of that library: delete the two together.
 
 Then, in the same pull request:
 

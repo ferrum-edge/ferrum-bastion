@@ -59,8 +59,11 @@ different ones, and verifies the result. It stops when
 - the draft holds a file that the release does not have;
 - the tag no longer points at the commit that was built.
 
-It checks this before every deletion and upload, addresses the draft by its id, and checks once
-more before it reports success. GitHub cannot make a check and a change one step, so a moment remains
+It checks all of this before it changes the draft, and again, with every file's digest, before it reports
+success. Directly before every deletion and upload it checks less: that the release with the draft's id
+still belongs to this tag, is an unpublished draft made from this commit, and that the tag has not moved.
+So a second draft of the tag, or a foreign file, that appears during the uploads stops the run only at the
+end, after the remaining changes to the original draft. GitHub cannot make a check and a change one step, so a moment remains
 between the two: a draft published in exactly that moment could still receive that one change. **Do not
 publish while the workflow runs.** If you did, treat the release as unverified: check the published
 files against the run's `SHA256SUMS`, and release a new patch version if they differ.
