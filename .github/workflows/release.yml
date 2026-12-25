@@ -36,7 +36,7 @@ jobs:
           version="${TAG#v}"
           crate="$(sed -n 's/^version = "\(.*\)"/\1/p' cli/Cargo.toml | head -n1)"
           test "$crate" = "$version" || { echo "tag $TAG does not match cli/Cargo.toml version $crate" >&2; exit 1; }
-          grep -qF "## [$version]" CHANGELOG.md || { echo "CHANGELOG.md has no [$version] section" >&2; exit 1; }
+          python3 scripts/release/release.py changelog "$version" || { echo "CHANGELOG.md has no [$version] section" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   release-build:

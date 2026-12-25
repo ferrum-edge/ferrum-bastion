@@ -30,7 +30,8 @@ that the tag will:
   it runs on AlmaLinux 8 without a network, on x86_64 and on Arm;
 - each macOS program runs on macOS 15 on its own architecture;
 - the extracted archives go from `init` to `render` in an empty directory, and through the examples;
-- the packaged Linux program deploys, verifies and destroys real stacks on Docker Compose and on kind.
+- the packaged Linux program deploys, verifies and destroys real stacks on Docker Compose and on kind, one of
+  them the shipped `examples/kubernetes-evaluation`.
 
 The artifact `release-unsigned` holds the files a release would have, except the signature. The summary
 of the run shows the release notes.
@@ -51,12 +52,18 @@ the provenance of every archive.
 
 Use **Re-run failed jobs** (or **Re-run all jobs**) on the same run. The last job completes an existing
 draft instead of making another: it keeps the files whose digest matches, replaces half-uploaded and
-different ones, and verifies the result. It stops, and changes nothing, when
+different ones, and verifies the result. It stops when
 
 - the release of this tag is already published;
 - the draft was made from another commit, or two releases use the tag;
 - the draft holds a file that the release does not have;
 - the tag no longer points at the commit that was built.
+
+It checks this before every deletion and upload, addresses the draft by its id, and checks once
+more before it reports success. GitHub cannot make a check and a change one step, so a moment remains
+between the two: a draft published in exactly that moment could still receive that one change. **Do not
+publish while the workflow runs.** If you did, treat the release as unverified: check the published
+files against the run's `SHA256SUMS`, and release a new patch version if they differ.
 
 Look at the draft yourself in these cases, and delete it only when you know where it came from.
 
@@ -68,11 +75,45 @@ the next patch version.
 Nothing publishes the draft automatically. Before you do:
 
 1. The run is green, **Draft GitHub release** included.
-2. On a machine that did not build it, download the draft's files with
-   `gh release download v1.4.0 -R ferrum-edge/ferrum-bastion` (drafts are visible only to maintainers)
-   and run the "Verify" and "Install" blocks of the [installation guide](installation.md).
+2. On another machine, verify the whole draft and install from the verified files (below).
 3. Follow the [Compose quick start](getting-started-compose.md) with that program and those bundles.
 4. Read the release notes.
+5. If any time has passed since step 2, run the `verify` command again (with another `--keep` directory,
+   or none).
+
+For step 2 the machine needs Git, Python 3.10 or later, `cosign` 3 or later and `gh`, signed in as someone who may
+write to the repository, because GitHub shows drafts to nobody else. Set `COMMIT` to the full commit you
+meant to release, from the machine where you made the tag (`git rev-parse "v1.4.0^{commit}"`), not from
+the draft:
+
+```bash
+VERSION=1.4.0
+COMMIT=
+(
+  set -eu
+  git clone --quiet https://github.com/ferrum-edge/ferrum-bastion.git release-tools
+  git -C release-tools checkout --quiet "${COMMIT:?set COMMIT to the full commit}"
+  python3 release-tools/scripts/release/release.py verify "$VERSION" --commit "$COMMIT" --keep verified
+)
+```
+
+It changes nothing on GitHub. It checks that the release is an unpublished draft of that commit, that
+the tag points there, that the draft holds exactly the eleven files, their checksums, the signature, and
+the provenance of all five archives. Only when it ends with `11 assets of commit ... verified`, install
+from its files (`PLATFORM` is `linux-x86_64`, `linux-aarch64`, `macos-aarch64` or `macos-x86_64`):
+
+```bash
+PLATFORM=linux-x86_64
+(
+  set -eu
+  cd verified
+  tar -xzf "ferrum-bastion-$PLATFORM-$VERSION.tar.gz"
+  tar -xzf "ferrum-bastion-bundles-$VERSION.tar.gz"
+  mkdir -p "$HOME/.local/bin"
+  install -m 0755 "ferrum-bastion-$PLATFORM-$VERSION/ferrum-bastion" "$HOME/.local/bin/ferrum-bastion"
+  "$HOME/.local/bin/ferrum-bastion" --version
+)
+```
 
 Then publish the draft on GitHub. Do not replace a file of a published release: release a new patch
 version instead. Afterwards update the website ([website-integration.md](../website-integration.md)).

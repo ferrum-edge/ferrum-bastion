@@ -30,7 +30,7 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli/Cargo.toml | head -n1)"
           test -n "$version"
-          grep -qF "## [$version]" CHANGELOG.md || echo "::warning::CHANGELOG.md has no [$version] section; the tag v$version would be refused"
+          python3 scripts/release/release.py changelog "$version" || echo "::warning::CHANGELOG.md has no [$version] section; the tag v$version would be refused"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   release-build:

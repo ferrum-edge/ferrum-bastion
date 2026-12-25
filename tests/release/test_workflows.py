@@ -32,6 +32,11 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(workflow("release.yml")["jobs"]["release-build"]["uses"], *called)
         self.assertEqual(list(workflow("release-build.yml")["on"]), ["workflow_call"])
 
+    def test_both_check_the_changelog_section(self) -> None:
+        for name, job in (("release.yml", "validate"), ("release-rehearsal.yml", "version")):
+            runs = " ".join(step.get("run", "") for step in workflow(name)["jobs"][job]["steps"])
+            self.assertIn('release.py changelog "$version"', runs)
+
     def test_only_a_tag_signs_and_drafts(self) -> None:
         doc = workflow("release.yml")
         self.assertEqual(list(doc["on"]), ["push"])

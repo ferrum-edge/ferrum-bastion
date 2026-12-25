@@ -3,15 +3,21 @@
 
   release.py assets VERSION               print the names of the release's assets
   release.py sums VERSION DIR             check the unsigned assets in DIR and write DIR/SHA256SUMS
+  release.py changelog VERSION            check that CHANGELOG.md has a section for VERSION
   release.py check VERSION DIR            check the complete, signed asset set in DIR
   release.py notes VERSION --commit SHA   print the release notes
   release.py draft VERSION DIR --repo OWNER/NAME --commit SHA
                                           create the draft of tag vVERSION, or bring an existing
                                           draft of the same commit to exactly the assets in DIR,
                                           then download it again and verify it
+  release.py verify VERSION --repo OWNER/NAME --commit SHA [--keep DIR]
+                                          read-only: check every asset of the draft, the signature
+                                          and the provenance; leave the verified files in DIR
 
-`draft` never publishes and never touches a published release. It needs `gh` (GH_TOKEN with
-contents: write) and `cosign`. The other commands use no network.
+`draft` never publishes. Before each change it checks that the release is still the same unpublished
+draft and that the tag still points at the commit; GitHub offers no way to make that check and the
+change one step. `draft` and `verify` need `gh` and `cosign`, and a token that can write contents,
+because GitHub shows drafts to nobody else. The other commands use no network.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,6 +111,12 @@ def check_complete(version: str, directory: Path) -> None:
         raise ReleaseError(f"{directory / SUMS} does not list exactly the checksums of the assets")
 
 
+def check_changelog(version: str, text: str) -> None:
+    """A heading `## [VERSION]`; a mention, or a heading of another level, is no section."""
+    if not re.search(rf"(?m)^## \[{re.escape(version)}\](?=\s|$)", text):
+        raise ReleaseError(f"CHANGELOG.md has no section '## [{version}]'")
+
+
 def commit_marker(commit: str) -> str:
     return f"<!-- ferrum-bastion release commit: {commit} -->"
 
@@ -156,15 +169,34 @@ class Draft:
                 "review it and delete it by hand before running the release again"
             )
 
+    def require_tag(self) -> None:
+        tagged = self.run(["gh", "api", f"repos/{self.repo}/commits/tags/{self.tag}", "--jq", ".sha"]).strip()
+        if tagged != self.commit:
+            raise ReleaseError(f"tag {self.tag} points at {tagged}, not at the built commit {self.commit}")
+
+    def recheck(self, release: dict) -> None:
+        """`release`, found earlier, is still our unpublished draft, and the tag has not moved."""
+        now = json.loads(self.run(["gh", "api", f"repos/{self.repo}/releases/{release['id']}"]))
+        if now["id"] != release["id"] or now["tag_name"] != self.tag:
+            raise ReleaseError(f"release {release['id']} is no longer the draft of {self.tag}")
+        self.require_ours(now)
+        self.require_tag()
+
+    def current(self) -> dict:
+        """The one release of the tag, which must be our unpublished draft."""
+        release = self.find()
+        if release is None:
+            raise ReleaseError(f"{self.tag} has no draft release that this token can see")
+        self.recheck(release)
+        return release
+
     def assets(self, release: dict) -> list[dict]:
         return self.api_lines(f"repos/{self.repo}/releases/{release['id']}/assets?per_page=100")
 
     def ensure(self, notes_file: Path) -> dict:
-        tagged = self.run(["gh", "api", f"repos/{self.repo}/commits/tags/{self.tag}", "--jq", ".sha"]).strip()
-        if tagged != self.commit:
-            raise ReleaseError(f"tag {self.tag} points at {tagged}, not at the built commit {self.commit}")
         release = self.find()
         if release is None:
+            self.require_tag()
             argv = ["gh", "release", "create", self.tag, "--repo", self.repo, "--draft", "--verify-tag"]
             argv += ["--title", f"Ferrum Bastion {self.tag}", "--notes-file", str(notes_file)]
             if "-" in self.version:
@@ -177,7 +209,7 @@ class Draft:
                 time.sleep(self.pause)
         if release is None:
             raise ReleaseError(f"the draft of {self.tag} was created but is not listed; run the job again")
-        self.require_ours(release)
+        self.recheck(release)
         return release
 
     def reconcile(self, directory: Path, notes_file: Path) -> list[str]:
@@ -192,59 +224,71 @@ class Draft:
         good = {a["name"] for a in present if a["state"] == "uploaded" and a.get("digest") == expected[a["name"]]}
         for asset in present:
             if asset["name"] not in good:
+                self.recheck(release)
                 self.run(["gh", "api", "--method", "DELETE", f"repos/{self.repo}/releases/assets/{asset['id']}"])
         uploaded = [n for n in expected if n not in good]
         for name in uploaded:
-            self.run(["gh", "release", "upload", self.tag, str(directory / name), "--repo", self.repo])
-
-        after = self.find()
-        if after is None or after["id"] != release["id"]:
-            raise ReleaseError(f"the draft of {self.tag} changed while its assets were uploaded")
-        self.require_ours(after)
-        remote = {a["name"]: a.get("digest") if a["state"] == "uploaded" else a["state"] for a in self.assets(after)}
-        if remote != expected:
-            wrong = sorted(n for n in {*remote, *expected} if remote.get(n) != expected.get(n))
-            raise ReleaseError(f"the draft's assets do not match the build: {wrong}; run the job again")
+            self.recheck(release)
+            # `gh release upload` finds the release by tag again; the id cannot name another one.
+            url = f"https://uploads.github.com/repos/{self.repo}/releases/{release['id']}/assets?name={name}"
+            argv = ["gh", "api", "--method", "POST", url, "--header", "Content-Type: application/octet-stream"]
+            self.run([*argv, "--input", str(directory / name)])
+        self.require_assets(release, expected)
         return uploaded
 
-    def verify(self) -> None:
-        """Download the draft and check it as a user would, plus every archive's provenance."""
+    def require_assets(self, release: dict, expected: dict[str, str]) -> None:
+        """`release` is still the only one of the tag, is ours, and holds exactly `expected`."""
+        current = self.current()
+        if current["id"] != release["id"]:
+            raise ReleaseError(f"another release replaced the draft of {self.tag} during this run")
+        remote = {a["name"]: a.get("digest") if a["state"] == "uploaded" else a["state"] for a in self.assets(current)}
+        if remote != expected:
+            wrong = sorted(n for n in {*remote, *expected} if remote.get(n) != expected.get(n))
+            raise ReleaseError(f"the draft's assets are not the expected ones: {wrong}")
+
+    def verify(self, directory: Path) -> None:
+        """Download the draft into the empty `directory` and check all of it. Changes nothing on GitHub."""
+        release = self.current()
+        self.run(["gh", "release", "download", self.tag, "--repo", self.repo, "--dir", str(directory)])
+        check_complete(self.version, directory)
         identity = f"https://github.com/{self.repo}/{WORKFLOW}@refs/tags/{self.tag}"
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            self.run(["gh", "release", "download", self.tag, "--repo", self.repo, "--dir", tmp])
-            check_complete(self.version, directory)
+        self.run(
+            ["cosign", "verify-blob", "--bundle", str(directory / SIGNATURE), "--certificate-identity", identity]
+            + ["--certificate-oidc-issuer", OIDC_ISSUER, str(directory / SUMS)]
+        )
+        for name in archives(self.version):
             self.run(
-                ["cosign", "verify-blob", "--bundle", str(directory / SIGNATURE), "--certificate-identity", identity]
-                + ["--certificate-oidc-issuer", OIDC_ISSUER, str(directory / SUMS)]
+                ["gh", "attestation", "verify", str(directory / name), "--repo", self.repo]
+                + ["--signer-workflow", f"{self.repo}/{WORKFLOW}", "--source-ref", f"refs/tags/{self.tag}"]
+                + ["--source-digest", self.commit]
             )
-            for name in archives(self.version):
-                self.run(
-                    ["gh", "attestation", "verify", str(directory / name), "--repo", self.repo]
-                    + ["--signer-workflow", f"{self.repo}/{WORKFLOW}", "--source-ref", f"refs/tags/{self.tag}"]
-                    + ["--source-digest", self.commit]
-                )
+        # Binds the files just checked to this release: the download above finds it by tag.
+        self.require_assets(release, {n: f"sha256:{sha256(directory / n)}" for n in all_assets(self.version)})
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("assets", "sums", "check", "notes", "draft"):
+    for name in ("assets", "changelog", "sums", "check", "notes", "draft", "verify"):
         sub = commands.add_parser(name)
         sub.add_argument("version")
         if name in ("sums", "check", "draft"):
             sub.add_argument("dir", type=Path)
-        if name in ("notes", "draft"):
+        if name == "verify":
+            sub.add_argument("--keep", type=Path, metavar="DIR", help="a new directory for the verified files")
+        if name in ("notes", "draft", "verify"):
             sub.add_argument("--commit", required=True)
             sub.add_argument("--repo", default="ferrum-edge/ferrum-bastion")
     args = parser.parse_args(argv)
     try:
         if not VERSION_RE.fullmatch(args.version):
             raise ReleaseError(f"{args.version!r} is not a release version such as 1.4.0")
-        if args.command in ("notes", "draft") and not COMMIT_RE.fullmatch(args.commit):
+        if args.command in ("notes", "draft", "verify") and not COMMIT_RE.fullmatch(args.commit):
             raise ReleaseError("--commit must be a full commit sha")
         if args.command == "assets":
             print("\n".join(all_assets(args.version)))
+        elif args.command == "changelog":
+            check_changelog(args.version, (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
         elif args.command == "sums":
             write_sums(args.version, args.dir)
         elif args.command == "check":
@@ -254,12 +298,19 @@ def main(argv: list[str]) -> int:
         else:
             draft = Draft(args.repo, args.version, args.commit)
             with tempfile.TemporaryDirectory() as tmp:
-                notes_file = Path(tmp) / "notes.md"
-                notes_file.write_text(notes(args.version, args.commit, args.repo), encoding="utf-8")
-                uploaded = draft.reconcile(args.dir, notes_file)
-            print(f"draft {draft.tag}: uploaded {uploaded or 'nothing (already complete)'}")
-            draft.verify()
-            print(f"draft {draft.tag}: checksums, signature and provenance verified; a maintainer publishes it")
+                downloaded = Path(tmp) / "assets"
+                downloaded.mkdir()
+                if args.command == "draft":
+                    notes_file = Path(tmp) / "notes.md"
+                    notes_file.write_text(notes(args.version, args.commit, args.repo), encoding="utf-8")
+                    uploaded = draft.reconcile(args.dir, notes_file)
+                    print(f"draft {draft.tag}: uploaded {uploaded or 'nothing (already complete)'}")
+                elif args.keep and args.keep.exists():
+                    raise ReleaseError(f"{args.keep} already exists")
+                draft.verify(downloaded)
+                if args.command == "verify" and args.keep:
+                    shutil.copytree(downloaded, args.keep)
+            print(f"draft {draft.tag}: {len(all_assets(args.version))} assets of commit {args.commit} verified")
     except ReleaseError as err:
         print(f"release: {err}", file=sys.stderr)
         return 1

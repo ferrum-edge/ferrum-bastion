@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 from support import load_release_module
@@ -24,6 +26,7 @@ class FakeGitHub:
         self.calls: list[list[str]] = []
         self.fail_upload_of: str | None = None
         self.next_id = 100
+        self.before: Callable[[list[str]], None] = lambda argv: None
 
     def add_release(self, **over) -> dict:
         self.next_id += 1
@@ -37,10 +40,17 @@ class FakeGitHub:
         self.next_id += 1
         rel["assets"][name] = {"id": self.next_id, "data": data, "state": state}
 
+    def by_id(self, wanted: str) -> dict:
+        for rel in self.releases:
+            if rel["id"] == int(wanted):
+                return rel
+        raise release.ReleaseError("HTTP 404")
+
     def by_tag(self, tag: str) -> dict:
         return next(r for r in self.releases if r["tag_name"] == tag)
 
     def __call__(self, argv: list[str]) -> str:
+        self.before(argv)
         self.calls.append(argv)
         if argv[0] == "cosign" or argv[1:3] == ["attestation", "verify"]:
             return ""
@@ -48,12 +58,13 @@ class FakeGitHub:
             body = Path(argv[argv.index("--notes-file") + 1]).read_text()
             self.add_release(tag_name=argv[3], draft="--draft" in argv, body=body)
             return ""
-        if argv[1:3] == ["release", "upload"]:
-            path = Path(argv[4])
-            if path.name == self.fail_upload_of:
-                self.put(self.by_tag(argv[3]), path.name, b"", state="starter")
+        if "POST" in argv:
+            rel_id, name = re.search(r"/releases/(\d+)/assets\?name=(.+)$", argv[4]).groups()
+            rel = self.by_id(rel_id)
+            if name == self.fail_upload_of:
+                self.put(rel, name, b"", state="starter")
                 raise release.ReleaseError("connection reset")
-            self.put(self.by_tag(argv[3]), path.name, path.read_bytes())
+            self.put(rel, name, Path(argv[argv.index("--input") + 1]).read_bytes())
             return ""
         if argv[1:3] == ["release", "download"]:
             for name, asset in self.by_tag(argv[3])["assets"].items():
@@ -72,6 +83,8 @@ class FakeGitHub:
             rows = [self.asset_row(n, a) for n, a in rel["assets"].items()]
         else:
             rows = [{k: v for k, v in r.items() if k != "assets"} for r in self.releases]
+            if one := re.search(r"/releases/(\d+)$", path):
+                return json.dumps({k: v for k, v in self.by_id(one.group(1)).items() if k != "assets"})
         return "".join(json.dumps(r) + "\n" for r in rows)
 
     @staticmethod
@@ -97,6 +110,10 @@ class ReleaseTest(unittest.TestCase):
         self.notes.write_text(release.notes(VERSION, COMMIT, REPO))
         self.github = FakeGitHub()
         self.draft = release.Draft(REPO, VERSION, COMMIT, run=self.github, pause=0)
+
+    def verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.draft.verify(Path(tmp))
 
     def remote(self) -> dict[str, bytes]:
         return {n: a["data"] for n, a in self.github.releases[0]["assets"].items()}
@@ -131,7 +148,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(sorted(self.draft.reconcile(self.dist, self.notes)), release.all_assets(VERSION))
         self.assertEqual(self.remote(), self.local())
         self.assertTrue(self.github.releases[0]["draft"])
-        self.draft.verify()
+        self.verify()
         cosign = next(c for c in self.github.calls if c[0] == "cosign")
         self.assertIn(f"https://github.com/{REPO}/.github/workflows/release.yml@refs/tags/v{VERSION}", cosign)
         attested = [Path(c[3]).name for c in self.github.calls if c[1:3] == ["attestation", "verify"]]
@@ -176,7 +193,91 @@ class ReleaseTest(unittest.TestCase):
     def test_a_moved_tag_stops_before_anything_is_created(self) -> None:
         self.github.tag_commit = "c" * 40
         self.assert_untouched("points at c+")
+        self.github.add_release(body=release.commit_marker(COMMIT))
+        self.assert_untouched("points at c+")
+        self.github.releases.clear()
         self.assertEqual(self.github.releases, [])
+
+    def interfere_after(self, uploads: int, change) -> None:
+        """Run `change` once `uploads` files are up, before the next call of the release job."""
+
+        def before(argv: list[str]) -> None:
+            if change and sum("POST" in c for c in self.github.calls) == uploads:
+                self.github.before = lambda argv: None
+                change()
+
+        self.github.before = before
+
+    def test_a_change_during_the_uploads_stops_them(self) -> None:
+        def publish() -> None:
+            self.github.releases[0]["draft"] = False
+
+        def replace() -> None:
+            self.github.releases.clear()
+            self.github.add_release(body=release.commit_marker(COMMIT))
+
+        def move_tag() -> None:
+            self.github.tag_commit = "c" * 40
+
+        for uploads in (3, 11):
+            for change, message in ((publish, "already published"), (move_tag, "points at c+")):
+                with self.subTest(change=change.__name__, uploads=uploads):
+                    self.github.__init__()
+                    self.interfere_after(uploads, change)
+                    with self.assertRaisesRegex(release.ReleaseError, message):
+                        self.draft.reconcile(self.dist, self.notes)
+                    self.assertEqual(len(self.remote()), uploads)
+        self.github.__init__()
+        self.interfere_after(3, replace)
+        with self.assertRaises(release.ReleaseError):
+            self.draft.reconcile(self.dist, self.notes)
+        self.assertEqual(self.remote(), {}, "an upload reached the other release")
+
+    def test_a_published_release_keeps_its_wrong_assets(self) -> None:
+        self.draft.reconcile(self.dist, self.notes)
+        self.github.releases[0]["assets"][release.SUMS]["data"] = b"other"
+        before = self.remote()
+
+        def publish(argv: list[str]) -> None:
+            if any("/assets" in a for a in argv):
+                self.github.releases[0]["draft"] = False
+
+        self.github.before = publish
+        with self.assertRaisesRegex(release.ReleaseError, "already published"):
+            self.draft.reconcile(self.dist, self.notes)
+        self.assertEqual(self.remote(), before)
+
+    def test_verify_checks_every_asset_and_changes_nothing(self) -> None:
+        self.draft.reconcile(self.dist, self.notes)
+        self.github.calls.clear()
+        self.verify()
+        changing = [c for c in self.github.calls if {"POST", "DELETE", "create", "upload", "edit"} & set(c)]
+        self.assertEqual(changing, [])
+        for name in release.all_assets(VERSION):
+            with self.subTest(removed=name):
+                asset = self.github.releases[0]["assets"].pop(name)
+                with self.assertRaisesRegex(release.ReleaseError, name):
+                    self.verify()
+                self.github.releases[0]["assets"][name] = asset
+        self.github.releases[0]["draft"] = False
+        with self.assertRaisesRegex(release.ReleaseError, "already published"):
+            self.verify()
+        self.github.releases.clear()
+        with self.assertRaisesRegex(release.ReleaseError, "no draft release"):
+            self.verify()
+
+    def test_verify_fails_when_a_signature_or_a_provenance_check_fails(self) -> None:
+        self.draft.reconcile(self.dist, self.notes)
+        for refused in [release.SUMS, *release.archives(VERSION)]:
+
+            def refuse(argv: list[str], refused: str = refused) -> None:
+                checks = argv[0] == "cosign" or argv[1:3] == ["attestation", "verify"]
+                if checks and any(a.endswith(f"/{refused}") for a in argv):
+                    raise release.ReleaseError(f"refused {refused}")
+
+            self.github.before = refuse
+            with self.assertRaisesRegex(release.ReleaseError, f"refused {refused}"):
+                self.verify()
 
     def test_a_corrupt_upload_is_reported(self) -> None:
         original = self.github.put
@@ -185,8 +286,14 @@ class ReleaseTest(unittest.TestCase):
             original(rel, name, data + b"!" if name == release.SUMS else data, state)
 
         self.github.put = corrupt
-        with self.assertRaisesRegex(release.ReleaseError, "do not match the build.*SHA256SUMS"):
+        with self.assertRaisesRegex(release.ReleaseError, "not the expected ones.*SHA256SUMS"):
             self.draft.reconcile(self.dist, self.notes)
+
+    def test_the_changelog_needs_a_real_section(self) -> None:
+        release.check_changelog(VERSION, f"# Changelog\n\n## [{VERSION}] - 2026-12-25\n")
+        for text in (f"### [{VERSION}]\n", f"See ## [{VERSION}]\n", f"## [{VERSION}-rc.1]\n", "## [9x9.9]\n", ""):
+            with self.assertRaisesRegex(release.ReleaseError, "has no section"):
+                release.check_changelog(VERSION, f"# Changelog\n\n{text}")
 
     def test_notes_carry_the_version_and_the_commit(self) -> None:
         text = self.notes.read_text()
