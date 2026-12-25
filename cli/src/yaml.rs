@@ -8,9 +8,24 @@
 use serde_json::Value;
 use serde_norway::Value as Yaml;
 
-/// `s` as a double-quoted YAML scalar, for YAML written as text (a JSON string is one).
+/// `s` as a double-quoted YAML scalar, for YAML written as text: a JSON string, with the
+/// characters escaped that JSON allows as they are and YAML does not, or reads as line breaks.
 pub fn quoted(s: &str) -> String {
-    Value::String(s.to_string()).to_string()
+    let mut out = String::new();
+    for c in Value::String(s.to_string()).to_string().chars() {
+        match c {
+            '\u{7f}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{feff}'
+            | '\u{fffe}'
+            | '\u{ffff}' => {
+                out.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Serialize `v`, quoting the strings a YAML 1.1 reader would take for another type.
@@ -66,7 +81,9 @@ fn marked(v: &Value, mark: &str) -> Result<Yaml, serde_norway::Error> {
 }
 
 /// True for a string that YAML 1.1 reads as a boolean, null, number, date, merge key or default
-/// key when it is written plain. Never true for a string holding a quote or a line break.
+/// key when it is written plain. Never true for a string holding a quote or a control
+/// character (tab and line break included): the serializer writes those in double quotes or as a
+/// block, where [`to_string`] would not find its mark.
 fn ambiguous(s: &str) -> bool {
     matches!(
         s.to_ascii_lowercase().as_str(),
@@ -97,9 +114,10 @@ fn is_number(s: &str) -> bool {
         && exponent.chars().all(|c| c.is_ascii_digit())
 }
 
-/// `2026-12-25`, alone or followed by a time.
+/// `2026-12-25`, alone or followed by a time. Not with a tab in between: the serializer already
+/// double-quotes a string that holds one.
 fn is_date(s: &str) -> bool {
-    let date = s.split(['T', 't', ' ', '\t']).next().unwrap_or_default();
+    let date = s.split(['T', 't', ' ']).next().unwrap_or_default();
     let time = &s[date.len()..];
     let parts: Vec<&str> = date.split('-').collect();
     matches!(parts.as_slice(), [y, m, d]
@@ -107,7 +125,7 @@ fn is_date(s: &str) -> bool {
         && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
         && time
             .chars()
-            .all(|c| c.is_ascii_digit() || "Tt Zz\t:.+-".contains(c))
+            .all(|c| c.is_ascii_digit() || "Tt Zz:.+-".contains(c))
 }
 
 #[cfg(test)]
@@ -141,6 +159,22 @@ mod tests {
         "2026-12-25",
         "2026-12-25T10:00:00Z",
         "2026-12-25 10:00:00 +1",
+        "2026-12-25\t10:00:00Z",
+        "2026-12-25\t",
+        "2026-12-25T10:00:00Z\n",
+        "2026-12-25\u{a0}10:00:00Z",
+        "\t",
+        "\tno",
+        "no\t",
+        "no\r",
+        "no\u{0}",
+        "1\u{7f}",
+        "1\u{85}",
+        "1\u{2028}",
+        "1\u{feff}",
+        "12:30\t",
+        "\u{661}",
+        "no\\",
         " lead",
         "trail ",
         "a: b",
@@ -217,5 +251,30 @@ mod tests {
             to_string(&doc).unwrap(),
             serde_norway::to_string(&doc).unwrap()
         );
+    }
+
+    /// No ambiguous string is one the serializer quotes on its own, whatever character it holds:
+    /// otherwise the mark would stay in the value.
+    #[test]
+    fn any_character_in_an_ambiguous_string_survives() {
+        for c in (0..=0xffu32).chain([0x2028, 0x2029, 0xfeff]) {
+            let c = char::from_u32(c).unwrap();
+            for word in [
+                "no",
+                "12:30:45",
+                "2026-12-25",
+                "2026-12-25T10:00:00Z",
+                "0x1F",
+            ] {
+                for at in [0, 2, word.len()] {
+                    let mut s = word.to_string();
+                    s.insert(at, c);
+                    let doc = json!({"k": s, "l": [s, "on"]});
+                    let text = to_string(&doc).unwrap();
+                    let back: Value = serde_norway::from_str(&text).unwrap();
+                    assert_eq!(back, doc, "{s:?}:\n{text}");
+                }
+            }
+        }
     }
 }
