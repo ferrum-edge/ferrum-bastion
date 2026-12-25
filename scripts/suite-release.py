@@ -12,11 +12,20 @@ Commands (paths are relative to the repository root):
   add-version <product> <version>
                                 add that entry to catalog/products/<product>.yaml
   new <suite-id> [--latest] [--set product=version ...] [--from <suite-id>]
-                                write catalog/releases/<suite-id>.yaml with channel: candidate
+                                write catalog/releases/<suite-id>.yaml with channel: candidate and
+                                no upgrade path; nothing is written unless every product resolves
+                                and all of them form one compatible set
+  allow-upgrade <suite-id> <from-suite-id> --evidence docs/qualification/<record>.md
+                                list <from-suite-id> in upgradeFrom; the record must hold a passed
+                                upgrade and a passed recovery (scripts/upgrade_evidence.py)
   promote <suite-id>            make a candidate suite stable (the current suite), then sync
   sync [--check]                move pins outside catalog/ to the current suite (pin-sites.yaml)
   review <product> <from-tag> <to-tag>
                                 list Bastion lines that cite upstream files changed between tags
+
+derive, add-version and new take --migration-edge <version>: Ferrum Migration states its Edge
+pairing only in prose, so a maintainer reads it and records it with this option. The tool refuses a
+value that contradicts the README at the tag, and refuses to add a Migration version without one.
 
 The network commands read GitHub (with `gh api` when gh is installed and signed in, otherwise
 anonymous HTTPS) and resolve image digests with `docker buildx imagetools inspect`. They never
@@ -29,7 +38,7 @@ The current suite is the newest suite release whose channel is stable and whose 
 supported: the same rule as `ferrum-bastion init` and `ferrum-bastion catalog`.
 
 Exit status: 0 success; 1 a check failed (sync --check), or newer releases exist (status); 2 usage
-error, or an upstream value could not be resolved.
+error, an upstream value could not be resolved, or a review could not compare every file.
 """
 
 from __future__ import annotations
@@ -55,6 +64,7 @@ except ImportError:  # pragma: no cover - exercised only on hosts without PyYAML
     sys.exit(2)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import upgrade_evidence  # noqa: E402 - scripts/upgrade_evidence.py, beside this file
 import vendored_tree  # noqa: E402 - scripts/vendored_tree.py, beside this file
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,6 +77,11 @@ SHA40 = re.compile(r"^[0-9a-f]{40}$")
 USER_AGENT = "ferrum-bastion-suite-release"
 # Products are added in this order so that each one's declared requirements already exist.
 PRODUCT_ORDER = ["contracts", "edge", "alloy", "foundry", "nexus", "gitforgeops", "anvil", "migration"]
+# Where Ferrum Edge defines the ConfigSync revision of its CP/DP build identity.
+CONFIGSYNC_SOURCE = "src/grpc/configsync_lifecycle.rs"
+CONFIGSYNC_REVISION = re.compile(r"(?m)^pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = (\d+);$")
+MIGRATION_EDGE = re.compile(r"verified\s+against\s+Ferrum\s+Edge\s+`v(\d+\.\d+\.\d+)`")
+TOOL = "python3 scripts/suite-release.py"
 # Keys whose values are declarations or facts about other things: never rewritten by the
 # version substitution that turns the previous entry into the new one.
 # vendoredPath is chosen by tree identity below, never by renaming the previous path.
@@ -152,12 +167,18 @@ class Upstream:
                 return entry.get("sha")
         return None
 
-    def changed_files(self, repo: str, base: str, head: str) -> tuple[list[str], bool]:
-        data = self._api(f"repos/{repo}/compare/{base}...{head}")
-        if data is None:
-            raise Failure(f"cannot compare {repo} {base}...{head}")
-        files = [f["filename"] for f in data.get("files") or []]
-        return files, len(files) >= 300  # GitHub truncates the list at 300 files
+    def tree(self, repo: str, tag: str) -> dict[str, str]:
+        """Every file at `tag` with its object id. The compare API stops at 300 files; a complete
+        recursive tree has no such limit, and GitHub says when it had to cut one."""
+        tagged = self.tag(repo, tag)
+        if not tagged:
+            raise Failure(f"{repo} has no tag {tag}")
+        data = self._api(f"repos/{repo}/git/trees/{tagged['commit']}?recursive=1")
+        if not data or not data.get("tree"):
+            raise Failure(f"incomplete review: cannot list the files of {repo}@{tag}")
+        if data.get("truncated"):
+            raise Failure(f"incomplete review: GitHub truncated the file list of {repo}@{tag}; compare the two tags in a full checkout (git diff --name-only)")
+        return {e["path"]: f"{e.get('mode')} {e['sha']}" for e in data["tree"] if e.get("type") != "tree"}
 
     def _imagetools(self, args: list[str]) -> str:
         if not self.docker:
@@ -182,6 +203,15 @@ class Upstream:
                 continue  # attestation manifests
             out.append("/".join(x for x in (p.get("os"), p.get("architecture"), p.get("variant")) if x))
         return sorted(set(out))
+
+    def image_user(self, reference: str) -> str:
+        """The USER of an image's configuration, equal on every platform ('0' when unset)."""
+        raw = json.loads(self._imagetools(["--format", "{{json .Image}}", reference]))
+        configs = [raw] if "config" in raw else [v for k, v in raw.items() if not k.startswith("unknown")]
+        users = {str((c.get("config") or {}).get("User") or "0") for c in configs}
+        if len(users) != 1:
+            raise Failure(f"image {reference}: platforms run as different users: {sorted(users)}")
+        return users.pop()
 
 
 # --------------------------------------------------------------------------------------------
@@ -320,7 +350,7 @@ def image_ref_parts(reference: str) -> tuple[str, str]:
     return tag, digest
 
 
-def declarations(cat: Catalog, up: Upstream, pid: str, tag: str, d: Derivation) -> None:
+def declarations(cat: Catalog, up: Upstream, pid: str, tag: str, d: Derivation, migration_edge: str | None) -> None:
     """Fill requires/contracts/edge from what the product declares at `tag` (machine-readable
     files only). Anything without such a file is carried and listed under verify-by-hand."""
     repo, e = cat.repo(pid), d.entry
@@ -353,9 +383,14 @@ def declarations(cat: Catalog, up: Upstream, pid: str, tag: str, d: Derivation) 
             contracts_from("catalog contracts entry naming this Edge version", contracts)
         else:
             e["contracts"] = f"contracts-edge-{e['version']}"
-            d.actions.append(f"add the contracts release for Edge {e['version']} first: scripts/suite-release.py add-version contracts contracts-edge-{e['version']}")
+            d.actions.append(f"add the contracts release for Edge {e['version']} first: {TOOL} add-version contracts contracts-edge-{e['version']}")
         if e.get("buildIdentity"):
-            d.verify.append(f"buildIdentity {e['buildIdentity']}: confirm the configsync revision (ferrum-edge docs/cp_dp_mode.md, `ferrum-edge --version`)")
+            m = CONFIGSYNC_REVISION.search(up.file(repo, tag, CONFIGSYNC_SOURCE) or "")
+            if not m:
+                raise Failure(f"{repo}@{tag} {CONFIGSYNC_SOURCE} defines no CONFIG_SYNC_PROTOCOL_REVISION; cannot resolve the build identity")
+            e["buildIdentity"] = f"{e['version']}+configsync.r{m.group(1)}"
+            d.resolved.append(f"buildIdentity {e['buildIdentity']} ({CONFIGSYNC_SOURCE})")
+            d.verify.append(f"buildIdentity {e['buildIdentity']}: read from {CONFIGSYNC_SOURCE}; confirm it against a CP or DP log line of the released binary")
     elif pid in ("foundry", "alloy"):
         doc = json.loads(need("docs/compatibility.json"))
         edge = doc.get("edge") or {}
@@ -368,7 +403,7 @@ def declarations(cat: Catalog, up: Upstream, pid: str, tag: str, d: Derivation) 
             if not digest:
                 raise Failure(f"{repo}@{tag} docs/compatibility.json names no Edge image digest")
             set_requires("edgeImageDigest", digest, "docs/compatibility.json")
-            contracts_from("catalog contracts entry for the declared Edge", cat.contracts_for_edge(e["requires"]["edge"]))
+            contracts_from("catalog contracts entry for the declared Edge", cat.contracts_for_edge(e["requires"]["edge"]) or f"contracts-edge-{e['requires']['edge']}")
         else:
             contracts_from("contracts/ferrum-contracts/PIN", pin_file(need("contracts/ferrum-contracts/PIN")).get("tag"))
     elif pid == "nexus":
@@ -419,12 +454,26 @@ def declarations(cat: Catalog, up: Upstream, pid: str, tag: str, d: Derivation) 
             "Import a diagnostic report from the suite's Alloy into this Anvil before promoting"
         )
     elif pid == "migration":
-        d.verify.append("requires.edge: ferrum-migration declares its Edge pairing only in prose (README.md, docs/compatibility.md)")
+        m = MIGRATION_EDGE.search(up.file(repo, tag, "README.md") or "")
+        stated = m.group(1) if m else None
+        says = f"README.md at {tag} says its mappings were verified against Ferrum Edge v{stated}" if stated else f"no 'verified against Ferrum Edge' sentence was found in README.md at {tag}"
+        recorded = (e.get("requires") or {}).get("edge")
+        if migration_edge and recorded and migration_edge != recorded:
+            raise Failure(f"catalog/products/migration.yaml records edge {recorded} for {e['version']}, --migration-edge says {migration_edge}")
+        confirmed = migration_edge or recorded
+        if confirmed and stated and confirmed != stated:
+            raise Failure(f"migration {e['version']}: edge {confirmed} was given, but {says}")
+        if confirmed:
+            set_requires("edge", confirmed, "prose, confirmed by the maintainer")
+            e.setdefault("declaredIn", []).append("README.md (prose, confirmed by the maintainer)")
+            d.verify.append(f"requires.edge = {confirmed} was entered by hand: {says}; confirm docs/compatibility.md agrees")
+        else:
+            d.actions.append(f"{says}. Read README.md and docs/compatibility.md at {tag}, then pass --migration-edge <version> to record the Edge version they name")
     if pid != "contracts" and e.get("contracts") not in (None, "none") and cat.entry("contracts", e["contracts"]) is None:
-        d.actions.append(f"add {e['contracts']} first: scripts/suite-release.py add-version contracts {e['contracts']}")
+        d.actions.append(f"add {e['contracts']} first: {TOOL} add-version contracts {e['contracts']}")
 
 
-def derive(cat: Catalog, up: Upstream, pid: str, version: str) -> Derivation:
+def derive(cat: Catalog, up: Upstream, pid: str, version: str, migration_edge: str | None = None) -> Derivation:
     if pid not in cat.products:
         raise Failure(f"unknown product {pid!r} (known: {', '.join(sorted(cat.products))})")
     existing = cat.entry(pid, version)
@@ -434,8 +483,9 @@ def derive(cat: Catalog, up: Upstream, pid: str, version: str) -> Derivation:
     entry = substitute(copy.deepcopy(template), old, version)
     entry["version"] = version
     entry.pop("declaredIn", None)
-    if pid != "migration":
-        # re-read from the product's own declarations below; Migration declares only in prose
+    if pid != "migration" or existing is None:
+        # re-read from the product's own declarations below. Migration declares only in prose: what
+        # a maintainer recorded for this version stays, another version's pairing is never carried.
         entry.pop("requires", None)
     d = Derivation(entry)
     repo = cat.repo(pid)
@@ -466,7 +516,11 @@ def derive(cat: Catalog, up: Upstream, pid: str, version: str) -> Derivation:
         if "platforms" in image:
             image["platforms"] = up.image_platforms(f"{image['repositories'][0]}:{image['tag']}")
         if "user" in image:
-            d.verify.append(f"images.{image['variant']}.user: confirm the image's USER (Dockerfile at {tag})")
+            before, image["user"] = str(image["user"]), up.image_user(f"{image['repositories'][0]}:{image['tag']}")
+            changed = "" if before == image["user"] else f" (was {before} at {template['tag']})"
+            d.verify.append(f"images.{image['variant']}.user = {image['user']}{changed}, read from the image: confirm the bundles and charts run it as that user")
+        if "base" in image:
+            d.verify.append(f"images.{image['variant']}.base = {image['base']}, carried: confirm the Dockerfile's base at {tag}")
         d.resolved.append(f"image {image['variant']} {image['tag']} = {image['digest']}")
 
     release_url = f"https://github.com/{repo}/releases/download/{tag}/"
@@ -504,10 +558,16 @@ def derive(cat: Catalog, up: Upstream, pid: str, version: str) -> Derivation:
 
     build = entry.get("build")
     if build:
-        d.verify.append(f"build.base: confirm the base image docker/Dockerfile uses at {tag} and pin it by digest")
+        dockerfile = str(build.get("dockerfile"))
+        stages = re.findall(r"(?mi)^FROM\s+(?:--\S+\s+)*(\S+)", up.file(repo, tag, dockerfile) or "")
+        if not stages or not re.search(r"@sha256:[0-9a-f]{64}$", stages[-1]):
+            raise Failure(f"{repo}@{tag} {dockerfile}: the final stage has no digest-pinned base image")
+        before, build["base"] = str(build.get("base")), stages[-1]
+        d.resolved.append(f"build.base {build['base']} ({dockerfile})")
+        d.verify.append(f"build.base = {build['base']}{'' if before == build['base'] else f' (was {before})'}, read from {dockerfile}: confirm the runtime stage and its user")
     if entry.get("migrations"):
-        d.verify.append("migrations: read the upgrade notes between the two releases")
-    declarations(cat, up, pid, tag, d)
+        d.verify.append(f"migrations: carried ({json.dumps(entry['migrations'])}); read the upgrade notes up to {tag} and correct what changed")
+    declarations(cat, up, pid, tag, d, migration_edge)
     return d
 
 
@@ -581,8 +641,10 @@ def insert_version(path: Path, entry: dict) -> None:
     path.write_text("".join(lines[: at + 1]) + block + "".join(lines[at + 1 :]), encoding="utf-8")
 
 
-def suite_document(sid: str, base: dict, members: dict[str, str], cat: Catalog, today: str) -> str:
+def suite_document(sid: str, members: dict[str, str], cat: Catalog, today: str) -> str:
     evidence = []
+    build = (cat.entry("edge", members["edge"]) or {}).get("buildIdentity")
+    identity = [f"CP and DP must run the identical build identity {build}."] if build else []
     for pid in PRODUCT_ORDER:
         if pid not in members or pid == "edge":
             continue
@@ -603,16 +665,17 @@ def suite_document(sid: str, base: dict, members: dict[str, str], cat: Catalog, 
             "anchor": {"product": "edge", "version": members["edge"]},
             "products": {pid: members[pid] for pid in PRODUCT_ORDER if pid in members},
             "evidence": evidence,
-            "upgradeFrom": [base["metadata"]["id"]],
+            "upgradeFrom": [],
             "supportStatus": "supported",
             "endOfSupport": None,
-            "notes": [f"Generated by scripts/suite-release.py on {today} from published upstream releases (ADR-0012)."],
+            "notes": [f"Generated by scripts/suite-release.py on {today} from published upstream releases (ADR-0012)."] + identity,
         },
     }
     header = (
         f"# Suite release {sid}. Generated by scripts/suite-release.py from published upstream releases;\n"
         "# every pairing below is declared by the product at its release tag (evidence). The channel\n"
         "# stays candidate until `scripts/suite-release.py promote` makes it the current suite.\n"
+        "# upgradeFrom stays empty until `allow-upgrade` records a rehearsed upgrade and recovery.\n"
     )
     return header + dump(doc)
 
@@ -642,6 +705,8 @@ def suite_facts(cat: Catalog, suite: dict) -> dict[str, str]:
         facts[f"{pid}.tag"] = str(e["tag"])
         facts[f"{pid}.commit"] = str(e["commit"])
         facts[f"{pid}.commit7"] = str(e["commit"])[:7]
+        if e.get("buildIdentity"):
+            facts[f"{pid}.buildIdentity"] = str(e["buildIdentity"])
         for chart in e.get("charts") or []:
             if chart.get("vendoredPath"):
                 facts[f"{pid}.chart.{chart['name']}"] = str(chart["vendoredPath"])
@@ -796,11 +861,20 @@ def print_derivation(pid: str, d: Derivation) -> None:
                 print(f"  - {item}")
 
 
-def add_version(root: Path, up: Upstream, pid: str, version: str) -> Derivation:
+def differences(old, new, path: str = "") -> list[str]:
+    """Paths at which two catalog entries differ (declaredIn is a note, not a fact)."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        return [x for k in dict.fromkeys([*old, *new]) if k != "declaredIn" for x in differences(old.get(k), new.get(k), f"{path}.{k}".lstrip("."))]
+    if isinstance(old, list) and isinstance(new, list) and len(old) == len(new):
+        return [x for i, (a, b) in enumerate(zip(old, new)) for x in differences(a, b, f"{path}[{i}]")]
+    return [] if str(old) == str(new) else [f"{path}: catalog has {old!r}, upstream gives {new!r}"]
+
+
+def add_version(root: Path, up: Upstream, pid: str, version: str, migration_edge: str | None = None) -> Derivation:
     cat = Catalog.load(root)
     if cat.entry(pid, version) is not None:
         raise Failure(f"catalog/products/{pid}.yaml already has {version}")
-    d = derive(cat, up, pid, version)
+    d = derive(cat, up, pid, version, migration_edge)
     if d.actions:
         print_derivation(pid, d)
         raise Failure(f"{pid} {version} needs the steps under 'required first' before it can be added")
@@ -840,7 +914,7 @@ def cmd_status(root: Path, up: Upstream) -> int:
     return 1 if newer else 0
 
 
-def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], base_id: str | None) -> int:
+def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], base_id: str | None, migration_edge: str | None = None) -> int:
     if not SUITE_ID.match(sid):
         raise Failure(f"suite id {sid!r} must look like YYYY.MM.N")
     cat = Catalog.load(root)
@@ -864,16 +938,35 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
         if pid not in members or not version:
             raise Failure(f"--set {item!r}: expected product=version for a product of the suite")
         wanted[pid] = version
+    # Resolve everything in memory first: a refused run writes nothing. Every product whose version
+    # differs from the base suite is derived, entries an earlier run or a person added included, so
+    # the checklist is complete and an entry that no longer matches upstream is refused.
     verify: list[str] = []
+    reviews: list[str] = []
+    added: list[tuple[str, dict]] = []
+    blocked: list[str] = []
     for pid in PRODUCT_ORDER:
-        if pid not in wanted:
+        if pid not in wanted or wanted[pid] == members[pid]:
             continue
-        if Catalog.load(root).entry(pid, wanted[pid]) is None:
-            d = add_version(root, up, pid, wanted[pid])
-            print(f"added {pid} {wanted[pid]} to catalog/products/{pid}.yaml")
-            verify += [f"{pid}: {v}" for v in d.verify]
+        existing = cat.entry(pid, wanted[pid])
+        d = derive(cat, up, pid, wanted[pid], migration_edge)
+        need = d.entry.get("contracts")
+        if pid not in ("contracts", "edge") and need not in (None, "none", members.get("contracts")):
+            # adding that contracts entry would not help: the suite pins one contracts release
+            d.actions = [a for a in d.actions if not a.startswith(f"add {need} first")]
+            blocked.append(f"{pid} {wanted[pid]}: uses {need}, the suite would pin {members.get('contracts')}; wait for the lagging product's release or pin matching versions with --set")
+        blocked += [f"{pid} {wanted[pid]}: {a}" for a in d.actions]
+        if existing is None:
+            added.append((pid, d.entry))
+            cat.products[pid]["spec"]["versions"].insert(0, d.entry)
+        else:
+            blocked += [f"{pid} {wanted[pid]}: catalog/products/{pid}.yaml differs from upstream at {x}; correct or remove the entry" for x in differences(existing, d.entry)]
+        verify += [f"{pid}: {v}" for v in d.verify]
+        old = cat.entry(pid, members[pid]) or {}
+        reviews.append(f"{TOOL} review {pid} {old.get('tag')} {d.entry['tag']}")
         members[pid] = wanted[pid]
-    cat = Catalog.load(root)
+    if blocked:
+        raise Failure("required first (nothing was written):\n  " + "\n  ".join(blocked))
     problems = []
     for pid, version in members.items():
         e = cat.entry(pid, version) or {}
@@ -883,32 +976,38 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
         if e.get("contracts") not in (None, "none") and "contracts" in members and e["contracts"] != members["contracts"]:
             problems.append(f"{pid} {version} uses {e['contracts']}, the suite would pin {members['contracts']}")
     if problems:
-        raise Failure("the products do not declare one compatible set:\n  " + "\n  ".join(problems) + "\nwait for the lagging product's release or pin its matching version with --set")
+        raise Failure("the products do not declare one compatible set:\n  " + "\n  ".join(problems) + "\nwait for the lagging product's release or pin its matching version with --set (nothing was written)")
     anvil = cat.entry("anvil", members.get("anvil", "")) or {}
     if anvil and "alloy" in members and "alloy" not in (anvil.get("requires") or {}):
-        # also when the Anvil entry was added by an earlier (refused) run: nothing checks this pairing
+        # nothing checks this pairing, whether or not the Anvil version changed
         verify.append(f"anvil {members['anvil']}: declares no Alloy pairing (its fixture PIN is provenance only): import a diagnostic report from Alloy {members['alloy']} into it before promoting")
     today = datetime.date.today().isoformat()
     path = root / "catalog" / "releases" / f"{sid}.yaml"
-    path.write_text(suite_document(sid, base, members, cat, today), encoding="utf-8")
-    print(f"wrote {path.relative_to(root)} (channel: candidate, upgradeFrom: [{base['metadata']['id']}])")
+    for pid, entry in added:
+        insert_version(root / "catalog" / "products" / f"{pid}.yaml", entry)
+        print(f"added {pid} {entry['version']} to catalog/products/{pid}.yaml")
+    path.write_text(suite_document(sid, members, cat, today), encoding="utf-8")
+    print(f"wrote {path.relative_to(root)} (channel: candidate, upgradeFrom: [])")
     # the generated compatibility matrix lists candidates too; keep `make catalog` green
     regenerate_docs(root)
-    print_checklist(verify, sid)
+    print_checklist(verify, reviews, sid, str(base["metadata"]["id"]))
     return 0
 
 
-def print_checklist(verify: list[str], sid: str) -> None:
+def print_checklist(verify: list[str], reviews: list[str], sid: str, base_id: str) -> None:
     print("\nverify by hand:")
     for item in verify or ["(nothing beyond the list below)"]:
         print(f"  - {item}")
     print(
         "\nnext steps (docs/guides/new-suite-release.md):\n"
         "  1. make catalog-online       re-resolve every digest and checksum\n"
-        f"  2. scripts/suite-release.py review <product> <old-tag> <new-tag>   per changed product\n"
-        "  3. read each product's release notes; keep upgradeFrom only if an in-place upgrade is supported\n"
-        f"  4. scripts/suite-release.py promote {sid}   then make check and the e2e suites\n"
-        "  5. add a dated record under docs/qualification/ before claiming any status for the new suite"
+        "  2. re-verify citations, per changed product:\n"
+        + "".join(f"       {r}\n" for r in reviews)
+        + "  3. read each product's release notes and correct the carried fields above\n"
+        f"  4. {TOOL} promote {sid}   then make check and the e2e suites\n"
+        "  5. add a dated record under docs/qualification/ before claiming any status for the new suite\n"
+        f"  6. no stack can upgrade in place yet: rehearse {base_id} to {sid} and its recovery, record both, then\n"
+        f"       {TOOL} allow-upgrade {sid} {base_id} --evidence docs/qualification/<record>.md"
     )
 
 
@@ -927,12 +1026,42 @@ def cmd_promote(root: Path, sid: str) -> int:
     if not path.is_file():
         raise Failure(f"no catalog/releases/{sid}.yaml")
     text = path.read_text(encoding="utf-8")
+    unproven = upgrade_evidence.suite_problems(root, yaml.safe_load(text))
+    if unproven:
+        raise Failure(f"{path.relative_to(root)} advertises an upgrade without recorded evidence:\n  " + "\n  ".join(unproven))
     new, n = re.subn(r"(?m)^(  channel: )candidate$", r"\1stable", text)
     if n != 1:
         raise Failure(f"{path.relative_to(root)} is not a candidate (no 'channel: candidate' line)")
     path.write_text(new, encoding="utf-8")
     print(f"{sid} is now stable")
     return cmd_sync(root, check=False)
+
+
+def cmd_allow_upgrade(root: Path, sid: str, from_id: str, record: str) -> int:
+    cat = Catalog.load(root)
+    for s in (sid, from_id):
+        if s not in cat.suites:
+            raise Failure(f"no catalog/releases/{s}.yaml")
+    if suite_key(from_id) >= suite_key(sid):
+        raise Failure(f"{from_id} is not older than {sid}: a move to an older suite is a restore (ADR-0011)")
+    why = upgrade_evidence.problem(root, record, from_id, sid)
+    if why:
+        raise Failure(f"no recorded evidence for {from_id} to {sid}: {why}")
+    spec = cat.suites[sid]["spec"]
+    listed = [str(s) for s in spec.get("upgradeFrom") or []]
+    if from_id not in listed:
+        listed.append(from_id)
+    proven = {**{str(k): v for k, v in (spec.get("upgradeEvidence") or {}).items()}, from_id: record}
+    path = root / "catalog" / "releases" / f"{sid}.yaml"
+    text = re.sub(r"(?m)^  upgradeEvidence:.*\n(?:    .*\n)*", "", path.read_text(encoding="utf-8"))
+    block = f"  upgradeFrom: {json.dumps(listed)}\n  upgradeEvidence: {json.dumps(proven)}\n"
+    text, n = re.subn(r"(?m)^  upgradeFrom:.*\n(?:  +- .*\n)*", lambda _: block, text)
+    if n != 1:
+        raise Failure(f"{path.relative_to(root)} has no single 'upgradeFrom:' line")
+    path.write_text(text, encoding="utf-8")
+    print(f"{sid} now upgrades in place from {', '.join(listed)} (evidence: {record})")
+    regenerate_docs(root)
+    return 0
 
 
 def cmd_sync(root: Path, check: bool) -> int:
@@ -942,7 +1071,7 @@ def cmd_sync(root: Path, check: bool) -> int:
         print(f"{f.path}:{f.line}: {f.found} -> {f.expected} ({f.why})")
     if check:
         if findings:
-            print(f"suite-release: {len(findings)} pin(s) are not on the current suite {suite}; run scripts/suite-release.py sync")
+            print(f"suite-release: {len(findings)} pin(s) are not on the current suite {suite}; run {TOOL} sync")
             return 1
         print(f"suite-release: every pin outside catalog/ follows the current suite {suite}")
         return 0
@@ -964,8 +1093,8 @@ def cmd_review(root: Path, up: Upstream, pid: str, base: str, head: str) -> int:
         raise Failure(f"unknown product {pid!r}")
     repo = cat.repo(pid)
     name = repo.split("/")[-1]
-    changed, truncated = up.changed_files(repo, base, head)
-    changed_set = set(changed)
+    old, new = up.tree(repo, base), up.tree(repo, head)
+    changed_set = {path for path in {*old, *new} if old.get(path) != new.get(path)}
     sources = [str(s).split()[0] for s in (cat.products[pid].get("spec") or {}).get("sources") or []]
     hits = [f"catalog/products/{pid}.yaml: sources: {s}" for s in sources if s in changed_set]
     for rel in tracked_files(root):
@@ -976,7 +1105,7 @@ def cmd_review(root: Path, up: Upstream, pid: str, base: str, head: str) -> int:
         for m in CITATION.finditer(text):
             if m.group(1) == name and m.group(2) == base and m.group(3) in changed_set:
                 hits.append(f"{rel}:{text.count(chr(10), 0, m.start()) + 1}: cites {m.group(0)}")
-    print(f"{repo} {base}...{head}: {len(changed)} file(s) changed{' (truncated by GitHub at 300)' if truncated else ''}")
+    print(f"{repo} {base}...{head}: {len(changed_set)} file(s) changed")
     for h in hits:
         print(f"  re-verify {h}")
     if not hits:
@@ -992,11 +1121,17 @@ def main(argv: list[str] | None = None, root: Path = ROOT, up: Upstream | None =
         p = sub.add_parser(name)
         p.add_argument("product")
         p.add_argument("version")
+        p.add_argument("--migration-edge", metavar="VERSION")
     p = sub.add_parser("new")
     p.add_argument("suite")
     p.add_argument("--latest", action="store_true")
     p.add_argument("--set", action="append", default=[], metavar="PRODUCT=VERSION")
     p.add_argument("--from", dest="base")
+    p.add_argument("--migration-edge", metavar="VERSION")
+    p = sub.add_parser("allow-upgrade")
+    p.add_argument("suite")
+    p.add_argument("from_suite")
+    p.add_argument("--evidence", required=True, metavar="RECORD")
     p = sub.add_parser("promote")
     p.add_argument("suite")
     p = sub.add_parser("sync")
@@ -1011,15 +1146,17 @@ def main(argv: list[str] | None = None, root: Path = ROOT, up: Upstream | None =
         if args.command == "status":
             return cmd_status(root, up)
         if args.command == "derive":
-            print_derivation(args.product, derive(Catalog.load(root), up, args.product, args.version))
+            print_derivation(args.product, derive(Catalog.load(root), up, args.product, args.version, args.migration_edge))
             return 0
         if args.command == "add-version":
-            d = add_version(root, up, args.product, args.version)
+            d = add_version(root, up, args.product, args.version, args.migration_edge)
             print_derivation(args.product, d)
             print(f"\nadded to catalog/products/{args.product}.yaml")
             return 0
         if args.command == "new":
-            return cmd_new(root, up, args.suite, args.latest, args.set, args.base)
+            return cmd_new(root, up, args.suite, args.latest, args.set, args.base, args.migration_edge)
+        if args.command == "allow-upgrade":
+            return cmd_allow_upgrade(root, args.suite, args.from_suite, args.evidence)
         if args.command == "promote":
             return cmd_promote(root, args.suite)
         if args.command == "sync":
