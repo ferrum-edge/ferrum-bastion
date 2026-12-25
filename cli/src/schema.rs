@@ -3,6 +3,8 @@
 
 use crate::embedded;
 use crate::error::{BastionError, Category, Diagnostic, Result};
+use jsonschema::ValidationError;
+use jsonschema::error::ValidationErrorKind;
 use serde_json::Value;
 
 pub const STACK_SCHEMA_PATH: &str = "schemas/ferrum-stack.v1alpha1.schema.json";
@@ -30,12 +32,31 @@ pub fn validate(
             } else {
                 pointer.clone()
             };
-            Diagnostic::error(code, Category::Validation, format!("{prefix}: {err}")).path(shown)
+            Diagnostic::error(
+                code,
+                Category::Validation,
+                format!("{prefix}: {}", describe(&err)),
+            )
+            .path(shown)
         })
         .collect();
     out.sort_by(|a, b| a.path.cmp(&b.path).then(a.message.cmp(&b.message)));
     out.dedup();
     Ok(out)
+}
+
+/// What the schema expects, without the rejected value: the stack may hold a credential where a
+/// reference belongs, and nothing has registered it for redaction yet. The diagnostic's path names
+/// the field. Inside a secret reference the names of unknown properties are left out as well
+/// (`{my-password}` is a mapping with that name as its key).
+fn describe(err: &ValidationError) -> String {
+    let in_secret_ref = err.schema_path().as_str().contains("/secretRef/");
+    match err.kind() {
+        ValidationErrorKind::AdditionalProperties { .. } if in_secret_ref => {
+            "Additional properties are not allowed (names not shown)".to_string()
+        }
+        _ => err.masked().to_string(),
+    }
 }
 
 /// The embedded stack schema.
@@ -73,5 +94,57 @@ mod tests {
             "{paths:?}"
         );
         assert!(paths.contains(&"/spec".to_string()), "{paths:?}");
+    }
+
+    /// A credential written where a reference belongs is never repeated, at any depth.
+    #[test]
+    fn messages_never_hold_the_rejected_value() {
+        let schema = stack_schema().unwrap();
+        let literal = "not-a-reference-0123456789";
+        let mut paths = Vec::new();
+        for (at, value) in [
+            ("secrets", json!({"edgeAdminJwt": literal})),
+            ("secrets", json!({"edgeAdminJwt": [literal]})),
+            ("secrets", json!({"edgeAdminJwt": {literal: null}})),
+            ("secrets", json!({"edgeAdminJwt": {"value": literal}})),
+            ("secrets", json!({"edgeAdminJwt": {"env": literal}})),
+            ("secrets", json!({"edgeAdminJwt": {"generate": literal}})),
+            (
+                "secrets",
+                json!({"edgeAdminJwt": {"env": "A", "file": literal}}),
+            ),
+            (
+                "secrets",
+                json!({"edgeAdminJwt": {"aws": {"secretId": "x", literal: 1}}}),
+            ),
+            ("secrets", json!(literal)),
+            (
+                "databases",
+                json!({"edge": {"engine": "postgres", "ownership": "referenced", "url": literal}}),
+            ),
+            (
+                "products",
+                json!({"edge": {"frontendTls": {"mode": "existing", "keyFile": literal}}}),
+            ),
+        ] {
+            let mut doc = json!({
+                "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+                "kind": "FerrumStack",
+                "metadata": {"name": "shop", "organization": "acme"},
+                "spec": {"suite": "2026.12.0", "profile": "gateway", "environments": [
+                    {"name": "dev", "targets": [{"name": "local", "type": "compose"}]}
+                ]}
+            });
+            assert_eq!(validate(&schema, &doc, "X", "schema").unwrap(), []);
+            doc["spec"][at] = value;
+            let d = validate(&schema, &doc, "X", "schema").unwrap();
+            assert!(!d.is_empty(), "{doc:#}");
+            assert!(!format!("{d:?}").contains(literal), "{d:#?}");
+            paths.push(format!("{} {}", d[0].path.clone().unwrap(), d[0].message));
+        }
+        assert_eq!(
+            paths[0],
+            r#"/spec/secrets/edgeAdminJwt schema: value is not of type "object""#
+        );
     }
 }
