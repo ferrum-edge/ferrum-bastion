@@ -280,6 +280,34 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+/// [`write_atomic`], unless `path` already is that file: a regular file (not a symlink to one)
+/// with exactly this content and mode. Returns whether it was written.
+pub fn write_if_changed(path: &Path, data: &[u8], mode: u32) -> Result<bool> {
+    if is_file_with(path, data, mode) {
+        return Ok(false);
+    }
+    write_atomic(path, data, Some(mode)).map(|()| true)
+}
+
+/// Whether `path` is a regular file (symlinks are not followed) with exactly this content and
+/// mode. What cannot be read is not.
+pub fn is_file_with(path: &Path, data: &[u8], mode: u32) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64 && has_mode(&m, mode))
+        && fs::read(path).is_ok_and(|b| b == data)
+}
+
+#[cfg(unix)]
+fn has_mode(m: &fs::Metadata, mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o7777 == mode
+}
+
+#[cfg(not(unix))]
+fn has_mode(_m: &fs::Metadata, _mode: u32) -> bool {
+    true
+}
+
 /// Sequence number of [`write_atomic`]'s temp files within this process.
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 

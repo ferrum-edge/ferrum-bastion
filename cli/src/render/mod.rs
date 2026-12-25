@@ -16,7 +16,9 @@ use crate::load::LoadedStack;
 use crate::lock::{BASTION_VERSION, Lock};
 use crate::model::{API_VERSION, Effective, Target, TargetType};
 use crate::state::StateDir;
-use crate::util::{create_dir, pretty_json, sha256_hex, to_yaml, write_atomic};
+use crate::util::{
+    create_dir, is_file_with, pretty_json, sha256_hex, to_yaml, write_atomic, write_if_changed,
+};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,10 @@ impl RenderedFile {
             executable: true,
             generated: true,
         }
+    }
+    /// The mode it is written with.
+    fn mode(&self) -> u32 {
+        if self.executable { 0o755 } else { 0o644 }
     }
 }
 
@@ -545,10 +551,7 @@ pub fn write_target_scoped(
                 RenderScope::Full => true,
             };
             if remove && safe_rel(f) {
-                let p = dir.join(f);
-                if p.is_file() {
-                    std::fs::remove_file(&p).map_err(|e| BastionError::io(p.display(), e))?;
-                }
+                remove_stale(dir, f, &files)?;
             }
         }
         remove_empty_dirs(dir);
@@ -562,12 +565,7 @@ pub fn write_target_scoped(
                 format!("refusing to write outside the render directory: {}", f.path),
             ));
         }
-        let p = dir.join(&f.path);
-        write_atomic(
-            &p,
-            &f.contents,
-            Some(if f.executable { 0o755 } else { 0o644 }),
-        )?;
+        write_if_changed(&dir.join(&f.path), &f.contents, f.mode())?;
     }
 
     let mut sums = Map::new();
@@ -668,11 +666,7 @@ pub fn write_target_scoped(
         }
         _ => {}
     }
-    write_atomic(
-        &dir.join(MANIFEST_FILE),
-        pretty_json(&mf).as_bytes(),
-        Some(0o644),
-    )?;
+    write_if_changed(&dir.join(MANIFEST_FILE), pretty_json(&mf).as_bytes(), 0o644)?;
     Ok(diags)
 }
 
@@ -732,8 +726,21 @@ fn has_non_marker_entries(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Remove the file `rel` of a previous render, unless `files` holds it exactly as it is on disk
+/// (content, mode and file type): that one is left alone, neither removed nor written again.
+fn remove_stale(dir: &Path, rel: &str, files: &[RenderedFile]) -> Result<()> {
+    let p = dir.join(rel);
+    let current = files
+        .iter()
+        .any(|f| f.path == rel && is_file_with(&p, &f.contents, f.mode()));
+    if !current && p.is_file() {
+        std::fs::remove_file(&p).map_err(|e| BastionError::io(p.display(), e))?;
+    }
+    Ok(())
+}
+
 /// Write a target render into `dir`. Files of a previous Bastion render (listed in its
-/// `bastion.render.json`) are replaced; other files (Terraform state, `.terraform/`) are
+/// `bastion.render.json`) are replaced, those that already are as rendered kept; other files (Terraform state, `.terraform/`) are
 /// kept. A non-empty directory without `bastion.render.json` is never touched.
 pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
     if dir.exists() {
@@ -742,11 +749,7 @@ pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
             Some(old) => {
                 for f in old {
                     if safe_rel(&f) {
-                        let p = dir.join(&f);
-                        if p.is_file() {
-                            std::fs::remove_file(&p)
-                                .map_err(|e| BastionError::io(p.display(), e))?;
-                        }
+                        remove_stale(dir, &f, &tr.files)?;
                     }
                 }
                 remove_empty_dirs(dir);
@@ -771,12 +774,7 @@ pub fn write_target_dir(dir: &Path, tr: &TargetRender) -> Result<()> {
                 format!("refusing to write outside the render directory: {}", f.path),
             ));
         }
-        let p = dir.join(&f.path);
-        write_atomic(
-            &p,
-            &f.contents,
-            Some(if f.executable { 0o755 } else { 0o644 }),
-        )?;
+        write_if_changed(&dir.join(&f.path), &f.contents, f.mode())?;
     }
     Ok(())
 }
