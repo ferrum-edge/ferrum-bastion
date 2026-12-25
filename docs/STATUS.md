@@ -4,8 +4,8 @@ The single implementation-status document for Ferrum Bastion (ADR-0009). It says
 was exercised against real infrastructure, and what does not exist. A change that adds, removes or
 re-qualifies a capability updates this file in the same commit.
 
-Last updated: 2026-12-07 (branch `feat/bastion-foundation`, not yet released; suite release
-`2026.12.0`).
+Last updated: 2026-12-25 (version 1.4.0; suite release `2026.12.0`). A version is released only when
+the [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists it.
 
 Status words follow ADR-0009 ([qualification.md](architecture/qualification.md)):
 
@@ -35,6 +35,9 @@ Kubernetes bundle run from `fe0c1df` in
 standalone Compose bundle run from `b0ebb7b` in
 [qualification/2026-12-08-local-35.md](qualification/2026-12-08-local-35.md), one arm64 workstation,
 no cloud).
+
+These runs used the PostgreSQL image pinned before 2026-12-25. The image pinned now has the same
+PostgreSQL 16.16 on a newer Alpine Linux (3.25.1 instead of 3.24.4); no recorded run has used it.
 
 ## CLI commands
 
