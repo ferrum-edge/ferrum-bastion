@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `verify` and `drift` list in `targets[]` which deployment each target was checked against
+  (`baseline`, `runId`, `reason`, `pendingRun`, `inStack`).
+- `plan` shows the diagnostics of rendering the selected targets, as `render` does, in text and
+  JSON.
+- BST-2006: `lock`, `render`, `plan` and `deploy` refuse a Nexus image known to be built from
+  another commit than the suite pins. A Compose deployment refuses a local Nexus tag that no longer
+  names the recorded build.
+- `suite-release.py allow-upgrade` lists an upgrade path only with a recorded upgrade and recovery;
+  `make catalog` checks the record. `suite-release.py new --migration-edge` records the Edge version
+  a Migration release was verified against.
+- An installation guide for released programs and bundles, with verification of single downloads on
+  Linux and macOS.
+- `examples/kubernetes-evaluation`, a Kubernetes quick start that needs no load balancer, operator
+  or registry.
+- A support, versioning and deprecation policy for 1.x (ADR-0013), with tests that record the
+  command line, the documented JSON fields and the stack schema.
+- `release.py verify`, a read-only check of a whole release draft for maintainers, and a release
+  rehearsal workflow that builds and tests everything up to the draft without a tag, a signature or
+  a release.
 - Verified product catalog for the Ferrum Edge v1.0 family and suite release `2026.12.0`.
 - Per-target ownership bindings across independent state directories: Kubernetes namespaces record
   `ConfigMap/ferrum-bastion-target` (`data.target`, enforced by both the CLI and rendered standalone
@@ -173,6 +192,30 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- `verify` and `drift` check the last successful deployment, not the stack as edited since. They
+  accept a baseline only if the deployment record names it, and inspect a cluster or Docker daemon
+  only if it is the one that was deployed to. Otherwise `verify` exits 4 and `drift` reports
+  `not-checked`; neither reports the target in sync. A target that left the stack without being
+  destroyed is still checked. State written by an earlier build has no such baseline until the next
+  successful `deploy` or `apply`.
+- `deploy`, `provision` and `apply` start the next target of a wave as soon as a slot is free
+  instead of waiting for a whole group of `maxParallel` targets (#112). The run record is saved once
+  per step transition, and concurrent targets share saves (#113).
+- A failed command whose output Bastion does not parse is explained from the last 1 MiB of each
+  output stream; a cut within the lines shown is marked `[earlier output truncated]` (#115).
+- A repeat render leaves files that are already as rendered in place (#114). `drift` reads the live
+  workloads of a Kubernetes target with one `kubectl` call (#117). `status` and `history` no longer
+  hold the whole history in memory; validation compiles the stack schema once and merges each
+  environment at most once; redaction values are sorted once per registration (#111, #103, #116).
+- New suites start with an empty `upgradeFrom`, and recording an upgrade path no longer changes a
+  suite's lock digest. `suite-release.py new` writes nothing unless every value resolves and the
+  products form one compatible set, and its checklist always covers every changed product.
+- End-to-end and integration tests read their versions, commits and digests from the current suite.
+- Linux programs are built for glibc 2.28 or later; macOS programs are tested on macOS 15, on Apple
+  silicon and Intel. The bundles archive also contains the documentation, `cloud-native/`, the
+  scripts and the tests.
+- A rerun of the release workflow completes an interrupted draft, and verifies its checksums,
+  signature and provenance.
 - The `opus-agents` skill dispatches Claude Opus 5.6 (`claude-opus-5-6[1m]`) instead of Opus 5.5.
 - README header: the new Ferrum Bastion logo (`docs/ferrum_bastion.png`; the old `docs/ferrum_bastion.svg` source is
   removed), a bold tagline, status, edition and native-tool badges, quick links, and a Related projects
@@ -251,6 +294,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A run whose record cannot be saved stops with BST-5015 (exit 1) instead of going on unrecorded
+  (#113).
+- After an interrupt no further target or step starts, and the run exits 1 with BST-6005 also when
+  some targets had succeeded; it was exit 4 (#112).
+- `drift` reports what it could not read as `not-checked` instead of drifted or missing: a workload
+  read incompletely (#117), a Helm call that failed, timed out or returned malformed output, a
+  workload list without items, and infrastructure it cannot compare. It compares workloads also when
+  the Helm values cannot be read.
+- `verify` after a failed run expects the hosts and endpoints of the last successful one.
+- `build nexus` no longer falls back to the current suite when the stack is missing where named
+  (also with `--env` alone), unreadable or invalid.
+- The upgrade guide: Foundry has no database, Nexus needs an explicit migration with every instance
+  stopped, and recovery restores a paired backup, environment by environment in promotion order.
+  Blueprint-installed fleets have no in-place upgrade.
+- `suite-release.py review` fails on an incomplete upstream comparison instead of reporting a
+  partial one, and `new` refuses products tested with another Edge image and entries that name
+  another release.
+- The pipeline installer works with Bash 3.2, the version macOS ships.
+- The Helm hand install has the complete Nexus build command, creates the oauth2-proxy and Ingress
+  certificate Secrets, names the cluster in every command, and stops at the first failure.
 - Generated YAML quotes strings that YAML 1.1 readers such as Ansible take for another type (`no`,
   `on`, `2026-12-25`, `12:30:45`, `1_000`), and `init` writes the stack and organization names as
   strings (#109).
