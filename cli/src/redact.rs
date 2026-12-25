@@ -3,7 +3,7 @@
 use base64::Engine as _;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -37,7 +37,22 @@ impl fmt::Display for SecretValue {
 /// base64 forms, as printed by `kubectl`) from any text before display or recording.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    values: Arc<Mutex<BTreeSet<String>>>,
+    values: Arc<Mutex<Values>>,
+}
+
+#[derive(Debug, Default)]
+struct Values {
+    set: BTreeSet<String>,
+    /// `set`, longest first; dropped when a value is registered and made again on the next use.
+    ordered: Option<Arc<Vec<String>>>,
+}
+
+impl Values {
+    fn insert(&mut self, v: String) {
+        if self.set.insert(v) {
+            self.ordered = None;
+        }
+    }
 }
 
 /// Values shorter than this are not redacted (they would mangle unrelated output); every
@@ -47,6 +62,33 @@ const MIN_LEN: usize = 6;
 /// Lines of a multi-line value shorter than this are not registered on their own (a short
 /// line, like the tail of a PEM body, would mangle unrelated output).
 const MIN_LINE_LEN: usize = 16;
+
+/// Bytes [`Redactor::after_cut`] compares at most (a few milliseconds): thousands of values of
+/// usual length fit in many times over.
+const MAX_CUT_WORK: usize = 16 * 1024 * 1024;
+
+/// The end of a value that begins before `start` and ends after it, if there is one. `None` when
+/// `work`, the bytes compared so far, passes [`MAX_CUT_WORK`].
+fn value_across(
+    text: &[u8],
+    values: &[String],
+    start: usize,
+    work: &mut usize,
+) -> Option<Option<usize>> {
+    for v in values.iter().map(String::as_bytes) {
+        for at in start.saturating_sub(v.len() - 1)..start {
+            let same = text[at..].iter().zip(v).take_while(|(a, b)| a == b).count();
+            *work += same + 1;
+            if *work > MAX_CUT_WORK {
+                return None;
+            }
+            if same == v.len() {
+                return Some(Some(at + same));
+            }
+        }
+    }
+    Some(None)
+}
 
 impl Redactor {
     pub fn new() -> Self {
@@ -65,7 +107,7 @@ impl Redactor {
             return;
         }
         let b64 = |x: &str| base64::engine::general_purpose::STANDARD.encode(x.as_bytes());
-        let mut set = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = self.lock();
         set.insert(v.to_string());
         set.insert(b64(v));
         if v != value {
@@ -85,18 +127,59 @@ impl Redactor {
         self.add(s.expose());
     }
 
+    fn lock(&self) -> MutexGuard<'_, Values> {
+        self.values.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every value registered so far, longest first, so a secret containing another secret is
+    /// fully replaced. Sorted once per set of values; the lock is not held while text is scanned.
+    fn ordered(&self) -> Arc<Vec<String>> {
+        let mut values = self.lock();
+        if let Some(o) = &values.ordered {
+            return Arc::clone(o);
+        }
+        let mut v: Vec<String> = values.set.iter().cloned().collect();
+        v.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        let o = Arc::new(v);
+        values.ordered = Some(Arc::clone(&o));
+        o
+    }
+
     pub fn redact(&self, text: &str) -> String {
-        let set = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        let mut values: Vec<&String> = set.iter().collect();
-        // Longest first so a secret containing another secret is fully replaced.
-        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
         let mut out = text.to_string();
-        for v in values {
+        for v in self.ordered().iter() {
             if out.contains(v.as_str()) {
                 out = out.replace(v.as_str(), REDACTED);
             }
         }
         out
+    }
+
+    /// The part of `text` that is safe to redact and show when an unknown beginning of it was cut
+    /// off. The cut may have gone through a registered value, whose remaining end matches nothing:
+    /// as many bytes as such a remainder can have are dropped, and the rest of any whole value
+    /// that would then be cut in turn. `None` when no such part is found: the text is too short
+    /// to tell, or the search (values that overlap each other again and again) reached
+    /// [`MAX_CUT_WORK`]. Nothing of the text may be shown then.
+    pub fn after_cut<'t>(&self, text: &'t str) -> Option<&'t str> {
+        let values = self.ordered();
+        let Some(longest) = values.first().map(String::len) else {
+            return Some(text);
+        };
+        if text.len() < longest.saturating_mul(2) {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut start = longest - 1;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut work = 0usize;
+        // Move past every value that begins before `start` and ends after it.
+        while let Some(end) = value_across(bytes, &values, start, &mut work)? {
+            start = end;
+        }
+        text.get(start..)
     }
 
     /// Redact every string (and object key) of a JSON document.
@@ -117,7 +200,7 @@ impl Redactor {
     }
 
     pub fn len(&self) -> usize {
-        self.values.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().set.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -226,5 +309,109 @@ mod tests {
         let c = r.clone();
         c.add("shared-secret-value");
         assert_eq!(r.redact("shared-secret-value"), REDACTED);
+    }
+
+    /// The ordered values are shared by every use until another value is registered, which the
+    /// next use sees, from any clone.
+    #[test]
+    fn values_are_sorted_once_per_registration() {
+        let r = Redactor::new();
+        r.add("first-secret-value");
+        let doc = serde_json::json!({"a first-secret-value": ["first-secret-value", {"b": "x"}]});
+        let before = r.ordered();
+        let out = r.redact_value(&doc).to_string();
+        assert!(!out.contains("first-secret"), "{out}");
+        assert!(Arc::ptr_eq(&before, &r.ordered()));
+        // Registering a known value again changes nothing.
+        r.add("first-secret-value");
+        assert!(Arc::ptr_eq(&before, &r.ordered()));
+        r.clone().add("second-secret-value-longer");
+        assert!(!Arc::ptr_eq(&before, &r.ordered()));
+        assert_eq!(r.redact("second-secret-value-longer"), REDACTED);
+        assert!(r.ordered().windows(2).all(|w| w[0].len() >= w[1].len()));
+    }
+
+    /// A value is redacted by every use that starts after its registration returned.
+    #[test]
+    fn concurrent_registrations_are_visible_at_once() {
+        let r = Redactor::new();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let r = r.clone();
+                s.spawn(move || {
+                    for i in 0..50 {
+                        let v = format!("secret-of-thread-{t}-number-{i:03}");
+                        r.add(&v);
+                        assert_eq!(r.redact(&v), REDACTED);
+                    }
+                });
+            }
+        });
+        assert_eq!(r.ordered().len(), r.len());
+    }
+
+    /// Wherever output is cut, no part of a value (or of its base64 form, or of a short line of
+    /// a multi-line value) that was whole in the output is shown.
+    #[test]
+    fn no_part_of_a_value_survives_a_cut() {
+        let r = Redactor::new();
+        let secret = "S3CR3T-abcdefghij-0123456789"; // gitleaks:allow (test stand-in, not a key)
+        let key = "KEYLINE-aaaaaaaaaaaaaaaa\nKEYLINE-bbbbbbbbbbbbbbbb\nKEYEND";
+        r.add(secret);
+        r.add(key);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        let filler = "plain words ".repeat(40);
+        let whole = format!("{filler}{secret}{key}{b64}{secret}{filler}\u{20ac} done");
+        let traces: Vec<String> = [secret, key, b64.as_str()]
+            .iter()
+            .flat_map(|v| {
+                let n = v.len();
+                (0..=n - 4).map(move |i| v[i..i + 4].to_string())
+            })
+            .collect();
+        let mut shown_some = false;
+        for cut in (0..whole.len()).filter(|i| whole.is_char_boundary(*i)) {
+            let safe = r.after_cut(&whole[cut..]).unwrap_or_default();
+            assert!(whole.ends_with(safe));
+            let shown = r.redact(safe);
+            for t in &traces {
+                assert!(
+                    !shown.contains(t.as_str()),
+                    "cut at {cut}: {t:?} in {shown:?}"
+                );
+            }
+            shown_some |= shown.ends_with("done");
+        }
+        assert!(shown_some);
+        // Nothing registered: nothing to hide.
+        assert_eq!(Redactor::new().after_cut("abc"), Some("abc"));
+    }
+
+    /// Sixteen zeros and a long other value make every offset of a stream of zeros a cut through
+    /// a value: the search gives up after a fixed amount of work instead of moving on byte by
+    /// byte, and nothing is shown.
+    #[test]
+    fn the_search_for_a_safe_cut_is_bounded() {
+        let r = Redactor::new();
+        r.add("0000000000000000");
+        r.add(&format!("{}1", "0".repeat(4096)));
+        let started = std::time::Instant::now();
+        assert_eq!(r.after_cut(&"0".repeat(1024 * 1024)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // An unrelated long value: the same stream, cheap to compare, but as many steps.
+        let r = Redactor::new();
+        r.add("0000000000000000");
+        r.add(&"x9".repeat(4096));
+        assert_eq!(r.after_cut(&"0".repeat(1024 * 1024)), None);
+        // Many usual values stay far below the bound.
+        let r = Redactor::new();
+        for i in 0..2000 {
+            r.add(&format!("secret-value-number-{i:05}-0123456789abcdef"));
+        }
+        let text = "plain output\n".repeat(80_000);
+        assert!(
+            r.after_cut(&text)
+                .is_some_and(|t| t.ends_with("plain output\n"))
+        );
     }
 }

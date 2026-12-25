@@ -1,11 +1,12 @@
 //! Command implementations. Each command returns a [`Report`]: one JSON document
 //! (`apiVersion` + `kind`) for `-o json`, a human rendering and an exit status.
 
+use crate::baseline::{self, Baseline, TargetBaseline};
 use crate::catalog::Catalog;
 use crate::cli::{
     BuildCommand, CatalogSection, Cli, Command, DeployFlags, InitTarget, OutputFormat,
 };
-use crate::deploy::{self, Prompt, RunOptions};
+use crate::deploy::{self, Prompt, RunEnd, RunOptions, Stopped};
 use crate::error::{BastionError, Diagnostic, Exit, Result, exit_for};
 use crate::exec::{self, Check, Executor};
 use crate::load::{self, LoadedStack};
@@ -15,10 +16,12 @@ use crate::plan::{self, Step, StepKind, TargetCtx};
 use crate::redact::Redactor;
 use crate::render::{self, Context};
 use crate::runner::{CommandOutput, CommandSpec, RunError, Runner};
+use crate::secretplan;
 use crate::secrets::Resolver;
 use crate::state::{self, BuildRecord, DeployLock, RunRecord, StateDir, StepStatus};
 use crate::util::{Utc, absolute, create_dir, create_dir_mode, pretty_json, write_atomic};
 use crate::validate;
+use crate::yaml;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -138,7 +141,8 @@ impl Session<'_> {
         let (loaded, catalog) = self.load()?;
         let env = self.env_name()?;
         loaded.environment(&env)?;
-        let diags = validate::validate_stack(&loaded, &catalog, Some(&env));
+        let mut effectives = load::Effectives::new(&loaded, &catalog);
+        let diags = validate::validate_stack_with(&loaded, &catalog, Some(&env), &mut effectives);
         // Teardown tolerates rules that refuse deploying a stack but not removing what an
         // earlier release deployed from it: duplicate Nexus writers (BST-3076), Foundry/Nexus
         // hosts without Edge (BST-3079), gRPC TLS on a VM control plane (BST-3088, refused
@@ -170,7 +174,7 @@ impl Session<'_> {
                 diags,
             ));
         }
-        let eff = load::effective(&loaded, &catalog, &env)?;
+        let eff = effectives.take(&env)?;
         for t in &self.g().targets {
             if eff.env.target(t).is_none() {
                 return Err(BastionError::usage(
@@ -210,6 +214,36 @@ impl Session<'_> {
             .iter()
             .filter(|t| self.g().targets.is_empty() || self.g().targets.contains(&t.name))
             .collect()
+    }
+
+    /// The effective environments `--env` selects (all without it) that hold a target `--target`
+    /// selects. An unknown environment (BST-1010) or target (BST-1021) is an error.
+    fn environments(&self, loaded: &LoadedStack, catalog: &Catalog) -> Result<Vec<Effective>> {
+        let env = self.g().env.as_deref();
+        if let Some(env) = env {
+            loaded.environment(env)?;
+        }
+        let mut effs = Vec::new();
+        for e in &loaded.stack.spec.environments {
+            if env.is_none_or(|x| x == e.name) {
+                effs.push(load::effective(loaded, catalog, &e.name)?);
+            }
+        }
+        for t in &self.g().targets {
+            if !effs.iter().any(|e| e.env.target(t).is_some()) {
+                return Err(BastionError::usage(
+                    "BST-1021",
+                    match env {
+                        Some(env) => format!("environment {env} has no target '{t}'"),
+                        None => format!("no environment has a target '{t}'"),
+                    },
+                ));
+            }
+        }
+        if !self.g().targets.is_empty() {
+            effs.retain(|e| !self.selected(e).is_empty());
+        }
+        Ok(effs)
     }
 
     /// Per-command timeout of this run's targets ([`plan::command_timeout`]): `--timeout` when
@@ -352,6 +386,10 @@ impl Runner for TracingRunner<'_> {
 
     fn poll_sleep(&self, dur: Duration) -> bool {
         self.inner.poll_sleep(dur)
+    }
+
+    fn interrupted(&self) -> bool {
+        self.inner.interrupted()
     }
 
     fn simulated_clock(&self) -> bool {
@@ -674,7 +712,7 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
         st.command = plan::normalize_portable_base(&st.command, &base);
     }
     let waves = plan::schedule(&p.eff, &s.g().targets);
-    let render_digest = plan::render_digest(&ctx, &s.selected(&p.eff), &base)?;
+    let (render_digest, rendered) = plan::render_digest(&ctx, &s.selected(&p.eff), &base)?;
     let mut human = format!(
         "Plan for {}/{} (lock {}, render {})\n",
         ctx.stack(),
@@ -692,10 +730,13 @@ fn cmd_plan(s: &Session, update_lock: bool) -> Result<Report> {
             st.command
         ));
     }
-    human.push_str(&diag_lines(&p.warnings));
+    // What `render` reports: findings about the stack, then those of rendering each target.
+    let mut diags = p.warnings.clone();
+    diags.extend(rendered);
+    human.push_str(&diag_lines(&diags));
     let mut doc = plan::plan_document(&ctx, &steps, &waves);
     doc["renderDigest"] = json!(render_digest);
-    doc["diagnostics"] = json!(p.warnings);
+    doc["diagnostics"] = json!(diags);
     let body = doc
         .as_object()
         .cloned()
@@ -984,7 +1025,7 @@ fn cmd_deploy(
     let selected_targets = s.selected(&p.eff);
     let selected: Vec<String> = selected_targets.iter().map(|t| t.name.clone()).collect();
     let base = format!("{}/", p.loaded.dir.display());
-    let render_digest =
+    let (render_digest, _) =
         plan::render_digest_for_scope(&ctx, &selected_targets, &base, mode.render_scope())?;
     let run = match &flags.resume {
         Some(id) => {
@@ -1145,7 +1186,7 @@ fn cmd_deploy(
     if mode == Mode::Provision && infra_prep.is_empty() {
         return Ok(report(
             "DeploymentRun",
-            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "steps": []}),
+            json!({"runId": Value::Null, "command": "provision", "stack": stack, "environment": env, "status": "nothing-to-do", "targets": [], "steps": []}),
             "no target of this environment has managed infrastructure\n".into(),
             Exit::Success,
         ));
@@ -1285,7 +1326,7 @@ fn cmd_deploy(
         // `finalize: false` keeps the saved run `running` (with no `finishedAt`) when every
         // planning step passes, so a crash before confirmation or apply never leaves a terminal
         // `succeeded` run on disk.
-        let (r, exit) = deploy::execute(
+        let prep = deploy::execute(
             &exec,
             &p.state,
             &tcs,
@@ -1297,7 +1338,7 @@ fn cmd_deploy(
                 ..opts_clone(&opts)
             },
         );
-        run = r;
+        run = prep.run.clone();
         // Judge this phase by its own steps: a resumed run still records the step that failed
         // before (an apply, say), which this run is about to retry.
         let prepared = infra_prep.iter().all(|st| {
@@ -1305,14 +1346,14 @@ fn cmd_deploy(
                 .iter()
                 .any(|r| r.id == st.id && r.status == StepStatus::Succeeded)
         });
-        if !prepared {
-            let exit = if exit == Exit::Success {
+        if !prepared || prep.stopped.is_some() {
+            let exit = if prep.exit == Exit::Success {
                 Exit::Failure
             } else {
-                exit
+                prep.exit
             };
             dl.consume_recovered();
-            return finish(s, &p, run, exit, &tcs);
+            return finish(s, &p, RunEnd { exit, ..prep }, &tcs);
         }
         // The plans this run just saved (a resumed run plans again; a target whose apply already
         // succeeded has nothing left to gate).
@@ -1416,30 +1457,30 @@ fn cmd_deploy(
         &env,
         &state::history_entry(&started, &names),
     )?;
-    let (run, exit) = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
+    let end = deploy::execute(&exec, &p.state, &tcs, &rest, run, &opts);
     // Still under the deployment lock: what this run left running, for a later destroy, and
     // its final history entry.
     let recorded = record_deployments(
         &exec,
         &p,
-        &run,
+        &end.run,
         &tcs,
         mode,
         &clusters,
         &legacy_k8s,
         &flags.retire_vm_host,
     );
-    let (id, status) = (run.run_id.clone(), run.status.clone());
-    let report = finish(s, &p, run, exit, &tcs);
+    let (id, status) = (end.run.run_id.clone(), end.run.status.clone());
+    let report = finish(s, &p, end, &tcs);
     drop(dl);
-    let report = report?;
     if let Err(e) = recorded {
         (s.log)(&format!(
-            "run {id} finished ({status}), but the record of what it deployed could not be written"
+            "run {id} finished ({status}), but the record of what it deployed could not be written: {e}"
         ));
-        return Err(e);
+        // A run that already ends in an error keeps it.
+        return report.and(Err(e));
     }
-    Ok(report)
+    report
 }
 
 /// Before `run`'s first step, record for each target it acts on what it may create
@@ -2487,8 +2528,7 @@ fn record_deployments(
             record.data_kept_by = previous.and_then(|r| r.data_kept_by);
         }
         record.save(&p.state)?;
-        let baseline_target = p.state.baseline_dir(stack, env).join(&t.name);
-        let _ = render::write_target_scoped(&baseline_target, &p.ctx(), t, mode.render_scope())?;
+        baseline::write(&p.ctx(), t, &run.run_id, mode.render_scope())?;
     }
     Ok(())
 }
@@ -3199,7 +3239,7 @@ fn check_compose_project_collisions(s: &Session, p: &Prepared) -> Result<()> {
 
 /// Whether a record describes only an attempt: the run that started it set out to deploy the
 /// target and no run has deployed it successfully since ([`record_attempts`]).
-fn never_deployed(r: &state::DeploymentRecord) -> bool {
+pub(crate) fn never_deployed(r: &state::DeploymentRecord) -> bool {
     r.pending_run.as_deref() == Some(r.run_id.as_str()) && r.data_kept_by.is_none()
 }
 
@@ -3258,45 +3298,190 @@ fn opts_clone(o: &RunOptions) -> RunOptions {
     }
 }
 
-fn finish(
-    s: &Session,
-    p: &Prepared,
-    run: RunRecord,
-    exit: Exit,
-    tcs: &[TargetCtx],
-) -> Result<Report> {
+fn finish(s: &Session, p: &Prepared, end: RunEnd, tcs: &[TargetCtx]) -> Result<Report> {
+    let RunEnd { run, exit, stopped } = end;
     let targets: Vec<String> = tcs.iter().map(|t| t.target.name.clone()).collect();
-    state::append_history(
+    let journaled = state::append_history(
         &p.state,
         &run.stack,
         &run.environment,
         &state::history_entry(&run, &targets),
-    )?;
-    let human = run_human(&run, !s.g().targets.is_empty());
-    let doc = run_doc(
-        &run,
-        json!({"stateDir": p.state.root.display().to_string()}),
     );
+    if let Some(Stopped::Unrecorded(e)) = stopped {
+        if let Err(h) = journaled {
+            (s.log)(&format!(
+                "the end of run {} is not in the history either: {h}",
+                run.run_id
+            ));
+        }
+        return Err(e);
+    }
+    journaled?;
+    let mut human = run_human(&run, !s.g().targets.is_empty());
+    let mut extra = json!({"stateDir": p.state.root.display().to_string()});
+    if let Some(Stopped::Interrupted) = stopped {
+        let message = "interrupted by the operator: no further step was started";
+        human.push_str(&format!("[BST-6005] {message}\n"));
+        extra["code"] = json!("BST-6005");
+        extra["message"] = json!(message);
+    }
+    let doc = run_doc(&run, extra);
     Ok(report("DeploymentRun", doc, human, exit))
 }
 
 // --- verify / status / diff / drift ----------------------------------------------------------
 
-fn deployed_root(p: &Prepared) -> Result<PathBuf> {
-    let root = p.state.deployed_dir(p.eff.stack(), &p.eff.env.name);
-    if !root.is_dir() {
+/// A target `verify` or `drift` reports on; `tc` when its baseline is available.
+struct CheckedTarget {
+    base: TargetBaseline,
+    tc: Option<TargetCtx>,
+}
+
+impl CheckedTarget {
+    /// The deployment to check and how to reach it, or why there is none (`Err`).
+    fn deployed(&self) -> std::result::Result<(&baseline::Deployed, &TargetCtx), &str> {
+        match (&self.base.baseline, &self.tc) {
+            (Baseline::Available(d), Some(tc)) => Ok((d, tc)),
+            (Baseline::Available(_), None) => Err("the target cannot be reached"),
+            (Baseline::NotDeployed(why) | Baseline::Unavailable(why), _) => Err(why),
+        }
+    }
+
+    /// `targets[]` of the report: which deployment the target was checked against.
+    fn doc(&self) -> Value {
+        let b = &self.base;
+        let mut v = json!({"name": b.name, "inStack": b.in_stack});
+        v["baseline"] = json!(match &b.baseline {
+            Baseline::Available(_) => "available",
+            Baseline::NotDeployed(_) => "not-deployed",
+            Baseline::Unavailable(_) => "unavailable",
+        });
+        match &b.baseline {
+            Baseline::Available(d) => v["runId"] = json!(d.run_id),
+            Baseline::NotDeployed(why) | Baseline::Unavailable(why) => v["reason"] = json!(why),
+        }
+        if let Some(run) = &b.pending_run {
+            v["pendingRun"] = json!(run);
+        }
+        v
+    }
+
+    /// What a reader of the results must know about the deployment they are about.
+    fn notes(&self) -> String {
+        let b = &self.base;
+        let mut out = String::new();
+        if !b.in_stack {
+            out.push_str(&format!("note: {} is no longer in the stack\n", b.name));
+        }
+        if let (Baseline::Available(d), Some(run)) = (&b.baseline, &b.pending_run) {
+            out.push_str(&format!(
+                "note: {} is checked against run {}; the later run {run} has not succeeded and may have changed it\n",
+                b.name, d.run_id
+            ));
+        }
+        out
+    }
+}
+
+/// [`Session::prepare`] for `verify` and `drift`: an environment or target the stack no longer has
+/// is still an error, but one that tells when this state directory has a deployment of it.
+fn prepare_deployed(s: &Session) -> Result<Prepared> {
+    s.prepare(false, false).map_err(|e| {
+        if !matches!(e.code.as_str(), "BST-1010" | "BST-1021") {
+            return e;
+        }
+        let Ok((loaded, env)) = load::load(&s.g().stack).and_then(|l| Ok((l, s.env_name()?)))
+        else {
+            return e;
+        };
+        let recorded = state::recorded_targets(&s.state_for(&loaded), loaded.name(), &env)
+            .unwrap_or_default();
+        let hint = if e.code == "BST-1010" && !recorded.is_empty() {
+            format!(
+                "the state directory has a deployment of environment {env} (targets {}): restore the environment in the stack to check or destroy it",
+                recorded.join(", ")
+            )
+        } else if e.code == "BST-1021" && s.g().targets.iter().any(|t| recorded.contains(t)) {
+            "the state directory has a deployment of it: without --target, targets the stack no longer has are checked too".to_string()
+        } else {
+            return e;
+        };
+        let hint = match &e.hint {
+            Some(h) => format!("{h}; {hint}"),
+            None => hint,
+        };
+        e.with_hint(hint)
+    })
+}
+
+/// The targets `verify` and `drift` report on: the selected ones and, without `--target`, those
+/// this state directory has a deployment of and the stack no longer has. Each is checked as its
+/// last successful run deployed it, not as the stack describes it now.
+fn checked_targets(s: &Session, p: &Prepared) -> Result<Vec<CheckedTarget>> {
+    let (stack, env) = (p.eff.stack(), p.eff.env.name.as_str());
+    // A state directory that cannot be read is not one without deployments.
+    if let Err(e) = std::fs::read_dir(&p.state.root)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(BastionError::io(p.state.root.display(), e));
+    }
+    let found = baseline::targets(
+        &p.state,
+        stack,
+        env,
+        &s.selected(&p.eff),
+        s.g().targets.is_empty(),
+    )?;
+    if found
+        .iter()
+        .all(|b| matches!(b.baseline, Baseline::NotDeployed(_)))
+        && !p.state.deployed_dir(stack, env).is_dir()
+    {
         return Err(BastionError::failure(
             "BST-7002",
             format!(
-                "nothing has been deployed for {}/{} from {}",
-                p.eff.stack(),
-                p.eff.env.name,
+                "nothing has been deployed for {stack}/{env} from {}",
                 p.state.root.display()
             ),
         )
         .with_hint("run `ferrum-bastion deploy` first (or pass the --state-dir used for it)"));
     }
-    Ok(root)
+    let root = p.state.baseline_dir(stack, env);
+    let timeout = s.timeout(&p.eff);
+    let infra_timeout = plan::infra_timeout(s.g().timeout, timeout);
+    let mut out = Vec::new();
+    for mut base in found {
+        let mut tc = None;
+        if let Baseline::Available(d) = &mut base.baseline {
+            // Anvil is how to check, not something that was deployed.
+            d.eff.products.anvil = p.eff.products.anvil.clone();
+            let ctx = Context {
+                eff: &d.eff,
+                ..p.ctx()
+            };
+            let built = plan::target_ctx(&ctx, &d.target, &root, &[], timeout, infra_timeout)
+                .map_err(|e| e.message)
+                .and_then(|tc| {
+                    if d.application {
+                        baseline::check_layout(d, tc.layout.as_ref())?;
+                    }
+                    Ok(tc)
+                });
+            match built {
+                Ok(x) => tc = Some(x),
+                Err(why) => base.baseline = Baseline::Unavailable(why),
+            }
+        }
+        out.push(CheckedTarget { base, tc });
+    }
+    let is_compose = |tc: &TargetCtx| tc.target.kind == TargetType::Compose;
+    if out.iter().filter_map(|c| c.tc.as_ref()).any(is_compose) {
+        let compose = exec::detect_compose(s.runner)?;
+        for tc in out.iter_mut().filter_map(|c| c.tc.as_mut()) {
+            tc.compose = compose.clone();
+        }
+    }
+    Ok(out)
 }
 
 fn executor<'a>(
@@ -3321,36 +3506,50 @@ fn executor<'a>(
     }
 }
 
+/// A target with infrastructure from `provision` and no `deploy` or `apply` yet.
+const ONLY_PROVISIONED: &str =
+    "only its infrastructure was provisioned; no run has deployed the application";
+
 fn cmd_verify(s: &Session, allow_load_test: bool) -> Result<Report> {
-    let p = s.prepare(false, false)?;
+    let p = prepare_deployed(s)?;
     let ctx = p.ctx();
-    let root = deployed_root(&p)?;
-    let compose = s.compose_cmd(&p.eff, true)?;
-    let tcs = s.target_ctxs(&p, &root, &compose)?;
+    let targets = checked_targets(s, &p)?;
     let resolver = Resolver::new(
         s.runner,
         s.redactor.clone(),
         &p.loaded.dir,
         &p.state.secrets_dir(ctx.stack(), ctx.env()),
     );
-    let ex = executor(s, &ctx, &resolver, allow_load_test);
     let mut checks: Vec<Check> = Vec::new();
     // Targets in which no check passed and none failed: not verified (never `ok`).
     let mut unverified: Vec<(String, String)> = Vec::new();
-    for tc in &tcs {
-        if !tc.dir.is_dir() {
-            checks.push(Check {
-                target: tc.target.name.clone(),
-                name: "deployed".into(),
-                ok: false,
-                skipped: false,
-                detail: "target was never deployed".into(),
-            });
-            continue;
-        }
-        let found = ex.verify_target(tc)?;
+    for t in &targets {
+        let name = &t.base.name;
+        let not_checked = |check: &str, skipped: bool, detail: String| Check {
+            target: name.clone(),
+            name: check.into(),
+            ok: false,
+            skipped,
+            detail,
+        };
+        let found = match t.deployed() {
+            Ok((d, tc)) if d.application || render::vm::blueprint_installed(&tc.target) => {
+                let ctx = Context {
+                    eff: &d.eff,
+                    ..p.ctx()
+                };
+                executor(s, &ctx, &resolver, allow_load_test).verify_target(tc)?
+            }
+            Ok(_) => vec![not_checked("deployed", false, ONLY_PROVISIONED.into())],
+            Err(why) => {
+                // Without a deployment there is nothing healthy; without its baseline nobody knows.
+                let unknown = matches!(t.base.baseline, Baseline::Unavailable(_));
+                let check = if unknown { "baseline" } else { "deployed" };
+                vec![not_checked(check, unknown, why.to_string())]
+            }
+        };
         if let Some(why) = exec::unverified(&found) {
-            unverified.push((tc.target.name.clone(), why));
+            unverified.push((name.clone(), why));
         }
         checks.extend(found);
     }
@@ -3379,10 +3578,14 @@ fn cmd_verify(s: &Session, allow_load_test: bool) -> Result<Report> {
             "SKIP", target, "verification", why
         ));
     }
+    for t in &targets {
+        human.push_str(&t.notes());
+    }
     Ok(report(
         "VerifyReport",
         json!({"stack": ctx.stack(), "environment": ctx.env(), "ok": ok, "status": status,
                "unverified": unverified.iter().map(|(t, r)| json!({"target": t, "reason": r})).collect::<Vec<_>>(),
+               "targets": targets.iter().map(CheckedTarget::doc).collect::<Vec<_>>(),
                "checks": checks}),
         human,
         exit,
@@ -3403,8 +3606,7 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
         &p.state.secrets_dir(&stack, &env),
     );
     let ex = executor(s, &ctx, &resolver, false);
-    let history = state::read_history(&p.state, &stack, &env)?;
-    let last = history.last().cloned();
+    let last = state::last_history_entry(&p.state, &stack, &env)?;
     let mut targets = Vec::new();
     for tc in &tcs {
         let t = &tc.target;
@@ -3721,37 +3923,88 @@ fn cmd_diff(s: &Session) -> Result<Report> {
     ))
 }
 
+/// The live values of a Helm release, as far as they are known.
+enum LiveValues {
+    Found(Value),
+    /// Helm answered that there is no such release.
+    NoRelease,
+    /// The call failed or printed something else: nothing is known about the release.
+    Unread(String),
+}
+
+fn live_release_values(ex: &Executor, tc: &TargetCtx, release: &str) -> Result<LiveValues> {
+    let what = format!("helm get values {release}");
+    let o = match ex.probe_pub(&tc.helm(&["get", "values", release, "--output", "json"])) {
+        Ok(o) => o,
+        // No helm at all, or an interrupt: the command cannot go on.
+        Err(e) if e.exit == Exit::MissingDependency || e.code == "BST-6005" => return Err(e),
+        Err(e) => return Ok(LiveValues::Unread(format!("{what}: {}", e.message))),
+    };
+    if o.timed_out {
+        return Ok(LiveValues::Unread(format!(
+            "{what} timed out after {}s",
+            tc.timeout.as_secs()
+        )));
+    }
+    if !o.success() {
+        // Helm's own answer, not another "not found" (a kube context, a host name).
+        let absent = |l: &str| l.trim().trim_start_matches("Error: ") == "release: not found";
+        return Ok(if o.stderr.lines().any(absent) {
+            LiveValues::NoRelease
+        } else {
+            LiveValues::Unread(format!(
+                "{what} failed: {}",
+                exec::tail(&ex.redactor, &o.stderr, 3)
+            ))
+        });
+    }
+    Ok(match serde_json::from_str::<Value>(&o.stdout) {
+        // `null`: a release installed or upgraded without any values.
+        Ok(Value::Null) => LiveValues::Found(json!({})),
+        Ok(v) if v.is_object() => LiveValues::Found(v),
+        Ok(_) => LiveValues::Unread(format!("{what} printed no JSON object")),
+        Err(e) => LiveValues::Unread(format!("{what} printed no JSON: {e}")),
+    })
+}
+
 fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
-    let p = s.prepare(false, false)?;
+    let p = prepare_deployed(s)?;
     let ctx = p.ctx();
-    let root = deployed_root(&p)?;
-    let compose = s.compose_cmd(&p.eff, true)?;
-    let tcs = s.target_ctxs(&p, &root, &compose)?;
+    let targets = checked_targets(s, &p)?;
     let resolver = Resolver::new(
         s.runner,
         s.redactor.clone(),
         &p.loaded.dir,
         &p.state.secrets_dir(ctx.stack(), ctx.env()),
     );
-    let ex = executor(s, &ctx, &resolver, false);
     let mut items = Vec::new();
     let mut item = |target: &str, resource: &str, status: &str, detail: String| {
         items.push(
             json!({"target": target, "resource": resource, "status": status, "detail": detail}),
         );
     };
-    for tc in &tcs {
-        let t = &tc.target;
-        if !tc.dir.is_dir() {
-            item(
+    for checked in &targets {
+        let (d, tc) = match checked.deployed() {
+            Ok(x) => x,
+            Err(why) => {
+                let resource = match checked.base.baseline {
+                    Baseline::Unavailable(_) => "baseline",
+                    _ => "deployment",
+                };
+                item(&checked.base.name, resource, "not-checked", why.to_string());
+                continue;
+            }
+        };
+        let (eff, t) = (&d.eff, &tc.target);
+        let ctx = Context { eff, ..p.ctx() };
+        let ex = executor(s, &ctx, &resolver, false);
+        match t.kind {
+            _ if !d.application && !render::vm::blueprint_installed(t) => item(
                 &t.name,
                 "deployment",
                 "not-checked",
-                "never deployed".into(),
-            );
-            continue;
-        }
-        match t.kind {
+                ONLY_PROVISIONED.into(),
+            ),
             TargetType::Compose => {
                 let env_text = std::fs::read_to_string(tc.dir.join(render::compose::ENV_FILE))
                     .unwrap_or_default();
@@ -3769,7 +4022,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                     ("nexus", "FERRUM_NEXUS_IMAGE"),
                     ("postgres", "POSTGRES_IMAGE"),
                 ] {
-                    if !render::compose::services(&p.eff).contains(&svc) {
+                    if !render::compose::services(eff).contains(&svc) {
                         continue;
                     }
                     let expected = want(key).unwrap_or_default();
@@ -3798,23 +4051,38 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {
+                    let mut live_workloads = exec::LiveWorkloads::default();
                     for r in &l.releases {
-                        let o = ex
-                            .probe_pub(&tc.helm(&["get", "values", &r.name, "--output", "json"]))?;
-                        if !o.success() {
-                            item(
-                                &t.name,
-                                &format!("release {}", r.name),
-                                "drifted",
-                                "release not found".into(),
-                            );
-                            continue;
-                        }
-                        let live: Value = serde_json::from_str(&o.stdout).unwrap_or(Value::Null);
-                        let text =
-                            std::fs::read_to_string(tc.dir.join(&r.values)).unwrap_or_default();
-                        let mut want =
-                            crate::util::parse_yaml(&text, &r.values).unwrap_or(Value::Null);
+                        let release = format!("release {}", r.name);
+                        let live = match live_release_values(&ex, tc, &r.name)? {
+                            LiveValues::Found(v) => v,
+                            LiveValues::NoRelease => {
+                                item(&t.name, &release, "drifted", "release not found".into());
+                                continue;
+                            }
+                            LiveValues::Unread(why) => {
+                                item(&t.name, &release, "not-checked", why);
+                                continue;
+                            }
+                        };
+                        let file = tc.dir.join(&r.values);
+                        // Why the values cannot be compared, if so.
+                        let mut unknown: Option<String> = None;
+                        let mut want = match std::fs::read_to_string(&file)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                crate::util::parse_yaml(&text, &r.values).map_err(|e| e.message)
+                            }) {
+                            Ok(v) if v.is_object() => v,
+                            Ok(_) => {
+                                unknown = Some(format!("{} holds no Helm values", file.display()));
+                                Value::Null
+                            }
+                            Err(e) => {
+                                unknown = Some(format!("{}: {e}", file.display()));
+                                Value::Null
+                            }
+                        };
                         // An ESO-backed Nexus deploy pins NEXUS_SECRET_KEY to the immutable Secret
                         // named after the verified key's fingerprint (`--set secretKeySecret=...`):
                         // that value is part of what was deployed, so expect it (issue #26). A
@@ -3822,9 +4090,8 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         // record of an ESO deploy, else ConfigMap ferrum-bastion-target) the release
                         // is not checked. A record without its ESO mapping proves no pin: a `file:`
                         // or `env:` Nexus key records a fingerprint too, and deploys without one.
-                        let mut unknown_pin: Option<String> = None;
                         if r.product == "nexus"
-                            && exec::nexus_eso_ref(&p.eff).is_some()
+                            && exec::nexus_eso_ref(eff).is_some()
                             && let Some(o) = want.as_object_mut()
                         {
                             let recorded = state::DeploymentRecord::load(
@@ -3847,43 +4114,40 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                                     o.insert("secretKeySecret".into(), json!(pinned));
                                 }
                                 Ok(None) => {
-                                    unknown_pin = Some(
+                                    unknown = Some(
                                         "the pinned ESO Nexus key Secret is unknown: neither the deployment record nor ConfigMap ferrum-bastion-target records the key fingerprint".into(),
                                     );
                                 }
+                                Err(e) if e.code == "BST-6005" => return Err(e),
                                 Err(e) => {
-                                    unknown_pin = Some(format!(
+                                    unknown = Some(format!(
                                         "could not read the ESO Nexus key fingerprint: {}",
                                         e.message
                                     ));
                                 }
                             }
                         }
-                        if let Some(why) = unknown_pin {
-                            item(&t.name, &format!("release {}", r.name), "not-checked", why);
+                        if let Some(why) = unknown {
+                            item(&t.name, &release, "not-checked", why);
                         } else if crate::util::sorted(&live) == crate::util::sorted(&want) {
-                            item(
-                                &t.name,
-                                &format!("release {}", r.name),
-                                "in-sync",
-                                "values match".into(),
-                            );
+                            item(&t.name, &release, "in-sync", "values match".into());
                         } else {
                             item(
                                 &t.name,
-                                &format!("release {}", r.name),
+                                &release,
                                 "drifted",
                                 "live Helm values differ from the deployed render".into(),
                             );
                         }
                         // Hand edits bypass Helm (`kubectl scale`, `kubectl set image`): compare
                         // the live workloads with the release's rendered manifest too.
-                        match ex.workload_drift(tc, &r.name) {
+                        match ex.workload_drift(tc, &r.name, &mut live_workloads) {
                             Ok(found) => {
                                 for (resource, status, detail) in found {
                                     item(&t.name, &resource, status, detail);
                                 }
                             }
+                            Err(e) if e.code == "BST-6005" => return Err(e),
                             Err(e) => item(
                                 &t.name,
                                 &format!("release {} workloads", r.name),
@@ -3901,9 +4165,28 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                 "VM drift is not inspected; run `ferrum-bastion verify`".into(),
             ),
         }
-        if t.managed_infra().is_some()
+        // The infrastructure is planned where it was applied (provider plugins, a local state).
+        let deployed = TargetCtx {
+            dir: p
+                .state
+                .deployed_dir(eff.stack(), &eff.env.name)
+                .join(&t.name),
+            ..tc.clone()
+        };
+        if t.managed_infra().is_some() && !d.infrastructure {
+            item(
+                &t.name,
+                "infrastructure",
+                "not-checked",
+                "never provisioned from this state directory".into(),
+            );
+        } else if d.infrastructure
+            && let Some(why) = baseline::infrastructure_replaced(&tc.dir, &deployed.dir)
+        {
+            item(&t.name, "infrastructure", "not-checked", why);
+        } else if d.infrastructure
             && let Some(spec) =
-                tc.tofu(&["plan", "-input=false", "-lock=false", "-detailed-exitcode"])
+                deployed.tofu(&["plan", "-input=false", "-lock=false", "-detailed-exitcode"])
         {
             let o = ex.probe_pub(&spec)?;
             match o.status {
@@ -3948,7 +4231,11 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
             i["detail"].as_str().unwrap_or("")
         ));
     }
-    let mut doc = json!({"stack": ctx.stack(), "environment": ctx.env(), "drifted": drifted, "notChecked": not_checked.len(), "items": items});
+    for t in &targets {
+        human.push_str(&t.notes());
+    }
+    let mut doc = json!({"stack": ctx.stack(), "environment": ctx.env(), "drifted": drifted, "notChecked": not_checked.len(),
+        "targets": targets.iter().map(CheckedTarget::doc).collect::<Vec<_>>(), "items": items});
     // --fail-on-drift fails closed: what could not be checked may have drifted.
     if fail && !not_checked.is_empty() {
         let msg = format!(
@@ -4907,7 +5194,7 @@ impl Actions<'_> {
 
     /// Run `spec` as an action; whether it succeeded.
     fn run(&mut self, target: &str, spec: &CommandSpec) -> bool {
-        let r = self.ex.run(spec).map(|_| ());
+        let r = self.ex.run_for_status(spec.clone());
         let ok = r.is_ok();
         self.act(target, spec.display(), r);
         ok
@@ -6061,7 +6348,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
     let init = tc.tofu(&["init", "-input=false"]);
     let mut apply_succeeded = false;
     let r = init
-        .map(|i| ex.run(&i).map(|_| ()))
+        .map(|i| ex.run_for_status(i))
         .unwrap_or(Ok(()))
         .and_then(|_| {
             // If `backend "local"` used an HCL interpolation (`${...}`), OpenTofu resolved the
@@ -6074,7 +6361,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             }
             Ok(())
         })
-        .and_then(|_| ex.run(&pl).map(|_| ()))
+        .and_then(|_| ex.run_for_status(pl))
         // The plan JSON holds state values, sensitive ones included: never shown or recorded.
         .and_then(|_| ex.run_read(&sh.sensitive()))
         .and_then(|out| {
@@ -6108,7 +6395,7 @@ fn destroy_infrastructure(a: &mut Actions, tc: &TargetCtx, _infra: &crate::model
             if deleted == 0 && destroy_applied {
                 Ok(())
             } else {
-                ex.run(&ap).and_then(|_| {
+                ex.run_for_status(ap).and_then(|_| {
                     apply_succeeded = true;
                     // Immediately persist `<target>/infra-destroy-apply` (bound to this target's
                     // infrastructure identity) before `tofu state list` or any later target runs,
@@ -8160,35 +8447,153 @@ fn version_of(text: &str) -> Option<String> {
         })
 }
 
+/// The ansible-core version in `ansible-playbook --version`: the first line is `ansible-playbook
+/// [core 2.17.1]` (`ansible-playbook 2.9.27` before ansible-core). The other lines name paths and
+/// the Python version, which say nothing about Ansible.
+fn ansible_version(text: &str) -> Option<String> {
+    let rest = text
+        .lines()
+        .find_map(|l| l.strip_prefix("ansible-playbook "))?
+        .trim_start();
+    let rest = rest.strip_prefix("[core").unwrap_or(rest).trim_start();
+    version_of(rest.split([' ', ']']).next()?)
+}
+
+/// The client version in `kubectl version --client -o json`.
+fn kubectl_version(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    version_of(v.pointer("/clientVersion/gitVersion")?.as_str()?)
+}
+
+/// Time limit of each version command `doctor` runs.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a tool's version command showed.
+struct ToolProbe {
+    found: bool,
+    version: Option<String>,
+    /// Why the tool does not meet its requirement; `None` when it does.
+    problem: Option<String>,
+}
+
+/// Run a tool's version command. Only a command that succeeds, and prints a version at or above
+/// `minimum` when there is one, meets the requirement: whatever cannot be read is a problem.
+fn probe_tool(
+    s: &Session,
+    program: &str,
+    args: &[&str],
+    minimum: Option<&str>,
+    read: fn(&str) -> Option<String>,
+) -> Result<ToolProbe> {
+    let spec = CommandSpec::new(program, args.iter().copied()).timeout(PROBE_TIMEOUT);
+    let failed = |found: bool, problem: String| ToolProbe {
+        found,
+        version: None,
+        problem: Some(problem),
+    };
+    let out = match s.runner.run(&spec) {
+        Ok(out) => out,
+        Err(e @ RunError::NotFound(_)) => return Ok(failed(false, e.to_string())),
+        Err(e @ RunError::Io(_)) => {
+            return Ok(failed(
+                true,
+                format!("`{}` cannot run: {e}", spec.display()),
+            ));
+        }
+        // The operator stopped doctor: that says nothing about the tool.
+        Err(e @ RunError::Interrupted(_)) => {
+            return Err(BastionError::failure("BST-6005", e.to_string()));
+        }
+    };
+    if !out.success() {
+        let why = match out.status {
+            _ if out.timed_out => format!("did not finish within {} s", PROBE_TIMEOUT.as_secs()),
+            Some(code) => format!("failed with exit status {code}"),
+            None => "was killed".to_string(),
+        };
+        return Ok(failed(true, format!("`{}` {why}", spec.display())));
+    }
+    let version = read(&out.stdout).or_else(|| match minimum {
+        // A number in a warning is not evidence that a minimum is met.
+        Some(_) => None,
+        None => read(&out.stderr),
+    });
+    let problem = match (&version, minimum) {
+        (Some(v), Some(m)) if !crate::util::version_at_least(v, m) => {
+            Some(format!("version {v} is older than the minimum {m}"))
+        }
+        (None, Some(m)) => Some(format!(
+            "`{}` printed no version to compare with the minimum {m}",
+            spec.display()
+        )),
+        _ => None,
+    };
+    Ok(ToolProbe {
+        found: true,
+        version,
+        problem,
+    })
+}
+
+/// The stack whose requirements `doctor` checks, with its selected environments. `None` (a plain
+/// tool inventory, nothing required) only when no stack was asked for: no `--stack`, `--env` or
+/// `--target`, and no stack file at the default path. Any other stack that cannot be read or is
+/// invalid is an error, because its requirements are not known.
+fn doctor_stack(s: &Session, catalog: &Catalog) -> Result<Option<(LoadedStack, Vec<Effective>)>> {
+    let g = s.g();
+    let requested = g.stack_given
+        || g.stack != Path::new(crate::cli::DEFAULT_STACK)
+        || g.env.is_some()
+        || !g.targets.is_empty();
+    let absent = std::fs::symlink_metadata(&g.stack)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if absent && !requested {
+        return Ok(None);
+    }
+    let loaded = load::load(&g.stack)?;
+    if let Some(env) = &g.env {
+        loaded.environment(env)?;
+    }
+    let diags = validate::validate_stack(&loaded, catalog, g.env.as_deref());
+    if diags.iter().any(Diagnostic::is_error) {
+        return Err(BastionError::from_diagnostics(
+            format!(
+                "{} is not valid, so the tools it requires are not known",
+                loaded.path.display()
+            ),
+            diags,
+        ));
+    }
+    let effs = s.environments(&loaded, catalog)?;
+    Ok(Some((loaded, effs)))
+}
+
 fn cmd_doctor(s: &Session) -> Result<Report> {
     let catalog = Catalog::load()?;
-    let stack = load::load(&s.g().stack).ok();
-    let effs: Vec<Effective> = stack
-        .as_ref()
-        .map(|l| {
-            l.stack
-                .spec
-                .environments
-                .iter()
-                .filter(|e| s.g().env.as_deref().is_none_or(|x| x == e.name))
-                .filter_map(|e| load::effective(l, &catalog, &e.name).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let uses = |t: TargetType| effs.iter().any(|e| e.has_target_type(t));
-    let infra_tools: Vec<String> = effs
+    let (stack, effs) = match doctor_stack(s, &catalog)? {
+        Some((l, e)) => (Some(l), e),
+        None => (None, Vec::new()),
+    };
+    let targets: Vec<&Target> = effs.iter().flat_map(|e| s.selected(e)).collect();
+    let uses = |t: TargetType| targets.iter().any(|x| x.kind == t);
+    let infra_tools: Vec<String> = targets
         .iter()
-        .flat_map(|e| {
-            e.env
-                .targets
-                .iter()
-                .filter_map(|t| t.managed_infra().map(|i| i.tool().to_string()))
-        })
+        .filter_map(|t| t.managed_infra().map(|i| i.tool().to_string()))
         .collect();
     let secret_kinds: Vec<&str> = effs
         .iter()
-        .flat_map(|e| e.secrets.values().map(|r| r.kind()))
+        .flat_map(|e| s.selected(e).into_iter().map(move |t| (e, t)))
+        .flat_map(|(e, t)| secretplan::read_refs(e, t))
+        .map(|r| r.kind())
         .collect();
+    // Verification runs Anvil only where this machine can reach the proxy (`Exec::proxy_url`):
+    // never on Kubernetes.
+    let anvil = effs.iter().any(|e| {
+        e.products.anvil.acceptance.unwrap_or(false)
+            && s.selected(e)
+                .iter()
+                .any(|t| t.kind != TargetType::Kubernetes)
+    });
     let tools: Vec<(&str, &str, Vec<&str>, bool)> = vec![
         (
             "docker",
@@ -8213,7 +8618,10 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             "ansible-core",
             "ansible-playbook",
             vec!["--version"],
-            uses(TargetType::Vm),
+            // Not for the hosts a blueprint installs through cloud-init.
+            targets
+                .iter()
+                .any(|t| t.kind == TargetType::Vm && !render::vm::blueprint_installed(t)),
         ),
         (
             "tofu",
@@ -8252,125 +8660,86 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
             vec!["--version"],
             secret_kinds.contains(&"sops"),
         ),
-        (
-            "anvil",
-            "anvil",
-            vec!["--version"],
-            effs.iter()
-                .any(|e| e.products.anvil.acceptance.unwrap_or(false)),
-        ),
+        ("anvil", "anvil", vec!["--version"], anvil),
     ];
     let mut rows = Vec::new();
+    let mut human = String::new();
     let mut fail = false;
-    for (id, prog, args, required) in tools {
-        let o = s
-            .runner
-            .run(&CommandSpec::new(prog, args.iter().copied()).timeout(Duration::from_secs(20)));
-        let (found, version) = match &o {
-            Ok(out) if out.success() => {
-                let text = if id == "kubectl" {
-                    serde_json::from_str::<Value>(&out.stdout)
-                        .ok()
-                        .and_then(|v| {
-                            v.pointer("/clientVersion/gitVersion")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_default()
-                } else {
-                    format!("{} {}", out.stdout, out.stderr)
-                };
-                (true, version_of(&text))
+    let mut add = |id: &str, program: &str, required: bool, minimum: Option<&str>, p: ToolProbe| {
+        let ok = p.problem.is_none();
+        fail |= required && !ok;
+        human.push_str(&format!(
+            "{:<4} {:<14} {:<10} {:<12} min {:<8} {program}{}\n",
+            match &p {
+                _ if ok => "ok",
+                ToolProbe { found: false, .. } => "--",
+                ToolProbe {
+                    version: Some(_), ..
+                } => "OLD",
+                _ => "FAIL",
+            },
+            id,
+            if required { "required" } else { "optional" },
+            p.version
+                .as_deref()
+                .unwrap_or(if p.found { "?" } else { "missing" }),
+            minimum.unwrap_or("-"),
+            match &p.problem {
+                Some(why) if p.found => format!(" ({why})"),
+                _ => String::new(),
             }
-            Ok(_) => (true, None),
-            Err(_) => (false, None),
-        };
-        // `docker version` fails when the Engine is unreachable: the tool is unusable.
-        let engine_down = id == "docker" && found && !o.as_ref().is_ok_and(|x| x.success());
-        let minimum = catalog.tool_minimum(id).map(str::to_string);
-        let ok = found
-            && !engine_down
-            && match (&version, &minimum) {
-                (Some(v), Some(m)) => crate::util::version_at_least(v, m),
-                _ => true,
-            };
-        if required && !ok {
-            fail = true;
-        }
-        rows.push(json!({"tool": id, "program": prog, "required": required, "found": found, "version": version, "minimum": minimum, "ok": ok}));
-    }
-    let compose_probed = uses(TargetType::Compose) || stack.is_none();
-    let compose = if compose_probed {
-        exec::detect_compose(s.runner).ok()
-    } else {
-        None
+        ));
+        rows.push(json!({"tool": id, "program": program, "required": required, "found": p.found, "version": p.version, "minimum": minimum, "ok": ok, "problem": p.problem}));
     };
-    if compose_probed {
+    for (id, prog, args, required) in tools {
+        let read = match id {
+            "kubectl" => kubectl_version,
+            "ansible-core" => ansible_version,
+            _ => version_of,
+        };
+        let minimum = catalog.tool_minimum(id);
+        let probe = probe_tool(s, prog, &args, minimum, read)?;
+        add(id, prog, required, minimum, probe);
+    }
+    let mut compose = None;
+    if uses(TargetType::Compose) || stack.is_none() {
         // The Compose version (plugin or standalone binary) against the catalog minimum: the
         // bundle relies on Compose features newer than the Engine check alone guarantees.
-        let required = uses(TargetType::Compose);
-        let minimum = catalog.tool_minimum("compose").map(str::to_string);
-        let (program, version) = match compose.as_deref() {
-            Some([prog, pre @ ..]) => {
-                let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
+        let minimum = catalog.tool_minimum("compose");
+        let probe = match exec::detect_compose(s.runner) {
+            Ok(c) => {
+                let mut args: Vec<&str> = c.iter().skip(1).map(String::as_str).collect();
                 args.extend(["version", "--short"]);
-                let version = s
-                    .runner
-                    .run(&CommandSpec::new(prog, args).timeout(Duration::from_secs(20)))
-                    .ok()
-                    .filter(CommandOutput::success)
-                    .and_then(|o| version_of(&o.stdout));
-                (compose.as_ref().map(|c| c.join(" ")), version)
+                let program = c.first().map_or("docker-compose", String::as_str);
+                let probe = probe_tool(s, program, &args, minimum, version_of)?;
+                compose = Some(c.join(" "));
+                probe
             }
-            _ => (None, None),
+            Err(e) if e.code == "BST-6005" => return Err(e),
+            Err(e) => ToolProbe {
+                found: false,
+                version: None,
+                problem: Some(e.message),
+            },
         };
-        let found = program.is_some();
-        // Fail closed: a Compose whose version cannot be read is not known to meet the minimum.
-        let ok = found
-            && match (&version, &minimum) {
-                (Some(v), Some(m)) => crate::util::version_at_least(v, m),
-                (None, Some(_)) => false,
-                (_, None) => true,
-            };
-        if required && !ok {
-            fail = true;
-        }
-        rows.push(json!({"tool": "compose", "program": program.unwrap_or_else(|| "docker compose".into()), "required": required, "found": found, "version": version, "minimum": minimum, "ok": ok}));
-    }
-    let mut human = String::new();
-    for r in &rows {
-        human.push_str(&format!(
-            "{:<4} {:<14} {:<10} {:<12} min {:<8} {}\n",
-            if r["ok"] == true {
-                "ok"
-            } else if r["found"] == true {
-                "OLD"
-            } else {
-                "--"
-            },
-            r["tool"].as_str().unwrap_or(""),
-            if r["required"] == true {
-                "required"
-            } else {
-                "optional"
-            },
-            r["version"]
-                .as_str()
-                .unwrap_or(if r["found"] == true { "?" } else { "missing" }),
-            r["minimum"].as_str().unwrap_or("-"),
-            r["program"].as_str().unwrap_or("")
-        ));
+        add(
+            "compose",
+            compose.as_deref().unwrap_or("docker compose"),
+            uses(TargetType::Compose),
+            minimum,
+            probe,
+        );
     }
     human.push_str(&format!(
         "compose: {}\n",
-        compose
-            .as_ref()
-            .map(|c| c.join(" "))
-            .unwrap_or_else(|| "not found".into())
+        compose.as_deref().unwrap_or("not found")
     ));
+    if stack.is_none() {
+        human.push_str("no stack file: tool versions only, nothing is required\n");
+    }
     Ok(report(
         "DoctorReport",
-        json!({"stack": stack.as_ref().map(|l| l.name().to_string()), "ok": !fail, "compose": compose.map(|c| c.join(" ")), "tools": rows}),
+        json!({"stack": stack.as_ref().map(|l| l.name().to_string()), "ok": !fail, "compose": compose, "tools": rows}),
         human,
         if fail {
             Exit::MissingDependency
@@ -8384,18 +8753,14 @@ fn cmd_inventory(s: &Session) -> Result<Report> {
     let (loaded, catalog) = s.load()?;
     let mut envs = Vec::new();
     let mut human = String::new();
-    for e in &loaded.stack.spec.environments {
-        if s.g().env.as_deref().is_some_and(|x| x != e.name) {
-            continue;
-        }
-        let eff = load::effective(&loaded, &catalog, &e.name)?;
+    for eff in s.environments(&loaded, &catalog)? {
+        let name = &eff.env.name;
         human.push_str(&format!(
-            "{}{}\n",
-            e.name,
+            "{name}{}\n",
             if eff.protected() { " (protected)" } else { "" }
         ));
         let mut targets = Vec::new();
-        for t in &eff.env.targets {
+        for t in s.selected(&eff) {
             let mut d = json!({"name": t.name, "type": t.kind.as_str(), "role": t.role().as_str(), "region": t.region});
             match t.kind {
                 TargetType::Compose => {
@@ -8427,7 +8792,12 @@ fn cmd_inventory(s: &Session) -> Result<Report> {
             ));
             targets.push(d);
         }
-        envs.push(json!({"name": e.name, "protected": eff.protected(), "promotesFrom": eff.env.promotes_from, "targets": targets}));
+        // The order `plan` and `deploy` use, limited to the selected targets.
+        let waves = plan::schedule(&eff, &s.g().targets);
+        for (i, w) in waves.iter().enumerate() {
+            human.push_str(&format!("  wave {}: {}\n", i + 1, w.join(", ")));
+        }
+        envs.push(json!({"name": name, "protected": eff.protected(), "promotesFrom": eff.env.promotes_from, "targets": targets, "waves": waves}));
     }
     Ok(report(
         "Inventory",
@@ -8520,25 +8890,15 @@ fn cmd_catalog(section: CatalogSection) -> Result<Report> {
 fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
     let (loaded, _) = s.load()?;
     let st = s.state_for(&loaded);
-    let mut entries = Vec::new();
+    let mut recent = state::RecentRuns::new(limit);
     for e in &loaded.stack.spec.environments {
         if s.g().env.as_deref().is_some_and(|x| x != e.name) {
             continue;
         }
         // One entry per run: its final entry, or the start entry of a run cut off before it.
-        entries.extend(state::without_finished_starts(state::read_history(
-            &st,
-            loaded.name(),
-            &e.name,
-        )?));
+        recent.add_environment(&st, loaded.name(), &e.name)?;
     }
-    entries.sort_by(|a, b| {
-        a.get("startedAt")
-            .and_then(Value::as_str)
-            .cmp(&b.get("startedAt").and_then(Value::as_str))
-    });
-    let skip = entries.len().saturating_sub(limit);
-    let entries: Vec<Value> = entries.into_iter().skip(skip).collect();
+    let entries = recent.into_entries();
     let mut human = String::new();
     for e in &entries {
         human.push_str(&format!(
@@ -8564,6 +8924,32 @@ fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
 
 // --- build -------------------------------------------------------------------------------
 
+/// The stack whose suite pins the Nexus commit; `None`, for the current suite, only when no stack
+/// was named and the directory has none. Any other stack problem is an error: another commit than
+/// the stack's would be built, and pushed.
+fn stack_to_build(s: &Session, catalog: &Catalog) -> Result<Option<LoadedStack>> {
+    let g = s.g();
+    let named = g.stack_given || g.stack != Path::new(crate::cli::DEFAULT_STACK);
+    if !named
+        && std::fs::symlink_metadata(&g.stack)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let loaded = load::load(&g.stack)?;
+    if let Some(env) = &g.env {
+        loaded.environment(env)?;
+    }
+    let diags = validate::validate_stack(&loaded, catalog, g.env.as_deref());
+    if diags.iter().any(Diagnostic::is_error) {
+        return Err(BastionError::from_diagnostics(
+            format!("{} is not valid; nothing was built", loaded.path.display()),
+            diags,
+        ));
+    }
+    Ok(Some(loaded))
+}
+
 fn cmd_build_nexus(
     s: &Session,
     tag: Option<&str>,
@@ -8571,7 +8957,7 @@ fn cmd_build_nexus(
     platform: Option<&str>,
 ) -> Result<Report> {
     let catalog = Catalog::load()?;
-    let loaded = load::load(&s.g().stack).ok();
+    let loaded = stack_to_build(s, &catalog)?;
     let suite_id = loaded
         .as_ref()
         .map(|l| l.stack.spec.suite.clone())
@@ -8778,15 +9164,20 @@ fn starter_stack(
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:
-  name: {name}
-  organization: {org}
+  name: {name_yaml}
+  organization: {org_yaml}
 spec:
-  suite: "{suite}"          # catalog/releases/{suite}.yaml pins every product version
-  profile: {profile}
+  suite: {suite_yaml}          # catalog/releases/{suite}.yaml pins every product version
+  profile: {profile_yaml}
   products:
     edge:
       enabled: true
-"#
+"#,
+        // Quoted: a name such as `null`, `true` or `no` is a string, not a YAML literal.
+        name_yaml = yaml::quoted(name),
+        org_yaml = yaml::quoted(org),
+        suite_yaml = yaml::quoted(suite),
+        profile_yaml = yaml::quoted(profile),
     );
     if file_mode {
         s.push_str("      # Gateway resources stay yours (ADR-0005); Bastion only mounts this file.\n      configFile: gateway/resources.yaml\n");

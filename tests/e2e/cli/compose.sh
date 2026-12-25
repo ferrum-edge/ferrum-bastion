@@ -21,6 +21,8 @@
 # Requirements: docker (+ Compose v2), curl, python3, cargo (or BASTION_BIN).
 # Environment:
 #   BASTION_BIN          ferrum-bastion binary (default: cargo build --release, target/release/...)
+#   BASTION_E2E_EXAMPLES directory of the example stacks (default: examples/ of this checkout; the
+#                        release build passes the ones extracted from the bundles archive)
 #   BASTION_E2E_ANVIL    path to the `anvil` CLI (ferrum-anvil 1.0.0) for the HTTP/3 request
 #   BASTION_E2E_H3_PORT  HTTPS/QUIC port for stack B (default 18443)
 #   BASTION_E2E_COLLISION_PORT  first of the four ports stack C publishes (default 18100)
@@ -32,6 +34,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../../.." && pwd)"
+examples="${BASTION_E2E_EXAMPLES:-$repo_root/examples}"
 results_file="${BASTION_E2E_RESULTS:-$here/RESULTS.md}"
 h3_port="${BASTION_E2E_H3_PORT:-18443}"
 c_port="${BASTION_E2E_COLLISION_PORT:-18100}"
@@ -121,7 +124,7 @@ ids() { docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$1" 
 
 # ---- stack A ----------------------------------------------------------------------------------
 mkdir -p "$work/a"
-cp -R "$repo_root/examples/local-compose/." "$work/a/"
+cp -R "$examples/local-compose/." "$work/a/"
 cd "$work/a"
 project=demo_dev
 
@@ -178,9 +181,9 @@ record 3 "drift: stopped service" PASS "$(elapsed "$t0" "$t1")" "--fail-on-drift
 log "scenario 4: secret leak scan"
 t0="$(now)"
 store=".bastion/secrets/demo/dev"
-[ "$(stat -f '%Lp' "$store" 2>/dev/null || stat -c '%a' "$store")" = 700 ] || fail "$store is not 0700"
+[ "$(stat -c '%a' "$store" 2>/dev/null || stat -f '%Lp' "$store")" = 700 ] || fail "$store is not 0700"
 while IFS= read -r f; do
-  m="$(stat -f '%Lp' "$f" 2>/dev/null || stat -c '%a' "$f")"
+  m="$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")"
   [ "$m" = 600 ] || fail "$f has mode $m, expected 600"
 done < <(find "$store" -type f)
 python3 - "$store" "$work/out" ferrum-stack.lock .bastion <<'PY' || fail "a secret value leaked (see above)"
@@ -380,7 +383,7 @@ record 6 "stack B: file mode + HTTP/3 + generated frontend TLS on $h3_port" "$re
 log "scenario 7: resume after a released port collision on $c_port"
 t0="$(now)"
 mkdir -p "$work/c"
-cp -R "$repo_root/examples/local-compose/." "$work/c/"
+cp -R "$examples/local-compose/." "$work/c/"
 cd "$work/c"
 sed -e 's/^  name: demo$/  name: portc/' \
   -e "s/ports: {proxyHttp: 8000, proxyHttps: 8443, admin: 9000, foundry: 3000}/ports: {proxyHttp: $c_port, proxyHttps: $((c_port + 1)), admin: $((c_port + 2)), foundry: $((c_port + 3))}/" \

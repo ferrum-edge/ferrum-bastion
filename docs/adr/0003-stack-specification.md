@@ -16,4 +16,5 @@
   schema, so an override can never produce an invalid stack.
 - Secrets are always references (ADR-0006). Infrastructure inputs are provider-native and passed
   through (ADR-0008); Bastion does not invent a universal cloud vocabulary.
-- `v1alpha1` may change incompatibly before `v1`; every change ships a migration note.
+- `v1alpha1` may change incompatibly before `v1`; every change ships a migration note. (Amended by
+  ADR-0013: from release 1.4.0 on, `v1alpha1` changes only by addition within a major version.)

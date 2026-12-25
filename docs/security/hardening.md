@@ -37,7 +37,7 @@ sends no telemetry, so that machine is the only place it acts from.
   the OpenTofu commands of Azure managed infrastructure that uses OIDC (`ARM_USE_OIDC` or the
   backend's `use_oidc`), and the token is redacted from all output.
 - Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops a run cleanly: the running tool receives one
-  SIGINT, no further step starts, and the Kubernetes Lease is released (BST-6005). Prefer that to
+  SIGINT, no further step or target starts, and the Kubernetes Lease is released (BST-6005). Prefer that to
   killing Bastion with SIGKILL, which leaves the tool running and the Lease held until it expires.
   A second interrupt kills the tool without waiting and exits 130; the Lease then also stays until
   it expires.

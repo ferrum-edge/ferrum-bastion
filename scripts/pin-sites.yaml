@@ -125,10 +125,18 @@ rules:
 
   # Ferrum Nexus is built from its tagged commit.
   - fact: nexus.localImageTag
-    files: [tests/e2e/**, containers/compose/README.md, scripts/build-nexus-image.sh]
+    files:
+      - tests/e2e/**
+      - containers/compose/README.md
+      - kubernetes/README.md
+      - kubernetes/helm/values-profiles/*/ferrum-nexus.yaml
+      - scripts/build-nexus-image.sh
     pattern: 'ferrum-bastion/nexus:(?P<value>\d[\w.-]*)'
   - fact: nexus.commit
-    files: [kubernetes/helm/values-profiles/*/ferrum-nexus.yaml, containers/compose/README.md]
+    files:
+      - kubernetes/README.md
+      - kubernetes/helm/values-profiles/*/ferrum-nexus.yaml
+      - containers/compose/README.md
     pattern: '--commit (?P<value>[0-9a-f]{40})'
 
   # GitForgeOps onboarding copies the template repository at its release commit.

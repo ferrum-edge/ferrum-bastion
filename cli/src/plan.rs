@@ -2,7 +2,7 @@
 //! plane before data plane) -> Foundry -> Nexus -> verify, preceded by infrastructure steps
 //! for targets with managed infrastructure.
 
-use crate::error::{BastionError, Result};
+use crate::error::{BastionError, Diagnostic, Result};
 use crate::lock::BASTION_VERSION;
 use crate::model::{API_VERSION, Effective, Target, TargetType};
 use crate::render::infra::{run_plan_file, workdir};
@@ -854,8 +854,12 @@ pub fn plan_document(ctx: &Context, steps: &[Step], waves: &[Vec<String>]) -> Va
 /// they are not part of it. An approved plan pins this value: a different stack, catalog,
 /// resources document or CLI version gives a different digest. `base` (the stack directory with a
 /// trailing slash) is replaced by `./` in text files first, so the digest does not depend on
-/// where the deployment repository is checked out.
-pub fn render_digest(ctx: &Context, targets: &[&Target], base: &str) -> Result<String> {
+/// where the deployment repository is checked out. Also returns the diagnostics of that render.
+pub fn render_digest(
+    ctx: &Context,
+    targets: &[&Target],
+    base: &str,
+) -> Result<(String, Vec<Diagnostic>)> {
     render_digest_for_scope(ctx, targets, base, render::RenderScope::Full)
 }
 
@@ -913,7 +917,8 @@ pub fn render_digest_for_scope(
     targets: &[&Target],
     base: &str,
     scope: render::RenderScope,
-) -> Result<String> {
+) -> Result<(String, Vec<Diagnostic>)> {
+    let mut diagnostics = Vec::new();
     let mut h = Sha256::new();
     for part in [BASTION_VERSION, &ctx.lock.digest()] {
         h.update((part.len() as u64).to_be_bytes());
@@ -928,7 +933,8 @@ pub fn render_digest_for_scope(
         ..*ctx
     };
     for t in targets {
-        let (files, _) = render::render_target_scoped_files(&portable_ctx, t, scope)?;
+        let (files, diags) = render::render_target_scoped_files(&portable_ctx, t, scope)?;
+        diagnostics.extend(diags);
         // The render manifest only repeats per-file hashes of un-normalized contents.
         for f in files.iter().filter(|f| f.path != render::MANIFEST_FILE) {
             let contents = match std::str::from_utf8(&f.contents) {
@@ -949,7 +955,7 @@ pub fn render_digest_for_scope(
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(&bytes);
     }
-    Ok(format!("sha256:{}", hex::encode(h.finalize())))
+    Ok((format!("sha256:{}", hex::encode(h.finalize())), diagnostics))
 }
 
 /// Default of `--timeout`, in seconds.

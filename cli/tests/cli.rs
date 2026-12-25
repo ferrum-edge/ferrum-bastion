@@ -52,6 +52,8 @@ fn help_documents_exit_codes() {
         "4  partial failure",
         "5  safety policy",
         "6  missing dependency",
+        "kind Error when the command could not run",
+        "print nothing to stdout",
     ] {
         assert!(text.contains(needle), "--help lacks {needle:?}");
     }
@@ -271,6 +273,87 @@ fn render_and_plan_documents() {
     // Plans carry commands, never secret values.
     let text = plan.to_string();
     assert!(!text.contains("BEGIN"), "{text}");
+}
+
+/// A plan shows what `render` warns about for the selected targets, in text and JSON.
+#[test]
+fn plan_shows_the_render_diagnostics() {
+    let mut codes = std::collections::BTreeSet::new();
+    for (fixture, env) in [
+        ("distributed-monitoring", "production"),
+        ("kubernetes-gateway-monitoring", "dev"),
+        ("kubernetes-api-management", "staging"),
+    ] {
+        let f = Fixture::new(fixture);
+        json(&f, &["lock"]);
+        let (_, inventory) = json(&f, &["inventory", "--env", env]);
+        let targets: Vec<String> = inventory["environments"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        let mut selections = vec![vec!["--env", env]];
+        selections.extend(targets.iter().map(|t| vec!["--env", env, "--target", t]));
+        for sel in &selections {
+            let (code, render) = json(&f, &[&["render"][..], sel].concat());
+            assert_eq!(code, 0, "{render:#}");
+            let (code, plan) = json(&f, &[&["plan"][..], sel].concat());
+            assert_eq!(code, 0, "{plan:#}");
+            assert_eq!(plan["diagnostics"], render["diagnostics"], "{sel:?}");
+            let out = bin()
+                .args(["--stack", f.stack().to_str().unwrap()])
+                .args(["--state-dir", f.state().to_str().unwrap()])
+                .arg("plan")
+                .args(sel)
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            for d in plan["diagnostics"].as_array().unwrap() {
+                let (code, message) = (d["code"].as_str().unwrap(), d["message"].as_str().unwrap());
+                assert!(
+                    text.contains(code) && text.contains(message),
+                    "{d:#}\n{text}"
+                );
+                codes.insert(code.to_string());
+            }
+        }
+    }
+    assert!(
+        codes.contains("BST-4106") && codes.contains("BST-4107"),
+        "{codes:?}"
+    );
+}
+
+/// `build nexus` works in a directory without a stack, for the current suite; naming a stack that
+/// is not there, even the default one, is an error.
+#[test]
+fn build_nexus_takes_the_current_suite_only_without_a_stack() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let (bash, called) = (tools.path().join("bash"), tools.path().join("called"));
+    let script = format!("#!/bin/sh\necho called > '{}'\nexit 1\n", called.display());
+    std::fs::write(&bash, script).unwrap();
+    std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let build = |args: &[&str]| {
+        let out = bin()
+            .current_dir(dir.path())
+            .env("PATH", &path)
+            .env_remove("FERRUM_STACK")
+            .args(["-o", "json", "build", "nexus"])
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let doc = build(&["--stack", "ferrum-stack.yaml"]);
+    assert_eq!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(!called.exists(), "{doc:#}");
+    let doc = build(&[]);
+    assert_ne!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(called.exists(), "{doc:#}");
 }
 
 #[test]
@@ -514,6 +597,406 @@ fn catalog_inventory_history_documents() {
     let (code, doc) = json(&f, &["history", "--env", "production"]);
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(doc["kind"], "History");
+}
+
+/// Issue #108: `inventory` applies `--env` and `--target` as documented and shows the waves.
+#[test]
+fn inventory_selects_targets_and_shows_waves() {
+    let f = Fixture::new("distributed-fleet");
+    let names = |doc: &Value| -> Vec<String> {
+        doc["environments"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (code, doc) = json(&f, &["inventory", "--env", "production"]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(names(&doc), ["eu-west", "us-east", "ap-south"], "{doc:#}");
+    assert_eq!(
+        doc["environments"][0]["waves"],
+        serde_json::json!([["eu-west"], ["us-east", "ap-south"]]),
+        "{doc:#}"
+    );
+    let (code, doc) = json(
+        &f,
+        &["inventory", "--env", "production", "--target", "us-east"],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(names(&doc), ["us-east"], "{doc:#}");
+    assert_eq!(
+        doc["environments"][0]["waves"],
+        serde_json::json!([["us-east"]]),
+        "{doc:#}"
+    );
+    let repeated = ["inventory", "--target", "ap-south", "--target", "eu-west"];
+    let (code, doc) = json(&f, &repeated);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(names(&doc), ["eu-west", "ap-south"], "{doc:#}");
+    assert_eq!(
+        doc["environments"][0]["waves"],
+        serde_json::json!([["eu-west"], ["ap-south"]]),
+        "{doc:#}"
+    );
+    // One unknown name refuses the whole selection, with or without --env.
+    for (args, error) in [
+        (
+            &["inventory", "--env", "production", "--target", "wrong"][..],
+            "BST-1021",
+        ),
+        (
+            &["inventory", "--target", "us-east", "--target", "wrong"][..],
+            "BST-1021",
+        ),
+        (&["inventory", "--env", "wrong"][..], "BST-1010"),
+    ] {
+        let (code, doc) = json(&f, args);
+        assert_eq!(code, 2, "{args:?}: {doc:#}");
+        assert_eq!(doc["kind"], "Error", "{args:?}: {doc:#}");
+        assert_eq!(doc["code"], error, "{args:?}: {doc:#}");
+    }
+    let out = bin()
+        .arg("--stack")
+        .arg(f.stack())
+        .arg("inventory")
+        .output()
+        .unwrap();
+    let human = String::from_utf8(out.stdout).unwrap();
+    assert!(human.contains("  wave 1: eu-west\n"), "{human}");
+    assert!(human.contains("  wave 2: us-east, ap-south\n"), "{human}");
+}
+
+/// A target name that only some environments have selects those environments.
+#[test]
+fn inventory_target_without_env_selects_the_environments_that_have_it() {
+    let f = Fixture::new("vm-gateway");
+    let (_, all) = json(&f, &["inventory"]);
+    let envs = all["environments"].as_array().unwrap();
+    assert!(envs.len() > 1, "{all:#}");
+    let has = |e: &Value, t: &str| {
+        e["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["name"] == t)
+    };
+    let want: Vec<&Value> = envs
+        .iter()
+        .filter(|e| has(e, "dc2"))
+        .map(|e| &e["name"])
+        .collect();
+    assert!(want.len() < envs.len(), "{all:#}");
+    let (code, doc) = json(&f, &["inventory", "--target", "dc2"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let got: Vec<&Value> = doc["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["name"])
+        .collect();
+    assert_eq!(got, want, "{doc:#}");
+}
+
+/// Issue #109: names that are YAML literals stay strings in the starter.
+#[test]
+fn init_writes_names_as_strings() {
+    let load = |stack: &std::path::Path| -> Value {
+        serde_norway::from_str(&std::fs::read_to_string(stack).unwrap()).unwrap()
+    };
+    let init = |stack: &std::path::Path, args: &[&str]| {
+        let out = bin()
+            .arg("--stack")
+            .arg(stack)
+            .args(["init", "--profile", "gateway", "--target", "compose"])
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {text}");
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    for name in [
+        "false", "true", "null", "no", "yes", "on", "off", "y", "edge",
+    ] {
+        let stack = tmp.path().join(format!("given-{name}/ferrum-stack.yaml"));
+        init(&stack, &["--name", name, "--org", name]);
+        let doc = load(&stack);
+        assert_eq!(doc["metadata"]["name"], name, "{doc:#}");
+        assert_eq!(doc["metadata"]["organization"], name, "{doc:#}");
+        // Quoted, because YAML 1.1 readers take `no` or `on` for a boolean too.
+        let text = std::fs::read_to_string(&stack).unwrap();
+        assert!(text.contains(&format!("  name: \"{name}\"\n")), "{text}");
+        // The default name is the directory's.
+        let stack = tmp.path().join(name).join("ferrum-stack.yaml");
+        init(&stack, &[]);
+        assert_eq!(load(&stack)["metadata"]["name"], name);
+    }
+}
+
+/// Issue #106: what each kind of nonzero exit prints with `-o json`.
+#[test]
+fn json_output_of_nonzero_exits() {
+    let f = Fixture::new("vm-gateway");
+    let empty = tempfile::tempdir().unwrap();
+    // The command line itself is wrong: text on stderr, nothing on stdout.
+    for args in [
+        &["validate", "-o", "json", "--timeout", "1"][..],
+        &["upgrade", "-o", "json"][..],
+        &["-o", "json"][..],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+    // A command that could not run: an Error object.
+    let (code, doc) = json(&f, &["plan", "--env", "nope"]);
+    assert_eq!((code, &doc["kind"]), (2, &Value::from("Error")), "{doc:#}");
+    assert_eq!(doc["exit"], 2, "{doc:#}");
+    // A command that ran and found a problem: its own report.
+    let (code, doc) = json(&f, &["lock", "--check"]);
+    assert_eq!(
+        (code, &doc["kind"]),
+        (3, &Value::from("LockResult")),
+        "{doc:#}"
+    );
+    let invalid = Fixture::new("invalid-schema");
+    let (code, doc) = json(&invalid, &["validate"]);
+    assert_eq!(
+        (code, &doc["kind"]),
+        (2, &Value::from("ValidationReport")),
+        "{doc:#}"
+    );
+    let out = bin()
+        .env("PATH", empty.path())
+        .arg("--stack")
+        .arg(f.stack())
+        .args(["doctor", "--env", "staging", "-o", "json"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(6), "{doc:#}");
+    assert_eq!(doc["kind"], "DoctorReport", "{doc:#}");
+    assert_eq!(doc["ok"], false, "{doc:#}");
+}
+
+/// A credential written where a reference belongs is reported by its path, never by its value.
+#[test]
+fn a_literal_secret_is_never_printed() {
+    let f = Fixture::new("local-compose");
+    let literal = "literal-credential-0123456789abcdef";
+    edit(
+        &f,
+        "  environments:\n",
+        &format!("  secrets:\n    edgeAdminJwt: {literal}\n  environments:\n"),
+    );
+    for args in [
+        &["validate"][..],
+        &["lock"][..],
+        &["plan", "--env", "dev"][..],
+        &["render", "--env", "dev"][..],
+        &["deploy", "--env", "dev"][..],
+        &["status", "--env", "dev"][..],
+        &["doctor"][..],
+        &["inventory"][..],
+    ] {
+        for format in ["human", "json"] {
+            let out = bin()
+                .arg("--stack")
+                .arg(f.stack())
+                .args(["--non-interactive", "-o", format])
+                .args(args)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.code(), Some(2), "{args:?} {format}: {text}");
+            assert!(!text.contains(literal), "{args:?} {format}: {text}");
+            assert!(
+                text.contains("/spec/secrets/edgeAdminJwt") && text.contains("is not of type"),
+                "{args:?} {format}: {text}"
+            );
+        }
+    }
+    // The same for a value that only the merge with an environment's overrides makes invalid.
+    let f = Fixture::new("local-compose");
+    edit(
+        &f,
+        "    - name: dev\n",
+        &format!(
+            "    - name: dev\n      overrides:\n        secrets:\n          edgeAdminJwt: {literal}\n"
+        ),
+    );
+    for args in [&["validate"][..], &["doctor"][..]] {
+        let (code, doc) = json(&f, args);
+        assert_eq!(code, 2, "{doc:#}");
+        assert!(!doc.to_string().contains(literal), "{doc:#}");
+    }
+}
+
+/// clap keeps only the later value of a global option given on both sides of the command: a
+/// selection split that way is refused, so none is lost.
+#[test]
+fn a_selection_split_around_the_command_is_refused() {
+    let f = Fixture::new("distributed-fleet");
+    let stack = f.stack().display().to_string();
+    let run = |args: &[&str]| {
+        let out = bin()
+            .current_dir(f.stack().parent().unwrap())
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    for (args, option) in [
+        (
+            &["--target", "wrong", "inventory", "--target", "us-east"][..],
+            "--target",
+        ),
+        (
+            &["--target=us-east", "doctor", "--target=us-east"][..],
+            "--target",
+        ),
+        (
+            &["--env", "a", "deploy", "--confirm", "b", "-e", "b"][..],
+            "--env",
+        ),
+        (&["-ea", "-ojson", "inventory", "-eb"][..], "--env"),
+        (&["--stack", "a", "validate", "--stack", "b"][..], "--stack"),
+        (
+            &["--stack", "a", "build", "nexus", "--stack", "b"][..],
+            "--stack",
+        ),
+        (
+            &["build", "--target", "a", "nexus", "--target", "b"][..],
+            "--target",
+        ),
+    ] {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(
+            stderr.contains(&format!(
+                "{option} is given both before and after the command"
+            )),
+            "{args:?}: {stderr}"
+        );
+    }
+    // On one side, every target counts, and an unknown one is still an error.
+    let selected = |args: &[&str]| -> Vec<String> {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        let doc: Value = serde_json::from_str(&stdout).unwrap();
+        doc["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["targets"].as_array().unwrap())
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let all = selected(&["inventory", "-o", "json"]);
+    let (a, b) = (all[0].as_str(), all[1].as_str());
+    let two = selected(&["inventory", "-o", "json", "--target", a, "--target", b]);
+    assert!(two.contains(&a.to_string()) && two.contains(&b.to_string()));
+    assert_eq!(
+        selected(&[
+            "--target",
+            a,
+            "--target",
+            b,
+            "--stack",
+            &stack,
+            "inventory",
+            "-o",
+            "json"
+        ]),
+        two
+    );
+    let (code, _, stderr) = run(&["--target", "wrong", "--target", a, "inventory"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("BST-1021"), "{stderr}");
+}
+
+/// A string that YAML 1.1 reads as a time, with a tab in it, reaches the generated files as it is.
+#[test]
+fn a_timestamp_with_a_tab_is_rendered_unchanged() {
+    let f = Fixture::new("kubernetes-api-management");
+    edit(
+        &f,
+        "        tls: {mode: generated}",
+        "        jwtAudience: \"2026-12-25\\t10:00:00Z\"\n        tls: {mode: generated}",
+    );
+    json(&f, &["lock"]);
+    let out = f.root().join("out");
+    let (code, doc) = json(
+        &f,
+        &["render", "--env", "staging", "--out", out.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    let mut seen = 0;
+    for rel in common::files_under(&out) {
+        let text = std::fs::read_to_string(out.join(&rel)).unwrap_or_default();
+        assert!(!text.contains(": quote "), "{rel}: {text}");
+        if rel.ends_with(".yaml") && text.contains(r#""2026-12-25\t10:00:00Z""#) {
+            seen += 1;
+        }
+    }
+    assert!(seen > 0, "the audience is in no generated file");
+}
+
+/// `doctor` without any stack is a tool inventory; a stack that was asked for must exist.
+#[test]
+fn doctor_without_a_stack_requires_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let doctor = |args: &[&str]| {
+        let out = bin()
+            .current_dir(dir.path())
+            .env("PATH", dir.path())
+            .args(args)
+            .args(["doctor", "-o", "json"])
+            .output()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code().unwrap(), doc)
+    };
+    let (code, doc) = doctor(&[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(doc["kind"], "DoctorReport", "{doc:#}");
+    assert_eq!(doc["stack"], Value::Null, "{doc:#}");
+    for t in doc["tools"].as_array().unwrap() {
+        assert_eq!(t["required"], false, "{doc:#}");
+    }
+    // Naming the default path, an environment or a target asks for the stack.
+    for args in [
+        &["--stack", "ferrum-stack.yaml"][..],
+        &["--env", "staging"][..],
+        &["--target", "dc1"][..],
+    ] {
+        let (code, doc) = doctor(args);
+        assert_eq!(code, 2, "{args:?}: {doc:#}");
+        assert_eq!(doc["code"], "BST-1004", "{args:?}: {doc:#}");
+    }
+    // `--stack` after the command counts too.
+    let out = bin()
+        .current_dir(dir.path())
+        .args(["doctor", "--stack", "ferrum-stack.yaml"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    // A file at the default path is read, and a broken one is not ignored.
+    std::fs::write(dir.path().join("ferrum-stack.yaml"), "not: [yaml\n").unwrap();
+    let (code, doc) = doctor(&[]);
+    assert_eq!(code, 2, "{doc:#}");
+    assert_eq!(doc["code"], "BST-1003", "{doc:#}");
 }
 
 #[test]

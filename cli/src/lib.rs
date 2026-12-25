@@ -3,6 +3,7 @@
 //! native tools. See `cli/README.md` for the command reference and exit codes.
 
 pub mod app;
+pub mod baseline;
 pub mod catalog;
 pub mod cli;
 pub mod deploy;
@@ -23,3 +24,4 @@ pub mod state;
 pub mod tls;
 pub mod util;
 pub mod validate;
+pub mod yaml;
