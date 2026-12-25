@@ -28,7 +28,7 @@ Releases follow [Semantic Versioning 2.0.0](https://semver.org/) over this inter
 | Interface | Promise | Kept by |
 |---|---|---|
 | Commands, arguments and flags | A documented one is not removed or renamed, and keeps its meaning and its default | `cli/tests/contract/cli.txt` |
-| Exit codes 0 to 6 and 130 | The meanings in the [CLI reference](../cli/README.md#exit-codes) do not change. A single interrupt exits with 1, or with 4 and the status `partial` when a target of the deployment had already succeeded | `cli/tests/contract.rs`, `cli/tests/cli.rs`, `cli/tests/interrupt.rs`, `cli/tests/executor.rs` |
+| Exit codes 0 to 6 and 130 | The meanings in the [CLI reference](../cli/README.md#exit-codes) do not change. A single interrupt exits with 1 (BST-6005), also when some targets had already succeeded; a run whose last step had already succeeded counts as succeeded and exits with 0 | `cli/tests/contract.rs`, `cli/tests/cli.rs`, `cli/tests/interrupt.rs`, `cli/tests/executor.rs` |
 | `-o json` | Each command prints one JSON object with the same `apiVersion` and `kind`. The fields that the [CLI reference](../cli/README.md#json-output) names are not removed and do not change type | `cli/tests/contract.rs`, `cli/tests/executor.rs` |
 | Stack file, `bastion.ferrumedge.com/v1alpha1` | A field is not removed, renamed, retyped or made required, and an accepted `enum` value stays accepted | `cli/tests/contract/stack-schema.v1alpha1.txt` |
 | `ferrum-stack.lock` | `render`, `plan`, `provision`, `deploy` and `apply` run only with a lock that matches what this release would write itself, apart from `bastionVersion`. Otherwise they exit with 3 and leave the file unchanged, unless you ask for a new one ([details](#the-lockfile)) | `cli/tests/contract.rs` |

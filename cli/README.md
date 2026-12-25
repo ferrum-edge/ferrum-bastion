@@ -181,13 +181,13 @@ network, or resume the run there.
 | Code | Meaning |
 |---|---|
 | 0 | success |
-| 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003) and a single interrupt (BST-6005; see 4 for a deployment that had already finished a target) |
+| 1 | runtime or tool failure, including a deployment lock or Kubernetes Lease held by another run or unreadable (BST-5001, BST-5002, BST-5003) and a single interrupt (BST-6005) |
 | 2 | usage or validation error |
 | 3 | compatibility error (catalog, suite, lockfile missing or stale) |
-| 4 | partial failure (some targets succeeded, some failed or, after a single interrupt, did not finish; the run has status `partial`), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
+| 4 | partial failure (some targets succeeded, some failed), or not verified: nothing failed but a target could not be verified from this machine (no check passed, at least one `skipped`) |
 | 5 | safety policy refused or approval required (protected environment, maintenance window, promotion, destructive confirmation) |
 | 6 | missing dependency (docker, helm, kubectl, ansible-playbook, tofu, a secret-store CLI, or a bundle not embedded in this build) |
-| 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005), or 4 when a target of the deployment had already succeeded |
+| 130 | interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1 (BST-6005) |
 
 ## JSON output
 
