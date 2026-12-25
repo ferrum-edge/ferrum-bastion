@@ -3252,6 +3252,153 @@ fn kubernetes_drift_names_hand_edited_workloads() {
     );
 }
 
+/// The live workloads of a target's releases come from one kubectl read. A release whose
+/// workloads are not all in it, and every release when that read fails, is read on its own, so
+/// nothing is reported differently than with a read per release.
+#[test]
+fn kubernetes_drift_reads_the_workloads_of_a_target_once() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let manifest = |name: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - {{name: main, image: i}}\n"
+        )
+    };
+    let live = |release: &str, name: &str, replicas: u64| {
+        json!({"kind": "Deployment",
+            "metadata": {"name": name, "labels": {"app.kubernetes.io/instance": release}},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": [{"name": "main", "image": "i"}]}}}})
+    };
+    let list = |items: &[Value]| json!({"items": items}).to_string();
+    let read = ["kubectl", "get", "deployments,statefulsets", "-l"];
+    let one = |r: &str| format!("app.kubernetes.io/instance={r}");
+    let fake = || {
+        let fake = k8s_fake_on(&cluster);
+        for r in ["ferrum-edge", "ferrum-foundry", "ferrum-nexus"] {
+            fake.ok(&["helm", "get", "manifest", r], &manifest(r));
+        }
+        fake
+    };
+    let drift = |fake: &FakeRunner| {
+        let (_, doc) = f.json(fake, &["drift", "--env", "staging"]);
+        let items: Vec<(String, String, String)> = doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                let s = |k: &str| i[k].as_str().unwrap().to_string();
+                (s("resource"), s("status"), s("detail"))
+            })
+            .filter(|(r, ..)| r.starts_with("deployment ") || r.ends_with(" workloads"))
+            .collect();
+        let selectors: Vec<String> = find(&fake.calls(), &read)
+            .iter()
+            .map(|c| after(&c.argv(), "-l", 1).to_string())
+            .collect();
+        (items, selectors)
+    };
+    let resources = |items: &[(String, String, String)]| -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(r, s, _)| (r.clone(), s.clone()))
+            .collect()
+    };
+
+    // Everything there, one scaled by hand, and a workload of the same name under another label.
+    let edge = live("ferrum-edge", "ferrum-edge", 2);
+    let foundry = live("ferrum-foundry", "ferrum-foundry", 0);
+    let nexus = live("ferrum-nexus", "ferrum-nexus", 2);
+    let stranger = live("other", "ferrum-foundry", 2);
+    let shared = fake();
+    shared.ok(
+        &read,
+        &list(&[
+            stranger.clone(),
+            edge.clone(),
+            foundry.clone(),
+            nexus.clone(),
+        ]),
+    );
+    let (items, selectors) = drift(&shared);
+    assert_eq!(selectors.len(), 1, "{selectors:?}");
+    assert!(
+        selectors[0].starts_with("app.kubernetes.io/instance in (ferrum-"),
+        "{selectors:?}"
+    );
+    for (name, status, detail) in &items {
+        if name == "deployment ferrum-foundry" {
+            assert_eq!(
+                (status.as_str(), detail.as_str()),
+                ("drifted", "replicas 0, rendered 2")
+            );
+        } else {
+            assert_eq!(status, "in-sync", "{items:?}");
+        }
+    }
+    let order = resources(&items);
+    assert!(order.len() >= 2, "{items:?}");
+
+    // The shared read fails: each release is read on its own; the one that is forbidden, and
+    // only that one, is not checked, with its own error.
+    let split = fake();
+    split.fail(
+        &read,
+        1,
+        "Error from server (Forbidden): shared read refused",
+    );
+    split.ok(
+        &[&read[..], &[&one("ferrum-edge")]].concat(),
+        &list(&[edge]),
+    );
+    split.ok(
+        &[&read[..], &[&one("ferrum-foundry")]].concat(),
+        &list(std::slice::from_ref(&foundry)),
+    );
+    split.ok(
+        &[&read[..], &[&one("ferrum-postgres")]].concat(),
+        &list(&[]),
+    );
+    split.fail(
+        &[&read[..], &[&one("ferrum-nexus")]].concat(),
+        1,
+        "Error from server (Forbidden): nexus refused",
+    );
+    let (items, _) = drift(&split);
+    for (name, status, detail) in &items {
+        match name.as_str() {
+            "release ferrum-nexus workloads" => {
+                assert_eq!(status, "not-checked");
+                assert!(detail.contains("nexus refused"), "{detail}");
+            }
+            "deployment ferrum-foundry" => assert_eq!(status, "drifted"),
+            _ => assert_eq!(status, "in-sync", "{items:?}"),
+        }
+        assert!(!detail.contains("shared read"), "{detail}");
+    }
+    assert_eq!(items.len(), order.len(), "{items:?}");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.0 == "release ferrum-nexus workloads")
+    );
+
+    // Missing from the shared read: confirmed by the release's own read before it is reported.
+    let missing = fake();
+    missing.ok(&read, &list(&[foundry]));
+    missing.ok(&[&read[..], &[&one("ferrum-nexus")]].concat(), &list(&[]));
+    let (items, selectors) = drift(&missing);
+    let nexus = items
+        .iter()
+        .find(|i| i.0 == "deployment ferrum-nexus")
+        .unwrap();
+    assert_eq!(nexus.1, "drifted");
+    assert_eq!(nexus.2, "missing (rendered by release ferrum-nexus)");
+    assert!(selectors.contains(&one("ferrum-nexus")), "{selectors:?}");
+    assert!(!selectors.contains(&one("ferrum-foundry")), "{selectors:?}");
+}
+
 #[test]
 fn secret_values_never_reach_output_untrimmed_or_encoded() {
     use base64::Engine as _;

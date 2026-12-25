@@ -8243,44 +8243,77 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// The live workloads of every release of the target, by release: one read for all of them,
+    /// made on first use. Empty when there is nothing to share (a single release) or the read
+    /// failed; each release then does its own, which also gives it its own error.
+    fn shared_workloads<'l>(
+        &self,
+        tc: &TargetCtx,
+        live: &'l mut LiveWorkloads,
+    ) -> &'l BTreeMap<String, Vec<Value>> {
+        live.0.get_or_insert_with(|| {
+            let mut by_release: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            let names: BTreeSet<&str> = tc
+                .layout
+                .iter()
+                .flat_map(|l| l.releases.iter().map(|r| r.name.as_str()))
+                .collect();
+            if names.len() < 2 {
+                return by_release;
+            }
+            let names: Vec<&str> = names.into_iter().collect();
+            let selector = format!("{INSTANCE_LABEL} in ({})", names.join(","));
+            let Ok(items) = self
+                .run(&live_workloads_cmd(tc, &selector))
+                .and_then(|out| parse_live_workloads(&out.stdout))
+            else {
+                return by_release;
+            };
+            by_release.extend(names.iter().map(|n| (n.to_string(), Vec::new())));
+            for i in items {
+                let release = i
+                    .pointer("/metadata/labels")
+                    .and_then(|l| l.get(INSTANCE_LABEL))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(r) = release {
+                    by_release.entry(r).or_default().push(i);
+                }
+            }
+            by_release
+        })
+    }
+
     /// Drift of a release's workloads (read-only): the Deployments and StatefulSets of
     /// `helm get manifest` (what was rendered for the release) against the live ones selected
     /// with `app.kubernetes.io/instance=<release>`: missing workloads, `spec.replicas` and
-    /// container images. Items: (resource, status, detail).
+    /// container images. Items: (resource, status, detail). `live` holds what earlier releases
+    /// of the same target read.
     pub fn workload_drift(
         &self,
         tc: &TargetCtx,
         release: &str,
+        live: &mut LiveWorkloads,
     ) -> Result<Vec<(String, &'static str, String)>> {
         let manifest = self.run_read(&tc.helm(&["get", "manifest", release]))?;
         let rendered = rendered_workloads(&manifest.stdout)?;
-        let selector = format!("app.kubernetes.io/instance={release}");
-        let live = self.run_read(&tc.kubectl(&[
-            "get",
-            "deployments,statefulsets",
-            "-l",
-            &selector,
-            "-o",
-            "json",
-        ]))?;
-        let live: Value = serde_json::from_str(live.stdout.trim()).map_err(|e| {
-            BastionError::failure(
-                "BST-6013",
-                format!("kubectl get deployments,statefulsets printed no JSON list: {e}"),
-            )
-        })?;
-        let items = live
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        // The target's shared read answers for the release only when it holds every rendered
+        // workload: a missing one, like a shared read that failed, is judged by the release's own.
+        let shared = self.shared_workloads(tc, live).get(release);
+        let items = match shared {
+            Some(items) if rendered.iter().all(|w| find_workload(items, w).is_some()) => {
+                items.clone()
+            }
+            _ => {
+                let selector = format!("{INSTANCE_LABEL}={release}");
+                let out = self.run_read(&live_workloads_cmd(tc, &selector))?;
+                parse_live_workloads(&out.stdout)?
+            }
+        };
         let mut out = Vec::new();
         for w in rendered {
             let resource = format!("{} {}", w.kind.to_ascii_lowercase(), w.name);
-            let Some(l) = items.iter().find(|i| {
-                i.get("kind").and_then(Value::as_str) == Some(w.kind.as_str())
-                    && i.pointer("/metadata/name").and_then(Value::as_str) == Some(w.name.as_str())
-            }) else {
+            let Some(l) = find_workload(&items, &w) else {
                 out.push((
                     resource,
                     "drifted",
@@ -9022,6 +9055,45 @@ pub struct Workload {
     pub name: String,
     pub replicas: Option<i64>,
     pub containers: Vec<(String, String)>,
+}
+
+/// The live workloads of one target, read once for all of its releases (see
+/// [`Executor::workload_drift`]). Start each target with a new one.
+#[derive(Debug, Default)]
+pub struct LiveWorkloads(Option<BTreeMap<String, Vec<Value>>>);
+
+/// The label Helm charts name their release with.
+const INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
+
+fn live_workloads_cmd(tc: &TargetCtx, selector: &str) -> CommandSpec {
+    tc.kubectl(&[
+        "get",
+        "deployments,statefulsets",
+        "-l",
+        selector,
+        "-o",
+        "json",
+    ])
+}
+
+fn parse_live_workloads(stdout: &str) -> Result<Vec<Value>> {
+    let mut live: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        BastionError::failure(
+            "BST-6013",
+            format!("kubectl get deployments,statefulsets printed no JSON list: {e}"),
+        )
+    })?;
+    Ok(match live.get_mut("items").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    })
+}
+
+fn find_workload<'v>(items: &'v [Value], w: &Workload) -> Option<&'v Value> {
+    items.iter().find(|i| {
+        i.get("kind").and_then(Value::as_str) == Some(w.kind.as_str())
+            && i.pointer("/metadata/name").and_then(Value::as_str) == Some(w.name.as_str())
+    })
 }
 
 fn workload_of(v: &Value) -> Workload {

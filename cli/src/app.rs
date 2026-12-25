@@ -3789,6 +3789,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
             }
             TargetType::Kubernetes => {
                 if let Some(l) = &tc.layout {
+                    let mut live_workloads = exec::LiveWorkloads::default();
                     for r in &l.releases {
                         let o = ex
                             .probe_pub(&tc.helm(&["get", "values", &r.name, "--output", "json"]))?;
@@ -3869,7 +3870,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         }
                         // Hand edits bypass Helm (`kubectl scale`, `kubectl set image`): compare
                         // the live workloads with the release's rendered manifest too.
-                        match ex.workload_drift(tc, &r.name) {
+                        match ex.workload_drift(tc, &r.name, &mut live_workloads) {
                             Ok(found) => {
                                 for (resource, status, detail) in found {
                                     item(&t.name, &resource, status, detail);
