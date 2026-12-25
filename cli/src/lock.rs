@@ -6,6 +6,8 @@ use crate::embedded;
 use crate::error::{BastionError, Exit, Result};
 use crate::load::LoadedStack;
 use crate::model::API_VERSION;
+use crate::render;
+use crate::state::StateDir;
 use crate::util::{canonical_json, parse_yaml, pretty_json, sha256_hex, write_atomic};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -170,12 +172,23 @@ pub fn suite_catalog_sha256(suite_id: &str) -> Result<String> {
 
 /// The digest of [`suite_catalog_sha256`] over already parsed documents: product documents
 /// the suite does not pin are dropped, the others keep only the pinned version entry.
+///
+/// `upgradeFrom` and `upgradeEvidence` say which older suites may move here, not what this suite
+/// deploys. They are left out (as an empty list, which is how a suite starts), so recording an
+/// upgrade rehearsal later does not make the locks of stacks already on the suite stale.
 fn suite_facts_sha256(suite: &Value, products: Vec<Value>, shared: Map<String, Value>) -> String {
     let pins = suite
         .pointer("/spec/products")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let mut suite = suite.clone();
+    if let Some(Value::Object(spec)) = suite.pointer_mut("/spec") {
+        spec.remove("upgradeEvidence");
+        if spec.contains_key("upgradeFrom") {
+            spec.insert("upgradeFrom".into(), json!([]));
+        }
+    }
     let mut used = Map::new();
     for mut v in products {
         let Some(id) = v
@@ -209,7 +222,7 @@ pub fn check_transition(on_disk: Option<&Lock>, to: &SuiteRelease) -> Result<()>
     if from == to_id {
         return Ok(());
     }
-    let restart = "if no environment of this stack has ever run the old suite, delete ferrum-stack.lock and run `ferrum-bastion lock` again";
+    let restart = "if no environment of this stack has ever run the old suite, delete ferrum-stack.lock, point products.nexus.image.reference (if set) at an image built for the new suite, and run `ferrum-bastion lock` again";
     if suite_order(to_id) < suite_order(from) {
         return Err(BastionError::compat(
             "BST-2005",
@@ -232,8 +245,110 @@ pub fn check_transition(on_disk: Option<&Lock>, to: &SuiteRelease) -> Result<()>
     .with_hint(format!("upgrade through a suite that lists {from} in upgradeFrom (`ferrum-bastion catalog suites`), one suite at a time; {restart}")))
 }
 
-/// Compute, check against the committed lock (suite transitions) and write the lock.
-pub fn update_lock(loaded: &LoadedStack, catalog: &Catalog) -> Result<Lock> {
+/// The `sha256:...` part of a digest-pinned reference: what identifies an image whatever
+/// repository or tag names it.
+fn digest_of(reference: &str) -> Option<&str> {
+    reference.rsplit_once('@').map(|(_, d)| d)
+}
+
+/// A build record may hold an abbreviated commit.
+fn same_commit(recorded: &str, pinned: &str) -> bool {
+    recorded.len() >= 7 && pinned.starts_with(recorded)
+}
+
+fn nexus_image_conflict(message: String) -> BastionError {
+    BastionError::compat("BST-2006", message).with_hint(
+        "build this suite's Nexus with `ferrum-bastion build nexus --push <repository>`, set products.nexus.image.reference to the printed reference and run `ferrum-bastion lock` again (or remove the reference when the stack does not run Nexus)",
+    )
+}
+
+/// Refuse a new lock that pins another Nexus commit with the image digest the committed lock
+/// already names: the digest was built from the old commit (Nexus publishes no image).
+fn check_nexus_image_change(on_disk: Option<&Lock>, new: &Lock) -> Result<()> {
+    let Some(old) = on_disk else {
+        return Ok(());
+    };
+    let commit = |l: &Lock| l.str_at("/products/nexus/commit").map(str::to_string);
+    let digest = |l: &Lock| {
+        l.str_at("/products/nexus/image")
+            .and_then(digest_of)
+            .map(str::to_string)
+    };
+    let (Some(from), Some(to), Some(image)) = (commit(old), commit(new), digest(new)) else {
+        return Ok(());
+    };
+    if from != to && digest(old).as_deref() == Some(image.as_str()) {
+        return Err(nexus_image_conflict(format!(
+            "the lock would move Nexus from commit {from} to {to} but keep image {image}, which was built for the old commit"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a lock whose Nexus image is known to come from another commit than the one the lock
+/// pins. The evidence is what this state directory recorded: `build nexus` results, and the
+/// renders deployed for this stack, whose suite names the commit they ran. It covers locks written
+/// before this check and a lock file that was deleted and written anew. A digest this state
+/// directory never saw cannot be judged.
+pub fn check_nexus_image(
+    loaded: &LoadedStack,
+    catalog: &Catalog,
+    lock: &Lock,
+    state: &StateDir,
+) -> Result<()> {
+    let Some(commit) = lock.str_at("/products/nexus/commit") else {
+        return Ok(());
+    };
+    let Some(image) = lock.str_at("/products/nexus/image").and_then(digest_of) else {
+        // No reference: render uses the build record of the pinned version.
+        let version = lock.str_at("/products/nexus/version").unwrap_or_default();
+        return match state.nexus_build(version).and_then(|b| b.commit) {
+            Some(built) if !same_commit(&built, commit) => Err(nexus_image_conflict(format!(
+                "the recorded build of Nexus {version} is from commit {built}, the lock pins {commit}"
+            ))),
+            _ => Ok(()),
+        };
+    };
+    for b in state.nexus_builds() {
+        if let (Some(built), Some(r)) = (&b.commit, &b.reference)
+            && !same_commit(built, commit)
+            && digest_of(r) == Some(image)
+        {
+            return Err(nexus_image_conflict(format!(
+                "Nexus image {image} was built from commit {built}, the lock pins {commit}"
+            )));
+        }
+    }
+    for env in &loaded.stack.spec.environments {
+        for root in [
+            state.deployed_dir(loaded.name(), &env.name),
+            state.baseline_dir(loaded.name(), &env.name),
+        ] {
+            // every directory, so a target since removed from the stack still counts
+            for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                let dir = entry.path();
+                let Some(suite) = render::suite_running_image(&dir, image) else {
+                    continue;
+                };
+                let ran = catalog
+                    .suite(&suite)
+                    .and_then(|s| catalog.product_version(s, "nexus"))
+                    .map(|v| v.commit.as_str());
+                if ran.is_some_and(|c| c != commit) {
+                    return Err(nexus_image_conflict(format!(
+                        "Nexus image {image} is what {}/{} runs on suite {suite}, which pins another Nexus commit than the lock ({commit})",
+                        env.name,
+                        entry.file_name().to_string_lossy()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute, check against the committed lock (suite transitions, Nexus image) and write the lock.
+pub fn update_lock(loaded: &LoadedStack, catalog: &Catalog, state: &StateDir) -> Result<Lock> {
     let to = catalog.suite(&loaded.stack.spec.suite).ok_or_else(|| {
         BastionError::compat(
             "BST-2001",
@@ -243,8 +358,11 @@ pub fn update_lock(loaded: &LoadedStack, catalog: &Catalog) -> Result<Lock> {
             ),
         )
     })?;
-    check_transition(read(&lock_path(loaded))?.as_ref(), to)?;
+    let on_disk = read(&lock_path(loaded))?;
+    check_transition(on_disk.as_ref(), to)?;
     let lock = compute(loaded, catalog)?;
+    check_nexus_image_change(on_disk.as_ref(), &lock)?;
+    check_nexus_image(loaded, catalog, &lock, state)?;
     write(loaded, &lock)?;
     Ok(lock)
 }
@@ -373,9 +491,11 @@ pub fn write(loaded: &LoadedStack, lock: &Lock) -> Result<PathBuf> {
 /// Lock gate for render/plan/deploy: a current lock, or (with `--update-lock`, never in
 /// protected environments) a freshly written one. A protected environment refuses
 /// `--update-lock` even when the lock is current, so the flag never reaches production.
+/// A current lock still has to name a Nexus image of its own commit ([`check_nexus_image`]).
 pub fn ensure(
     loaded: &LoadedStack,
     catalog: &Catalog,
+    state_dir: &StateDir,
     update: bool,
     protected: bool,
 ) -> Result<Lock> {
@@ -387,7 +507,10 @@ pub fn ensure(
         .with_hint("run `ferrum-bastion lock`, review the lock change like code, and commit it"));
     }
     match state(loaded, catalog)? {
-        LockState::Current(l) => Ok(l),
+        LockState::Current(l) => {
+            check_nexus_image(loaded, catalog, &l, state_dir)?;
+            Ok(l)
+        }
         other => {
             let why = match &other {
                 LockState::Missing => format!("{} is missing", lock_path(loaded).display()),
@@ -399,7 +522,7 @@ pub fn ensure(
                 LockState::Current(_) => String::new(),
             };
             if update {
-                return update_lock(loaded, catalog);
+                return update_lock(loaded, catalog, state_dir);
             }
             Err(BastionError::new(Exit::Compatibility, "BST-4001", why)
                 .with_hint("run `ferrum-bastion lock` (or pass --update-lock outside protected environments)"))
@@ -411,6 +534,7 @@ pub fn ensure(
 mod tests {
     use super::*;
     use crate::load::parse_document;
+    use crate::state::BuildRecord;
 
     const DOC: &str = r#"
 apiVersion: bastion.ferrumedge.com/v1alpha1
@@ -483,6 +607,18 @@ spec:
         let edge = |versions: Value| json!({"metadata": {"id": "edge"}, "spec": {"runtime": {"ports": [8000]}, "versions": versions}});
         let v101 = json!({"version": "1.0.1", "digest": "sha256:a"});
         let v110 = json!({"version": "1.1.0", "digest": "sha256:b"});
+        // recording an upgrade path to the suite does not either
+        let paths = |from: Value| {
+            let mut s = suite.clone();
+            s["spec"]["upgradeFrom"] = from;
+            s
+        };
+        let mut proven = paths(json!(["2026.11.0"]));
+        proven["spec"]["upgradeEvidence"] = json!({"2026.11.0": "docs/qualification/x.md"});
+        assert_eq!(
+            suite_facts_sha256(&paths(json!([])), vec![], Map::new()),
+            suite_facts_sha256(&proven, vec![], Map::new())
+        );
         let other = json!({"metadata": {"id": "unrelated"}, "spec": {"versions": [v110.clone()]}});
         let base = suite_facts_sha256(&suite, vec![edge(json!([v101.clone()]))], Map::new());
         // a newer Edge version and a product the suite does not pin change nothing
@@ -557,13 +693,13 @@ spec:
         let c = Catalog::load().unwrap();
         let path = lock_path(&l);
         std::fs::write(&path, r#"{"suite": "2099.01.0"}"#).unwrap();
-        let err = update_lock(&l, &c).unwrap_err();
+        let err = update_lock(&l, &c, &StateDir::for_stack(&l, None)).unwrap_err();
         assert_eq!(err.code, "BST-2005");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             r#"{"suite": "2099.01.0"}"#
         );
-        let err = ensure(&l, &c, true, false).unwrap_err();
+        let err = ensure(&l, &c, &StateDir::for_stack(&l, None), true, false).unwrap_err();
         assert_eq!(err.code, "BST-2005");
     }
 
@@ -573,12 +709,12 @@ spec:
         let l = loaded(dir.path(), DOC);
         let c = Catalog::load().unwrap();
         assert_eq!(state(&l, &c).unwrap(), LockState::Missing);
-        let err = ensure(&l, &c, false, false).unwrap_err();
+        let err = ensure(&l, &c, &StateDir::for_stack(&l, None), false, false).unwrap_err();
         assert_eq!(err.exit, Exit::Compatibility);
         // --update-lock refused when protected
-        let err = ensure(&l, &c, true, true).unwrap_err();
+        let err = ensure(&l, &c, &StateDir::for_stack(&l, None), true, true).unwrap_err();
         assert_eq!(err.exit, Exit::Policy);
-        let lock = ensure(&l, &c, true, false).unwrap();
+        let lock = ensure(&l, &c, &StateDir::for_stack(&l, None), true, false).unwrap();
         assert!(matches!(state(&l, &c).unwrap(), LockState::Current(_)));
         // changing the spec makes the lock stale
         let l2 = loaded(
@@ -594,5 +730,156 @@ spec:
         v["bastionVersion"] = json!("9.9.9");
         std::fs::write(lock_path(&l), pretty_json(&v)).unwrap();
         assert!(matches!(state(&l, &c).unwrap(), LockState::Current(_)));
+    }
+
+    const OLD_COMMIT: &str = "40e21d0fc16af459f0edb4b773d891421b61129a";
+    const NEW_COMMIT: &str = "1111111111111111111111111111111111111111";
+
+    fn image(repo: &str, hex: &str) -> String {
+        format!("{repo}@sha256:{}", hex.repeat(64))
+    }
+
+    fn with_image(reference: &str) -> String {
+        DOC.replace(
+            "  environments:",
+            &format!("  products: {{nexus: {{enabled: true, image: {{reference: \"{reference}\"}}}}}}\n  environments:"),
+        )
+    }
+
+    /// The real catalog plus suite 2099.01.0: the same products with Nexus from another commit,
+    /// upgrading in place from 2026.12.0.
+    fn two_suites() -> Catalog {
+        let mut c = Catalog::load().unwrap();
+        let mut suite = c.suite("2026.12.0").unwrap().clone();
+        let mut nexus = c.product_version(&suite, "nexus").unwrap().clone();
+        assert_eq!(nexus.commit, OLD_COMMIT);
+        nexus.version = "9.0.0".into();
+        nexus.commit = NEW_COMMIT.into();
+        c.products
+            .get_mut("nexus")
+            .unwrap()
+            .spec
+            .versions
+            .push(nexus);
+        suite.metadata.id = "2099.01.0".into();
+        suite.spec.products.insert("nexus".into(), "9.0.0".into());
+        suite.spec.upgrade_from = vec!["2026.12.0".into()];
+        c.suites.insert("2099.01.0".into(), suite);
+        c
+    }
+
+    fn lock_with(suite: &str, commit: &str, reference: Option<&str>) -> Lock {
+        let mut nexus = json!({"version": "9.0.0", "commit": commit});
+        if let Some(r) = reference {
+            nexus["image"] = json!(r);
+        }
+        Lock {
+            value: json!({"suite": suite, "products": {"nexus": nexus}}),
+        }
+    }
+
+    #[test]
+    fn a_changed_nexus_commit_needs_a_new_image_digest() {
+        let a = image("registry.example.com/nexus", "a");
+        let old = lock_with("2026.12.0", OLD_COMMIT, Some(&a));
+        let check = |new: &Lock| check_nexus_image_change(Some(&old), new).map_err(|e| e.code);
+        assert_eq!(
+            check(&lock_with("2099.01.0", NEW_COMMIT, Some(&a))),
+            Err("BST-2006".into())
+        );
+        // another repository or tag for the same bytes is still the old image
+        for same in [
+            image("mirror.example.com/nexus", "a"),
+            image("registry.example.com/nexus:9.0.0", "a"),
+        ] {
+            let new = lock_with("2099.01.0", NEW_COMMIT, Some(&same));
+            assert_eq!(check(&new), Err("BST-2006".into()), "{same}");
+        }
+        let b = image("registry.example.com/nexus", "b");
+        assert!(check(&lock_with("2099.01.0", NEW_COMMIT, Some(&b))).is_ok());
+        assert!(check(&lock_with("2099.01.0", OLD_COMMIT, Some(&a))).is_ok());
+        assert!(check(&lock_with("2099.01.0", NEW_COMMIT, None)).is_ok());
+        // locks without the fields (and no lock at all) stay readable
+        assert!(check_nexus_image_change(Some(&lock_on("2026.12.0")), &old).is_ok());
+        assert!(check_nexus_image_change(None, &old).is_ok());
+    }
+
+    #[test]
+    fn recorded_builds_and_deployments_expose_an_old_nexus_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().join(".state"));
+        let c = two_suites();
+        let a = image("registry.example.com/nexus", "a");
+        let l = loaded(dir.path(), &with_image(&a));
+        let old = lock_with("2026.12.0", OLD_COMMIT, Some(&a));
+        let new = lock_with("2099.01.0", NEW_COMMIT, Some(&a));
+        let check = |lock: &Lock| check_nexus_image(&l, &c, lock, &state).map_err(|e| e.code);
+        // nothing recorded: nothing can be said
+        assert!(check(&new).is_ok());
+
+        // the digest `build nexus --push` recorded for the old commit
+        let rec = BuildRecord {
+            reference: Some(a.clone()),
+            commit: Some(OLD_COMMIT.into()),
+            ..Default::default()
+        };
+        let record = state.write_nexus_build("1.0.0", &rec).unwrap();
+        assert_eq!(check(&new), Err("BST-2006".into()));
+        assert!(check(&old).is_ok());
+        std::fs::remove_file(record).unwrap();
+
+        // the image a deployment of the old suite runs
+        for root in [
+            state.deployed_dir("demo", "dev"),
+            state.baseline_dir("demo", "dev"),
+        ] {
+            let t = root.join("local");
+            std::fs::create_dir_all(&t).unwrap();
+            std::fs::write(t.join("bastion.env"), format!("FERRUM_NEXUS_IMAGE={a}\n")).unwrap();
+            let manifest = |suite: &str| json!({"suite": suite, "generated": ["bastion.env"]});
+            let path = t.join(render::MANIFEST_FILE);
+            std::fs::write(&path, manifest("2026.12.0").to_string()).unwrap();
+            assert_eq!(check(&new), Err("BST-2006".into()));
+            assert!(check(&old).is_ok());
+            std::fs::write(&path, manifest("2099.01.0").to_string()).unwrap();
+            assert!(check(&new).is_ok());
+            std::fs::remove_dir_all(&t).unwrap();
+        }
+
+        // without a reference, render uses the recorded build of the pinned version
+        let none = lock_with("2099.01.0", NEW_COMMIT, None);
+        assert!(check(&none).is_ok());
+        state.write_nexus_build("9.0.0", &rec).unwrap();
+        assert_eq!(check(&none), Err("BST-2006".into()));
+    }
+
+    #[test]
+    fn a_suite_upgrade_refuses_the_old_nexus_image_and_keeps_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path().join(".state"));
+        let real = Catalog::load().unwrap();
+        let a = image("registry.example.com/nexus", "a");
+        let l = loaded(dir.path(), &with_image(&a));
+        let mut committed = update_lock(&l, &real, &state).unwrap();
+        // the committed lock is what an older release wrote for the older suite: same digest,
+        // another Nexus commit
+        committed.value["products"]["nexus"]["commit"] = json!(NEW_COMMIT);
+        write(&l, &committed).unwrap();
+        let before = std::fs::read(lock_path(&l)).unwrap();
+        for err in [
+            update_lock(&l, &real, &state).unwrap_err(),
+            ensure(&l, &real, &state, true, false).unwrap_err(),
+        ] {
+            assert_eq!(
+                (err.code.as_str(), err.exit),
+                ("BST-2006", Exit::Compatibility)
+            );
+        }
+        assert_eq!(std::fs::read(lock_path(&l)).unwrap(), before);
+        // a new digest locks
+        let b = image("registry.example.com/nexus", "b");
+        let l = loaded(dir.path(), &with_image(&b));
+        let lock = update_lock(&l, &real, &state).unwrap();
+        assert_eq!(lock.str_at("/products/nexus/image"), Some(b.as_str()));
     }
 }

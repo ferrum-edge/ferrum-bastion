@@ -360,6 +360,24 @@ pub fn recorded_identity(dir: &Path) -> Option<Value> {
     Some(id.clone())
 }
 
+/// Suite of the deployed render in `dir` when one of its generated files names `image` (an image
+/// digest). `None` too for a render `destroy` synthesized: no deployment ran that.
+pub fn suite_running_image(dir: &Path, image: &str) -> Option<String> {
+    if is_destroy_synthesized(dir) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(MANIFEST_FILE)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let names_image = v
+        .get("generated")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|f| std::fs::read_to_string(dir.join(f)).is_ok_and(|t| t.contains(image)));
+    let suite = v.get("suite")?.as_str()?;
+    names_image.then(|| suite.to_string())
+}
+
 fn manifest(ctx: &Context, t: &Target, files: &[RenderedFile]) -> Value {
     let mut sums = Map::new();
     for f in files {

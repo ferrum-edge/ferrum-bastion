@@ -6,6 +6,7 @@ mod common;
 
 use assert_cmd::Command;
 use common::{Fixture, examples_dir};
+use ferrum_bastion::runner::FakeRunner;
 use serde_json::Value;
 
 const API: &str = "bastion.ferrumedge.com/v1alpha1";
@@ -768,4 +769,55 @@ fn local_kubernetes_nexus_keeps_the_loopback_public_url() {
         values.contains("\npublicUrl: https://portal.example.com\n"),
         "{values}"
     );
+}
+
+/// A recorded build shows that the stack's Nexus image came from another commit than the suite
+/// pins: every command that would lock or ship it refuses, and `destroy` stays usable.
+#[test]
+fn a_nexus_image_of_another_commit_is_refused_until_it_is_replaced() {
+    let f = Fixture::new("kubernetes-api-management");
+    let lock = f.dir.join("ferrum-stack.lock");
+    f.lock();
+    let before = std::fs::read(&lock).unwrap();
+    let builds = f.state().join("builds");
+    std::fs::create_dir_all(&builds).unwrap();
+    let record = |commit: &str| {
+        std::fs::write(
+            builds.join("nexus-0.9.0.json"),
+            serde_json::json!({
+                "product": "nexus",
+                "version": "0.9.0",
+                "commit": commit,
+                "reference": format!("registry.example.com/ferrum/ferrum-nexus@sha256:{}", "0".repeat(64)),
+                "builtAt": "2026-12-07T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    record(&"b".repeat(40));
+    let locking: &[&[&str]] = &[
+        &["lock"],
+        &["lock", "--check"],
+        &["render", "--env", "staging"],
+        &["plan", "--env", "staging"],
+        &["deploy", "--env", "staging"],
+    ];
+    for args in locking {
+        let (code, out, err) = f.run(&FakeRunner::new(), args);
+        assert_eq!(code, 3, "{args:?}: {out}{err}");
+        assert!(err.contains("BST-2006"), "{args:?}: {err}");
+        assert!(err.contains("build nexus --push"), "{args:?}: {err}");
+    }
+    assert_eq!(std::fs::read(&lock).unwrap(), before);
+    let (_, out, err) = f.run(
+        &FakeRunner::new(),
+        &["destroy", "--env", "staging", "--confirm", "staging"],
+    );
+    assert!(!format!("{out}{err}").contains("BST-2006"), "{out}{err}");
+    // the same digest recorded for the pinned commit is accepted
+    let pinned: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    record(pinned["products"]["nexus"]["commit"].as_str().unwrap());
+    let (code, out, err) = f.run(&FakeRunner::new(), &["lock", "--check"]);
+    assert_eq!(code, 0, "{out}{err}");
 }
