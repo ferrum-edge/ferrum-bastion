@@ -3394,8 +3394,7 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
         &p.state.secrets_dir(&stack, &env),
     );
     let ex = executor(s, &ctx, &resolver, false);
-    let history = state::read_history(&p.state, &stack, &env)?;
-    let last = history.last().cloned();
+    let last = state::last_history_entry(&p.state, &stack, &env)?;
     let mut targets = Vec::new();
     for tc in &tcs {
         let t = &tc.target;
@@ -8512,25 +8511,15 @@ fn cmd_catalog(section: CatalogSection) -> Result<Report> {
 fn cmd_history(s: &Session, limit: usize) -> Result<Report> {
     let (loaded, _) = s.load()?;
     let st = s.state_for(&loaded);
-    let mut entries = Vec::new();
+    let mut recent = state::RecentRuns::new(limit);
     for e in &loaded.stack.spec.environments {
         if s.g().env.as_deref().is_some_and(|x| x != e.name) {
             continue;
         }
         // One entry per run: its final entry, or the start entry of a run cut off before it.
-        entries.extend(state::without_finished_starts(state::read_history(
-            &st,
-            loaded.name(),
-            &e.name,
-        )?));
+        recent.add_environment(&st, loaded.name(), &e.name)?;
     }
-    entries.sort_by(|a, b| {
-        a.get("startedAt")
-            .and_then(Value::as_str)
-            .cmp(&b.get("startedAt").and_then(Value::as_str))
-    });
-    let skip = entries.len().saturating_sub(limit);
-    let entries: Vec<Value> = entries.into_iter().skip(skip).collect();
+    let entries = recent.into_entries();
     let mut human = String::new();
     for e in &entries {
         human.push_str(&format!(

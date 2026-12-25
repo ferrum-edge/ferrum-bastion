@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -1045,18 +1045,106 @@ pub fn append_history(state: &StateDir, stack: &str, env: &str, entry: &Value) -
         .map_err(|e| BastionError::io(p.display(), e))
 }
 
+/// Every entry of the environment's history, oldest first.
 pub fn read_history(state: &StateDir, stack: &str, env: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for_each_history_entry(state, stack, env, |e| out.push(e))?;
+    Ok(out)
+}
+
+/// The last entry of the environment's history, without keeping the others.
+pub fn last_history_entry(state: &StateDir, stack: &str, env: &str) -> Result<Option<Value>> {
+    let mut last = None;
+    for_each_history_entry(state, stack, env, |e| last = Some(e))?;
+    Ok(last)
+}
+
+/// Pass every entry of the environment's history to `f`, oldest first, reading one line at a
+/// time. A line that is not JSON (one cut off while it was appended) is left out; a file that
+/// is not UTF-8 is an error, whichever line it is on.
+fn for_each_history_entry(
+    state: &StateDir,
+    stack: &str,
+    env: &str,
+    mut f: impl FnMut(Value),
+) -> Result<()> {
     let p = state.history_file(stack, env);
-    let text = match std::fs::read_to_string(&p) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    let file = match File::open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(BastionError::io(p.display(), e)),
     };
-    Ok(text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect())
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| BastionError::io(p.display(), e))?;
+        if n == 0 {
+            return Ok(());
+        }
+        if let Ok(e) = serde_json::from_str(&line) {
+            f(e);
+        }
+    }
+}
+
+/// The latest runs of one or more environments: what sorting [`without_finished_starts`] of all
+/// of them by `startedAt` (stable) and keeping the last `limit` gives, while holding only that
+/// many entries and the start entries that have no end yet.
+pub struct RecentRuns {
+    limit: usize,
+    /// Keyed by `startedAt`, then by position across the environments added.
+    kept: BTreeMap<(Option<String>, usize), Value>,
+    read: usize,
+}
+
+impl RecentRuns {
+    pub fn new(limit: usize) -> Self {
+        RecentRuns {
+            limit,
+            kept: BTreeMap::new(),
+            read: 0,
+        }
+    }
+
+    pub fn add_environment(&mut self, state: &StateDir, stack: &str, env: &str) -> Result<()> {
+        // Start entries by run: dropped by a later end of the same run, else kept in the end.
+        let mut open: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
+        for_each_history_entry(state, stack, env, |e| {
+            let at = self.read;
+            self.read += 1;
+            if is_start(&e) {
+                open.entry(run_id_of(&e).to_string())
+                    .or_default()
+                    .push((at, e));
+            } else {
+                open.remove(run_id_of(&e));
+                self.keep(at, e);
+            }
+        })?;
+        for (at, e) in open.into_values().flatten() {
+            self.keep(at, e);
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, at: usize, e: Value) {
+        let started = e
+            .get("startedAt")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.kept.insert((started, at), e);
+        if self.kept.len() > self.limit {
+            self.kept.pop_first();
+        }
+    }
+
+    /// The runs kept, oldest first.
+    pub fn into_entries(self) -> Vec<Value> {
+        self.kept.into_values().collect()
+    }
 }
 
 /// Why one target of a source environment is not promotion evidence for a lock.
@@ -1086,6 +1174,10 @@ fn is_start(entry: &Value) -> bool {
     entry.get("status").and_then(Value::as_str) == Some(RUN_STARTED)
 }
 
+fn run_id_of(entry: &Value) -> &str {
+    entry.get("runId").and_then(Value::as_str).unwrap_or("")
+}
+
 /// The history without the start entries of runs that recorded an end after them: what remains
 /// of a run is its final entry or, for a run cut off before it finished, its start entry, which
 /// stands for whatever that run may have changed. A resumed run that is cut off again keeps its
@@ -1094,11 +1186,7 @@ pub fn without_finished_starts(history: Vec<Value>) -> Vec<Value> {
     let mut ended: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut out: Vec<Value> = Vec::with_capacity(history.len());
     for e in history.into_iter().rev() {
-        let id = e
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let id = run_id_of(&e).to_string();
         if is_start(&e) {
             if ended.contains(&id) {
                 continue;
@@ -1894,6 +1982,101 @@ mod tests {
             later_run(&state, &r3).unwrap(),
             Some(("r4".into(), "deploy".into()))
         );
+    }
+
+    /// The bounded readers give what the whole history gives: finished, interrupted, resumed and
+    /// interleaved runs, equal, missing and out-of-order start times, damaged lines.
+    #[test]
+    fn bounded_history_equals_the_whole_history() {
+        let mut seed = 7u64;
+        let mut rand = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for round in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let state = StateDir::new(dir.path());
+            // "none" has no history file.
+            let envs = ["dev", "none", "prod"];
+            for env in ["dev", "prod"] {
+                let p = state.history_file("s", env);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                let mut text = String::new();
+                for line in 0..rand(30) {
+                    let status = [RUN_STARTED, "failed", "succeeded"][rand(3) as usize];
+                    let mut e = json!({"environment": env, "line": line, "status": status});
+                    if rand(8) > 0 {
+                        e["runId"] = json!(format!("r{}", rand(6)));
+                    }
+                    if rand(8) > 0 {
+                        e["startedAt"] = json!(format!("2026-12-07T0{}:00:00Z", rand(5)));
+                    }
+                    text.push_str(&match rand(10) {
+                        0 => "  \n".to_string(),
+                        1 => format!("{}\n", &e.to_string()[..10]),
+                        2 => format!("{e}\r\n"),
+                        _ => format!("{e}\n"),
+                    });
+                }
+                // Cut off while the last line was appended.
+                if rand(2) == 0 {
+                    text.push_str("{\"runId\": \"r1\", \"status\": \"succ");
+                }
+                std::fs::write(p, text).unwrap();
+            }
+            let mut all = Vec::new();
+            for env in envs {
+                let h = read_history(&state, "s", env).unwrap();
+                assert_eq!(
+                    last_history_entry(&state, "s", env).unwrap().as_ref(),
+                    h.last()
+                );
+                all.extend(without_finished_starts(h));
+            }
+            let started = |e: &Value| {
+                e.get("startedAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            all.sort_by_key(started);
+            for limit in [0, 1, 5, 20, 1000] {
+                let mut recent = RecentRuns::new(limit);
+                for env in envs {
+                    recent.add_environment(&state, "s", env).unwrap();
+                    assert!(recent.kept.len() <= limit);
+                }
+                assert_eq!(
+                    recent.into_entries(),
+                    all[all.len().saturating_sub(limit)..],
+                    "round {round}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_that_is_not_utf8_is_an_error_wherever_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::new(dir.path());
+        let p = state.history_file("s", "dev");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        for text in [
+            &b"\xff\n{\"runId\": \"r1\"}\n"[..],
+            b"{\"runId\": \"r1\"}\n\xff",
+        ] {
+            std::fs::write(&p, text).unwrap();
+            let whole = std::fs::read_to_string(&p).unwrap_err();
+            let expected = BastionError::io(p.display(), whole).to_string();
+            for e in [
+                read_history(&state, "s", "dev").unwrap_err(),
+                last_history_entry(&state, "s", "dev").unwrap_err(),
+                RecentRuns::new(1)
+                    .add_environment(&state, "s", "dev")
+                    .unwrap_err(),
+            ] {
+                assert_eq!(e.to_string(), expected);
+            }
+        }
     }
 
     #[test]
