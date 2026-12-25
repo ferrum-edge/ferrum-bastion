@@ -311,6 +311,37 @@ fn plan_shows_the_render_diagnostics() {
     );
 }
 
+/// `build nexus` works in a directory without a stack, for the current suite; naming a stack that
+/// is not there, even the default one, is an error.
+#[test]
+fn build_nexus_takes_the_current_suite_only_without_a_stack() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let (bash, called) = (tools.path().join("bash"), tools.path().join("called"));
+    let script = format!("#!/bin/sh\necho called > '{}'\nexit 1\n", called.display());
+    std::fs::write(&bash, script).unwrap();
+    std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", tools.path().display());
+    let build = |args: &[&str]| {
+        let out = bin()
+            .current_dir(dir.path())
+            .env("PATH", &path)
+            .env_remove("FERRUM_STACK")
+            .args(["-o", "json", "build", "nexus"])
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let doc = build(&["--stack", "ferrum-stack.yaml"]);
+    assert_eq!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(!called.exists(), "{doc:#}");
+    let doc = build(&[]);
+    assert_ne!(doc["code"], "BST-1004", "{doc:#}");
+    assert!(called.exists(), "{doc:#}");
+}
+
 #[test]
 fn missing_env_and_unknown_target_are_usage_errors() {
     let f = Fixture::new("kubernetes-api-management");
