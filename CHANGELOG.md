@@ -235,6 +235,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A cloud-qualification teardown that is canceled while it checks the OpenTofu state now deletes its
+  temporary copy of the state before it returns. It could return a moment earlier.
 - `init` no longer tells you to run `validate && lock && render` when its own starter does not
   validate. For profile/target pairs that need inputs a starter cannot supply (api-management on
   Compose, enterprise, distributed, hybrid and air-gapped on their non-Compose targets, ai-gateway

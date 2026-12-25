@@ -957,6 +957,11 @@ PY
   # leaves raw resource attributes on disk.
   local audit_out="$WORK/.state-audit-result"
   rm -f "$audit_out"
+  # The lock supervisor signals the whole process group but waits only for this shell. With these
+  # traps set, Bash runs them after the foreground subshell has ended, so a canceled teardown never
+  # returns before the raw state is deleted. Without them this shell would die at once.
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   (
     state_tmp=""
     child_pid=""
@@ -998,6 +1003,7 @@ PY
     fi
     printf '%s\n%s' "$st" "$lf" >"$audit_out"
   )
+  trap - INT TERM
   status=$(sed -n '1p' "$audit_out")
   left=$(sed -n '2,$p' "$audit_out")
   rm -f "$audit_out"

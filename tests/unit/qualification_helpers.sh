@@ -712,6 +712,13 @@ audit_tmp="$tmpdir/audit-tmp"
 show_marker="$tmpdir/tofu-show-started"
 mkdir -p "$audit_tmp"
 rm -f "$show_marker"
+# Deleting the directory takes a second here, so teardown must wait for it before it returns.
+cat >"$stub_bin/rm" <<'SH'
+#!/bin/sh
+case "$*" in *bastion-qual-state.*) sleep 1 ;; esac
+exec /bin/rm "$@"
+SH
+chmod +x "$stub_bin/rm"
 TMPDIR="$audit_tmp" PATH="$stub_bin:$PATH" STUB_AWS_STATE=present STUB_TOFU_SHOW_SLEEP=1 \
   STUB_TOFU_SHOW_MARKER="$show_marker" QUAL_MODE=qualify QUAL_PROVIDER=aws \
   QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
@@ -733,6 +740,7 @@ else
     fail=1
   fi
 fi
+rm -f "$stub_bin/rm"
 
 # Round-51/52 Sol F3: backend-native credential precedence:
 #   GCS: GOOGLE_OAUTH_ACCESS_TOKEN -> GOOGLE_BACKEND_CREDENTIALS -> GOOGLE_CREDENTIALS -> ADC -> gcloud
