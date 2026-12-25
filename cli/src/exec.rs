@@ -8298,10 +8298,15 @@ impl<'a> Executor<'a> {
         let manifest = self.run_read(&tc.helm(&["get", "manifest", release]))?;
         let rendered = rendered_workloads(&manifest.stdout)?;
         // The target's shared read answers for the release only when it holds every rendered
-        // workload: a missing one, like a shared read that failed, is judged by the release's own.
+        // workload with all that is compared below: a missing or incomplete one, like a shared
+        // read that failed, is judged by the release's own.
         let shared = self.shared_workloads(tc, live).get(release);
         let items = match shared {
-            Some(items) if rendered.iter().all(|w| find_workload(items, w).is_some()) => {
+            Some(items)
+                if rendered.iter().all(|w| {
+                    find_workload(items, w).is_some_and(|l| missing_field(l, w).is_none())
+                }) =>
+            {
                 items.clone()
             }
             _ => {
@@ -8321,13 +8326,21 @@ impl<'a> Executor<'a> {
                 ));
                 continue;
             };
+            if let Some(field) = missing_field(l, &w) {
+                out.push((
+                    resource,
+                    "not-checked",
+                    format!("the live object was read without a usable {field}"),
+                ));
+                continue;
+            }
             let lw = workload_of(l);
             let mut diffs = Vec::new();
-            if let Some(want) = w.replicas {
-                let have = lw.replicas.unwrap_or(1);
-                if have != want {
-                    diffs.push(format!("replicas {have}, rendered {want}"));
-                }
+            if let Some(want) = w.replicas
+                && let Some(have) = lw.replicas
+                && have != want
+            {
+                diffs.push(format!("replicas {have}, rendered {want}"));
             }
             for (c, image) in &w.containers {
                 match lw.containers.iter().find(|(n, _)| n == c) {
@@ -9094,6 +9107,36 @@ fn find_workload<'v>(items: &'v [Value], w: &Workload) -> Option<&'v Value> {
         i.get("kind").and_then(Value::as_str) == Some(w.kind.as_str())
             && i.pointer("/metadata/name").and_then(Value::as_str) == Some(w.name.as_str())
     })
+}
+
+/// The first field that the comparison of `live` with `rendered` needs and `live` does not have.
+/// The API server returns all of them; without one nothing can be said about drift.
+fn missing_field(live: &Value, rendered: &Workload) -> Option<&'static str> {
+    let named = |c: &Value| {
+        ["name", "image"]
+            .iter()
+            .all(|k| c.get(k).and_then(Value::as_str).is_some())
+    };
+    let pod = |key: &str| live.pointer(&format!("/spec/template/spec/{key}"));
+    if rendered.replicas.is_some()
+        && live
+            .pointer("/spec/replicas")
+            .and_then(Value::as_i64)
+            .is_none()
+    {
+        return Some("spec.replicas");
+    }
+    if !pod("containers")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty() && c.iter().all(named))
+    {
+        return Some("spec.template.spec.containers");
+    }
+    // Absent when the pod has none.
+    if !pod("initContainers").is_none_or(|v| v.as_array().is_some_and(|c| c.iter().all(named))) {
+        return Some("spec.template.spec.initContainers");
+    }
+    None
 }
 
 fn workload_of(v: &Value) -> Workload {

@@ -3386,7 +3386,7 @@ fn kubernetes_drift_reads_the_workloads_of_a_target_once() {
 
     // Missing from the shared read: confirmed by the release's own read before it is reported.
     let missing = fake();
-    missing.ok(&read, &list(&[foundry]));
+    missing.ok(&read, &list(std::slice::from_ref(&foundry)));
     missing.ok(&[&read[..], &[&one("ferrum-nexus")]].concat(), &list(&[]));
     let (items, selectors) = drift(&missing);
     let nexus = items
@@ -3397,6 +3397,52 @@ fn kubernetes_drift_reads_the_workloads_of_a_target_once() {
     assert_eq!(nexus.2, "missing (rendered by release ferrum-nexus)");
     assert!(selectors.contains(&one("ferrum-nexus")), "{selectors:?}");
     assert!(!selectors.contains(&one("ferrum-foundry")), "{selectors:?}");
+
+    // An object without a field that is compared proves nothing: the release's own read decides,
+    // and when that lacks it too, the workload is not checked, never drifted.
+    let whole = live("ferrum-nexus", "ferrum-nexus", 2);
+    for (field, path, value) in [
+        ("spec.replicas", "/spec/replicas", Value::Null),
+        ("containers", "/spec/template/spec/containers", Value::Null),
+        ("containers", "/spec/template/spec/containers", json!([])),
+        (
+            "containers",
+            "/spec/template/spec/containers",
+            json!([{"name": "main"}]),
+        ),
+        ("containers", "/spec/template", Value::Null),
+    ] {
+        let mut part = whole.clone();
+        *part.pointer_mut(path).unwrap() = value;
+        for own_read_is_whole in [true, false] {
+            let own = if own_read_is_whole { &whole } else { &part };
+            let fake = fake();
+            fake.ok(
+                &read,
+                &list(&[
+                    live("ferrum-edge", "ferrum-edge", 2),
+                    foundry.clone(),
+                    part.clone(),
+                ]),
+            );
+            fake.ok(
+                &[&read[..], &[&one("ferrum-nexus")]].concat(),
+                &list(std::slice::from_ref(own)),
+            );
+            let (items, selectors) = drift(&fake);
+            let nexus = items
+                .iter()
+                .find(|i| i.0 == "deployment ferrum-nexus")
+                .unwrap();
+            assert!(selectors.contains(&one("ferrum-nexus")), "{selectors:?}");
+            if own_read_is_whole {
+                assert_eq!(nexus.1, "in-sync", "{path}: {nexus:?}");
+            } else {
+                assert_eq!(nexus.1, "not-checked", "{path}: {nexus:?}");
+                assert!(nexus.2.contains(field), "{path}: {nexus:?}");
+            }
+        }
+    }
 }
 
 #[test]
