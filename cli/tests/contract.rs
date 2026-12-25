@@ -210,8 +210,10 @@ fn exit_codes_keep_their_numbers() {
     }
 }
 
-/// The JSON fields that `cli/README.md` ("JSON output") documents, as `<path> <type>`; `[]` is
-/// every item of an array, and `?` allows null. Every other field may change.
+/// The JSON fields that `cli/README.md` ("JSON output") documents, as `<path> <type> [<when>]`; `[]`
+/// is every item of an array, and `?` allows null. A field is in every document of its kind and in
+/// every item, unless `<when>` says `optional`, or `if` or `unless` a field beside it has a value (and
+/// is then absent otherwise). Every other field may change.
 const DOCUMENTED: &[(&str, &[&str])] = &[
     (
         "ValidationReport",
@@ -222,9 +224,9 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
             "diagnostics[].severity string",
             "diagnostics[].category string",
             "diagnostics[].message string",
-            "diagnostics[].path string?",
-            "diagnostics[].target string?",
-            "diagnostics[].hint string?",
+            "diagnostics[].path string? optional",
+            "diagnostics[].target string? optional",
+            "diagnostics[].hint string? optional",
         ],
     ),
     ("LockResult", &["status string"]),
@@ -248,8 +250,8 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
             "targets[] string",
             "steps[] object",
             "steps[].status string",
-            "code string",
-            "message string",
+            "code string optional",
+            "message string if code=BST-6005",
         ],
     ),
     (
@@ -257,8 +259,8 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
         &[
             "targets[] object",
             "targets[].deployed bool",
-            "targets[].dataKeptBy string",
-            "targets[].pendingRun string",
+            "targets[].dataKeptBy string optional",
+            "targets[].pendingRun string optional",
         ],
     ),
     (
@@ -271,14 +273,14 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
             "unverified[].reason string",
             "checks[] object",
             "checks[].ok bool",
-            "checks[].skipped bool",
+            "checks[].skipped bool optional",
             "targets[] object",
             "targets[].name string",
             "targets[].inStack bool",
             "targets[].baseline string",
-            "targets[].runId string",
-            "targets[].reason string",
-            "targets[].pendingRun string",
+            "targets[].runId string if baseline=available",
+            "targets[].reason string unless baseline=available",
+            "targets[].pendingRun string optional",
         ],
     ),
     ("DiffReport", &[]),
@@ -289,14 +291,14 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
             "notChecked number",
             "items[] object",
             "items[].status string",
-            "message string",
+            "message string optional",
             "targets[] object",
             "targets[].name string",
             "targets[].inStack bool",
             "targets[].baseline string",
-            "targets[].runId string",
-            "targets[].reason string",
-            "targets[].pendingRun string",
+            "targets[].runId string if baseline=available",
+            "targets[].reason string unless baseline=available",
+            "targets[].pendingRun string optional",
         ],
     ),
     (
@@ -340,51 +342,82 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
             "code string",
             "exit number",
             "message string",
-            "hint string?",
-            "diagnostics[] object",
+            "hint string? optional",
+            "diagnostics[] object optional",
         ],
     ),
 ];
 
-/// Every value at `path` in `doc`; an absent optional field has none.
-fn values<'a>(doc: &'a Value, path: &str) -> Vec<&'a Value> {
+/// The objects in `doc` that hold the last field of `path`, and that field's name.
+fn holders<'a, 'p>(doc: &'a Value, path: &'p str) -> (Vec<&'a Value>, &'p str) {
+    let (parents, name) = path.rsplit_once('.').unwrap_or(("", path));
     let mut found = vec![doc];
-    for part in path.split('.') {
-        let name = part.trim_end_matches("[]");
-        found = found.into_iter().filter_map(|v| v.get(name)).collect();
-        if part.ends_with("[]") {
-            found = found
-                .into_iter()
-                .flat_map(|v| {
-                    v.as_array()
-                        .unwrap_or_else(|| panic!("{path}: {v} is no array"))
-                })
-                .collect();
-        }
+    for part in parents.split('.').filter(|p| !p.is_empty()) {
+        found = found.into_iter().flat_map(|v| field(v, part)).collect();
     }
-    found
+    (found, name)
 }
 
-/// Panics when a documented field has another type in one of `docs`, or no value in all of them.
+/// The value of `name` in `holder`, or with `[]` every item of it; none when it is absent.
+fn field<'a>(holder: &'a Value, name: &str) -> Vec<&'a Value> {
+    let value = holder.get(name.trim_end_matches("[]"));
+    match value {
+        Some(v) if name.ends_with("[]") => v
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: {v} is no array"))
+            .iter()
+            .collect(),
+        v => v.into_iter().collect(),
+    }
+}
+
+/// Whether `holder` must have (`Some(true)`) or lack (`Some(false)`) a field with this `<when>`.
+fn required(holder: &Value, when: &str) -> Option<bool> {
+    let (word, condition) = when.split_once(' ').unwrap_or((when, ""));
+    let holds = || {
+        let (name, value) = condition.split_once('=').unwrap();
+        holder[name] == value
+    };
+    match word {
+        "" => Some(true),
+        "optional" => None,
+        "if" => Some(holds()),
+        "unless" => Some(!holds()),
+        _ => panic!("{when}"),
+    }
+}
+
+/// Panics when a documented field is missing where it must be, or has another type, in one of
+/// `docs`, or has no value in all of them.
 fn check_documented(docs: &[Value]) {
     for (kind, fields) in DOCUMENTED {
         let docs: Vec<_> = docs.iter().filter(|d| d["kind"] == *kind).collect();
         assert!(!docs.is_empty(), "no {kind} document");
-        for field in *fields {
-            let (path, ty) = field.split_once(' ').unwrap();
+        for documented in *fields {
+            let (path, rest) = documented.split_once(' ').unwrap();
+            let (ty, when) = rest.split_once(' ').unwrap_or((rest, ""));
             let mut seen = false;
-            for value in docs.iter().flat_map(|d| values(d, path)) {
-                let actual = match value {
-                    Value::Null if ty.ends_with('?') => continue,
-                    Value::Null => "null",
-                    Value::Bool(_) => "bool",
-                    Value::Number(_) => "number",
-                    Value::String(_) => "string",
-                    Value::Array(_) => "array",
-                    Value::Object(_) => "object",
-                };
-                assert_eq!(actual, ty.trim_end_matches('?'), "{kind}.{path} is {value}");
-                seen = true;
+            for doc in &docs {
+                let (holders, name) = holders(doc, path);
+                for holder in holders {
+                    let present = holder.get(name.trim_end_matches("[]")).is_some();
+                    if let Some(required) = required(holder, when) {
+                        assert_eq!(present, required, "{kind}.{path} ({when}) in {holder:#}");
+                    }
+                    for value in field(holder, name) {
+                        let actual = match value {
+                            Value::Null if ty.ends_with('?') => continue,
+                            Value::Null => "null",
+                            Value::Bool(_) => "bool",
+                            Value::Number(_) => "number",
+                            Value::String(_) => "string",
+                            Value::Array(_) => "array",
+                            Value::Object(_) => "object",
+                        };
+                        assert_eq!(actual, ty.trim_end_matches('?'), "{kind}.{path} is {value}");
+                        seen = true;
+                    }
+                }
             }
             assert!(seen, "no {kind} document has a value at {path}");
         }
@@ -526,13 +559,33 @@ fn documented_json_fields_keep_their_types() {
         serde_json::json!([])
     )));
     assert!(fails(&edit("RenderResult", "/targets/0/dir", Value::Null)));
-    let mut gone = docs.clone();
-    for doc in gone.iter_mut().filter(|d| d["kind"] == "RenderResult") {
-        for target in doc["targets"].as_array_mut().unwrap() {
-            target.as_object_mut().unwrap().remove("generated");
-        }
+    // Missing in one item of one document, whichever has it otherwise.
+    let without = |kind: &str, holder: &str, name: &str| -> Vec<Value> {
+        let mut docs = docs.clone();
+        let removed = docs
+            .iter_mut()
+            .filter(|d| d["kind"] == kind)
+            .find_map(|d| d.pointer_mut(holder)?.as_object_mut()?.remove(name));
+        assert!(removed.is_some(), "no {kind} has {holder}/{name}");
+        docs
+    };
+    for (kind, holder, name) in [
+        ("RenderResult", "/targets/0", "generated"),
+        ("RenderResult", "", "diagnostics"),
+        ("DeploymentRun", "/steps/1", "status"),
+        ("DeploymentRun", "", "message"),
+        ("VerifyReport", "/targets/0", "runId"),
+        ("DriftReport", "/targets/0", "reason"),
+        ("DoctorReport", "/tools/0", "minimum"),
+    ] {
+        assert!(fails(&without(kind, holder, name)), "{kind}{holder}/{name}");
     }
-    assert!(fails(&gone));
+    // One that need not be there may be missing.
+    assert!(!fails(&without(
+        "ValidationReport",
+        "/diagnostics/0",
+        "path"
+    )));
 }
 
 /// [`DOCUMENTED`] has every kind and every field that the CLI reference names, and no other.

@@ -4102,6 +4102,263 @@ fn provision_does_not_revive_a_restored_baseline() {
     );
 }
 
+/// A record and its baseline that match each other, but are of another environment with a target
+/// of the same name, describe nothing here.
+#[test]
+fn a_baseline_restored_into_another_environment_is_none() {
+    let f = Fixture::new("local-compose");
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let dev = &stack[stack.find("    - name: dev\n").unwrap()..];
+    let qa = dev.replace("    - name: dev\n", "    - name: qa\n");
+    std::fs::write(f.stack(), format!("{}\n{qa}", stack.trim_end())).unwrap();
+    f.lock();
+    let (code, doc) = f.json(&compose_fake(COMPOSE_PS), &["deploy", "--env", "dev"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let healthy = deployed_compose_ps(&f, &["edge", "postgres", "foundry"]);
+    let dir = f.state().join("baseline/demo/qa/local");
+    copy_dir(&f.state().join("baseline/demo/dev/local"), &dir);
+    let record = f.state().join("deployments/demo/qa/local.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::copy(f.state().join("deployments/demo/dev/local.json"), &record).unwrap();
+    let fake = compose_fake(&healthy);
+    assert_no_baseline(
+        &f,
+        &fake,
+        "qa",
+        "is of demo/dev/local, not of demo/qa/local",
+    );
+    // Nor when only the stacks in it are of the other environment.
+    edit_json(&record, &|v| v["environment"] = json!("qa"));
+    edit_json(&dir.join("bastion.deployed.json"), &|v| {
+        v["environment"] = json!("qa");
+    });
+    seal(&dir, &record);
+    assert_no_baseline(
+        &f,
+        &fake,
+        "qa",
+        "holds the stack of demo/dev, not of demo/qa",
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.lines());
+}
+
+/// The local stack with two Compose targets, `a` and `b`, that have managed infrastructure.
+fn two_compose_targets() -> Fixture {
+    let f = Fixture::new("local-compose");
+    let stack = std::fs::read_to_string(f.stack()).unwrap();
+    let targets = stack.find("        - name: local\n").unwrap();
+    let target = |name: &str, port: u16| {
+        format!(
+            "        - name: {name}\n          type: compose\n{MANAGED_RDS}          compose:\n            projectName: p{name}\n            ports: {{proxyHttp: {}, proxyHttps: {}, admin: {}, foundry: {}}}\n",
+            port,
+            port + 1,
+            port + 2,
+            port + 3
+        )
+    };
+    let text = format!(
+        "{}{}{}",
+        &stack[..targets],
+        target("a", 8000),
+        target("b", 8100)
+    );
+    std::fs::write(f.stack(), text).unwrap();
+    f.lock();
+    f
+}
+
+/// A target that succeeded in a run stays deployed by it when the run is resumed for another
+/// one, also when it is cut off again: `verify`, `drift` and `destroy` go on from its baseline,
+/// with the part that the run did not deploy.
+#[test]
+fn a_resumed_run_keeps_the_baselines_of_the_targets_it_deployed() {
+    let compose = || with_tofu(compose_fake(COMPOSE_PS));
+    // Destroyed after the run was cut off again, and after it was completed.
+    for (mode, earlier, completed) in [
+        ("deploy", true, true),
+        ("provision", true, false),
+        ("apply", true, true),
+        ("deploy", false, false),
+        ("provision", false, true),
+        ("apply", false, false),
+    ] {
+        let f = two_compose_targets();
+        let case = format!("{mode}, deployed earlier: {earlier}");
+        let run = |fake: &FakeRunner, mode: &str, resume: Option<&str>| {
+            let mut args = vec![mode, "--env", "dev"];
+            if mode != "deploy" {
+                args.push("--yes");
+            }
+            args.extend(resume.iter().flat_map(|id| ["--resume", *id]));
+            f.json(fake, &args)
+        };
+        if earlier {
+            for mode in ["provision", "deploy"] {
+                let (code, doc) = run(&compose(), mode, None);
+                assert_eq!(code, 0, "{case}: {doc:#}");
+            }
+        }
+        let command: &[&str] = if mode == "provision" {
+            &["tofu", "apply"]
+        } else {
+            &["docker", "compose", "up"]
+        };
+        let fake = compose();
+        fake.on_fn(command, |spec| {
+            let cwd = spec.cwd.as_ref().map(|d| d.display().to_string());
+            let line = format!("{} {}", spec.argv().join(" "), cwd.unwrap_or_default());
+            if line.contains("/dev/b/") || line.contains(" pb ") {
+                CommandOutput::failed(1, "no space left on device")
+            } else {
+                CommandOutput::ok("")
+            }
+        });
+        let (code, doc) = run(&fake, mode, None);
+        assert_eq!(
+            (code, &doc["status"]),
+            (4, &json!("partial")),
+            "{case}: {doc:#}"
+        );
+        let id = doc["runId"].as_str().unwrap().to_string();
+
+        let file = f.state().join("deployments/demo/dev/a.json");
+        let check = |when: &str| {
+            let case = format!("{case}, {when}");
+            let record = read_json(&file);
+            assert_eq!(record["runId"], id.as_str(), "{case}: {record:#}");
+            assert!(record.get("pendingRun").is_none(), "{case}: {record:#}");
+            assert!(
+                record.get("nexusUnresolved").is_none(),
+                "{case}: {record:#}"
+            );
+            let application = mode != "provision" || earlier;
+            assert_eq!(
+                record.get("appNeverDeployed").is_none(),
+                application,
+                "{case}: {record:#}"
+            );
+            let of_a = |cmd| f.json(&compose(), &[cmd, "--env", "dev", "--target", "a"]);
+            let (code, doc) = of_a("verify");
+            assert_eq!(code, u8::from(!application), "{case}: {doc:#}");
+            assert_eq!(
+                doc["targets"][0]["baseline"], "available",
+                "{case}: {doc:#}"
+            );
+            assert_eq!(doc["targets"][0]["runId"], id.as_str(), "{case}: {doc:#}");
+            let (_, doc) = of_a("drift");
+            let infrastructure = results(&doc).get("a infrastructure").cloned();
+            let provisioned = mode != "deploy" || earlier;
+            assert_eq!(
+                infrastructure.as_deref(),
+                Some(if provisioned {
+                    "in-sync"
+                } else {
+                    "not-checked"
+                }),
+                "{case}: {doc:#}"
+            );
+            record
+        };
+        let before = check("partial");
+        let fake = compose();
+        fake.on(command, FakeResponse::Interrupted);
+        let (code, doc) = run(&fake, mode, Some(&id));
+        assert_eq!(
+            (code, &doc["code"]),
+            (1, &json!("BST-6005")),
+            "{case}: {doc:#}"
+        );
+        let after = check("cut off again");
+        assert_eq!(after["identity"], before["identity"], "{case}");
+        if completed {
+            // What a run killed while it works on `b` leaves of `a`.
+            let during = Arc::new(Mutex::new(Value::Null));
+            let fake = compose();
+            let (seen, path) = (during.clone(), file.clone());
+            fake.on_fn(command, move |_| {
+                *seen.lock().unwrap() = read_json(&path);
+                CommandOutput::ok("")
+            });
+            let (code, doc) = run(&fake, mode, Some(&id));
+            assert_eq!(code, 0, "{case}: {doc:#}");
+            assert_eq!(*during.lock().unwrap(), after, "{case}");
+            check("resumed");
+        }
+
+        for t in ["a", "b"] {
+            let blueprint = f.state().join(format!(
+                "deployed/demo/dev/{t}/infrastructure/blueprints/aws-rds-postgres"
+            ));
+            if blueprint.is_dir() {
+                std::fs::write(blueprint.join("terraform.tfstate"), "{}").unwrap();
+            }
+        }
+        let fake = compose();
+        fake.on_fn(&["tofu", "show", "-json"], |spec| {
+            let b = spec.argv().iter().any(|a| a.contains("/dev/b/"));
+            CommandOutput::ok(&destroy_plan_json_for(
+                "demo",
+                "dev",
+                if b { "b" } else { "a" },
+            ))
+        });
+        let (code, doc) = f.json(
+            &fake,
+            &[
+                "destroy",
+                "--env",
+                "dev",
+                "--confirm",
+                "dev",
+                "--delete-data",
+            ],
+        );
+        assert_eq!(code, 0, "{case}, completed: {completed}: {doc:#}");
+        assert!(!file.exists(), "{case}");
+    }
+}
+
+/// A run that succeeded cannot be resumed: a target whose files cannot be kept as its baseline
+/// does not leave the others without theirs, and every such target is named.
+#[test]
+fn a_failed_baseline_does_not_keep_other_targets_from_theirs() {
+    for changed in [&["a"][..], &["a", "b"]] {
+        let f = two_compose_targets();
+        let fake = compose_fake(COMPOSE_PS);
+        let root = f.state().join("deployed/demo/dev");
+        let files: Vec<_> = changed
+            .iter()
+            .map(|t| root.join(t).join("bastion.env"))
+            .collect();
+        fake.on_fn(&["ps", "--all", "--format", "json"], move |_| {
+            for file in &files {
+                std::fs::write(file, "edited").unwrap();
+            }
+            CommandOutput::ok(COMPOSE_PS)
+        });
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "dev", "--max-parallel", "1"]);
+        assert_eq!((code, &doc["code"]), (1, &json!("BST-4110")), "{doc:#}");
+        for t in ["a", "b"] {
+            let failed = changed.contains(&t);
+            let record = read_json(&f.state().join(format!("deployments/demo/dev/{t}.json")));
+            assert!(record.get("pendingRun").is_none(), "{t}: {record:#}");
+            assert_eq!(
+                record.get("baselineDigest").is_none(),
+                failed,
+                "{t}: {record:#}"
+            );
+            let named = doc["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("/dev/{t}/"));
+            assert_eq!(named, failed, "{t}: {doc:#}");
+            let args = ["verify", "--env", "dev", "--target", t];
+            let (code, doc) = f.json(&compose_fake(COMPOSE_PS), &args);
+            assert_eq!(code, if failed { 4 } else { 0 }, "{t}: {doc:#}");
+        }
+    }
+}
+
 /// Infrastructure whose baseline is lost is reported, also when the stack no longer has it.
 #[test]
 fn drift_never_leaves_out_infrastructure_it_cannot_compare() {

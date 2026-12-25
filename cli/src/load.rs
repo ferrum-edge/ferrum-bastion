@@ -257,8 +257,16 @@ impl<'a> Effectives<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The environments [`effective`] merged on this thread.
+    pub static MERGES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Build and re-validate the effective configuration of one environment.
 pub fn effective(loaded: &LoadedStack, catalog: &Catalog, env_name: &str) -> Result<Effective> {
+    #[cfg(test)]
+    MERGES.with_borrow_mut(|m| m.push(env_name.to_string()));
     loaded.environment(env_name)?;
     let merged = merged_sections(loaded, catalog, env_name)?;
 

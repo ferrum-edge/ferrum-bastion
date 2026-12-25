@@ -193,11 +193,13 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - `verify` and `drift` check the last successful deployment, not the stack as edited since. They
-  accept a baseline only if the deployment record names it, and inspect a cluster or Docker daemon
-  only if it is the one that was deployed to. Otherwise `verify` exits 4 and `drift` reports
-  `not-checked`; neither reports the target in sync. A target that left the stack without being
-  destroyed is still checked. State written by an earlier build has no such baseline until the next
-  successful `deploy` or `apply`.
+  accept a baseline only if the deployment record names it, and when that run could record the
+  identity of its cluster or Docker daemon, they inspect only that one. Without a usable baseline, or
+  when another cluster or daemon is selected, `verify` exits 4 and `drift` reports `not-checked`;
+  neither reports the target in sync. A deployment without a recorded identity (its account may not
+  read the `kube-system` namespace, say) is checked in whatever cluster or daemon is selected. A
+  target that left the stack without being destroyed is still checked. State written by an earlier
+  build has no such baseline until the next successful `deploy` or `apply`.
 - `deploy`, `provision` and `apply` start the next target of a wave as soon as a slot is free
   instead of waiting for a whole group of `maxParallel` targets (#112). The run record is saved once
   per step transition, and concurrent targets share saves (#113).
