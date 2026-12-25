@@ -33,8 +33,11 @@ Three switches help with any failure:
 
 - `-v` prints every external command line (`docker`, `helm`, `kubectl`, `ansible-playbook`,
   `tofu`) to stderr. Secret values are never on a command line, so this is safe to share.
-- `-o json` prints one JSON object per command; errors have `"kind": "Error"`.
-- `ferrum-bastion doctor` compares your installed tools with the catalog minimums.
+- `-o json` prints one JSON object per command; a command that could not run has `"kind": "Error"`,
+  and a wrong command line prints only text to stderr
+  ([all cases](../../cli/README.md#json-output)).
+- `ferrum-bastion doctor --env <env>` compares your installed tools with the catalog minimums. It
+  needs a stack that passes `validate`; run it where there is no stack file to list the tools only.
 
 ## Validation and the lockfile
 

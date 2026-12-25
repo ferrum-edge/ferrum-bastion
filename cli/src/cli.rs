@@ -1,6 +1,8 @@
 //! Command-line interface definition (clap derive).
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub const EXIT_CODES_HELP: &str = "Exit codes:
@@ -18,8 +20,16 @@ pub const EXIT_CODES_HELP: &str = "Exit codes:
      stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1
      (BST-6005)
 
-With -o json every command prints exactly one JSON object with
-\"apiVersion\": \"bastion.ferrumedge.com/v1alpha1\" and a \"kind\" to stdout; errors use kind Error.";
+With -o json a command prints exactly one JSON object with
+\"apiVersion\": \"bastion.ferrumedge.com/v1alpha1\" and a \"kind\" to stdout. On a nonzero exit it is
+  - the command's own report when the command completed and found a problem (for example
+    ValidationReport, DoctorReport or VerifyReport);
+  - kind Error when the command could not run or complete.
+A wrong command line (exit 2) and a killed process (exit 130) print nothing to stdout.
+Check the exit status first, then whether stdout is empty, then the kind.";
+
+/// Stack file used without `--stack`.
+pub const DEFAULT_STACK: &str = "ferrum-stack.yaml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
@@ -33,10 +43,13 @@ pub struct Global {
     #[arg(
         long,
         global = true,
-        default_value = "ferrum-stack.yaml",
+        default_value = DEFAULT_STACK,
         value_name = "PATH"
     )]
     pub stack: PathBuf,
+    /// `--stack` was given (set by [`Cli::try_from_args`]): the file must then exist.
+    #[arg(skip)]
+    pub stack_given: bool,
     /// Environment to act on.
     #[arg(long = "env", short = 'e', global = true, value_name = "ENV")]
     pub env: Option<String>,
@@ -83,6 +96,23 @@ pub struct Cli {
     pub global: Global,
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    /// Parse a command line, recording whether `--stack` was given.
+    pub fn try_from_args<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let mut command = Cli::command();
+        let mut matches = command.try_get_matches_from_mut(args)?;
+        let stack_given = matches.value_source("stack") == Some(ValueSource::CommandLine);
+        let mut cli =
+            Cli::from_arg_matches_mut(&mut matches).map_err(|e| e.format(&mut command))?;
+        cli.global.stack_given = stack_given;
+        Ok(cli)
+    }
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -260,9 +290,9 @@ pub enum Command {
         #[arg(long = "accept-vm-host-id", value_name = "HOST")]
         accept_vm_host_id: Vec<String>,
     },
-    /// Check local tools against the catalog minimums.
+    /// Check local tools against the catalog minimums (exit 6 when a tool the stack needs fails).
     Doctor,
-    /// List environments and targets.
+    /// List environments, targets and rollout waves.
     Inventory,
     /// Show the embedded catalog.
     Catalog {

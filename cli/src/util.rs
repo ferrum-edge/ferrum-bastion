@@ -44,9 +44,9 @@ pub fn pretty_json(v: &Value) -> String {
     s
 }
 
-/// YAML with sorted keys.
+/// YAML with sorted keys; strings that YAML 1.1 reads as another type are quoted.
 pub fn to_yaml(v: &Value) -> Result<String> {
-    serde_norway::to_string(&sorted(v))
+    crate::yaml::to_string(&sorted(v))
         .map_err(|e| BastionError::failure("BST-9002", format!("cannot serialize YAML: {e}")))
 }
 
