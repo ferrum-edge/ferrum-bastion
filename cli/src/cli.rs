@@ -16,7 +16,7 @@ pub const EXIT_CODES_HELP: &str = "Exit codes:
      or a bundle not embedded in this build)
   130 interrupted twice: the running tool was killed without waiting (a Kubernetes Lease may
      stay until it expires); a single Ctrl-C, SIGTERM or SIGHUP stops cleanly with exit 1
-     (BST-6005)
+     (BST-6005), or 4 when a target of the deployment had already succeeded
 
 With -o json every command prints exactly one JSON object with
 \"apiVersion\": \"bastion.ferrumedge.com/v1alpha1\" and a \"kind\" to stdout; errors use kind Error.";

@@ -19,9 +19,10 @@ promises Semantic Versioning, but nothing said over which interface, and three t
   lasts at least one further minor release and 90 days, with removal in a major release.
 - Within a major version these stay compatible: commands and flags, exit codes, the JSON documents'
   `kind` and documented fields, and the `v1alpha1` stack schema, which changes only by addition.
-- The lockfile is a derived file. Its promise is that it is never reinterpreted: a release uses a lock
-  equal to the one it computes and refuses any other with exit 3. It is not promised that a lock
-  survives an update of the CLI, because it pins the bundles embedded in the CLI.
+- The lockfile is a derived file. The commands that render or deploy use only a lock equal to the one
+  the release computes (`bastionVersion` apart) and refuse any other with exit 3; `lock` and
+  `--update-lock` replace it whole. Read-only commands and `destroy` do not enforce it. It is not
+  promised that a lock survives an update of the CLI, because it pins the bundles embedded in the CLI.
 - `apiVersion` keeps the name `v1alpha1`. Renaming it now would break every existing stack file and
   recorded result without changing a promise.
 - Everything ADR-0009 calls `experimental`, all three clouds included, is outside the contract.

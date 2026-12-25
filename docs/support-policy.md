@@ -28,10 +28,10 @@ Releases follow [Semantic Versioning 2.0.0](https://semver.org/) over this inter
 | Interface | Promise | Kept by |
 |---|---|---|
 | Commands, arguments and flags | A documented one is not removed or renamed, and keeps its meaning and its default | `cli/tests/contract/cli.txt` |
-| Exit codes 0 to 6 and 130 | The meanings in the [CLI reference](../cli/README.md#exit-codes) do not change | `cli/tests/contract.rs`, `cli/tests/cli.rs` |
+| Exit codes 0 to 6 and 130 | The meanings in the [CLI reference](../cli/README.md#exit-codes) do not change. A single interrupt exits with 1, or with 4 and the status `partial` when a target of the deployment had already succeeded | `cli/tests/contract.rs`, `cli/tests/cli.rs`, `cli/tests/interrupt.rs`, `cli/tests/executor.rs` |
 | `-o json` | Each command prints one JSON object with the same `apiVersion` and `kind`. The fields that the [CLI reference](../cli/README.md#json-output) names are not removed and do not change type | `cli/tests/contract.rs`, `cli/tests/executor.rs` |
 | Stack file, `bastion.ferrumedge.com/v1alpha1` | A field is not removed, renamed, retyped or made required, and an accepted `enum` value stays accepted | `cli/tests/contract/stack-schema.v1alpha1.txt` |
-| `ferrum-stack.lock` | Never reinterpreted: a release uses a lock that matches what it would write itself, and otherwise refuses it with exit 3 and leaves it unchanged | `cli/tests/contract.rs` |
+| `ferrum-stack.lock` | `render`, `plan`, `provision`, `deploy` and `apply` run only with a lock that matches what this release would write itself, apart from `bastionVersion`. Otherwise they exit with 3 and leave the file unchanged, unless you ask for a new one ([details](#the-lockfile)) | `cli/tests/contract.rs` |
 
 What a script must allow for in a minor release:
 
@@ -47,6 +47,19 @@ What a script must allow for in a minor release:
 `v1alpha1` is the name of the schema, not a warning: within 1.x the promise above replaces the freedom
 that an alpha version usually keeps. A `v1` schema can appear beside it in a minor release. Removing
 `v1alpha1` needs a deprecation and a major version, and that release documents the conversion.
+
+### The lockfile
+
+- `lock --check`, `render`, `plan`, `provision`, `deploy` and `apply` compare every key of
+  `ferrum-stack.lock`, unknown ones included, with the lock this release computes. Only
+  `bastionVersion` may differ. Any other difference exits with 3.
+- Only `lock`, and `--update-lock` on the commands that have it, write the file. They replace a lock of
+  the same suite whole, also one in a format this release does not know: nothing of the old content is
+  kept or interpreted, apart from its `suite`, which decides whether the move to the stack's suite is
+  allowed. `--update-lock` is refused in protected environments (exit 5).
+- `status`, `verify`, `diff`, `drift` and `destroy` do not enforce the lock. With a stale or missing one
+  they work from the lock this release computes, and write nothing to the file.
+- A file that is not JSON is refused with exit 3 by all of these commands, `lock` included.
 
 ### Stricter validation
 
