@@ -3399,6 +3399,104 @@ fn kubernetes_drift_reads_the_workloads_of_a_target_once() {
     assert!(!selectors.contains(&one("ferrum-foundry")), "{selectors:?}");
 }
 
+/// Only Helm's own "release: not found" says that a release is gone. Every other failure, and
+/// values that are none, leave it unknown: `not-checked` with the reason, which
+/// `--fail-on-drift` still fails on.
+#[test]
+fn kubernetes_drift_tells_a_failed_inspection_from_a_missing_release() {
+    let f = k8s_fixture();
+    let cluster = Shared::default();
+    let (code, doc) = f.json(&k8s_fake_on(&cluster), &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let values = |release: &str| -> Value {
+        let file = format!("baseline/shop/staging/eu-west/values/{release}.yaml");
+        let text = std::fs::read_to_string(f.state().join(file)).unwrap();
+        ferrum_bastion::util::parse_yaml(&text, release).unwrap()
+    };
+    let releases = [
+        "ferrum-postgres",
+        "ferrum-edge",
+        "ferrum-foundry",
+        "ferrum-nexus",
+    ];
+    let fake = |resp: FakeResponse| {
+        let fake = k8s_fake_on(&cluster);
+        for r in releases {
+            fake.ok(&["helm", "get", "values", r], &values(r).to_string());
+        }
+        fake.ok(
+            &["kubectl", "get", "deployments,statefulsets"],
+            r#"{"items": []}"#,
+        );
+        fake.on(&["helm", "get", "values", "ferrum-foundry"], resp);
+        fake
+    };
+    let failed = |stderr: &str| FakeResponse::Output(CommandOutput::failed(1, stderr));
+    let printed = |stdout: &str| FakeResponse::Output(CommandOutput::ok(stdout));
+    let mut late = CommandOutput::failed(1, "");
+    late.timed_out = true;
+    for (resp, status, detail) in [
+        (
+            printed(&values("ferrum-foundry").to_string()),
+            "in-sync",
+            "values match",
+        ),
+        (
+            failed("Error: release: not found\n"),
+            "drifted",
+            "release not found",
+        ),
+        (
+            failed(
+                "Error: kubernetes cluster unreachable: context \"staging-eu-west\" not found\n",
+            ),
+            "not-checked",
+            "cluster unreachable",
+        ),
+        (
+            failed("Error: query: failed to query with labels: secrets is forbidden\n"),
+            "not-checked",
+            "secrets is forbidden",
+        ),
+        (FakeResponse::Output(late), "not-checked", "timed out"),
+        (printed("not json"), "not-checked", "printed no JSON"),
+        (printed(""), "not-checked", "printed no JSON"),
+        (printed("[1]"), "not-checked", "printed no JSON object"),
+        // A release without values is readable, and differs from the one deployed.
+        (printed("null\n"), "drifted", "live Helm values differ"),
+    ] {
+        let fake = fake(resp);
+        let (code, doc) = f.json(&fake, &["drift", "--env", "staging"]);
+        assert_eq!(code, 0, "{doc:#}");
+        for r in releases {
+            let item = doc["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["resource"] == format!("release {r}"))
+                .unwrap_or_else(|| panic!("{r}: {doc:#}"));
+            if r == "ferrum-foundry" {
+                assert_eq!(item["status"], status, "{item:#}");
+                assert!(
+                    item["detail"].as_str().unwrap().contains(detail),
+                    "{item:#}"
+                );
+            } else {
+                assert_eq!(item["status"], "in-sync", "{item:#}");
+            }
+        }
+        assert_eq!(doc["drifted"], status == "drifted", "{doc:#}");
+        let (code, doc) = f.json(&fake, &["drift", "--env", "staging", "--fail-on-drift"]);
+        assert_eq!(code, u8::from(status != "in-sync"), "{doc:#}");
+    }
+    // An interrupt ends the command, it is no finding.
+    let (code, doc) = f.json(
+        &fake(FakeResponse::Interrupted),
+        &["drift", "--env", "staging"],
+    );
+    assert_eq!((code, &doc["code"]), (1, &json!("BST-6005")), "{doc:#}");
+}
+
 #[test]
 fn secret_values_never_reach_output_untrimmed_or_encoded() {
     use base64::Engine as _;

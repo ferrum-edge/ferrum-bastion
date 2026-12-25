@@ -3745,6 +3745,50 @@ fn cmd_diff(s: &Session) -> Result<Report> {
     ))
 }
 
+/// The live values of a Helm release, as far as they are known.
+enum LiveValues {
+    Found(Value),
+    /// Helm answered that there is no such release.
+    NoRelease,
+    /// The call failed or printed something else: nothing is known about the release.
+    Unread(String),
+}
+
+fn live_release_values(ex: &Executor, tc: &TargetCtx, release: &str) -> Result<LiveValues> {
+    let what = format!("helm get values {release}");
+    let o = match ex.probe_pub(&tc.helm(&["get", "values", release, "--output", "json"])) {
+        Ok(o) => o,
+        // No helm at all, or an interrupt: the command cannot go on.
+        Err(e) if e.exit == Exit::MissingDependency || e.code == "BST-6005" => return Err(e),
+        Err(e) => return Ok(LiveValues::Unread(format!("{what}: {}", e.message))),
+    };
+    if o.timed_out {
+        return Ok(LiveValues::Unread(format!(
+            "{what} timed out after {}s",
+            tc.timeout.as_secs()
+        )));
+    }
+    if !o.success() {
+        // Helm's own answer, not another "not found" (a kube context, a host name).
+        let absent = |l: &str| l.trim().trim_start_matches("Error: ") == "release: not found";
+        return Ok(if o.stderr.lines().any(absent) {
+            LiveValues::NoRelease
+        } else {
+            LiveValues::Unread(format!(
+                "{what} failed: {}",
+                exec::tail(&ex.redactor, &o.stderr, 3)
+            ))
+        });
+    }
+    Ok(match serde_json::from_str::<Value>(&o.stdout) {
+        // `null`: a release installed or upgraded without any values.
+        Ok(Value::Null) => LiveValues::Found(json!({})),
+        Ok(v) if v.is_object() => LiveValues::Found(v),
+        Ok(_) => LiveValues::Unread(format!("{what} printed no JSON object")),
+        Err(e) => LiveValues::Unread(format!("{what} printed no JSON: {e}")),
+    })
+}
+
 fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
     let p = s.prepare(false, false)?;
     let ctx = p.ctx();
@@ -3824,22 +3868,36 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                 if let Some(l) = &tc.layout {
                     let mut live_workloads = exec::LiveWorkloads::default();
                     for r in &l.releases {
-                        let o = ex
-                            .probe_pub(&tc.helm(&["get", "values", &r.name, "--output", "json"]))?;
-                        if !o.success() {
-                            item(
-                                &t.name,
-                                &format!("release {}", r.name),
-                                "drifted",
-                                "release not found".into(),
-                            );
-                            continue;
-                        }
-                        let live: Value = serde_json::from_str(&o.stdout).unwrap_or(Value::Null);
-                        let text =
-                            std::fs::read_to_string(tc.dir.join(&r.values)).unwrap_or_default();
-                        let mut want =
-                            crate::util::parse_yaml(&text, &r.values).unwrap_or(Value::Null);
+                        let release = format!("release {}", r.name);
+                        let live = match live_release_values(&ex, tc, &r.name)? {
+                            LiveValues::Found(v) => v,
+                            LiveValues::NoRelease => {
+                                item(&t.name, &release, "drifted", "release not found".into());
+                                continue;
+                            }
+                            LiveValues::Unread(why) => {
+                                item(&t.name, &release, "not-checked", why);
+                                continue;
+                            }
+                        };
+                        let file = tc.dir.join(&r.values);
+                        // Why the values cannot be compared, if so.
+                        let mut unknown: Option<String> = None;
+                        let mut want = match std::fs::read_to_string(&file)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                crate::util::parse_yaml(&text, &r.values).map_err(|e| e.message)
+                            }) {
+                            Ok(v) if v.is_object() => v,
+                            Ok(_) => {
+                                unknown = Some(format!("{} holds no Helm values", file.display()));
+                                Value::Null
+                            }
+                            Err(e) => {
+                                unknown = Some(format!("{}: {e}", file.display()));
+                                Value::Null
+                            }
+                        };
                         // An ESO-backed Nexus deploy pins NEXUS_SECRET_KEY to the immutable Secret
                         // named after the verified key's fingerprint (`--set secretKeySecret=...`):
                         // that value is part of what was deployed, so expect it (issue #26). A
@@ -3847,7 +3905,6 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                         // record of an ESO deploy, else ConfigMap ferrum-bastion-target) the release
                         // is not checked. A record without its ESO mapping proves no pin: a `file:`
                         // or `env:` Nexus key records a fingerprint too, and deploys without one.
-                        let mut unknown_pin: Option<String> = None;
                         if r.product == "nexus"
                             && exec::nexus_eso_ref(&p.eff).is_some()
                             && let Some(o) = want.as_object_mut()
@@ -3872,27 +3929,23 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                                     o.insert("secretKeySecret".into(), json!(pinned));
                                 }
                                 Ok(None) => {
-                                    unknown_pin = Some(
+                                    unknown = Some(
                                         "the pinned ESO Nexus key Secret is unknown: neither the deployment record nor ConfigMap ferrum-bastion-target records the key fingerprint".into(),
                                     );
                                 }
+                                Err(e) if e.code == "BST-6005" => return Err(e),
                                 Err(e) => {
-                                    unknown_pin = Some(format!(
+                                    unknown = Some(format!(
                                         "could not read the ESO Nexus key fingerprint: {}",
                                         e.message
                                     ));
                                 }
                             }
                         }
-                        if let Some(why) = unknown_pin {
-                            item(&t.name, &format!("release {}", r.name), "not-checked", why);
+                        if let Some(why) = unknown {
+                            item(&t.name, &release, "not-checked", why);
                         } else if crate::util::sorted(&live) == crate::util::sorted(&want) {
-                            item(
-                                &t.name,
-                                &format!("release {}", r.name),
-                                "in-sync",
-                                "values match".into(),
-                            );
+                            item(&t.name, &release, "in-sync", "values match".into());
                         } else {
                             item(
                                 &t.name,
@@ -3909,6 +3962,7 @@ fn cmd_drift(s: &Session, fail: bool) -> Result<Report> {
                                     item(&t.name, &resource, status, detail);
                                 }
                             }
+                            Err(e) if e.code == "BST-6005" => return Err(e),
                             Err(e) => item(
                                 &t.name,
                                 &format!("release {} workloads", r.name),
