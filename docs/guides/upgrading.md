@@ -9,8 +9,8 @@ ADR-0012).
 The examples below write `<from>` for the suite the stack runs now and `<to>` for the suite it moves
 to, both `YYYY.MM.N` ids.
 
-**No upgrade path is offered today.** No suite in the catalog lists another in `upgradeFrom`, so
-`lock` refuses every move between suites (BST-2004). A path is listed only after the upgrade and
+**No upgrade path is offered today**, and Bastion 1.4.0 offers none. No suite in the catalog lists
+another in `upgradeFrom`, so `lock` refuses every move between suites (BST-2004). A path is listed only after the upgrade and
 the recovery were rehearsed and recorded ([new suite release](new-suite-release.md), section 7).
 This page is the procedure for that rehearsal, and for stacks once a path is listed.
 
@@ -35,7 +35,23 @@ This page is the procedure for that rehearsal, and for stacks once a path is lis
   GitForgeOps, scripts) in that time: a later restore loses those writes. A control plane and its
   data planes must run the same build identity (`<version>+configsync.r<revision>`, in the suite's
   notes), so upgrade all of a control plane's data planes in the same window.
+- **Plan the way back before the way forward.** With `promotesFrom`, going back in production means
+  going back in every environment it promotes from first, each from its own backup
+  ([Going back](#going-back)). Keep the paired backup of every upgraded environment until the last one
+  runs the new suite and is verified.
 - **Rehearse on a copy** of the production databases first.
+- **State written before 1.4.0** has no record of what was deployed. With such a state directory
+  `verify` exits with 4 and `drift` reports `not-checked` until the next successful `deploy` or `apply`
+  writes that record. Neither result says that something is wrong. To have a verified starting point,
+  deploy the suite you run now with the new Bastion build before you change `spec.suite`.
+- **Fleets that a blueprint installs have no in-place procedure.** This is a `vm` target with managed
+  infrastructure and neither `vm.hosts` nor `vm.inventoryFile`, for example `aws-vm-fleet`: its instances
+  install Edge at boot, from the release in the launch template. `deploy` does not install anything there
+  and only probes the endpoints, so after a suite change it can succeed while the old release still
+  runs. `provision` and `apply` would replace the instances, but nobody has run that as an upgrade or
+  gone back from it. Do not use sections 4 and 5 for such a target. Instead create a second stack, with
+  its own name, infrastructure state key and databases, on the new suite. Test it as a new
+  installation, move traffic to it, and destroy the old stack once you no longer need to return to it.
 - **Upgrade one suite at a time.** `lock` refuses a suite that does not list yours in `upgradeFrom`.
 
 ## 1. Get a Bastion build that knows the new suite
@@ -85,6 +101,10 @@ BST-2006 compares image digests, so another tag or registry for the old image do
 `build nexus` results and the renders deployed for this stack. An image that neither the lock nor
 the state directory knows cannot be judged, so take the reference from `build nexus`.
 
+A local Compose build has no registry digest. There `deploy` compares the image behind the local tag
+with the image ID that `build nexus` recorded, before it changes a container, and refuses (BST-2006) when
+the tag names another image. Run `ferrum-bastion build nexus` again in that case.
+
 If no environment of the stack has ever run `<from>`, nothing needs an upgrade path: delete
 `ferrum-stack.lock` and run `lock` again.
 
@@ -121,18 +141,40 @@ Resolve every finding before you stop anything.
 ## 5. Upgrade one environment
 
 Start with the first non-production environment. Without Nexus and without an Edge database, skip to
-step 3.
+step 3. An environment can have several targets on the same databases: stop, and start again, on
+**every** target of the environment.
+
+The Kubernetes commands below use this shell function, so that each one reaches the cluster Bastion
+deploys to. Define it again for every target:
+
+```bash
+k() { kubectl --kubeconfig <kubeconfig> --context <context> -n <namespace> "$@"; }
+k get deployments    # must list the target's releases
+```
+
+- `<kubeconfig>` is the target's `kubernetes.kubeconfig`; a relative path starts at the directory of the
+  stack file. When the target has none, leave `--kubeconfig` out: Bastion then uses `KUBECONFIG` or
+  kubectl's default, so run the commands with the same environment as `ferrum-bastion`.
+- `<context>` and `<namespace>` are in the rendered README of the target.
+- The Deployments are not all named like their releases: the release `ferrum-edge` creates
+  `ferrum-edge-ferrum-gateway`, and `ferrum-cp` creates `ferrum-cp-ferrum-gateway`. The commands select by
+  release (`app.kubernetes.io/instance`) instead.
 
 1. **Stop Nexus, and freeze admin writes to Edge.** Traffic through Edge continues.
 
    | Target | Command |
    |---|---|
-   | Kubernetes | `kubectl --context <context> -n <namespace> scale deployment/ferrum-nexus --replicas=0` |
+   | Kubernetes | `k scale deployment -l app.kubernetes.io/instance=ferrum-nexus --replicas=0` |
    | Compose | in the rendered target directory: `docker compose --project-directory . --env-file bastion.env stop nexus` |
    | VM | `sudo systemctl stop ferrum-nexus.service` |
 
-   Wait until no Nexus container is left. The rendered README of a target names its context,
-   namespace, releases and Compose project.
+   Wait until no Nexus process is left. `scale` returns before the pods have ended:
+
+   | Target | Nexus has stopped when |
+   |---|---|
+   | Kubernetes | `k get pods -l app.kubernetes.io/instance=ferrum-nexus` finds no pod (`Terminating` ones still write) |
+   | Compose | `docker compose --project-directory . --env-file bastion.env ps nexus` lists no running container |
+   | VM | `systemctl is-active ferrum-nexus.service` prints `inactive` or `failed` |
 
 2. **Take one paired backup** while Nexus is stopped. The two databases refer to each other: a backup
    of one alone does not recover the deployment.
@@ -163,23 +205,23 @@ step 3.
    the Nexus log names the pending migrations. A failure at any other step is not: stop and see
    [Going back](#going-back). If `deploy` succeeds, no Nexus migration was pending: go to step 5.
 
-4. **Migrate the Nexus database.** Stop the new Nexus with the command of step 1, then run its migrate
+4. **Migrate the Nexus database.** Stop the new Nexus and wait as in step 1, then run its migrate
    command once, from the new image and with the deployment's own settings.
 
    - **Kubernetes.** A Job made from the Deployment that `deploy` just updated (same image, Secrets
      and volume):
 
      ```bash
-     kubectl --context <context> -n <namespace> get deployment ferrum-nexus -o json |
+     k get deployment ferrum-nexus -o json |
        jq '{apiVersion: "batch/v1", kind: "Job", metadata: {name: "ferrum-nexus-migrate"},
             spec: {backoffLimit: 0, template: {metadata: {labels: .spec.template.metadata.labels},
               spec: (.spec.template.spec | .restartPolicy = "Never"
                 | .containers[0] |= (del(.startupProbe, .livenessProbe, .readinessProbe, .ports)
                     | .args = ["node", "server/dist/db/migrate-cli.js"]))}}}' |
-       kubectl --context <context> -n <namespace> create -f -
-     kubectl --context <context> -n <namespace> wait --for=condition=complete --timeout=10m job/ferrum-nexus-migrate
-     kubectl --context <context> -n <namespace> logs job/ferrum-nexus-migrate
-     kubectl --context <context> -n <namespace> delete job ferrum-nexus-migrate
+       k create -f -
+     k wait --for=condition=complete --timeout=10m job/ferrum-nexus-migrate
+     k logs job/ferrum-nexus-migrate
+     k delete job ferrum-nexus-migrate
      ```
 
    - **Compose.** In the rendered target directory:
@@ -241,21 +283,73 @@ ferrum-bastion deploy --env production --confirm production
   because `deploy` was refused: revert the stack-and-lock commit and deploy again.
 - **Otherwise restore the paired backup.** Everything written after it is lost, revocations and
   rotated credentials included.
-  1. Stop every Nexus and every Edge that uses the database (the commands of step 1; the Edge
-     workload is in the rendered README, or `ferrum-edge.service` on a VM). Traffic stops.
-  2. Restore both databases, each into an **empty** database of the same kind, with the tool that
-     took the backup (`pg_restore`, `mysql`, `mongorestore`, the managed service's restore, or the
-     SQLite file). If the restore creates a new managed instance, point the stack's database secret at
-     it.
-  3. Revert the stack-and-lock commit, both files together, and deploy. `lock` refuses the downgrade
-     (BST-2005) as long as the lock on disk names the newer suite, so never re-lock here. The
-     reverted lock names the old Nexus image. The secrets must be the ones the backup was used with.
-  4. Verify as in step 5, and re-apply revocations made after the backup before reopening the portal.
 
-  Restore Edge from its database backup, not from the `GET /backup` export: `POST /restore` needs a
-  running Edge, and `deploy` would start Nexus against an Edge that is still empty. The export is for
-  recovering a single namespace, or for an Edge that had no database backup (`ferrum-nexus@v1.0.0
-  docs/operations.md`, "Restoring", gives that order).
+**Environments go back in promotion order.** Production with `promotesFrom: staging` accepts a lock only
+when the latest run that changed each staging target deployed and verified that lock (BST-5103). Once
+staging runs the new suite, the reverted lock is refused in production until staging runs it too. So:
+
+1. Stop production's Nexus and Edge first when its databases must not take more writes (step 1 below).
+   Its databases can be restored (step 2 below) while the other environments go back.
+2. Take the environments production promotes from, starting with the one that promotes from none. For
+   each one do all of the steps below, with **its own** paired backup, up to a successful `verify`.
+   Skip one only if its latest successful run already used the reverted lock.
+3. Do the steps for production last. Use the same state directory throughout: it holds the evidence.
+
+If staging cannot go back, production cannot either. There is no flag that skips BST-5103.
+
+**The steps for one environment:**
+
+1. **Stop every process that writes to the databases**, on every target of the environment. Traffic
+   stops. The writers are Nexus, the Nexus migrate command, and Edge in `database` or `cp` mode. A data
+   plane has no database.
+
+   - **Kubernetes.** `<release>` is `ferrum-edge` in `database` mode and `ferrum-cp` for a control plane:
+
+     ```bash
+     k delete job ferrum-nexus-migrate --ignore-not-found
+     k scale deployment -l 'app.kubernetes.io/instance in (ferrum-nexus, <release>)' --replicas=0
+     k get deployments -l 'app.kubernetes.io/instance in (ferrum-nexus, <release>)'
+     k get pods -l 'app.kubernetes.io/instance in (ferrum-nexus, <release>)'
+     ```
+
+     Both releases must be in the third command's list, with `0/0` ready. Repeat the last command until it
+     finds no pod. A pod in `Terminating` still has its database connections. A HorizontalPodAutoscaler
+     does not start a Deployment that was scaled to 0.
+   - **Compose**, in the rendered target directory. The last command must list neither service as
+     running, and no `nexus-run` container of the migrate command:
+
+     ```bash
+     docker compose --project-directory . --env-file bastion.env stop nexus edge
+     docker compose --project-directory . --env-file bastion.env ps --all
+     ```
+
+   - **VM.** On the Nexus host, and on every host that runs Edge in `database` or `cp` mode. Each
+     `is-active` must print `inactive` or `failed`:
+
+     ```bash
+     sudo systemctl stop ferrum-nexus.service ferrum-nexus-migrate.service   # the Nexus host
+     sudo systemctl stop ferrum-edge.service                                 # every Edge host
+     systemctl is-active ferrum-nexus.service ferrum-nexus-migrate.service ferrum-edge.service
+     ```
+
+   Then check on the database server that no client of either database is connected. Do not restore
+   before that.
+2. Restore both databases, each into an **empty** database of the same kind, with the tool that took the
+   backup (`pg_restore`, `mysql`, `mongorestore`, the managed service's restore, or the SQLite file). If
+   the restore creates a new managed instance, point the stack's database secret at it.
+3. Revert the stack-and-lock commit, both files together, and deploy this environment. `lock` refuses the
+   downgrade (BST-2005) as long as the lock on disk names the newer suite, so never re-lock here. The
+   reverted lock names the old Nexus image. On Compose with a local build it does not: `deploy` uses the
+   recorded build of the old version, and refuses when its tag names another image. The secrets must be
+   the ones the backup was used with. If a Deployment has an autoscaler, its chart sets no replica count and
+   `deploy` leaves it at 0: scale it to its minimum with `k scale`, then deploy again.
+4. Run `ferrum-bastion verify --env <environment>`, check the portal as in step 5 of section 5, and
+   re-apply revocations made after the backup before reopening the portal.
+
+Restore Edge from its database backup, not from the `GET /backup` export: `POST /restore` needs a
+running Edge, and `deploy` would start Nexus against an Edge that is still empty. The export is for
+recovering a single namespace, or for an Edge that had no database backup (`ferrum-nexus@v1.0.0
+docs/operations.md`, "Restoring", gives that order).
 
 `helm rollback` and starting an old container do not undo a migration.
 
