@@ -71,7 +71,7 @@ the CLI has no command that adds one. Pass/fail therefore comes from Anvil's fai
 |---|---|---|---|
 | bundled proxy (`--base-url`) | `GET /ferrum-bastion-acceptance-probe` | `transport` | the proxy listener accepted the connection (and, for https, a TLS handshake the client trusts) and returned a complete HTTP response of any status |
 | admin health (`BASTION_ANVIL_ADMIN_URL`) | `GET /live`, `GET /health` | default (all three) | both answer < 400; `/health` answers 503 while Edge is starting, draining or (data plane) stale |
-| custom (`BASTION_ANVIL_OPENAPI`) | every operation of the document | default (all three), or `BASTION_ANVIL_FAIL_ON` | every request completes with HTTP < 400 |
+| custom (`BASTION_ANVIL_OPENAPI`) | every operation of the document | default (all three), or `BASTION_ANVIL_FAIL_ON` | every request completes with HTTP < 400; since Anvil 1.2.0 a redirect it did not follow (refused, or past the limit) also fails |
 
 The bundled proxy suite cannot prove that any customer route works: Bastion never creates gateway
 routes (ADR-0005), so it knows none. Ferrum Edge answers an unrouted path with 404 (no `via` header), which

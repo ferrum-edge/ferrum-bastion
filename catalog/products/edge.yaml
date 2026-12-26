@@ -123,6 +123,7 @@ spec:
       - {name: readiness, path: /health, listener: admin, auth: none, cli: "ferrum-edge health", unready: [starting, draining, dp-stale]}
       - {name: metrics, path: /metrics, listener: admin, auth: "admin JWT, FERRUM_METRICS_BEARER_TOKEN, or FERRUM_METRICS_ALLOWED_CIDRS"}
     secrets:
+      # A dp host needs it only in 1.0.1; Bastion always delivers one of the data planes' own.
       - {env: FERRUM_ADMIN_JWT_SECRET, minLength: 32, requiredIn: [database, cp, dp], fileSuffix: true}
       - {env: FERRUM_CP_DP_GRPC_JWT_SECRET, minLength: 32, requiredIn: [dp, cp], mustDifferFrom: FERRUM_ADMIN_JWT_SECRET, fileSuffix: true}
       - {env: FERRUM_DB_URL, requiredIn: [database, cp, migrate], fileSuffix: true}

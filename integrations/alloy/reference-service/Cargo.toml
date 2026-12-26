@@ -1,6 +1,6 @@
 # Ferrum Bastion reference service built with Ferrum Alloy v1.0.0.
 #
-# Alloy is git-only (not on crates.io): pin the release tag, and commit Cargo.lock so the
+# Alloy v1.0.0 is git-only (crates.io has v1.1.0 and later): pin the release tag, and commit Cargo.lock so the
 # resolved commit (d95e7aecd526c8973be7b1369519c342b086b3bf for v1.0.0) is reproducible
 # (ferrum-alloy@v1.0.0 docs/getting-started.md:3-11, docs/release.md:7-18).
 [package]

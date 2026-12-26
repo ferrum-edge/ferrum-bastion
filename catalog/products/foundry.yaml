@@ -71,7 +71,7 @@ spec:
   upstreamGaps:
     - No Helm chart or Kubernetes manifests upstream; Bastion ships a bridge chart (kubernetes/helm/charts/ferrum-foundry).
     - Secrets cannot be read from files (_FILE); env-only.
-    - deploy/starter/compose.yaml at v1.0.0 still defaults FOUNDRY_IMAGE to the v0.5.6 digest (fixed on main).
+    - deploy/starter/compose.yaml at v1.0.0 still defaults FOUNDRY_IMAGE to the v0.5.6 digest; at v1.4.0 to the v1.2.0 digest. Bastion pins its own.
   sources:
     - server/config.ts
     - docker/Dockerfile

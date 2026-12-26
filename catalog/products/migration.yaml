@@ -41,7 +41,7 @@ spec:
   knownIssues:
     - >-
       v1.0.1 ferrum.conf can be overridden by the official Edge image environment (plaintext listener can
-      reopen); fixed on main with ferrum.env. Bastion renders explicit env for migration environments.
+      reopen); later releases also write ferrum.env, which prevents it. Bastion renders explicit env for migration environments.
     - >-
       Output is file-mode resources, not GitForgeOps kind/spec trees; no documented bridge. (Bastion
       tests/integration/migration case I shows `gitforgeops import --from-file` accepts it and `gitforgeops
