@@ -77,6 +77,9 @@ class FakeGitHub:
             return ""
         path = next(a for a in argv if a.startswith("repos/"))
         if "/commits/" in path:
+            # GitHub documents `commits/tags/NAME` too, but answers it with HTTP 422 "No commit found".
+            if not path.endswith(f"/commits/refs/tags/v{VERSION}"):
+                raise release.ReleaseError("HTTP 422: No commit found for SHA")
             return self.tag_commit + "\n"
         if "/assets" in path:
             rel = next(r for r in self.releases if f"/{r['id']}/" in path)

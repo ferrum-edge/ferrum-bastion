@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The release workflow's last job failed before it created the draft: it asked GitHub for
+  `commits/tags/NAME`, which GitHub answers with HTTP 422. It now asks for `commits/refs/tags/NAME`. The
+  draft of 1.4.0 was created by hand from the files that the workflow had built and signed
+  ([releasing](docs/guides/releasing.md)); the published files are not affected.
+
 ## [1.4.0] - 2026-12-26
 
 The first public release. Ferrum Bastion deploys the Ferrum products on infrastructure you already
