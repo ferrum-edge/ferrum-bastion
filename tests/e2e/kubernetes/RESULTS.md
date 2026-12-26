@@ -4,7 +4,7 @@ Recorded runs of `tests/e2e/kubernetes/run.sh`. Numbers are copied from the run'
 `.work/evidence/summary.md` and `timings.tsv` (whole seconds, wall clock); nothing is estimated.
 CI uploads the same evidence directory (`e2e-kind-evidence` artifact).
 
-## Environment
+## Environment (runs 1 to 15, suite 2026.12.0)
 
 | Item | Value |
 |---|---|
@@ -46,6 +46,21 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 13 | 2026-12-07T08:53:52Z | `tests/e2e/kubernetes/run.sh` at commit `38cbfe1` (review round 5 fixes; [record 6](../../../docs/qualification/2026-12-07-local-6.md)) | PASS | 34 passed, 0 failed | 143 s |
 | 14 | 2026-12-07T17:12:51Z | `tests/e2e/kubernetes/run.sh` at commit `d3c64fc` (review round 19 fixes: `bastion-postgres` `lifecycle.postStart` database reconciliation; [record 20](../../../docs/qualification/2026-12-07-local-20.md)) | PASS | 34 passed, 0 failed | 137 s |
 | 15 | 2026-12-07T17:38:46Z | `tests/e2e/kubernetes/run.sh` at commit `7f3c2b8` (review round 20 fixes: `bastion-postgres` integrated `startupProbe` + live `postgres-add-database` on existing PVC; [record 21](../../../docs/qualification/2026-12-07-local-21.md)) | PASS | 36 passed, 0 failed | 141 s |
+| 16 | 2026-12-26T03:44:41Z | `make e2e-kind` at commit `0a7ff9e` (suite 2026.12.1; [record](../../../docs/qualification/2026-12-26-local.md)) | PASS | 39 passed, 0 failed | 175 s |
+
+Run 16 used the same host, tools and node image as the table above, with the images of suite 2026.12.1:
+
+| Image | Digest |
+|---|---|
+| Edge 1.4.0, vendored chart `ferrum-gateway-v1.4.0` | `sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973` |
+| Foundry 1.4.0 | `sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1` |
+| Nexus 1.4.0, local build of `0cbc43c` | `sha256:bdde20455c3793b48b31964b6013a971c7f620cc26bf916236589005f0489d4c` |
+| PostgreSQL 16.16-alpine | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` |
+
+It ran beside the other suites of its record, so its phase times are not comparable with the ones below. Its 39
+assertions are the 36 of run 15 and three for a redeployment of hand-scaled workloads
+(`redeploy-after-hand-scale-succeeds`, `redeploy-restores-hand-scaled-replicas`,
+`redeploy-release-is-server-side-applied`).
 
 ### Phase timings (seconds)
 

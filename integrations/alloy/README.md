@@ -186,5 +186,3 @@ kubectl apply -f integrations/alloy/kubernetes/servicemonitor.yaml   # optional,
 - **Container probes.** The image is distroless, so there is no in-container healthcheck command.
   Probe over HTTP instead.
 - **End-user authentication.** No Edge authentication is configured (see above).
-- **Release toolchain.** The Linux image is built with Rust 1.100.1. The recorded runs used Rust 1.98.1
-  and Alloy 1.0.0 (see RESULTS).

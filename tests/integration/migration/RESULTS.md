@@ -4,6 +4,30 @@ Real run of [`run.sh`](run.sh) against [`integrations/migration/onboard.sh`](../
 Everything below is copied from `.work/run/results.txt` and the per-case outputs of that run. Nothing is
 estimated.
 
+## Suite 2026.12.1, 2026-12-26
+
+| | |
+|---|---|
+| Bastion | commit `0a7ff9e`, `BASTION_BIN` = its release build |
+| Host | macOS on Apple silicon; Docker 29.5.2, linux/arm64 |
+| ferrum-migrate | `ferrum-migration 1.4.0 (Ferrum Edge reference 51db83be5d13)` from PyPI, fixtures from the v1.4.0 checkout (commit `095d90f008ca62b10c0732fecd26a97ce6744e1e`) |
+| Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973` (1.4.0) |
+| GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13` (1.4.0) |
+| Anvil | 1.4.0, published macOS arm64 program |
+
+| Started (UTC) | Anvil | Result |
+|---|---|---|
+| 2026-12-26T03:44:47Z | not given: cases G, N, O and P skipped | exit 0, 80 PASS, `failures: 0`, 75 s |
+| 2026-12-26T03:46:02Z | `ANVIL_BIN` set: all cases A to Q | exit 0, 95 PASS, `failures: 0`, 94 s |
+
+What differs from the older runs below:
+
+- Case I: `gitforgeops validate` accepts the imported trees of all examples (NGINX, both Traefik files, Envoy,
+  Istio and Kong). GitForgeOps 1.0.1 refused every proxy with a `retry` policy.
+- Case D: without `ferrum.env`, validation fails with `FERRUM_ADMIN_JWT_SECRET is required in database/cp mode`.
+
+The sections below record the runs with suite 2026.12.0.
+
 ## Environment
 
 | | |

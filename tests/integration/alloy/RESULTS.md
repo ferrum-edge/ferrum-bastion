@@ -1,5 +1,35 @@
 # Alloy integration: recorded results
 
+## Suite 2026.12.1, 2026-12-26
+
+| Item | Value |
+|---|---|
+| Bastion commit | `0a7ff9e` |
+| Host | macOS arm64, Docker 29.5.2 (`linux/arm64`), OpenSSL 3.6.4 |
+| ferrum-alloy | `1.4.0`, tag `v1.4.0` = `91bda5f8d2998f38801ab53006fbde9ac3747e8d` (`Cargo.lock`) |
+| ferrum-alloy-cli | `1.4.0` from crates.io; `ferrum-alloy version` prints Edge contract v1.4.0 (`51db83be5d13…`) |
+| Ferrum Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973` (1.4.0) |
+| GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13` (1.4.0) |
+| Rust | host `rustc 1.100.1`, the version in `rust-toolchain.toml`; Docker builder `rust:1.100.1-bookworm` |
+
+| Started (UTC) | Command | Result |
+|---|---|---|
+| 2026-12-26T03:47:37Z | `tests/integration/alloy/run.sh` | exit 0, 40 PASS, 0 FAIL, 1 SKIP (`ferrum-alloy check`: no CLI given), 63 s |
+| 2026-12-26T03:49:50Z | the same with `ALLOY_CLI_PATH=<ferrum-alloy 1.4.0>` | exit 0, 41 PASS, 0 FAIL, 0 SKIP, 12 s (compiled files and image layers cached) |
+
+The checks are those listed in section 2 below. `docker build integrations/alloy/reference-service` passed;
+its layers came from the build cache.
+
+`ferrum-alloy edge export` 1.4.0 writes the same resources as `integrations/alloy/edge/resources.snippet.yaml`.
+Its `--format gitforgeops` tree differs from the committed one in one value: `config.endpoint` of
+`reference-api-otel-tracing` is now `${gh-env-secret:alloc=require}`, to be filled through the GitForgeOps
+secret broker, instead of the collector's address. The committed tree is still the 1.0.0 output;
+GitForgeOps 1.4.0 validated it in both runs.
+
+## Suite 2026.12.0, 2026-12-06
+
+The rest of this page records this older run.
+
 - **Date:** 2026-12-06
 - **Host:** macOS arm64 with Docker Desktop (Docker Engine 29.5.2, `linux/arm64`) and OpenSSL 3.6.4
 - **Subject:** `integrations/alloy/` (reference service, Dockerfile, Kubernetes manifests, compose
