@@ -316,7 +316,8 @@ def check_images(images: list[dict], path: Path, report: Report) -> dict[str, st
 
 def check_dependencies(releases: list[dict], report: Report) -> dict[str, bool]:
     """Every pinned third-party reference, and whether its tag must still resolve to its digest: it
-    must for the current suite and for candidates. An older suite keeps its pin when the tag moves."""
+    must for the current suite and for candidates. An older suite keeps its pin when the tag moves,
+    and so does the current one once a candidate pins the digest of the rebuilt tag."""
     path = ROOT / "catalog" / "dependencies.yaml"
     doc = load_yaml(path, report)
     if doc is None or not check_header(doc, path, "DependencyCatalog", report):
@@ -340,7 +341,8 @@ def check_dependencies(releases: list[dict], report: Report) -> dict[str, bool]:
     followed = {str(r["metadata"]["id"]) for r in live if r["metadata"].get("channel") == "candidate"}
     followed |= {max(stable, key=suite_key)} if stable else set()
     refs = {ref: False for images in pins.values() for ref in images.values()}
-    return refs | {ref: True for rid in followed for ref in pins[rid].values()}
+    newest = {ref.partition("@")[0]: ref for rid in sorted(followed, key=suite_key) for ref in pins[rid].values()}
+    return refs | {ref: True for ref in newest.values()}
 
 
 def check_providers(report: Report) -> set[str]:
@@ -492,7 +494,7 @@ def online(products: dict, dependency_refs: dict[str, bool], report: Report) -> 
             actual = registry_digest(name)
             report.check(actual == digest, f"online: {name} resolves to {actual}, the catalog pins {digest}: a new pin is a new suite (docs/guides/new-suite-release.md)")
         else:
-            report.check(registry_digest(ref) == digest, f"online: {ref}, pinned by an older suite, is no longer in its registry")
+            report.check(registry_digest(ref) == digest, f"online: {ref}, a pin that a newer suite replaced, is no longer in its registry")
 
 
 def main() -> int:

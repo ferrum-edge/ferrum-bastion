@@ -63,10 +63,12 @@ The CLI also assumed a single suite:
     `catalog/`. A stack moves to it like to any other suite, along `upgradeFrom`.
   - The Compose bundle names the images of the current suite. `render` replaces them with the locked
     ones for a stack on another suite; the files of a stack on the same pins stay byte for byte.
+    The bundle's README names no pin, because it is copied into every render.
   - The bridge charts are the same for all suites and their tree digests are in every lock, so `sync`
     leaves the default image of `bastion-postgres` alone. The CLI and the values profiles always set it.
   - `make catalog-online` expects the tag of a pin to still give the pinned digest for the current
-    suite and candidates. For older suites it asks only whether the digest still exists.
+    suite and candidates. For older suites it asks only whether the digest still exists; so it does for
+    the current suite once a candidate pins the new digest of a rebuilt tag.
   - Tool minimums stay shared in `dependencies.yaml`: changing one still makes every lock stale. So does
     changing anything else in a published suite file except `upgradeFrom` and `upgradeEvidence`: `notes`,
     `supportStatus` and `endOfSupport` count.

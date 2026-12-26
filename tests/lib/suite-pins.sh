@@ -77,7 +77,7 @@ suite_third_party_image() {
   [ -n "$suite" ] || suite="$(suite_current "$1")" || return 1
   file="$1/catalog/releases/$suite.yaml"
   [ -f "$file" ] || { _suite_fail "no suite $suite in the catalog"; return 1; }
-  grep -q '^  dependencies:' "$file" || file="$1/catalog/dependencies.yaml"
+  case "$suite" in 2026.12.0 | 2026.12.1) file="$1/catalog/dependencies.yaml" ;; esac
   reference="$(awk -v id="$2" '
     { gsub(/["\047]/, "") }
     $1 == "-" && $2 == "id:" { f = ($3 == id) }

@@ -111,7 +111,8 @@ python3 scripts/suite-release.py new <new> --image postgres=docker.io/library/po
 `--image` can be repeated and combined with `--latest` and `--set`. Alone, it makes a suite with the same
 products and a new image. Never change a pin in a published suite or in `catalog/dependencies.yaml` (the
 images of 2026.12.0 and 2026.12.1): that makes the lock of every stack on it stale. `make catalog-online`
-fails when upstream has rebuilt a tag the current suite pins; the answer is a new suite too.
+fails when upstream has rebuilt a tag the current suite pins; the answer is a new suite too. Once a
+candidate pins the new digest, the check asks of the old one only that it still exists.
 
 ## 4. Verify by hand
 

@@ -222,6 +222,21 @@ fn parse<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
         .map_err(|e| BastionError::failure("BST-9011", format!("catalog file {path}: {e}")))
 }
 
+/// The suites published before a suite listed its third-party images itself (ADR-0012). They use
+/// `catalog/dependencies.yaml`; never add a suite here.
+const SHARED_IMAGE_SUITES: [&str; 2] = ["2026.12.0", "2026.12.1"];
+
+fn check_images_pinned(s: &SuiteRelease) -> Result<()> {
+    let id = s.metadata.id.as_str();
+    if s.spec.dependencies.is_some() || SHARED_IMAGE_SUITES.contains(&id) {
+        return Ok(());
+    }
+    Err(BastionError::failure(
+        "BST-9011",
+        format!("catalog/releases/{id}.yaml has no spec.dependencies.images"),
+    ))
+}
+
 #[derive(Deserialize)]
 struct Wrap<T> {
     spec: T,
@@ -234,6 +249,7 @@ impl Catalog {
         for f in embedded::under("catalog/releases") {
             if f.path.ends_with(".yaml") {
                 let s: SuiteRelease = parse(f.path)?;
+                check_images_pinned(&s)?;
                 suites.insert(s.metadata.id.clone(), s);
             }
         }
@@ -298,7 +314,7 @@ impl Catalog {
     }
 
     /// The third-party images `suite` pins: its own list, else the one in
-    /// `catalog/dependencies.yaml` (ADR-0012).
+    /// `catalog/dependencies.yaml` (ADR-0012; `load` refuses other suites without a list).
     pub fn suite_images<'a>(&'a self, suite: &'a SuiteRelease) -> &'a [DependencyImage] {
         match &suite.spec.dependencies {
             Some(own) => &own.images,
@@ -496,6 +512,19 @@ mod tests {
                 notes: vec![],
             },
         }
+    }
+
+    #[test]
+    fn only_the_first_suites_may_leave_their_images_to_the_shared_list() {
+        assert!(check_images_pinned(&suite("2026.12.1", "stable", "supported")).is_ok());
+        let mut s = suite("2026.12.2", "candidate", "supported");
+        let err = check_images_pinned(&s).unwrap_err().to_string();
+        assert!(
+            err.contains("2026.12.2.yaml has no spec.dependencies"),
+            "{err}"
+        );
+        s.spec.dependencies = Some(SuiteDependencies { images: vec![] });
+        assert!(check_images_pinned(&s).is_ok());
     }
 
     #[test]

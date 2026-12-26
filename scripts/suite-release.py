@@ -83,6 +83,8 @@ CONFIGSYNC_SOURCE = "src/grpc/configsync_lifecycle.rs"
 CONFIGSYNC_REVISION = re.compile(r"(?m)^pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = (\d+);$")
 MIGRATION_EDGE = re.compile(r"verified\s+against\s+Ferrum\s+Edge\s+`v(\d+\.\d+\.\d+)`")
 TOOL = "python3 scripts/suite-release.py"
+# The suites without an own image list, as in scripts/verify-catalog.py. Never add a suite here.
+SHARED_IMAGE_SUITES = {"2026.12.0", "2026.12.1"}
 # Keys whose values are declarations or facts about other things: never rewritten by the
 # version substitution that turns the previous entry into the new one.
 # vendoredPath is chosen by tree identity below, never by renaming the previous path.
@@ -262,8 +264,13 @@ class Catalog:
     def images(self, suite: dict) -> list[dict]:
         """The third-party images a suite pins: its own list, else catalog/dependencies.yaml (the
         suites published before pins belonged to a suite, ADR-0012)."""
-        own = (suite.get("spec") or {}).get("dependencies")
-        return own["images"] if own else self.shared_images
+        sid = str(suite["metadata"]["id"])
+        if sid in SHARED_IMAGE_SUITES:
+            return self.shared_images
+        own = ((suite.get("spec") or {}).get("dependencies") or {}).get("images")
+        if not own:
+            raise Failure(f"catalog/releases/{sid}.yaml pins no third-party images (spec.dependencies.images)")
+        return own
 
     def repo(self, pid: str) -> str:
         return repo_slug(self.products[pid]["metadata"]["repository"])
@@ -735,7 +742,6 @@ def suite_facts(cat: Catalog, suite: dict) -> dict[str, str]:
                 facts[f"{pid}.chart.{chart['name']}"] = str(chart["vendoredPath"])
     for image in cat.images(suite):
         facts[f"image.{image['id']}.reference"] = image["reference"]
-        facts[f"image.{image['id']}.tag"] = image_ref_parts(image["reference"])[0]
     if "nexus.version" in facts:
         facts["nexus.localImageTag"] = f"{facts['nexus.version']}-{facts['nexus.commit7']}"
     return facts
@@ -984,6 +990,8 @@ def repinned_images(up: Upstream, base: list[dict], wanted: list[str]) -> tuple[
     """The base suite's third-party images with the `id=repository:tag` pins of --image resolved to
     their digests, and what a person has to check about each new pin."""
     images = copy.deepcopy(base)
+    for image in images:  # true of the shared list only: nothing compares a new suite with the starter
+        image["purpose"] = image["purpose"].removesuffix("; same pin as the Foundry starter")
     verify = []
     for item in wanted:
         iid, _, reference = item.partition("=")
@@ -1130,6 +1138,9 @@ def cmd_promote(root: Path, sid: str) -> int:
     new, n = re.subn(r"(?m)^(  channel: )candidate$", r"\1stable", text)
     if n != 1:
         raise Failure(f"{path.relative_to(root)} is not a candidate (no 'channel: candidate' line)")
+    verify = subprocess.run([sys.executable, str(root / "scripts" / "verify-catalog.py")], capture_output=True, text=True, check=False)
+    if verify.returncode != 0:
+        raise Failure(f"the catalog is not valid (nothing was written):\n{(verify.stdout + verify.stderr).strip()}")
     path.write_text(new, encoding="utf-8")
     print(f"{sid} is now stable")
     return cmd_sync(root, check=False)
