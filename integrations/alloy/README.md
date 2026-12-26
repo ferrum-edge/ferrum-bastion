@@ -144,8 +144,8 @@ the pinned images:
 - `ferrum-edge validate --mode file` in the Edge image
 - `gitforgeops validate` in the GitForgeOps image
 
-[RESULTS.md](../../tests/integration/alloy/RESULTS.md) records the runs. The last complete one used the export
-of Alloy 1.0.0; of the current export, only the GitForgeOps tree has been validated since.
+[RESULTS.md](../../tests/integration/alloy/RESULTS.md) records the runs, and which
+export each of them used.
 
 Do not edit them by hand: change the manifest and run
 [`edge/regenerate.sh`](edge/regenerate.sh) with the suite's `ferrum-alloy`. `make test-unit` fails while
