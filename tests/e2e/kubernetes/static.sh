@@ -23,7 +23,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 K8S="$ROOT/kubernetes"
 # The current suite's vendored gateway chart (scripts/suite-release.py sync moves this path).
-GATEWAY="$ROOT/kubernetes/helm/vendor/ferrum-gateway"
+GATEWAY="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.4.0"
 OUT="$ROOT/tests/e2e/kubernetes/.work/static"
 KUBE_VERSION=1.30.0
 CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
@@ -235,7 +235,7 @@ expect_refused() {   # expect_refused DESCRIPTION EXPECTED-SUBSTRING helm-templa
   fi
 }
 expect_refused "foundry empty image digest" "digest is required" "$FOUNDRY" -f "$FOUNDRY_CI" --set image.digest=
-expect_refused "foundry tag in repository" "without tag or digest" "$FOUNDRY" -f "$FOUNDRY_CI" --set image.repository=docker.io/ferrumedge/ferrum-foundry:v1.0.0
+expect_refused "foundry tag in repository" "without tag or digest" "$FOUNDRY" -f "$FOUNDRY_CI" --set image.repository=docker.io/ferrumedge/ferrum-foundry:v1.4.0
 expect_refused "foundry static auth without allowInsecureStatic" "auth.mode=static is refused" "$FOUNDRY" -f "$FOUNDRY_CI" --set auth.mode=static
 expect_refused "foundry plaintext admin URL" "plaintext http://" "$FOUNDRY" -f "$FOUNDRY_CI" --set edge.adminUrl=http://edge-admin:9000
 expect_refused "foundry ingress without identity proxy" "without an identity-aware proxy" "$FOUNDRY" -f "$FOUNDRY_CI" --set ingress.enabled=true --set 'ingress.hosts={foundry.example.com}'

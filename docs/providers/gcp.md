@@ -15,7 +15,7 @@ to a real project.
 | [`gcp-mig-fleet`](../../terraform/blueprints/gcp-mig-fleet/README.md) | Edge release binary on a regional MIG behind a regional external passthrough Network Load Balancer | experimental; static tests |
 | [`gcp-cloudsql-postgres`](../../terraform/blueprints/gcp-cloudsql-postgres/README.md) | Private-IP Cloud SQL for PostgreSQL for database mode | experimental; static tests |
 | [`cloud-native/gcp`](../../cloud-native/gcp/README.md) | gcloud walkthrough (dry run by default): one VM, firewall, service account, same cloud-init | experimental; dry run only |
-| GKE | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway` (generic Helm path) | not exercised on GKE |
+| GKE | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.4.0` (generic Helm path) | not exercised on GKE |
 
 ## Protocol limits: why a passthrough Network Load Balancer
 

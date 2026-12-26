@@ -26,10 +26,13 @@ This page is the procedure for that rehearsal, and for stacks once a path is lis
 
   | Component | Schema change | After it |
   |---|---|---|
-  | Edge in `database` or `cp` mode | Applies pending migrations when the new version starts (`ferrum-edge@v1.0.1 docs/migrations.md`). | The old version refuses the database: going back is a restore. |
+  | Edge in `database` or `cp` mode | Applies pending migrations when the new version starts (`ferrum-edge@v1.4.0 docs/migrations.md`). | After a migration the old version refuses the database: going back is a restore. |
   | Edge in `file` or `dp` mode | No database. | Deploy the old version. |
-  | Nexus | Never migrates an existing database on start: while migrations are pending the server refuses to start. An operator runs the migrate command once, with every Nexus instance stopped (`ferrum-nexus@v1.0.0 docs/operations.md`, "Upgrading Nexus"). | The old version refuses the database: going back is a restore. |
+  | Nexus | Never migrates an existing database on start: while migrations are pending the server refuses to start. An operator runs the migrate command once, with every Nexus instance stopped (`ferrum-nexus@v1.4.0 docs/operations.md`, "Upgrading Nexus"). | After a migration the old version refuses the database: going back is a restore. |
   | Foundry | Stateless. | Deploy the old version. |
+
+  A release without migrations leaves the database as it is, but a Nexus release supports only its own
+  Edge release. Go back to the old pair by restoring the paired backup in that case too.
 
 - **Plan a maintenance window** when the stack runs Nexus or Edge with a database. The portal is down
   from the backup until the new Nexus starts, and nobody may write through Edge's admin API (Foundry,
@@ -127,7 +130,7 @@ With the old versions still running:
 
 - **Edge** (`database` or `cp` mode). Export every namespace with `GET /backup` (header
   `X-Ferrum-Namespace`) and validate the export with the **new** binary and the production settings
-  (`ferrum-edge@v1.3.0 docs/upgrade_guide.md`; follow the guide of the release you move to):
+  (`ferrum-edge@v1.4.0 docs/upgrade_guide.md`; follow the guide of the release you move to):
 
   ```bash
   ferrum-edge validate
@@ -138,6 +141,28 @@ With the old versions still running:
   each Edge version between the two suites. Its checks need the old portal running.
 
 Resolve every finding before you stop anything.
+
+### From the products of suite 2026.12.0 to their 1.4.0 releases
+
+This is a summary of what the 1.4.0 documents of the products say. It is not an offered upgrade path,
+and nobody has run it with Bastion.
+
+- **Read** "Upgrading to 1.2.0" of the Edge guide and follow it with the 1.4.0 artifacts, then its
+  notes for 1.1.0, 1.1.1, 1.2.1, 1.3.0 and 1.4.0. For Nexus, read "Upgrading to Edge v1.4.0" and do
+  the checks of its sections for v1.1.0 and v1.2.0 too, all with the 1.4.0 binary of Edge.
+- **No migrations.** Neither Edge nor Nexus adds one between these releases, so step 4 of section 5
+  has nothing to do.
+- **Control planes and data planes** must both be `1.4.0+configsync.r12`. A data plane of 1.0.1 keeps
+  its last configuration but gets no new one from a 1.4.0 control plane.
+- **Configurations that Edge 1.4.0 refuses to start with** and 1.0.1 accepted include a PostgreSQL or
+  MySQL URL with a TLS parameter the driver does not read, or `verify-ca` without a CA certificate;
+  `FERRUM_ACME_AUTO_RENEW_ENABLED` on a published build; and password login to those databases with
+  `FERRUM_FIPS_MODE=enforce`. `ferrum-edge validate` with the production settings finds them. Bastion
+  writes none of them itself, but the database URL is yours.
+- **Gateway configurations it refuses** include a `backend_path` with a query, a fragment or
+  whitespace, and a proxy-scoped plugin on a proxy that does not support it. `validate --backup` finds
+  them.
+- **Nexus** 1.4.0 accepts fewer spellings of `NEXUS_EMAIL_FROM`; it does not start with one it refuses.
 
 ## 5. Upgrade one environment
 
@@ -353,8 +378,9 @@ If staging cannot go back, production cannot either. There is no flag that skips
 
 Restore Edge from its database backup, not from the `GET /backup` export: `POST /restore` needs a
 running Edge, and `deploy` would start Nexus against an Edge that is still empty. The export is for
-recovering a single namespace, or for an Edge that had no database backup (`ferrum-nexus@v1.0.0
-docs/operations.md`, "Restoring", gives that order).
+recovering a single namespace, or for an Edge that had no database backup (`ferrum-nexus@v1.4.0
+docs/operations.md`, "Restoring", gives that order; on a MongoDB without a replica set it needs
+`confirm_non_atomic=true`).
 
 `helm rollback` and starting an old container do not undo a migration.
 

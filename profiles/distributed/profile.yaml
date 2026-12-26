@@ -14,7 +14,7 @@ spec:
   evidence:
     - "static render only (cli/tests/golden/distributed-fleet); never deployed"
   limitations:
-    - "CP and every DP must run the identical build (1.0.1+configsync.r10): upgrades go CP first, then all DPs in one window."
+    - "CP and every DP must run the identical build (1.4.0+configsync.r12): upgrades go CP first, then all DPs in one window."
     - "A DP keeps no on-disk config cache: restarting a DP while its CP is unreachable leaves it empty and not ready."
     - "Multi-namespace CPs require a trust bundle (FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH)."
   defaults:

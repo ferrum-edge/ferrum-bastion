@@ -156,7 +156,8 @@ jobs:
   ansible:
     name: Ansible against a systemd container
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    # Usually 31 to 33 minutes; a slow runner needed more than 45 (2026-12-25). A release runs this job too.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

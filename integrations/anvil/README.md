@@ -1,7 +1,7 @@
 # Ferrum Anvil acceptance integration
 
 Bastion runs the [Ferrum Anvil](https://github.com/ferrum-edge/ferrum-anvil) CLI (`anvil`, release
-`anvil-v1.0.0`, catalog `catalog/products/anvil.yaml`) after a deployment to check that a Ferrum Edge
+`anvil-v1.4.0`, catalog `catalog/products/anvil.yaml`) after a deployment to check that a Ferrum Edge
 gateway answers, and optionally to run a bounded load test. Anvil is a workstation and CI tool: it is
 never deployed as a server workload (see [INSTALL.md](INSTALL.md)).
 
@@ -12,7 +12,7 @@ never deployed as a server workload (see [INSTALL.md](INSTALL.md)).
 | `suites/edge-admin-health.openapi.yaml` | Optional suite: Edge `/live` and `/health` on the admin listener. |
 | `INSTALL.md` | Installing the CLI (checksums per OS), enterprise desktop distribution. |
 
-Tested for real against `ferrumedge/ferrum-edge@sha256:c86003cf…` with Anvil 1.0.0 on macOS arm64:
+Tested for real against Ferrum Edge 1.4.0 with Anvil 1.4.0 on macOS arm64:
 `tests/integration/anvil/run.sh`, results in `tests/integration/anvil/RESULTS.md`.
 
 ## Contract
@@ -71,7 +71,7 @@ the CLI has no command that adds one. Pass/fail therefore comes from Anvil's fai
 |---|---|---|---|
 | bundled proxy (`--base-url`) | `GET /ferrum-bastion-acceptance-probe` | `transport` | the proxy listener accepted the connection (and, for https, a TLS handshake the client trusts) and returned a complete HTTP response of any status |
 | admin health (`BASTION_ANVIL_ADMIN_URL`) | `GET /live`, `GET /health` | default (all three) | both answer < 400; `/health` answers 503 while Edge is starting, draining or (data plane) stale |
-| custom (`BASTION_ANVIL_OPENAPI`) | every operation of the document | default (all three), or `BASTION_ANVIL_FAIL_ON` | every request completes with HTTP < 400 |
+| custom (`BASTION_ANVIL_OPENAPI`) | every operation of the document | default (all three), or `BASTION_ANVIL_FAIL_ON` | every request completes with HTTP < 400; since Anvil 1.2.0 a redirect it did not follow (refused, or past the limit) also fails |
 
 The bundled proxy suite cannot prove that any customer route works: Bastion never creates gateway
 routes (ADR-0005), so it knows none. Ferrum Edge answers an unrouted path with 404 (no `via` header), which

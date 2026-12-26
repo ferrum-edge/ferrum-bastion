@@ -15,6 +15,25 @@ spec:
     - product: edge
       interface: "ferrum-edge validate --settings ferrum.conf --spec resources.yaml"
   versions:
+    - version: 1.4.0
+      tag: v1.4.0
+      commit: 095d90f008ca62b10c0732fecd26a97ce6744e1e
+      released: '2026-12-26'
+      contracts: none
+      distribution:
+        pypi: ferrum-migration==1.4.0
+        python: '>=3.11'
+        wheel:
+          asset: ferrum_migration-1.4.0-py3-none-any.whl
+          sha256: c347ab36a258eb1893482b79dd6f549e04ac68f7c3c70609f626b1e9f6649b42
+        sdist:
+          asset: ferrum_migration-1.4.0.tar.gz
+          sha256: 2ce76df83da0eba3058cc44edc85fd081aa30bbc459d5539f43f480485934ab7
+        checksumsAsset: SHA256SUMS
+      requires:
+        edge: 1.4.0
+      declaredIn:
+        - README.md (prose, confirmed by the maintainer)
     - version: 1.0.1
       tag: v1.0.1
       commit: 77d5f430e4c46913db709c200ed7e820552c95e2
@@ -41,7 +60,7 @@ spec:
   knownIssues:
     - >-
       v1.0.1 ferrum.conf can be overridden by the official Edge image environment (plaintext listener can
-      reopen); fixed on main with ferrum.env. Bastion renders explicit env for migration environments.
+      reopen); later releases also write ferrum.env, which prevents it. Bastion renders explicit env for migration environments.
     - >-
       Output is file-mode resources, not GitForgeOps kind/spec trees; no documented bridge. (Bastion
       tests/integration/migration case I shows `gitforgeops import --from-file` accepts it and `gitforgeops

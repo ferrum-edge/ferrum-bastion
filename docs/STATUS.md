@@ -4,8 +4,8 @@ The single implementation-status document for Ferrum Bastion (ADR-0009). It says
 was exercised against real infrastructure, and what does not exist. A change that adds, removes or
 re-qualifies a capability updates this file in the same commit.
 
-Last updated: 2026-12-07 (branch `feat/bastion-foundation`, not yet released; suite release
-`2026.12.0`).
+Last updated: 2026-12-26 (version 1.4.0; suite release `2026.12.1`). A version is released only when
+the [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists it.
 
 Status words follow ADR-0009 ([qualification.md](architecture/qualification.md)):
 
@@ -18,23 +18,15 @@ Status words follow ADR-0009 ([qualification.md](architecture/qualification.md))
 - **unsupported**: not planned.
 
 Nothing is **qualified**. Upgrades and rollbacks are procedures on the stack file (ADR-0011), and
-the catalog holds a single suite release, so no upgrade between real releases can be exercised yet.
+the upgrade from suite 2026.12.0 to 2026.12.1 was not exercised, so it is not offered.
 
 A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --check` is not counted
 as evidence of a working deployment anywhere in this document.
 
 Every `partial` status below rests on results files under `tests/` and on the dated record
-[qualification/2026-12-12-local-61.md](qualification/2026-12-12-local-61.md) (commit `cce65a3`
-live Ansible systemd-container integration 51/51, full 407/407 Rust CLI tests, and static/unit/
-security/lint checks, with unchanged GCP Terraform offline suite from `e5b1bf6` in
-[qualification/2026-12-08-local-52.md](qualification/2026-12-08-local-52.md), unchanged live CLI
-kind, CLI Compose, and migration runs from `611136f` in
-[qualification/2026-12-08-local-49.md](qualification/2026-12-08-local-49.md), unchanged standalone
-Kubernetes bundle run from `fe0c1df` in
-[qualification/2026-12-08-local-45.md](qualification/2026-12-08-local-45.md), and unchanged
-standalone Compose bundle run from `b0ebb7b` in
-[qualification/2026-12-08-local-35.md](qualification/2026-12-08-local-35.md), one arm64 workstation,
-no cloud).
+[qualification/2026-12-26-local.md](qualification/2026-12-26-local.md): commit `0a7ff9e`, suite 2026.12.1,
+one arm64 workstation, no cloud. The [records before it](qualification/README.md#records) deployed suite
+2026.12.0.
 
 ## CLI commands
 
@@ -82,8 +74,8 @@ From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with 
 | Target / provider | Status | Exercised | Not exercised |
 |---|---|---|---|
 | Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy, resume after a port collision). | Nexus through the CLI; the production overlay. |
-| Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. The shipped `examples/kubernetes-evaluation` on kind: tests/e2e/cli/kind-example.sh (one local run, 2026-12-25). | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
-| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files (any product role's configured paths) or a running or installed Ferrum unit is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories and fixture unit states; the in-container steps were added after the last recorded run). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
+| Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. The shipped `examples/kubernetes-evaluation` on kind: tests/e2e/cli/kind-example.sh (last local run 2026-12-26). | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
+| Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files (any product role's configured paths) or a running or installed Ferrum unit is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories and fixture unit states, and in the container). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
 | AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
 | Azure | experimental | Same as AWS. | Any real apply. |
 | Google Cloud | experimental | Same as AWS. | Any real apply. |
@@ -104,13 +96,13 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 
 | Product | What Bastion does | Exercised |
 |---|---|---|
-| Ferrum Edge 1.0.1 | File and database mode; frontend and admin TLS (generated or existing); cp-dp gRPC TLS where Kubernetes data planes mount a CA-only Secret (generated, or `grpcTls.caKubernetesSecret`; BST-3077/3078); VM control planes: plaintext CP/DP gRPC only (non-protected environments; `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT` set by the CLI), gRPC TLS not available (BST-3088); Kubernetes and Ansible-managed VM data planes use their own admin key (`edgeDpAdminJwt`); Kubernetes data planes keep their admin API on loopback and reach the control plane on gRPC (50051) only, so `observability.prometheus.serviceMonitor` covers the control plane only (BST-4106); HTTP/3 with N:N port publishing and Alt-Svc on the public port; secrets by reference; admin API restrictions `admin.readOnly` and `admin.jwtAudience` on Kubernetes, Compose and Ansible-managed VM targets, `admin.allowedCidrs` on Kubernetes and Ansible-managed VM targets (refused on Compose, BST-3110); blueprint-installed VM fleets take Edge settings from blueprint variables instead. | Compose and kind (CLI and bundle): HTTPS with `Alt-Svc: h3`, and a QUIC version-negotiation probe answered by Edge inside the Docker network or cluster. A full HTTP/3 request from the host was skipped on the test machine (its Docker VM does not forward UDP). Admin restrictions: Compose read-only mode and audience checked live in the bundle e2e (`tests/e2e/compose/run.sh` scenario 2); VM by render tests only. |
-| Ferrum Foundry 1.0.0 | Deployed behind Edge's admin API; static auth is refused with more than one replica (BST-3099). On Kubernetes, `foundry.oidc` renders oauth2-proxy with a fixed `role` (default `viewer`) or a `roleClaim`, and the Edge namespace or a `namespacesClaim` (BST-3086/3087, BST-6112 check what oauth2-proxy and the bridge chart need). | Compose and kind. OIDC: the rendered values pass the bridge chart (`helm template` of the golden values in tests/e2e/kubernetes/static.sh), and tests/integration/foundry-oidc signs in through the rendered oauth2-proxy configuration (pinned image) against a test OIDC provider and checks the identity headers, and, for the chart and the Compose production overlay's nginx + oauth2-proxy, that a session is refreshed and ends once the provider disables the user; no sign-in against a real identity provider was run. |
-| Ferrum Nexus 1.0.0 | Built locally from an upstream commit (`build nexus`); requires Edge public-only backends unless `allowPrivateUpstreams` (BST-3009), checked on every target type; Compose renders both settings into `bastion.env` and defaults `allowPrivateUpstreams` to true when unset. | Bundle on Compose and kind; not through the CLI on Compose. |
-| GitForgeOps 1.0.1 | Ownership boundary (ADR-0005): validated `ownershipMode`, documented pipeline split. Bastion never writes gateway resources. Repository bootstrap is a standalone script, not a CLI command: [`gitops/gitforgeops/bootstrap.sh`](../gitops/gitforgeops/README.md) prints the plan by default; with `--execute --i-understand-this-modifies-github` it creates the repository, applies the settings baseline, sets `FERRUM_GATEWAY_URL` and opens the configuration pull request. | Validation tests. The bootstrap script's dry run, its generated configuration (validated by the pinned GitForgeOps image) and its refusals ([gitops/gitforgeops/tests](../gitops/gitforgeops/tests/RESULTS.md), 72 checks, including `--execute` step-failure handling with stubbed `gh`/`git`/`python3`). **The `--execute` path has never been run against GitHub**: no repository was created and no GitHub setting was changed. |
-| Anvil 1.0.0 | Post-deploy acceptance probe; load tests only with `products.anvil.load.enabled` **and** `--allow-load-test`, bounded by virtual users, duration and request rate. Acceptance runs against Compose and VM targets; on Kubernetes it is reported `skipped`. | tests/integration/anvil (the acceptance script `verify` runs). No e2e test runs acceptance through `verify`. |
-| Alloy 1.0.0 | Deployment examples and health checks. | tests/integration/alloy. |
-| Migration 1.0.1 | 8-step onboarding (`integrations/migration/onboard.sh`); evaluation through a hardened container or `ferrum-bastion`; never cuts traffic over. | tests/integration/migration (41 checks without Anvil, plus 9 for HTTPS-only routes without a source certificate, case Q; including the `ferrum-bastion` path, case J). |
+| Ferrum Edge 1.4.0 | File and database mode; frontend and admin TLS (generated or existing); cp-dp gRPC TLS where Kubernetes data planes mount a CA-only Secret (generated, or `grpcTls.caKubernetesSecret`; BST-3077/3078); VM control planes: plaintext CP/DP gRPC only (non-protected environments; `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT` set by the CLI), gRPC TLS not available (BST-3088); Kubernetes and Ansible-managed VM data planes use their own admin key (`edgeDpAdminJwt`); Kubernetes data planes keep their admin API on loopback and reach the control plane on gRPC (50051) only, so `observability.prometheus.serviceMonitor` covers the control plane only (BST-4106); HTTP/3 with N:N port publishing and Alt-Svc on the public port; secrets by reference; admin API restrictions `admin.readOnly` and `admin.jwtAudience` on Kubernetes, Compose and Ansible-managed VM targets, `admin.allowedCidrs` on Kubernetes and Ansible-managed VM targets (refused on Compose, BST-3110); blueprint-installed VM fleets take Edge settings from blueprint variables instead. | Compose and kind (CLI and bundle): HTTPS with `Alt-Svc: h3`, and a QUIC version-negotiation probe answered by Edge inside the Docker network or cluster. A full HTTP/3 request from the host was skipped on the test machine (its Docker VM does not forward UDP). Admin restrictions: Compose read-only mode and audience checked live in the bundle e2e (`tests/e2e/compose/run.sh` scenario 2); VM by render tests only. |
+| Ferrum Foundry 1.4.0 | Deployed behind Edge's admin API; static auth is refused with more than one replica (BST-3099). On Kubernetes, `foundry.oidc` renders oauth2-proxy with a fixed `role` (default `viewer`) or a `roleClaim`, and the Edge namespace or a `namespacesClaim` (BST-3086/3087, BST-6112 check what oauth2-proxy and the bridge chart need). | Compose and kind. OIDC: the rendered values pass the bridge chart (`helm template` of the golden values in tests/e2e/kubernetes/static.sh), and tests/integration/foundry-oidc signs in through the rendered oauth2-proxy configuration (pinned image) against a test OIDC provider and checks the identity headers, and, for the chart and the Compose production overlay's nginx + oauth2-proxy, that a session is refreshed and ends once the provider disables the user; no sign-in against a real identity provider was run. |
+| Ferrum Nexus 1.4.0 | Built locally from an upstream commit (`build nexus`); requires Edge public-only backends unless `allowPrivateUpstreams` (BST-3009), checked on every target type; Compose renders both settings into `bastion.env` and defaults `allowPrivateUpstreams` to true when unset. | Bundle on Compose and kind; not through the CLI on Compose. |
+| GitForgeOps 1.4.0 | Ownership boundary (ADR-0005): validated `ownershipMode`, documented pipeline split. Bastion never writes gateway resources. Repository bootstrap is a standalone script, not a CLI command: [`gitops/gitforgeops/bootstrap.sh`](../gitops/gitforgeops/README.md) prints the plan by default; with `--execute --i-understand-this-modifies-github` it creates the repository, applies the settings baseline, sets `FERRUM_GATEWAY_URL` and opens the configuration pull request. | Validation tests. The bootstrap script's dry run, its generated configuration (validated by the pinned GitForgeOps image) and its refusals ([gitops/gitforgeops/tests](../gitops/gitforgeops/tests/RESULTS.md), 72 checks, including `--execute` step-failure handling with stubbed `gh`/`git`/`python3`). **The `--execute` path has never been run against GitHub**: no repository was created and no GitHub setting was changed. |
+| Anvil 1.4.0 | Post-deploy acceptance probe; load tests only with `products.anvil.load.enabled` **and** `--allow-load-test`, bounded by virtual users, duration and request rate. Acceptance runs against Compose and VM targets; on Kubernetes it is reported `skipped`. | tests/integration/anvil (the acceptance script `verify` runs). No e2e test runs acceptance through `verify`. |
+| Alloy 1.4.0 | Deployment examples and health checks. | tests/integration/alloy. |
+| Migration 1.4.0 | 8-step onboarding (`integrations/migration/onboard.sh`); evaluation through a hardened container or `ferrum-bastion`; never cuts traffic over. | tests/integration/migration (80 checks without Anvil, 95 with it; including the `ferrum-bastion` path, case J). |
 | Contracts | Catalog entry and contract versions pinned in the lockfile. | Catalog verification. |
 
 ## Infrastructure as code and pipelines
@@ -134,8 +126,8 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 |---|---|
 | Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides (except `products.nexus.image`, which is stack-wide: BST-3026) | implemented |
 | Lockfile with digests, contract versions and a stack digest | implemented; the catalog digest covers only the selected suite's facts, so adding suites leaves other locks valid (ADR-0012). |
-| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds one real suite. An `upgradeFrom` entry needs a recorded rehearsal (`make catalog` checks the record); there is none. |
-| Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. No new upstream release has been adopted with it yet. |
+| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds two real suites without an upgrade path between them. An `upgradeFrom` entry needs a recorded rehearsal (`make catalog` checks the record); there is none. |
+| Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. Suite 2026.12.1 was made with it. |
 | Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
 | Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
 | Deployment lock (Compose: state directory; Kubernetes: a Lease, never one without this stack environment's ownership labels, BST-5308) | implemented |
@@ -144,7 +136,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Observability | configuration examples only; Bastion ships no agent or telemetry. |
 | Licensing | documented ([licensing.md](licensing.md)); no product implements license keys, so Bastion has none. |
 | Windows orchestration hosts | not tested (Linux and macOS only). |
-| Release programs and bundles archive (Linux glibc 2.28+, macOS 15+; signed checksums, provenance, SBOMs) | workflows exist, **never run**: no rehearsal and no tag. The packaging, the download commands and the draft handling have offline tests (`make test-release`). |
+| Release programs and bundles archive (Linux glibc 2.28+, macOS 15+; signed checksums, provenance, SBOMs) | the rehearsal workflow passed on 2026-12-25 ([run 51847318311](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51847318311), `main` at `46338b7`: version 0.1.0, suite 2026.12.0). Signing, provenance and the draft release have **never run**: no tag. The packaging, the download commands and the draft handling have offline tests (`make test-release`). |
 | Public compatibility contract ([support-policy.md](support-policy.md), ADR-0013) | documented; commands, flags, exit codes, the stack schema and the lock rule are held by `cli/tests/contract.rs`. |
 
 ## Real-cloud qualification

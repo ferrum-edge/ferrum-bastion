@@ -429,7 +429,7 @@ module "cloud_init" {
   mode                = var.mode
   namespace           = var.namespace
   env                 = local.edge_env
-  # Edge v1.0.1 cannot resolve _AZURE references with a managed identity (see files/
+  # Edge cannot resolve _AZURE references with a managed identity (see files/
   # ferrum-edge-azure-secrets.py); secrets arrive as _FILE paths in env instead.
   secret_env     = {}
   resources_yaml = var.resources_yaml

@@ -19,7 +19,7 @@
 # Requirements: docker, kind, kubectl, helm, python3, cargo (or BASTION_BIN). The cluster is always
 # deleted on exit. Environment:
 #   BASTION_BIN              ferrum-bastion binary (default: cargo build --release)
-#   BASTION_E2E_NEXUS_IMAGE  local Nexus image (default ferrum-bastion/nexus:1.0.0-40e21d0; built with
+#   BASTION_E2E_NEXUS_IMAGE  local Nexus image (default ferrum-bastion/nexus:1.4.0-0cbc43c; built with
 #                            scripts/build-nexus-image.sh when absent)
 #   BASTION_E2E_RESULTS      results file (default tests/e2e/cli/RESULTS-kind.md; "-" disables)
 #   BASTION_E2E_KEEP=1       keep tests/e2e/cli/.work/kind (throwaway secrets)
@@ -44,7 +44,7 @@ POSTGRES_REPO=docker.io/library/postgres
 EDGE_DIGEST="$(suite_image_digest "$ROOT" edge)"
 FOUNDRY_DIGEST="$(suite_image_digest "$ROOT" foundry)"
 POSTGRES_DIGEST="$(awk '/- id: postgres/ { f = 1 } f && /reference:/ { sub(/.*@/, "", $2); print $2; exit }' "$ROOT/catalog/dependencies.yaml")"
-NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.0.0-40e21d0}"
+NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.4.0-0cbc43c}"
 NEXUS_REPO=""
 NEXUS_DIGEST=""
 NODE_ARCH=""
@@ -151,8 +151,8 @@ case "$(docker exec "$NODE" uname -m)" in
   x86_64|amd64) NODE_ARCH=amd64 ;;
   *) die "unsupported node architecture" ;;
 esac
-load_pinned "ferrumedge/ferrum-edge:v1.0.1" "$EDGE_REPO" "$EDGE_DIGEST"
-load_pinned "ferrumedge/ferrum-foundry:v1.0.0" "$FOUNDRY_REPO" "$FOUNDRY_DIGEST"
+load_pinned "ferrumedge/ferrum-edge:v1.4.0" "$EDGE_REPO" "$EDGE_DIGEST"
+load_pinned "ferrumedge/ferrum-foundry:v1.4.0" "$FOUNDRY_REPO" "$FOUNDRY_DIGEST"
 load_pinned "$POSTGRES_REPO@$POSTGRES_DIGEST" "$POSTGRES_REPO" "$POSTGRES_DIGEST"
 load_built "$NEXUS_IMAGE"
 t_cluster="$(elapsed "$t0" "$(now)")"
@@ -165,7 +165,7 @@ metadata:
   name: kindcli
   organization: example
 spec:
-  suite: "2026.12.0"
+  suite: "2026.12.1"
   profile: api-management
   products:
     edge:

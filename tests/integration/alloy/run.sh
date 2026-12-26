@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Integration test for integrations/alloy (Ferrum Alloy v1.0.0 reference service).
+# Integration test for integrations/alloy (the Ferrum Alloy reference service).
 #
 # Real checks, no mocks:
 #   1. cargo fmt --check, clippy -D warnings and a --locked release build of the reference service;
@@ -35,8 +35,8 @@ WORK="${REPO_ROOT}/tests/integration/alloy/.work"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/tests/integration/alloy/target}"
 
 # Pinned upstream images (catalog/products/edge.yaml, catalog/products/gitforgeops.yaml).
-EDGE_IMAGE="ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
-GFO_IMAGE="ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6"
+EDGE_IMAGE="ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
+GFO_IMAGE="ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13"
 
 IMAGE_TAG="bastion-alloy-ref:it"
 C_PLAIN="bastion-alloy-it"

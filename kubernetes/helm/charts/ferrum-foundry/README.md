@@ -1,7 +1,7 @@
 # ferrum-foundry (Bastion bridge chart)
 
-Deploys [Ferrum Foundry](https://github.com/ferrum-edge/ferrum-foundry) v1.0.0 (commit
-`d7a294879693e0dcb3aa35fd7f8a8bd745ec0ddc`), the admin UI/BFF for Ferrum Edge. Upstream publishes
+Deploys [Ferrum Foundry](https://github.com/ferrum-edge/ferrum-foundry) v1.4.0 (commit
+`bc1e78a0b7f2afbe19eb257d1845a6d3799cd263`), the admin UI/BFF for Ferrum Edge. Upstream publishes
 an image but no Helm chart; this chart is a thin Bastion-owned bridge that only maps documented
 upstream settings (`server/config.ts`) to Kubernetes objects. Every environment variable it sets is
 cited in `templates/deployment.yaml`.
@@ -65,6 +65,9 @@ client-supplied copies are replaced. Secret `oauth2Proxy.existingSecret` (Bastio
 | `oauth2Proxy.allowedGroups` | `[]` | restrict to IdP groups |
 | `oauth2Proxy.cookieRefresh` | `1m` | refresh the session with the IdP once it is this old; a refused refresh (user disabled, removed from `allowedGroups`) ends it |
 | `oauth2Proxy.cookieExpire` | `8h` | cookie lifetime after the last refresh; must be longer than `cookieRefresh` |
+
+Sign-out ends the oauth2-proxy session only. The identity provider's own session stays, so the next
+sign-in can succeed without a password (ferrum-foundry@v1.4.0 `docs/deployment.md`).
 
 Revocation: a user disabled at the identity provider, or removed from an allowed group, loses
 Foundry access at the session's next refresh, about `cookieRefresh` later. The refresh needs a

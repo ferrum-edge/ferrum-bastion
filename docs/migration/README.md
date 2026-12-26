@@ -1,8 +1,8 @@
 # Migrating to Ferrum Edge with Bastion (evaluation onboarding)
 
 `integrations/migration/onboard.sh` takes one exported configuration file from Kong, NGINX, Traefik, Envoy or
-Istio, converts it with [ferrum-migration](https://github.com/ferrum-edge/ferrum-migration) 1.0.1, validates
-the result in the pinned Ferrum Edge 1.0.1 image, runs it in an isolated loopback-only evaluation
+Istio, converts it with [ferrum-migration](https://github.com/ferrum-edge/ferrum-migration) 1.4.0, validates
+the result in the pinned Ferrum Edge 1.4.0 image, runs it in an isolated loopback-only evaluation
 environment, tests every route, and writes a gated cutover plan and a rollback plan.
 
 It is an **evaluation** tool. It never changes DNS, load balancers or the source platform. It never touches
@@ -16,14 +16,14 @@ Real test results: [tests/integration/migration/RESULTS.md](../../tests/integrat
 
 | Tool | Why | Notes |
 |---|---|---|
-| `ferrum-migrate` **1.0.1** | steps 1-3 | The script refuses other versions (catalog/products/migration.yaml, suite 2026.12.0). Install it from the release wheel after checking `SHA256SUMS` and the provenance attestation (ferrum-migration `README.md`, "Install"): `grep -F "  $wheel" SHA256SUMS \| shasum -a 256 -c - && gh attestation verify "$wheel" -R ferrum-edge/ferrum-migration && python -m pip install "$wheel"`. Set `FERRUM_MIGRATE` if it is not on `PATH`. |
+| `ferrum-migrate` **1.4.0** | steps 1-3 | The script refuses other versions (catalog/products/migration.yaml, suite 2026.12.1). Install it from the release wheel after checking `SHA256SUMS` and the provenance attestation (ferrum-migration `README.md`, "Install"): `grep -F "  $wheel" SHA256SUMS \| shasum -a 256 -c - && gh attestation verify "$wheel" -R ferrum-edge/ferrum-migration && python -m pip install "$wheel"`. Set `FERRUM_MIGRATE` if it is not on `PATH`. |
 | Python with PyYAML | helper `integrations/migration/lib/onboard_lib.py` | The script tries, in order, `FERRUM_MIGRATE_PYTHON`, the interpreter ferrum-migrate runs on, then `python3`. ferrum-migration depends on PyYAML, so its own interpreter normally works. |
-| Docker | steps 4-6 | Pulls `docker.io/ferrumedge/ferrum-edge@sha256:c86003cf…` (catalog/products/edge.yaml). On Docker Desktop, `--workdir` must be in a directory Docker shares. `/private/tmp` is not shared by default, and mounts from it appear empty inside containers. |
+| Docker | steps 4-6 | Pulls `docker.io/ferrumedge/ferrum-edge@sha256:94967df3…` (catalog/products/edge.yaml). On Docker Desktop, `--workdir` must be in a directory Docker shares. `/private/tmp` is not shared by default, and mounts from it appear empty inside containers. |
 | `openssl`, `curl` | evaluation TLS material, route probes | |
-| `anvil` 1.0.0 (optional) | step 6 | Used automatically when installed. See [integrations/anvil/INSTALL.md](../../integrations/anvil/INSTALL.md). Otherwise route probes use `curl`. |
+| `anvil` 1.4.0 (optional) | step 6 | Used automatically when installed. See [integrations/anvil/INSTALL.md](../../integrations/anvil/INSTALL.md). Otherwise route probes use `curl`. |
 | `ferrum-bastion` (optional) | step 5 | Not published yet. See "Deploy path" below. |
 
-## Input formats (exactly what ferrum-migration 1.0.1 reads)
+## Input formats (exactly what ferrum-migration 1.4.0 reads)
 
 ferrum-migrate reads **one local regular file** (or stdin). It never follows includes. It never talks to a
 gateway, a database or an admin API. The default size limit is 8 MiB (`--max-input-bytes`). Source:
@@ -115,27 +115,17 @@ integrations/migration/onboard.sh --teardown --name shop
 `onboarding-summary.md` collects the result of every step. The source file's sha256 is checked again at the
 end. A changed source fails the run.
 
-## Known issue handled: Edge image environment overrides `ferrum.conf` (ferrum-migration 1.0.1)
+## The Edge image environment overrides `ferrum.conf`
 
-The official Edge image sets `FERRUM_MODE=database`, `FERRUM_LOG_LEVEL=warn`, `FERRUM_PROXY_HTTP_PORT=8000` and
-other listener variables in its environment (Edge `Dockerfile.release`). Ferrum Edge reads `ferrum.conf` only
-for settings the environment does not set. Two things follow when you run ferrum-migration 1.0.1 output with
-`--settings ferrum.conf` alone:
+The official Edge image sets `FERRUM_MODE=database` and `FERRUM_LOG_LEVEL=warn` in its environment (Edge
+`Dockerfile.release`). Ferrum Edge reads `ferrum.conf` only for settings the environment does not set, so with
+`--settings ferrum.conf` alone the image starts in **database** mode. ferrum-migration writes `ferrum.env`
+beside `ferrum.conf` for this reason.
 
-- `ferrum-edge validate` runs in **database** mode and fails:
-  `FERRUM_ADMIN_JWT_SECRET is required in database/cp/dp mode`.
-- A plaintext listener that the conversion disabled (`FERRUM_PROXY_HTTP_PORT=0`, for example after an NGINX
-  HTTPS redirect) **reopens on 8000**.
-
-ferrum-migration `main` (unreleased) fixes this by also writing `ferrum.env`. onboard.sh does the same for
-1.0.1. It parses `ferrum.conf` with Edge's rules (quotes, inline ` #` comments, duplicate keys refused) and
-passes every setting as `--env-file 03-config/ferrum.env` to both validate and run. It fails closed (exit 3)
-on a value it cannot pass safely as an environment value.
-
-Evidence (RESULTS.md case D):
-- Without `ferrum.env`, validate fails with the database-mode error above.
-- With it, the evaluation Edge logs that the plaintext HTTP listener is disabled.
-- Only `443/tcp -> 127.0.0.1:18543` is published.
+onboard.sh writes its own `03-config/ferrum.env`, because the evaluation's `ferrum.conf` can also name an
+evaluation certificate. It parses `ferrum.conf` with Edge's rules (quotes, inline ` #` comments, duplicate keys
+refused) and passes every setting with `--env-file` to both validate and run. It fails closed (exit 3) on a
+value it cannot pass safely as an environment value.
 
 ## Deploy path (step 5)
 
@@ -182,17 +172,10 @@ destroy acts only on managed resources).
 In production, gateway resources belong to GitForgeOps or to you, not to Bastion (ADR-0005). ferrum-migration
 writes **file-mode** resources (`resources.yaml`), not a GitForgeOps `kind/spec` tree.
 
-GitForgeOps v1.0.1 documents `gitforgeops import --from-file PATH --output-dir DIR` for gateway **backup** files
-(GitForgeOps `README.md` "Adopting an existing gateway", `docs/reference.md` "Import details"). It also
-imports the ferrum-migration output of the bundled examples, but `gitforgeops validate` accepts the result
-only for the NGINX and Traefik examples (RESULTS.md case I; NGINX: 9 proxies, 1 upstream and 13 plugin configs,
-validation passes). The Envoy, Istio and Kong examples import, then fail validation:
-`proxies[N].retry.backoff: invalid type: map, expected a Value::Tagged enum`. GitForgeOps v1.0.1 writes the
-`retry.backoff` of every proxy that has a `retry` policy in a form its own validator rejects
-([GitForgeOps #800](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops/issues/800), fixed after v1.0.1).
-The cutover plan lists the proxies of your conversion that carry `retry`. Do not remove or edit the retry
-policy to get a passing validation: that changes runtime behaviour. Hand those off with a GitForgeOps release
-that contains the fix once it is qualified for your suite.
+GitForgeOps documents `gitforgeops import --from-file PATH --output-dir DIR` for gateway **backup** files
+(GitForgeOps `README.md` "Adopting an existing gateway", `docs/reference.md` "Import details"). Case I of
+`tests/integration/migration/run.sh` imports the ferrum-migration output of the bundled examples and runs
+`gitforgeops validate` on the result; its RESULTS.md names the versions it ran with.
 
 Neither upstream documents this pairing, so treat it as a reviewed, manual step, and validate the tree
 imported from **your** `02-convert/resources.yaml`, not just the example:
@@ -201,18 +184,24 @@ imported from **your** `02-convert/resources.yaml`, not just the example:
 # pinned image from catalog/products/gitforgeops.yaml; no network needed
 docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" \
   -v "$PWD/handoff:/work" -w /work \
-  docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6 \
+  docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13 \
   import --from-file /work/resources.yaml --output-dir /work/tree
 ```
 
 - Import into an **empty** scratch directory, one namespace per run.
 - If import stops on a plugin value, confirm the named paths are not credentials. For example, the
   `response_transformer` `rules[].key` values in the NGINX example are header names. Then re-run with
-  `--allow-plaintext-plugin-config <plugin_name>`. Never accept a real credential as plaintext.
+  `--allow-plaintext-plugin-config <plugin_name>`. Never accept a real credential as plaintext. With
+  ferrum-migration v1.4.0 the NGINX example also needs it for `request_termination`: its
+  `headers.location` values are redirect paths.
 - When anything was captured as a secret, `--credential-bundle-output PRIVATE_PATH` is required. Keep it
-  outside the tree and any Git worktree.
+  outside the tree and any Git worktree. With ferrum-migration v1.4.0 the Istio example needs it too:
+  GitForgeOps takes the template `$(client_ip)` for a secret and writes a placeholder instead. Seed
+  that slot from the bundle before you apply.
 - Copy `tree/<namespace>/` into `resources/<namespace>/` on a branch of your GitForgeOps repository. Run
   `gitforgeops validate`, then open a pull request (GitForgeOps README steps 3-5).
+- `gitforgeops validate` runs Edge's own check, which reads the certificate files the resources name. They
+  must exist at those paths where it runs: the Istio example names `/etc/certs/internal-ca.pem`.
 - Start the namespace in `ownership.mode: shared`, and keep it shared while Ferrum Nexus uses the same
   namespace (ADR-0005). See [gitops/gitforgeops/README.md](../../gitops/gitforgeops/README.md).
 

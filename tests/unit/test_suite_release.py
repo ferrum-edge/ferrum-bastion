@@ -810,11 +810,13 @@ class ReleaseFlowTest(CheckoutCase):
 
     def test_review_lists_citations_of_changed_upstream_files(self):
         self.up.changed = ["Dockerfile.release", "docs/configuration.md", "src/unrelated.rs"] + [f"docs/new{i}.md" for i in range(400)]
+        cited = self.root / "README.md"  # own fixture: the repository's citations move with each suite
+        cited.write_text("ferrum-edge@v1.0.1 Dockerfile.release:16\n", encoding="utf-8")
         code, out = self.tool("review", "edge", "v1.0.1", "v1.1.0")
         self.assertEqual(code, 0, out)
         self.assertIn("403 file(s) changed", out)  # more than the 300 the compare API returns
         self.assertIn("catalog/products/edge.yaml: sources: docs/configuration.md", out)
-        self.assertIn("integrations/alloy/reference-service/Dockerfile:10: cites ferrum-edge@v1.0.1 Dockerfile.release", out)
+        self.assertIn("README.md:1: cites ferrum-edge@v1.0.1 Dockerfile.release", out)
         self.assertNotIn("unrelated", out)
 
     def test_an_incomplete_upstream_tree_is_not_a_review(self):

@@ -36,7 +36,7 @@ a new build.
 
 Add an item to `spec.versions` in `catalog/products/<id>.yaml`. Take every value from the
 upstream release itself, and update the header comment with the files and tag you read. The
-existing entry for Foundry looks like this:
+entry of Foundry 1.0.0 looks like this, with its digests shortened:
 
 ```yaml
 - version: 1.0.0
@@ -46,12 +46,12 @@ existing entry for Foundry looks like this:
   contracts: contracts-edge-1.0.1
   requires:
     edge: 1.0.1
-    edgeImageDigest: sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+    edgeImageDigest: sha256:<64 hex characters>
   images:
     - variant: default
       repositories: [docker.io/ferrumedge/ferrum-foundry, ghcr.io/ferrum-edge/ferrum-foundry]
       tag: v1.0.0
-      digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+      digest: sha256:<64 hex characters>
       platforms: [linux/amd64, linux/arm64]
       user: "65532:65532"
   signature:

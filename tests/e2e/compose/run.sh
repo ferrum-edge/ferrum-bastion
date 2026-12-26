@@ -20,7 +20,7 @@
 #                        (git-ignored; inside the repository, so shared whenever the checkout is).
 #   Evidence for CI (summary + redacted `compose ps`/logs per scenario) is written to
 #   tests/e2e/compose/.work/evidence/ (override with BASTION_E2E_EVIDENCE_DIR).
-#   BASTION_E2E_NEXUS_IMAGE  Nexus image to use (default ferrum-bastion/nexus:1.0.0-40e21d0; built
+#   BASTION_E2E_NEXUS_IMAGE  Nexus image to use (default ferrum-bastion/nexus:1.4.0-0cbc43c; built
 #                        with scripts/build-nexus-image.sh when absent).
 #   BASTION_E2E_RESULTS  results file (default tests/e2e/compose/RESULTS.md; "-" disables).
 #   BASTION_E2E_KEEP=1   keep the work directory (secrets are throwaway test values).
@@ -66,7 +66,7 @@ postgres_ref="$(awk '/- id: postgres/ { f = 1 } f && /reference:/ { print $2; ex
 edge_image="${FERRUM_EDGE_IMAGE:-docker.io/ferrumedge/ferrum-edge@$edge_digest}"
 foundry_image="${FERRUM_FOUNDRY_IMAGE:-docker.io/ferrumedge/ferrum-foundry@$foundry_digest}"
 postgres_image="${POSTGRES_IMAGE:-$postgres_ref}"
-nexus_image="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.0.0-40e21d0}"
+nexus_image="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.4.0-0cbc43c}"
 backend_image="$(awk '/image:/ { print $2; exit }' "$backend_fixture")"
 
 image_present() { docker image inspect "$1" >/dev/null 2>&1 && echo yes || echo no; }

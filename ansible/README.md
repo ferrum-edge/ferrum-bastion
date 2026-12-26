@@ -59,7 +59,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | Variable | Default | Meaning |
 |---|---|---|
 | `bastion_stack`, `bastion_environment` | required | Recorded in `/etc/ferrum/bastion.json`; `remove.yml` acts only on matching hosts |
-| `ferrum_edge_version` | `1.0.1` | Edge release |
+| `ferrum_edge_version` | `1.4.0` | Edge release |
 | `ferrum_edge_install_method` | `binary` | `binary` or `container` |
 | `ferrum_edge_binary_url` | GitHub release | Asset URL, or a base URL ending in `/` (the role appends `ferrum-edge-linux-<arch>`) |
 | `ferrum_edge_binary_sha256` | catalog values | `{x86_64: …, aarch64: …}`; the download is checked before it is installed |

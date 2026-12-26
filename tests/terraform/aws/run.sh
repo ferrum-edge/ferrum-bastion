@@ -105,13 +105,16 @@ for suite in tests/terraform/common tests/terraform/aws; do
 done
 
 # 3b. the shipped example's rendered inputs plan and apply (mocked aws provider) -----------------
-# examples/aws-vm-fleet is the CLI fixture whose render is the golden tfvars below (cli/tests/golden.rs
-# keeps them byte-identical), so this runs the blueprint with the inputs a user of the example gets,
+# cli/tests/fixtures/aws-vm-fleet, whose render is the golden tfvars below, is a copy of examples/aws-vm-fleet.
+# Only the suite may differ: the example follows the current suite, the CLI fixtures stay on a fixed one. So
+# this runs the blueprint with the inputs a user of the example gets, apart from the pinned Edge version,
 # including the blueprint defaults the suites above override (enable_https_listener = true).
 log "examples/aws-vm-fleet: rendered inputs plan and apply"
+without_suite() { sed -E 's/^(  suite: )"[0-9.]+"$/\1"<suite>"/' "$1"; }
 for f in ferrum-stack.yaml gateway/resources.yaml; do
-  cmp "$repo_root/examples/aws-vm-fleet/$f" "$repo_root/cli/tests/fixtures/aws-vm-fleet/$f" ||
-    fail "examples/aws-vm-fleet/$f differs from cli/tests/fixtures/aws-vm-fleet/$f (keep them identical)"
+  diff <(without_suite "$repo_root/examples/aws-vm-fleet/$f") \
+    <(without_suite "$repo_root/cli/tests/fixtures/aws-vm-fleet/$f") ||
+    fail "examples/aws-vm-fleet/$f differs from cli/tests/fixtures/aws-vm-fleet/$f (only the suite may differ)"
 done
 (
   bp="$copy/terraform/blueprints/aws-vm-fleet"
@@ -149,7 +152,7 @@ if need_tool shellcheck; then
   log "shellcheck rendered install script"
   tpl="$copy/terraform/modules/common/edge-cloud-init/templates/ferrum-edge-install.sh.tftpl"
   mkdir -p "$work/render"
-  expr="base64encode(templatefile(\"$tpl\", { version = \"1.0.1\", url_base = \"https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/\", sha256_x86_64 = \"$(printf '0%.0s' {1..64})\", sha256_aarch64 = \"\" }))"
+  expr="base64encode(templatefile(\"$tpl\", { version = \"1.4.0\", url_base = \"https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.4.0/\", sha256_x86_64 = \"$(printf '0%.0s' {1..64})\", sha256_aarch64 = \"\" }))"
   rendered_b64="$(cd "$work/render" && printf '%s\n' "$expr" | "$tofu_bin" console -no-color)"
   rendered_b64="${rendered_b64#\"}"
   rendered_b64="${rendered_b64%\"}"

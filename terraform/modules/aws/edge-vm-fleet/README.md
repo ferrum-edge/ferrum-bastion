@@ -219,8 +219,8 @@ module "edge" {
   lb_subnet_ids       = ["subnet-0aaa...", "subnet-0bbb..."]
   proxy_ingress_cidrs = ["10.0.0.0/8"]
 
-  ferrum_edge_version = "1.0.1"
-  binary_sha256       = { aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28" } # catalog/products/edge.yaml
+  ferrum_edge_version = "1.4.0"
+  binary_sha256       = { aarch64 = "577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f" } # catalog/products/edge.yaml
   mode                = "database"
   edge_env            = { FERRUM_DB_TYPE = "postgres", FERRUM_DB_TLS_MODE = "require" }
   edge_secret_env = {
@@ -265,7 +265,7 @@ Use `tofu state list` after a plan to get the exact addresses. Imported resource
   version and the instance refresh replaces instances one at a time, keeping 100 % healthy
   capacity. Edge drains on SIGTERM. The 120 s deregistration delay covers its 30 s default drain
   and its 78 s worst case (docs/graceful_shutdown.md).
-- **CP/DP**: every DP must run the same build as the CP (identity `1.0.1+configsync.r10`), so
+- **CP/DP**: every DP must run the same build as the CP (identity `1.4.0+configsync.r12`), so
   upgrade the CP and the DP fleets together.
 - **AMI**: `ami_id = null` resolves the latest Amazon Linux 2023 AMI at plan time. A new AMI
   release then rolls the fleet on the next apply, so pin `ami_id` in production. The release binary

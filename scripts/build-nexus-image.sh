@@ -34,7 +34,7 @@ usage() {
 usage: scripts/build-nexus-image.sh --commit <sha> --tag <name:tag> [--push <repository>] [--platform <p>]
 
   --commit <sha>         full 40-character commit of https://github.com/ferrum-edge/ferrum-nexus
-  --tag <name:tag>       local image name and tag, e.g. ferrum-bastion/nexus:1.0.0-40e21d0
+  --tag <name:tag>       local image name and tag, e.g. ferrum-bastion/nexus:1.4.0-0cbc43c
   --push <repository>    push to <repository>:<tag> and print the digest reference instead of loading
   --platform <p>         buildx platform(s), e.g. linux/amd64 (several only with --push)
 USAGE

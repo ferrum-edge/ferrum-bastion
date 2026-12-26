@@ -5,7 +5,8 @@
 # (ferrum-edge v1.0.1 docs/http3.md:44-49, src/proxy/mod.rs:11262-11266,12216-12231). The chart sets
 # FERRUM_PROXY_HTTPS_PORT from ports.proxyHttps and publishes Service port service.httpsPort
 # (default 443) for both TCP `https` and UDP `https-quic`. With the chart defaults (8443 -> 443)
-# clients are told to dial UDP 8443 on the load balancer, where nothing listens. So here
+# clients are told to dial UDP 8443 on the load balancer, where nothing listens (the v1.4.0 chart sets
+# FERRUM_HTTP3_ADVERTISED_PORT to service.httpsPort, so there equal ports are not required). So here
 # ports.proxyHttps == service.httpsPort == 443, and the container binds 443 as non-root through the
 # namespaced safe sysctl net.ipv4.ip_unprivileged_port_start (allowed by default by the kubelet and
 # by Pod Security baseline/restricted since Kubernetes 1.22). tests/e2e/kubernetes/static.sh
@@ -19,7 +20,7 @@ mode: file
 image:
   repository: docker.io/ferrumedge/ferrum-edge
   # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
-  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  tag: "v1.4.0@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
   pullPolicy: IfNotPresent
 replicaCount: 2
 ferrumNamespace: ferrum

@@ -285,7 +285,7 @@ checks (`tofu` 1.8, `terraform` 1.6).
   password; the URL secret is created empty). Azure and GCP use write-only arguments for
   passwords they create. Edge resolves `_AWS` and `_GCP` references with the instance identity;
   on Azure a boot-time helper reads Key Vault with the managed identity and hands Edge `_FILE`
-  settings, because Edge v1.0.1's `_AZURE` supports only service-principal credentials.
+  settings, because Edge's `_AZURE` supports only service-principal credentials.
 
 Details and every unverified assumption: [`terraform/README.md`](../../terraform/README.md) and
 the provider pages.

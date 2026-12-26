@@ -1,7 +1,7 @@
 # GitForgeOps bootstrap
 
 `bootstrap.sh` prepares a GitHub repository for
-[Ferrum GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops) v1.0.1. That repository is how
+[Ferrum GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops) v1.4.0. That repository is how
 gateway resources are managed for a Bastion-deployed Ferrum Edge.
 
 By default the script **only prints a plan**. It changes nothing and makes no network call. Acting needs
@@ -87,8 +87,8 @@ upstream validation · `5` an execute step failed · `8` prerequisite missing.
 
 ## What the plan contains
 
-1. **Copy at the release commit** (GitForgeOps `release/README.md:95-125`): `git clone --no-checkout`, check
-   that `v1.0.1` resolves to `a8e5757b1092228a3aa8e8e170c020801f76e476`, `git archive` that commit into a new
+1. **Copy at the release commit** (GitForgeOps `release/README.md`, "Adopt the immutable source/template revision"): `git clone --no-checkout`, check
+   that `v1.4.0` resolves to `0b3d0eb1b77e74097b4bf9b7e378f3c762c479bd`, `git archive` that commit into a new
    tree, `git init`, `gh repo create OWNER/REPO --<visibility> --source . --push`, then
    `template_update.py detect-baseline --write`.
    - `gh repo create --template` (the "Use this template" button) is deliberately **not** used. GitHub copies
@@ -105,7 +105,7 @@ upstream validation · `5` an execute step failed · `8` prerequisite missing.
 4. **`.gitforgeops/config.yaml`** (below) plus `overlays/<env>/<ns>/proxies/.gitkeep`, committed on branch
    `gitforgeops/bootstrap-config` and opened as a pull request. Do **not** merge it before step 5: merging
    starts `apply-on-merge.yml`.
-5. **Environment secret names**, never values (`bootstrap_repo_settings.py:80-140`, GitForgeOps
+5. **Environment secret names**, never values (`ENVIRONMENT_SECRETS` in `bootstrap_repo_settings.py`, GitForgeOps
    `docs/reference.md` "GitHub Environment secrets"):
    - Per environment: `FERRUM_GATEWAY_URL`, `FERRUM_ADMIN_JWT_SECRET`, `GITFORGEOPS_STATE_APP_PRIVATE_KEY`,
      `FERRUM_ADMIN_JWT_VIEWER_SECRET` (drift check), `FERRUM_GH_PROVISIONER_TOKEN` (credential broker).
@@ -144,20 +144,20 @@ or a credential (GitForgeOps quickstart step 4).
 
 ## Validation of the generated config
 
-**GitForgeOps v1.0.1 has no JSON schema for `.gitforgeops/config.yaml`.** Its only schema,
+**GitForgeOps has no JSON schema for `.gitforgeops/config.yaml`.** Its only schema,
 `contracts/ferrum-contracts/schemas/gitforgeops-resource/v1.schema.json`, is for resource files. The
 authority is the parser in `src/config/repo_config.rs`, which is strict: an unknown key fails with
 `unknown field … expected one of overlay, live_review, namespace_filter, apply_strategy, ownership, monitoring,
 promotion`. The script therefore validates against the real parser.
 
 `--validate-config` runs the pinned image
-`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387d…` with `--network none`, read-only, as your
+`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dc…` with `--network none`, read-only, as your
 uid. It runs `gitforgeops envs --format json` (which must list exactly the requested environments) and then
 `gitforgeops --env E validate` for each environment.
 
 The test suite also feeds the file to upstream `bootstrap_repo_settings.py`'s own line reader. That reader
 discovers environments for the settings baseline, and it must see the same names. The suite then validates
-the config inside the full v1.0.1 template tree, including the template's `resources/ferrum/` example files.
+the config inside the full template tree of the release, including the template's `resources/ferrum/` example files.
 
 ## `--execute` (implemented, deliberately untested)
 
@@ -206,5 +206,5 @@ throwaway repository.
 
 ## Tests
 
-`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>` runs dry runs,
+`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.4.0>` runs dry runs,
 plus `--execute` with stubbed tools only (T8). Results: [tests/RESULTS.md](tests/RESULTS.md).

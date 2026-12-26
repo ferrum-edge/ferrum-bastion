@@ -5,7 +5,7 @@ mode: file
 image:
   repository: docker.io/ferrumedge/ferrum-edge
   # The upstream schema rejects image.digest; pin with tag@digest (catalog/products/edge.yaml).
-  tag: "v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+  tag: "v1.4.0@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
   pullPolicy: IfNotPresent
 replicaCount: 2
 ferrumNamespace: ferrum

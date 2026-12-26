@@ -51,7 +51,7 @@ spec:
             - name: http
               containerPort: {{ $httpPort }}
               protocol: TCP
-          # Every variable below is read by ferrum-nexus v1.0.0 server/src/config/index.ts.
+          # Every variable below is read by ferrum-nexus v1.4.0 server/src/config/index.ts.
           env:
             - name: NODE_ENV
               value: production

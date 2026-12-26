@@ -79,16 +79,16 @@ BASTION_SECRETS_DIR=$SECRETS
 BASTION_STACK=demo
 COMPOSE_PROFILES=edge,postgres,foundry,nexus
 COMPOSE_PROJECT_NAME=demo_dev
-FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973
 FERRUM_EDGE_MODE=database
-FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1
 FERRUM_NEXUS_DB_DRIVER=postgres
-FERRUM_NEXUS_IMAGE=ferrum-bastion/nexus:1.0.0-40e21d0
+FERRUM_NEXUS_IMAGE=ferrum-bastion/nexus:1.4.0-0cbc43c
 EOF
 
 # Nexus publishes no image: build it from the exact release commit (prints the local image id).
-../../scripts/build-nexus-image.sh --commit 40e21d0fc16af459f0edb4b773d891421b61129a \
-  --tag ferrum-bastion/nexus:1.0.0-40e21d0
+../../scripts/build-nexus-image.sh --commit 0cbc43cff14fa3924f2efdb8cf512d04abd7b6b2 \
+  --tag ferrum-bastion/nexus:1.4.0-0cbc43c
 
 docker compose --env-file bastion.env up -d --wait
 docker compose --env-file bastion.env ps
@@ -100,7 +100,7 @@ Foundry `http://127.0.0.1:3000` (sign in with `FERRUM_BFF_AUTH_TOKEN`), Nexus `h
 
 Edge only, file mode: `COMPOSE_PROFILES=edge`, `FERRUM_EDGE_MODE=file`,
 `FERRUM_EDGE_CONFIG_FILE=/abs/path/resources.yaml`, and only `edge.env` (without `FERRUM_DB_URL`).
-The digests above are the suite release 2026.12.0 pins in `catalog/`; always take them from the
+The digests above are the pins of the current suite release in `catalog/`; always take them from the
 catalog or your `ferrum-stack.lock`.
 
 Secret files are read by the Compose CLI on the host (mode 0600 is fine). Foundry and Nexus have no
@@ -132,7 +132,7 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin (`NEXUS_PUBLIC_URL`) | none / `8787` / `http://127.0.0.1:8787` |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` (volume `nexus-data`) or `postgres` (`NEXUS_DB_URL` in `nexus.env`) | `sqlite` |
 | `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS` (ferrum-nexus v1.0.0 `server/src/config/index.ts:703`, Nexus default `false`). With `false`, Nexus publishes only while Edge allows public backends only (`FERRUM_EDGE_BACKEND_ALLOW_IPS=public`) | `true` (evaluation); `false` with `compose.production.yaml` |
-| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:f2f98726…` |
+| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:e7642ac3…` |
 
 Product settings this bundle fixes, with their upstream source, are commented inline in
 `compose.yaml`. Notable ones:
@@ -216,6 +216,11 @@ unset TPS
 
 Edit `config/nginx/bastion.conf` (`server_name`; the portal name must match
 `FERRUM_NEXUS_PUBLIC_URL`) and `config/nginx/identity/policy.conf` (groups → role/namespaces).
+
+Sign-out ends the oauth2-proxy session only. The identity provider's own session stays, so the next
+sign-in can succeed without a password. Where browsers are shared, set
+`OAUTH2_PROXY_BACKEND_LOGOUT_URL` in `oauth2-proxy.env` if your provider's logout endpoint accepts a
+server-side call with the ID token, and test it (ferrum-foundry@v1.4.0 `docs/deployment.md`).
 
 Sessions: oauth2-proxy refreshes a session with the identity provider once it is a minute old
 (`--cookie-refresh=1m`) and ends it when the provider refuses, so a user disabled there or removed

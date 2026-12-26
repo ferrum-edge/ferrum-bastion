@@ -48,8 +48,9 @@ With HTTP/3, QUIC must be routed by client address (docs/http3.md:1644-1647). Th
 **No port translation.** Edge advertises HTTP/3 as `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`
 (ferrum-edge docs/http3.md:45-46). Clients take the port from that header and dial UDP on the
 **load balancer** at that port. A 443 → 8443 mapping makes them try UDP 8443 where nothing listens,
-and HTTP/3 never takes over from HTTP/2. The load balancer port, the target port and Edge's
-listener port must therefore be the same:
+and HTTP/3 never takes over from HTTP/2. Edge 1.4.0 can advertise another port
+(`FERRUM_HTTP3_ADVERTISED_PORT`), Edge 1.0.1 cannot, and Bastion does not set it. So the load balancer
+port, the target port and Edge's listener port are the same:
 - The EC2 fleet and the CloudFormation stack listen on 80/443 directly.
 - edge-cloud-init lowers `net.ipv4.ip_unprivileged_port_start` so the unprivileged `ferrum` user
   (empty capability set in the canonical unit) can bind them.
@@ -194,12 +195,15 @@ the chart publish the HTTPS port (vendored `templates/service.yaml`).
 ### HTTP/3 needs the Service port to equal the container port
 
 The chart defaults map the Service port 443 to the container port 8443 (`service.httpsPort: 443`,
-`ports.proxyHttps: 8443`; vendored `values.yaml:133-135, 566-572`). That is **the same port
-translation problem**:
+`ports.proxyHttps: 8443`; vendored `values.yaml:133-135, 566-572`). With the chart of Edge 1.0.1 that
+is **the same port translation problem**:
 - Edge advertises `Alt-Svc: h3=":8443"`, because the chart sets `FERRUM_PROXY_HTTPS_PORT` from
   `ports.proxyHttps` (vendored `templates/_helpers.tpl:1224-1226`).
 - Clients then dial UDP 8443 on the NLB, which only listens on 443, so HTTP/3 never upgrades.
 - HTTP/1.1 and HTTP/2 keep working, which hides the problem.
+
+The chart of Edge 1.4.0 sets `FERRUM_HTTP3_ADVERTISED_PORT` to `service.httpsPort`, so its defaults
+advertise the published port. The alternatives below work with both charts.
 
 Working alternatives (*the pod-level parts are unverified on EKS*):
 
@@ -225,7 +229,8 @@ Working alternatives (*the pod-level parts are unverified on EKS*):
 2. **Expose the container port as is.** Set `service.httpsPort: 8443` (and `service.httpPort: 8000`)
    so the advertised port is the published one. Clients then use `https://host:8443`.
 
-Do not combine a 443 Service port with `ports.proxyHttps: 8443` when HTTP/3 matters.
+With the Edge 1.0.1 chart, do not combine a 443 Service port with `ports.proxyHttps: 8443` when HTTP/3
+matters.
 
 ### NLB through the AWS Load Balancer Controller (*unverified*)
 

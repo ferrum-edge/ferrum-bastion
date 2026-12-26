@@ -56,10 +56,10 @@ variables {
   instance_subnet_ids = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0aaaaaaaaaaaaaaa2"]
   lb_subnet_ids       = ["subnet-0bbbbbbbbbbbbbbb1", "subnet-0bbbbbbbbbbbbbbb2"]
   proxy_ingress_cidrs = ["203.0.113.0/24", "198.51.100.0/24"]
-  ferrum_edge_version = "1.0.1"
+  ferrum_edge_version = "1.4.0"
   binary_sha256 = {
-    x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
-    aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+    x86_64  = "44d03cea153ec9db9d6274de3eb87940c986a3940b72a7656a98f44ed33ac557"
+    aarch64 = "577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f"
   }
   mode = "file"
   edge_env = {

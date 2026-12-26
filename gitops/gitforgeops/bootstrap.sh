@@ -3,7 +3,7 @@
 #
 #   bootstrap.sh --owner OWNER --repo NAME --environments ENV[,ENV...] --gateway-url [ENV=]https://URL [options]
 #
-# Default mode is --dry-run: it prints, for GitForgeOps v1.0.1, the copy-at-release-commit steps, the
+# Default mode is --dry-run: it prints, for GitForgeOps v1.4.0, the copy-at-release-commit steps, the
 # bootstrap_repo_settings.py invocations, the environment secret NAMES, and the .gitforgeops/config.yaml it
 # would commit. A dry run changes nothing and makes no network call. Acting needs BOTH --execute and
 # --i-understand-this-modifies-github; either one alone is refused (exit 3).
@@ -19,9 +19,9 @@
 set -euo pipefail
 
 # Pinned GitForgeOps release (catalog/products/gitforgeops.yaml; checked against the catalog at startup).
-readonly GFO_TAG="v1.0.1"
-readonly GFO_SHA="a8e5757b1092228a3aa8e8e170c020801f76e476"
-readonly GFO_DIGEST="sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6"
+readonly GFO_TAG="v1.4.0"
+readonly GFO_SHA="0b3d0eb1b77e74097b4bf9b7e378f3c762c479bd"
+readonly GFO_DIGEST="sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13"
 readonly GFO_IMAGE="docker.io/ferrumedge/ferrum-edge-git-forge-ops@${GFO_DIGEST}"
 readonly GFO_UPSTREAM="https://github.com/ferrum-edge/ferrum-edge-git-forge-ops.git"
 readonly CONFIG_BRANCH="gitforgeops/bootstrap-config"
@@ -330,7 +330,7 @@ write_layout() {
 }
 
 validate_layout() {
-  # Upstream parser, not a schema: GitForgeOps v1.0.1 ships no JSON schema for .gitforgeops/config.yaml
+  # Upstream parser, not a schema: GitForgeOps ships no JSON schema for .gitforgeops/config.yaml
   # (contracts/ferrum-contracts/schemas/ holds only gitforgeops-resource/v1.schema.json, for resource
   # files). The pinned image parses it strictly (unknown keys fail) and applies the name rules.
   local dir="$1" got want env abs
@@ -378,7 +378,7 @@ print_plan() {
   say "# environments:  ${envs[*]}"
   say "# ownership:     $ownership_why"
   say ""
-  say "== 1. Create the repository at the release commit [run] (upstream release/README.md:95-125) =="
+  say "== 1. Create the repository at the release commit [run] (upstream release/README.md) =="
   say "# Not 'gh repo create --template' / 'Use this template': GitHub copies the template's current default"
   say "# branch, which may be ahead of the release; upstream requires the copy to start at the verified commit."
   if [ "$visibility" != "public" ]; then
@@ -428,7 +428,7 @@ print_plan() {
   say "# Do NOT merge before step 5: merging the configuration starts apply-on-merge.yml for every environment."
   say ""
   say "== 5. Environment secrets: names only; values never pass through this script =="
-  say "# (upstream bootstrap_repo_settings.py:80-140 ENVIRONMENT_SECRETS, docs/reference.md 'GitHub Environment secrets')"
+  say "# (upstream bootstrap_repo_settings.py ENVIRONMENT_SECRETS, docs/reference.md 'GitHub Environment secrets')"
   for env in "${envs[@]}"; do
     say "# environment $env"
     say "printf '%s' $(q "$(url_for "$env")") | gh secret set FERRUM_GATEWAY_URL --repo $slug --env $env   # [run]"

@@ -27,8 +27,8 @@ Load Balancer, rolling upgrades, automatic repair.
 | VM | Ubuntu 24.04 LTS, Trusted Launch (secure boot, vTPM), SSH key only, boot diagnostics, the rendered custom data |
 
 Settings and why:
-- **Secrets.** Edge v1.0.1 resolves `_AZURE` references only with a client secret (upstream
-  `src/secrets/azure.rs`), so the VM's managed identity cannot be used directly. The custom data
+- **Secrets.** Edge resolves `_AZURE` references only with a client secret (upstream
+  `src/secrets/azure.rs`, v1.0.1 and v1.4.0), so the VM's managed identity cannot be used directly. The custom data
   installs `ferrum-edge-azure-secrets.service`, the same helper as the scale set blueprint. It
   reads the listed Key Vault secrets through IMDS before Edge starts, writes them to
   `/run/ferrum-secrets` (tmpfs, 0440 root:ferrum), and Edge reads `<SETTING>_FILE`. Any

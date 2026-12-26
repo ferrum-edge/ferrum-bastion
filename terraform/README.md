@@ -75,8 +75,8 @@ review the plan before applying.
     READMEs.
   - Edge resolves references at startup. `_AWS` (instance profile, IRSA) and `_GCP` (service
     account, ADC) use the host identity.
-  - Edge v1.0.1's `_AZURE` takes only a service principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
-    `AZURE_CLIENT_SECRET`; upstream `src/secrets/azure.rs:3-6`), not managed identity. The Azure
+  - Edge's `_AZURE` takes only a service principal (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+    `AZURE_CLIENT_SECRET`; upstream `src/secrets/azure.rs:3-6`, v1.0.1 and v1.4.0), not managed identity. The Azure
     fleet therefore reads Key Vault with the VM's managed identity through a boot-time helper and
     hands Edge `_FILE` settings (`terraform/modules/azure/edge-vmss-fleet`,
     `docs/providers/azure.md`).

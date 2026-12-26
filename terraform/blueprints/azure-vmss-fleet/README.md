@@ -57,8 +57,8 @@ import {
 
 ## Secrets and identity
 
-Edge v1.0.1 resolves `_AZURE` references only with a client secret: `AZURE_TENANT_ID`,
-`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` (upstream `src/secrets/azure.rs`). It cannot use a managed
+Edge resolves `_AZURE` references only with a client secret: `AZURE_TENANT_ID`,
+`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` (upstream `src/secrets/azure.rs`, v1.0.1 and v1.4.0). It cannot use a managed
 identity. Rather than putting a client secret on every host, the fleet works like this:
 
 1. A user-assigned managed identity gets "Key Vault Secrets User" scoped to each declared secret.

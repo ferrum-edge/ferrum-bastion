@@ -15,7 +15,7 @@ metadata:
   name: global-edge
   organization: example
 spec:
-  suite: "2026.12.0"
+  suite: "2026.12.1"
   profile: distributed          # edge cp-dp, CP x2 (medium), DP x3, gRPC TLS generated
   products:
     edge:

@@ -58,7 +58,7 @@ readonly MAX_CHAIN=64
 # Abort a load run when more than this percentage of units fail over a 10 s window
 # (`anvil load create --abort-failure-pct`, crates/anvil-cli/src/specs_load.rs:247-249,374).
 readonly ABORT_FAILURE_PCT=25
-readonly PINNED_ANVIL_VERSION="1.0.0"
+readonly PINNED_ANVIL_VERSION="1.4.0"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly script_dir

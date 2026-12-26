@@ -2,14 +2,14 @@
 #
 # The first block is the interface the ferrum-bastion CLI writes (render contract 3.2). Every
 # other key is a Bastion extension with a safe default; see README.md. Every environment
-# variable this chart sets exists in ferrum-foundry v1.0.0 server/config.ts (cited inline in
+# variable this chart sets exists in ferrum-foundry v1.4.0 server/config.ts (cited inline in
 # templates/deployment.yaml).
 
 # -- Render-contract keys (docs/architecture/render-contract.md section 3.2) -----------------
 
 # Digest-only image reference. Rendering FAILS when digest is empty.
 # Catalog pin (catalog/products/foundry.yaml): docker.io/ferrumedge/ferrum-foundry
-#   @sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b (v1.0.0)
+#   @sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1 (v1.4.0)
 image:
   repository: docker.io/ferrumedge/ferrum-foundry
   digest: ""

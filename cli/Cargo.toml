@@ -1,6 +1,6 @@
 [package]
 name = "ferrum-bastion"
-version = "0.1.0"
+version = "1.4.0"
 description = "Deploy and operate the Ferrum product suite with the native tools customers already use."
 edition.workspace = true
 license.workspace = true

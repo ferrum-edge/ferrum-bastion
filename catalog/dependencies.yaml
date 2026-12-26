@@ -1,13 +1,13 @@
 # Third-party runtime artifacts Bastion bundles reference. Digests resolved with
-# `docker buildx imagetools inspect` on 2026-12-06. Licenses are the upstream projects' licenses;
-# Bastion references these images, it does not redistribute them.
+# `docker buildx imagetools inspect` on 2026-12-06 (postgres: 2026-12-25). Licenses are the upstream
+# projects' licenses; Bastion references these images, it does not redistribute them.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: DependencyCatalog
 spec:
   images:
     - id: postgres
       purpose: Evaluation-only PostgreSQL for compose and non-protected Kubernetes environments
-      reference: docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+      reference: docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
       license: PostgreSQL License
     - id: oauth2-proxy
       purpose: Identity-aware proxy in front of Ferrum Foundry (trusted-proxy auth); same pin as the Foundry starter
@@ -15,7 +15,7 @@ spec:
       license: MIT
     - id: nginx
       purpose: TLS-terminating reverse proxy for single-host compose deployments; same pin as the Foundry starter
-      reference: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+      reference: docker.io/library/nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
       license: BSD-2-Clause
   tools:
     # Orchestrated, never bundled. Minimum versions are the oldest Bastion CI exercises.

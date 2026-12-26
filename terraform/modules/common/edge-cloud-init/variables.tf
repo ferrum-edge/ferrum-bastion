@@ -107,7 +107,7 @@ variable "secret_env" {
       _GCP   projects/<project>/secrets/<secret>/versions/<version>   host identity (ADC/metadata)
       _AZURE https://<vault>.vault.azure.net/secrets/<name>[/<version>]
              service principal only (AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET;
-             src/secrets/azure.rs:3-6); Edge v1.0.1 does not use managed identity
+             src/secrets/azure.rs:3-6); Edge does not use managed identity
       _VAULT <mount>/data/<path>[#<json_key>]   (VAULT_ADDR/VAULT_TOKEN must be provided out of band)
     Credentials that are secrets (AZURE_CLIENT_SECRET, VAULT_TOKEN) go in the operator-managed
     /etc/ferrum/ferrum-edge.secrets.env, never in env.

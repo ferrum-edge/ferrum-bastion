@@ -36,7 +36,7 @@ services:
   # ferrum-edge Dockerfile.release:16; docs/docker.md:161-189 — named/bind volumes need a chown).
   # Reuses the catalog-pinned postgres (Alpine/busybox) image so the bundle needs no extra image.
   edge-init:
-    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}
     profiles: [edge]
     <<: *hardening
     cap_add:
@@ -145,7 +145,7 @@ services:
 
   # Evaluation-grade PostgreSQL (catalog/dependencies.yaml). Not published on the host.
   postgres:
-    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}
     profiles: [postgres]
     <<: *hardening
     # The Alpine image's postgres user; the named volume inherits its ownership from the image.
@@ -174,7 +174,7 @@ services:
 
   # One-shot, idempotent: create/refresh the Nexus role and database (config/postgres/nexus-init.sql).
   postgres-init:
-    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d}
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93}
     profiles: [postgres]
     <<: *hardening
     user: "70:70"

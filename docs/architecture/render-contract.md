@@ -321,7 +321,7 @@ Variables the CLI writes (role defaults document the rest):
 ```yaml
 bastion_stack: ""                 # labels and paths
 bastion_environment: ""
-ferrum_edge_version: "1.0.1"
+ferrum_edge_version: "1.4.0"
 ferrum_edge_install_method: binary          # binary | container
 ferrum_edge_binary_url: ""                  # from the lock (release asset URL for the host arch)
 ferrum_edge_binary_sha256: {x86_64: "", aarch64: ""}

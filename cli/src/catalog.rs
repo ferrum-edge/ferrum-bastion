@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn image_refs_parse() {
         let r = ImageRef::parse(
-            "docker.io/library/postgres:16.16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d",
+            "docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93",
         )
         .unwrap();
         assert_eq!(r.repository, "docker.io/library/postgres");

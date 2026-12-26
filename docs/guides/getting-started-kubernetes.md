@@ -322,8 +322,8 @@ the `gateway-http3` values profile into `values/ferrum-edge.yaml`:
 
 - `ports.proxyHttps: 443` and `service.httpsPort: 443`, so the Service publishes TCP and UDP 443
   and Edge listens on 443. Edge advertises `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`; with the
-  chart defaults (Service 443, container 8443) clients would be sent to UDP 8443, where nothing
-  listens.
+  defaults of the Edge 1.0.1 chart (Service 443, container 8443) clients would be sent to UDP 8443,
+  where nothing listens.
 - `podSecurityContext.sysctls: net.ipv4.ip_unprivileged_port_start=443`, so the non-root container
   (UID 65532, all capabilities dropped) can bind 443;
 - `env.FERRUM_ENABLE_HTTP3: "true"` and `tls.frontend` from `ferrum-edge-frontend-tls`.
