@@ -154,6 +154,8 @@ def compatibility_doc() -> str:
             out.append(f"| {names.get(item['product'], item['product'])} | {cell(declares)} | {cell(item.get('source'))} |\n")
         for note in spec.get("notes") or []:
             out.append(f"\n> {cell(note)}\n")
+        for older, record in (spec.get("upgradeEvidence") or {}).items():
+            out.append(f"\nThe upgrade from `{older}` and the recovery were rehearsed ([record](../{str(record).removeprefix('docs/')})).\n")
     out.append("\n## Product versions in the catalog\n\n| Product | Version | Tag | Commit | Requires | Contracts |\n|---|---|---|---|---|---|\n")
     for pid in order:
         if pid not in products:

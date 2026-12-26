@@ -10,7 +10,7 @@ Current suite: `2026.12.1`.
 
 | Suite release | Channel | Status | Upgrades from | Ferrum Edge | Ferrum Contracts | Ferrum Foundry | Ferrum Nexus | Ferrum GitForgeOps | Ferrum Anvil | Ferrum Alloy | Ferrum Migration |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| `2026.12.1` | stable | supported | — | 1.4.0 | contracts-edge-1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 |
+| `2026.12.1` | stable | supported | `2026.12.0` | 1.4.0 | contracts-edge-1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 | 1.4.0 |
 | `2026.12.0` | stable | supported | — | 1.0.1 | contracts-edge-1.0.1 | 1.0.0 | 1.0.0 | 1.0.1 | 1.0.0 | 1.0.0 | 1.0.1 |
 
 ### Evidence for `2026.12.1`
@@ -30,6 +30,8 @@ Current suite: `2026.12.1`.
 > CP and DP must run the identical build identity 1.4.0+configsync.r12.
 
 > No upgrade from suite 2026.12.0 is offered, because none was exercised. The products add no database migrations between the two suites (docs/guides/upgrading.md).
+
+The upgrade from `2026.12.0` and the recovery were rehearsed ([record](../qualification/2026-12-26-suite-upgrade.md)).
 
 ### Evidence for `2026.12.0`
 
