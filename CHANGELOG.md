@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.4.0] - @DATE@
+## [1.4.0] - 2026-12-26
 
 The first public release. Ferrum Bastion deploys the Ferrum products on infrastructure you already
 run, from one file, `ferrum-stack.yaml`, with Docker Compose, Helm, Ansible and OpenTofu/Terraform. It

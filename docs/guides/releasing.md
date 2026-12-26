@@ -10,9 +10,9 @@ it. Users install it as [the installation guide](installation.md) describes, and
 | `release-rehearsal.yml` | a person, on any branch | runs `release-build.yml` and keeps the unsigned files as workflow artifacts. It has no job that signs or writes |
 | `release.yml` | pushing a tag `vX.Y.Z` | runs `release-build.yml`, then signs, attests, and creates or completes the draft |
 
-As of 2026-12-25 none of these workflows has run. Until a rehearsal has passed on the
-[Actions page](https://github.com/ferrum-edge/ferrum-bastion/actions/workflows/release-rehearsal.yml),
-treat every step below as untested.
+A release rehearsal passed on 2026-12-25
+([run 51847318311](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51847318311), `main` at
+`46338b7`). `release.yml` had not run by 2026-12-26: until it has, treat steps 3 to 5 below as untested.
 
 ## 1. Prepare
 
