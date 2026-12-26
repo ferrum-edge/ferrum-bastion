@@ -16,6 +16,23 @@ spec:
       interface: admin-api
       requires: {edgeVersion: exact, contracts: exact}
   versions:
+    - version: 1.4.0
+      tag: v1.4.0
+      commit: 0b3d0eb1b77e74097b4bf9b7e378f3c762c479bd
+      released: '2026-12-26'
+      contracts: contracts-edge-1.4.0
+      images:
+        - variant: default
+          repositories: [docker.io/ferrumedge/ferrum-edge-git-forge-ops, ghcr.io/ferrum-edge/ferrum-edge-git-forge-ops]
+          tag: v1.4.0
+          digest: sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13
+          platforms: [linux/amd64, linux/arm64]
+          user: 65532:65532
+          entrypoint: /app/gitforgeops
+      declaredIn: [contracts/ferrum-contracts/PIN]
+      requires:
+        edge: 1.4.0
+        edgeImageDigest: sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973
     - version: 1.0.1
       tag: v1.0.1
       commit: a8e5757b1092228a3aa8e8e170c020801f76e476
