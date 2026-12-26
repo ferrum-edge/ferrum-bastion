@@ -366,6 +366,22 @@ carry this target's ownership labels and are attached to no network (and only th
 the other containers are untouched), so Compose creates them again. The step reports them as
 `recreated <container>`.
 
+### `another operation (install/upgrade/rollback) is in progress` (BST-6004, exit 1)
+
+Helm marks a release revision `pending-install`, `pending-upgrade` or `pending-rollback` while it works. When Helm is
+killed, for example together with `ferrum-bastion`, the mark stays, and Helm refuses every later upgrade
+of that release. Check first that no `ferrum-bastion` or `helm` process, here or on another machine, still works on it.
+Then remove the record of that one revision. It changes no running workload:
+
+```bash
+kubectl --context <context> -n <namespace> get secrets \
+  -l 'owner=helm,status in (pending-install,pending-upgrade,pending-rollback)'
+kubectl --context <context> -n <namespace> delete secret sh.helm.release.v1.<release>.v<revision>
+```
+
+Then deploy again. The dead run can still hold the Lease: see BST-5002 above. During a suite upgrade, read
+[A deployment that was cut off](upgrading.md#a-deployment-that-was-cut-off) first, and do not use `helm rollback`.
+
 ### A command timed out (BST-6003, exit 1)
 
 Every external command, and every Helm and Compose wait, has a timeout of 600 seconds by default

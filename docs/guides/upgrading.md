@@ -9,11 +9,11 @@ ADR-0012).
 The examples below write `<from>` for the suite the stack runs now and `<to>` for the suite it moves
 to, both `YYYY.MM.N` ids.
 
-**No upgrade path is offered today**, and Bastion 1.4.0 offers none. No suite in the catalog lists
-another in `upgradeFrom`, so `lock` refuses every move between suites (BST-2004). A path is listed only
-after the upgrade and the recovery were rehearsed and recorded
+**One upgrade path is offered: 2026.12.0 to 2026.12.1**, in builds newer than Bastion 1.4.0. Bastion 1.4.0
+itself offers none: there `lock` refuses the move (BST-2004). The upgrade and the recovery were rehearsed on
+Docker Compose and on a one-node kind cluster, not on VMs, managed Kubernetes or cloud databases
+([what has been exercised](#what-has-been-exercised)). A path is listed only after such a rehearsal
 ([new suite release](new-suite-release.md), section 7).
-This page is the procedure for that rehearsal, and for stacks once a path is listed.
 
 ## Before you start
 
@@ -84,7 +84,11 @@ whether that suite upgrades in place from the stack's suite.
    ```
 
    Put the printed reference into `products.nexus.image.reference`. On Compose a local build
-   without `--push` and without a reference is enough.
+   without `--push` and without a reference is enough. The default tag, `ferrum-bastion/nexus:<version>-<commit>`,
+   is the same for every stack, and a rebuild has another image ID. When several stacks share one Docker
+   host, a build for one makes `deploy` refuse the others (BST-2006), so give each stack its own:
+   `ferrum-bastion build nexus --tag <stack>/nexus:<version>`. Keep the old image until you no longer need to
+   go back.
 3. Lock:
 
    ```bash
@@ -137,6 +141,50 @@ With the old versions still running:
   ferrum-edge validate -m database --backup <export>    # -m cp for a control plane
   ```
 
+  The new binary is in the image of the new suite, and the settings are the ones `deploy` gives the running
+  Edge. Put the exports, one file per namespace, into a directory that only you can read.
+
+  - **Compose.** Render the new suite and use its directory (`deploy` has not changed `.bastion/deployed/` yet):
+
+    ```bash
+    ferrum-bastion render --env staging
+    cd rendered/<stack>/staging/<target>
+    docker compose --project-directory . --env-file bastion.env run --rm --no-deps edge validate
+    docker compose --project-directory . --env-file bastion.env run --rm --no-deps \
+      -v <export directory>:/exports:ro edge validate -m database --backup /exports/<namespace>.json
+    ```
+
+  - **Kubernetes.** A pod made from the running Deployment (same Secrets and settings) with the new image,
+    which `ferrum-bastion diff` shows. `k` is defined in [section 5](#5-upgrade-one-environment), and
+    `<release>` is `ferrum-edge` or `ferrum-cp`. The pod has no labels, so no Service sends traffic to it.
+    `--backup` reads only regular files, so the exports go through a temporary Secret, which holds at most
+    1 MiB. Validate larger exports on a host with the new binary and the same settings.
+
+    ```bash
+    edge_check() {   # edge_check <arguments of ferrum-edge>
+      k get deployment -l app.kubernetes.io/instance=<release> -o json |
+        jq --arg image "<new Edge image>" '.items[0].spec.template.spec
+          | del(.topologySpreadConstraints, .affinity) | .restartPolicy = "Never"
+          | .volumes += [{name: "exports", secret: {secretName: "ferrum-edge-exports"}}]
+          | .containers |= [.[0] | .image = $image | .args = $ARGS.positional
+              | .volumeMounts += [{name: "exports", mountPath: "/exports", readOnly: true}]
+              | del(.startupProbe, .livenessProbe, .readinessProbe, .ports, .lifecycle)]
+          | {apiVersion: "v1", kind: "Pod", metadata: {name: "ferrum-edge-check"}, spec: .}' --args -- "$@" |
+        k create -f -
+      k wait --for=jsonpath='{.status.containerStatuses[0].state.terminated}' --timeout=2m pod/ferrum-edge-check
+      k logs ferrum-edge-check
+      k get pod ferrum-edge-check \
+        -o jsonpath='exit status {.status.containerStatuses[0].state.terminated.exitCode}{"\n"}'
+      k delete pod ferrum-edge-check
+    }
+    k create secret generic ferrum-edge-exports --from-file=<export directory>
+    edge_check validate
+    edge_check validate -m database --backup /exports/<namespace>.json    # each namespace; -m cp for ferrum-cp
+    k delete secret ferrum-edge-exports
+    ```
+
+  Success is `Validation passed.` and exit status 0.
+
 - **Nexus.** Follow the "Upgrading to Edge ..." section of ferrum-nexus `docs/operations.md` for
   each Edge version between the two suites. Its checks need the old portal running.
 
@@ -144,14 +192,13 @@ Resolve every finding before you stop anything.
 
 ### From the products of suite 2026.12.0 to their 1.4.0 releases
 
-This is a summary of what the 1.4.0 documents of the products say. It is not an offered upgrade path,
-and nobody has run it with Bastion.
+This is a summary of what the 1.4.0 documents of the products say.
 
 - **Read** "Upgrading to 1.2.0" of the Edge guide and follow it with the 1.4.0 artifacts, then its
   notes for 1.1.0, 1.1.1, 1.2.1, 1.3.0 and 1.4.0. For Nexus, read "Upgrading to Edge v1.4.0" and do
   the checks of its sections for v1.1.0 and v1.2.0 too, all with the 1.4.0 binary of Edge.
 - **No migrations.** Neither Edge nor Nexus adds one between these releases, so step 4 of section 5
-  has nothing to do.
+  has nothing to do. The migrate command then only prints `Schema ready`.
 - **Control planes and data planes** must both be `1.4.0+configsync.r12`. A data plane of 1.0.1 keeps
   its last configuration but gets no new one from a 1.4.0 control plane.
 - **Configurations that Edge 1.4.0 refuses to start with** and 1.0.1 accepted include a PostgreSQL or
@@ -186,6 +233,10 @@ k get deployments    # must list the target's releases
   `ferrum-edge-ferrum-gateway`, and `ferrum-cp` creates `ferrum-cp-ferrum-gateway`. The commands select by
   release (`app.kubernetes.io/instance`) instead.
 
+"The rendered target directory" of the Compose commands is `.bastion/deployed/<stack>/<environment>/<target>`
+beside the stack file: `deploy` keeps there what it deployed last. A `rendered/` directory that you wrote
+with `render` can belong to the other suite.
+
 1. **Stop Nexus, and freeze admin writes to Edge.** Traffic through Edge continues.
 
    | Target | Command |
@@ -211,9 +262,32 @@ k get deployments    # must list the target's releases
      - MySQL: `mysqldump --single-transaction --routines`.
      - MongoDB: `mongodump`.
      - A managed service: a snapshot.
+     - SQLite on Compose: the Nexus image has no `sqlite3`. Copy the whole data directory while Nexus is
+       stopped, with its `-wal` and `-shm` files if there are any (last command below).
    - **The Edge database**, with the same kind of tool. Also keep a `GET /backup` export of every
      namespace: unfiltered, with `X-Ferrum-Namespace` set, and without `X-Data-Source: cached` in the
      response.
+   - **The PostgreSQL that Bastion deploys** (`ownership: managed` on Compose and Kubernetes) holds both
+     databases. On Compose the variables name them. On Kubernetes `BASTION_DATABASES` of
+     `ferrum-postgres-0` lists them: the Edge database is `ferrum`, not `edge`.
+
+     ```bash
+     umask 077
+     # Compose, in the rendered target directory (the second only when Nexus uses PostgreSQL)
+     docker compose --project-directory . --env-file bastion.env exec -T postgres \
+       sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$POSTGRES_DB"' > <backup>/edge.dump
+     docker compose --project-directory . --env-file bastion.env exec -T postgres \
+       sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$NEXUS_DB_NAME"' > <backup>/nexus.dump
+     # Kubernetes, for <database> ferrum and nexus
+     k exec ferrum-postgres-0 -- sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$1"' sh <database> \
+       > <backup>/<database>.dump
+     k exec -i ferrum-postgres-0 -- pg_restore --list < <backup>/<database>.dump
+     # Compose with SQLite
+     docker compose --project-directory . --env-file bastion.env cp nexus:/app/data <backup>/nexus-data
+     ```
+
+     Check the exit status of every command, and that `pg_restore --list` shows tables: a failed
+     `pg_dump` leaves an empty file behind.
    - **The secrets** both used, first of all `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET` and
      `FERRUM_BASIC_AUTH_HMAC_SECRET`, and the old stack file and lock (the commit you will revert to).
 
@@ -229,7 +303,9 @@ k get deployments    # must list the target's releases
    Nexus. Edge applies its migrations as it starts. If the new Nexus release has migrations, its
    server refuses to start, and `deploy` fails at Nexus after its timeout. That failure is expected;
    the Nexus log names the pending migrations. A failure at any other step is not: stop and see
-   [Going back](#going-back). If `deploy` succeeds, no Nexus migration was pending: go to step 5.
+   [Going back](#going-back). If `deploy` was cut off, see
+   [A deployment that was cut off](#a-deployment-that-was-cut-off). If `deploy` succeeds, no Nexus
+   migration was pending: go to step 5.
 
 4. **Migrate the Nexus database.** Stop the new Nexus and wait as in step 1, then run its migrate
    command once, from the new image and with the deployment's own settings.
@@ -303,6 +379,29 @@ ferrum-bastion deploy --env production --confirm production
   `-e bastion_upgrade_backup_confirmed=true` (`ansible/README.md`), but neither playbook stops Nexus
   for a backup or migrates its database: steps 1, 2 and 4 are yours on VMs too.
 
+## A deployment that was cut off
+
+After Ctrl-C, `deploy` ends in order and prints `resume with: ...`. A killed process (SIGKILL, a lost machine) leaves
+things behind. In both cases the environment can run a mix of both suites, and Edge can already
+have migrated its database. `ferrum-bastion history --env <environment>` shows the run, as `running` if it was killed.
+
+1. Check that the old `ferrum-bastion` process and the `helm`, `kubectl` and `docker` processes it started have
+   ended.
+2. On Kubernetes after a kill, look for a release that Helm still counts as busy, and remove only the record
+   of that revision. This starts and stops nothing:
+
+   ```bash
+   k get secrets -l 'owner=helm,status in (pending-install,pending-upgrade,pending-rollback)'
+   k delete secret sh.helm.release.v1.<release>.v<revision>
+   ```
+
+   Without this every later `deploy` fails with `another operation (install/upgrade/rollback) is in progress`. Do
+   not use `helm rollback` here: it would start the old version, perhaps on a migrated database.
+3. After a kill the dead run holds the Kubernetes Lease until it expires (BST-5002), which can take an hour. Add
+   `--force-unlock` to the next `deploy`; `--resume <run-id>` of that run does not need it.
+4. **Forward**: run step 4 of section 5 if Nexus has pending migrations, then deploy again. **Back**: follow
+   [Going back](#going-back); the new Edge may have run, so restore the backup.
+
 ## Going back
 
 - **If neither the new Edge (with a database) nor the Nexus migrate command has run**, for example
@@ -367,6 +466,34 @@ If staging cannot go back, production cannot either. There is no flag that skips
 2. Restore both databases, each into an **empty** database of the same kind, with the tool that took the
    backup (`pg_restore`, `mysql`, `mongorestore`, the managed service's restore, or the SQLite file). If
    the restore creates a new managed instance, point the stack's database secret at it.
+   In the PostgreSQL that Bastion deploys, both databases share one server, so the restore replaces them there.
+   **These commands delete the current databases**: check the dumps first.
+
+   ```bash
+   # Compose, in the rendered target directory: Edge, then Nexus
+   docker compose --project-directory . --env-file bastion.env exec -T postgres sh -ec '
+     dropdb -U "$POSTGRES_USER" "$POSTGRES_DB"
+     createdb -U "$POSTGRES_USER" -O "$POSTGRES_USER" -T template0 "$POSTGRES_DB"
+     exec pg_restore -U "$POSTGRES_USER" --exit-on-error --dbname "$POSTGRES_DB"' < <backup>/edge.dump
+   docker compose --project-directory . --env-file bastion.env exec -T postgres sh -ec '
+     dropdb -U "$POSTGRES_USER" "$NEXUS_DB_NAME"
+     createdb -U "$POSTGRES_USER" -O "$NEXUS_DB_NAME" -T template0 "$NEXUS_DB_NAME"
+     exec pg_restore -U "$POSTGRES_USER" --exit-on-error --dbname "$NEXUS_DB_NAME"' < <backup>/nexus.dump
+   # Kubernetes, for <database> ferrum and nexus
+   k exec -i ferrum-postgres-0 -- sh -ec '
+     dropdb -U "$POSTGRES_USER" "$1"
+     createdb -U "$POSTGRES_USER" -T template0 "$1"
+     exec pg_restore -U "$POSTGRES_USER" --exit-on-error --dbname "$1"' sh <database> < <backup>/<database>.dump
+   # Compose with SQLite: written by the Nexus user, so that Nexus can write to it. A backup that has
+   # -wal and -shm files needs those copied in the same way.
+   docker compose --project-directory . --env-file bastion.env run --rm --no-deps -T nexus sh -ec '
+     rm -f /app/data/nexus.sqlite /app/data/nexus.sqlite-wal /app/data/nexus.sqlite-shm
+     cat > /app/data/nexus.sqlite' < <backup>/nexus-data/nexus.sqlite
+   ```
+
+   `dropdb` refuses while a client is connected; go back to step 1 then. To see the clients, in the same `exec`:
+   `psql -U "$POSTGRES_USER" -d postgres -c "select datname, usename, client_addr from pg_stat_activity where backend_type = 'client backend'"`
+   (the one row for `postgres` is the query itself).
 3. Revert the stack-and-lock commit, both files together, and deploy this environment. `lock` refuses the
    downgrade (BST-2005) as long as the lock on disk names the newer suite, so never re-lock here. The
    reverted lock names the old Nexus image. On Compose with a local build it does not: `deploy` uses the
@@ -393,7 +520,13 @@ catalog built with `scripts/suite-release.py` against fake upstream releases. Th
 - an allowed upgrade re-locks and renders the new digests;
 - a downgrade, a skipped suite and a Nexus image of another commit are refused.
 
-**The procedure in sections 4 and 5 and "Going back" has not been run.** It is derived from the
-products' documentation at their release tags and from Bastion's charts, Compose bundle and systemd
-units. The catalog holds one real suite release today, so no deployment has been upgraded or
-recovered between real releases. [docs/STATUS.md](../STATUS.md) says when one has.
+**The move from 2026.12.0 to 2026.12.1 was run on 2026-12-26**, on throwaway deployments with data, in three
+stacks: Compose with Nexus on PostgreSQL, Compose with Nexus on SQLite, and a one-node kind cluster. Each was upgraded
+and put back from its backup. On Compose and on kind an upgrade was also killed halfway and
+put back. The [record](../qualification/2026-12-26-suite-upgrade.md) has the commands' results and the limits.
+
+**Not exercised:** a move with pending migrations (these two suites have none, so the migrate command had
+nothing to do); VMs; managed Kubernetes, managed databases, and the cloud blueprints; control planes with data
+planes; several targets or nodes; `promotesFrom` and going back through environments; MySQL and
+MongoDB; an autoscaler; production data volumes. For these, sections 4, 5 and "Going back" follow
+the products' documentation at their release tags and Bastion's charts, Compose bundle and systemd units.
