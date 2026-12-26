@@ -21,7 +21,8 @@ rendered/<stack>/<environment>/<target>/
                              # `applicationSuite` when an infrastructure-only run under another
                              # suite kept the application files: the suite those came from
   README.md                  # how to apply this directory WITHOUT Bastion (exact commands)
-  <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI)
+  <bundle files>             # copied verbatim from the repository bundle (embedded in the CLI); Compose
+                             # files name the third-party images the lock pins (ADR-0012)
   <parameter files>          # generated, listed per target type below
 ```
 
@@ -216,7 +217,7 @@ networkPolicy: {enabled: true}
 ### 3.3a Bridge chart `bastion-postgres` values (evaluation only)
 
 ```yaml
-image: {repository: docker.io/library/postgres, digest: "sha256:..."}   # catalog/dependencies.yaml
+image: {repository: docker.io/library/postgres, digest: "sha256:..."}   # the image the suite pins (ADR-0012)
 existingSecret: ferrum-postgres-credentials   # key: postgres-password
 databases: [ferrum, nexus]                     # created at first start
 persistence: {enabled: true, size: 2Gi, storageClass: ""}
@@ -421,7 +422,8 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 
 - `ferrum-stack.lock` (JSON, sorted keys) pins: suite id, `suiteCatalogSha256` (the suite file,
   without `upgradeFrom` and `upgradeEvidence`, the pinned entry of each member product,
-  `dependencies.yaml` and `providers.yaml`; ADR-0012), per product the
+  `dependencies.yaml` without its image list when the suite pins its own images, and
+  `providers.yaml`; ADR-0012), the third-party images, per product the
   version, tag, commit, image digests, binary sha256 values, chart source+sha256 of the vendored
   tree, contracts version, the Bastion version that wrote it, and the sha256 of the normalized
   stack spec. `render`, `plan` and `deploy` refuse to run if the lock is missing or stale unless

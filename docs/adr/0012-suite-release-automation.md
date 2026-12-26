@@ -1,7 +1,7 @@
 # ADR-0012: Several suite releases in one catalog, and a tool that adopts new upstream releases
 
 - Status: accepted
-- Date: 2026-12-07
+- Date: 2026-12-07; amended 2026-12-26 (third-party images belong to a suite)
 
 ## Context
 ADR-0004 makes the catalog the only place a product version, digest or checksum is decided. With
@@ -45,10 +45,31 @@ The CLI also assumed a single suite:
   - `lock` reports a newer current suite (`newerSuite` in `-o json`). It never changes
     `spec.suite` itself (ADR-0004: no automatic upgrades).
 - **`suiteCatalogSha256` replaces `catalogSha256` in the lock.** It covers the selected suite
-  file, the pinned version entry of each member product, `dependencies.yaml` and
-  `providers.yaml`. It leaves out `upgradeFrom` and `upgradeEvidence`, which say who may move to the
+  file, the pinned version entry of each member product, `dependencies.yaml` (its image list only for a
+  suite without its own, see below) and `providers.yaml`. It leaves out `upgradeFrom` and `upgradeEvidence`, which say who may move to the
   suite, not what it deploys. Adding suites or product versions no longer makes other suites' locks stale.
   A lock written before this change reports as stale; `ferrum-bastion lock` rewrites it.
+- **Third-party images belong to a suite** (2026-12-26). PostgreSQL, oauth2-proxy and nginx were pinned
+  once, in `dependencies.yaml`, so a release that only moved PostgreSQL would have made every lock stale.
+  - A suite lists its images under `spec.dependencies.images`: id, purpose, reference by digest,
+    license. The lock and its digest take them from there.
+  - The suites 2026.12.0 and 2026.12.1 were published without a list. They keep using the one in
+    `dependencies.yaml`, which is therefore closed: nothing in it may change. An own list in those two
+    files would change their digest, so `verify-catalog.py` refuses it, and it requires one in every
+    later suite. Locks written by 1.4.0 are kept in `cli/tests/fixtures/locks-1.4.0/` and compared
+    in the unit tests.
+  - A new pin is a new suite: `suite-release.py new <suite> --image <id>=<repository>:<tag>` copies the
+    base suite's list and resolves the new digest. `promote` and `sync` then move the pins outside
+    `catalog/`. A stack moves to it like to any other suite, along `upgradeFrom`.
+  - The Compose bundle names the images of the current suite. `render` replaces them with the locked
+    ones for a stack on another suite; the files of a stack on the same pins stay byte for byte.
+  - The bridge charts are the same for all suites and their tree digests are in every lock, so `sync`
+    leaves the default image of `bastion-postgres` alone. The CLI and the values profiles always set it.
+  - `make catalog-online` expects the tag of a pin to still give the pinned digest for the current
+    suite and candidates. For older suites it asks only whether the digest still exists.
+  - Tool minimums stay shared in `dependencies.yaml`: changing one still makes every lock stale. So does
+    changing anything else in a published suite file except `upgradeFrom` and `upgradeEvidence`: `notes`,
+    `supportStatus` and `endOfSupport` count.
 - **The gateway chart comes from the lock.** Its path is the Edge version's
   `charts[].vendoredPath`, which must lie under `kubernetes/helm/vendor/` (BST-4111).
   - A chart that changed upstream is vendored beside the old one as
