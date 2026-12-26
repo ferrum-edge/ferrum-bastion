@@ -16,14 +16,14 @@
 #      get 403; the request through Edge reaches the handler as the verified gateway.
 #
 # Throwaway CA, certificates and token are generated under tests/integration/alloy/.work/ (inside
-# the repository so Docker Desktop can bind-mount them; git-ignored). Every container, the network
-# and the built image are removed on exit (KEEP_IMAGE=1 keeps the image).
+# the repository so Docker Desktop can bind-mount them; git-ignored). The containers, the network and
+# the image this run created are removed on exit (KEEP_IMAGE=1 keeps the image). The run refuses to
+# start while one of their names is in use, a kept image included.
 #
 # Requires: bash, cargo/rustc (>= 1.94), docker, curl, openssl, python3. Optional: the
 # `ferrum-alloy` CLI (ALLOY_CLI_PATH=path, or on PATH) for an offline `ferrum-alloy check` of
-# alloy.toml and for comparing edge/ with a fresh export. ALLOY_IT_PREFIX names the containers, the
-# network and the image (default bastion-alloy-it). (Not a FERRUM_ALLOY_* name: Alloy rejects unknown FERRUM_ALLOY_* variables at startup,
-# so the service is started with a clean environment below.)
+# alloy.toml and for comparing edge/ with a fresh export. (Not a FERRUM_ALLOY_* name: Alloy rejects
+# unknown FERRUM_ALLOY_* variables at startup, so the service is started with a clean environment below.)
 # Network access is needed for the first cargo build and image pulls.
 #
 # Usage: tests/integration/alloy/run.sh            exit 0 = every check passed, 1 = a check failed
@@ -39,12 +39,11 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/tests/integration/allo
 EDGE_IMAGE="ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
 GFO_IMAGE="ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13"
 
-PREFIX="${ALLOY_IT_PREFIX:-bastion-alloy-it}"
-IMAGE_TAG="${PREFIX}-ref:it"
-C_PLAIN="${PREFIX}"
-C_GW="${PREFIX}-gw"
-C_EDGE="${PREFIX}-edge"
-NETWORK="${PREFIX}-net"
+IMAGE_TAG="bastion-alloy-ref:it"
+C_PLAIN="bastion-alloy-it"
+C_GW="bastion-alloy-it-gw"
+C_EDGE="bastion-alloy-it-edge"
+NETWORK="bastion-alloy-it-net"
 SERVICE_DNS="reference-service.reference-apps.svc.cluster.local"
 GATEWAY_SPIFFE_ID="spiffe://example.org/ns/ferrum/sa/ferrum-gateway"
 INTRUDER_SPIFFE_ID="spiffe://example.org/ns/other/sa/intruder"
@@ -57,6 +56,7 @@ EDGE_PORT=38000
 
 FAILURES=0
 LOCAL_PID=""
+IMAGE_BUILT=0
 
 log() { printf '\n== %s\n' "$*"; }
 
@@ -69,16 +69,30 @@ check() { # check <name> <expected> <actual>
   fi
 }
 
+for name in "container ${C_PLAIN}" "container ${C_GW}" "container ${C_EDGE}" "network ${NETWORK}" "image ${IMAGE_TAG}"; do
+  if docker "${name%% *}" inspect "${name#* }" >/dev/null 2>&1; then
+    echo "run.sh: the Docker ${name} exists already; remove it if it is a leftover of this test" >&2
+    exit 1
+  fi
+done
+rm -rf "${WORK}"
+mkdir -p "${WORK}/certs"
+chmod 0755 "${WORK}"
+
+# Removes by the IDs Docker gave this run, never by name.
 # shellcheck disable=SC2329 # invoked by the EXIT trap below
 cleanup() {
+  local id
   if [[ -n "${LOCAL_PID}" ]] && kill -0 "${LOCAL_PID}" 2>/dev/null; then
     kill -TERM "${LOCAL_PID}" 2>/dev/null || true
     wait "${LOCAL_PID}" 2>/dev/null || true
   fi
-  docker rm -f "${C_PLAIN}" "${C_GW}" "${C_EDGE}" >/dev/null 2>&1 || true
-  docker network rm "${NETWORK}" >/dev/null 2>&1 || true
-  if [[ "${KEEP_IMAGE:-0}" != "1" ]]; then
-    docker image rm -f "${IMAGE_TAG}" >/dev/null 2>&1 || true
+  for id in "${WORK}"/*.cid; do
+    if [[ -s "${id}" ]]; then docker rm -f "$(cat "${id}")" >/dev/null 2>&1 || true; fi
+  done
+  if [[ -s "${WORK}/network.id" ]]; then docker network rm "$(cat "${WORK}/network.id")" >/dev/null 2>&1 || true; fi
+  if [[ "${IMAGE_BUILT}" == "1" && "${KEEP_IMAGE:-0}" != "1" ]]; then
+    docker image rm "${IMAGE_TAG}" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -108,10 +122,6 @@ lock = open(sys.argv[1]).read()
 m = re.search(r'name = "ferrum-alloy"\nversion = "([^"]+)"\nsource = "([^"]+)"', lock)
 print(f"ferrum-alloy {m.group(1)} from {m.group(2)}" if m else "ferrum-alloy not found in Cargo.lock")
 PY
-
-rm -rf "${WORK}"
-mkdir -p "${WORK}/certs"
-chmod 0755 "${WORK}"
 
 log "1. cargo fmt / clippy / build (CARGO_TARGET_DIR=${CARGO_TARGET_DIR})"
 (cd "${SERVICE_DIR}" && cargo fmt --check)
@@ -152,9 +162,10 @@ check "local SIGTERM exit code" 0 "${local_exit}"
 
 log "3. docker build and container probes"
 docker build -q -t "${IMAGE_TAG}" "${SERVICE_DIR}"
+IMAGE_BUILT=1
 check "docker build" 0 0
 check "image user" "65532:65532" "$(docker image inspect -f '{{.Config.User}}' "${IMAGE_TAG}")"
-docker run -d --name "${C_PLAIN}" --read-only --cap-drop ALL --security-opt no-new-privileges \
+docker run -d --cidfile "${WORK}/plain.cid" --name "${C_PLAIN}" --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p "127.0.0.1:${APP_PORT}:8080" -p "127.0.0.1:${MGMT_PORT}:9090" \
   -e FERRUM_ALLOY_MANAGEMENT_BIND=0.0.0.0:9090 \
   -e FERRUM_ALLOY_MANAGEMENT_TOKEN_FILE=/run/secrets/management-token \
@@ -254,8 +265,8 @@ cc=0
 check "compose config --quiet (snippet)" 0 "${cc}"
 
 log "6. Verified gateway identity end to end (Edge -> Alloy over mTLS)"
-docker network create "${NETWORK}" >/dev/null
-docker run -d --name "${C_GW}" --network "${NETWORK}" --network-alias "${SERVICE_DNS}" \
+docker network create "${NETWORK}" > "${WORK}/network.id"
+docker run -d --cidfile "${WORK}/gateway.cid" --name "${C_GW}" --network "${NETWORK}" --network-alias "${SERVICE_DNS}" \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p "127.0.0.1:${GW_APP_PORT}:8080" -p "127.0.0.1:${GW_MGMT_PORT}:9090" \
   -e FERRUM_ALLOY_CONFIG=/etc/alloy/config/alloy.toml \
@@ -277,7 +288,7 @@ check "gateway-mode /hello with gateway SPIFFE id" 200 "$(status "${TLS[@]}" \
 check "gateway-mode management /metrics over TLS without token" 401 "$(status "${TLS[@]}" "https://127.0.0.1:${GW_MGMT_PORT}/metrics")"
 check "gateway-mode management /metrics over TLS with token" 200 "$(status "${TLS[@]}" -H "$(auth_header)" "https://127.0.0.1:${GW_MGMT_PORT}/metrics")"
 
-docker run -d --name "${C_EDGE}" --network "${NETWORK}" --read-only --cap-drop ALL \
+docker run -d --cidfile "${WORK}/edge.cid" --name "${C_EDGE}" --network "${NETWORK}" --read-only --cap-drop ALL \
   --security-opt no-new-privileges -p "127.0.0.1:${EDGE_PORT}:8000" \
   -e FERRUM_MODE=file -e FERRUM_FILE_CONFIG_PATH=/config/resources.yaml -e FERRUM_LOG_LEVEL=info \
   -v "${ALLOY_DIR}/edge/resources.snippet.yaml:/config/resources.yaml:ro" \
