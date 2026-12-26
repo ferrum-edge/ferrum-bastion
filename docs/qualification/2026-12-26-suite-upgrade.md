@@ -54,8 +54,8 @@ and its account is gone. The 200 of the first client proves that its revocation 
 | 18 checks after the upgrade | pass | pass | pass |
 | Stop the writers, restore both databases, revert, `deploy`, `verify` | pass | pass | pass |
 | 20 checks after going back | pass | pass | pass |
-| Second upgrade, cut off | SIGKILL as soon as the new Edge container existed, before Foundry and Nexus started | SIGINT at the same point | SIGKILL during `helm upgrade` of Nexus, after Edge and Foundry |
-| Migrate command of Nexus 1.4.0 on that state | `Schema ready` | `Schema ready` | `Schema ready` |
+| Second upgrade, `deploy` cut off; no migration was running or pending | SIGKILL as soon as the new Edge container existed, before Foundry and Nexus started | SIGINT at the same point | SIGKILL during `helm upgrade` of Nexus, after Edge and Foundry |
+| Afterwards, by hand: migrate command of Nexus 1.4.0 (nothing was pending) | `Schema ready` | `Schema ready` | `Schema ready` |
 | From there | back: restore, revert, `deploy`; `verify` and 18 checks pass; a proxy written after the backup is gone | forward: `deploy --resume`; `verify` and 18 checks pass | back: as Compose A, pass, after the two extra steps below |
 
 ## What failed first
@@ -70,9 +70,29 @@ and its account is gone. The 200 of the first client proves that its revocation 
   took it over. Then Nexus: `another operation (install/upgrade/rollback) is in progress`, because the killed Helm had left
   its revision `pending-upgrade`. After that revision's Secret was deleted, `deploy` passed.
 
-The guide now has the commands for validation, backup and restore that were used here, the database names, and a section
-for a deployment that was cut off. The hint that BST-6004 gives for a pending release was added after the
-runs and has a CLI test only.
+The guide now has commands for validation, backup and restore, the database names, and a section for a deployment that was
+cut off.
+
+## Commands of the guide, rerun after a review
+
+The review changed those commands, so they are not word for word the ones of the runs above. The new ones were taken from the
+text of the guide and run in bash and zsh (the cut-off case in bash only) on throwaway stacks of suite 2026.12.1, deployed with a build of this
+branch. This was not another upgrade.
+
+- **Compose**, Edge and Nexus on PostgreSQL, then Nexus on SQLite. With `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE`,
+  `COMPOSE_PROFILES` and an image variable exported to wrong values, `dc` acted on the right project. Labels, database lookup, stop,
+  dump, list of clients, restore (a changed row was back), SQLite copy and restore (same checksum), migrate command,
+  `deploy` and `verify`: pass.
+- **Private exports.** In a Linux volume with mode 0700 and 0600 files, Edge's own user got `Permission denied`; with `--user`
+  the export was validated, and a bad one gave exit status 1.
+- **kind**, one Edge replica and PostgreSQL, no Nexus (its database was made by hand). `edge_check`: 0 for a good export, 1 for a bad one, a
+  missing file, a missing Deployment and an image that cannot be pulled; it left nothing behind and did not touch a
+  Secret of the old name. The restore was refused while Edge was connected and worked after Edge was stopped.
+- **kind, `deploy` killed during `helm upgrade`.** The Lease named the killed run, `--force-unlock` took it over, BST-6004
+  gave its hint, the lookup listed only the pending revision, and after its removal `deploy` and `verify` passed.
+
+`docker compose` was a wrapper around `docker-compose` here. Not rerun: the suite upgrade itself, the migrate Job and the Nexus
+commands on Kubernetes, a Lease held by another live run, rootless Docker, a referenced database, and everything for VMs.
 
 ## Not covered
 
