@@ -23,8 +23,16 @@ its layers came from the build cache.
 `ferrum-alloy edge export` 1.4.0 writes the same resources as `integrations/alloy/edge/resources.snippet.yaml`.
 Its `--format gitforgeops` tree differs from the committed one in one value: `config.endpoint` of
 `reference-api-otel-tracing` is now `${gh-env-secret:alloc=require}`, to be filled through the GitForgeOps
-secret broker, instead of the collector's address. The committed tree is still the 1.0.0 output;
-GitForgeOps 1.4.0 validated it in both runs.
+secret broker, instead of the collector's address. In both runs the committed tree was still the 1.0.0
+output, and GitForgeOps 1.4.0 validated that one.
+
+### The regenerated GitForgeOps tree, 2026-12-26
+
+At commit `4045dbf` the committed export is that of Alloy 1.4.0. `gitforgeops validate` in the GitForgeOps
+image above, with throwaway certificates and no network, on that tree: exit 0, `Validation passed.`,
+4 resources (1 proxy, 1 upstream, 2 plugin configs).
+
+The rest of `run.sh` (the container build, and the gateway identity end to end) was not repeated.
 
 ## Suite 2026.12.0, 2026-12-06
 

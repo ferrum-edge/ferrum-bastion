@@ -144,8 +144,8 @@ the pinned images:
 - `ferrum-edge validate --mode file` in the Edge image
 - `gitforgeops validate` in the GitForgeOps image
 
-The last recorded run ([RESULTS.md](../../tests/integration/alloy/RESULTS.md)) validated the tree as Alloy
-1.0.0 wrote it, before the placeholder described below.
+[RESULTS.md](../../tests/integration/alloy/RESULTS.md) records the runs. The last complete one used the export
+of Alloy 1.0.0; of the current export, only the GitForgeOps tree has been validated since.
 
 Do not edit them by hand: change the manifest and run
 [`edge/regenerate.sh`](edge/regenerate.sh) with the suite's `ferrum-alloy`. `make test-unit` fails while
@@ -161,7 +161,8 @@ resources except for one value, the `endpoint` of `reference-api-otel-tracing`:
 | `gitforgeops/resources/ferrum/…` | `${gh-env-secret:alloc=require}`, a GitForgeOps credential-broker placeholder |
 
 GitForgeOps refuses to `plan` or `apply` a literal endpoint in that field, so Alloy writes the
-placeholder since 1.4.0 (ferrum-alloy@v1.4.0 `docs/getting-started.md` "Behind Ferrum Edge"). Seed the slot
+placeholder since 1.1.0 (ferrum-alloy@v1.4.0 `CHANGELOG.md`, `docs/getting-started.md` "Behind Ferrum
+Edge"). Seed the slot
 `ferrum/reference-api-otel-tracing/@plugin/otel_tracing/config/endpoint` with the address as GitForgeOps's
 `docs/credential-broker.md` describes; `apply` fails while it is empty.
 

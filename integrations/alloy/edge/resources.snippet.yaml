@@ -9,10 +9,9 @@
 #
 # Provenance: everything below the marker line is the byte-for-byte output of
 #   ferrum-alloy edge export --manifest ../reference-service/ferrum-service.toml
-# with ferrum-alloy-cli v1.4.0 (91bda5f8d2998f38801ab53006fbde9ac3747e8d), and was validated with
-#   ferrum-edge validate --mode file --spec resources.snippet.yaml
-# in the Edge image of the same suite (tests/integration/alloy/RESULTS.md). Do not edit it: change the
-# manifest and run ./regenerate.sh.
+# with ferrum-alloy-cli v1.4.0 (91bda5f8d2998f38801ab53006fbde9ac3747e8d). Do not edit it: change the
+# manifest and run ./regenerate.sh. tests/integration/alloy/RESULTS.md records which export was
+# validated with `ferrum-edge validate --mode file --spec resources.snippet.yaml`, and in which image.
 #
 # Verified gateway identity (SPIFFE), ferrum-alloy@v1.0.0 docs/security.md:19-58:
 #   - Edge presents an X.509-SVID (a client certificate whose single URI SAN is the gateway's
