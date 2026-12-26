@@ -100,7 +100,7 @@ Foundry `http://127.0.0.1:3000` (sign in with `FERRUM_BFF_AUTH_TOKEN`), Nexus `h
 
 Edge only, file mode: `COMPOSE_PROFILES=edge`, `FERRUM_EDGE_MODE=file`,
 `FERRUM_EDGE_CONFIG_FILE=/abs/path/resources.yaml`, and only `edge.env` (without `FERRUM_DB_URL`).
-The digests above are the suite release 2026.12.0 pins in `catalog/`; always take them from the
+The digests above are the pins of the current suite release in `catalog/`; always take them from the
 catalog or your `ferrum-stack.lock`.
 
 Secret files are read by the Compose CLI on the host (mode 0600 is fine). Foundry and Nexus have no

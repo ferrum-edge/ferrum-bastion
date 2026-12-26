@@ -1,7 +1,7 @@
 """Helpers for integrations/migration/onboard.sh (Ferrum Bastion migration-assisted onboarding).
 
 Run with an interpreter that has PyYAML (the one ferrum-migration is installed in has it) and with
-`-I` (isolated mode). Reads ferrum-migration 1.0.1 output; never contacts any network service and
+`-I` (isolated mode). Reads ferrum-migration output; never contacts any network service and
 never writes anywhere except the paths given on the command line.
 
 Upstream facts used here (ferrum-migration v1.0.1 / Ferrum Edge v1.0.1, cited):

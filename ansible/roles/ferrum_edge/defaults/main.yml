@@ -1,7 +1,7 @@
 # ferrum_edge: Ferrum Edge on a Linux host (systemd), from the release binary or the container image.
 #
 # Variables the CLI writes (render contract section 4) come first; their defaults let the role work
-# with hand-written parameters for suite release 2026.12.0 (catalog/products/edge.yaml).
+# with hand-written parameters for the current suite release (catalog/products/edge.yaml).
 ferrum_edge_version: "1.0.1"
 ferrum_edge_install_method: binary # binary | container
 # Full release-asset URL, or the release base URL ending in "/" (the role appends

@@ -14,7 +14,7 @@ Upstream facts are cited as `ferrum-alloy@v1.0.0 <path>:<line>` (tag `v1.0.0`, c
 
 | Path | What it is |
 |---|---|
-| [`reference-service/`](reference-service/) | The Rust service: `Cargo.toml` (git dependency pinned to tag `v1.0.0`; `Cargo.lock` resolves it to `d95e7aec…`), `src/main.rs`, the service manifest `ferrum-service.toml`, a multi-stage `Dockerfile` |
+| [`reference-service/`](reference-service/) | The Rust service: `Cargo.toml` (git dependency pinned to tag `v1.0.0`; `Cargo.lock` records its commit), `src/main.rs`, the service manifest `ferrum-service.toml`, a multi-stage `Dockerfile` |
 | [`kubernetes/`](kubernetes/) | Kustomize base: ServiceAccount, Deployment, Service, NetworkPolicy, ConfigMap from `alloy.toml`. Optional extras: `servicemonitor.yaml` (Prometheus Operator) and `certificates.yaml` (cert-manager) |
 | [`compose/compose.snippet.yaml`](compose/compose.snippet.yaml) | Compose service with a loopback-only port, a read-only root filesystem and a file secret for the management token |
 | [`edge/`](edge/) | Ferrum Edge resources for the service: `resources.snippet.yaml` (one file-mode document) and `gitforgeops/resources/ferrum/…` (the same resources as a GitForgeOps tree). **Customer- or GitForgeOps-owned; Bastion never applies them** |

@@ -150,7 +150,7 @@ variable "entra_administrator" {
 }
 
 variable "password_auth_enabled" {
-  description = "Enable PostgreSQL password authentication. Ferrum Edge v1.0.1 connects only with a URL carrying a password (no Entra token support upstream), so disabling this leaves Edge unable to connect."
+  description = "Enable PostgreSQL password authentication. Ferrum Edge connects only with a URL carrying a password (no Entra token support upstream), so disabling this leaves Edge unable to connect."
   type        = bool
   default     = true
 }

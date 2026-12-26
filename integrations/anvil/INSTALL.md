@@ -1,9 +1,10 @@
 # Installing Ferrum Anvil for Bastion acceptance tests
 
 Bastion uses the headless `anvil` CLI from the official release `anvil-v1.0.0` (commit
-`f0ecc08888ac1efd0eca2a928284bdb44a5c42d8`, published 2026-12-05). Anvil is distributed only as GitHub
-release assets: there is no container image, and it is not on crates.io, Homebrew, winget, Scoop or
-Chocolatey for 1.0.0 (checked 2026-12-06; see `catalog/products/anvil.yaml`).
+`f0ecc08888ac1efd0eca2a928284bdb44a5c42d8`). This page installs the GitHub release assets, whose
+checksums are in `catalog/products/anvil.yaml`. There is no container image. Anvil 1.0.0 is on no package
+index; later releases are also on crates.io (`ferrum-anvil-cli`) and in the Homebrew tap
+`ferrum-edge/tap`.
 
 > **Anvil is never a server workload.** Neither the desktop app nor the CLI is deployed as a service,
 > daemon, sidecar or Kubernetes workload by Bastion, and neither should be. The CLI is a short-lived
@@ -22,7 +23,7 @@ Release URL: `https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvi
 | macOS x86_64 | `anvil-cli-1.0.0-x86_64-apple-darwin.tar.gz` | `bf4285cd647e200a177390f0ab68d3b53e3f77ba36f8831314de40b690159795` |
 | Windows x86_64 | `anvil-cli-1.0.0-x86_64-pc-windows-msvc.zip` | `482a5b6da1646c16e728b828a8642086057da8e66e6cc9fae73dc9caef2a7364` |
 
-Not published for 1.0.0: Linux arm64, Linux musl, Windows arm64, any container image. Each archive holds
+Not published: Linux arm64, Linux musl, Windows arm64, any container image. Each archive holds
 `anvil-cli-1.0.0-<target>/anvil` (`anvil.exe` on Windows) plus `LICENSE`, `LICENSE-COMMERCIAL.md` and
 `THIRD_PARTY_LICENSES.md`; the load worker is the same binary re-launched (`docs/release.md:122-126`).
 Each archive has a CycloneDX SBOM asset `anvil-cli-1.0.0-<target>.cdx.json`.

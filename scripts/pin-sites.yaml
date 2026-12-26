@@ -115,6 +115,11 @@ rules:
     files: [kubernetes/README.md]
     pattern: '(?m)^`(?P<value>[0-9a-f]{40})`\)'
 
+  # The documented default of the Ansible role, next to the default itself.
+  - fact: edge.version
+    files: [ansible/roles/ferrum_edge/meta/argument_specs.yml]
+    pattern: 'default: "(?P<value>\d+\.\d+\.\d+)"'
+
   # The build identity a control plane and its data planes must share.
   - fact: edge.buildIdentity
     files:
@@ -176,7 +181,16 @@ rules:
     pattern: 'ferrum-anvil/releases/download/(?P<value>[^/]+)/'
   - fact: anvil.version
     files: [integrations/anvil/INSTALL.md]
-    pattern: 'anvil-cli-(?P<value>\d+\.\d+\.\d+)-'
+    pattern: '(?:anvil-cli-|Ferrum-Anvil[_-]|--version +# anvil )(?P<value>\d+\.\d+\.\d+)'
+  - fact: anvil.tag
+    files: [integrations/anvil/INSTALL.md, integrations/anvil/README.md]
+    pattern: '(?:gh release download |[Rr]elease\s`)(?P<value>anvil-v\d+\.\d+\.\d+)'
+  - fact: anvil.commit
+    files: [integrations/anvil/INSTALL.md]
+    pattern: '\(commit\s`(?P<value>[0-9a-f]{40})`'
+  - fact: anvil.version
+    files: [docs/migration/README.md, integrations/migration/onboard.sh]
+    pattern: '(?:`anvil` |acc_label="Anvil )(?P<value>\d+\.\d+\.\d+)'
 
   # Alloy reference service (a git dependency; run `cargo update -p ferrum-alloy` after a move).
   - fact: alloy.tag
@@ -189,6 +203,10 @@ rules:
     files: [integrations/alloy/reference-service/Cargo.lock]
     pattern: 'ferrum-alloy\?tag=[^#"]+#(?P<value>[0-9a-f]{40})'
 
+  - fact: alloy.tag
+    files: [integrations/alloy/README.md, integrations/alloy/reference-service/**]
+    pattern: '(?:--tag |pinned to tag `|service \(|built with )(?:Ferrum Alloy )?(?P<value>v\d+\.\d+\.\d+)(?:`;| ferrum-alloy-cli|\)|\.\n)'
+
   # Migration onboarding refuses other ferrum-migrate versions.
   - fact: migration.version
     files: [integrations/migration/onboard.sh]
@@ -196,6 +214,17 @@ rules:
   - fact: migration.version
     files: [docs/migration/README.md]
     pattern: '`ferrum-migrate` \*\*(?P<value>[0-9][^*]*)\*\*'
+  - fact: migration.version
+    files: [docs/migration/README.md]
+    pattern: '(?:edge/ferrum-migration\) |what ferrum-migration )(?P<value>\d+\.\d+\.\d+)(?:, validates| reads)'
+  - fact: edge.version
+    files: [docs/migration/README.md]
+    pattern: 'the pinned Ferrum Edge (?P<value>\d+\.\d+\.\d+) image'
+
+  # The chart that the observability check renders.
+  - fact: edge.tag
+    files: [integrations/observability/README.md, integrations/observability/validate.sh]
+    pattern: 'charts/ferrum-gateway at (?P<value>v\d+\.\d+\.\d+)>'
 
   # The repository's copy of the current Edge version's charts (a changed chart is vendored beside
   # the old one, ADR-0012). Only paths from the repository root: the same path inside a rendered
