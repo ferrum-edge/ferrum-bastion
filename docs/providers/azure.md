@@ -28,7 +28,8 @@ to a real subscription. The Bicep template has not been compiled.
   need those.
 - **HTTP/3 needs the public port to equal Edge's port.** Edge advertises
   `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"` (upstream `docs/http3.md:46`). A balancer that maps
-  443 to 8443 makes clients try QUIC on 8443. The VMSS blueprint and the Bicep VM therefore run
+  443 to 8443 makes clients try QUIC on 8443, unless Edge 1.4.0 or later is told the public port with
+  `FERRUM_HTTP3_ADVERTISED_PORT`, which Bastion does not set. The VMSS blueprint and the Bicep VM therefore run
   Edge on 80/443 directly. A sysctl (`net.ipv4.ip_unprivileged_port_start`) lets the unprivileged
   `ferrum` user bind them. Load balancer rules use `frontend_port == backend_port` with floating
   IP off.
@@ -37,7 +38,7 @@ to a real subscription. The Bicep template has not been compiled.
 
 ## Secrets: `_AZURE` and identities
 
-Edge v1.0.1 resolves `<NAME>_AZURE = https://<vault>/secrets/<name>[/<version>]`
+Edge (read at v1.0.1 and v1.4.0) resolves `<NAME>_AZURE = https://<vault>/secrets/<name>[/<version>]`
 (`docs/configuration.md:29`) only with **client-secret credentials**: `AZURE_TENANT_ID`,
 `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` (upstream `src/secrets/azure.rs`). Managed identity and
 AKS workload identity are **not** supported by `_AZURE`. Bastion does not put long-lived client

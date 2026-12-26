@@ -3,7 +3,7 @@
 # VM: the shared edge-cloud-init install plus the Azure host additions (low-port sysctl and the
 # managed-identity Key Vault helper that feeds Edge's documented <NAME>_FILE settings).
 #
-# Edge v1.0.1 resolves _AZURE references only with a client secret (upstream src/secrets/azure.rs),
+# Edge resolves _AZURE references only with a client secret (src/secrets/azure.rs, v1.0.1 and v1.4.0),
 # so secrets are fetched by the VM's managed identity into tmpfs instead; see
 # terraform/modules/azure/edge-vmss-fleet/files/ferrum-edge-azure-secrets.py.
 

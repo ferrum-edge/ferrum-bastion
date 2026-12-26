@@ -1,9 +1,9 @@
 #!/usr/bin/python3
 """Fetch Ferrum Edge secrets from Azure Key Vault with the VM's managed identity.
 
-Why this exists: Ferrum Edge v1.0.1 resolves `_AZURE` references only with a service
+Why this exists: Ferrum Edge resolves `_AZURE` references only with a service
 principal client secret (ClientSecretCredential reading AZURE_TENANT_ID, AZURE_CLIENT_ID,
-AZURE_CLIENT_SECRET; upstream src/secrets/azure.rs:3-6,85-101). Managed identity is not
+AZURE_CLIENT_SECRET; src/secrets/azure.rs:3-6,85-101 at v1.0.1 and v1.4.0). Managed identity is not
 supported in-process, and shipping a client secret to every VM would defeat the point of a
 managed identity. This one-shot unit therefore uses the instance metadata service (IMDS) to
 obtain a Key Vault token for the fleet's user-assigned identity, reads each declared secret,
