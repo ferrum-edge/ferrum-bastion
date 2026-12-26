@@ -1,7 +1,7 @@
 # Profile: api-management - release ferrum-foundry. Trusted-proxy auth behind oauth2-proxy.
 image:
   repository: docker.io/ferrumedge/ferrum-foundry
-  digest: sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+  digest: sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1
 replicaCount: 2
 edge:
   adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443   # replace "ferrum" with your namespace

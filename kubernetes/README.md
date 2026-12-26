@@ -21,8 +21,8 @@ GitOps examples. `ferrum-bastion render` copies this directory verbatim into
 ## Chart sources and vendoring policy
 
 Ferrum Edge does not publish its charts to any Helm or OCI repository, so Bastion vendors them from
-the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, commit
-`a2974b9f1594de32fec3722612f899946486a8ab`).
+the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.4.0`, commit
+`51db83be5d135b3d0351914a5555d52622a98865`).
 
 - `scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout> [--tag <tag>]` refuses a
   checkout whose HEAD or tag differs from the catalog commit or that has local changes, copies the
@@ -242,8 +242,8 @@ it are what matters); checks that the Ingress certificates are there; and instal
   tr -d '\r\n' <"$OIDC_CLIENT_SECRET_FILE" >secrets/oidc-client-secret
   grep -q '[^[:space:]]' secrets/oidc-client-secret || { echo "$OIDC_CLIENT_SECRET_FILE is empty" >&2; exit 1; }
 
-  NEXUS_REF="$(scripts/build-nexus-image.sh --commit 40e21d0fc16af459f0edb4b773d891421b61129a \
-    --tag ferrum-bastion/nexus:1.0.0-40e21d0 --push "$NEXUS_IMAGE" --platform "$NODE_PLATFORM" |
+  NEXUS_REF="$(scripts/build-nexus-image.sh --commit 0cbc43cff14fa3924f2efdb8cf512d04abd7b6b2 \
+    --tag ferrum-bastion/nexus:1.4.0-0cbc43c --push "$NEXUS_IMAGE" --platform "$NODE_PLATFORM" |
     sed -n 's/.*"reference":"\([^"]*\)".*/\1/p')"
   echo "${NEXUS_REF:?the Nexus build printed no reference}"
 
@@ -286,7 +286,7 @@ it are what matters); checks that the Ingress certificates are there; and instal
   kubectl -n "$NS" get secret foundry-tls portal-tls
   P=kubernetes/helm/values-profiles/api-management
   helm install ferrum-postgres kubernetes/helm/charts/bastion-postgres -n "$NS" -f "$P/ferrum-postgres.yaml" --wait
-  helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway -n "$NS" -f "$P/ferrum-edge.yaml" --wait
+  helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway-v1.4.0 -n "$NS" -f "$P/ferrum-edge.yaml" --wait
   helm install ferrum-foundry kubernetes/helm/charts/ferrum-foundry -n "$NS" -f "$P/ferrum-foundry.yaml" --wait
   helm install ferrum-nexus kubernetes/helm/charts/ferrum-nexus -n "$NS" -f "$P/ferrum-nexus.yaml" \
     --set image.repository="${NEXUS_REF%@*}" --set image.digest="${NEXUS_REF#*@}" --wait

@@ -7,7 +7,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway"
+CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.4.0"
 OUT="$HERE/base/ferrum-gateway.yaml"
 # Render-time Kubernetes version (capabilities only); the chart requires >= 1.29 at install time.
 KUBE_VERSION=1.30.0

@@ -22,10 +22,9 @@
 # Guarantees: never touches production traffic (no DNS, load balancer or source-platform change; ports
 # bind 127.0.0.1 only), never modifies the source configuration (sha256 checked before and after), never
 # writes gateway resources through an admin API (ADR-0005), stops at ferrum-migrate exit 4 unless
-# --accept-review-required. Known v1.0.1 issue handled: the official Edge image environment
-# (FERRUM_MODE=database, FERRUM_PROXY_HTTP_PORT=8000, ...) overrides ferrum.conf and can reopen a
-# disabled plaintext listener (fixed on ferrum-migration main with ferrum.env); this script passes every
-# ferrum.conf setting as explicit container environment (03-config/ferrum.env).
+# --accept-review-required. The official Edge image sets FERRUM_MODE=database and FERRUM_LOG_LEVEL=warn in
+# its environment, which overrides ferrum.conf, so this script passes every setting of the evaluation's
+# ferrum.conf as explicit container environment (03-config/ferrum.env).
 #
 # Exit codes: 0 done (acceptance passed) · 2 usage · 3 ferrum-migrate rejected or failed on the input
 # (its own code is printed) · 4 review required (ferrum-migrate exit 4) · 5 Edge validation failed ·
@@ -34,8 +33,8 @@
 # See docs/migration/README.md for the full guide.
 set -euo pipefail
 
-readonly MIGRATION_VERSION="1.0.1"   # catalog/products/migration.yaml (suite 2026.12.0)
-readonly EDGE_VERSION="1.0.1"        # catalog/products/edge.yaml
+readonly MIGRATION_VERSION="1.4.0"   # catalog/products/migration.yaml (suite 2026.12.1)
+readonly EDGE_VERSION="1.4.0"        # catalog/products/edge.yaml
 readonly EXIT_USAGE=2 EXIT_MIGRATE=3 EXIT_REVIEW=4 EXIT_VALIDATE=5 EXIT_DEPLOY=6 EXIT_ACCEPT=7 EXIT_PREREQ=8
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -522,7 +521,7 @@ secret_args=()
   echo "- \`02-convert/resources.yaml\` sha256 \`$(pylib sha256 "$out/resources.yaml")\`; \`02-convert/ferrum.conf\` sha256 \`$(pylib sha256 "$out/ferrum.conf")\`."
   [ "$eval_tls_paths" = "evaluation_tls_paths=added" ] && echo "- The routes are HTTPS-only and the source names no certificate: \`03-config/ferrum.conf\` (the copy the evaluation validates and runs) adds \`FERRUM_FRONTEND_TLS_CERT_PATH=/cfg/eval.crt\` and \`FERRUM_FRONTEND_TLS_KEY_PATH=/cfg/eval.key\` for the evaluation certificate. Cutover needs the real certificate paths."
   echo "- Listeners after applying ferrum.conf as environment: HTTP $([ "$http_enabled" = true ] && echo "on container port $http_port" || echo "DISABLED (FERRUM_PROXY_HTTP_PORT=0)"); HTTPS $([ "$https_enabled" = true ] && echo "on container port $https_port" || echo "off")."
-  echo "- \`03-config/ferrum.env\` carries every ferrum.conf setting as container environment (v1.0.1 image-env precedence issue)."
+  echo "- \`03-config/ferrum.env\` carries every ferrum.conf setting as container environment, which takes precedence over ferrum.conf."
   [ "$https_enabled" = true ] && echo "- Evaluation TLS: $tls_origin, mounted at the certificate paths ferrum.conf names. Cutover needs the real certificate."
   [ -n "$other_paths" ] && echo "- ferrum.conf also names files for: $other_paths (provide them with --mount)."
   echo
@@ -770,7 +769,7 @@ done <"$cfg/routes.list"
 column -t -s "$(printf '\t')" "$results" >&2 2>/dev/null || cat "$results" >&2
 acc_label="curl route probes (Anvil not used)"
 if [ "$tool" = anvil ] && [ "$anvil_n" -gt 0 ]; then
-  acc_label="Anvil 1.0.0 via integrations/anvil/run-acceptance.sh for $anvil_n route(s) (run-acceptance exit $anvil_rc), curl route probes for the others"
+  acc_label="Anvil 1.4.0 via integrations/anvil/run-acceptance.sh for $anvil_n route(s) (run-acceptance exit $anvil_rc), curl route probes for the others"
 elif [ "$tool" = anvil ]; then
   acc_label="curl route probes (the generated Anvil suite had no route to carry; Anvil not run)"
 fi
@@ -788,15 +787,6 @@ fi
 step "7/8 cutover-plan.md and 8/8 rollback.md"
 route_count="$(wc -l <"$cfg/routes.list" | tr -d ' ')"
 error_list="$(grep '^ERROR' "$out/summary.txt" || true)"
-retry_list="$(pylib retry-proxies "$out/resources.yaml")"
-retry_note=""
-if [ -n "$retry_list" ]; then
-  # shellcheck disable=SC2016  # backticks are Markdown, not command substitution
-  retry_note="$(printf -- '- **This conversion has proxies with a retry policy** (%s), so GitForgeOps v1.0.1 `validate`
-  will reject the imported tree. Do not drop or edit the retry policy to get a passing validation (that
-  changes runtime behaviour); hand off with a GitForgeOps release that contains the fix, qualified for this suite.' \
-    "$(printf '%s\n' "$retry_list" | paste -sd, - | sed 's/,/, /g')")"
-fi
 cat >"$wd/cutover-plan.md" <<EOF
 # Cutover plan: $from -> Ferrum Edge ($name)
 
@@ -818,15 +808,10 @@ Bastion never shifts production traffic and never modifies the source platform.
 - The evaluation ran one file-mode Edge container. Production runs a Bastion-managed, **protected** environment
   (separate stack/environment, \`protected: true\`, approvals) deployed with \`ferrum-bastion deploy\`.
 - Gateway resources in production are owned by GitForgeOps or the customer (ADR-0005). ferrum-migration emits
-  file-mode resources, not GitForgeOps \`kind/spec\` trees. \`gitforgeops import --from-file\` (GitForgeOps
-  v1.0.1, documented for gateway backup files) imports the bundled ferrum-migration examples, but
-  \`gitforgeops validate\` accepts the result only for the NGINX and Traefik examples: the Envoy, Istio and Kong
-  examples carry a retry policy, and GitForgeOps v1.0.1 rejects every imported proxy with \`retry\`
-  (\`retry.backoff: invalid type: map\`, GitForgeOps issue #800, fixed after v1.0.1;
-  tests/integration/migration/RESULTS.md, case I). Neither upstream documents this pairing: import into an
+  file-mode resources, not GitForgeOps \`kind/spec\` trees. \`gitforgeops import --from-file\` is documented for
+  gateway backup files. Neither upstream documents importing ferrum-migration output: import into an
   empty scratch directory, validate **this** tree, review, and land it as a pull request
   (docs/migration/README.md, "Hand-off to GitForgeOps").
-$retry_note
 
 ## 1. Pre-checks (all must be true; record evidence)
 

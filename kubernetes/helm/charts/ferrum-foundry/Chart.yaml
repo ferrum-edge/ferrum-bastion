@@ -5,7 +5,7 @@ description: >-
   Kubernetes artifacts, so Bastion maintains this chart until Ferrum Foundry owns one (ADR-0007).
 type: application
 version: 0.1.0
-appVersion: "1.0.0"
+appVersion: "1.4.0"
 kubeVersion: ">=1.29.0-0"
 home: https://github.com/ferrum-edge/ferrum-foundry
 sources:
@@ -14,5 +14,5 @@ sources:
 keywords: [ferrum, foundry, admin-ui, api-gateway]
 annotations:
   bastion.ferrumedge.com/artifact: bridge-chart
-  bastion.ferrumedge.com/upstream-tag: v1.0.0
-  bastion.ferrumedge.com/upstream-commit: d7a294879693e0dcb3aa35fd7f8a8bd745ec0ddc
+  bastion.ferrumedge.com/upstream-tag: v1.4.0
+  bastion.ferrumedge.com/upstream-commit: bc1e78a0b7f2afbe19eb257d1845a6d3799cd263

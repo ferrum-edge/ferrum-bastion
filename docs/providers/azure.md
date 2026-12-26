@@ -15,7 +15,7 @@ to a real subscription. The Bicep template has not been compiled.
 | [`azure-vmss-fleet`](../../terraform/blueprints/azure-vmss-fleet/README.md) | Edge release binary on a VM Scale Set behind a Standard Load Balancer | experimental; static tests |
 | [`azure-postgres-flexible`](../../terraform/blueprints/azure-postgres-flexible/README.md) | Private PostgreSQL Flexible Server for database mode | experimental; static tests |
 | [`cloud-native/azure`](../../cloud-native/azure/README.md) | Bicep: one VM, NSG, managed identity, the same cloud-init | experimental; **Bicep not compiled** |
-| AKS | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway` (generic Helm path) | not exercised on AKS |
+| AKS | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.4.0` (generic Helm path) | not exercised on AKS |
 
 ## Protocol limits: why a Standard Load Balancer with passthrough
 
@@ -98,7 +98,7 @@ secrets on hosts, so:
 
 ## AKS
 
-Use the vendored upstream chart (`kubernetes/helm/vendor/ferrum-gateway`, unmodified, ADR-0007)
+Use the vendored upstream chart (`kubernetes/helm/vendor/ferrum-gateway-v1.4.0`, unmodified, ADR-0007)
 through Bastion's generic Helm path. Azure-specific values:
 
 ```yaml

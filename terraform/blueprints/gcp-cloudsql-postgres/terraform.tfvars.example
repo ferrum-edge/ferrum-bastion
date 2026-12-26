@@ -7,7 +7,7 @@ stack_name          = "shop"
 environment         = "prod"
 region              = "europe-west1"
 labels              = { team = "platform" }
-ferrum_edge_version = "1.0.1" # unused here; part of the common interface
+ferrum_edge_version = "1.4.0" # unused here; part of the common interface
 
 project_id = "shop-prod-edge"
 

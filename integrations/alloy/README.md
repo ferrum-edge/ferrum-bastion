@@ -14,7 +14,7 @@ Upstream facts are cited as `ferrum-alloy@v1.0.0 <path>:<line>` (tag `v1.0.0`, c
 
 | Path | What it is |
 |---|---|
-| [`reference-service/`](reference-service/) | The Rust service: `Cargo.toml` (git dependency pinned to tag `v1.0.0`; `Cargo.lock` records its commit), `src/main.rs`, the service manifest `ferrum-service.toml`, a multi-stage `Dockerfile` |
+| [`reference-service/`](reference-service/) | The Rust service: `Cargo.toml` (git dependency pinned to tag `v1.4.0`; `Cargo.lock` records its commit), `src/main.rs`, the service manifest `ferrum-service.toml`, a multi-stage `Dockerfile` |
 | [`kubernetes/`](kubernetes/) | Kustomize base: ServiceAccount, Deployment, Service, NetworkPolicy, ConfigMap from `alloy.toml`. Optional extras: `servicemonitor.yaml` (Prometheus Operator) and `certificates.yaml` (cert-manager) |
 | [`compose/compose.snippet.yaml`](compose/compose.snippet.yaml) | Compose service with a loopback-only port, a read-only root filesystem and a file secret for the management token |
 | [`edge/`](edge/) | Ferrum Edge resources for the service: `resources.snippet.yaml` (one file-mode document) and `gitforgeops/resources/ferrum/…` (the same resources as a GitForgeOps tree). **Customer- or GitForgeOps-owned; Bastion never applies them** |
@@ -55,7 +55,7 @@ variables with this prefix.
 
 `ferrum-alloy check --config alloy.toml --features otel,tls,edge` validates a configuration
 offline. Install the CLI with
-`cargo install --locked --git https://github.com/ferrum-edge/ferrum-alloy --tag v1.0.0 ferrum-alloy-cli`.
+`cargo install --locked --git https://github.com/ferrum-edge/ferrum-alloy --tag v1.4.0 ferrum-alloy-cli`.
 `--no-env` ignores the token file, so a non-loopback management bind then reports an error. That
 is expected.
 
@@ -63,16 +63,16 @@ is expected.
 
 ```bash
 cd integrations/alloy/reference-service
-cargo build --release --locked          # MSRV 1.94; upstream tests with 1.98.1 (rust-toolchain.toml)
+cargo build --release --locked          # MSRV 1.94; upstream tests with 1.100.1 (rust-toolchain.toml)
 docker build -t reference-service:0.1.0 .
 ```
 
 The Dockerfile uses two base images, both pinned by digest:
 
-- The builder is `rust:1.98.1-bookworm@sha256:93ce27a8…`, the same image Alloy's own end-to-end
-  build uses (ferrum-alloy@v1.0.0 `examples/edge-observability/Dockerfile:11`).
-- The runtime is `gcr.io/distroless/cc-debian13:nonroot@sha256:29ee7076…`, the base of the Ferrum
-  Edge v1.0.1 image (ferrum-edge@v1.0.1 `Dockerfile.release:16`).
+- The builder is `rust:1.100.1-bookworm@sha256:ee8a3230…`, the same image Alloy's own end-to-end
+  build uses (ferrum-alloy@v1.4.0 `examples/edge-observability/Dockerfile:11`).
+- The runtime is `gcr.io/distroless/cc-debian13:nonroot@sha256:14722696…`, the base of the Ferrum
+  Edge v1.4.0 image (ferrum-edge@v1.4.0 `Dockerfile.release:16`).
 
 The image runs as `USER 65532:65532`, exposes 8080 and contains no secrets. Alloy publishes no
 image of its own (`docs/release.md:124`). Push the image to your registry and reference it by
@@ -186,5 +186,5 @@ kubectl apply -f integrations/alloy/kubernetes/servicemonitor.yaml   # optional,
 - **Container probes.** The image is distroless, so there is no in-container healthcheck command.
   Probe over HTTP instead.
 - **End-user authentication.** No Edge authentication is configured (see above).
-- **Release toolchain.** The Linux image is built with Rust 1.98.1, and the local test builds used
-  the host toolchain (see RESULTS).
+- **Release toolchain.** The Linux image is built with Rust 1.100.1. The recorded runs used Rust 1.98.1
+  and Alloy 1.0.0 (see RESULTS).

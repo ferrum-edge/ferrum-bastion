@@ -149,7 +149,7 @@ if need_tool shellcheck; then
   log "shellcheck rendered install script"
   tpl="$copy/terraform/modules/common/edge-cloud-init/templates/ferrum-edge-install.sh.tftpl"
   mkdir -p "$work/render"
-  expr="base64encode(templatefile(\"$tpl\", { version = \"1.0.1\", url_base = \"https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/\", sha256_x86_64 = \"$(printf '0%.0s' {1..64})\", sha256_aarch64 = \"\" }))"
+  expr="base64encode(templatefile(\"$tpl\", { version = \"1.4.0\", url_base = \"https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.4.0/\", sha256_x86_64 = \"$(printf '0%.0s' {1..64})\", sha256_aarch64 = \"\" }))"
   rendered_b64="$(cd "$work/render" && printf '%s\n' "$expr" | "$tofu_bin" console -no-color)"
   rendered_b64="${rendered_b64#\"}"
   rendered_b64="${rendered_b64%\"}"

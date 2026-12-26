@@ -6,7 +6,7 @@ apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: SuiteRelease
 metadata:
   id: 2026.12.1
-  channel: candidate
+  channel: stable
   published: '2026-12-26'
 spec:
   anchor:

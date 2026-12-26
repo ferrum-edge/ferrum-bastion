@@ -203,12 +203,6 @@ gitops/gitforgeops/tests/run.sh --gfo-checkout <gfo-checkout>
   suite's version (`docs/migration/README.md`). `ANVIL_BIN`, `BASTION_BIN` and `PYTHON_JSONSCHEMA` add
   its optional cases.
 - **Checkouts.** The Migration test refuses a checkout at another commit or with changed fixtures.
-- **GitForgeOps retry guidance.** GitForgeOps 1.0.1 rejects an imported `retry.backoff`; later releases
-  accept it (GitForgeOps #800). The test expects whichever fits the suite's release, and fails while the
-  cutover plan still names v1.0.1. When GitForgeOps moves past 1.0.1, remove the limitation from
-  `integrations/migration/onboard.sh`, `integrations/migration/lib/onboard_lib.py` and
-  `docs/migration/README.md`. `tests/unit/test_migration_retry_proxies.py` tests only the function
-  `retry_proxies` of that library: delete the two together.
 
 Then, in the same pull request:
 

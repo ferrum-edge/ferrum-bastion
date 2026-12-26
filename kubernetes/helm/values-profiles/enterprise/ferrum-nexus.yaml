@@ -1,7 +1,7 @@
 # Profile: enterprise - release ferrum-nexus. REFERENCED managed PostgreSQL (Secret
 # ferrum-nexus-db). One active instance (upstream rule); a standby is an operator procedure.
 # Nexus publishes no image. Build it from the tagged commit (scripts/build-nexus-image.sh
-# --commit 40e21d0fc16af459f0edb4b773d891421b61129a --tag ferrum-bastion/nexus:1.0.0-40e21d0
+# --commit 0cbc43cff14fa3924f2efdb8cf512d04abd7b6b2 --tag ferrum-bastion/nexus:1.4.0-0cbc43c
 # --push <your registry>/ferrum-nexus) and put
 # YOUR registry repository and the printed digest here.
 image:

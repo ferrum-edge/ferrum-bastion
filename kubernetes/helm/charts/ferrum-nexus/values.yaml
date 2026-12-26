@@ -2,7 +2,7 @@
 #
 # The first block is the interface the ferrum-bastion CLI writes (render contract 3.3). Every
 # other key is a Bastion extension with a safe default; see README.md. Every environment
-# variable this chart sets exists in ferrum-nexus v1.0.0 server/src/config/index.ts (cited inline
+# variable this chart sets exists in ferrum-nexus v1.4.0 server/src/config/index.ts (cited inline
 # in templates/deployment.yaml).
 #
 # Fixed by the chart (not values): replicas 1 and strategy Recreate. Upstream requires exactly

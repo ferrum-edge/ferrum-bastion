@@ -58,10 +58,10 @@ variables {
   subnet_id           = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-net/providers/Microsoft.Network/virtualNetworks/vnet/subnets/edge"
   stack_name          = "demo"
   environment         = "prod"
-  ferrum_edge_version = "1.0.1"
+  ferrum_edge_version = "1.4.0"
   ferrum_edge_binary_sha256 = {
-    x86_64  = "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
-    aarch64 = "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+    x86_64  = "44d03cea153ec9db9d6274de3eb87940c986a3940b72a7656a98f44ed33ac557"
+    aarch64 = "577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f"
   }
   admin_ssh_public_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC9ETMDEkKHSLLrWhW4Mbrj7ZRDHVhQAxY5C3s0bTVwj/sXPXf9eAZSnq5+LwJXoykP9mNlBXoNwApqB6KeFH2ZjEpzqm9c9AQvGuLe1DAUsNn/lffCyWif7Gb2H/YC3Vw8oVgOA4l0dISPryHDf0wrtsWkG+aBcNuJIOz++UsYPaPsYb6vywUFSfaXP0+jtPeKTxpC/4jIuti1BBZKTgPF0+w0owX7NvlA69/ES5HdOWCfeiKxTTJdwB+fT0bB1XAQzmCbBLngKHBLao3e1/UuqUTC5vA5WTHr1fqBF5U5iuwA8UP9tG4u91HDUv1Dk2nFrSZAQq6ifEi9w/bcH4eB ferrum-bastion-test-only" # test-only key; private half discarded
   proxy_ingress_cidrs  = ["0.0.0.0/0"]

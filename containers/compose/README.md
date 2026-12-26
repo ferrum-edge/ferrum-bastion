@@ -79,16 +79,16 @@ BASTION_SECRETS_DIR=$SECRETS
 BASTION_STACK=demo
 COMPOSE_PROFILES=edge,postgres,foundry,nexus
 COMPOSE_PROJECT_NAME=demo_dev
-FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973
 FERRUM_EDGE_MODE=database
-FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b
+FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1
 FERRUM_NEXUS_DB_DRIVER=postgres
-FERRUM_NEXUS_IMAGE=ferrum-bastion/nexus:1.0.0-40e21d0
+FERRUM_NEXUS_IMAGE=ferrum-bastion/nexus:1.4.0-0cbc43c
 EOF
 
 # Nexus publishes no image: build it from the exact release commit (prints the local image id).
-../../scripts/build-nexus-image.sh --commit 40e21d0fc16af459f0edb4b773d891421b61129a \
-  --tag ferrum-bastion/nexus:1.0.0-40e21d0
+../../scripts/build-nexus-image.sh --commit 0cbc43cff14fa3924f2efdb8cf512d04abd7b6b2 \
+  --tag ferrum-bastion/nexus:1.4.0-0cbc43c
 
 docker compose --env-file bastion.env up -d --wait
 docker compose --env-file bastion.env ps

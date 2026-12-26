@@ -65,7 +65,7 @@ cd ~/ferrum-demo
 [`examples/local-compose/ferrum-stack.yaml`](../../examples/local-compose/ferrum-stack.yaml)
 declares:
 
-- suite `2026.12.0` and profile `local`;
+- suite `2026.12.1` and profile `local`;
 - Edge in `database` mode, backed by the managed `postgres` service of the Compose bundle;
 - Foundry enabled (static auth, evaluation only);
 - one environment `dev` with one `compose` target `local`, bound to `127.0.0.1`, with ports
@@ -220,7 +220,7 @@ metadata:
   name: h3demo
   organization: example
 spec:
-  suite: "2026.12.0"
+  suite: "2026.12.1"
   profile: local
   products:
     edge:

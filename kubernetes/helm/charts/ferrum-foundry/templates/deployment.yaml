@@ -62,7 +62,7 @@ spec:
             - name: http
               containerPort: {{ $httpPort }}
               protocol: TCP
-          # Every variable below is read by ferrum-foundry v1.0.0 server/config.ts.
+          # Every variable below is read by ferrum-foundry v1.4.0 server/config.ts.
           env:
             # config.ts:455 - production checks (static refusal, https admin URL, Secure cookies).
             - name: NODE_ENV

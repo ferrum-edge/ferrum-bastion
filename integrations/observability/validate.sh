@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validate the observability examples with the official tools, run from pinned images.
 #
-#   integrations/observability/validate.sh [--chart <path to charts/ferrum-gateway at v1.0.1>]
+#   integrations/observability/validate.sh [--chart <path to charts/ferrum-gateway at v1.4.0>]
 #
 # Checks (each prints PASS/FAIL; the script exits non-zero if any check fails):
 #   1. promtool check config          prom/prometheus (digest below)
@@ -15,7 +15,7 @@ set -euo pipefail
 
 PROMETHEUS_IMAGE="docker.io/prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
 OTELCOL_IMAGE="docker.io/otel/opentelemetry-collector-contrib:0.161.0@sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1"
-EDGE_IMAGE="docker.io/ferrumedge/ferrum-edge:v1.0.1@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631"
+EDGE_IMAGE="docker.io/ferrumedge/ferrum-edge:v1.4.0@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
 CRD_SCHEMA_LOCATION='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -88,7 +88,7 @@ if [[ -n "$chart" ]]; then
     echo "SKIP  helm not installed"
   fi
 else
-  echo "SKIP  helm template (pass --chart <charts/ferrum-gateway at v1.0.1>)"
+  echo "SKIP  helm template (pass --chart <charts/ferrum-gateway at v1.4.0>)"
 fi
 set -e
 

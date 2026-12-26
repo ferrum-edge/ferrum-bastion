@@ -15,7 +15,7 @@ spec:
       license: MIT
     - id: nginx
       purpose: TLS-terminating reverse proxy for single-host compose deployments; same pin as the Foundry starter
-      reference: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+      reference: docker.io/library/nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
       license: BSD-2-Clause
   tools:
     # Orchestrated, never bundled. Minimum versions are the oldest Bastion CI exercises.

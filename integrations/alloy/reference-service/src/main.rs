@@ -1,4 +1,4 @@
-//! Ferrum Bastion reference service: the smallest useful Ferrum Alloy v1.0.0
+//! Ferrum Bastion reference service: the smallest useful Ferrum Alloy v1.4.0
 //! service to deploy behind Ferrum Edge.
 //!
 //! Everything operational comes from Alloy itself (ferrum-alloy@v1.0.0

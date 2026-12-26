@@ -1,9 +1,9 @@
 # EXPERIMENTAL - NOT QUALIFIED BY BASTION (no e2e evidence; see kubernetes/README.md).
 #
 # Gateway API objects served by Ferrum itself. Facts (ferrum-edge v1.0.1, a2974b9):
-#   - The ferrum-gateway chart (kubernetes/helm/vendor/ferrum-gateway) has NO Gateway API or
+#   - The ferrum-gateway chart (kubernetes/helm/vendor/ferrum-gateway-v1.4.0) has NO Gateway API or
 #     Ingress templates (v1.4.0 adds only an optional Role for listener Secrets), and its database/file/cp modes do not watch Gateway API.
-#   - Gateway API control lives in the ferrum-mesh control plane (kubernetes/helm/vendor/ferrum-mesh,
+#   - Gateway API control lives in the ferrum-mesh control plane (kubernetes/helm/vendor/ferrum-mesh-v1.4.0,
 #     controlPlane.enabled=true, controlPlane.rbac.gatewayApi=true). It renders GatewayClass `ferrum`
 #     with the fixed controllerName `ferrum.io/gateway-controller` (gatewayClass.create) and
 #     translates Gateways/Routes into configuration for Ferrum data planes

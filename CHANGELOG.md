@@ -14,7 +14,7 @@ carries the version of the products it was released with; there is no 1.0 to 1.3
 
 What it does:
 
-- **One suite of pinned products.** New stacks start on suite `@SUITE@`: Edge, Foundry, Nexus and the
+- **One suite of pinned products.** New stacks start on suite `2026.12.1`: Edge, Foundry, Nexus and the
   other Ferrum products at 1.4.0, by image digest or checksum, in a lockfile you review and commit.
 - **Plan, deploy, check.** `plan` shows the steps, `deploy` runs the native tools and can resume after a
   failure, and `verify` and `drift` compare what runs with what was deployed. What could not be checked

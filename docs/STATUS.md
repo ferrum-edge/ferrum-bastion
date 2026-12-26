@@ -4,7 +4,7 @@ The single implementation-status document for Ferrum Bastion (ADR-0009). It says
 was exercised against real infrastructure, and what does not exist. A change that adds, removes or
 re-qualifies a capability updates this file in the same commit.
 
-Last updated: 2026-12-25 (version 1.4.0; suite release `2026.12.0`). A version is released only when
+Last updated: 2026-12-26 (version 1.4.0; suite release `2026.12.1`). A version is released only when
 the [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists it.
 
 Status words follow ADR-0009 ([qualification.md](architecture/qualification.md)):
@@ -18,7 +18,7 @@ Status words follow ADR-0009 ([qualification.md](architecture/qualification.md))
 - **unsupported**: not planned.
 
 Nothing is **qualified**. Upgrades and rollbacks are procedures on the stack file (ADR-0011), and
-the catalog holds a single suite release, so no upgrade between real releases can be exercised yet.
+the upgrade from suite 2026.12.0 to 2026.12.1 was not exercised, so it is not offered.
 
 A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --check` is not counted
 as evidence of a working deployment anywhere in this document.
@@ -36,7 +36,8 @@ standalone Compose bundle run from `b0ebb7b` in
 [qualification/2026-12-08-local-35.md](qualification/2026-12-08-local-35.md), one arm64 workstation,
 no cloud).
 
-These runs used the PostgreSQL image pinned before 2026-12-25. The image pinned now has the same
+These runs deployed suite 2026.12.0; no recorded run has deployed suite 2026.12.1 yet. They used
+the PostgreSQL image pinned before 2026-12-25. The image pinned now has the same
 PostgreSQL 16.16 on a newer Alpine Linux (3.25.1 instead of 3.24.4); no recorded run has used it.
 
 ## CLI commands
@@ -137,8 +138,8 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 |---|---|
 | Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides (except `products.nexus.image`, which is stack-wide: BST-3026) | implemented |
 | Lockfile with digests, contract versions and a stack digest | implemented; the catalog digest covers only the selected suite's facts, so adding suites leaves other locks valid (ADR-0012). |
-| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds one real suite. An `upgradeFrom` entry needs a recorded rehearsal (`make catalog` checks the record); there is none. |
-| Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. No new upstream release has been adopted with it yet. |
+| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds two real suites without an upgrade path between them. An `upgradeFrom` entry needs a recorded rehearsal (`make catalog` checks the record); there is none. |
+| Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. Suite 2026.12.1 was made with it. |
 | Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
 | Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
 | Deployment lock (Compose: state directory; Kubernetes: a Lease, never one without this stack environment's ownership labels, BST-5308) | implemented |

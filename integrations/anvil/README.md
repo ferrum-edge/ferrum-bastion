@@ -1,7 +1,7 @@
 # Ferrum Anvil acceptance integration
 
 Bastion runs the [Ferrum Anvil](https://github.com/ferrum-edge/ferrum-anvil) CLI (`anvil`, release
-`anvil-v1.0.0`, catalog `catalog/products/anvil.yaml`) after a deployment to check that a Ferrum Edge
+`anvil-v1.4.0`, catalog `catalog/products/anvil.yaml`) after a deployment to check that a Ferrum Edge
 gateway answers, and optionally to run a bounded load test. Anvil is a workstation and CI tool: it is
 never deployed as a server workload (see [INSTALL.md](INSTALL.md)).
 

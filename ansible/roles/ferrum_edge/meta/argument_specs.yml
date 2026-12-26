@@ -9,7 +9,7 @@ argument_specs:
     options:
       ferrum_edge_version:
         type: str
-        default: "1.0.1"
+        default: "1.4.0"
         description: Ferrum Edge release (render contract section 4).
       ferrum_edge_install_method:
         type: str

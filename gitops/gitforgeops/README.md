@@ -1,7 +1,7 @@
 # GitForgeOps bootstrap
 
 `bootstrap.sh` prepares a GitHub repository for
-[Ferrum GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops) v1.0.1. That repository is how
+[Ferrum GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops) v1.4.0. That repository is how
 gateway resources are managed for a Bastion-deployed Ferrum Edge.
 
 By default the script **only prints a plan**. It changes nothing and makes no network call. Acting needs
@@ -88,7 +88,7 @@ upstream validation · `5` an execute step failed · `8` prerequisite missing.
 ## What the plan contains
 
 1. **Copy at the release commit** (GitForgeOps `release/README.md`, "Adopt the immutable source/template revision"): `git clone --no-checkout`, check
-   that `v1.0.1` resolves to `a8e5757b1092228a3aa8e8e170c020801f76e476`, `git archive` that commit into a new
+   that `v1.4.0` resolves to `0b3d0eb1b77e74097b4bf9b7e378f3c762c479bd`, `git archive` that commit into a new
    tree, `git init`, `gh repo create OWNER/REPO --<visibility> --source . --push`, then
    `template_update.py detect-baseline --write`.
    - `gh repo create --template` (the "Use this template" button) is deliberately **not** used. GitHub copies
@@ -151,7 +151,7 @@ authority is the parser in `src/config/repo_config.rs`, which is strict: an unkn
 promotion`. The script therefore validates against the real parser.
 
 `--validate-config` runs the pinned image
-`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:3342387d…` with `--network none`, read-only, as your
+`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dc…` with `--network none`, read-only, as your
 uid. It runs `gitforgeops envs --format json` (which must list exactly the requested environments) and then
 `gitforgeops --env E validate` for each environment.
 
@@ -206,5 +206,5 @@ throwaway repository.
 
 ## Tests
 
-`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.0.1>` runs dry runs,
+`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.4.0>` runs dry runs,
 plus `--execute` with stubbed tools only (T8). Results: [tests/RESULTS.md](tests/RESULTS.md).
