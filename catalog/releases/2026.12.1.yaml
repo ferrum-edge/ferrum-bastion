@@ -58,7 +58,9 @@ spec:
       declares:
         edge: 1.4.0
       source: ferrum-migration@v1.4.0 README.md (prose, confirmed by the maintainer)
-  upgradeFrom: []
+  upgradeFrom: ["2026.12.0"]
+  upgradeEvidence:
+    "2026.12.0": "docs/qualification/2026-12-26-suite-upgrade.md"
   supportStatus: supported
   endOfSupport: null
   notes:

@@ -252,6 +252,10 @@ new stacks can use it. That is a complete release. A path is added only after so
    The check reads the record; it cannot tell whether the record is true. That is the reviewer's job.
 4. Update `docs/STATUS.md` and the last section of [upgrading](upgrading.md).
 
+Never write in a suite's `notes` whether an upgrade is offered. The notes count towards the digest that every
+lock of the suite records, so they cannot change after the release; `upgradeFrom` and
+`upgradeEvidence` do not count. The note of 2026.12.1 that no upgrade is offered is such a leftover.
+
 Adding a path later does not make the lock of a stack already on `<new>` stale.
 
 ## 8. Older suites

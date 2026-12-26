@@ -18,7 +18,8 @@ Status words follow ADR-0009 ([qualification.md](architecture/qualification.md))
 - **unsupported**: not planned.
 
 Nothing is **qualified**. Upgrades and rollbacks are procedures on the stack file (ADR-0011), and
-the upgrade from suite 2026.12.0 to 2026.12.1 was not exercised, so it is not offered.
+the upgrade from suite 2026.12.0 to 2026.12.1, with its recovery, was exercised once, on Docker Compose and on a one-node
+kind cluster ([record](qualification/2026-12-26-suite-upgrade.md)).
 
 A successful `render`, `helm template`, `tofu validate` or `ansible-playbook --check` is not counted
 as evidence of a working deployment anywhere in this document.
@@ -52,8 +53,8 @@ commands are not advertised; running them is a usage error (exit 2).
 | `inventory`, `catalog`, `history` | implemented | Read-only. `inventory` applies `--env` and `--target` (unknown names are errors) and shows the rollout waves `plan` uses. `catalog suites` marks the current suite (the newest stable, supported one, which `init` uses) and, in JSON, each suite's `upgradeFrom`. CLI tests. |
 | `build nexus` | implemented | Builds the Nexus image from an upstream commit (Nexus publishes no image). Takes the current suite only without a stack; a stack that is missing where named, unreadable or invalid stops it before anything is built. CLI tests only; the image used by the e2e suites was built with `scripts/build-nexus-image.sh`. |
 | `scale` | **absent** (ADR-0011) | Change replica or instance counts in the stack, then `deploy`/`apply`. |
-| `upgrade` | **absent** (ADR-0011) | Change `spec.suite`, build Nexus, run `lock`, review `diff`/`plan`, `deploy`; the operator stops Nexus, backs up and runs its migrate command ([upgrading](guides/upgrading.md)). Never automatic. **No suite lists an upgrade path, and the procedure has not been run.** |
-| `rollback` | **absent** (ADR-0011) | Revert the stack and lock commit, then `deploy`. Forward-only schema migrations need the pre-upgrade database backup. |
+| `upgrade` | **absent** (ADR-0011) | Change `spec.suite`, build Nexus, run `lock`, review `diff`/`plan`, `deploy`; the operator stops Nexus, backs up and runs its migrate command ([upgrading](guides/upgrading.md)). Never automatic. Run once, 2026.12.0 to 2026.12.1, on Compose and kind, with no migration pending ([record](qualification/2026-12-26-suite-upgrade.md)); not on VMs or in a cloud. |
+| `rollback` | **absent** (ADR-0011) | Revert the stack and lock commit, then `deploy`. Forward-only schema migrations need the pre-upgrade database backup. Run on Compose and kind, also after a killed upgrade (same record). |
 | `backup`, `restore` | **absent** (ADR-0011) | Use the database service's own backups and Edge's `GET /backup`. `validate` refuses `spec.backup.enabled: true`. |
 | `migrate` | **absent** as a CLI command (ADR-0011) | The migration onboarding script covers it ([Products](#products)). |
 | `adopt` | **absent** (ADR-0011) | Brownfield infrastructure is referenced with `ownership: existing` and never modified ([Cross-cutting](#cross-cutting-capabilities)). |
@@ -73,7 +74,7 @@ From `catalog/providers.yaml` (the CLI refuses `planned` and `unsupported` with 
 
 | Target / provider | Status | Exercised | Not exercised |
 |---|---|---|---|
-| Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy, resume after a port collision). | Nexus through the CLI; the production overlay. |
+| Docker Compose (single host) | partial | Bundle: tests/e2e/compose. CLI: tests/e2e/cli/compose.sh (deploy, verify, idempotency, drift, leak scan, HTTP/3, destroy, resume after a port collision). Nexus (PostgreSQL and SQLite) through the CLI, a suite upgrade and its recovery: [record](qualification/2026-12-26-suite-upgrade.md). | The production overlay. |
 | Generic Kubernetes (Helm) | partial | Bundle on kind: tests/e2e/kubernetes. CLI on kind: tests/e2e/cli/kind.sh. The shipped `examples/kubernetes-evaluation` on kind: tests/e2e/cli/kind-example.sh (last local run 2026-12-26). | Managed clusters (EKS, AKS, GKE), cert-manager, Ingress controllers, ExternalSecrets against real providers. |
 | Linux VMs / bare metal (Ansible, systemd) | partial | Role converge, drift and remove into a systemd container (tests/integration/ansible); `upgrade.yml` ran at the same version only (health-gated, `changed=0`, a no-op). A host without an ownership record that already holds Ferrum files (any product role's configured paths) or a running or installed Ferrum unit is refused unless `bastion_adopt_host=true` (tested on the controller against fixture directories and fixture unit states, and in the container). | The CLI VM path against real hosts (fake runner only); the container install method; an upgrade between two versions. |
 | AWS | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy. | Any real apply. |
@@ -126,7 +127,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 |---|---|
 | Stack schema `bastion.ferrumedge.com/v1alpha1`, profiles, environment overrides (except `products.nexus.image`, which is stack-wide: BST-3026) | implemented |
 | Lockfile with digests, contract versions and a stack digest | implemented; the catalog digest covers only the selected suite's facts, so adding suites leaves other locks valid (ADR-0012). |
-| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases only. The catalog holds two real suites without an upgrade path between them. An `upgradeFrom` entry needs a recorded rehearsal (`make catalog` checks the record); there is none. |
+| Several suite releases, upgrade paths (`upgradeFrom`) and the current suite | implemented (ADR-0012); exercised with a two-suite catalog built from fake upstream releases and with the two real suites. The catalog holds two real suites, and 2026.12.1 lists 2026.12.0 in `upgradeFrom`. An entry needs a recorded rehearsal (`make catalog` checks the record). |
 | Adopting upstream releases (`scripts/suite-release.py`, `scripts/pin-sites.yaml`) | implemented: resolves catalog entries from published releases, writes candidate suites, moves every pin outside `catalog/` (`make catalog` fails on a pin left behind). Unit tests against a fake upstream (`tests/unit/test_suite_release.py`); against the real upstream it re-derives every pinned version of suite 2026.12.0 identically. Suite 2026.12.1 was made with it. |
 | Secrets by reference (generate, env, file, kubernetes, externalSecret, aws, azure, gcp, vault, sops) | implemented; generated values live in a 0700 store under `.bastion/` (files 0600) and never reach rendered files, plans, history or output (leak scans in both CLI e2e suites). |
 | Protected environments | implemented: `--confirm <env>` for deploy, `--allow-protected` for destroy, no `--update-lock`. |
