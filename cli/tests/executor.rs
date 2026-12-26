@@ -1549,8 +1549,8 @@ fn kubernetes_lease_is_taken_atomically() {
     assert!(find(&fake.calls(), LEASE_RELEASE).is_empty());
 }
 
-/// The Lease step can fail (timeout, interrupt) after `kubectl create` succeeded server-side: the
-/// release still runs, holder-checked, and is not stopped by the interrupt.
+/// Helm refuses a release whose newest revision a killed run left `pending-*`: BST-6004 then says how
+/// to clear it, and says nothing of the kind for other Helm failures.
 #[test]
 fn kubernetes_deploy_explains_a_release_that_a_killed_run_left_pending() {
     let f = k8s_fixture();
@@ -1575,6 +1575,8 @@ fn kubernetes_deploy_explains_a_release_that_a_killed_run_left_pending() {
     }
 }
 
+/// The Lease step can fail (timeout, interrupt) after `kubectl create` succeeded server-side: the
+/// release still runs, holder-checked, and is not stopped by the interrupt.
 #[test]
 fn kubernetes_lease_is_released_when_its_step_fails_after_the_create() {
     let f = k8s_fixture();
