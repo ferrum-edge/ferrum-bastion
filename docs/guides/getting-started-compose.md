@@ -305,7 +305,7 @@ Tear it down with `ferrum-bastion destroy --env dev --confirm dev --delete-data`
 Nexus publishes no container image. On Compose the CLI can use a local build:
 
 ```bash
-ferrum-bastion build nexus          # builds from the catalog-pinned commit; records .bastion/builds/nexus-1.0.0.json
+ferrum-bastion build nexus          # builds from the catalog-pinned commit; records .bastion/builds/nexus-<version>.json
 ```
 
 Then set `products.nexus.enabled: true`, run `ferrum-bastion lock` and deploy. Without a build or a
