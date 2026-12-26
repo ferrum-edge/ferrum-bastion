@@ -107,6 +107,14 @@ rules:
     files: [tests/terraform/common/edge_cloud_init.tftest.hcl]
     pattern: 'mirror\.example\.internal/ferrum-edge/(?P<value>[0-9][^/]*)/'
 
+  # The release the vendored charts come from.
+  - fact: edge.tag
+    files: [kubernetes/README.md]
+    pattern: '\(ferrum-edge `(?P<value>v[0-9][^`]*)`, commit'
+  - fact: edge.commit
+    files: [kubernetes/README.md]
+    pattern: '(?m)^`(?P<value>[0-9a-f]{40})`\)'
+
   # The build identity a control plane and its data planes must share.
   - fact: edge.buildIdentity
     files:

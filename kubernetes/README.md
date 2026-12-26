@@ -24,7 +24,7 @@ Ferrum Edge does not publish its charts to any Helm or OCI repository, so Bastio
 the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, commit
 `a2974b9f1594de32fec3722612f899946486a8ab`).
 
-- `scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout> [--tag v1.0.1]` refuses a
+- `scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout> [--tag <tag>]` refuses a
   checkout whose HEAD or tag differs from the catalog commit or that has local changes, copies the
   tracked files of `charts/ferrum-gateway` and `charts/ferrum-mesh`, proves every file equals the git
   blob at that commit, and writes `UPSTREAM.md` (repository, tag, commit, date, per-file sha256).
@@ -70,16 +70,21 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.0.1`, co
 
 ## HTTP/3 (QUIC) port rule
 
-**The UDP port clients reach must equal `FERRUM_PROXY_HTTPS_PORT`.** Once its QUIC listener is
-live, Edge adds `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"; ma=86400` to HTTP/1.1 and HTTP/2
-responses (ferrum-edge v1.0.1 `docs/http3.md:44-49`, `src/proxy/mod.rs:11262-11266`).
-`docs/configuration.md` has no setting to advertise a different port. The vendored chart sets
-`FERRUM_PROXY_HTTPS_PORT` from `ports.proxyHttps` (default 8443). It publishes the Service TCP
-`https` and UDP `https-quic` ports on `service.httpsPort` (default 443). So with the chart defaults, a client that connects to 443 is told
-to switch to UDP 8443 on the load balancer, where nothing listens. The QUIC attempt fails, clients
-stay on TCP, and HTTP/3 is never used, without any error on the server.
+**Bastion keeps the UDP port clients reach equal to `FERRUM_PROXY_HTTPS_PORT`.** Once its QUIC
+listener is live, Edge adds `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"; ma=86400` to HTTP/1.1 and
+HTTP/2 responses (ferrum-edge v1.0.1 `docs/http3.md:44-49`, `src/proxy/mod.rs:11262-11266`). The
+vendored chart sets `FERRUM_PROXY_HTTPS_PORT` from `ports.proxyHttps` (default 8443). It publishes
+the Service TCP `https` and UDP `https-quic` ports on `service.httpsPort` (default 443).
 
-With this chart, **`service.httpsPort` must equal `ports.proxyHttps`**. Profile
+- **Edge 1.0.1** has no setting to advertise another port. With the chart defaults, a client that
+  connects to 443 is told to switch to UDP 8443 on the load balancer, where nothing listens. The
+  QUIC attempt fails, clients stay on TCP, and HTTP/3 is never used, without any error on the
+  server.
+- **Edge 1.4.0** has `FERRUM_HTTP3_ADVERTISED_PORT`, and its chart sets it to `service.httpsPort`
+  (ferrum-edge v1.4.0 `docs/http3.md:52-60`), so its defaults advertise the published port.
+
+With the chart of Edge 1.0.1, **`service.httpsPort` must equal `ports.proxyHttps`**. Bastion renders
+both the same for every suite, which is correct with either chart. Profile
 `helm/values-profiles/gateway-http3/` does this on 443 (verified on kind, see Tests):
 
 - `ports.proxyHttps: 443` and `service.httpsPort: 443` (TCP and UDP);
@@ -110,9 +115,10 @@ Infrastructure requirements:
 container port or `FERRUM_PROXY_HTTPS_PORT`. Its negative checks show that the rule catches the
 chart defaults and both one-sided overrides.
 
-## Findings about the upstream ferrum-gateway chart (v1.0.1)
+## Findings about the upstream ferrum-gateway chart
 
-Verified by reading the chart and, where marked, on the kind e2e.
+Verified by reading the chart at v1.0.1 and, where marked, on the kind e2e with it. Read again at
+v1.4.0: they still hold, except where an item says otherwise.
 
 1. **Admin-TLS probes need no override (verified on kind).** With `ports.adminHttp: 0` and
    `tls.admin`, the chart computes exec probes `/app/ferrum-edge health [--live] --tls
@@ -125,7 +131,9 @@ Verified by reading the chart and, where marked, on the kind e2e.
 3. **Digest pinning only through the tag:** `image.tag: "v1.0.1@sha256:<digest>"`; the strict schema
    rejects `image.digest` (also checked by `static.sh`). The mesh chart appends `-ebpf` after a
    digest for its node-agent/ambient tiers, which breaks digest references.
-4. **No Ingress, Gateway API or RBAC templates** in `ferrum-gateway`. Gateway API control lives in
+4. **No Ingress or Gateway API templates** in `ferrum-gateway`, and no RBAC, except that the v1.4.0
+   chart can grant data planes `get` on named Gateway listener Secrets
+   (`gatewayApi.secretReaderRbac`, off by default; Bastion does not set it). Gateway API control lives in
    the ferrum-mesh control plane (GatewayClass `ferrum`, controller `ferrum.io/gateway-controller`)
    and needs the **experimental** Gateway API v1.5.1 CRDs; see `manifests/gateway-api/`.
 5. **Strict values schema** (`additionalProperties: false`) and a reserved environment list: names
@@ -141,10 +149,11 @@ Verified by reading the chart and, where marked, on the kind e2e.
    (`FERRUM_DB_POLL_INTERVAL`, default 30 s). The e2e sets 5 s and saw both replicas serve a new proxy
    within seconds.
 9. Edge never uses Kubernetes Leases; `k8s://` secret sources need the Role in
-   `manifests/rbac/edge-k8s-secret-sources.yaml` (upstream minimum: get/list/watch Secrets).
-10. **HTTP/3 with the default ports advertises an unreachable port.** `ports.proxyHttps` (8443) and
-    `service.httpsPort` (443) differ by default, but Edge advertises `FERRUM_PROXY_HTTPS_PORT` in
-    `Alt-Svc`. The chart neither derives one value from the other nor refuses the combination. See
+   `manifests/rbac/edge-k8s-secret-sources.yaml` (get/list/watch on the Secrets the sources name).
+10. **HTTP/3 with the default ports advertises an unreachable port** in v1.0.1. `ports.proxyHttps`
+    (8443) and `service.httpsPort` (443) differ by default, but Edge advertises
+    `FERRUM_PROXY_HTTPS_PORT` in `Alt-Svc`. The v1.0.1 chart neither derives one value from the other
+    nor refuses the combination; the v1.4.0 chart sets `FERRUM_HTTP3_ADVERTISED_PORT`. See
     [HTTP/3 (QUIC) port rule](#http3-quic-port-rule).
 
 Cross-product finding: Edge `FERRUM_BACKEND_ALLOW_IPS` and Nexus `allowPrivateUpstreams` must agree.
@@ -378,6 +387,5 @@ See also `docs/upstream-proposals.md`.
 4. Official Helm charts for Foundry and Nexus (the bridge charts here can be adopted), and a
    published, signed Nexus image.
 5. Optional Gateway API/Ingress templates or documented pairing for the gateway chart outside mesh.
-6. Gateway chart: when HTTP/3 is enabled, default `service.httpsPort` to `ports.proxyHttps` or
-   refuse a mismatch, so `Alt-Svc` never advertises a port the Service does not publish. Document
-   the `net.ipv4.ip_unprivileged_port_start` sysctl for serving 443 without root.
+6. Gateway chart: document the `net.ipv4.ip_unprivileged_port_start` sysctl for serving 443 without
+   root. (The v1.4.0 chart advertises the published Service port for HTTP/3.)

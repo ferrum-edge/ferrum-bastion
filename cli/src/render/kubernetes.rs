@@ -759,8 +759,9 @@ fn edge_values(
         env.insert("FERRUM_ENABLE_HTTP3".into(), json!("true"));
         // Edge advertises `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`, and the chart derives that
         // variable from ports.proxyHttps while publishing service.httpsPort for TCP and UDP: the
-        // two must be equal or clients dial a UDP port nothing listens on (values profile
-        // gateway-http3). The non-root process binds 443 through the namespaced safe sysctl.
+        // two must be equal or, with the chart of Edge 1.0.1, clients dial a UDP port nothing
+        // listens on (values profile gateway-http3). The non-root process binds 443 through the
+        // namespaced safe sysctl.
         v["ports"]["proxyHttps"] = json!(HTTP3_PORT);
         v["service"]["httpsPort"] = json!(HTTP3_PORT);
         v["podSecurityContext"] = json!({"sysctls": [
