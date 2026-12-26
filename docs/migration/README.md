@@ -21,7 +21,7 @@ Real test results: [tests/integration/migration/RESULTS.md](../../tests/integrat
 | Docker | steps 4-6 | Pulls `docker.io/ferrumedge/ferrum-edge@sha256:94967df3…` (catalog/products/edge.yaml). On Docker Desktop, `--workdir` must be in a directory Docker shares. `/private/tmp` is not shared by default, and mounts from it appear empty inside containers. |
 | `openssl`, `curl` | evaluation TLS material, route probes | |
 | `anvil` 1.4.0 (optional) | step 6 | Used automatically when installed. See [integrations/anvil/INSTALL.md](../../integrations/anvil/INSTALL.md). Otherwise route probes use `curl`. |
-| `ferrum-bastion` (optional) | step 5 | Not published yet. See "Deploy path" below. |
+| `ferrum-bastion` (optional) | step 5 | [Install a release](../guides/installation.md) or build it from source. See "Deploy path" below. |
 
 ## Input formats (exactly what ferrum-migration 1.4.0 reads)
 

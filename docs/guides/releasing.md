@@ -10,9 +10,19 @@ it. Users install it as [the installation guide](installation.md) describes, and
 | `release-rehearsal.yml` | a person, on any branch | runs `release-build.yml` and keeps the unsigned files as workflow artifacts. It has no job that signs or writes |
 | `release.yml` | pushing a tag `vX.Y.Z` | runs `release-build.yml`, then signs, attests, and creates or completes the draft |
 
-A release rehearsal passed on 2026-12-25
-([run 51847318311](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51847318311), `main` at
-`46338b7`). `release.yml` had not run by 2026-12-26: until it has, treat steps 3 to 5 below as untested.
+How 1.4.0, the first release, went on 2026-12-26:
+
+- The rehearsal of the release branch passed
+  ([run 51896938244](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51896938244)).
+- `release.yml` built, tested, signed and attested the files
+  ([run 51905685405](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51905685405)). Its last job,
+  **Draft GitHub release**, failed: `release.py` asked GitHub for the tag under an address that GitHub
+  answers with HTTP 422. The run therefore shows as failed.
+- The tag was not moved. A maintainer downloaded the run's artifact `release-assets`, created the draft from it
+  with the corrected `release.py`, and then did step 5, also with the corrected script. The script at the
+  commit of `v1.4.0` still has the mistake.
+
+The corrected job has not run in a workflow yet. Watch it at the next release.
 
 ## 1. Prepare
 

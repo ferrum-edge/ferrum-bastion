@@ -170,7 +170,8 @@ class Draft:
             )
 
     def require_tag(self) -> None:
-        tagged = self.run(["gh", "api", f"repos/{self.repo}/commits/tags/{self.tag}", "--jq", ".sha"]).strip()
+        # The full ref: GitHub answers the documented short form `commits/tags/NAME` with HTTP 422.
+        tagged = self.run(["gh", "api", f"repos/{self.repo}/commits/refs/tags/{self.tag}", "--jq", ".sha"]).strip()
         if tagged != self.commit:
             raise ReleaseError(f"tag {self.tag} points at {tagged}, not at the built commit {self.commit}")
 

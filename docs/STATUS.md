@@ -136,7 +136,7 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Observability | configuration examples only; Bastion ships no agent or telemetry. |
 | Licensing | documented ([licensing.md](licensing.md)); no product implements license keys, so Bastion has none. |
 | Windows orchestration hosts | not tested (Linux and macOS only). |
-| Release programs and bundles archive (Linux glibc 2.28+, macOS 15+; signed checksums, provenance, SBOMs) | the rehearsal workflow passed on 2026-12-25 ([run 51847318311](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51847318311), `main` at `46338b7`: version 0.1.0, suite 2026.12.0). Signing, provenance and the draft release have **never run**: no tag. The packaging, the download commands and the draft handling have offline tests (`make test-release`). |
+| Release programs and bundles archive (Linux glibc 2.28+, macOS 15+; signed checksums, provenance, SBOMs) | 1.4.0 was published on 2026-12-26. Its workflow ([run 51905685405](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/51905685405)) built, tested, signed and attested the files; the last job, which creates the draft, **failed** on a wrong API address. The draft was created by hand with the corrected script from those files, and verified. The corrected job has not run in a workflow yet. The packaging, the download commands and the draft handling have offline tests (`make test-release`). |
 | Public compatibility contract ([support-policy.md](support-policy.md), ADR-0013) | documented; commands, flags, exit codes, the stack schema and the lock rule are held by `cli/tests/contract.rs`. |
 
 ## Real-cloud qualification
