@@ -5,7 +5,7 @@
 #
 # Starts (all bound to 127.0.0.1, all removed on exit):
 #   bastion-anvil-it-backend  busybox httpd on a user-defined network (test backend)
-#   bastion-anvil-it-edge     the catalog-pinned Ferrum Edge v1.0.1 image in FILE mode with
+#   bastion-anvil-it-edge     the catalog-pinned Ferrum Edge image in FILE mode with
 #                             fixtures/resources.yaml: proxy HTTP 28061, proxy HTTPS 28062 (throwaway CA
 #                             generated here), admin 28063; 28069 must stay closed (ANVIL_IT_*_PORT override)
 # then runs run-acceptance.sh in every documented mode and checks its exit codes and report files.

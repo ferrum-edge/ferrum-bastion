@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Integration test for integrations/alloy (Ferrum Alloy v1.0.0 reference service).
+# Integration test for integrations/alloy (the Ferrum Alloy reference service).
 #
 # Real checks, no mocks:
 #   1. cargo fmt --check, clippy -D warnings and a --locked release build of the reference service;
