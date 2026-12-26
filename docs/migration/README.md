@@ -208,9 +208,13 @@ docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g
 - Import into an **empty** scratch directory, one namespace per run.
 - If import stops on a plugin value, confirm the named paths are not credentials. For example, the
   `response_transformer` `rules[].key` values in the NGINX example are header names. Then re-run with
-  `--allow-plaintext-plugin-config <plugin_name>`. Never accept a real credential as plaintext.
+  `--allow-plaintext-plugin-config <plugin_name>`. Never accept a real credential as plaintext. With
+  ferrum-migration v1.4.0 the NGINX example also needs it for `request_termination`: its
+  `headers.location` values are redirect paths.
 - When anything was captured as a secret, `--credential-bundle-output PRIVATE_PATH` is required. Keep it
-  outside the tree and any Git worktree.
+  outside the tree and any Git worktree. With ferrum-migration v1.4.0 the Istio example needs it too:
+  GitForgeOps takes the template `$(client_ip)` for a secret and writes a placeholder instead. Seed
+  that slot from the bundle before you apply.
 - Copy `tree/<namespace>/` into `resources/<namespace>/` on a branch of your GitForgeOps repository. Run
   `gitforgeops validate`, then open a pull request (GitForgeOps README steps 3-5).
 - Start the namespace in `ownership.mode: shared`, and keep it shared while Ferrum Nexus uses the same

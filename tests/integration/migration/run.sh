@@ -272,9 +272,11 @@ cp "$work/it-a/02-convert/resources.yaml" "$work/gfo/resources.yaml"
 chmod 0644 "$work/gfo/resources.yaml"
 gfo() { docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$work/gfo:/work" -w "$1" "$gfo_image" "${@:2}"; }
 set +e
-# response_transformer rules[].key holds header names (strict-transport-security), reviewed: not credentials.
+# Reviewed, not credentials: response_transformer rules[].key holds header names (strict-transport-security);
+# request_termination headers.location holds redirect paths (/api/; ferrum-migration v1.4.0 writes them).
 gfo /work import --from-file /work/resources.yaml --output-dir /work/tree \
-  --allow-plaintext-plugin-config response_transformer >"$work/case-i-import.log" 2>&1
+  --allow-plaintext-plugin-config response_transformer --allow-plaintext-plugin-config request_termination \
+  >"$work/case-i-import.log" 2>&1
 i_rc=$?
 set -e
 check I 0 "$i_rc" "gitforgeops import --from-file turns the migrated resources.yaml into a resource tree"
@@ -307,9 +309,10 @@ for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 "envoy/envoy.yaml:$ret
   chmod 0644 "$gd/export/resources.yaml"
   set +e
   # request_transformer rules[].key holds header names (x-debug, x-gateway, x-internal-debug), reviewed: not credentials.
+  # The bundle is for the Istio example: GitForgeOps takes the template $(client_ip) of ferrum-migration v1.4.0 for a secret.
   docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$gd:/work" -w /work "$gfo_image" \
     import --from-file /work/export/resources.yaml --output-dir /work/tree \
-    --allow-plaintext-plugin-config request_transformer >"$gd/import.log" 2>&1
+    --allow-plaintext-plugin-config request_transformer --credential-bundle-output /work/bundle.json >"$gd/import.log" 2>&1
   i_rc=$?
   set -e
   check I 0 "$i_rc" "gitforgeops import --from-file accepts the $ex example"
