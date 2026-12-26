@@ -10,7 +10,7 @@
 #   ferrum-alloy edge export --manifest ../reference-service/ferrum-service.toml
 # with ferrum-alloy-cli v1.0.0 (d95e7aecd526c8973be7b1369519c342b086b3bf), and was validated with
 #   ferrum-edge validate --mode file --spec resources.snippet.yaml
-# in ferrumedge/ferrum-edge@sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631
+# in the Ferrum Edge 1.0.1 image
 # (see tests/integration/alloy/RESULTS.md). Regenerate it instead of editing it.
 #
 # Verified gateway identity (SPIFFE), ferrum-alloy@v1.0.0 docs/security.md:19-58:

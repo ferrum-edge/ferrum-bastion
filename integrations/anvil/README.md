@@ -12,7 +12,7 @@ never deployed as a server workload (see [INSTALL.md](INSTALL.md)).
 | `suites/edge-admin-health.openapi.yaml` | Optional suite: Edge `/live` and `/health` on the admin listener. |
 | `INSTALL.md` | Installing the CLI (checksums per OS), enterprise desktop distribution. |
 
-Tested for real against `ferrumedge/ferrum-edge@sha256:c86003cf…` with Anvil 1.0.0 on macOS arm64:
+Tested for real against Ferrum Edge 1.0.1 with Anvil 1.0.0 on macOS arm64:
 `tests/integration/anvil/run.sh`, results in `tests/integration/anvil/RESULTS.md`.
 
 ## Contract

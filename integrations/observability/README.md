@@ -69,7 +69,7 @@ uses a separate cleartext receiver for Alloy inside a private network
 ## Validation
 
 Run `integrations/observability/validate.sh [--chart <charts/ferrum-gateway at v1.0.1>]`.
-Images (multi-arch index digests, resolved with `docker buildx imagetools inspect` on 2026-12-06):
+Images (multi-arch index digests; Edge is the current suite's):
 
 | Image | Digest |
 |---|---|
@@ -77,8 +77,8 @@ Images (multi-arch index digests, resolved with `docker buildx imagetools inspec
 | `docker.io/otel/opentelemetry-collector-contrib:0.161.0` | `sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1` (same pin as ferrum-alloy v1.0.0) |
 | `docker.io/ferrumedge/ferrum-edge:v1.0.1` | `sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631` (catalog/products/edge.yaml) |
 
-Results of the run on 2026-12-06 (macOS arm64, Docker Desktop; chart from the ferrum-edge `v1.0.1`
-checkout):
+Results of the run on 2026-12-06 (macOS arm64, Docker Desktop; image and chart of ferrum-edge
+`v1.0.1`):
 
 | Check | Result |
 |---|---|
@@ -90,7 +90,7 @@ checkout):
 
 Additional one-off live checks on 2026-12-06 (not part of `validate.sh`; containers removed afterwards):
 
-- **Live scrape.** Edge (pinned image, file mode, `FERRUM_METRICS_BEARER_TOKEN` from an env file,
+- **Live scrape.** Edge (v1.0.1, file mode, `FERRUM_METRICS_BEARER_TOKEN` from an env file,
   admin on a private Docker network) scraped by `prom/prometheus` (pinned) with a job shaped like
   `ferrum-edge-loopback` (`credentials_file`): target `up`, 529 series ingested. The same target
   without `authorization` was `down` with `server returned HTTP status 401 Unauthorized`, confirming
