@@ -217,6 +217,8 @@ docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g
   that slot from the bundle before you apply.
 - Copy `tree/<namespace>/` into `resources/<namespace>/` on a branch of your GitForgeOps repository. Run
   `gitforgeops validate`, then open a pull request (GitForgeOps README steps 3-5).
+- `gitforgeops validate` runs Edge's own check, which reads the certificate files the resources name. They
+  must exist at those paths where it runs: the Istio example names `/etc/certs/internal-ca.pem`.
 - Start the namespace in `ownership.mode: shared`, and keep it shared while Ferrum Nexus uses the same
   namespace (ADR-0005). See [gitops/gitforgeops/README.md](../../gitops/gitforgeops/README.md).
 

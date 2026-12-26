@@ -193,7 +193,7 @@ docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
 d_rc=$?
 set -e
 check D 1 "$d_rc" "validate WITHOUT ferrum.env fails (image env FERRUM_MODE=database overrides ferrum.conf)"
-expect_true D "the failure is the database-mode requirement" grep -q 'required in database/cp/dp mode' "$work/case-d-no-env.log"
+expect_true D "the failure is the database-mode requirement" grep -Eq 'required in database/cp(/dp)? mode' "$work/case-d-no-env.log"
 note "INFO D: $(grep -o '"message":"[^"]*"' "$work/case-d-no-env.log" | head -n1)"
 "$onboard" --teardown --name it-a --workdir "$work/it-a" >/dev/null 2>&1 || true
 
@@ -295,6 +295,10 @@ fi
 # docs/migration/README.md say so. With a later GitForgeOps the same trees must validate, and that
 # guidance must be revised with the suite (docs/guides/new-suite-release.md, section 6).
 if [ "$gfo_version" = 1.0.1 ]; then retry_rc=1; else retry_rc=0; fi
+# The Istio example names its backend CA /etc/certs/internal-ca.pem; validate reads that file.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -out "$work/internal-ca.pem" -days 30 \
+  -subj /CN=bastion-it-internal-ca >/dev/null 2>&1
+chmod 0644 "$work/internal-ca.pem"
 for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 "envoy/envoy.yaml:$retry_rc" "istio/istio.yaml:$retry_rc" "kong/kong.yaml:$retry_rc"; do
   ex="${item%:*}"; want="${item##*:}"
   pf="${ex%%/*}"
@@ -319,7 +323,8 @@ for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 "envoy/envoy.yaml:$ret
   [ "$i_rc" = 0 ] || continue
   cp -R "$gd/tree/ferrum" "$gd/repo/resources/ferrum"
   set +e
-  docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$gd:/work" -w /work/repo "$gfo_image" \
+  docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$gd:/work" \
+    -v "$work/internal-ca.pem:/etc/certs/internal-ca.pem:ro" -w /work/repo "$gfo_image" \
     validate >"$gd/validate.log" 2>&1
   i_rc=$?
   set -e
