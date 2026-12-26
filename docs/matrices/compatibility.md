@@ -31,7 +31,7 @@ Current suite: `2026.12.1`.
 
 > No upgrade from suite 2026.12.0 is offered, because none was exercised. The products add no database migrations between the two suites (docs/guides/upgrading.md).
 
-Upgrades from `2026.12.0` were rehearsed after the suite was released ([record](../qualification/2026-12-26-suite-upgrade.md)). This replaces any note above that says otherwise.
+The upgrade from `2026.12.0` and the recovery were rehearsed ([record](../qualification/2026-12-26-suite-upgrade.md)).
 
 ### Evidence for `2026.12.0`
 

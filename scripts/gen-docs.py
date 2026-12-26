@@ -155,9 +155,7 @@ def compatibility_doc() -> str:
         for note in spec.get("notes") or []:
             out.append(f"\n> {cell(note)}\n")
         for older, record in (spec.get("upgradeEvidence") or {}).items():
-            # The notes count towards the digest in every lock of the suite, so a later path cannot edit them.
-            out.append(f"\nUpgrades from `{older}` were rehearsed after the suite was released "
-                       f"([record](../{str(record).removeprefix('docs/')})). This replaces any note above that says otherwise.\n")
+            out.append(f"\nThe upgrade from `{older}` and the recovery were rehearsed ([record](../{str(record).removeprefix('docs/')})).\n")
     out.append("\n## Product versions in the catalog\n\n| Product | Version | Tag | Commit | Requires | Contracts |\n|---|---|---|---|---|---|\n")
     for pid in order:
         if pid not in products:
