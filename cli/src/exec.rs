@@ -765,6 +765,9 @@ const TRUNCATED: &str = "[earlier output truncated]";
 const LEFT_OUT: &str =
     "[output left out: it was truncated, and what is left may hold part of a secret value]";
 
+/// What Helm says about a release whose newest revision is `pending-*`.
+const HELM_PENDING: &str = "another operation (install/upgrade/rollback) is in progress";
+
 /// The last lines of a failed command's output, redacted; never a sensitive stdout. When the
 /// lines shown reach back to where the output was cut, [`TRUNCATED`] or [`LEFT_OUT`] says so.
 fn failure_detail(redactor: &Redactor, spec: &CommandSpec, out: &CommandOutput) -> String {
@@ -1453,7 +1456,7 @@ impl<'a> Executor<'a> {
         }
         if !out.success() {
             let detail = failure_detail(&self.redactor, spec, &out);
-            return Err(BastionError::failure(
+            let err = BastionError::failure(
                 "BST-6004",
                 format!(
                     "{} failed (exit {}){}",
@@ -1467,7 +1470,15 @@ impl<'a> Executor<'a> {
                         format!(":\n{detail}")
                     }
                 ),
-            ));
+            );
+            // Helm refuses every later upgrade of a release that a killed `helm` left pending.
+            return Err(
+                if spec.program == "helm" && out.stderr.contains(HELM_PENDING) {
+                    err.with_hint("if no other Helm runs on this release, an earlier run was killed and left it pending: remove the pending revision as docs/guides/troubleshooting.md says (\"another operation (install/upgrade/rollback) is in progress\"), then deploy again")
+                } else {
+                    err
+                },
+            );
         }
         Ok(out)
     }

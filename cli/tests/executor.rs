@@ -1552,6 +1552,30 @@ fn kubernetes_lease_is_taken_atomically() {
 /// The Lease step can fail (timeout, interrupt) after `kubectl create` succeeded server-side: the
 /// release still runs, holder-checked, and is not stopped by the interrupt.
 #[test]
+fn kubernetes_deploy_explains_a_release_that_a_killed_run_left_pending() {
+    let f = k8s_fixture();
+    for (stderr, hinted) in [
+        (
+            "Error: UPGRADE FAILED: another operation (install/upgrade/rollback) is in progress",
+            true,
+        ),
+        ("Error: UPGRADE FAILED: context deadline exceeded", false),
+    ] {
+        let fake = k8s_fake();
+        fake.fail(&["helm", "upgrade", "--install", "ferrum-edge"], 1, stderr);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_eq!(code, 1, "{doc:#}");
+        let text = doc.to_string();
+        assert!(text.contains("BST-6004"), "{doc:#}");
+        assert_eq!(
+            text.contains("remove the pending revision"),
+            hinted,
+            "{doc:#}"
+        );
+    }
+}
+
+#[test]
 fn kubernetes_lease_is_released_when_its_step_fails_after_the_create() {
     let f = k8s_fixture();
     let cluster = Shared::default();
