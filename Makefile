@@ -13,6 +13,8 @@ CLI_MANIFEST := Cargo.toml
 
 SHELL_SCRIPTS := $(shell git ls-files '*.sh' 2>/dev/null | grep -vE '^(kubernetes/helm/vendor|\.agents|\.claude)/')
 TF_ROOTS := $(sort $(dir $(shell git ls-files 'terraform/**/*.tf' 2>/dev/null)))
+# Tools that `make check` skips when they are missing.
+CHECK_TOOLS := cargo-deny yamllint shellcheck actionlint helm kubectl kubeconform ansible-lint gitleaks checkov tofu trivy cfn-lint
 BASTION_CHARTS := $(sort $(wildcard kubernetes/helm/charts/*))
 
 # $(call have,tool): true when installed; otherwise "skip" (false), or exit 6 under STRICT=1.
@@ -23,7 +25,12 @@ help: ## List targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
 .PHONY: check
-check: catalog test-unit cli-test test-release lint security ## Run every static check that is installed locally
+check: catalog test-unit cli-test test-release lint security test-terraform ## Every check of CI that needs no containers, with the tools installed here
+	@echo; echo "make check: everything that ran has passed."
+	@for tool in $(CHECK_TOOLS); do command -v "$$tool" >/dev/null 2>&1 || echo "  SKIPPED: $$tool is not installed; CI runs what needs it (STRICT=1 makes this an error)"; done
+	@echo "  Not part of make check, but of CI: test-ansible, e2e-compose, e2e-kind, e2e-cli-compose, e2e-cli-kind and"
+	@echo "  e2e-cli-kind-example (Docker), and zizmor over the workflows. In neither: test-foundry-oidc,"
+	@echo "  tests/integration/{alloy,anvil,migration}, gitops/gitforgeops/tests and catalog-online (network)."
 
 .PHONY: catalog
 catalog: ## Verify catalog, profiles, examples, vendored charts, generated docs and suite pins
@@ -101,8 +108,8 @@ lint-terraform:
 	fi
 
 .PHONY: security
-security: ## Secret scanning and IaC policy scanning
-	@if $(call have,gitleaks); then gitleaks dir --no-banner --redact .; fi
+security: ## Secret scanning (every file that can be committed) and IaC policy scanning
+	@if $(call have,gitleaks); then $(PYTHON) scripts/scan-secrets.py; fi
 	@if $(call have,checkov); then checkov --config-file .checkov.yaml -d .; fi
 	@# Bastion's own charts. checkov renders each into the default namespace while the templates use
 	@# the release namespace (-n), so CKV_K8S_21 is skipped for this Helm scan only.
@@ -110,9 +117,10 @@ security: ## Secret scanning and IaC policy scanning
 
 .PHONY: test-terraform
 test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn-lint for AWS, Azure, GCP
-	tests/terraform/aws/run.sh
-	tests/terraform/azure/run.sh
-	tests/terraform/gcp/run.sh
+	@if $(call have,$${TOFU:-tofu}); then \
+	  export BASTION_TF_ALLOW_SKIP="$${BASTION_TF_ALLOW_SKIP:-$(if $(filter 1,$(STRICT)),0,1)}"; \
+	  for cloud in aws azure gcp; do tests/terraform/$$cloud/run.sh; done; \
+	fi
 
 .PHONY: test-unit
 test-unit: ## Fast repository invariants, offline helper tests and the suite-release tool's tests (no network, no Docker)
