@@ -164,7 +164,7 @@ Then regenerate the two derived files:
 ```bash
 kubernetes/kustomize/regenerate-base.sh
 (cd integrations/alloy/reference-service && cargo update -p ferrum-alloy)
-make check
+make check test-terraform
 ```
 
 `make catalog` runs `suite-release.py sync --check`, so a pin left on the old suite fails CI.
