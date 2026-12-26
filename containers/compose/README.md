@@ -73,22 +73,26 @@ NEXUS_DB_URL=postgres://nexus:$NEXUS_DB_PASSWORD@postgres:5432/nexus
 EOF
 unset ADMIN_JWT PG_PASSWORD NEXUS_DB_PASSWORD
 
+# The pins of the current suite release, read from ../../catalog.
+. ../../tests/lib/suite-pins.sh
+NEXUS_COMMIT=$(suite_commit ../.. nexus)
+NEXUS_IMAGE=ferrum-bastion/nexus:$(suite_version ../.. nexus)-${NEXUS_COMMIT:0:7}
+
 cat > bastion.env <<EOF
 BASTION_ENVIRONMENT=dev
 BASTION_SECRETS_DIR=$SECRETS
 BASTION_STACK=demo
 COMPOSE_PROFILES=edge,postgres,foundry,nexus
 COMPOSE_PROJECT_NAME=demo_dev
-FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973
+FERRUM_EDGE_IMAGE=docker.io/ferrumedge/ferrum-edge@$(suite_image_digest ../.. edge)
 FERRUM_EDGE_MODE=database
-FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1
+FERRUM_FOUNDRY_IMAGE=docker.io/ferrumedge/ferrum-foundry@$(suite_image_digest ../.. foundry)
 FERRUM_NEXUS_DB_DRIVER=postgres
-FERRUM_NEXUS_IMAGE=ferrum-bastion/nexus:1.4.0-0cbc43c
+FERRUM_NEXUS_IMAGE=$NEXUS_IMAGE
 EOF
 
 # Nexus publishes no image: build it from the exact release commit (prints the local image id).
-../../scripts/build-nexus-image.sh --commit 0cbc43cff14fa3924f2efdb8cf512d04abd7b6b2 \
-  --tag ferrum-bastion/nexus:1.4.0-0cbc43c
+../../scripts/build-nexus-image.sh --commit "$NEXUS_COMMIT" --tag "$NEXUS_IMAGE"
 
 docker compose --env-file bastion.env up -d --wait
 docker compose --env-file bastion.env ps
@@ -100,8 +104,7 @@ Foundry `http://127.0.0.1:3000` (sign in with `FERRUM_BFF_AUTH_TOKEN`), Nexus `h
 
 Edge only, file mode: `COMPOSE_PROFILES=edge`, `FERRUM_EDGE_MODE=file`,
 `FERRUM_EDGE_CONFIG_FILE=/abs/path/resources.yaml`, and only `edge.env` (without `FERRUM_DB_URL`).
-The digests above are the pins of the current suite release in `catalog/`; always take them from the
-catalog or your `ferrum-stack.lock`.
+Always take the digests from the catalog, as above, or from your `ferrum-stack.lock`.
 
 Secret files are read by the Compose CLI on the host (mode 0600 is fine). Foundry and Nexus have no
 `_FILE` secret indirection, so these values reach the containers as environment variables. Edge
@@ -132,7 +135,7 @@ accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `
 | `FERRUM_NEXUS_IMAGE` / `FERRUM_NEXUS_PORT` / `FERRUM_NEXUS_PUBLIC_URL` | Nexus image, host port, public origin (`NEXUS_PUBLIC_URL`) | none / `8787` / `http://127.0.0.1:8787` |
 | `FERRUM_NEXUS_DB_DRIVER` | `sqlite` (volume `nexus-data`) or `postgres` (`NEXUS_DB_URL` in `nexus.env`) | `sqlite` |
 | `FERRUM_NEXUS_ALLOW_PRIVATE_UPSTREAMS` | Nexus `NEXUS_ALLOW_PRIVATE_UPSTREAMS` (ferrum-nexus v1.0.0 `server/src/config/index.ts:703`, Nexus default `false`). With `false`, Nexus publishes only while Edge allows public backends only (`FERRUM_EDGE_BACKEND_ALLOW_IPS=public`) | `true` (evaluation); `false` with `compose.production.yaml` |
-| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | `postgres:16.16-alpine@sha256:e7642ac3…` |
+| `POSTGRES_IMAGE` | digest-pinned PostgreSQL image (also used by the one-shot helpers) | the pin written in `compose.yaml` |
 
 Product settings this bundle fixes, with their upstream source, are commented inline in
 `compose.yaml`. Notable ones:

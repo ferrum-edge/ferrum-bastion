@@ -12,8 +12,8 @@
 #
 # Facts: suite, and for every product of the suite <product>.version, .tag, .commit and .commit7
 # (the first seven hex digits); edge.buildIdentity (`<version>+configsync.r<revision>`, identical on
-# CP and DP); <product>.chart.<chart> is the chart's vendoredPath; image.<id>.reference and .tag are
-# those of a third-party image the suite pins (its spec.dependencies, or catalog/dependencies.yaml);
+# CP and DP); <product>.chart.<chart> is the chart's vendoredPath; image.<id>.reference is
+# that of a third-party image the suite pins (its spec.dependencies, or catalog/dependencies.yaml);
 # nexus.localImageTag is "<version>-<commit7>", the tag `ferrum-bastion build nexus` gives local
 # Nexus images.
 #
@@ -149,15 +149,11 @@ rules:
   - fact: image.nginx.reference
     files: [containers/compose/compose.production.yaml, tests/e2e/compose/backend.compose.yaml]
     pattern: '(?P<value>docker\.io/library/nginx:[\w.-]+@sha256:[0-9a-f]{64})'
-  - fact: image.postgres.tag
-    files: [containers/compose/README.md]
-    pattern: '`postgres:(?P<value>[\w.-]+)@sha256:'
 
   # Ferrum Nexus is built from its tagged commit.
   - fact: nexus.localImageTag
     files:
       - tests/e2e/**
-      - containers/compose/README.md
       - kubernetes/README.md
       - kubernetes/helm/values-profiles/*/ferrum-nexus.yaml
       - scripts/build-nexus-image.sh
@@ -166,7 +162,6 @@ rules:
     files:
       - kubernetes/README.md
       - kubernetes/helm/values-profiles/*/ferrum-nexus.yaml
-      - containers/compose/README.md
     pattern: '--commit (?P<value>[0-9a-f]{40})'
 
   # GitForgeOps onboarding copies the template repository at its release commit.
