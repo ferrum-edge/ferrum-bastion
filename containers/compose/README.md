@@ -217,6 +217,11 @@ unset TPS
 Edit `config/nginx/bastion.conf` (`server_name`; the portal name must match
 `FERRUM_NEXUS_PUBLIC_URL`) and `config/nginx/identity/policy.conf` (groups → role/namespaces).
 
+Sign-out ends the oauth2-proxy session only. The identity provider's own session stays, so the next
+sign-in can succeed without a password. Where browsers are shared, set
+`OAUTH2_PROXY_BACKEND_LOGOUT_URL` in `oauth2-proxy.env` if your provider's logout endpoint accepts a
+server-side call with the ID token, and test it (ferrum-foundry@v1.4.0 `docs/deployment.md`).
+
 Sessions: oauth2-proxy refreshes a session with the identity provider once it is a minute old
 (`--cookie-refresh=1m`) and ends it when the provider refuses, so a user disabled there or removed
 from `ferrum-admins` / `ferrum-operators` / `ferrum-viewers` loses Foundry access about a minute

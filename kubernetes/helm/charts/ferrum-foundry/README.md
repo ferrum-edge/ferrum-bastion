@@ -66,6 +66,9 @@ client-supplied copies are replaced. Secret `oauth2Proxy.existingSecret` (Bastio
 | `oauth2Proxy.cookieRefresh` | `1m` | refresh the session with the IdP once it is this old; a refused refresh (user disabled, removed from `allowedGroups`) ends it |
 | `oauth2Proxy.cookieExpire` | `8h` | cookie lifetime after the last refresh; must be longer than `cookieRefresh` |
 
+Sign-out ends the oauth2-proxy session only. The identity provider's own session stays, so the next
+sign-in can succeed without a password (ferrum-foundry@v1.4.0 `docs/deployment.md`).
+
 Revocation: a user disabled at the identity provider, or removed from an allowed group, loses
 Foundry access at the session's next refresh, about `cookieRefresh` later. The refresh needs a
 refresh token: some providers issue one only for an `offline_access` scope (add it to
