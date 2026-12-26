@@ -3,6 +3,7 @@
 # Activate a virtualenv with scripts/ci/requirements.txt for the Python-based tools.
 
 SHELL := /usr/bin/env bash
+# GNU Make 3.81 (macOS) ignores .SHELLFLAGS: a loop needs its own `|| exit $$?`.
 .SHELLFLAGS := -euo pipefail -c
 .DEFAULT_GOAL := help
 
@@ -85,8 +86,8 @@ lint-actions: ## actionlint over .github/workflows and the reusable pipeline tem
 .PHONY: lint-helm
 lint-helm:
 	@if $(call have,helm); then \
-	  for chart in $(BASTION_CHARTS); do helm lint --strict "$$chart"; done; \
-	  for chart in kubernetes/helm/vendor/*/; do helm lint "$$chart"; done; \
+	  for chart in $(BASTION_CHARTS); do helm lint --strict "$$chart" || exit $$?; done; \
+	  for chart in kubernetes/helm/vendor/*/; do helm lint "$$chart" || exit $$?; done; \
 	fi
 
 .PHONY: lint-kubernetes
@@ -100,10 +101,10 @@ lint-ansible:
 .PHONY: lint-terraform
 lint-terraform:
 	@if [ -d terraform ] && $(call have,tofu); then \
-	  tofu fmt -check -recursive terraform; \
+	  tofu fmt -check -recursive terraform || exit $$?; \
 	  for root in $(TF_ROOTS); do \
 	    echo "tofu validate $$root"; \
-	    ( cd "$$root" && tofu init -backend=false -input=false -no-color >/dev/null && tofu validate -no-color ); \
+	    ( cd "$$root" && tofu init -backend=false -input=false -no-color >/dev/null && tofu validate -no-color ) || exit $$?; \
 	  done; \
 	fi
 
@@ -119,7 +120,7 @@ security: ## Secret scanning (every file that can be committed) and IaC policy s
 test-terraform: ## tofu fmt/validate/test (mocked providers) + checkov/trivy/cfn-lint for AWS, Azure, GCP
 	@if $(call have,$${TOFU:-tofu}); then \
 	  export BASTION_TF_ALLOW_SKIP="$${BASTION_TF_ALLOW_SKIP:-$(if $(filter 1,$(STRICT)),0,1)}"; \
-	  for cloud in aws azure gcp; do tests/terraform/$$cloud/run.sh; done; \
+	  for cloud in aws azure gcp; do tests/terraform/$$cloud/run.sh || exit $$?; done; \
 	fi
 
 .PHONY: test-unit
