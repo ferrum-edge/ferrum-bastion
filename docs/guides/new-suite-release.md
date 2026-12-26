@@ -99,6 +99,21 @@ release, or pin a matching version with `--set <product>=<version>`.
 A candidate is not the current suite: CI stays green, pins stay where they are, and `init` does
 not offer it. A test stack can name it explicitly.
 
+### Third-party images
+
+A suite pins PostgreSQL, oauth2-proxy and nginx itself, under `spec.dependencies.images`. `new` copies
+the pins of the suite it starts from. To move one, name its new tag; the tool resolves the digest:
+
+```bash
+python3 scripts/suite-release.py new <new> --image postgres=docker.io/library/postgres:<tag>
+```
+
+`--image` can be repeated and combined with `--latest` and `--set`. Alone, it makes a suite with the same
+products and a new image. Never change a pin in a published suite or in `catalog/dependencies.yaml` (the
+images of 2026.12.0 and 2026.12.1): that makes the lock of every stack on it stale. `make catalog-online`
+fails when upstream has rebuilt a tag the current suite pins; the answer is a new suite too. Once a
+candidate pins the new digest, the check asks of the old one only that it still exists.
+
 ## 4. Verify by hand
 
 `new` ends with a checklist of every product that moved, whichever run or command added its entry.
@@ -142,6 +157,8 @@ correct the entry where it is wrong:
 - **Upgrade notes.** Read whether every product supports an in-place upgrade from the previous suite's
   versions, and correct [upgrading](upgrading.md) where the products' procedures changed. Leave
   `upgradeFrom` empty.
+- **Third-party images** that moved: their release notes, and whether the new version reads the data of
+  the old one (a new PostgreSQL major version does not).
 - **Requirements.** Check minimum tool and runtime versions against `catalog/dependencies.yaml`.
 
 ## 5. Promote
@@ -159,13 +176,21 @@ python3 scripts/suite-release.py promote <new>
 A chart path inside a rendered tree (the GitOps examples' `rendered/<stack>/<env>/...`) is where
 render writes the chart, so it does not move.
 
-Then regenerate the two derived files:
+Then regenerate the derived files. The Alloy export needs the suite's CLI
+(`cargo install --locked ferrum-alloy-cli --version =<version>`, or `ALLOY_CLI_PATH`); `make test-unit`
+fails until it was run:
 
 ```bash
 kubernetes/kustomize/regenerate-base.sh
 (cd integrations/alloy/reference-service && cargo update -p ferrum-alloy)
-make check test-terraform
+integrations/alloy/edge/regenerate.sh
+make check
 ```
+
+`make check` runs what CI runs without containers: catalog, unit tests, the CLI's tests, release tooling,
+linters, security scans and `test-terraform`. A tool that is not installed is skipped and listed at the
+end; CI has them all (`STRICT=1 make check` makes a missing one an error). It does not run the suites of
+section 6, `test-ansible`, `zizmor` or `make catalog-online`.
 
 `make catalog` runs `suite-release.py sync --check`, so a pin left on the old suite fails CI.
 - **A rule that matches nothing** also fails. When a pin site moves, update its rule in

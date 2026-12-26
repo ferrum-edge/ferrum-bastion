@@ -30,7 +30,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 chart="$repo/kubernetes/helm/charts/ferrum-foundry"
 
-# Pinned images. The oauth2-proxy reference must equal catalog/dependencies.yaml (checked below).
+# Pinned images. The oauth2-proxy reference must be the current suite's (checked below).
 readonly PROXY_IMAGE="quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048"
 # Test-only stub image (same pin as tests/integration/migration).
 readonly STUB_IMAGE="python:3.13-alpine@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8"
@@ -44,8 +44,10 @@ readonly PROXY_PORT="${FOUNDRY_OIDC_IT_PROXY_PORT:-28081}" ISSUER_PORT="${FOUNDR
 for tool in docker helm yq openssl python3; do
   command -v "$tool" >/dev/null 2>&1 || { echo "run.sh: $tool is required" >&2; exit 2; }
 done
-grep -q "$PROXY_IMAGE" "$repo/catalog/dependencies.yaml" \
-  || { echo "run.sh: oauth2-proxy reference differs from catalog/dependencies.yaml" >&2; exit 2; }
+# shellcheck source=tests/lib/suite-pins.sh
+. "$repo/tests/lib/suite-pins.sh"
+[ "$(suite_third_party_image "$repo" oauth2-proxy)" = "$PROXY_IMAGE" ] \
+  || { echo "run.sh: oauth2-proxy reference differs from the current suite's" >&2; exit 2; }
 [ "$(yq '.services.oauth2-proxy.image' "$COMPOSE_DIR/compose.production.yaml")" = "$PROXY_IMAGE" ] \
   || { echo "run.sh: oauth2-proxy reference differs from containers/compose/compose.production.yaml" >&2; exit 2; }
 

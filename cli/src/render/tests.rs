@@ -765,3 +765,116 @@ fn a_repeat_scoped_render_writes_nothing() {
     super::snapshot_files(&dir, Some(&first), RenderScope::Infra, &second).unwrap();
     assert_eq!(super::suite_running_image(&second, "10.0.0.1"), old);
 }
+
+/// The files of a one-host Compose stack on suite 2026.12.0, rendered with `catalog`.
+fn compose_files(catalog: &Catalog) -> std::collections::BTreeMap<String, String> {
+    let doc = json!({
+        "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+        "kind": "FerrumStack",
+        "metadata": {"name": "demo", "organization": "acme"},
+        "spec": {
+            "suite": "2026.12.0",
+            "profile": "gateway",
+            "environments": [{"name": "dev", "targets": [{"name": "local", "type": "compose"}]}]
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().display().to_string();
+    let path = dir.path().join("ferrum-stack.yaml");
+    let loaded = parse_document(&serde_norway::to_string(&doc).unwrap(), &path).unwrap();
+    let eff = effective(&loaded, catalog, "dev").unwrap();
+    let lock = crate::lock::compute(&loaded, catalog).unwrap();
+    let state = crate::state::StateDir::new(dir.path().join(".state"));
+    let ctx = super::Context {
+        loaded: &loaded,
+        catalog,
+        eff: &eff,
+        lock: &lock,
+        state: &state,
+        portable_state_display: false,
+    };
+    super::render_target(&ctx, &eff.env.targets[0])
+        .unwrap()
+        .files
+        .into_iter()
+        .filter_map(|f| {
+            let text = String::from_utf8(f.contents).ok()?;
+            Some((f.path, text.replace(&tmp, "<TMP>")))
+        })
+        .collect()
+}
+
+/// The bundle follows the current suite; a stack on another suite keeps the third-party images it
+/// locked, in the files copied from the bundle too (ADR-0012), and its READMEs do not change.
+#[test]
+fn compose_files_name_the_third_party_images_of_the_locked_suite() {
+    let mut catalog = Catalog::load().unwrap();
+    let current = catalog.current_suite().unwrap().clone();
+    let bundled = catalog.suite_images(&current).to_vec();
+    let bundle = |file: &str| crate::embedded::text(&format!("containers/compose/{file}")).unwrap();
+    // every pin of the current suite is in the bundle, or the replacement below would miss it
+    for i in &bundled {
+        assert!(
+            bundle("compose.yaml").contains(&i.reference)
+                || bundle("compose.production.yaml").contains(&i.reference),
+            "{}",
+            i.reference
+        );
+    }
+    let mut own = bundled.clone();
+    for i in &mut own {
+        let (repository, _) = i.reference.split_once('@').unwrap();
+        i.reference = format!("{repository}@sha256:{}", "7".repeat(64));
+    }
+    let pin = |catalog: &mut Catalog, images| {
+        catalog
+            .suites
+            .get_mut("2026.12.0")
+            .unwrap()
+            .spec
+            .dependencies = Some(crate::catalog::SuiteDependencies { images });
+    };
+    pin(&mut catalog, bundled.clone());
+    let same = compose_files(&catalog);
+    for file in ["compose.yaml", "compose.production.yaml"] {
+        assert_eq!(same[file], bundle(file), "{file}");
+    }
+
+    // a promoted suite with other pins changes nothing else in a stack on the older one
+    let mut promoted = catalog.clone();
+    let mut next = current.clone();
+    next.metadata.id = "2099.01.0".into();
+    next.spec.dependencies = Some(crate::catalog::SuiteDependencies {
+        images: own.clone(),
+    });
+    promoted.suites.insert(next.metadata.id.clone(), next);
+    assert_eq!(promoted.current_suite().unwrap().metadata.id, "2099.01.0");
+    let after = compose_files(&promoted);
+    for file in ["README.md", "README.bundle.md", "bastion.env"] {
+        assert_eq!(after[file], same[file], "{file}");
+    }
+    // and that suite's bundle has the same README: it names no pin that `sync` would move
+    let readme = &same["README.bundle.md"];
+    assert_eq!(readme, bundle("README.md"));
+    for (product, version) in &current.spec.products {
+        let v = catalog.product_version(&current, product).unwrap();
+        assert!(!readme.contains(&v.commit[..7]), "{product} {version}");
+        assert!(
+            !readme.contains(&format!(":{version}")),
+            "{product} {version}"
+        );
+    }
+    let hex = |rest: &str| rest.starts_with(|c: char| c.is_ascii_hexdigit());
+    assert!(!readme.split("sha256:").skip(1).any(hex));
+
+    pin(&mut catalog, own.clone());
+    let locked = compose_files(&catalog);
+    let all = format!(
+        "{}{}{}",
+        locked["compose.yaml"], locked["compose.production.yaml"], locked["bastion.env"]
+    );
+    for (old, new) in bundled.iter().zip(&own) {
+        assert!(!all.contains(&old.reference), "{}", old.reference);
+        assert!(all.contains(&new.reference), "{}", new.reference);
+    }
+}

@@ -67,7 +67,7 @@ overall=PASS
 record() { rows+=("| $1 | $2 | $3 | $4 | $5 |"); }
 
 finish() {
-  [ -z "$holder" ] || docker rm -f "$holder" >/dev/null 2>&1 || true
+  [ -z "$holder" ] || docker rm -f -v "$holder" >/dev/null 2>&1 || true
   for d in "$work/a" "$work/b" "$work/c"; do
     if [ -f "$d/ferrum-stack.yaml" ] && [ -d "$d/.bastion/deployed" ]; then
       (cd "$d" && "$bin" destroy --env dev --confirm dev --delete-data --non-interactive >/dev/null 2>&1) || true
@@ -411,8 +411,15 @@ edge_nets="$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$proje
 edge_id="$(docker inspect --format '{{.Id}}' "$project-edge-1" 2>/dev/null || true)"
 pg_id="$(docker inspect --format '{{.Id}}' "$project-postgres-1")"
 pg_vol="$(docker volume inspect --format '{{.CreatedAt}}' "${project}_postgres-data")"
-docker rm -f "$holder" >/dev/null
+# -v: the image declares a volume for its data, so the holder got an anonymous one, which `docker rm -f`
+# would leave behind. Only this container's own volumes go.
+holder_vols="$(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$holder")"
+docker rm -f -v "$holder" >/dev/null
 holder=""
+for v in $holder_vols; do
+  for _ in $(seq 1 20); do docker volume inspect "$v" >/dev/null 2>&1 || break; sleep 0.5; done # --rm removes it too, in the background
+  ! docker volume inspect "$v" >/dev/null 2>&1 || fail "the port holder's volume $v is left"
+done
 run c-resume 0 deploy --env dev --resume "$rid" --non-interactive
 c_result=PASS
 c_repair="detached Edge replaced (new container ID)"

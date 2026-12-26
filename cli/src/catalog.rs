@@ -29,10 +29,19 @@ pub struct SuiteSpec {
     /// Suites a stack can move from to this one in place (ADR-0012). Empty: no in-place path.
     #[serde(default)]
     pub upgrade_from: Vec<String>,
+    /// The third-party images this suite pins. Absent only in the suites published before pins
+    /// belonged to a suite: they use the list in `catalog/dependencies.yaml` (ADR-0012).
+    #[serde(default)]
+    pub dependencies: Option<SuiteDependencies>,
     #[serde(default)]
     pub support_status: Option<String>,
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SuiteDependencies {
+    pub images: Vec<DependencyImage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,6 +222,21 @@ fn parse<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
         .map_err(|e| BastionError::failure("BST-9011", format!("catalog file {path}: {e}")))
 }
 
+/// The suites published before a suite listed its third-party images itself (ADR-0012). They use
+/// `catalog/dependencies.yaml`; never add a suite here.
+const SHARED_IMAGE_SUITES: [&str; 2] = ["2026.12.0", "2026.12.1"];
+
+fn check_images_pinned(s: &SuiteRelease) -> Result<()> {
+    let id = s.metadata.id.as_str();
+    if s.spec.dependencies.is_some() || SHARED_IMAGE_SUITES.contains(&id) {
+        return Ok(());
+    }
+    Err(BastionError::failure(
+        "BST-9011",
+        format!("catalog/releases/{id}.yaml has no spec.dependencies.images"),
+    ))
+}
+
 #[derive(Deserialize)]
 struct Wrap<T> {
     spec: T,
@@ -225,6 +249,7 @@ impl Catalog {
         for f in embedded::under("catalog/releases") {
             if f.path.ends_with(".yaml") {
                 let s: SuiteRelease = parse(f.path)?;
+                check_images_pinned(&s)?;
                 suites.insert(s.metadata.id.clone(), s);
             }
         }
@@ -288,9 +313,17 @@ impl Catalog {
         self.providers.infrastructure.iter().find(|t| t.id == id)
     }
 
-    pub fn dependency_image(&self, id: &str) -> Option<&str> {
-        self.dependencies
-            .images
+    /// The third-party images `suite` pins: its own list, else the one in
+    /// `catalog/dependencies.yaml` (ADR-0012; `load` refuses other suites without a list).
+    pub fn suite_images<'a>(&'a self, suite: &'a SuiteRelease) -> &'a [DependencyImage] {
+        match &suite.spec.dependencies {
+            Some(own) => &own.images,
+            None => &self.dependencies.images,
+        }
+    }
+
+    pub fn dependency_image<'a>(&'a self, suite: &'a SuiteRelease, id: &str) -> Option<&'a str> {
+        self.suite_images(suite)
             .iter()
             .find(|i| i.id == id)
             .map(|i| i.reference.as_str())
@@ -428,7 +461,7 @@ mod tests {
         assert!(edge.images.iter().any(|i| i.variant == "default"));
         assert!(c.profiles.contains_key("local"));
         assert_eq!(c.target_status("compose").unwrap().status, "partial");
-        assert!(c.dependency_image("postgres").is_some());
+        assert!(c.dependency_image(suite, "postgres").is_some());
         assert!(c.database_engines("edge").contains(&"postgres".to_string()));
         assert!(c.database_engines("nexus").contains(&"sqlite".to_string()));
         assert!(c.sizing("edge", "small").is_some());
@@ -474,10 +507,24 @@ mod tests {
             spec: SuiteSpec {
                 products: BTreeMap::new(),
                 upgrade_from: vec![],
+                dependencies: None,
                 support_status: Some(status.into()),
                 notes: vec![],
             },
         }
+    }
+
+    #[test]
+    fn only_the_first_suites_may_leave_their_images_to_the_shared_list() {
+        assert!(check_images_pinned(&suite("2026.12.1", "stable", "supported")).is_ok());
+        let mut s = suite("2026.12.2", "candidate", "supported");
+        let err = check_images_pinned(&s).unwrap_err().to_string();
+        assert!(
+            err.contains("2026.12.2.yaml has no spec.dependencies"),
+            "{err}"
+        );
+        s.spec.dependencies = Some(SuiteDependencies { images: vec![] });
+        assert!(check_images_pinned(&s).is_ok());
     }
 
     #[test]

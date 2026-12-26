@@ -1,6 +1,12 @@
 # Third-party runtime artifacts Bastion bundles reference. Digests resolved with
 # `docker buildx imagetools inspect` on 2026-12-06 (postgres: 2026-12-25). Licenses are the upstream
 # projects' licenses; Bastion references these images, it does not redistribute them.
+#
+# spec.images holds the pins of the suites 2026.12.0 and 2026.12.1 only, and is closed: any change to
+# it makes every lock of those suites stale. Each later suite pins its images itself, under
+# spec.dependencies.images in catalog/releases/<suite>.yaml (ADR-0012), so a new PostgreSQL pin is a
+# new suite: `scripts/suite-release.py new <suite> --image postgres=<repository>:<tag>`.
+# spec.tools is shared by all suites.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: DependencyCatalog
 spec:

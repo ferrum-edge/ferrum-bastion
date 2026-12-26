@@ -365,9 +365,40 @@ fn env_line(k: &str, v: &str) -> String {
     }
 }
 
+/// The bundle's Compose files name the third-party images of the current suite (their defaults,
+/// and the images of the production overlay). A stack on another suite gets the ones it locked
+/// (ADR-0012). The rendered READMEs name no pin, so they do not depend on the current suite.
+fn lock_third_party_images(ctx: &Context, files: &mut [RenderedFile]) {
+    let Some(current) = ctx.catalog.current_suite() else {
+        return;
+    };
+    let moves: Vec<(&str, &str)> = ctx
+        .catalog
+        .suite_images(current)
+        .iter()
+        .filter_map(|i| Some((i.reference.as_str(), ctx.lock.dependency_reference(&i.id)?)))
+        .filter(|(bundled, locked)| bundled != locked)
+        .collect();
+    for f in files.iter_mut() {
+        if !(f.path.starts_with("compose") && f.path.ends_with(".yaml")) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&f.contents) else {
+            continue;
+        };
+        let new = moves.iter().fold(text.to_string(), |t, (bundled, locked)| {
+            t.replace(bundled, locked)
+        });
+        if new != text {
+            f.contents = new.into_bytes();
+        }
+    }
+}
+
 pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagnostic>, String)> {
     let eff = ctx.eff;
     let mut files = copy_bundle_keep_readme(BUNDLE, "");
+    lock_third_party_images(ctx, &mut files);
     let mut diags = Vec::new();
     if files.is_empty() {
         diags.push(

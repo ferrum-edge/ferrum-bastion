@@ -15,14 +15,16 @@ examples/ that need no network access:
   * every vendored chart a product version names is the copy UPSTREAM.md says was taken from
     a catalog version of that product: same repository, path, tag and commit, and a Chart.yaml
     with the catalog's chart version and appVersion;
-  * third-party images are pinned by digest;
+  * third-party images are pinned by digest and carry a license; every suite after the ones that
+    share catalog/dependencies.yaml pins its own (ADR-0012);
   * profiles reference known products and targets;
   * provider statuses use the qualification vocabulary;
   * example stack files validate against the FerrumStack schema (when jsonschema is
     installed).
 
 Online (--online): re-resolve every catalog image digest from its registries with
-`docker buildx imagetools inspect`, every pinned release asset checksum from the
+`docker buildx imagetools inspect` (a third-party tag must still give the digest the current suite
+and the candidates pin; of an older suite's image only the digest must still exist), every pinned release asset checksum from the
 product's GitHub release (`<asset>.sha256` siblings or SHA256SUMS), and the git tree of every
 vendored chart at its version's tag, which the vendored bytes must equal. Online mode reads
 public registries and GitHub; it never authenticates and never writes anything.
@@ -62,6 +64,10 @@ SEMVER = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 VENDORED_PATH = re.compile(r"^kubernetes/helm/vendor/[a-z0-9][a-z0-9.-]*$")
 STATUSES = {"qualified", "partial", "experimental", "planned", "unsupported", "qualified-for-tests"}
 PROFILE_STATUSES = {"qualified", "partial", "experimental", "planned", "unsupported"}
+
+# Published before a suite pinned its own third-party images: they use catalog/dependencies.yaml, and
+# an own list would make their locks stale. Never add a suite here.
+SHARED_IMAGE_SUITES = {"2026.12.0", "2026.12.1"}
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -297,18 +303,46 @@ def github_tree_sha(repository: str, ref: str, path: str) -> str | None:
     return next((e.get("sha") for e in _LISTINGS[url] or [] if e.get("name") == name and e.get("type") == "dir"), None)
 
 
-def check_dependencies(report: Report) -> list[str]:
-    path = ROOT / "catalog" / "dependencies.yaml"
-    doc = load_yaml(path, report)
-    refs: list[str] = []
-    if doc is None or not check_header(doc, path, "DependencyCatalog", report):
-        return refs
-    for image in (doc.get("spec") or {}).get("images") or []:
+def check_images(images: list[dict], path: Path, report: Report) -> dict[str, str]:
+    refs: dict[str, str] = {}
+    for image in images:
         ref = str(image.get("reference", ""))
         report.check(bool(PINNED_REF.match(ref)), f"{rel(path)}: image {image.get('id')} must be pinned as repo:tag@sha256:<digest>")
         report.check(bool(image.get("license")), f"{rel(path)}: image {image.get('id')} has no license")
-        refs.append(ref)
+        report.check(image.get("id") not in refs, f"{rel(path)}: image {image.get('id')} is listed twice")
+        refs[image.get("id")] = ref
     return refs
+
+
+def check_dependencies(releases: list[dict], report: Report) -> dict[str, bool]:
+    """Every pinned third-party reference, and whether its tag must still resolve to its digest: it
+    must for the current suite and for candidates. An older suite keeps its pin when the tag moves,
+    and so does the current one once a candidate pins the digest of the rebuilt tag."""
+    path = ROOT / "catalog" / "dependencies.yaml"
+    doc = load_yaml(path, report)
+    if doc is None or not check_header(doc, path, "DependencyCatalog", report):
+        return {}
+    shared = check_images((doc.get("spec") or {}).get("images") or [], path, report)
+    pins: dict[str, dict[str, str]] = {}
+    for release in releases:
+        rid = str((release.get("metadata") or {}).get("id"))
+        spec = release.get("spec") or {}
+        where = ROOT / "catalog" / "releases" / f"{rid}.yaml"
+        if rid in SHARED_IMAGE_SUITES:
+            report.check("dependencies" not in spec, f"{rel(where)}: this suite uses the images of {rel(path)}; an own list makes its locks stale")
+            pins[rid] = shared
+            continue
+        own = check_images((spec.get("dependencies") or {}).get("images") or [], where, report)
+        missing = sorted(set(shared) - set(own))
+        report.check(not missing, f"{rel(where)}: spec.dependencies.images pins no {', '.join(missing)}")
+        pins[rid] = own
+    live = [r for r in releases if (r.get("spec") or {}).get("supportStatus") == "supported"]
+    stable = [str(r["metadata"]["id"]) for r in live if r["metadata"].get("channel") == "stable"]
+    followed = {str(r["metadata"]["id"]) for r in live if r["metadata"].get("channel") == "candidate"}
+    followed |= {max(stable, key=suite_key)} if stable else set()
+    refs = {ref: False for images in pins.values() for ref in images.values()}
+    newest = {ref.partition("@")[0]: ref for rid in sorted(followed, key=suite_key) for ref in pins[rid].values()}
+    return refs | {ref: True for ref in newest.values()}
 
 
 def check_providers(report: Report) -> set[str]:
@@ -418,7 +452,7 @@ def parse_sums(text: str) -> dict[str, str]:
     return sums
 
 
-def online(products: dict, dependency_refs: list[str], report: Report) -> None:
+def online(products: dict, dependency_refs: dict[str, bool], report: Report) -> None:
     if shutil.which("docker") is None:
         report.check(False, "online: docker (with buildx) is required to resolve registry digests")
     for pid, doc in sorted(products.items()):
@@ -454,10 +488,13 @@ def online(products: dict, dependency_refs: list[str], report: Report) -> None:
                 sums = parse_sums(fetch_text(base_url + sums_name) or "")
                 for asset in assets:
                     report.check(sums.get(asset["asset"]) == asset.get("sha256"), f"online: {pid} {asset['asset']} sha256 {sums.get(asset['asset'])} != catalog {asset.get('sha256')}")
-    for ref in dependency_refs:
+    for ref, follows_tag in dependency_refs.items():
         name, _, digest = ref.partition("@")
-        actual = registry_digest(name)
-        report.check(actual == digest, f"online: {name} resolves to {actual}, catalog pins {digest}")
+        if follows_tag:
+            actual = registry_digest(name)
+            report.check(actual == digest, f"online: {name} resolves to {actual}, the catalog pins {digest}: a new pin is a new suite (docs/guides/new-suite-release.md)")
+        else:
+            report.check(registry_digest(ref) == digest, f"online: {ref}, a pin that a newer suite replaced, is no longer in its registry")
 
 
 def main() -> int:
@@ -468,9 +505,9 @@ def main() -> int:
     report = Report()
     products = load_products(report)
     check_requires(products, report)
-    check_releases(products, report)
+    releases = check_releases(products, report)
     check_charts(products, report)
-    refs = check_dependencies(report)
+    refs = check_dependencies(releases, report)
     targets = check_providers(report)
     check_profiles(products, targets, report)
     check_examples(report)

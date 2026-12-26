@@ -6,8 +6,35 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Suite 2026.12.1 upgrades in place from 2026.12.0. The upgrade and the recovery from a backup were rehearsed on
+  Docker Compose and on a one-node kind cluster, not on VMs or in a cloud
+  ([record](docs/qualification/2026-12-26-suite-upgrade.md)). Existing locks stay valid.
+
+### Changed
+
+- A suite release pins its third-party images (PostgreSQL, oauth2-proxy, nginx) itself. A release that only moves
+  such an image is a new suite, and the locks of stacks on other suites stay valid. Suites 2026.12.0 and
+  2026.12.1 keep their images, and locks written by 1.4.0 need no new `lock`.
+- The rendered `README.bundle.md` of a Compose target names no image pins any more, so it differs once from the
+  one 1.4.0 rendered.
+- The [upgrade guide](docs/guides/upgrading.md) has commands for validation, backup and restore that act only on
+  the stack's own Compose project or cluster, a check of which database each product uses, and a section for a
+  deployment that was cut off.
+- When Helm refuses a release that a killed run left pending, BST-6004 says how to clear it.
+- The Alloy reference service's Edge resources are the output of Alloy 1.4.0. The GitForgeOps tree holds a
+  credential-broker placeholder instead of the collector's address; seed it before the first `gitforgeops plan`
+  ([Alloy integration](integrations/alloy/README.md)).
+- `make check` runs `test-terraform` too, and lists what it skipped and what it does not cover.
+
 ### Fixed
 
+- On macOS, `make test-terraform` and the Helm and Terraform linters could pass although one step failed.
+- The Alloy integration test could remove containers, a network or an image that it had not created.
+- `make check` and `make security` reported secrets in git-ignored build output. They now scan the files that can
+  be committed, new ones included.
+- The Compose end-to-end test left an empty anonymous volume.
 - The release workflow's last job failed before it created the draft: it asked GitHub for
   `commits/tags/NAME`, which GitHub answers with HTTP 422. It now asks for `commits/refs/tags/NAME`. The
   draft of 1.4.0 was created by hand from the files that the workflow had built and signed

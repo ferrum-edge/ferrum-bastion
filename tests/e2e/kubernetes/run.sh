@@ -62,7 +62,8 @@ H3_SVC="$H3_RELEASE-ferrum-gateway"
 # kindest/node v1.36.1 (kind v0.32.0 default), pinned by digest. Kubernetes >= 1.29 is required by
 # the gateway chart's preStop sleep action and by the bridge charts' kubeVersion.
 KIND_NODE_IMAGE="kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5"
-# Pins from catalog/products/edge.yaml, catalog/products/foundry.yaml, catalog/dependencies.yaml.
+# Pins from catalog/products/edge.yaml, catalog/products/foundry.yaml and the current suite's
+# PostgreSQL (scripts/suite-release.py sync moves them).
 EDGE_REPO=docker.io/ferrumedge/ferrum-edge
 EDGE_DIGEST=sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973
 FOUNDRY_REPO=docker.io/ferrumedge/ferrum-foundry

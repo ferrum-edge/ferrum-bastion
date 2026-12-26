@@ -11,10 +11,11 @@ Commands (paths are relative to the repository root):
   derive <product> <version>    print the catalog entry upstream gives for a release (no write)
   add-version <product> <version>
                                 add that entry to catalog/products/<product>.yaml
-  new <suite-id> [--latest] [--set product=version ...] [--from <suite-id>]
-                                write catalog/releases/<suite-id>.yaml with channel: candidate and
+  new <suite-id> [--latest] [--set product=version ...] [--image id=repository:tag ...]
+      [--from <suite-id>]       write catalog/releases/<suite-id>.yaml with channel: candidate and
                                 no upgrade path; nothing is written unless every product resolves
-                                and all of them form one compatible set
+                                and all of them form one compatible set. The third-party images are
+                                the base suite's, except those --image pins anew
   allow-upgrade <suite-id> <from-suite-id> --evidence docs/qualification/<record>.md
                                 list <from-suite-id> in upgradeFrom; the record must hold a passed
                                 upgrade and a passed recovery (scripts/upgrade_evidence.py)
@@ -82,6 +83,8 @@ CONFIGSYNC_SOURCE = "src/grpc/configsync_lifecycle.rs"
 CONFIGSYNC_REVISION = re.compile(r"(?m)^pub const CONFIG_SYNC_PROTOCOL_REVISION: u32 = (\d+);$")
 MIGRATION_EDGE = re.compile(r"verified\s+against\s+Ferrum\s+Edge\s+`v(\d+\.\d+\.\d+)`")
 TOOL = "python3 scripts/suite-release.py"
+# The suites without an own image list, as in scripts/verify-catalog.py. Never add a suite here.
+SHARED_IMAGE_SUITES = {"2026.12.0", "2026.12.1"}
 # Keys whose values are declarations or facts about other things: never rewritten by the
 # version substitution that turns the previous entry into the new one.
 # vendoredPath is chosen by tree identity below, never by renaming the previous path.
@@ -243,6 +246,7 @@ class Catalog:
     root: Path
     products: dict[str, dict] = field(default_factory=dict)
     suites: dict[str, dict] = field(default_factory=dict)
+    shared_images: list[dict] = field(default_factory=list)
 
     @classmethod
     def load(cls, root: Path) -> "Catalog":
@@ -253,7 +257,20 @@ class Catalog:
         for path in sorted((root / "catalog" / "releases").glob("*.yaml")):
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
             cat.suites[str(doc["metadata"]["id"])] = doc
+        shared = yaml.safe_load((root / "catalog" / "dependencies.yaml").read_text(encoding="utf-8"))
+        cat.shared_images = shared["spec"]["images"]
         return cat
+
+    def images(self, suite: dict) -> list[dict]:
+        """The third-party images a suite pins: its own list, else catalog/dependencies.yaml (the
+        suites published before pins belonged to a suite, ADR-0012)."""
+        sid = str(suite["metadata"]["id"])
+        if sid in SHARED_IMAGE_SUITES:
+            return self.shared_images
+        own = ((suite.get("spec") or {}).get("dependencies") or {}).get("images")
+        if not own:
+            raise Failure(f"catalog/releases/{sid}.yaml pins no third-party images (spec.dependencies.images)")
+        return own
 
     def repo(self, pid: str) -> str:
         return repo_slug(self.products[pid]["metadata"]["repository"])
@@ -653,7 +670,7 @@ def insert_version(path: Path, entry: dict) -> None:
     path.write_text("".join(lines[: at + 1]) + block + "".join(lines[at + 1 :]), encoding="utf-8")
 
 
-def suite_document(sid: str, members: dict[str, str], cat: Catalog, today: str) -> str:
+def suite_document(sid: str, members: dict[str, str], images: list[dict], cat: Catalog, today: str) -> str:
     evidence = []
     build = (cat.entry("edge", members["edge"]) or {}).get("buildIdentity")
     identity = [f"CP and DP must run the identical build identity {build}."] if build else []
@@ -676,6 +693,7 @@ def suite_document(sid: str, members: dict[str, str], cat: Catalog, today: str) 
         "spec": {
             "anchor": {"product": "edge", "version": members["edge"]},
             "products": {pid: members[pid] for pid in PRODUCT_ORDER if pid in members},
+            "dependencies": {"images": images},
             "evidence": evidence,
             "upgradeFrom": [],
             "supportStatus": "supported",
@@ -722,20 +740,30 @@ def suite_facts(cat: Catalog, suite: dict) -> dict[str, str]:
         for chart in e.get("charts") or []:
             if chart.get("vendoredPath"):
                 facts[f"{pid}.chart.{chart['name']}"] = str(chart["vendoredPath"])
+    for image in cat.images(suite):
+        facts[f"image.{image['id']}.reference"] = image["reference"]
     if "nexus.version" in facts:
         facts["nexus.localImageTag"] = f"{facts['nexus.version']}-{facts['nexus.commit7']}"
     return facts
 
 
 def hash_moves(cat: Catalog, suite: dict) -> tuple[dict[str, str], dict[str, tuple[str, str]], dict[str, str]]:
-    """Old -> current replacements for values unique enough to rewrite anywhere: image digests
-    (and the image tag written before them), release checksums and asset names. Vendored chart
+    """Old -> current replacements for values unique enough to rewrite anywhere: image digests,
+    third-party ones included (and the image tag written before them), release checksums and asset names. Vendored chart
     paths are not: the same path also names the chart inside a rendered tree, which never moves
     (`rendered/<stack>/<env>/kubernetes/helm/vendor/ferrum-gateway`). pin-sites.yaml lists the
     places that name the repository's copy."""
     digests: dict[str, str] = {}
     tags: dict[str, tuple[str, str]] = {}
     other: dict[str, str] = {}
+    current = {i["id"]: image_ref_parts(i["reference"]) for i in cat.images(suite)}
+    pinned = {digest for _, digest in current.values()}
+    for image in [*cat.shared_images, *(i for s in cat.suites.values() for i in cat.images(s))]:
+        tag, digest = image_ref_parts(image["reference"])
+        if image["id"] in current and digest not in pinned:
+            new_tag, new_digest = current[image["id"]]
+            digests[digest.removeprefix("sha256:")] = new_digest.removeprefix("sha256:")
+            tags[digest.removeprefix("sha256:")] = (tag, new_tag)
     members = suite["spec"].get("products") or {}
     for pid, version in members.items():
         cur = cat.entry(pid, str(version)) or {}
@@ -958,7 +986,34 @@ def cmd_status(root: Path, up: Upstream) -> int:
     return 1 if newer else 0
 
 
-def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], base_id: str | None, migration_edge: str | None = None) -> int:
+def repinned_images(up: Upstream, base: list[dict], wanted: list[str]) -> tuple[list[dict], list[str]]:
+    """The base suite's third-party images with the `id=repository:tag` pins of --image resolved to
+    their digests, and what a person has to check about each new pin."""
+    images = copy.deepcopy(base)
+    for image in images:  # true of the shared list only: nothing compares a new suite with the starter
+        image["purpose"] = image["purpose"].removesuffix("; same pin as the Foundry starter")
+    verify = []
+    for item in wanted:
+        iid, _, reference = item.partition("=")
+        image = next((i for i in images if i["id"] == iid), None)
+        name, _, given = reference.partition("@")
+        tag = image_ref_parts(reference)[0]
+        if image is None or not tag:
+            raise Failure(f"--image {item!r}: expected id=repository:tag with an id of {', '.join(i['id'] for i in images)}")
+        old = image["reference"]
+        # values files, charts and scripts write the repository apart from the digest
+        if name.removesuffix(f":{tag}") != old.partition("@")[0].removesuffix(f":{image_ref_parts(old)[0]}"):
+            raise Failure(f"--image {item!r}: {iid} comes from {old.partition('@')[0]}; another repository is a change by hand")
+        digest = up.image_digest(name)
+        if given and given != digest:
+            raise Failure(f"--image {item!r}: {name} resolves to {digest}")
+        image["reference"] = f"{name}@{digest}"
+        if image["reference"] != old:
+            verify.append(f"image {iid}: {old} -> {image['reference']}: read the upstream release notes, and check that data written by the old version stays readable")
+    return images, verify
+
+
+def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], base_id: str | None, migration_edge: str | None = None, repins: list[str] | None = None) -> int:
     if not SUITE_ID.match(sid):
         raise Failure(f"suite id {sid!r} must look like YYYY.MM.N")
     cat = Catalog.load(root)
@@ -985,7 +1040,7 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
     # Resolve everything in memory first: a refused run writes nothing. Every product whose version
     # differs from the base suite is derived, entries an earlier run or a person added included, so
     # the checklist is complete and an entry that no longer matches upstream is refused.
-    verify: list[str] = []
+    images, verify = repinned_images(up, cat.images(base), repins or [])
     reviews: list[str] = []
     added: list[tuple[str, dict]] = []
     blocked: list[str] = []
@@ -1037,7 +1092,7 @@ def cmd_new(root: Path, up: Upstream, sid: str, latest: bool, sets: list[str], b
     for pid, entry in added:
         insert_version(root / "catalog" / "products" / f"{pid}.yaml", entry)
         print(f"added {pid} {entry['version']} to catalog/products/{pid}.yaml")
-    path.write_text(suite_document(sid, members, cat, today), encoding="utf-8")
+    path.write_text(suite_document(sid, members, images, cat, today), encoding="utf-8")
     print(f"wrote {path.relative_to(root)} (channel: candidate, upgradeFrom: [])")
     # the generated compatibility matrix lists candidates too; keep `make catalog` green
     regenerate_docs(root)
@@ -1083,6 +1138,9 @@ def cmd_promote(root: Path, sid: str) -> int:
     new, n = re.subn(r"(?m)^(  channel: )candidate$", r"\1stable", text)
     if n != 1:
         raise Failure(f"{path.relative_to(root)} is not a candidate (no 'channel: candidate' line)")
+    verify = subprocess.run([sys.executable, str(root / "scripts" / "verify-catalog.py")], capture_output=True, text=True, check=False)
+    if verify.returncode != 0:
+        raise Failure(f"the catalog is not valid (nothing was written):\n{(verify.stdout + verify.stderr).strip()}")
     path.write_text(new, encoding="utf-8")
     print(f"{sid} is now stable")
     return cmd_sync(root, check=False)
@@ -1132,7 +1190,7 @@ def cmd_sync(root: Path, check: bool) -> int:
     print(f"suite-release: {len(findings)} pin(s) moved to suite {suite}")
     if findings:
         print("regenerate derived files if their inputs moved: kubernetes/kustomize/regenerate-base.sh (Helm), "
-              "cargo update -p ferrum-alloy in integrations/alloy/reference-service, then make check")
+              "cargo update -p ferrum-alloy in integrations/alloy/reference-service, integrations/alloy/edge/regenerate.sh (ferrum-alloy CLI), then make check")
     return 0
 
 
@@ -1178,6 +1236,7 @@ def main(argv: list[str] | None = None, root: Path = ROOT, up: Upstream | None =
     p.add_argument("suite")
     p.add_argument("--latest", action="store_true")
     p.add_argument("--set", action="append", default=[], metavar="PRODUCT=VERSION")
+    p.add_argument("--image", action="append", default=[], metavar="ID=REPOSITORY:TAG")
     p.add_argument("--from", dest="base")
     p.add_argument("--migration-edge", metavar="VERSION")
     p = sub.add_parser("allow-upgrade")
@@ -1206,7 +1265,7 @@ def main(argv: list[str] | None = None, root: Path = ROOT, up: Upstream | None =
             print(f"\nadded to catalog/products/{args.product}.yaml")
             return 0
         if args.command == "new":
-            return cmd_new(root, up, args.suite, args.latest, args.set, args.base, args.migration_edge)
+            return cmd_new(root, up, args.suite, args.latest, args.set, args.base, args.migration_edge, args.image)
         if args.command == "allow-upgrade":
             return cmd_allow_upgrade(root, args.suite, args.from_suite, args.evidence)
         if args.command == "promote":
