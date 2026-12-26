@@ -21,7 +21,8 @@
 #
 # Requires: bash, cargo/rustc (>= 1.94), docker, curl, openssl, python3. Optional: the
 # `ferrum-alloy` CLI (ALLOY_CLI_PATH=path, or on PATH) for an offline `ferrum-alloy check` of
-# alloy.toml. (Not a FERRUM_ALLOY_* name: Alloy rejects unknown FERRUM_ALLOY_* variables at startup,
+# alloy.toml and for comparing edge/ with a fresh export. ALLOY_IT_PREFIX names the containers, the
+# network and the image (default bastion-alloy-it). (Not a FERRUM_ALLOY_* name: Alloy rejects unknown FERRUM_ALLOY_* variables at startup,
 # so the service is started with a clean environment below.)
 # Network access is needed for the first cargo build and image pulls.
 #
@@ -38,11 +39,12 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/tests/integration/allo
 EDGE_IMAGE="ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
 GFO_IMAGE="ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13"
 
-IMAGE_TAG="bastion-alloy-ref:it"
-C_PLAIN="bastion-alloy-it"
-C_GW="bastion-alloy-it-gw"
-C_EDGE="bastion-alloy-it-edge"
-NETWORK="bastion-alloy-it-net"
+PREFIX="${ALLOY_IT_PREFIX:-bastion-alloy-it}"
+IMAGE_TAG="${PREFIX}-ref:it"
+C_PLAIN="${PREFIX}"
+C_GW="${PREFIX}-gw"
+C_EDGE="${PREFIX}-edge"
+NETWORK="${PREFIX}-net"
 SERVICE_DNS="reference-service.reference-apps.svc.cluster.local"
 GATEWAY_SPIFFE_ID="spiffe://example.org/ns/ferrum/sa/ferrum-gateway"
 INTRUDER_SPIFFE_ID="spiffe://example.org/ns/other/sa/intruder"
@@ -226,8 +228,11 @@ if [[ -n "${ALLOY_CLI}" ]]; then
       FERRUM_ALLOY_OTLP_ENDPOINT=http://otel-collector.observability.svc.cluster.local:4318/v1/traces \
       "${ALLOY_CLI}" check --config alloy.toml --features otel,tls,edge) || alloy_check=$?
   check "ferrum-alloy check kubernetes/alloy.toml (+Deployment env)" 0 "${alloy_check}"
+  export_check=0
+  ALLOY_CLI_PATH="${ALLOY_CLI}" "${ALLOY_DIR}/edge/regenerate.sh" --check || export_check=$?
+  check "edge/ is the export of the suite's ferrum-alloy" 0 "${export_check}"
 else
-  printf 'SKIP  ferrum-alloy check (no ferrum-alloy CLI; set ALLOY_CLI_PATH)\n'
+  printf 'SKIP  ferrum-alloy check and the comparison of edge/ with a fresh export (no ferrum-alloy CLI; set ALLOY_CLI_PATH)\n'
 fi
 
 log "5b. Kubernetes manifests and compose snippet"
