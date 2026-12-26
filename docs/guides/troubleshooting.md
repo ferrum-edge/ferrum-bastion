@@ -266,7 +266,8 @@ which kills the running tool and exits with status 130 at once.
 - A Lease counts as held until its `leaseDurationSeconds` have passed since it was last renewed:
   `--timeout` × (number of Helm releases + 2) seconds, and at least 300 seconds. After that,
   the next run takes it over without a flag.
-- If you know the holder is dead, take the Lease over:
+- If the run that the message names is one you know to be dead, take the Lease over. If it is another run,
+  wait for it; `--force-unlock` does not ask who holds the Lease:
 
   ```bash
   ferrum-bastion deploy --env staging --force-unlock
@@ -365,6 +366,15 @@ PostgreSQL. Free the port and resume: before `up`, `deploy` removes the project'
 carry this target's ownership labels and are attached to no network (and only those; volumes and
 the other containers are untouched), so Compose creates them again. The step reports them as
 `recreated <container>`.
+
+### `another operation (install/upgrade/rollback) is in progress` (BST-6004, exit 1)
+
+Helm marks a release revision `pending-install`, `pending-upgrade` or `pending-rollback` while it works. When Helm is
+killed, for example together with `ferrum-bastion`, the mark stays, and Helm refuses every later upgrade
+of that release. Check first that no `ferrum-bastion` or `helm` process, here or on another machine, still works on it.
+Then remove the record of that one revision; no running workload changes. Steps 2 to 4 of
+[A deployment that was cut off](upgrading.md#a-deployment-that-was-cut-off) have the commands, which are limited to
+the target's cluster, your stack and environment, and the one release. Do not use `helm rollback` during a suite upgrade.
 
 ### A command timed out (BST-6003, exit 1)
 

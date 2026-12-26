@@ -143,9 +143,9 @@ Destructive steps act only on resources Bastion created and require confirmation
 ## Checks before opening the pull request
 
 ```bash
-make check          # catalog, unit tests, CLI tests, linters and security scans that are installed
+make check          # every check of CI that needs no containers, with the tools installed here
 make cli-test       # cargo fmt, clippy -D warnings, cargo test, cargo deny
-make test-terraform # for infrastructure providers
+make test-terraform # for infrastructure providers; part of make check
 ```
 
 For a change that affects Compose or Kubernetes deployments, also run the end-to-end suites
@@ -158,7 +158,7 @@ make e2e-kind           # the Kubernetes bundle on a throwaway kind cluster
 make e2e-cli-kind       # the CLI on a throwaway kind cluster
 ```
 
-`make check` skips tools that are not installed; `STRICT=1 make check` makes a missing tool an
+`make check` skips tools that are not installed and lists them at the end; `STRICT=1 make check` makes a missing tool an
 error.
 
 ## Changing a status
@@ -173,7 +173,7 @@ Statuses move only with evidence, and the pull request that moves one includes i
 
 The record format is in [qualification](../architecture/qualification.md#recording-evidence).
 Nothing is `qualified` yet: upgrade and rollback are procedures on the stack file, not commands
-(ADR-0011), and the catalog holds a single suite release, so no upgrade between real releases can
-be exercised.
+(ADR-0011), and the one upgrade between real releases that was run
+([record](../qualification/2026-12-26-suite-upgrade.md)) used local, throwaway deployments.
 Downgrades need no evidence; make them as soon as a path is known to be broken. Update
 `docs/STATUS.md` in the same change.

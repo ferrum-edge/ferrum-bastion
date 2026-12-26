@@ -48,9 +48,10 @@ already know. Tagline: *Deploy anywhere. Orchestrate everything.*
 ## Checks
 
 ```bash
-make check        # everything below that is installed locally
+make check        # CI's checks that need no containers; lists the tools it skipped
 make cli-test     # cargo fmt/clippy/test for cli/
 make lint         # yamllint, shellcheck, helm lint, ansible-lint, tofu validate
+make test-terraform # mocked tofu tests and policy scans; part of make check
 make e2e-compose  # real containers (Docker required)
 make e2e-kind     # real kind cluster (kind, kubectl, helm required)
 make e2e-cli-compose  # the ferrum-bastion CLI against real Docker Compose

@@ -1,0 +1,179 @@
+{
+  "apiVersion": "bastion.ferrumedge.com/v1alpha1",
+  "bastionVersion": "1.4.0",
+  "bridgeCharts": {
+    "bastion-postgres": {
+      "path": "kubernetes/helm/charts/bastion-postgres",
+      "treeSha256": "ffccbb271b17d31d3a99464dd441ef0465cbb1e489bf51dcba0d101956ef3c21"
+    },
+    "ferrum-foundry": {
+      "path": "kubernetes/helm/charts/ferrum-foundry",
+      "treeSha256": "759bba84632c9d55a3ee6d8eda02f5f4948d767538ddf4e6bc2a6e4eff618ff7"
+    },
+    "ferrum-nexus": {
+      "path": "kubernetes/helm/charts/ferrum-nexus",
+      "treeSha256": "0c8954345f2ca2431768c747e2f8b871bf55e13912992e9f1895bed2e9a606a4"
+    }
+  },
+  "contracts": "contracts-edge-1.0.1",
+  "dependencies": {
+    "images": {
+      "nginx": "docker.io/library/nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8",
+      "oauth2-proxy": "quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048",
+      "postgres": "docker.io/library/postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
+    }
+  },
+  "kind": "StackLock",
+  "products": {
+    "alloy": {
+      "commit": "d95e7aecd526c8973be7b1369519c342b086b3bf",
+      "contracts": "contracts-edge-1.0.1",
+      "tag": "v1.0.0",
+      "version": "1.0.0"
+    },
+    "anvil": {
+      "commit": "f0ecc08888ac1efd0eca2a928284bdb44a5c42d8",
+      "contracts": "contracts-edge-1.0.1",
+      "tag": "anvil-v1.0.0",
+      "version": "1.0.0"
+    },
+    "contracts": {
+      "commit": "fe3d0661d5262fb920fe44c481b73f1bd1c5df7d",
+      "tag": "contracts-edge-1.0.1",
+      "version": "contracts-edge-1.0.1"
+    },
+    "edge": {
+      "binaries": {
+        "linux-aarch64": {
+          "asset": "ferrum-edge-linux-aarch64",
+          "sha256": "cb30b6188962f6f6936fe9bd49be3105110a1d71189119b1ae09b8a5c2a29a28"
+        },
+        "linux-x86_64": {
+          "asset": "ferrum-edge-linux-x86_64",
+          "sha256": "42864952129a03bb56ad6310cac76f7bc4e7e9ededf16dae439c8ea86c318cd6"
+        },
+        "macos-aarch64": {
+          "asset": "ferrum-edge-macos-aarch64",
+          "sha256": "114e31eacf53ec100efd7fa09f43cf7ef1356b02bd027b9b33fcd0b7d34c8653"
+        },
+        "macos-x86_64": {
+          "asset": "ferrum-edge-macos-x86_64",
+          "sha256": "cfc7ec29fd92dec88ebf4237bcad9d6cc56019217bdb85f8a3858e393e68354d"
+        },
+        "windows-x86_64": {
+          "asset": "ferrum-edge-windows-x86_64.exe",
+          "sha256": "5031eb920d0d0719ae559cf43acd9667b38caa3374fb39baa92aac0b8452e76b"
+        }
+      },
+      "binaryReleaseUrl": "https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/",
+      "buildIdentity": "1.0.1+configsync.r10",
+      "charts": {
+        "ferrum-gateway": {
+          "appVersion": "1.0.1",
+          "source": {
+            "git": "https://github.com/ferrum-edge/ferrum-edge",
+            "path": "charts/ferrum-gateway",
+            "ref": "v1.0.1"
+          },
+          "treeSha256": "c348ea530b527657e996c0a642e13d3f5604e2170b479fa0eb6de25e8116e136",
+          "vendoredPath": "kubernetes/helm/vendor/ferrum-gateway",
+          "version": "0.1.0"
+        },
+        "ferrum-mesh": {
+          "appVersion": "1.0.1",
+          "source": {
+            "git": "https://github.com/ferrum-edge/ferrum-edge",
+            "path": "charts/ferrum-mesh",
+            "ref": "v1.0.1"
+          },
+          "treeSha256": "5ac30f40a53fe339e690f698b136ea1cfbff774951a7e44f165513db99d9529a",
+          "vendoredPath": "kubernetes/helm/vendor/ferrum-mesh",
+          "version": "0.1.0"
+        }
+      },
+      "commit": "a2974b9f1594de32fec3722612f899946486a8ab",
+      "contracts": "contracts-edge-1.0.1",
+      "images": {
+        "default": {
+          "digest": "sha256:c86003cf66cf4906e9c9753f6570525c9b5a477b32eeebdf313a1821e9bce631",
+          "mirrors": [
+            "ghcr.io/ferrum-edge/ferrum-edge"
+          ],
+          "repository": "docker.io/ferrumedge/ferrum-edge",
+          "tag": "v1.0.1"
+        },
+        "ebpf": {
+          "digest": "sha256:4de09b478d53cc77b1d475ed85a53236f88a8de8d0734739a91cac86cde710d3",
+          "mirrors": [
+            "ghcr.io/ferrum-edge/ferrum-edge"
+          ],
+          "repository": "docker.io/ferrumedge/ferrum-edge",
+          "tag": "v1.0.1-ebpf"
+        },
+        "ebpf-tools": {
+          "digest": "sha256:2a32155d7ca9913b5a7f2304665fd44408dace49cebea267ae8517bc7fcd3e24",
+          "mirrors": [
+            "ghcr.io/ferrum-edge/ferrum-edge"
+          ],
+          "repository": "docker.io/ferrumedge/ferrum-edge",
+          "tag": "v1.0.1-ebpf-tools"
+        }
+      },
+      "tag": "v1.0.1",
+      "version": "1.0.1"
+    },
+    "foundry": {
+      "commit": "d7a294879693e0dcb3aa35fd7f8a8bd745ec0ddc",
+      "contracts": "contracts-edge-1.0.1",
+      "images": {
+        "default": {
+          "digest": "sha256:71f805ea4a8f4dcefaafc22ec34fedcd76ffbb629cb10447a366a07e3d5df09b",
+          "mirrors": [
+            "ghcr.io/ferrum-edge/ferrum-foundry"
+          ],
+          "repository": "docker.io/ferrumedge/ferrum-foundry",
+          "tag": "v1.0.0"
+        }
+      },
+      "tag": "v1.0.0",
+      "version": "1.0.0"
+    },
+    "gitforgeops": {
+      "commit": "a8e5757b1092228a3aa8e8e170c020801f76e476",
+      "contracts": "contracts-edge-1.0.1",
+      "images": {
+        "default": {
+          "digest": "sha256:3342387dbd1357fc6cd0d033814b403b5622be1053c523c536e8401abc6d5dd6",
+          "mirrors": [
+            "ghcr.io/ferrum-edge/ferrum-edge-git-forge-ops"
+          ],
+          "repository": "docker.io/ferrumedge/ferrum-edge-git-forge-ops",
+          "tag": "v1.0.1"
+        }
+      },
+      "tag": "v1.0.1",
+      "version": "1.0.1"
+    },
+    "migration": {
+      "commit": "77d5f430e4c46913db709c200ed7e820552c95e2",
+      "contracts": "none",
+      "tag": "v1.0.1",
+      "version": "1.0.1"
+    },
+    "nexus": {
+      "build": {
+        "base": "node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
+        "context": "https://github.com/ferrum-edge/ferrum-nexus.git#40e21d0fc16af459f0edb4b773d891421b61129a",
+        "dockerfile": "docker/Dockerfile"
+      },
+      "commit": "40e21d0fc16af459f0edb4b773d891421b61129a",
+      "contracts": "contracts-edge-1.0.1",
+      "tag": "v1.0.0",
+      "version": "1.0.0"
+    }
+  },
+  "specSha256": "503edbc2f0e2604abc4ee4dbc8b30ee1cd33ebd1d60943208ab8941a7a760e9d",
+  "stack": "demo",
+  "suite": "2026.12.0",
+  "suiteCatalogSha256": "sha256:05d44345b6f3bd1344ca9c30eb99713d0f6dc6b620023b899b2f8812b4e1cbe9"
+}

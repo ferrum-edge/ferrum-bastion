@@ -24,8 +24,8 @@ Read [CLAUDE.md](../../CLAUDE.md) first. The rules that matter most here:
 | File | What it holds |
 |---|---|
 | `catalog/products/<id>.yaml` (`kind: Product`) | one product: metadata, versions with tags, commits, images, binaries and their digests, runtime facts, upstream gaps, sources |
-| `catalog/releases/<YYYY.MM.N>.yaml` (`kind: SuiteRelease`) | one suite release: one version per product, with the evidence that the versions declare each other |
-| `catalog/dependencies.yaml` (`kind: DependencyCatalog`) | third-party images (pinned with a license) and tool minimums |
+| `catalog/releases/<YYYY.MM.N>.yaml` (`kind: SuiteRelease`) | one suite release: one version per product, with the evidence that the versions declare each other, and the third-party images it pins (with a license) |
+| `catalog/dependencies.yaml` (`kind: DependencyCatalog`) | tool minimums, and the third-party images of the suites 2026.12.0 and 2026.12.1 (closed; ADR-0012) |
 
 The catalog is compiled into the CLI (`cli/build.rs`), so a catalog change reaches users only with
 a new build.
@@ -186,7 +186,7 @@ usually reaches several places at once:
 ```bash
 make catalog        # verify-catalog.py, gen-docs.py --check, verify-vendored-charts.sh
 make docs           # regenerate docs/profiles.md and docs/matrices/ after catalog or profile changes
-make check          # catalog, unit tests, CLI tests, linters and security scans that are installed
+make check          # every check of CI that needs no containers, with the tools installed here
 make cli-test       # cargo fmt, clippy -D warnings, cargo test, cargo deny
 make catalog-online # network: re-resolve every digest and checksum
 ```
