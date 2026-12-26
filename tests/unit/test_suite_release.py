@@ -28,6 +28,7 @@ from pathlib import Path
 
 import yaml
 
+shutil_which = shutil.which
 REPO = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("suite_release", REPO / "scripts" / "suite-release.py")
 sr = importlib.util.module_from_spec(_spec)
@@ -606,6 +607,105 @@ class ReleaseFlowTest(CheckoutCase):
         self.assertIn("2026.12.4", matrix)
         self.assertIn("Current suite: `2026.12.0`", matrix)
         self.assertEqual(self.tool("sync", "--check")[0], 0)
+
+    def test_a_repinned_third_party_image_is_a_new_suite(self):
+        """Older suites keep what they locked: neither their files nor the shared list change."""
+        kept = ["catalog/dependencies.yaml", "catalog/releases/2026.12.0.yaml", "kubernetes/helm/charts/bastion-postgres/values.yaml"]
+        before = {rel: self.read(rel) for rel in kept}
+        old = {i["id"]: i["reference"] for i in yaml.safe_load(before["catalog/dependencies.yaml"])["spec"]["images"]}
+        name = "docker.io/library/postgres:16.99-alpine"
+        repin = f"{name}@{self.up.image_digest(name)}"
+        code, out = self.tool("new", "2026.12.4", "--from", "2026.12.0", "--image", f"postgres={name}")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"image postgres: {old['postgres']} -> {repin}", out)
+        images = yaml.safe_load(self.read("catalog/releases/2026.12.4.yaml"))["spec"]["dependencies"]["images"]
+        self.assertEqual({i["id"]: i["reference"] for i in images}, {**old, "postgres": repin})
+        self.assertLessEqual(max(map(len, self.read("catalog/releases/2026.12.4.yaml").splitlines())), 160)
+        verify = self.script("verify-catalog.py")
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.assertEqual(self.tool("sync", "--check")[0], 0)  # a candidate moves nothing
+        self.assertIn(old["postgres"], self.read("containers/compose/compose.yaml"))
+
+        code, out = self.tool("promote", "2026.12.4")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tool("sync", "--check")[0], 0)
+        compose = self.read("containers/compose/compose.yaml")
+        self.assertEqual((compose.count(repin), compose.count(old["postgres"])), (3, 0))
+        self.assertIn(old["nginx"], self.read("containers/compose/compose.production.yaml"))
+        digest = repin.split("@")[1]
+        self.assertIn(f'digest: "{digest}"', self.read("kubernetes/helm/values-profiles/api-management/ferrum-postgres.yaml"))
+        self.assertIn(f"POSTGRES_DIGEST={digest}", self.read("tests/e2e/kubernetes/run.sh"))
+        self.assertIn(f"`postgres:16.99-alpine@{digest[:15]}", self.read("containers/compose/README.md"))
+        for rel, text in before.items():
+            self.assertEqual(self.read(rel), text, rel)
+
+        def pinned(*suite: str) -> str:
+            result = subprocess.run(["bash", "-euc", '. "$0/tests/lib/suite-pins.sh"; suite_third_party_image "$0" postgres "$@"', str(self.root), *suite],
+                                    capture_output=True, text=True, check=True)
+            return result.stdout.strip()
+
+        self.assertEqual((pinned(), pinned("2026.12.0")), (repin, old["postgres"]))
+        # the next suite starts from the pins of the one before it
+        self.assertEqual(self.tool("new", "2026.12.5")[0], 0)
+        self.assertEqual(yaml.safe_load(self.read("catalog/releases/2026.12.5.yaml"))["spec"]["dependencies"]["images"], images)
+
+    def test_new_refuses_an_image_it_cannot_pin(self):
+        for item, why in (
+            ("redis=docker.io/library/redis:8", "with an id of postgres, oauth2-proxy, nginx"),
+            ("postgres=docker.io/library/postgres", "expected id=repository:tag"),
+            ("postgres=ghcr.io/other/postgres:16.99-alpine", "another repository is a change by hand"),
+            (f"postgres=docker.io/library/postgres:16.99-alpine@sha256:{'0' * 64}", "resolves to sha256:"),
+        ):
+            code, out = self.tool("new", "2026.12.4", "--from", "2026.12.0", "--image", item)
+            self.assertEqual(code, 2, out)
+            self.assertIn(why, out)
+        self.assertFalse((self.root / "catalog/releases/2026.12.4.yaml").exists())
+
+    def test_verify_catalog_wants_every_new_suite_to_pin_its_images(self):
+        self.assertEqual(self.tool("new", "2026.12.4", "--from", "2026.12.0")[0], 0)
+        new, first = (self.root / f"catalog/releases/{s}.yaml" for s in ("2026.12.4", "2026.12.0"))
+        doc = yaml.safe_load(new.read_text(encoding="utf-8"))
+        images = doc["spec"].pop("dependencies")
+        new.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        first.write_text(first.read_text(encoding="utf-8") + "  dependencies: {images: []}\n", encoding="utf-8")
+        out = self.script("verify-catalog.py").stdout
+        self.assertIn("catalog/releases/2026.12.4.yaml: spec.dependencies.images pins no nginx, oauth2-proxy, postgres", out)
+        self.assertIn("catalog/releases/2026.12.0.yaml: this suite uses the images of catalog/dependencies.yaml", out)
+        images["images"][0]["reference"] = "docker.io/library/postgres:16"
+        new.write_text(yaml.safe_dump({**doc, "spec": {**doc["spec"], "dependencies": images}}), encoding="utf-8")
+        self.assertIn("2026.12.4.yaml: image postgres must be pinned", self.script("verify-catalog.py").stdout)
+
+    def test_only_the_current_suite_and_candidates_follow_a_moving_tag(self):
+        """An older suite keeps its digest after upstream rebuilt the tag, so `make catalog-online`
+        asks only whether that digest still exists."""
+        spec = importlib.util.spec_from_file_location("verify_catalog", self.root / "scripts/verify-catalog.py")
+        verify = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verify)
+
+        def followed() -> dict[str, bool]:
+            report = verify.Report()
+            refs = verify.check_dependencies(verify.check_releases(verify.load_products(report), report), report)
+            self.assertEqual(report.errors, [])
+            return {ref.partition("@")[0].rpartition("/")[2]: follows for ref, follows in refs.items()}
+
+        others = {"oauth2-proxy:v7.15.6": True, "nginx:1.31.11-alpine": True}
+        self.assertEqual(followed(), {"postgres:16.16-alpine": True, **others})
+        self.tool("new", "2026.12.4", "--from", "2026.12.0", "--image", "postgres=docker.io/library/postgres:16.99-alpine")
+        self.assertEqual(followed(), {"postgres:16.16-alpine": True, "postgres:16.99-alpine": True, **others})
+        self.tool("promote", "2026.12.4")
+        refs = followed()
+        self.assertEqual(refs, {"postgres:16.16-alpine": False, "postgres:16.99-alpine": True, **others})
+
+        asked = []
+        report = verify.Report()
+        verify.registry_digest = lambda ref: asked.append(ref) or ref.partition("@")[2] or "sha256:moved"
+        verify.shutil.which = lambda _: "docker"
+        self.addCleanup(setattr, verify.shutil, "which", shutil_which)
+        old = f"docker.io/library/postgres:16.16-alpine@sha256:{'1' * 64}"
+        verify.online({}, {old: False, old.replace("16.16", "16.99"): True}, report)
+        self.assertEqual(asked, [old, "docker.io/library/postgres:16.99-alpine"])
+        self.assertEqual(len(report.errors), 1)
+        self.assertIn("a new pin is a new suite", report.errors[0])
 
     def test_new_fails_when_the_docs_generator_fails(self):
         (self.root / "scripts/gen-docs.py").write_text("import sys\nsys.exit('generator broke')\n", encoding="utf-8")

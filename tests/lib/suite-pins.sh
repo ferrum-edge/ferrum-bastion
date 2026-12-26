@@ -11,6 +11,7 @@
 #   suite_image_digest ROOT PRODUCT [SUITE]    digest of its `default` image
 #   suite_binary_sha256 ROOT PRODUCT ASSET [SUITE]
 #                                              sha256 of a release binary of that version
+#   suite_third_party_image ROOT ID [SUITE]    pinned reference of a third-party image (postgres, ...)
 #   nexus_image_is_commit IMAGE COMMIT         the local image was built from COMMIT (revision label)
 #
 # SUITE defaults to the current suite. Each prints one value, or fails with a message on stderr.
@@ -68,6 +69,21 @@ suite_binary_sha256() {
   sum="$(_suite_entry "$1" "$2" "${4:-}" | awk -v a="$3" '$1 == "asset:" { f = ($2 == a) } f && $1 == "sha256:" { gsub(/["\047]/, "", $2); print $2; exit }')"
   [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { _suite_fail "no sha256 for $2 $3 of the suite"; return 1; }
   printf '%s\n' "$sum"
+}
+
+# A suite lists its third-party images itself; the first two use catalog/dependencies.yaml (ADR-0012).
+suite_third_party_image() {
+  local suite="${3:-}" file reference
+  [ -n "$suite" ] || suite="$(suite_current "$1")" || return 1
+  file="$1/catalog/releases/$suite.yaml"
+  [ -f "$file" ] || { _suite_fail "no suite $suite in the catalog"; return 1; }
+  grep -q '^  dependencies:' "$file" || file="$1/catalog/dependencies.yaml"
+  reference="$(awk -v id="$2" '
+    { gsub(/["\047]/, "") }
+    $1 == "-" && $2 == "id:" { f = ($3 == id) }
+    f && $1 == "reference:" { print $2; exit }' "$file")"
+  [[ "$reference" =~ @sha256:[0-9a-f]{64}$ ]] || { _suite_fail "suite $suite pins no image $2"; return 1; }
+  printf '%s\n' "$reference"
 }
 
 # scripts/build-nexus-image.sh labels each image with the commit it was built from. A cached image

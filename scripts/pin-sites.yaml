@@ -12,7 +12,8 @@
 #
 # Facts: suite, and for every product of the suite <product>.version, .tag, .commit and .commit7
 # (the first seven hex digits); edge.buildIdentity (`<version>+configsync.r<revision>`, identical on
-# CP and DP); <product>.chart.<chart> is the chart's vendoredPath;
+# CP and DP); <product>.chart.<chart> is the chart's vendoredPath; image.<id>.reference and .tag are
+# those of a third-party image the suite pins (its spec.dependencies, or catalog/dependencies.yaml);
 # nexus.localImageTag is "<version>-<commit7>", the tag `ferrum-bastion build nexus` gives local
 # Nexus images.
 #
@@ -135,6 +136,22 @@ rules:
   - fact: foundry.tag
     files: [tests/e2e/**]
     pattern: 'ferrumedge/ferrum-foundry:(?P<value>v\d+\.\d+\.\d+)(?![\w.-])'
+
+  # Third-party images. The Compose bundle must hold the exact references: `render` replaces them with
+  # the ones an older suite locked. Digests elsewhere move automatically. The bridge charts' own
+  # defaults stay (historical above): the CLI and the values profiles always set the image.
+  - fact: image.postgres.reference
+    files: [containers/compose/compose.yaml]
+    pattern: '(?P<value>docker\.io/library/postgres:[\w.-]+@sha256:[0-9a-f]{64})'
+  - fact: image.oauth2-proxy.reference
+    files: [containers/compose/compose.production.yaml, tests/integration/foundry-oidc/run.sh]
+    pattern: '(?P<value>quay\.io/oauth2-proxy/oauth2-proxy:[\w.-]+@sha256:[0-9a-f]{64})'
+  - fact: image.nginx.reference
+    files: [containers/compose/compose.production.yaml, tests/e2e/compose/backend.compose.yaml]
+    pattern: '(?P<value>docker\.io/library/nginx:[\w.-]+@sha256:[0-9a-f]{64})'
+  - fact: image.postgres.tag
+    files: [containers/compose/README.md]
+    pattern: '`postgres:(?P<value>[\w.-]+)@sha256:'
 
   # Ferrum Nexus is built from its tagged commit.
   - fact: nexus.localImageTag

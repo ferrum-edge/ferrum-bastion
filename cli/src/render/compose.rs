@@ -365,9 +365,43 @@ fn env_line(k: &str, v: &str) -> String {
     }
 }
 
+/// The bundle's Compose files name the third-party images of the current suite (their defaults,
+/// and the images of the production overlay). A stack on another suite gets the ones it locked
+/// (ADR-0012). Returns whether a file changed; one that names the locked images stays as shipped.
+fn lock_third_party_images(ctx: &Context, files: &mut [RenderedFile]) -> bool {
+    let Some(current) = ctx.catalog.current_suite() else {
+        return false;
+    };
+    let moves: Vec<(&str, &str)> = ctx
+        .catalog
+        .suite_images(current)
+        .iter()
+        .filter_map(|i| Some((i.reference.as_str(), ctx.lock.dependency_reference(&i.id)?)))
+        .filter(|(bundled, locked)| bundled != locked)
+        .collect();
+    let mut changed = false;
+    for f in files.iter_mut() {
+        if !(f.path.starts_with("compose") && f.path.ends_with(".yaml")) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&f.contents) else {
+            continue;
+        };
+        let new = moves.iter().fold(text.to_string(), |t, (bundled, locked)| {
+            t.replace(bundled, locked)
+        });
+        if new != text {
+            f.contents = new.into_bytes();
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagnostic>, String)> {
     let eff = ctx.eff;
     let mut files = copy_bundle_keep_readme(BUNDLE, "");
+    let repinned = lock_third_party_images(ctx, &mut files);
     let mut diags = Vec::new();
     if files.is_empty() {
         diags.push(
@@ -395,7 +429,12 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         profile = eff.profile,
         lock = ctx.lock.digest()
     );
-    r.push_str("## Files\n\n| File | Origin |\n|---|---|\n| `bastion.env` | generated: non-secret parameters (render contract section 2) |\n| `compose*.yaml`, `config/` | bundle `containers/compose`, copied verbatim |\n| `README.bundle.md` | the bundle's own README (manual operation) |\n| `bastion.render.json` | sha256 of every file |\n\n");
+    let note = if repinned {
+        "; its third-party images are the ones the lock pins"
+    } else {
+        ""
+    };
+    r.push_str(&format!("## Files\n\n| File | Origin |\n|---|---|\n| `bastion.env` | generated: non-secret parameters (render contract section 2) |\n| `compose*.yaml`, `config/` | bundle `containers/compose`, copied verbatim{note} |\n| `README.bundle.md` | the bundle's own README (manual operation) |\n| `bastion.render.json` | sha256 of every file |\n\n"));
     r.push_str(&format!(
         "## Secrets\n\nSecret values are never written here. They live in `{}` (directory mode 0700, files 0600):\n\n| File | Keys |\n|---|---|\n",
         sd.display()

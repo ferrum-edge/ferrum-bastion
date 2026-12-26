@@ -29,10 +29,19 @@ pub struct SuiteSpec {
     /// Suites a stack can move from to this one in place (ADR-0012). Empty: no in-place path.
     #[serde(default)]
     pub upgrade_from: Vec<String>,
+    /// The third-party images this suite pins. Absent only in the suites published before pins
+    /// belonged to a suite: they use the list in `catalog/dependencies.yaml` (ADR-0012).
+    #[serde(default)]
+    pub dependencies: Option<SuiteDependencies>,
     #[serde(default)]
     pub support_status: Option<String>,
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SuiteDependencies {
+    pub images: Vec<DependencyImage>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -288,9 +297,17 @@ impl Catalog {
         self.providers.infrastructure.iter().find(|t| t.id == id)
     }
 
-    pub fn dependency_image(&self, id: &str) -> Option<&str> {
-        self.dependencies
-            .images
+    /// The third-party images `suite` pins: its own list, else the one in
+    /// `catalog/dependencies.yaml` (ADR-0012).
+    pub fn suite_images<'a>(&'a self, suite: &'a SuiteRelease) -> &'a [DependencyImage] {
+        match &suite.spec.dependencies {
+            Some(own) => &own.images,
+            None => &self.dependencies.images,
+        }
+    }
+
+    pub fn dependency_image<'a>(&'a self, suite: &'a SuiteRelease, id: &str) -> Option<&'a str> {
+        self.suite_images(suite)
             .iter()
             .find(|i| i.id == id)
             .map(|i| i.reference.as_str())
@@ -428,7 +445,7 @@ mod tests {
         assert!(edge.images.iter().any(|i| i.variant == "default"));
         assert!(c.profiles.contains_key("local"));
         assert_eq!(c.target_status("compose").unwrap().status, "partial");
-        assert!(c.dependency_image("postgres").is_some());
+        assert!(c.dependency_image(suite, "postgres").is_some());
         assert!(c.database_engines("edge").contains(&"postgres".to_string()));
         assert!(c.database_engines("nexus").contains(&"sqlite".to_string()));
         assert!(c.sizing("edge", "small").is_some());
@@ -474,6 +491,7 @@ mod tests {
             spec: SuiteSpec {
                 products: BTreeMap::new(),
                 upgrade_from: vec![],
+                dependencies: None,
                 support_status: Some(status.into()),
                 notes: vec![],
             },

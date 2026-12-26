@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 pub const LOCK_FILE: &str = "ferrum-stack.lock";
 pub const BASTION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Tool minimums, and the third-party images of the suites that list none themselves.
+const DEPENDENCIES_FILE: &str = "catalog/dependencies.yaml";
+
 /// Bridge charts Bastion ships (tree digests recorded in the lock when embedded).
 pub const BRIDGE_CHARTS: &[&str] = &["ferrum-foundry", "ferrum-nexus", "bastion-postgres"];
 
@@ -51,14 +54,17 @@ impl Lock {
         })
     }
 
-    pub fn dependency_image(&self, id: &str) -> Option<ImageRef> {
-        let r = self
-            .value
+    /// The locked reference of a third-party image, as the catalog writes it.
+    pub fn dependency_reference(&self, id: &str) -> Option<&str> {
+        self.value
             .get("dependencies")?
             .get("images")?
             .get(id)?
-            .as_str()?;
-        ImageRef::parse(r)
+            .as_str()
+    }
+
+    pub fn dependency_image(&self, id: &str) -> Option<ImageRef> {
+        ImageRef::parse(self.dependency_reference(id)?)
     }
 
     pub fn str_at(&self, pointer: &str) -> Option<&str> {
@@ -131,10 +137,11 @@ fn product_entry(pv: &ProductVersion) -> Value {
     Value::Object(m)
 }
 
-/// Digest of the catalog facts a suite uses: its release file, the version entry it pins for
-/// each of its products (with each product's version-independent facts), and the shared
-/// dependency and provider lists. Adding another suite or another product version leaves it
-/// unchanged, so existing locks stay current when the catalog grows (ADR-0012).
+/// Digest of the catalog facts a suite uses: its release file (the third-party images it pins
+/// included), the version entry it pins for each of its products (with each product's
+/// version-independent facts), and the shared tool and provider lists. Adding another suite or
+/// another product version leaves it unchanged, so existing locks stay current when the catalog
+/// grows (ADR-0012).
 pub fn suite_catalog_sha256(suite_id: &str) -> Result<String> {
     let mut suite: Option<Value> = None;
     for f in embedded::under("catalog/releases") {
@@ -158,7 +165,7 @@ pub fn suite_catalog_sha256(suite_id: &str) -> Result<String> {
         }
     }
     let mut shared = Map::new();
-    for path in ["catalog/dependencies.yaml", "catalog/providers.yaml"] {
+    for path in [DEPENDENCIES_FILE, "catalog/providers.yaml"] {
         let text = embedded::text(path).ok_or_else(|| {
             BastionError::failure(
                 "BST-9010",
@@ -173,10 +180,23 @@ pub fn suite_catalog_sha256(suite_id: &str) -> Result<String> {
 /// The digest of [`suite_catalog_sha256`] over already parsed documents: product documents
 /// the suite does not pin are dropped, the others keep only the pinned version entry.
 ///
+/// The image list of `catalog/dependencies.yaml` counts only for a suite without its own.
+///
 /// `upgradeFrom` and `upgradeEvidence` say which older suites may move here, not what this suite
 /// deploys. They are left out (as an empty list, which is how a suite starts), so recording an
 /// upgrade rehearsal later does not make the locks of stacks already on the suite stale.
-fn suite_facts_sha256(suite: &Value, products: Vec<Value>, shared: Map<String, Value>) -> String {
+fn suite_facts_sha256(
+    suite: &Value,
+    products: Vec<Value>,
+    mut shared: Map<String, Value>,
+) -> String {
+    if suite.pointer("/spec/dependencies").is_some()
+        && let Some(Value::Object(spec)) = shared
+            .get_mut(DEPENDENCIES_FILE)
+            .and_then(|d| d.pointer_mut("/spec"))
+    {
+        spec.remove("images");
+    }
     let pins = suite
         .pointer("/spec/products")
         .and_then(Value::as_object)
@@ -398,7 +418,7 @@ pub fn compute(loaded: &LoadedStack, catalog: &Catalog) -> Result<Lock> {
         n.insert("image".into(), json!(r));
     }
     let mut deps = Map::new();
-    for i in &catalog.dependencies.images {
+    for i in catalog.suite_images(suite) {
         deps.insert(i.id.clone(), json!(i.reference));
     }
     let mut bridge = Map::new();
@@ -583,6 +603,75 @@ spec:
         let api = text.find("\"apiVersion\"").unwrap();
         let suite = text.find("\"suite\"").unwrap();
         assert!(api < suite);
+    }
+
+    /// Locks the published 1.4.0 wrote (cli/tests/fixtures/locks-1.4.0/README.md). A difference
+    /// here makes every such lock stale, although the customer's suite did not change.
+    #[test]
+    fn locks_written_by_1_4_0_stay_current() {
+        let c = Catalog::load().unwrap();
+        for (suite, text) in [
+            (
+                "2026.12.0",
+                include_str!("../tests/fixtures/locks-1.4.0/2026.12.0.lock"),
+            ),
+            (
+                "2026.12.1",
+                include_str!("../tests/fixtures/locks-1.4.0/2026.12.1.lock"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let l = loaded(dir.path(), &DOC.replace("2026.12.0", suite));
+            let published: Value = serde_json::from_str(text).unwrap();
+            let now = compute(&l, &c).unwrap().value;
+            for key in ["suite", "suiteCatalogSha256", "products", "dependencies"] {
+                assert_eq!(now.get(key), published.get(key), "suite {suite}: {key}");
+            }
+        }
+    }
+
+    /// A re-pin is a new suite with its own image list: it changes that suite's lock and digest,
+    /// and nothing of the suites before it.
+    #[test]
+    fn a_suite_locks_its_own_third_party_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Catalog::load().unwrap();
+        let old = compute(&loaded(dir.path(), DOC), &c).unwrap();
+        let repin = format!(
+            "docker.io/library/postgres:16.99-alpine@sha256:{}",
+            "9".repeat(64)
+        );
+        let mut next = c.suite("2026.12.0").unwrap().clone();
+        next.metadata.id = "2099.01.0".into();
+        next.spec.dependencies = Some(
+            serde_json::from_value(json!({"images": [{"id": "postgres", "reference": repin}]}))
+                .unwrap(),
+        );
+        assert_eq!(c.dependency_image(&next, "postgres"), Some(repin.as_str()));
+        assert_eq!(c.dependency_image(&next, "nginx"), None);
+        c.suites.insert("2099.01.0".into(), next);
+        assert_eq!(compute(&loaded(dir.path(), DOC), &c).unwrap(), old);
+
+        // the digest: a suite's own list replaces the shared one, tool minimums stay shared
+        let shared = |images: Value, tools: Value| {
+            let mut m = Map::new();
+            m.insert(
+                DEPENDENCIES_FILE.into(),
+                json!({"spec": {"images": images, "tools": tools}}),
+            );
+            m
+        };
+        let digest = |own: Option<&str>, images: &str, tools: &str| {
+            let mut suite = json!({"metadata": {"id": "x"}, "spec": {"products": {}}});
+            if let Some(o) = own {
+                suite["spec"]["dependencies"] = json!({"images": [o]});
+            }
+            suite_facts_sha256(&suite, vec![], shared(json!([images]), json!([tools])))
+        };
+        assert_eq!(digest(Some("a"), "b", "t"), digest(Some("a"), "c", "t"));
+        assert_ne!(digest(Some("a"), "b", "t"), digest(Some("d"), "b", "t"));
+        assert_ne!(digest(Some("a"), "b", "t"), digest(Some("a"), "b", "u"));
+        assert_ne!(digest(None, "b", "t"), digest(None, "c", "t"));
     }
 
     fn suite_doc(id: &str, edge: &str, upgrade_from: &[&str]) -> SuiteRelease {
