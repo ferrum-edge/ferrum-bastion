@@ -1,4 +1,12 @@
-# Ansible collections used by tests/integration/ansible (docker connection plugin).
+# Ansible collections used by tests/integration/ansible (docker connection plugin). They come from their
+# upstream repositories, pinned by commit, so that an outage of Ansible Galaxy does not stop this test.
+# List every dependency here too: ansible-galaxy asks Galaxy for one that is missing. When you raise a
+# version, check `dependencies` in the collection's galaxy.yml.
 collections:
-  - name: community.docker
-    version: "4.8.1"
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
+    version: d757294540ffdbe11bb165436120f3a735ab6ec0 # 4.8.1
+  # Dependency of community.docker (community.library_inventory_filtering_v1 >=1.0.0).
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 5f70dd8678885157cb186e8b64382a30cab3e12f # 1.1.5
