@@ -40,6 +40,11 @@ All notable changes to this project are documented here. The format follows
   draft of 1.4.0 was created by hand from the files that the workflow had built and signed
   ([releasing](docs/guides/releasing.md)); the published files are not affected.
 
+### Security
+
+- Updated `serde_json` to `1.0.157` in the Alloy reference service's `Cargo.lock` (RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650), and `serde` to `1.0.230` because `1.0.229` was yanked.
+
 ## [1.4.0] - 2026-12-26
 
 The first public release. Ferrum Bastion deploys the Ferrum products on infrastructure you already
