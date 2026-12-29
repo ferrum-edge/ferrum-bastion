@@ -27,7 +27,7 @@ case "$1" in
     while [ "$1" != --out ]; do shift; done
     mkdir -p "$2"
     printf 'version: "1"\nproxies:\n  - {id: orders, listen_path: /orders}\n' >"$2/resources.yaml"
-    printf 'FERRUM_MODE=file\nFERRUM_PROXY_HTTP_PORT=8000\n' >"$2/ferrum.conf"
+    printf 'FERRUM_MODE=file\nFERRUM_PROXY_HTTP_PORT=8000\n%s' "$MORE_SETTINGS" >"$2/ferrum.conf"
     echo '{"schema_version": "1", "summary": {}, "caveats": []}' >"$2/migration-report.json" ;;
 esac
 """
@@ -62,8 +62,8 @@ class DeployPathTest(unittest.TestCase):
         self.secrets.write_text("FERRUM_EXAMPLE=value\n", encoding="utf-8")
         self.secrets.chmod(0o600)
 
-    def onboard(self, *options: str) -> subprocess.CompletedProcess[str]:
-        """One run with its own log of calls and its own work directory."""
+    def onboard(self, *options: str, settings: str = "") -> subprocess.CompletedProcess[str]:
+        """One run with its own log of calls and its own work directory; the conversion adds `settings`."""
         self.calls.write_text("", encoding="utf-8")
         self.runs += 1
         version = next(line.split('"')[1] for line in ONBOARD.read_text(encoding="utf-8").splitlines()
@@ -72,7 +72,7 @@ class DeployPathTest(unittest.TestCase):
             ["bash", str(ONBOARD), "--from", "kong", "--input", str(self.dir / "kong.yaml"), "--name", "shop",
              "--workdir", str(self.workdir()), "--acceptance", "curl", *options],
             env={**os.environ, "PATH": f"{self.dir / 'bin'}{os.pathsep}{os.environ['PATH']}",
-                 "CALLS": str(self.calls), "MIGRATE_VERSION": version, "FERRUM_MIGRATE_PYTHON": sys.executable,
+                 "CALLS": str(self.calls), "MIGRATE_VERSION": version, "MORE_SETTINGS": settings, "FERRUM_MIGRATE_PYTHON": sys.executable,
                  "FERRUM_MIGRATE": str(self.dir / "bin" / "ferrum-migrate")},
             capture_output=True, text=True, timeout=120, check=False,
         )
@@ -115,6 +115,26 @@ class DeployPathTest(unittest.TestCase):
                 self.assertFalse([c for c in calls if c.startswith("ferrum-bastion")], calls)
                 self.assertIn(argument, next(c for c in calls if c.startswith("docker run -d")))
 
+    def test_a_setting_that_compose_targets_ignore_takes_the_container_path(self) -> None:
+        setting = "FERRUM_TRUSTED_PROXIES=192.0.2.0/24\n"
+        done = self.onboard(settings=setting)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        path = self.evaluation("deploy-path.txt")
+        self.assertTrue(path.startswith("container\n"), path)
+        self.assertIn("FERRUM_TRUSTED_PROXIES is not applied by ferrum-bastion", path)
+        self.assertNotIn("192.0.2.0", path)
+        env = (self.workdir() / "03-config" / "ferrum.env").read_text(encoding="utf-8")
+        self.assertIn(setting, env)
+        self.assertNotIn("ferrum-bastion", self.calls.read_text(encoding="utf-8"))
+
+        done = self.onboard("--deploy-via", "bastion", settings=setting)
+        self.assertEqual(done.returncode, 6, done.stderr)
+        self.assertIn("FERRUM_TRUSTED_PROXIES is not applied by ferrum-bastion", done.stderr)
+        self.assertNotIn("192.0.2.0", done.stdout + done.stderr)
+        calls = self.calls.read_text(encoding="utf-8")
+        self.assertNotIn("ferrum-bastion", calls)
+        self.assertNotIn("docker run -d", calls)
+
     def test_deploy_via_bastion_refuses_such_an_option_before_any_step(self) -> None:
         for option, (value, _) in [*self.container_only().items(), ("--ready-timeout", ("5", ""))]:
             with self.subTest(option=option):
@@ -129,6 +149,18 @@ class DeployPathTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("ferrum-bastion deploy --env evaluation --non-interactive --timeout 240\n",
                       self.calls.read_text(encoding="utf-8"))
+
+    def test_a_ready_timeout_is_decimal_and_below_ten_takes_the_container_path(self) -> None:
+        for given, bastion in (("5", None), ("08", None), ("10", "10"), ("010", "10")):
+            with self.subTest(given=given):
+                done = self.onboard("--ready-timeout", given)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                calls = self.calls.read_text(encoding="utf-8")
+                if bastion:
+                    self.assertIn(f"--non-interactive --timeout {bastion}\n", calls)
+                else:
+                    self.assertNotIn("ferrum-bastion", calls)
+                    self.assertIn(f"--ready-timeout {int(given)} cannot", self.evaluation("deploy-path.txt"))
 
 
 if __name__ == "__main__":

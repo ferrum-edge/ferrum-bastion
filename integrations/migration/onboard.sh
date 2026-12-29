@@ -75,8 +75,9 @@ options:
   --secret-env-file F            env file with secret settings the evaluation needs (mode 0600; never printed)
   --edge-image REPO@sha256:D     override the catalog image (must be digest-pinned, e.g. a mirror)
   --acceptance auto|anvil|curl   step 6 tool (default auto: anvil if installed, else curl)
-  --ready-timeout S              wait for the evaluation gateway (default 90; the ferrum-bastion path
-                                 passes a given value, at least 10, as --timeout)
+  --ready-timeout S              wait for the evaluation gateway (default 90 on the container path; the
+                                 ferrum-bastion path passes a given value, at least 10, as --timeout,
+                                 whose default is 600)
   --probe-timeout S (default 10)
   --teardown-after               remove the evaluation container and network after step 6
   --teardown --name N            remove an evaluation environment created by this script
@@ -315,6 +316,8 @@ is_port "$http_host_port" || die "$EXIT_USAGE" "--http-port must be 1024-65535"
 is_port "$https_host_port" || die "$EXIT_USAGE" "--https-port must be 1024-65535"
 [ -z "$ready_timeout" ] || is_uint "$ready_timeout" || die "$EXIT_USAGE" "--ready-timeout must be 1-3600"
 is_uint "$probe_timeout" || die "$EXIT_USAGE" "--probe-timeout must be 1-3600"
+# Bash arithmetic reads a leading zero as octal.
+[ -z "$ready_timeout" ] || ready_timeout=$((10#$ready_timeout))
 [[ "$organization" =~ ^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || die "$EXIT_USAGE" "--organization must be a DNS label"
 if [ -n "$tls_cert$tls_key" ] && { [ -z "$tls_cert" ] || [ -z "$tls_key" ]; }; then
   die "$EXIT_USAGE" "--tls-cert and --tls-key go together"

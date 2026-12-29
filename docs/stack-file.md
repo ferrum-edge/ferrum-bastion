@@ -78,7 +78,7 @@ Ferrum Edge, the gateway.
 | `frontendTls` | [TLS source](#tls-source) |  | certificate of the proxy's HTTPS listener, on compose and kubernetes targets; on vm targets you supply it yourself (BST-3017) |
 | `grpcTls` | [TLS source](#tls-source) |  | TLS between control planes and data planes in cp-dp mode |
 | `backendAllowIps` | `public` \| `private` \| `both` | Edge's own (`both`) | FERRUM_BACKEND_ALLOW_IPS |
-| `env` | map of strings |  | Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected |
+| `env` | map of strings |  | Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected. Not applied on compose targets (BST-3096) |
 
 ## spec.products.foundry
 

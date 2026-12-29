@@ -86,6 +86,19 @@ class StackTest(unittest.TestCase):
         self.assertEqual(edge["frontendTls"], {
             "mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"}})
 
+    def test_only_settings_a_compose_target_applies_are_expressible(self) -> None:
+        applied = {"FERRUM_MODE": "file", "FERRUM_LOG_LEVEL": "info", "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",
+                   "FERRUM_PROXY_HTTPS_PORT": "8443", "FERRUM_FRONTEND_TLS_CERT_PATH": "/s/c.crt"}
+        self.assertEqual(ol.stack_expressible(applied), (True, [], {}))
+        for key, value in {"FERRUM_TRUSTED_PROXIES": "192.0.2.0/24", "FERRUM_REAL_IP_HEADER": "x-client-value",
+                           "FERRUM_ADMIN_BIND_ADDRESS": "192.0.2.1", "FERRUM_LOG_LEVEL": "loud"}.items():
+            with self.subTest(key=key):
+                ok, reasons, _ = ol.stack_expressible({**applied, key: value})
+                self.assertFalse(ok)
+                self.assertEqual(len(reasons), 1)
+                self.assertTrue(reasons[0].startswith(key + " "), reasons)
+                self.assertNotIn(value, reasons[0])
+
 
 if __name__ == "__main__":
     unittest.main()

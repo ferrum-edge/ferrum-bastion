@@ -176,7 +176,7 @@
             "backendAllowIps": {"enum": ["public", "private", "both"], "description": "FERRUM_BACKEND_ALLOW_IPS. Default: Edge's own (`both`)"},
             "env": {
               "type": "object",
-              "description": "Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected.",
+              "description": "Additional non-secret FERRUM_* settings. Names reserved by Bastion or ending in a secret suffix are rejected. Not applied on compose targets (BST-3096).",
               "propertyNames": {"pattern": "^FERRUM_[A-Z0-9_]+$"},
               "additionalProperties": {"type": "string"}
             }

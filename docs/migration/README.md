@@ -83,7 +83,7 @@ integrations/migration/onboard.sh --teardown --name shop
 | `--secret-env-file F` | Env file with secret settings the evaluation needs. Must have no group or other permissions (`chmod 600`). Never printed. |
 | `--edge-image REPO@sha256:D` | Override the catalog image (for example a mirror). Must be digest-pinned. |
 | `--acceptance auto\|anvil\|curl` | Step 6 tool. Default `auto`: Anvil if installed, otherwise curl. |
-| `--ready-timeout S` | How long step 5 waits for the evaluation gateway. Default 90 on the container path. On the `ferrum-bastion` path a given value becomes `--timeout`, which limits each external command; without it the CLI's own default applies. |
+| `--ready-timeout S` | How long step 5 waits for the evaluation gateway. Default 90 on the container path. On the `ferrum-bastion` path a given value becomes `--timeout`, which limits each external command; without it the CLI's own default (600) applies. |
 | `--probe-timeout S` | Timeout of each curl probe in step 6. Default 10. |
 | `--teardown-after` | Remove the evaluation container and network after step 6. |
 
@@ -133,13 +133,17 @@ value it cannot pass safely as an environment value.
 - **`ferrum-bastion`**: used when the CLI is on `PATH` **and** the converted settings and the options you
   give can be expressed exactly by `ferrum-stack.yaml`. The script runs `ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive`
   in `05-evaluation/`.
-  - "Expressible" means no reserved variable (cli/src/validate.rs `RESERVED_EDGE_ENV`) has to be passed
-    through and no secret-looking variable is needed. Listener ports and the frontend TLS paths are mapped
-    onto stack fields: the evaluation host ports become `compose.ports` (published N:N, so the container
-    listens on the evaluation port rather than the source's), and the evaluation certificate becomes
-    `frontendTls` `existing`. A source that disables the plaintext listener (`FERRUM_PROXY_HTTP_PORT=0`) is not
-    expressible: the compose target always runs it. The reasons are written to
-    `05-evaluation/expressible.txt`. The NGINX example is refused for that reason; the Kong example is expressible.
+  - "Expressible" means that the stack has a field for every converted setting. A compose target does not
+    apply `products.edge.env` (BST-3096), so for example `FERRUM_TRUSTED_PROXIES` or
+    `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES` makes the conversion not expressible, as do reserved variables
+    (cli/src/validate.rs `RESERVED_EDGE_ENV`) and secret-looking ones. Listener ports and the frontend TLS
+    paths are mapped onto stack fields: the evaluation host ports become `compose.ports` (published N:N, so
+    the container listens on the evaluation port rather than the source's), and the evaluation certificate
+    becomes `frontendTls` `existing`. A source that disables the plaintext listener
+    (`FERRUM_PROXY_HTTP_PORT=0`) is not expressible: the compose target always runs it.
+  - When the settings are not expressible, `auto` takes the container path and `--deploy-via bastion` is
+    refused (exit 6). `05-evaluation/expressible.txt` names the settings, not their values. The NGINX example
+    is not expressible; the Kong example is.
   - `--eval-network`, `--edge-image`, `--mount`, `--secret-env-file` and a `--ready-timeout` below 10 have no
     counterpart in the stack or the CLI. With one of them, `auto` takes the container path and
     `--deploy-via bastion` is refused (exit 2), so step 5 never leaves out something step 4 validated with.
