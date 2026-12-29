@@ -15,7 +15,7 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 ## How Bastion uses it (render contract section 5)
 
 The rendered layout and common variables are the same as in
-[`azure-vmss-fleet`](../azure-vmss-fleet/README.md). Outputs for the CLI:
+[`azure-vmss-fleet`](../azure-vmss-fleet/README.md). Contract outputs:
 - `database_url_secret_ref`: the Key Vault URL of the `FERRUM_DB_URL` secret. It is a reference,
   never the value.
 - `gateway_endpoints = []` and `ansible_inventory = {}`: a database has no gateway or hosts.

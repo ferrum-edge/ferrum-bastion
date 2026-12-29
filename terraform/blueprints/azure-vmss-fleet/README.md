@@ -19,8 +19,9 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 `ferrum-bastion render` copies this directory to `infrastructure/blueprints/azure-vmss-fleet/` and
 `terraform/modules/` to `infrastructure/modules/`. Keep that layout: the `../../modules/...`
 sources depend on it. `bastion.auto.tfvars.json` carries the common variables plus the stack's
-`infrastructure.variables`. The CLI reads `gateway_endpoints`, `database_url_secret_ref` and
-`ansible_inventory`.
+`infrastructure.variables`. Of the contract outputs, the CLI reads only `gateway_endpoints`
+(`verify` probes and the proxy URL). `database_url_secret_ref` and `ansible_inventory` are for you:
+Bastion does not pass them to another target or to Ansible.
 
 Run it by hand like any root module (`tofu init`, `tofu plan -out`, review, `tofu apply` the
 plan; OpenTofu or Terraform >= 1.11). Azure credentials come from the operator's Azure CLI login,

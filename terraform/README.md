@@ -52,13 +52,14 @@ these from `products.edge`, written after `infrastructure.variables`:
 | `azure-vmss-fleet`, `gcp-mig-fleet` | `mode` | as above |
 | all three | `resources_yaml` | file mode only: the content of `products.edge.configFile`; also setting it in `infrastructure.variables` is a validation error (BST-3019) |
 
-Outputs read by the CLI:
+Outputs every blueprint emits:
 
-| Output | Meaning |
-|---|---|
-| `gateway_endpoints` | List of `{name, address, port, protocol}` |
-| `database_url_secret_ref` | Provider-native secret reference (never the value) |
-| `ansible_inventory` | Group → host list (VM fleets) |
+| Output | Meaning | Used by |
+|---|---|---|
+| `gateway_endpoints` | List of `{name, address, port, protocol}` | The CLI: `verify` probes and the proxy URL |
+| `database_url_secret_ref` | Provider-native secret reference (never the value) | The operator; the CLI does not read it |
+| `ansible_inventory` | Group → host list (VM fleets) | The operator; the CLI does not read it |
+| `labels` (AWS, Google Cloud) or `tags` (Azure) | Labels or tags with the ownership keys | The CLI: the owner check before it applies or destroys (BST-5204, BST-5205) |
 
 The CLI writes `bastion.auto.tfvars.json` (common variables plus `infrastructure.variables`
 verbatim, plus the Edge variables above) and `backend.tf` when the stack declares a backend. State and its locking belong to the

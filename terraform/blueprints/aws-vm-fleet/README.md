@@ -20,11 +20,12 @@ resolve inside that layout, so keep it when moving the files.
 
 `bastion.auto.tfvars.json` holds the common variables (`stack_name`, `environment`, `region`,
 `labels`, `ferrum_edge_image`, `ferrum_edge_version`, `ferrum_edge_binary_sha256`,
-`enable_http3`) plus the stack's `infrastructure.variables`, copied verbatim. The CLI reads three
-outputs:
-- `gateway_endpoints`
-- `database_url_secret_ref`
-- `ansible_inventory`
+`enable_http3`) plus the stack's `infrastructure.variables`, copied verbatim.
+
+Contract outputs:
+- `gateway_endpoints`: the only one of the three the CLI reads (`verify` probes and the proxy URL).
+- `database_url_secret_ref` and `ansible_inventory`: for you. Bastion does not pass them to another
+  target or to Ansible; use them by hand ([Ansible](#ansible)).
 
 Run it by hand like any root module (`tofu init`, `plan -out`, review, `apply` the plan). AWS
 credentials come from the operator's normal AWS configuration. Bastion never stores them.

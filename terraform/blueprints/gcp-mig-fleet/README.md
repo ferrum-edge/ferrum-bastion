@@ -23,6 +23,8 @@ The rendered layout, common variables and outputs are the same as in
 - `database_url_secret_ref`: the `FERRUM_DB_URL_GCP` reference, or null.
 - `ansible_inventory`
 
+The CLI reads only `gateway_endpoints`; the other two are for you.
+
 Credentials come from Application Default Credentials on the runner (`gcloud auth
 application-default login`, or a CI workload identity). Bastion never stores them.
 
