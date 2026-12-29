@@ -36,8 +36,8 @@ WORK="${REPO_ROOT}/tests/integration/alloy/.work"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/tests/integration/alloy/target}"
 
 # Pinned upstream images (catalog/products/edge.yaml, catalog/products/gitforgeops.yaml).
-EDGE_IMAGE="ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
-GFO_IMAGE="ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13"
+EDGE_IMAGE="ferrumedge/ferrum-edge@sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12"
+GFO_IMAGE="ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428"
 
 IMAGE_TAG="bastion-alloy-ref:it"
 C_PLAIN="bastion-alloy-it"

@@ -1,6 +1,7 @@
 # Ferrum Edge — verified product inventory entry.
-# Every value below was read from the upstream repository at the cited tag/commit
-# or from the published registry/release (2026-12-06). Do not edit by hand without
+# Every value below was read from the upstream repository at the cited tag/commit or from the
+# published registry/release: version 1.0.1 on 2026-12-06, later versions by
+# `scripts/suite-release.py` when their suite was made. Do not edit by hand without
 # re-verifying upstream; `scripts/verify-catalog.sh` re-checks digests and assets.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: Product
@@ -15,6 +16,89 @@ spec:
   deployable: true
   dependsOn: []
   versions:
+    - version: 1.5.0
+      tag: v1.5.0
+      commit: bb0ac8d7ef7b4730503da236ac2ec4ede0a83366
+      released: '2026-12-29'
+      contracts: contracts-edge-1.5.0
+      buildIdentity: 1.5.0+configsync.r12
+      images:
+        - variant: default
+          repositories: [docker.io/ferrumedge/ferrum-edge, ghcr.io/ferrum-edge/ferrum-edge]
+          tag: v1.5.0
+          digest: sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12
+          platforms: [linux/amd64, linux/arm64]
+          user: '65532'
+          base: gcr.io/distroless/cc-debian13:nonroot
+        - variant: ebpf
+          repositories: [docker.io/ferrumedge/ferrum-edge, ghcr.io/ferrum-edge/ferrum-edge]
+          tag: v1.5.0-ebpf
+          digest: sha256:aab8cfda09b74d21b5034cf1cbf6ac1f6b3a6c593c69629b0f162810932570ed
+          platforms: [linux/amd64, linux/arm64]
+          user: '65532'
+        - variant: ebpf-tools
+          repositories: [docker.io/ferrumedge/ferrum-edge, ghcr.io/ferrum-edge/ferrum-edge]
+          tag: v1.5.0-ebpf-tools
+          digest: sha256:ff70eb1653350db5f82544387fa95fda43c1f948675228bf4766cc4515f27970
+          platforms: [linux/amd64, linux/arm64]
+          user: '0'
+      signature:
+        type: cosign-keyless
+        certificateIdentity: https://github.com/ferrum-edge/ferrum-edge/.github/workflows/release.yml@refs/tags/v1.5.0
+        certificateOidcIssuer: https://token.actions.githubusercontent.com
+        attestations: [slsaprovenance1, spdxjson]
+      binaries:
+        - os: linux
+          arch: x86_64
+          asset: ferrum-edge-linux-x86_64
+          sha256: 925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a
+        - os: linux
+          arch: aarch64
+          asset: ferrum-edge-linux-aarch64
+          sha256: 47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca
+        - os: macos
+          arch: x86_64
+          asset: ferrum-edge-macos-x86_64
+          sha256: 4a4e2342eadaccb1034af3ca94c5a7fe5fc0b43c102fd8287a02bf7f22264da9
+        - os: macos
+          arch: aarch64
+          asset: ferrum-edge-macos-aarch64
+          sha256: bb275c9ecfa533f453f7fe9f74189c5813abb0632ecdecb201777c18f8de2e58
+        - os: windows
+          arch: x86_64
+          asset: ferrum-edge-windows-x86_64.exe
+          sha256: ac5a13ef880f9da90c8a7e6ea1270684689cbdee800aff301130536e71582ef3
+      binaryReleaseUrl: https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.5.0/
+      charts:
+        - name: ferrum-gateway
+          version: 0.1.0
+          appVersion: 1.5.0
+          source:
+            git: https://github.com/ferrum-edge/ferrum-edge
+            ref: v1.5.0
+            path: charts/ferrum-gateway
+          vendoredPath: kubernetes/helm/vendor/ferrum-gateway-v1.5.0
+          published: false
+          digestPinning: tag-at-digest
+        - name: ferrum-mesh
+          version: 0.1.0
+          appVersion: 1.5.0
+          source:
+            git: https://github.com/ferrum-edge/ferrum-edge
+            ref: v1.5.0
+            path: charts/ferrum-mesh
+          vendoredPath: kubernetes/helm/vendor/ferrum-mesh-v1.5.0
+          published: false
+          digestPinning: unsupported
+          prerequisites:
+            - Gateway API experimental CRDs v1.5.1
+            - Kubernetes >= 1.29 (native sidecars, preStop sleep)
+      migrations:
+        automaticIn: [database, cp]
+        explicit: FERRUM_MODE=migrate (FERRUM_MIGRATE_ACTION=up|status|config)
+        forwardOnly: true
+        rollback: restore-pre-upgrade-backup
+        from0x: rebuild-and-restore
     - version: 1.4.0
       tag: v1.4.0
       commit: 51db83be5d135b3d0351914a5555d52622a98865

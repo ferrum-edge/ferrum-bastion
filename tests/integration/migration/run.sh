@@ -232,6 +232,8 @@ if [ -n "${ANVIL_BIN:-}" ]; then
   rc="$(run_case it-g "$work/case-g.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
     --acceptance anvil --eval-network "$NET" --http-port 18182 --https-port 18545 --teardown-after)"
   check G 0 "$rc" "NGINX example with Anvil acceptance (run-acceptance.sh, BASTION_ANVIL_OPENAPI)"
+  expect_true G "the cutover plan names the Anvil version that ran" \
+    grep -qF "$("$ANVIL_BIN" --version | head -n 1 | sed 's/^anvil /acceptance: Anvil /') via " "$work/it-g/cutover-plan.md"
 else
   note "SKIP G: ANVIL_BIN not set"
 fi
@@ -314,7 +316,7 @@ for item in traefik/dynamic.toml:0 traefik/dynamic.yaml:0 "envoy/envoy.yaml:$ret
   chmod 0644 "$gd/export/resources.yaml"
   set +e
   # request_transformer rules[].key holds header names (x-debug, x-gateway, x-internal-debug), reviewed: not credentials.
-  # The bundle is for the Istio example: GitForgeOps takes the template $(client_ip) of ferrum-migration v1.4.0 for a secret.
+  # The bundle is for the Istio example: GitForgeOps 1.4.0 and earlier take the template $(client_ip) for a secret.
   docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" -v "$gd:/work" -w /work "$gfo_image" \
     import --from-file /work/export/resources.yaml --output-dir /work/tree \
     --allow-plaintext-plugin-config request_transformer --credential-bundle-output /work/bundle.json >"$gd/import.log" 2>&1

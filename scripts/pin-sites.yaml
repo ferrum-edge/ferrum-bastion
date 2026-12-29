@@ -201,8 +201,8 @@ rules:
     files: [integrations/anvil/INSTALL.md]
     pattern: '\(commit\s`(?P<value>[0-9a-f]{40})`'
   - fact: anvil.version
-    files: [docs/migration/README.md, integrations/migration/onboard.sh]
-    pattern: '(?:`anvil` |acc_label="Anvil )(?P<value>\d+\.\d+\.\d+)'
+    files: [docs/migration/README.md]
+    pattern: '`anvil` (?P<value>\d+\.\d+\.\d+)'
 
   # Alloy reference service (a git dependency; run `cargo update -p ferrum-alloy` after a move).
   - fact: alloy.tag

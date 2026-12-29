@@ -1,7 +1,7 @@
 # GitForgeOps bootstrap
 
 `bootstrap.sh` prepares a GitHub repository for
-[Ferrum GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops) v1.4.0. That repository is how
+[Ferrum GitForgeOps](https://github.com/ferrum-edge/ferrum-edge-git-forge-ops) v1.5.0. That repository is how
 gateway resources are managed for a Bastion-deployed Ferrum Edge.
 
 By default the script **only prints a plan**. It changes nothing and makes no network call. Acting needs
@@ -72,7 +72,7 @@ BASTION_PYTHON=/path/to/python-with-pyyaml gitops/gitforgeops/bootstrap.sh --sta
 | `--visibility private\|internal\|public` | Default `private`. GitHub Environments on private repositories need Pro, Team or Enterprise; required reviewers on them need Enterprise (GitForgeOps `docs/quickstart.md` section 0). |
 | `--namespace NS` | Edge namespace the repository manages, one for all environments. Default: `products.edge.namespace` of `--stack`, otherwise `ferrum`. Used for overlay directories and for `ownership.namespaces` in exclusive mode. When a requested environment overrides it in the stack (also through `inherits`), the script stops with exit 2, unless `--namespace` gives the one that all requested environments are deployed with. |
 | `--ownership-mode`, `--nexus-shares-namespace` | See the table above. |
-| `--stack FILE` | Reads `products.gitforgeops.repository.{owner,name,visibility}`, `.ownershipMode`, `.environments`, and, over profile defaults, `spec.products` and `environments[].overrides`, `products.edge.namespace` and Nexus enablement. A flag that contradicts the stack is refused, and so is a stack in which the namespace variable of an instance fleet (`ferrum_namespace` of `aws-vm-fleet`, `namespace` of `azure-vmss-fleet` and `gcp-mig-fleet`; unset, it is `ferrum`) differs from the Edge namespace of its environment. Needs Python with PyYAML (`BASTION_PYTHON`, default `python3`). |
+| `--stack FILE` | Reads `products.gitforgeops.repository.{owner,name,visibility}`, `.ownershipMode`, `.environments`, and, over profile defaults, `spec.products` and `environments[].overrides`, `products.edge.namespace` and Nexus enablement. A flag that contradicts the stack is refused, and so are a stack whose `spec.suite` pins another GitForgeOps release than this script and one in which the namespace variable of an instance fleet (`ferrum_namespace` of `aws-vm-fleet`, `namespace` of `azure-vmss-fleet` and `gcp-mig-fleet`; unset, it is `ferrum`) differs from the Edge namespace of its environment. Needs Python with PyYAML (`BASTION_PYTHON`, default `python3`). |
 | `--reviewer LOGIN`, `--reviewer-team ORG/SLUG` | Required environment reviewers, passed to `bootstrap_repo_settings.py`. Upstream sets `prevent_self_review: true`, so this must be a second person. |
 | `--state-writer-app-id N` | The state-writer App (step 2). Required for `--execute`. |
 | `--out DIR` | Also write the planned `.gitforgeops/config.yaml`, `overlays/<env>/<ns>/proxies/.gitkeep` and an empty `resources/<ns>/` into `DIR` (new or empty). |
@@ -82,13 +82,13 @@ BASTION_PYTHON=/path/to/python-with-pyyaml gitops/gitforgeops/bootstrap.sh --sta
 | `--execute --i-understand-this-modifies-github` | Act; see below. |
 
 Exit codes: `0` plan printed (and validated) or execute finished · `2` usage or invalid input · `3` refused
-(ownership conflict, or one of the two execute flags without the other) · `4` the configuration failed
+(ownership conflict, a stack whose suite pins another GitForgeOps release, or one of the two execute flags without the other) · `4` the configuration failed
 upstream validation · `5` an execute step failed · `8` prerequisite missing.
 
 ## What the plan contains
 
 1. **Copy at the release commit** (GitForgeOps `release/README.md`, "Adopt the immutable source/template revision"): `git clone --no-checkout`, check
-   that `v1.4.0` resolves to `0b3d0eb1b77e74097b4bf9b7e378f3c762c479bd`, `git archive` that commit into a new
+   that `v1.5.0` resolves to `ba2233bb1cd99e78f045eb97510354894c8c8257`, `git archive` that commit into a new
    tree, `git init`, `gh repo create OWNER/REPO --<visibility> --source . --push`, then
    `template_update.py detect-baseline --write`.
    - `gh repo create --template` (the "Use this template" button) is deliberately **not** used. GitHub copies
@@ -151,7 +151,7 @@ authority is the parser in `src/config/repo_config.rs`, which is strict: an unkn
 promotion`. The script therefore validates against the real parser.
 
 `--validate-config` runs the pinned image
-`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:a40290dc…` with `--network none`, read-only, as your
+`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc…` with `--network none`, read-only, as your
 uid. It runs `gitforgeops envs --format json` (which must list exactly the requested environments) and then
 `gitforgeops --env E validate` for each environment.
 
@@ -206,5 +206,5 @@ throwaway repository.
 
 ## Tests
 
-`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.4.0>` runs dry runs,
+`gitops/gitforgeops/tests/run.sh --gfo-checkout <ferrum-edge-git-forge-ops checkout at v1.5.0>` runs dry runs,
 plus `--execute` with stubbed tools only (T8). Results: [tests/RESULTS.md](tests/RESULTS.md).

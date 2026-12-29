@@ -36,10 +36,10 @@ variables {
   subnetwork_self_link = "https://www.googleapis.com/compute/v1/projects/ferrum-test/regions/europe-west1/subnetworks/edge"
   stack_name           = "demo"
   environment          = "prod"
-  ferrum_edge_version  = "1.4.0"
+  ferrum_edge_version  = "1.5.0"
   ferrum_edge_binary_sha256 = {
-    x86_64  = "44d03cea153ec9db9d6274de3eb87940c986a3940b72a7656a98f44ed33ac557"
-    aarch64 = "577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f"
+    x86_64  = "925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a"
+    aarch64 = "47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca"
   }
   proxy_ingress_cidrs = ["0.0.0.0/0"]
   # Frontend TLS for the HTTPS listener (enable_https_listener defaults to true).

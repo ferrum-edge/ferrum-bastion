@@ -18,7 +18,7 @@ repo="$(cd "$here/../../.." && pwd)"
 acceptance="$repo/integrations/anvil/run-acceptance.sh"
 
 # Pinned images. The Edge digest must equal catalog/products/edge.yaml (checked below).
-readonly EDGE_DIGEST="sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973"
+readonly EDGE_DIGEST="sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12"
 readonly EDGE_IMAGE="docker.io/ferrumedge/ferrum-edge@${EDGE_DIGEST}"
 # Test-only backend (busybox httpd), multi-arch index digest resolved 2026-12-06.
 readonly BACKEND_IMAGE="docker.io/library/busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"

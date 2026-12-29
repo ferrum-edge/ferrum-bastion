@@ -8,28 +8,153 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- [Stack file reference](docs/stack-file.md): every field of `ferrum-stack.yaml` with type, default and effect, and
+  an example per secret source. It is generated from the descriptions in the JSON Schema (`make docs`).
+- `validate` warns (BST-3089) when `frontendTls`, `admin.tls` or `grpcTls` sets `caFile`: no target type uses it.
+  The stack still deploys as before.
+- The sample `kubernetes/manifests/externalsecrets/externalsecrets.yaml` has the three Secrets that the
+  `distributed` values profile reads: `ferrum-edge-dp-credentials`, `ferrum-cp-grpc-tls` and `ferrum-cp-grpc-ca`
+  (`ca.crt` only).
+- Each Terraform blueprint README has an "Operator permissions" section: what the identity that runs OpenTofu or
+  Terraform needs, with the condition for each optional part. `terraform/README.md` lists the permissions for the state
+  backend. The lists follow from the resources and were not tried on a real account.
+- The Azure and Google Cloud Terraform modules have READMEs with their inputs, outputs and an example.
+
+### Changed
+
+- The [CLI reference](cli/README.md#diagnostics) lists every diagnostic code, and the
+  [render contract](docs/architecture/render-contract.md) every parameter that the CLI writes.
+- `gitops/gitforgeops/bootstrap.sh --stack FILE` takes the Edge namespace from `products.edge.namespace`. A
+  `--namespace` that contradicts the stack is refused (exit 2); before, it was only noted, and without the option
+  the script used `ferrum` whatever the stack said. When a requested environment overrides the namespace, directly or
+  through `inherits`, the script stops with exit 2, unless `--namespace` gives the one that all requested environments
+  have. It also refuses a stack in which the namespace variable of an instance fleet (`ferrum_namespace` of
+  `aws-vm-fleet`, `namespace` of `azure-vmss-fleet` and `gcp-mig-fleet`; `ferrum` when unset) differs from the Edge
+  namespace of its environment.
+- `validate` refuses two `vm.hosts` entries with the same name in one target (BST-1012): the inventory kept only the
+  last address, and acceptance and `status` used the first. List all groups of a host in one entry. `destroy` still
+  works with such a stack.
+- `integrations/migration/onboard.sh` takes the container path when `--eval-network`, `--edge-image`, `--mount`,
+  `--secret-env-file` or a `--ready-timeout` below 10 is given, because the `ferrum-bastion` path cannot apply
+  them; before, it dropped them. `--deploy-via bastion` together with one of them is refused (exit 2). On the
+  `ferrum-bastion` path, a given `--ready-timeout` is passed on as `--timeout`.
+- `onboard.sh` also takes the container path when the conversion has a setting that a Compose target ignores, for example
+  `FERRUM_TRUSTED_PROXIES`; before, the `ferrum-bastion` path dropped it. `--deploy-via bastion` is then refused
+  (exit 6).
+- The Google Cloud `network` module, and with it `gcp-mig-fleet`, refuses `existing_subnetwork_self_link` without
+  `existing_network_self_link`. Before, the plan was accepted and created a new VPC next to the existing subnetwork.
+
+### Fixed
+
+- With `products.anvil.acceptance`, a VM target in cp-dp mode could be tested at a control-plane host, which has no
+  proxy listener. Acceptance and the `proxyUrl` of `status` now use the first host that runs the proxy. A target with
+  only control planes, with `vm.inventoryFile`, or with a blueprint fleet that has `enable_http_listener: false`, is
+  reported `skipped` with its own reason, and `doctor` asks for Anvil only when a selected target can have a proxy
+  address.
+- Anvil is no longer run against a VM target whose hosts did not pass `verify.yml` (ownership, a missing host, a changed
+  machine identity, a failed health check). Acceptance is reported `skipped`. The same holds when the deployed stack
+  lists the host that runs the proxy more than once with different addresses, which an earlier version accepted.
+- `proxyUrl`, acceptance and the control-plane URLs of data planes put an IPv6 host address in brackets.
+- Load tests of the CLI (`products.anvil.load.enabled` with `--allow-load-test`) get the caller's
+  `BASTION_ANVIL_OPENAPI`. Before, they always failed, because the variable did not reach the acceptance script. Without
+  it, the load test fails with a message that names it. A document that names `servers` for a path or an operation is
+  refused before Anvil starts, because those requests would go there instead of to the gateway. The timeout of the
+  acceptance run now includes the requested duration of the load.
+- A failed Anvil acceptance run reports the reason that the acceptance script gives; it was empty before.
+- BST-6106 also says so when the value of `aws.jsonKey` is there but is not a string.
+- `onboard.sh --ready-timeout` reads a value with leading zeros as decimal.
+- Hints that named something that does not exist: BST-6112 gave 64 characters for a generated secret (it is 48),
+  BST-3076 named the role `dp` (it is `data-plane`), and BST-3017 named the AWS blueprint's variable for Azure and
+  Google Cloud fleets too. The BST-3076 hint now says that a data plane needs a VM control plane, and BST-3017 gives the
+  form that the AWS blueprint accepts.
+- The AWS load balancer example had the key `service` twice, so its type and annotations were lost. The AWS, Azure and
+  Google Cloud examples now turn frontend TLS on, without which the chart publishes no HTTPS or UDP port.
+- `onboard.sh` no longer writes a `caFile` that nothing reads into the evaluation stack.
+- When a host's ownership record names no target, the refusal of the `ferrum_host` role suggests
+  `-e bastion_adopt_legacy_target=true` instead of `bastion_adopt_host=true`, which skips the whole comparison. The
+  Ansible README and the role's argument specs describe the target.
+- The stack-file fragment in the `azure-vmss-fleet` README left out the SSH key and the TLS secrets, so its plan was
+  refused. The fragments for AWS and Google Cloud show the database, admin and TLS secrets as well.
+- The documentation now says that the Azure and Google Cloud blueprints need OpenTofu or Terraform 1.11 and that
+  `doctor` does not check it, that Cloud SQL credentials are stored in two secrets, which Google Cloud resources
+  carry no labels, that blueprint-installed fleets do not get `spec.secrets`, and that `site.yml` restarts one
+  host at a time.
+- The documentation promised too much in four places. A native secret reference keeps only Edge's copy of that one value
+  off the host: Foundry and Nexus still get the values they share with Edge. Only resources that support tags or labels
+  carry the ownership tags. With `key_vault_access_scope = "vault"`, the Azure fleet identity can read the whole vault. An
+  existing identity that a fleet reuses keeps the permissions it already has.
+- The import examples for an existing network in the Azure and Google Cloud READMEs used names that made the plan replace
+  the network. They now use the names that the modules generate.
+- When the teardown of the cloud qualification script leaves or may leave resources, every message asks
+  for two searches, by the run label and by the generated resource names, because some Google Cloud resources carry no
+  labels. The AWS names include the one without a suffix and the shortened prefix that a long run label leads to.
+
+## [1.5.0] - 2026-12-29
+
+New stacks start on suite `2026.12.2`, the 1.5.0 releases of the Ferrum products.
+
+**Before you update from 1.4.0:**
+
+- **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, review and commit the result,
+  and deploy it. Every lock pins the Foundry, Nexus and evaluation PostgreSQL charts that Bastion maintains, and those
+  changed, so the commands that need a lock refuse one written by 1.4.0 (exit 3). With `promotesFrom`, production
+  accepts the new lock after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and
+  Nexus, not PostgreSQL. Do this before you move the stack to another suite: going back from the move needs a lock
+  that this version accepts.
+- **Moving a stack from suite `2026.12.1` to `2026.12.2` migrates its databases, and only a backup leads back.** Edge 1.5.0
+  and Nexus 1.5.0 have the first database migrations of the 1.x line, and 1.4.0 of either does not start on a migrated
+  database. Stop Nexus and back up both databases together before the first `deploy`. With Nexus, that `deploy` stops
+  at Nexus until you have run its migrate command. Follow the
+  [upgrade guide](docs/guides/upgrading.md#to-the-products-150-releases). A stack can also stay on `2026.12.1`, which
+  1.5.0 supports; one on `2026.12.0` moves to `2026.12.1` first.
+- **If you copied the Flux example**, remove `upgrade.remediation` from the `ferrum-edge` release before you move
+  to Edge 1.5.0. It rolls a failed upgrade back to the old Edge, which refuses the migrated database.
+
+### Added
+
+- Suite `2026.12.2`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.5.0 with
+  `contracts-edge-1.5.0`. The older suites stay available.
 - Suite 2026.12.1 upgrades in place from 2026.12.0. The upgrade and the recovery from a backup were rehearsed on
   Docker Compose and on a one-node kind cluster, not on VMs or in a cloud
-  ([record](docs/qualification/2026-12-26-suite-upgrade.md)). Existing locks stay valid.
+  ([record](docs/qualification/2026-12-26-suite-upgrade.md)).
+- Suite 2026.12.2 upgrades in place from 2026.12.1. The upgrade and the recovery were rehearsed on Docker Compose, on a
+  one-node kind cluster and on two systemd containers as VM targets, not on real VMs, managed databases or in a cloud
+  ([record](docs/qualification/2026-12-29-suite-upgrade.md)).
+- The [upgrade guide](docs/guides/upgrading.md#to-the-products-150-releases) describes the database migrations of
+  Edge and Nexus 1.5.0, how to check that Nexus applied its own, and what happens to data planes on their own
+  targets meanwhile.
 
 ### Changed
 
 - A suite release pins its third-party images (PostgreSQL, oauth2-proxy, nginx) itself. A release that only moves
-  such an image is a new suite, and the locks of stacks on other suites stay valid. Suites 2026.12.0 and
-  2026.12.1 keep their images, and locks written by 1.4.0 need no new `lock`.
+  such an image is a new suite and leaves the locks of stacks on other suites valid. Suites 2026.12.0 and 2026.12.1
+  keep their images.
 - The rendered `README.bundle.md` of a Compose target names no image pins any more, so it differs once from the
   one 1.4.0 rendered.
 - The [upgrade guide](docs/guides/upgrading.md) has commands for validation, backup and restore that act only on
   the stack's own Compose project or cluster, a check of which database each product uses, and a section for a
   deployment that was cut off.
 - When Helm refuses a release that a killed run left pending, BST-6004 says how to clear it.
-- The Alloy reference service's Edge resources are the output of Alloy 1.4.0. The GitForgeOps tree holds a
+- `gitops/gitforgeops/bootstrap.sh --stack` refuses a stack whose suite pins another GitForgeOps release (exit 3). The
+  script copies one release, and a GitForgeOps release supports only the Edge of its own suite.
+- The Alloy reference service's Edge resources are the output of the Alloy CLI. The GitForgeOps tree holds a
   credential-broker placeholder instead of the collector's address; seed it before the first `gitforgeops plan`
   ([Alloy integration](integrations/alloy/README.md)).
 - `make check` runs `test-terraform` too, and lists what it skipped and what it does not cover.
 
 ### Fixed
 
+- The Flux example no longer rolls a failed Edge upgrade back.
+- The upgrade steps in the Nexus chart's README and notes backed up before Nexus was stopped, and left out Edge.
+- The migration onboarding report named the catalog's Anvil version, not the one that ran.
+- The Compose README, the cloud templates' READMEs and the VM fleet module said nothing about database migrations. They
+  now name the backup, and warn that a rolling or automatic rollback puts an old Edge on a migrated database.
+- The texts of the evaluation PostgreSQL chart said that it creates its databases on the first start only. It creates
+  missing ones at every pod start (#150).
+- The upgrade guide said to never lock again when going back. A lock written by an older Bastion is stale then, and
+  `deploy` refuses it. The guide now brings the lock up to date before the upgrade.
+- The upgrade guide's one-off unit for the Nexus migration on a VM ended as failed although the migration had worked.
+- `ferrum-bastion build nexus` under a umask such as 027 or 077 built an image in which Nexus does not start on a VM.
 - On macOS, `make test-terraform` and the Helm and Terraform linters could pass although one step failed.
 - The Alloy integration test could remove containers, a network or an image that it had not created.
 - `make check` and `make security` reported secrets in git-ignored build output. They now scan the files that can

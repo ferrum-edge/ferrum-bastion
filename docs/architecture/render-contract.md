@@ -242,7 +242,7 @@ first 12 lowercase hex characters of the key's SHA-256, and pass its name with
 ```yaml
 image: {repository: docker.io/library/postgres, digest: "sha256:..."}   # the image the suite pins (ADR-0012)
 existingSecret: ferrum-postgres-credentials   # key: postgres-password
-databases: [ferrum, nexus]                     # created at first start
+databases: [ferrum, nexus]                     # missing ones are created at every pod start
 persistence: {enabled: true, size: 2Gi, storageClass: ""}
 resources: {}
 commonLabels: {}
@@ -348,7 +348,7 @@ bastion_environment: ""
 bastion_target: ""                # recorded in bastion.json, with stack and environment
 bastion_lock_digest: ""           # recorded in /etc/ferrum/bastion.json
 bastion_environment_protected: false
-ferrum_edge_version: "1.4.0"
+ferrum_edge_version: "1.5.0"
 ferrum_edge_install_method: binary          # binary | container
 ferrum_edge_binary_url: ""                  # from the lock (release asset URL for the host arch)
 ferrum_edge_binary_sha256: {x86_64: "", aarch64: ""}

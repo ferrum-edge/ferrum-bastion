@@ -33,9 +33,9 @@ spec:
   install:
     remediation:
       retries: 3
-  upgrade:
-    remediation:
-      retries: 3
+  # No upgrade remediation: with retries, Flux rolls a failed upgrade back, and an older Edge refuses a
+  # database that the new one has migrated (Edge 1.5.0 is the first 1.x release with a migration).
+  # Going back is a restore of the backup (docs/guides/upgrading.md).
   driftDetection:
     mode: enabled
 ---

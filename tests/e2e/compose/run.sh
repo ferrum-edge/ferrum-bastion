@@ -20,7 +20,7 @@
 #                        (git-ignored; inside the repository, so shared whenever the checkout is).
 #   Evidence for CI (summary + redacted `compose ps`/logs per scenario) is written to
 #   tests/e2e/compose/.work/evidence/ (override with BASTION_E2E_EVIDENCE_DIR).
-#   BASTION_E2E_NEXUS_IMAGE  Nexus image to use (default ferrum-bastion/nexus:1.4.0-0cbc43c; built
+#   BASTION_E2E_NEXUS_IMAGE  Nexus image to use (default ferrum-bastion/nexus:1.5.0-8dc73e8; built
 #                        with scripts/build-nexus-image.sh when absent).
 #   BASTION_E2E_RESULTS  results file (default tests/e2e/compose/RESULTS.md; "-" disables).
 #   BASTION_E2E_KEEP=1   keep the work directory (secrets are throwaway test values).
@@ -65,7 +65,7 @@ postgres_ref="$(suite_third_party_image "$repo_root" postgres)" || fail "could n
 edge_image="${FERRUM_EDGE_IMAGE:-docker.io/ferrumedge/ferrum-edge@$edge_digest}"
 foundry_image="${FERRUM_FOUNDRY_IMAGE:-docker.io/ferrumedge/ferrum-foundry@$foundry_digest}"
 postgres_image="${POSTGRES_IMAGE:-$postgres_ref}"
-nexus_image="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.4.0-0cbc43c}"
+nexus_image="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.5.0-8dc73e8}"
 backend_image="$(awk '/image:/ { print $2; exit }' "$backend_fixture")"
 
 image_present() { docker image inspect "$1" >/dev/null 2>&1 && echo yes || echo no; }
@@ -119,7 +119,8 @@ cleanup() {
         docker logs --timestamps "$name" 2>&1 | redact > "$evidence/failure-$name.log" || true
       done
     fi
-    docker ps -aq --filter "label=com.docker.compose.project=$p" | while read -r id; do docker rm -f "$id" >/dev/null 2>&1 || true; done
+    # -v: the PostgreSQL image declares a volume, so its containers can hold an anonymous one without a project label.
+    docker ps -aq --filter "label=com.docker.compose.project=$p" | while read -r id; do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
     docker network ls -q --filter "label=com.docker.compose.project=$p" | while read -r id; do docker network rm "$id" >/dev/null 2>&1 || true; done
     docker volume ls -q --filter "label=com.docker.compose.project=$p" | while read -r id; do docker volume rm "$id" >/dev/null 2>&1 || true; done
   done

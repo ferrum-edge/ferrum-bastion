@@ -34,7 +34,7 @@ usage() {
 usage: scripts/build-nexus-image.sh --commit <sha> --tag <name:tag> [--push <repository>] [--platform <p>]
 
   --commit <sha>         full 40-character commit of https://github.com/ferrum-edge/ferrum-nexus
-  --tag <name:tag>       local image name and tag, e.g. ferrum-bastion/nexus:1.4.0-0cbc43c
+  --tag <name:tag>       local image name and tag, e.g. ferrum-bastion/nexus:1.5.0-8dc73e8
   --push <repository>    push to <repository>:<tag> and print the digest reference instead of loading
   --platform <p>         buildx platform(s), e.g. linux/amd64 (several only with --push)
 USAGE
@@ -92,7 +92,9 @@ if ! git -C "$src" -c protocol.version=2 fetch --quiet --depth 1 origin "$commit
   log "shallow fetch by sha failed; fetching full history"
   git -C "$src" fetch --quiet --tags origin >&2
 fi
-git -C "$src" -c advice.detachedHead=false checkout --quiet --detach "$commit" >&2
+# COPY keeps the file modes, and Nexus does not always run as the image's own user (on a VM it is uid 65531), so
+# the caller's umask must not decide them. Only the checkout gets these modes; $workdir stays private (0700).
+(umask 022 && git -C "$src" -c advice.detachedHead=false checkout --quiet --detach "$commit" >&2)
 head="$(git -C "$src" rev-parse HEAD)"
 [ "$head" = "$commit" ] || die "checked out $head, expected $commit"
 [ -f "$src/$DOCKERFILE" ] || die "$DOCKERFILE not found at $commit"

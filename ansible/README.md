@@ -61,7 +61,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 |---|---|---|
 | `bastion_stack`, `bastion_environment` | required | Recorded in `/etc/ferrum/bastion.json`; `remove.yml` acts only on matching hosts |
 | `bastion_target` | empty | Target name, recorded and compared like the stack and environment. By hand, set it when a host's record names a target |
-| `ferrum_edge_version` | `1.4.0` | Edge release |
+| `ferrum_edge_version` | `1.5.0` | Edge release |
 | `ferrum_edge_install_method` | `binary` | `binary` or `container` |
 | `ferrum_edge_binary_url` | GitHub release | Asset URL, or a base URL ending in `/` (the role appends `ferrum-edge-linux-<arch>`) |
 | `ferrum_edge_binary_sha256` | catalog values | `{x86_64: …, aarch64: …}`; the download is checked before it is installed |
@@ -321,9 +321,10 @@ installer per host: re-rendered user data no longer applies to it.
 ## Not covered or not proven
 
 See `tests/integration/ansible/README.md` for what the integration test proves. In short: the
-binary method in file mode on Ubuntu 24.04 is converge-tested; the container method, Foundry,
-Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are lint- and
-syntax-checked only.
+binary method in file mode on Ubuntu 24.04 is converge-tested. The cp and dp modes (binary method, plaintext CP/DP
+gRPC), Foundry and Nexus on Docker, and an upgrade between two versions ran by hand through the CLI, over SSH on two systemd
+containers ([record](../docs/qualification/2026-12-29-suite-upgrade.md)), not in CI. Edge's container method, database mode,
+RHEL and the dynamic inventory examples are lint- and syntax-checked only.
 
 On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), the Edge
 container method mounts the validation candidate, `ferrum_edge_resources_path` and
