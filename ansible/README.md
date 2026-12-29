@@ -171,9 +171,9 @@ installer per host: re-rendered user data no longer applies to it.
   file, and the validated swap replaces it with a new file that a running container never sees,
   so a SIGHUP alone would keep serving the previous document. Every run also restarts a running
   container whose mounted document is not the live file (for example after an earlier run that
-  only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` has no `serial`, so a
-  document change restarts every container-method gateway of the run at once; use
-  `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document, or a
+  only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` restarts the
+  container-method gateways one host at a time, each ready before the next, unless
+  `-e bastion_deploy_serial` widens the batches (see below). An invalid document, or a
   missing `ferrum_edge_config_src`, fails the run and leaves the live file, the binary, the unit,
   the settings files and the running service untouched, so the service still restarts on its
   previous configuration. The staged binary runs from `ferrum_edge_download_dir`
