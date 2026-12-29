@@ -14,7 +14,7 @@ itself offers none: there `lock` refuses the move (BST-2004). The upgrade and th
 Docker Compose and on a one-node kind cluster, not on VMs, managed Kubernetes or cloud databases
 ([what has been exercised](#what-has-been-exercised)).
 
-**No path leads to @@SUITE@@ yet**: `lock` refuses that move too. New stacks can use the suite. Its Edge and Nexus are
+**No path leads to 2026.12.2 yet**: `lock` refuses that move too. New stacks can use the suite. Its Edge and Nexus are
 the first with [database migrations](#to-the-products-150-releases), and nobody has rehearsed the upgrade with Bastion.
 A path is listed only after a rehearsal ([new suite release](new-suite-release.md), section 7).
 
@@ -263,7 +263,7 @@ Resolve every finding before you stop anything.
 
 ### To the products' 1.5.0 releases
 
-Suite @@SUITE@@ has Edge and Nexus 1.5.0. This is a summary of what their documents say about the move from 1.4.0.
+Suite 2026.12.2 has Edge and Nexus 1.5.0. This is a summary of what their documents say about the move from 1.4.0.
 
 - **Both have database migrations, the first of the 1.x line, and the backup is the only way back.** The migrations
   only add indexes, but Edge 1.4.0 and Nexus 1.4.0 refuse to start on a migrated database. Take the backup of section
@@ -667,7 +667,7 @@ stacks: Compose with Nexus on PostgreSQL, Compose with Nexus on SQLite, and a on
 and put back from its backup. On Compose and on kind an upgrade was also killed halfway and
 put back. The [record](../qualification/2026-12-26-suite-upgrade.md) has the commands' results and the limits.
 
-**Not exercised:** a move with pending migrations, such as the one to @@SUITE@@ (these two suites have none, so the
+**Not exercised:** a move with pending migrations, such as the one to 2026.12.2 (these two suites have none, so the
 migrate command had nothing to do); VMs; managed Kubernetes, managed databases, and the cloud blueprints; control planes with data
 planes; several targets or nodes; `promotesFrom` and going back through environments; MySQL and
 MongoDB; an autoscaler; production data volumes. For these, sections 4, 5 and "Going back" follow

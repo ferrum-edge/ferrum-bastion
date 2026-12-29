@@ -1,7 +1,7 @@
 # ferrum-nexus (Bastion bridge chart)
 
 Deploys [Ferrum Nexus](https://github.com/ferrum-edge/ferrum-nexus) v1.5.0 (commit
-`@@NEXUS_COMMIT@@`), the developer portal for Ferrum Edge. Upstream
+`8dc73e8492ae391e7d50ed3f5c0926a3e22f2242`), the developer portal for Ferrum Edge. Upstream
 publishes **no image and no chart**: build the image from the tagged commit
 (`scripts/build-nexus-image.sh`) or supply your own, push it to your registry and pin its digest.
 Every environment variable the chart sets is read by upstream `server/src/config/index.ts` and is

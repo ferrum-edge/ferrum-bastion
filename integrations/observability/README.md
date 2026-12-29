@@ -68,14 +68,14 @@ uses a separate cleartext receiver for Alloy inside a private network
 
 ## Validation
 
-Run `integrations/observability/validate.sh [--chart <charts/ferrum-gateway at v1.4.0>]`.
+Run `integrations/observability/validate.sh [--chart <charts/ferrum-gateway at v1.5.0>]`.
 Images (multi-arch index digests; Edge is the current suite's):
 
 | Image | Digest |
 |---|---|
 | `docker.io/prom/prometheus:v3.16.0` | `sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06` |
 | `docker.io/otel/opentelemetry-collector-contrib:0.161.0` | `sha256:fd328de2552466ad78385e1b1289c3f2402b1c45f265b252aab1955b42845ac1` (same pin as ferrum-alloy v1.0.0) |
-| `docker.io/ferrumedge/ferrum-edge:v1.4.0` | `sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973` (catalog/products/edge.yaml) |
+| `docker.io/ferrumedge/ferrum-edge:v1.5.0` | `sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12` (catalog/products/edge.yaml) |
 
 Results of the run on 2026-12-06 (macOS arm64, Docker Desktop; image and chart of ferrum-edge
 `v1.0.1`):

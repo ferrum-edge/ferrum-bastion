@@ -15,4 +15,4 @@ keywords: [ferrum, foundry, admin-ui, api-gateway]
 annotations:
   bastion.ferrumedge.com/artifact: bridge-chart
   bastion.ferrumedge.com/upstream-tag: v1.5.0
-  bastion.ferrumedge.com/upstream-commit: "@@FOUNDRY_COMMIT@@"
+  bastion.ferrumedge.com/upstream-commit: "e50f3bc3a26ff9d82930c53483e20cc7bd8fce62"

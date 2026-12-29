@@ -2,7 +2,7 @@
 # SQLite on a PVC. Publishing APIs needs a writable Edge (database mode): with the file-mode
 # Edge of this profile the portal runs but reports the gateway read-only.
 # Nexus publishes no image. Build it from the tagged commit (scripts/build-nexus-image.sh
-# --commit 0cbc43cff14fa3924f2efdb8cf512d04abd7b6b2 --tag ferrum-bastion/nexus:1.4.0-0cbc43c
+# --commit 8dc73e8492ae391e7d50ed3f5c0926a3e22f2242 --tag ferrum-bastion/nexus:1.5.0-8dc73e8
 # --push <your registry>/ferrum-nexus) and put
 # YOUR registry repository and the printed digest here.
 image:

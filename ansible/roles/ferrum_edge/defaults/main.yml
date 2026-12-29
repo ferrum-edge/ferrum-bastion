@@ -2,17 +2,17 @@
 #
 # Variables the CLI writes (render contract section 4) come first; their defaults let the role work
 # with hand-written parameters for the current suite release (catalog/products/edge.yaml).
-ferrum_edge_version: "1.4.0"
+ferrum_edge_version: "1.5.0"
 ferrum_edge_install_method: binary # binary | container
 # Full release-asset URL, or the release base URL ending in "/" (the role appends
 # ferrum-edge-linux-<arch>). Empty: the GitHub release of ferrum_edge_version.
 ferrum_edge_binary_url: ""
-# Expected sha256 per architecture (catalog/products/edge.yaml, v1.4.0). Verified BEFORE install.
+# Expected sha256 per architecture (catalog/products/edge.yaml, v1.5.0). Verified BEFORE install.
 ferrum_edge_binary_sha256:
-  x86_64: 44d03cea153ec9db9d6274de3eb87940c986a3940b72a7656a98f44ed33ac557
-  aarch64: 577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f
+  x86_64: 925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a
+  aarch64: 47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca
 # Container method only: digest-pinned image.
-ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:94967df3c530313b8b5407debb1c3aafd16c72c265611a59d3aaad7854301973
+ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12
 ferrum_edge_mode: file # file | database | cp | dp (per host via group vars)
 ferrum_edge_namespace: ferrum
 # Non-secret FERRUM_* settings written to /etc/ferrum/ferrum-edge.env (names: ferrum-edge

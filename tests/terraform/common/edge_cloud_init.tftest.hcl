@@ -3,10 +3,10 @@
 # Paths passed to file() resolve against this directory (the repository layout is preserved).
 
 variables {
-  ferrum_edge_version = "1.4.0"
+  ferrum_edge_version = "1.5.0"
   binary_sha256 = {
-    x86_64  = "44d03cea153ec9db9d6274de3eb87940c986a3940b72a7656a98f44ed33ac557"
-    aarch64 = "577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f"
+    x86_64  = "925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a"
+    aarch64 = "47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca"
   }
   stack_name  = "demo"
   environment = "prod"
@@ -56,12 +56,12 @@ run "database_mode_renders_complete_cloud_config" {
   assert {
     condition = alltrue([
       for needle in [
-        "SHA256_X86_64='44d03cea153ec9db9d6274de3eb87940c986a3940b72a7656a98f44ed33ac557'",
-        "SHA256_AARCH64='577d334ae9dce3418ef204944203804f5521399c424ba6697c18de7b1a1c512f'",
+        "SHA256_X86_64='925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a'",
+        "SHA256_AARCH64='47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca'",
         "sha256sum -c --status -",
         "if ! verify \"$tmpdir/ferrum-edge\"; then",
         "refusing to install",
-        "BINARY_URL_BASE='https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.4.0/'",
+        "BINARY_URL_BASE='https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.5.0/'",
         "--proto '=https'",
         "until curl --fail",
         "useradd --system --gid ferrum",
@@ -219,7 +219,7 @@ run "dp_mode_reports_missing_settings" {
   assert {
     condition = strcontains(base64decode(one([
       for f in yamldecode(output.user_data).write_files : f.content if f.path == "/usr/local/sbin/ferrum-edge-install"
-    ])), "BINARY_URL_BASE='https://mirror.example.internal/ferrum-edge/1.4.0/'")
+    ])), "BINARY_URL_BASE='https://mirror.example.internal/ferrum-edge/1.5.0/'")
     error_message = "{version} must be substituted in binary_url_base"
   }
 }

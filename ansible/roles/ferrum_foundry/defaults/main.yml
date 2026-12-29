@@ -1,6 +1,6 @@
 # ferrum_foundry: Ferrum Foundry (admin UI + BFF) from its digest-pinned image under systemd.
 # Variable names in the container: ferrum-foundry@v1.0.0 server/config.ts (facts: catalog/products/foundry.yaml).
-ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:5d07d1a0facb942d0ed51781f0e815356f8e72f5aa36ff703085745de8815fe1
+ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:8cb67683cf25e9f00e2332bcc50cc6b47b63c70b24bc674cbd95527a178e4167
 
 # ---- role defaults (not written by the CLI) ---------------------------------------------------
 ferrum_foundry_container_runtime: "{{ ferrum_container_runtime_engine | default('docker') }}"

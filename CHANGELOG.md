@@ -6,9 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.5.0] - @@RELEASE_DATE@@
+## [1.5.0] - 2026-12-29
 
-New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products.
+New stacks start on suite `2026.12.2`, the 1.5.0 releases of the Ferrum products.
 
 **Before you update from 1.4.0:**
 
@@ -18,7 +18,7 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
   accepts the new lock after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and
   Nexus, not PostgreSQL. Do this before you move the stack to another suite: going back from the move needs a lock
   that this version accepts.
-- **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
+- **An existing stack cannot move to suite `2026.12.2` yet.** `lock` refuses it (BST-2004); do not delete the lock to
   get around that. Edge 1.5.0 and Nexus 1.5.0 have the first database migrations of the 1.x line, 1.4.0 of either does
   not start on a migrated database, and nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.1`, which
   1.5.0 supports.
@@ -27,7 +27,7 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
 
 ### Added
 
-- Suite `@@SUITE@@`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.5.0 with
+- Suite `2026.12.2`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.5.0 with
   `contracts-edge-1.5.0`. The older suites stay available.
 - Suite 2026.12.1 upgrades in place from 2026.12.0. The upgrade and the recovery from a backup were rehearsed on
   Docker Compose and on a one-node kind cluster, not on VMs or in a cloud
