@@ -53,6 +53,15 @@ STEPS="$WORK/steps.tsv"
 log() { printf '[cloud-qualification] %s\n' "$*" >&2; }
 die() { log "FAIL: $*"; exit 1; }
 
+# Where to look for leftovers of this run in a cloud console, for every message that asks for it. Both
+# searches are needed: some resources, such as a Google Cloud router and its NAT, take no labels.
+leftovers() {
+  local gcp_prefix="${LABEL}-qual"
+  gcp_prefix="${gcp_prefix:0:24}"
+  gcp_prefix="${gcp_prefix%-}"
+  printf '%s' "label bastion-qualification=$LABEL or deterministic names (GCP address ${gcp_prefix}-edge and ${gcp_prefix}-*, Azure resource group $LABEL, AWS ${LABEL}-qual-*)"
+}
+
 check_inputs() {
   case "${QUAL_MODE:-}" in ""|qualify|teardown) ;; *) die "QUAL_MODE must be qualify or teardown (got '${QUAL_MODE}')" ;; esac
   case "$PROVIDER" in aws|azure|gcp) ;; *) die "QUAL_PROVIDER must be aws, azure or gcp" ;; esac
@@ -935,7 +944,7 @@ PY
   }
   if [ "$pre_status" = absent ]; then
     printf 'state-empty\t2\t0\n' >>"$STEPS"
-    die "teardown UNVERIFIED: no remote state object exists at the configured backend for $LABEL before destroy; confirm backend variables match the original run's cloud-qualification-$LABEL-prepare artifact (prepare.json) and check the cloud console for resources labelled bastion-qualification=$LABEL"
+    die "teardown UNVERIFIED: no remote state object exists at the configured backend for $LABEL before destroy; confirm backend variables match the original run's cloud-qualification-$LABEL-prepare artifact (prepare.json) and check the cloud console for resources with $(leftovers)"
   fi
   [ "$pre_status" = present ] || {
     printf 'state-empty\t2\t0\n' >>"$STEPS"
@@ -1010,28 +1019,25 @@ PY
   if [ "$status" = non-empty ] || [ -n "$left" ]; then
     printf '%s\n' "$left" >"$WORK/state-left.txt"
     printf 'state-empty\t1\t0\n' >>"$STEPS"
-    die "managed resources remain in state after destroy (see state-left.txt); charges continue until deleted — re-run cloud-qualification with mode=teardown and run_label=$LABEL or remove resources labelled bastion-qualification=$LABEL manually (see docs/qualification/README.md)"
+    die "managed resources remain in state after destroy (see state-left.txt); charges continue until deleted — re-run cloud-qualification with mode=teardown and run_label=$LABEL or manually remove the resources with $(leftovers) (see docs/qualification/README.md)"
   fi
   if [ "$status" = absent ]; then
     printf 'state-empty\t2\t0\n' >>"$STEPS"
-    die "teardown UNVERIFIED: no remote state object exists at the configured backend for $LABEL; confirm backend variables match the original run's cloud-qualification-$LABEL-prepare artifact (prepare.json) and check the cloud console for resources labelled bastion-qualification=$LABEL"
+    die "teardown UNVERIFIED: no remote state object exists at the configured backend for $LABEL; confirm backend variables match the original run's cloud-qualification-$LABEL-prepare artifact (prepare.json) and check the cloud console for resources with $(leftovers)"
   fi
   printf 'state-empty\t0\t0\n' >>"$STEPS"
-  [ "$rc" = 0 ] || die "ferrum-bastion destroy exited $rc; verify no billable resources remain and re-run cloud-qualification with mode=teardown and run_label=$LABEL if needed (see docs/qualification/README.md)"
+  [ "$rc" = 0 ] || die "ferrum-bastion destroy exited $rc; verify no billable resources remain with $(leftovers) and re-run cloud-qualification with mode=teardown and run_label=$LABEL if needed (see docs/qualification/README.md)"
   if [ "$eff_mode" = qualify ] && [ -f "$WORK/provision-complete.ok" ]; then
     log "teardown complete: verified empty remote state with no managed resources left"
     return 0
   fi
   # When provisioning did not complete cleanly on this runner (failed/interrupted apply or a
   # separate recovery runner), a cloud provider may have created a resource (such as GCP regional
-  # external address `${gcp_prefix}-edge`, which is labeled in a second request after reservation)
+  # external address, which is labeled in a second request after reservation)
   # before OpenTofu recorded it in state. Tracked state is empty, but report cleanup as unverified
   # until checked in the cloud console.
-  local gcp_prefix="${LABEL}-qual"
-  gcp_prefix="${gcp_prefix:0:24}"
-  gcp_prefix="${gcp_prefix%-}"
   printf 'provider-audit\t2\t0\n' >>"$STEPS"
-  die "teardown UNVERIFIED for pre-state resources (tracked OpenTofu state is empty, but provisioning completion is unknown on this runner): verify in the cloud console that no resources remain for label bastion-qualification=$LABEL or deterministic names (GCP address ${gcp_prefix}-edge and ${gcp_prefix}-*, Azure resource group $LABEL, AWS ${LABEL}-qual-*)"
+  die "teardown UNVERIFIED for pre-state resources (tracked OpenTofu state is empty, but provisioning completion is unknown on this runner): verify in the cloud console that no resources remain with $(leftovers)"
 }
 
 # record: a dated qualification record (docs/qualification/README.md) from what this run wrote.

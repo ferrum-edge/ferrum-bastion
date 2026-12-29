@@ -74,8 +74,10 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
   of a stack may not share a remote state (BST-3025).
   Targets with `ownership: existing` render no infrastructure and are never touched.
 - Blueprints are brownfield first: pass the IDs of networks, databases and DNS zones you already
-  have and they are looked up, not created or modified. Everything a blueprint creates is tagged
-  `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.
+  have and they are looked up, not created or modified. Everything a blueprint creates
+  is tagged `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`
+  where the provider supports it. On Google Cloud, networks, Cloud NAT, firewall rules and some other
+  resources take no labels; find them by name prefix.
 - DNS records in an existing zone: the AWS (Route 53, `allow_overwrite` not set) and Azure DNS
   records fail to create when a record of that name already exists (import it to adopt it). The
   GCP record (`google_dns_record_set`) is authoritative and would replace an existing A record set
@@ -143,8 +145,10 @@ What happens per target:
 - `deploy` runs `ansible-playbook -i inventory.yml playbooks/site.yml`; `verify` runs
   `playbooks/verify.yml`.
 - `destroy --env <env> --confirm <env>` runs `playbooks/remove.yml`, which acts only on hosts whose
-  `/etc/ferrum/bastion.json` records this stack and environment as `managed`. It keeps the data
-  directories, marked as this stack's; a later `destroy --delete-data` deletes them through those
+  `/etc/ferrum/bastion.json` records this stack, environment and target as `managed`. A record of this
+  stack and environment without a target is accepted only for a host this target's earlier runs
+  verified. It keeps the
+  data directories, marked as this stack's; a later `destroy --delete-data` deletes them through those
   markers once the record is gone, and refuses a host whose data is unmarked or another stack's,
   or that holds a Ferrum installation Bastion did not record.
 - `drift` reports VM hosts as `not-checked`, and `status` lists the hosts without querying them.
@@ -269,9 +273,9 @@ token; no other command does. `provision` saves the blueprint outputs (`tofu out
 `verify`, Anvil acceptance and the proxy URL). Outputs such as `database_url_secret_ref` and
 `ansible_inventory` are for you; Bastion does not read them.
 
-Some blueprint READMEs state their own minimum tool version (for example `azure-vmss-fleet`:
-OpenTofu or Terraform 1.11 or later), which can be newer than the catalog minimum that `doctor`
-checks (`tofu` 1.8, `terraform` 1.6).
+The Azure and Google Cloud blueprints need OpenTofu or Terraform 1.11 or later. That is newer than
+the catalog minimum that `doctor` checks (`tofu` 1.8, `terraform` 1.6), so `doctor` can pass where
+`tofu init` then refuses the version.
 
 ### Things the blueprints do on purpose
 

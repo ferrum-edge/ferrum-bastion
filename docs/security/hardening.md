@@ -113,9 +113,9 @@ Compose targets are for evaluation and single hosts.
 
 ## VM targets (Ansible)
 
-- The `ferrum_host` role records the owning stack and environment in `/etc/ferrum/bastion.json` and
-  refuses a host recorded for another one; take a host over only deliberately
-  (`-e bastion_adopt_host=true`).
+- The `ferrum_host` role records the owning stack, environment and target in
+  `/etc/ferrum/bastion.json` and refuses a host recorded for another one; take a host over only
+  deliberately (`-e bastion_adopt_host=true`).
 - Secret values are written to `<config dir>/<product>.secrets.env` (owner and group root,
   mode 0600, `no_log`); systemd reads it as root, and no service account can. Edge, Foundry and
   Nexus each run as an account of their own. Encrypt the disk and restrict who can log in.

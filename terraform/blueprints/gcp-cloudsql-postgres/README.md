@@ -2,11 +2,12 @@
 
 Cloud SQL for PostgreSQL for Ferrum Edge database mode. The instance has a private IP only, and
 TLS is required on every connection. Deletion protection is on, backups have point-in-time
-recovery, and the blueprint creates a dedicated Edge user whose URL is stored in Secret Manager.
+recovery, and the blueprint creates a dedicated Edge user whose URL and password are stored in
+Secret Manager.
 
 Composition:
-- [`network`](../../modules/gcp/network) (references the VPC; creates one without subnetworks only when none is given)
-- [`cloudsql-postgres`](../../modules/gcp/cloudsql-postgres)
+- [`network`](../../modules/gcp/network/README.md) (references the VPC; creates one without subnetworks only when none is given)
+- [`cloudsql-postgres`](../../modules/gcp/cloudsql-postgres/README.md)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/gcp/run.sh`), checkov and trivy. No real-project run is recorded (ADR-0009).
@@ -20,9 +21,37 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
   `edge_secrets.FERRUM_DB_URL`, and `server_ca_cert_pem` as `database_ca_cert_pem` for
   `verify-ca`.
 
-The identity running Terraform needs Cloud SQL Admin, Secret Manager Admin, and network
-permissions for Private Service Access (`servicenetworking.services.addPeering`, or
-`roles/compute.networkAdmin`).
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the Google provider. It has not been tried with a restricted identity on a real project
+(ADR-0009).
+
+| Scope | Role or permission | When |
+|---|---|---|
+| `project_id` | `roles/cloudsql.admin`: instance, database and user | always |
+| `project_id` | `roles/compute.networkAdmin`: the VPC, or the Private Service Access range and its peering (`servicenetworking.services.addPeering`) | `existing_network_self_link` is null, or `create_private_service_access = true` (default) |
+| `project_id` | A custom role with `secretmanager.secrets.create` | `create_edge_user = true` (default) |
+| The secrets `<database_url_secret_id>` and `<database_url_secret_id>-password` | A custom role with `secretmanager.secrets.get`, `update` and `delete`, and `secretmanager.versions.add`, `get`, `enable`, `disable` and `destroy` | `create_edge_user = true` (default) |
+| The versions of the secret `<database_url_secret_id>-password` | `secretmanager.versions.access` (`roles/secretmanager.secretAccessor` contains it): read the password back | `create_edge_user = true` (default) |
+
+- The two secrets do not exist before the first run. Grant their roles on the project, with IAM
+  conditions that match only these secrets. For the custom role, one condition per secret:
+
+  ```
+  resource.name == "projects/<project number>/secrets/<secret>" ||
+  resource.name.startsWith("projects/<project number>/secrets/<secret>/versions/")
+  ```
+
+  For `secretmanager.versions.access`, only the versions of the password secret:
+
+  ```
+  resource.name.startsWith("projects/<project number>/secrets/<database_url_secret_id>-password/versions/")
+  ```
+- Not confirmed: whether Cloud SQL checks further network permissions of the caller when Private Service
+  Access already exists and `create_private_service_access = false`.
 
 ## Brownfield first
 
@@ -32,6 +61,9 @@ permissions for Private Service Access (`servicenetworking.services.addPeering`,
 | Private Service Access on that VPC | `create_private_service_access = false`, `allocated_ip_range` (optional) | Reuses the existing peering |
 | An instance | `import` (below) | Adopts it. Review the plan: flags, backups and IP settings converge to this blueprint. |
 | Nothing | (defaults) | Creates a custom-mode VPC without subnetworks, a /20 PSA range and the peering |
+
+With `create_private_service_access = true` (the default) the VPC must be in `project_id`, because the
+range is reserved there.
 
 ```hcl
 import {
@@ -65,6 +97,16 @@ import {
   Manager (`secret_data_wo`) only through write-only arguments, so **it is never in state or
   plans** (OpenTofu/Terraform >= 1.11). `deletion_policy = ABANDON` leaves the role in place on
   destroy, because owned objects would block `DROP ROLE`.
+- With `create_edge_user = true` (the default), the credential is stored in **two** Secret Manager
+  secrets. Cover both in access rules, audit alerts and inventories:
+
+  | Secret | Default name | Holds | Read by |
+  |---|---|---|---|
+  | `<database_url_secret_id>` | `ferrum-edge-db-url` | The full `FERRUM_DB_URL`, password included | The fleet's service account |
+  | `<database_url_secret_id>-password` | `ferrum-edge-db-url-password` | The Edge user's password alone | Only the identity that runs OpenTofu or Terraform: it reads the password back, so the user and the URL get the same one even when an apply is retried |
+
+  The blueprint grants no access to either. `gcp-mig-fleet` grants its service account the URL secret
+  only; do not give it the password secret.
 
 ## Known limitations
 
@@ -86,8 +128,8 @@ SQL API joins that role and gets `CREATEROLE` and `CREATEDB` (Cloud SQL docs, "A
 users"). The module accepts this so that the generated password stays out of state. To run Edge as a
 plain role instead:
 
-1. Set `create_edge_user = false` and apply. The module then creates neither the user nor the
-   `database_url_secret_id` secret.
+1. Set `create_edge_user = false` and apply. The module then creates neither the user nor the two
+   secrets.
 2. Set a password for the `postgres` user (prompted, not on the command line):
    `gcloud sql users set-password postgres --instance=<instance> --prompt-for-password`.
 3. From a host in the VPC (`tofu output -raw server_ca_cert_pem > server-ca.pem`):
@@ -112,7 +154,7 @@ plain role instead:
 
 ## Rotation
 
-Bump `edge_password_version`. Terraform sets a new password and writes a new secret version.
+Bump `edge_password_version`. Terraform sets a new password and writes a new version of both secrets.
 Connections Edge opens after that fail until Edge reads the new `latest` version. Rotate in a
 maintenance window, then roll the fleet:
 `gcloud compute instance-groups managed rolling-action replace <mig> --region <region>`.
@@ -155,11 +197,11 @@ maintenance window, then roll the fleet:
 | `iam_authentication` | `bool` | `true` | cloudsql.iam_authentication flag (people and tools; Edge uses the built-in user). |
 | `ssl_mode` | `string` | `"ENCRYPTED_ONLY"` | ENCRYPTED_ONLY (default) or TRUSTED_CLIENT_CERTIFICATE_REQUIRED (client certificates issued out of band; see the module). |
 | `additional_database_flags` | `map(string)` | `{}` | Extra Cloud SQL flags (for example pgAudit). Statement logging can record credential-bearing statements; review before enabling. |
-| `create_edge_user` | `bool` | `true` | Create the Edge built-in user and the FERRUM_DB_URL secret (password write-only, never in state). |
+| `create_edge_user` | `bool` | `true` | Create the Edge built-in user, the FERRUM_DB_URL secret and the password secret (password write-only, never in state). |
 | `edge_user_name` | `string` | `"ferrum_edge"` | Built-in user for Edge. |
-| `edge_password_version` | `number` | `1` | Bump to rotate the Edge password and write a new secret version. |
-| `database_url_secret_id` | `string` | `"ferrum-edge-db-url"` | Secret Manager secret ID for FERRUM_DB_URL. |
-| `secret_replica_locations` | `list(string)` | `[]` | User-managed replica locations for the secret (empty = automatic). |
+| `edge_password_version` | `number` | `1` | Bump to rotate the Edge password and write a new version of both secrets. |
+| `database_url_secret_id` | `string` | `"ferrum-edge-db-url"` | Secret Manager secret ID for FERRUM_DB_URL. A second secret, `<database_url_secret_id>-password`, holds the Edge user's password alone. |
+| `secret_replica_locations` | `list(string)` | `[]` | User-managed replica locations for both secrets (empty = automatic). |
 
 | Output | Description |
 |---|---|
@@ -181,5 +223,5 @@ maintenance window, then roll the fleet:
 | Instance | db-custom-2-7680, Enterprise, ZONAL | `tier`, `edition`; `REGIONAL` roughly doubles compute and storage |
 | Storage | 20 GB SSD, auto-resize | Growth is automatic and does not shrink |
 | Backups and PITR logs | 14 backups, 7 days | `retained_backups`, `transaction_log_retention_days` |
-| Secret Manager | 1 secret | Versions and accesses |
+| Secret Manager | 2 secrets (URL, password) | Versions and accesses |
 | Cloud Logging | connection and checkpoint logs | Ingestion volume |

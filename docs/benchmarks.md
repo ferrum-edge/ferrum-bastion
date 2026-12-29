@@ -172,8 +172,9 @@ proxy, so Bastion does not run Anvil there.
   numbers come from a single-node kind cluster on an arm64 Mac. The CI workflow
   (`.github/workflows/ci.yml`) runs `make e2e-compose`, `make e2e-kind` and `make e2e-cli-kind`
   on amd64 Ubuntu runners, but no CI result is recorded in this repository.
-- **No upgrades between suite releases.** The catalog holds one suite release, and `upgrade`
-  does not exist.
+- **No upgrades between suite releases.** The catalog holds two suite releases, but the recorded
+  upgrade between them ([record](qualification/2026-12-26-suite-upgrade.md)) measured nothing, and
+  there is no `upgrade` command.
 - **No full HTTP/3 request from a client outside the container network or cluster.** The QUIC
   checks prove that a QUIC endpoint answers on the expected UDP port.
 

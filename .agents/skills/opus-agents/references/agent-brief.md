@@ -65,28 +65,25 @@ explicitly assigns that operation.
 
 ## Validation
 
-Local validation is permitted in this repository. It has no CI workflow, `Makefile`, or `cli/`
-crate yet, so local checks are the only evidence: report them as local and state that no
-remote CI ran. Once the `Makefile` exists, run the targets `AGENTS.md` lists for the surface
-changed:
+Local validation is permitted in this repository. The `CI` workflow (`.github/workflows/ci.yml`)
+runs on every pull request, and its result for the exact pushed head SHA is the source of truth.
+Run `make check` and the targets `AGENTS.md` lists for the surface changed, and report their results
+as local:
 
 ```bash
-make check        # everything installed locally
+make check        # CI's checks that need no containers; lists the tools it skipped
 make cli-test     # cargo fmt/clippy/test for cli/
 make lint         # yamllint, shellcheck, helm lint, ansible-lint, tofu validate
 ```
 
-Until then, run the underlying tools for what changed: `cargo fmt --check`,
-`cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo deny check` in `cli/`;
-`yamllint` on changed YAML; `shellcheck` on changed shell scripts; and `helm lint` or
-`tofu validate` for changed charts or modules. Report every check that could not run because
-its tool is missing. Run `make e2e-compose` or `make e2e-kind` only when the controller assigns
-it, because they start real containers or clusters. Also run `git diff --check`.
+Report every check that could not run because its tool is missing. Run `make e2e-compose` or
+`make e2e-kind` only when the controller assigns it, because they start real containers or clusters.
+Also run `git diff --check`.
 
-Once a CI workflow exists, use its results for the exact pushed head SHA as build/test
-confirmation: inspect failed job logs, fix the demonstrated failure, push the change, and use
-the next CI run to confirm it. Pending, skipped, unavailable, or earlier-head checks are not
-evidence that the change passed. Until then, never describe local results as CI.
+Use the CI results for the exact pushed head SHA as build/test confirmation: inspect failed job
+logs, fix the demonstrated failure, push the change, and use the next CI run to confirm it. Pending,
+skipped, unavailable, or earlier-head checks are not evidence that the change passed. Never describe
+local results as CI.
 
 The controller owns post-push CI monitoring unless the worker is explicitly assigned a CI repair
 or shepherd round. A worker assigned to exit after pushing must report the head SHA and CI status

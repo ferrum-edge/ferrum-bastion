@@ -190,9 +190,12 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 | `compose` | Docker Engine 25.0, Compose v2 plugin 2.24 |
 | `kubernetes` | Helm 3.14, kubectl 1.29, a Kubernetes 1.29 or later cluster |
 | `vm` | ansible-core 2.17 |
-| infrastructure | OpenTofu 1.8 (preferred) or Terraform 1.6 |
+| infrastructure on AWS | OpenTofu 1.8 (preferred) or Terraform 1.6 |
+| infrastructure on Azure and Google Cloud | OpenTofu 1.11 (preferred) or Terraform 1.11 |
 
-`ferrum-bastion doctor` checks the tools installed on your machine against these minimums.
+`ferrum-bastion doctor` checks the tools installed on your machine against the catalog minimums. The
+1.11 comes from the Azure and Google Cloud blueprints themselves, and `doctor` does not check it:
+`provision` stops at `tofu init` with an older version.
 
 ## Commands
 

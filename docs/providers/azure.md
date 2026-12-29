@@ -17,6 +17,9 @@ to a real subscription. The Bicep template has not been compiled.
 | [`cloud-native/azure`](../../cloud-native/azure/README.md) | Bicep: one VM, NSG, managed identity, the same cloud-init | experimental; **Bicep not compiled** |
 | AKS | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.4.0` (generic Helm path) | not exercised on AKS |
 
+Both blueprints need OpenTofu or Terraform 1.11 or later. `ferrum-bastion doctor` checks only the
+catalog minimum (`tofu` 1.8, `terraform` 1.6).
+
 ## Protocol limits: why a Standard Load Balancer with passthrough
 
 - Edge terminates TLS and speaks HTTP/1.1, HTTP/2, gRPC, WebSocket, raw TCP/UDP streams and
@@ -45,7 +48,8 @@ AKS workload identity are **not** supported by `_AZURE`. Bastion does not put lo
 secrets on hosts, so:
 
 - **VMs (VMSS blueprint, Bicep).** A user-assigned managed identity gets
-  "Key Vault Secrets User" on each declared secret. `ferrum-edge-azure-secrets.service` (Python
+  "Key Vault Secrets User" on each declared secret (on the whole vault with the blueprint's
+  `key_vault_access_scope = "vault"`). `ferrum-edge-azure-secrets.service` (Python
   standard library, runs before Edge) reads them through IMDS into `/run/ferrum-secrets` (tmpfs,
   0440 root:ferrum). Edge reads `<NAME>_FILE`, which every `FERRUM_*` setting accepts (upstream
   `FEATURES.md`, Secrets Management). It also fails closed: a missing secret stops Edge from

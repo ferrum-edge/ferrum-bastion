@@ -5,8 +5,8 @@ private-only (VNet integration), TLS is required, the server is protected by a d
 backups have point-in-time restore. The generated administrator password goes only to Key Vault.
 
 Composition:
-- [`network`](../../modules/azure/network) (creates the delegated subnet only when none is given)
-- [`postgres-flexible`](../../modules/azure/postgres-flexible)
+- [`network`](../../modules/azure/network/README.md) (creates the delegated subnet only when none is given)
+- [`postgres-flexible`](../../modules/azure/postgres-flexible/README.md)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/azure/run.sh`), checkov and trivy. No real-subscription run is recorded
@@ -15,12 +15,46 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 ## How Bastion uses it (render contract section 5)
 
 The rendered layout and common variables are the same as in
-[`azure-vmss-fleet`](../azure-vmss-fleet/README.md). Outputs for the CLI:
+[`azure-vmss-fleet`](../azure-vmss-fleet/README.md). Contract outputs:
 - `database_url_secret_ref`: the Key Vault URL of the `FERRUM_DB_URL` secret. It is a reference,
   never the value.
 - `gateway_endpoints = []` and `ansible_inventory = {}`: a database has no gateway or hosts.
 
 Give `database_url_secret_name` to the fleet as `edge_secrets.FERRUM_DB_URL` (same vault).
+
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the azurerm provider. It has not been tried with a restricted identity on a real
+subscription (ADR-0009).
+
+| Scope | Role or permission | When |
+|---|---|---|
+| `resource_group_name` | Contributor | always |
+| The subscription | A custom role with `Microsoft.Resources/subscriptions/resourceGroups/read`, `write` and `delete` | `create_resource_group = true` |
+| `resource_group_name` | A custom role with `Microsoft.Authorization/locks/read` and `write`: create the management lock | `deletion_protection = true` (default) |
+| The Key Vault | `Microsoft.KeyVault/vaults/read` (Reader contains it) | `key_vault_id` is set |
+| The Key Vault | Key Vault Secrets Officer: write the administrator password and read it back, and write `FERRUM_DB_URL` with `write_database_url_secret = true` | `key_vault_id` is set and `password_auth_enabled = true` (default) |
+| The existing subnet | `Microsoft.Network/virtualNetworks/subnets/join/action` | `existing_postgres_subnet_id` is set |
+| The existing VNet | Network Contributor: add the subnet | `existing_vnet_id` is set and `existing_postgres_subnet_id` is null |
+| The VNet of the subnet, and each one in `additional_dns_link_vnet_ids` | `Microsoft.Network/virtualNetworks/join/action`: link the new private DNS zone | `private_dns_zone_id` is null |
+| The existing private DNS zone | `Microsoft.Network/privateDnsZones/join/action` | `private_dns_zone_id` is set |
+
+- Prefer an existing resource group (`create_resource_group = false`, the default). The roles can then
+  be assigned on the group before the first run, and the custom role on the subscription is not needed.
+- The run never deletes the lock (`prevent_destroy`). Give `Microsoft.Authorization/locks/delete` only
+  to the person who [removes the protection](#removing-deletion-protection) on purpose.
+- The blueprint assigns no roles, so neither Owner nor User Access Administrator is needed.
+- With `key_vault_id` and `password_auth_enabled = true` (default), the identity needs network access to
+  the Key Vault, because it reads and writes secrets there.
+- When azurerm refreshes or deletes these secrets before it has read the vault in the same run, it
+  lists the Key Vaults of the subscription. That needs `Microsoft.KeyVault/vaults/read` there.
+- The azurerm provider registers resource providers in the subscription at the start of a run. For an
+  identity that may not do that, register them beforehand (`Microsoft.DBforPostgreSQL`,
+  `Microsoft.Network`, `Microsoft.KeyVault`) and set `ARM_RESOURCE_PROVIDER_REGISTRATIONS=none` in the
+  environment.
 
 ## Brownfield first
 
@@ -56,8 +90,8 @@ import {
 - The administrator password comes from an ephemeral `random_password`. It reaches the server
   (`administrator_password_wo`) and Key Vault (`value_wo`) only through write-only arguments, so
   **it is never in Terraform state or plans**. Bump `administrator_password_version` to rotate
-  it. This needs OpenTofu/Terraform >= 1.11. The identity running Terraform needs "Key Vault
-  Secrets Officer" on the vault.
+  it. This needs OpenTofu/Terraform >= 1.11. When the password goes to Key Vault, the identity
+  running Terraform needs "Key Vault Secrets Officer" on the vault.
 - Entra authentication is on, for people and tools. Ferrum Edge has no Entra token support
   upstream: it reads a password URL from `FERRUM_DB_URL` (`docs/configuration.md:241`). Password
   authentication therefore stays on.
@@ -136,7 +170,7 @@ and the second fails until the first is done.
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
 | `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | Azure location. |
-| `labels` | `map(string)` | `{}` | Tags for every resource; ownership tags are always added. |
+| `labels` | `map(string)` | `{}` | Tags for every resource that supports them; ownership tags are always added. |
 | `ferrum_edge_image` | `string` | `""` | Accepted for the common interface; unused by this database blueprint. |
 | `ferrum_edge_version` | `string` | `""` | Accepted for the common interface; unused by this database blueprint. |
 | `ferrum_edge_binary_sha256` | `map(string)` | `{}` | Accepted for the common interface; unused by this database blueprint. |
@@ -177,7 +211,7 @@ and the second fails until the first is done.
 | `database_url_secret_name` | Secret name to use as edge_secrets.FERRUM_DB_URL in azure-vmss-fleet. |
 | `admin_password_secret_ref` | Key Vault URL of the generated administrator password (null when not stored). |
 | `network_created` | Which network resources this blueprint created. |
-| `tags` | Tags applied to every resource (labels plus ownership tags). |
+| `tags` | Tags applied to every resource that supports them (labels plus ownership tags). |
 
 ## Cost drivers
 

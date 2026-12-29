@@ -30,7 +30,7 @@ Bastion invokes these tools as separate programs; it does not bundle, link or re
 | Terraform | BUSL-1.1 | Supported when your organization already uses it under its own terms. |
 | Helm, kubectl, Docker | Apache-2.0 | |
 | Ansible (ansible-core) | GPL-3.0-or-later | Run as an external program; Bastion roles are data consumed by Ansible. |
-| Terraform providers (aws, azurerm, azuread, google) | MPL-2.0 | Downloaded by `tofu init` from their registries. |
+| Terraform providers (aws, azurerm, google, cloudinit, random) | MPL-2.0 | Downloaded by `tofu init` from their registries. |
 | oauth2-proxy (image) | MIT | Referenced by digest. |
 | nginx (image) | BSD-2-Clause | Referenced by digest. |
 | PostgreSQL (image) | PostgreSQL License | Evaluation only. |

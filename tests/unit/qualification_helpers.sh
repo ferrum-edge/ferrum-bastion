@@ -157,9 +157,14 @@ fi
 case "\$*" in
   *"init"*) exit 0 ;;
   *"state pull"*)
+    [ "\${STUB_STATE_AFTER:-}" != absent ] || exit 0
     echo '{"version":4,"terraform_version":"1.13.11","serial":2,"lineage":"abc-123","resources":[]}'
     exit 0 ;;
   *"show -json"*)
+    if [ "\${STUB_STATE_AFTER:-}" = left ]; then
+      echo '{"format_version":"1.0","values":{"root_module":{"resources":[{"mode":"managed","address":"aws_lb.this"}]}}}'
+      exit 0
+    fi
     echo '{"format_version":"1.0","values":{"root_module":{}}}'
     exit 0 ;;
 esac
@@ -186,6 +191,9 @@ if [ "\${1:-}" = render ]; then
   else
     mkdir -p "\$out"
   fi
+fi
+if [ "\${1:-}" = destroy ] && [ -n "\${STUB_DESTROY_RC:-}" ]; then
+  exit "\$STUB_DESTROY_RC"
 fi
 echo '{"status":"succeeded"}'
 exit 0
@@ -590,6 +598,30 @@ else
   echo "FAIL: recovery teardown unexpected output: $(cat "$out_err") / $(cat "$td_log")" >&2
   fail=1
 fi
+
+# Every message that sends the operator to the cloud console names both searches: the label and the
+# generated names. Some resources take no labels, so the label alone misses them.
+where='label bastion-qualification=bq-12345 or deterministic names (GCP address bq-12345-qual-edge and bq-12345-qual-*, Azure resource group bq-12345, AWS bq-12345-qual-*)'
+recovery_message() { # name expected-text aws-state state-after destroy-rc
+  if PATH="$stub_bin:$PATH" STUB_AWS_STATE="$3" STUB_STATE_AFTER="$4" STUB_DESTROY_RC="$5" \
+     QUAL_MODE=teardown QUAL_PROVIDER=aws QUAL_REGION=eu-west-1 QUAL_TTL_MINUTES=60 \
+     QUAL_RUN_LABEL=bq-12345 QUAL_WORK="$work_dir" QUAL_BASTION="$td_bastion" \
+     QUAL_EXPECTED_PREPARE_JSON="$tmpdir/expected-match.json" \
+     "$run" teardown >"$out_err" 2>&1; then
+    echo "FAIL: teardown must fail: $1" >&2
+    fail=1
+  elif grep -F "$2" "$out_err" | grep -qF "$where"; then
+    echo "ok: teardown: names the label and the generated names: $1"
+  else
+    echo "FAIL: teardown message lacks the label or the generated names ($1): $(cat "$out_err")" >&2
+    fail=1
+  fi
+}
+recovery_message "state absent before destroy" "before destroy; confirm" absent "" ""
+recovery_message "resources left after destroy" "managed resources remain in state" present left ""
+recovery_message "state absent after destroy" "no remote state object exists" present absent ""
+recovery_message "destroy failed" "destroy exited 7" present "" 7
+recovery_message "provision completion unknown" "UNVERIFIED for pre-state resources" present "" ""
 
 # 5) Sol F3: interrupted/failed provision (QUAL_MODE=qualify without provision-complete.ok) destroys
 #    tracked state and reports UNVERIFIED; completed provision (with provision-complete.ok) exits 0.

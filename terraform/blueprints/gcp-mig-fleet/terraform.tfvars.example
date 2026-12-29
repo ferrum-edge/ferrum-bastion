@@ -17,12 +17,12 @@ enable_http3 = true # needs frontend TLS material below
 project_id = "shop-prod-edge"
 
 # --- Network (existing; nothing is created) ---
-existing_network_self_link    = "projects/shop-prod-net/global/networks/shop"
-existing_subnetwork_self_link = "projects/shop-prod-net/regions/europe-west1/subnetworks/edge"
+existing_network_self_link    = "projects/shop-prod-edge/global/networks/shop"
+existing_subnetwork_self_link = "projects/shop-prod-edge/regions/europe-west1/subnetworks/edge"
 # The subnetwork needs egress (Cloud NAT) for the release binary download; Private Google Access
 # is enough for Secret Manager.
 
-# --- Edge runtime (Secret Manager references; the fleet service account can read only these) ---
+# --- Edge runtime (Secret Manager references; the fleet service account gets read access to these) ---
 mode = "database"
 edge_secrets = {
   FERRUM_DB_URL                   = { secret = "ferrum-edge-db-url" } # gcp-cloudsql-postgres output database_url_secret
@@ -34,7 +34,8 @@ database_tls_mode = "require" # or verify-ca with database_ca_cert_pem
 
 # --- Exposure ---
 # Only enabled listeners get a forwarding-rule port, a firewall port and a gateway endpoint. The
-# HTTPS listener needs the frontend TLS secrets above; set enable_https_listener = false for HTTP only.
+# HTTPS listener needs the frontend TLS secrets above. For HTTP only, set enable_https_listener and
+# enable_http3 to false.
 enable_http_listener  = true
 enable_https_listener = true
 proxy_ingress_cidrs   = ["0.0.0.0/0"] # deliberate: public gateway

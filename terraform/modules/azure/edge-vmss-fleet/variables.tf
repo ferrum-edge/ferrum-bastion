@@ -3,7 +3,7 @@
 # ---------------------------------------------------------------------------------------------
 
 variable "name_prefix" {
-  description = "Prefix for every resource this module creates."
+  description = "Name prefix of the identity, network security group, public IP, load balancer and scale set."
   type        = string
 
   validation {
@@ -23,7 +23,7 @@ variable "location" {
 }
 
 variable "tags" {
-  description = "Tags applied to every resource (the blueprint passes the render-contract labels)."
+  description = "Tags applied to every resource that supports them (the blueprint passes the render-contract labels)."
   type        = map(string)
   default     = {}
 }
@@ -151,7 +151,7 @@ variable "key_vault_id" {
 }
 
 variable "edge_secrets" {
-  description = "Map of Edge base variable name (for example FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_FRONTEND_TLS_KEY_SOURCE) to a Key Vault secret name, optionally '<name>/<version>' to pin a version. The fleet identity is granted read on exactly these secrets."
+  description = "Map of Edge base variable name (for example FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_FRONTEND_TLS_KEY_SOURCE) to a Key Vault secret name, optionally '<name>/<version>' to pin a version. By default the fleet identity is granted read on exactly these secrets (key_vault_access_scope, create_role_assignments)."
   type        = map(string)
   default     = {}
 
@@ -408,7 +408,7 @@ variable "internal_frontend_ip" {
 }
 
 variable "nsg_priority_base" {
-  description = "Lowest NSG priority this module uses; rules occupy base..base+30 and the explicit admin/SSH denies use base+1000."
+  description = "Lowest NSG priority this module uses; the allow rules occupy base..base+30, the explicit denies base+1000 (admin) and base+1010 (SSH)."
   type        = number
   default     = 200
 }

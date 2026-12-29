@@ -6,7 +6,7 @@ target) in an existing VPC. It creates:
 - an empty Secrets Manager secret for the full database URL
 - a least-privilege read policy document for that secret
 
-It creates no network, no compute and no IAM role.
+It creates no network, no compute, and no IAM role except the one RDS Enhanced Monitoring uses.
 
 Status: **experimental** (validated with mocked tests only; ADR-0009).
 
@@ -18,6 +18,39 @@ are accepted and ignored except `stack_name`, `environment`, `region` and `label
 Outputs:
 - `database_url_secret_ref`: the URL secret ARN.
 - `gateway_endpoints = []` and `ansible_inventory = {}` (no gateway or hosts here).
+
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the AWS provider. It has not been tried with a restricted identity on a real account
+(ADR-0009).
+
+| Service | Permissions | When |
+|---|---|---|
+| EC2 | Manage the security group `<name>-db` and its rules. Reads: `ec2:DescribeSecurityGroups`, `ec2:DescribeSecurityGroupRules`, `ec2:DescribeNetworkInterfaces`. | always |
+| EC2, reads | `ec2:DescribeVpcs`, `ec2:DescribeVpcAttribute`, `ec2:DescribeSubnets`, `ec2:DescribeRouteTables` | `private_subnet_ids` is not empty |
+| RDS | Manage the instance `<name>`, its final snapshot `<name>-final` and the parameter group `<name>-pg*` | always |
+| RDS | Manage the DB subnet group `<name>` | `db_subnet_group_name` is null |
+| IAM | Manage the Enhanced Monitoring role (`<name>-rdsmon-*`, `<name>` cut to 24 characters) and its attachment of `AmazonRDSEnhancedMonitoringRole`; `iam:PassRole` on that role | always |
+| Secrets Manager | Manage the URL secret `<name>/ferrum-edge/db-url`, but not its value | always |
+| Secrets Manager, KMS | `secretsmanager:CreateSecret`, `secretsmanager:TagResource` and `kms:DescribeKey` for the master secret, which RDS creates on behalf of the caller | always |
+| KMS | `kms:CreateGrant` and `kms:DescribeKey` on the storage key, limited with `kms:ViaService` to `rds.<region>.amazonaws.com` | `storage_kms_key_arn` is set |
+| KMS | `kms:GenerateDataKey` and `kms:Decrypt` on the key of the URL secret, limited with `kms:ViaService` to `secretsmanager.<region>.amazonaws.com` | `url_secret_kms_key_arn` is set |
+
+- EC2 `Describe` actions accept only `*` as the resource.
+- In an account that has never used RDS, the first run also needs `iam:CreateServiceLinkedRole` for it.
+- The identity needs no permission to read a secret value.
+- Not confirmed: whether RDS checks further EC2 reads of the caller when it creates the instance. The
+  AWS managed policy `AmazonRDSFullAccess` lists the candidates.
+
+The person who does the [bootstrap](#bootstrap) needs other permissions:
+
+| Permissions | When |
+|---|---|
+| `secretsmanager:GetSecretValue` on the master secret, `secretsmanager:PutSecretValue` on the URL secret | always |
+| `kms:GenerateDataKey` on the key of the URL secret; `kms:Decrypt` as well to replace a value later | `url_secret_kms_key_arn` is set |
 
 ## Wiring the URL into the chart on EKS
 
@@ -92,7 +125,7 @@ commands.
 | `gateway_endpoints` | Not applicable (no gateway in this blueprint); always empty. |
 | `database_url_secret_ref` | Secrets Manager ARN of the secret that must hold Edge's full database URL (reference, never the value). |
 | `ansible_inventory` | Not applicable (no hosts); always empty. |
-| `labels` | Tags applied to every resource. |
+| `labels` | Tags applied to every resource that supports them. |
 | `database_address` | RDS endpoint hostname. |
 | `database_port` | Database port. |
 | `database_name` | Database name. |

@@ -569,7 +569,7 @@ pub fn render(
     }
     let tool = infra.tool();
     let section = format!(
-        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Every resource is tagged\n`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
+        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Resources that support tags\nor labels carry `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` and\n`bastion-target`; find the others by name.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
         provider = infra.provider,
         edge = match edge_binding(ctx.eff, t) {
             Some(b) if b.resources => format!(
