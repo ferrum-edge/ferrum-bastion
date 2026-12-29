@@ -108,3 +108,9 @@ passed. Bastion's caps are stricter than Anvil's (5,000 VUs, 100,000/s, 24 h; `d
 Anvil's closed workload (`--vus`) has no rate limit, so it is not used: a cap on requests per second can
 only be enforced with the open arrival-rate workload. The plan also sets `--abort-failure-pct 25` (abort
 when more than 25 % of units fail over 10 s).
+
+**Redirects are followed, also to other hosts.** For an imported request Anvil follows up to 10 redirects
+(`crates/anvil-domain/src/settings.rs:77-81`), in the acceptance run and in the load test, and its CLI has no
+switch that turns this off (`--no-follow-redirects` exists for `anvil add` only). A route that answers with a
+redirect to another host can send the load there, and `--max-rps` does not count followed redirects. Leave such a
+route out of the document, unless you may load-test that host too.

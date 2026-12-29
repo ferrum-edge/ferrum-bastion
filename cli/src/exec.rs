@@ -9055,8 +9055,10 @@ const LOAD_COPY: &str = "load-test.openapi";
 const MAX_LOAD_SUITE: u64 = 32 * 1024 * 1024;
 
 /// The OpenAPI document of a load test from the caller's [`LOAD_SUITE`]. The bundled suite has no
-/// real route, so the script refuses a load test without one. Refused when its requests would not
-/// all go to the gateway under test.
+/// real route, so the script refuses a load test without one. Refused when the document itself
+/// sends requests elsewhere than to the gateway under test. A redirect that the gateway answers
+/// with is out of its reach: Anvil follows it, also to another host, and has no switch against
+/// that for imported requests.
 fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> {
     let path = given.filter(|p| !p.is_empty()).ok_or_else(|| {
         AnvilError::Failed(format!(

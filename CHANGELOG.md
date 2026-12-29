@@ -59,7 +59,8 @@ All notable changes to this project are documented here. The format follows
   `BASTION_ANVIL_OPENAPI`. Before, they always failed, because the variable did not reach the acceptance script. Without
   it, the load test fails with a message that names it. A document that names `servers` for a path or an operation, or
   has a path that does not start with `/`, is refused before Anvil starts, because its requests could go elsewhere than
-  to the gateway. The timeout of the acceptance run now includes the requested duration of the load.
+  to the gateway. This does not cover redirects: Anvil follows them, also to another host. The timeout of the
+  acceptance run now includes the requested duration of the load.
 - A failed Anvil acceptance run reports the reason that the acceptance script gives; it was empty before.
 - BST-6106 also says so when the value of `aws.jsonKey` is there but is not a string.
 - `onboard.sh --ready-timeout` reads a value with leading zeros as decimal.
