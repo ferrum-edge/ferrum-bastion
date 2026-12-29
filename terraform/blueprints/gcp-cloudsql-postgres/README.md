@@ -23,15 +23,24 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 
 ## Operator permissions
 
-What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
-means create, read, change, tag and delete. The list follows from the resources and data sources of
-this blueprint. It has not been tried with a restricted identity on a real project (ADR-0009).
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the Google provider. It has not been tried with a restricted identity on a real project
+(ADR-0009).
 
-| Scope | Role | When |
+| Scope | Role or permission | When |
 |---|---|---|
 | `project_id` | `roles/cloudsql.admin`: instance, database and user | always |
-| `project_id` | `roles/secretmanager.admin`: create both secrets, write them, and read the password back | `create_edge_user = true` (default) |
-| `project_id` | `roles/compute.networkAdmin`: the VPC when it is created, the Private Service Access range and its peering (`servicenetworking.services.addPeering`) | `existing_network_self_link` is null, or `create_private_service_access = true` (default) |
+| `project_id` | `roles/compute.networkAdmin`: the VPC, or the Private Service Access range and its peering (`servicenetworking.services.addPeering`) | `existing_network_self_link` is null, or `create_private_service_access = true` (default) |
+| `project_id` | A custom role with `secretmanager.secrets.create` | `create_edge_user = true` (default) |
+| The secrets `<database_url_secret_id>` and `<database_url_secret_id>-password` | A custom role with `secretmanager.secrets.get`, `update` and `delete`, and `secretmanager.versions.add`, `get`, `enable`, `disable` and `destroy` | `create_edge_user = true` (default) |
+| The secret `<database_url_secret_id>-password` | `secretmanager.versions.access` (`roles/secretmanager.secretAccessor` contains it): read the password back | `create_edge_user = true` (default) |
+
+- The two secrets do not exist before the first run. Grant their roles on the project with the IAM
+  condition that `resource.name` starts with `projects/<project number>/secrets/<secret>`.
+- Not confirmed: whether Cloud SQL checks further network permissions of the caller when Private Service
+  Access already exists and `create_private_service_access = false`.
 
 ## Brownfield first
 
@@ -41,6 +50,9 @@ this blueprint. It has not been tried with a restricted identity on a real proje
 | Private Service Access on that VPC | `create_private_service_access = false`, `allocated_ip_range` (optional) | Reuses the existing peering |
 | An instance | `import` (below) | Adopts it. Review the plan: flags, backups and IP settings converge to this blueprint. |
 | Nothing | (defaults) | Creates a custom-mode VPC without subnetworks, a /20 PSA range and the peering |
+
+With `create_private_service_access = true` (the default) the VPC must be in `project_id`, because the
+range is reserved there.
 
 ```hcl
 import {

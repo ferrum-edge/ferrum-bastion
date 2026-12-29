@@ -17,8 +17,8 @@ enable_http3 = true # needs frontend TLS material below
 project_id = "shop-prod-edge"
 
 # --- Network (existing; nothing is created) ---
-existing_network_self_link    = "projects/shop-prod-net/global/networks/shop"
-existing_subnetwork_self_link = "projects/shop-prod-net/regions/europe-west1/subnetworks/edge"
+existing_network_self_link    = "projects/shop-prod-edge/global/networks/shop"
+existing_subnetwork_self_link = "projects/shop-prod-edge/regions/europe-west1/subnetworks/edge"
 # The subnetwork needs egress (Cloud NAT) for the release binary download; Private Google Access
 # is enough for Secret Manager.
 

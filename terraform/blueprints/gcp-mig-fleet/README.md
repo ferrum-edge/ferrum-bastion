@@ -39,23 +39,27 @@ because the service account ID
 
 ## Operator permissions
 
-What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
-means create, read, change, tag and delete. The list follows from the resources and data sources of
-this blueprint. It has not been tried with a restricted identity on a real project (ADR-0009).
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the Google provider. It has not been tried with a restricted identity on a real project
+(ADR-0009).
 
-| Scope | Role | When |
+| Scope | Role or permission | When |
 |---|---|---|
 | `project_id` | `roles/compute.instanceAdmin.v1`: instance template and MIG | always |
-| `project_id` | `roles/compute.networkAdmin`: address, forwarding rules, backend services, health checks, and the VPC, subnetwork, router and Cloud NAT when they are created | always |
+| `project_id` | `roles/compute.loadBalancerAdmin`: address, forwarding rules, backend services, health checks | always |
 | `project_id` | `roles/compute.securityAdmin`: firewall rules | always |
-| `project_id` | `roles/iam.serviceAccountAdmin`: create the fleet's service account | `existing_service_account_email` is null |
-| The fleet's service account, or `project_id` | `roles/iam.serviceAccountUser`: attach it to the instances | always |
-| Each secret in `edge_secrets`, or its project | `roles/secretmanager.admin`: grant the fleet read access | `edge_secrets` is not empty |
-| `dns_project_id` | `roles/dns.admin` | `dns_managed_zone` is set |
+| `project_id` | `roles/compute.networkAdmin`: VPC, subnetwork, router and Cloud NAT. It contains the permissions of `loadBalancerAdmin` used here. | `existing_network_self_link` or `existing_subnetwork_self_link` is null, or `create_cloud_nat = true` |
+| The account in `existing_service_account_email` | `roles/iam.serviceAccountUser`: attach it to the instances | it is set (recommended) |
+| `project_id` | `roles/iam.serviceAccountCreator`, `roles/iam.serviceAccountDeleter` and `roles/iam.serviceAccountUser` | `existing_service_account_email` is null |
+| Each secret in `edge_secrets` | A custom role with `secretmanager.secrets.getIamPolicy` and `secretmanager.secrets.setIamPolicy`: grant the fleet read access | `edge_secrets` is not empty |
+| The managed zone, in `dns_project_id` | `roles/dns.admin` | `dns_managed_zone` is set |
 
-The run itself reads no secret value; only the fleet's service account does.
-`secretmanager.secrets.getIamPolicy` and `secretmanager.secrets.setIamPolicy` on the secrets, in a
-custom role, are enough in place of `roles/secretmanager.admin`, which can read them.
+- Prefer a service account made beforehand. An account that does not exist yet cannot carry a grant,
+  so `roles/iam.serviceAccountUser` would have to cover every account of the project.
+- The run itself reads no secret value; only the fleet's service account does.
+  `roles/secretmanager.admin` would work in place of the custom role, but it can read the values.
 
 ## Brownfield first
 
@@ -67,6 +71,9 @@ custom role, are enough in place of `roles/secretmanager.admin`, which can read 
 | Secrets in another project | `edge_secrets = { X = { secret = "...", project = "..." } }` | Binds the accessor role in that project, on that secret only |
 | A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`), `dns_record_replaces_existing = true` | Manages one A record set, replacing one of that name (see below) |
 | Nothing | (defaults) | Creates a custom-mode VPC, a /24 subnetwork and Cloud NAT |
+
+The VPC and the subnetwork must be in `project_id`, because the firewall rules are created there. A
+Shared VPC of another project is not supported.
 
 The DNS record is authoritative. The zone is only referenced, but the A record set named
 `dns_record_name` is managed as a whole by `google_dns_record_set`: Bastion does not check the
@@ -82,7 +89,7 @@ Adopt instead of reference:
 ```hcl
 import {
   to = module.network.google_compute_network.this[0]
-  id = "projects/shop-prod-net/global/networks/shop"
+  id = "projects/shop-prod-edge/global/networks/shop"
 }
 import {
   to = module.fleet.google_compute_address.edge
@@ -246,8 +253,8 @@ infrastructure:
   ownership: managed
   variables:
     project_id: shop-prod-edge
-    existing_network_self_link: projects/shop-prod-net/global/networks/shop
-    existing_subnetwork_self_link: projects/shop-prod-net/regions/europe-west1/subnetworks/edge
+    existing_network_self_link: projects/shop-prod-edge/global/networks/shop
+    existing_subnetwork_self_link: projects/shop-prod-edge/regions/europe-west1/subnetworks/edge
     proxy_ingress_cidrs: [0.0.0.0/0]
     edge_secrets:
       FERRUM_DB_URL: { secret: ferrum-edge-db-url }
@@ -256,8 +263,10 @@ infrastructure:
       FERRUM_FRONTEND_TLS_KEY_SOURCE: { secret: edge-tls-key }
 ```
 
-The two TLS secrets are for the HTTPS listener, which is on by default, and for HTTP/3. For an
-HTTP-only fleet, set `enable_https_listener: false` and leave them out.
+The two TLS secrets are for the HTTPS listener, which is on by default, and for HTTP/3. HTTP/3 also
+needs `products.edge.http3: true` and `products.edge.frontendTls` in the stack file (BST-3013). For an
+HTTP-only fleet, leave `products.edge.http3` off, set `enable_https_listener: false` and leave the TLS
+secrets out.
 
 ## Cost drivers
 

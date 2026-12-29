@@ -19,6 +19,8 @@ What a created subnetwork looks like:
 With `create_subnetwork = false` the module creates or references only the VPC, for a database-only
 deployment. `create_cloud_nat = true` still adds Cloud NAT then, and needs an existing subnetwork.
 
+The module creates everything in `project_id`, so an existing VPC it adds to must be in that project.
+
 The module creates no firewall rules: the [edge-mig-fleet](../edge-mig-fleet/README.md) module
 adds its own, scoped to the fleet's network tag. It handles no secret.
 
@@ -55,10 +57,10 @@ Find them by name (`<name_prefix>-vpc`, `<name_prefix>-edge`, `<name_prefix>-nat
 ```hcl
 module "network" {
   source                     = "../../modules/gcp/network"
-  project_id                 = "shop-prod-net" # the project of the VPC
+  project_id                 = "shop-prod-edge" # the project of the VPC
   region                     = "europe-west1"
   name_prefix                = "shop-prod"
-  existing_network_self_link = "projects/shop-prod-net/global/networks/shop"
+  existing_network_self_link = "projects/shop-prod-edge/global/networks/shop"
   subnet_cidr                = "10.20.4.0/24" # a free range of that VPC
 }
 ```
@@ -73,7 +75,7 @@ existing self links unset:
 ```hcl
 import {
   to = module.network.google_compute_network.this[0]
-  id = "projects/shop-prod-net/global/networks/shop"
+  id = "projects/shop-prod-edge/global/networks/shop"
 }
 ```
 
