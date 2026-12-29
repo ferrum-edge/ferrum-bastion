@@ -31,7 +31,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 readonly script_dir repo_root
 
-owner="" repo="" environments_csv="" visibility="" namespace="ferrum" ownership_mode=""
+owner="" repo="" environments_csv="" visibility="" namespace="" ownership_mode=""
 nexus_shares="" nexus_assumed=0 stack="" state_app_id="" out_dir="" workdir="" validate_config=0
 execute=0 acknowledged=0 dry_run_flag=0
 gateway_specs=() reviewers=() reviewer_teams=()
@@ -52,7 +52,8 @@ required:
                                  or give one URL for every environment
 options:
   --visibility private|internal|public   new repository visibility (default private)
-  --namespace NS                 Edge namespace the repository manages (default ferrum)
+  --namespace NS                 Edge namespace the repository manages (default: read from --stack,
+                                 otherwise ferrum)
   --ownership-mode shared|exclusive      GitForgeOps ownership.mode (default shared; see README)
   --nexus-shares-namespace yes|no        whether Ferrum Nexus writes the same Edge namespace
                                  (default: read from --stack, otherwise assumed yes)
@@ -144,14 +145,13 @@ if [ -n "$stack" ]; then
   visibility="$(merge --visibility "$visibility" "$(fact visibility)")"
   ownership_mode="$(merge --ownership-mode "$ownership_mode" "$(fact ownership_mode)")"
   environments_csv="$(merge --environments "$environments_csv" "$(fact environments)")"
-  if [ -n "$(fact edge_namespace)" ] && [ "$namespace" != "$(fact edge_namespace)" ]; then
-    log "note: --namespace $namespace differs from the stack's products.edge.namespace $(fact edge_namespace)"
-  fi
+  namespace="$(merge --namespace "$namespace" "$(fact edge_namespace)")"
   stack_nexus="$(fact nexus_enabled)"
   stack_nexus_reason="$(fact nexus_reason)"
   [ "$(fact gfo_enabled)" = "false" ] && log "note: $stack sets products.gitforgeops.enabled: false"
 fi
 visibility="${visibility:-private}"
+namespace="${namespace:-ferrum}"
 
 # --- input validation (patterns cite their upstream rule) ------------------------------------------------
 [ -n "$owner" ] || { usage >&2; die "$EXIT_USAGE" "--owner is required"; }

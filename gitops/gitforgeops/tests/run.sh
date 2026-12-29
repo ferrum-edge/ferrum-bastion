@@ -152,6 +152,13 @@ if [ -n "${PYTHON_YAML:-}" ]; then
   expect_true "T6d reason records Nexus disabled" has t6d "Nexus enabled=false"
   run_bs t6e --stack "$fx/stack-gateway.yaml" --owner someone-else --gateway-url https://admin.acme.example:9443
   check "T6e a flag contradicting the stack is refused" 2 "$rc"
+  run_bs t6f --stack "$fx/stack-gateway-namespace.yaml" --gateway-url https://admin.acme.example:9443 \
+    --out "$work/t6f-layout" --validate-config
+  check "T6f stack with its own Edge namespace, exclusive: plan + validate" 0 "$rc"
+  expect_true "T6f exclusive config lists the stack's namespace" \
+    grep -qF "namespaces: [team-a]" "$work/t6f-layout/.gitforgeops/config.yaml"
+  run_bs t6g --stack "$fx/stack-gateway-namespace.yaml" --gateway-url https://admin.acme.example:9443 --namespace other
+  check "T6g --namespace contradicting the stack is refused" 2 "$rc"
   if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
     for f in "$fx"/*.yaml; do
       set +e
