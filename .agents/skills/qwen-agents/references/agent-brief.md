@@ -115,9 +115,8 @@ and report, exit; the controller owns post-push CI and review monitoring.
    rerun only infrastructure outages demonstrated by the job log.
 7. Never merge, delete the worktree, or delete the branch.
 
-Known historical Ferrum Bastion flakes include the gRPC-to-gRPC RST 502 test, native H3 gRPC
-streaming scripted-backend races, H3 WebSocket parallel QUIC startup panics, and stream-listener
-reload races. Prefer log evidence over folklore when deciding whether to rerun.
+This repository keeps no known-flake list. Confirm a failure signature from the job log before
+rerunning.
 
 ## Final report
 
