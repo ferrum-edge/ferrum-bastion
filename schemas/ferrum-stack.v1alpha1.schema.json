@@ -47,7 +47,7 @@
       "additionalProperties": false,
       "properties": {
         "generate": {
-          "description": "Bastion generates a random value once and stores it in the target's secret store (local 0600 file store, or a Kubernetes Secret). Never written to rendered output.",
+          "description": "Bastion generates a random value once and keeps it in a 0600 file below .bastion/secrets, and for kubernetes targets also in a Kubernetes Secret. Never written to rendered output. Protected environments refuse it for compose and vm targets (BST-3031).",
           "type": "object",
           "additionalProperties": false,
           "properties": {"length": {"type": "integer", "minimum": 32, "maximum": 128, "description": "characters of the generated value; no effect on a value that already exists. Default: `48` (foundryOidcCookieSecret: `32`)"}}
@@ -55,7 +55,7 @@
         "env": {"$ref": "#/$defs/envName", "description": "name of a variable in the environment of ferrum-bastion that holds the value"},
         "file": {"type": "string", "minLength": 1, "description": "file that holds the value, relative to the stack file; trailing line breaks are removed"},
         "kubernetes": {
-          "description": "a key of an existing Secret in the target's namespace, which Bastion refers to and does not read (kubernetes targets only, BST-3041)",
+          "description": "a key of an existing Secret in the target's namespace, which Bastion refers to and does not read. Exception: it reads nexusSecretKey (needs get on the Secret) to compare it with the deployed key. kubernetes targets only (BST-3041)",
           "type": "object",
           "additionalProperties": false,
           "required": ["name", "key"],
@@ -460,10 +460,10 @@
       "additionalProperties": false,
       "properties": {
         "maxParallel": {"type": "integer", "minimum": 1, "maximum": 64, "description": "targets of one wave that deploy at the same time; --max-parallel wins. Default: `4`"},
-        "waves": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/dnsLabel"}, "minItems": 1}, "description": "lists of target names, deployed one list after the other; targets in no list follow in a last wave. In cp-dp mode the targets of a wave that run a control plane come first. Default: one wave"},
+        "waves": {"type": "array", "items": {"type": "array", "items": {"$ref": "#/$defs/dnsLabel"}, "minItems": 1}, "description": "lists of target names, deployed one list after the other; targets in no list follow after them. In cp-dp mode every list, the implicit one too, becomes two waves when it has both kinds: first the targets that run a control plane, then the others. Default: one list with all targets"},
         "haltOnFailure": {"type": "boolean", "description": "do not start the next wave after a failed one. Default: `true`"},
-        "healthTimeoutSeconds": {"type": "integer", "minimum": 10, "maximum": 7200, "description": "timeout of each command and health wait; --timeout wins; OpenTofu and Terraform get at least 1800. Default: `600`"},
-        "pauseBetweenWavesSeconds": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "wait between two waves. Default: `0`"}
+        "healthTimeoutSeconds": {"type": "integer", "minimum": 10, "maximum": 7200, "description": "timeout of each command and health wait; OpenTofu and Terraform get at least 1800. With --timeout, that value applies to all of them instead. Default: `600`"},
+        "pauseBetweenWavesSeconds": {"type": "integer", "minimum": 0, "maximum": 86400, "description": "wait between two waves, those of one list included. Default: `0`"}
       }
     },
     "maintenanceWindow": {
@@ -495,7 +495,7 @@
       "required": ["name", "targets"],
       "properties": {
         "name": {"$ref": "#/$defs/dnsLabel", "description": "name of the environment, given as --env"},
-        "protected": {"type": "boolean", "description": "production safeguards: approvals, no generated local secrets, no insecure modes, no destroy without --confirm. Default: `false`"},
+        "protected": {"type": "boolean", "description": "production safeguards: approvals, no generated secrets for compose and vm targets, no insecure modes, no destroy without --allow-protected. Default: `false`"},
         "inherits": {"$ref": "#/$defs/dnsLabel", "description": "environment whose overrides are applied before this one's; nothing else is inherited"},
         "overrides": {"$ref": "#/$defs/overrides", "description": "changes to the stack-level sections for this environment"},
         "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}, "minItems": 1, "description": "where this environment is deployed"},

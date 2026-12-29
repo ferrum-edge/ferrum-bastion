@@ -48,12 +48,12 @@ class StackReference(unittest.TestCase):
         self.assertEqual(sorted(defined - listed - {"apiVersion", "kind", "metadata", "spec"}), [])
 
     def test_every_secret_source_has_an_example(self):
-        example = yaml.safe_load(PAGE.split("```yaml\n", 1)[1].split("```", 1)[0])
-        references = example["spec"]["secrets"]
-        self.assertLessEqual(set(references), set(SCHEMA["$defs"]["secrets"]["properties"]))
+        examples = [yaml.safe_load(block)["spec"]["secrets"] for block in re.findall(r"```yaml\n(.*?)```", PAGE, re.S)]
+        references = [(name, ref) for example in examples for name, ref in example.items()]
+        self.assertLessEqual({name for name, _ in references}, set(SCHEMA["$defs"]["secrets"]["properties"]))
         sources = SCHEMA["$defs"]["secretRef"]["properties"]
-        self.assertEqual({source for ref in references.values() for source in ref}, set(sources))
-        for name, ref in references.items():
+        self.assertEqual({source for _, ref in references for source in ref}, set(sources))
+        for name, ref in references:
             ((source, value),) = ref.items()
             if isinstance(value, dict):
                 with self.subTest(secret=name):

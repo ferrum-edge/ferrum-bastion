@@ -720,7 +720,7 @@ Every code of the CLI:
 | BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
 | BST-3030 / 3031 / 3032 / 3033 | protected environments: Foundry or Nexus on Kubernetes needs Edge admin TLS / no `generate` secrets with Compose or VM targets / no managed (evaluation) database on Kubernetes / cp-dp gRPC needs TLS |
 | BST-3040 | a secret that the configuration requires, or the `url` of a referenced database, is not declared |
-| BST-3041 | `kubernetes` and `externalSecret` references work only in environments whose targets are all Kubernetes |
+| BST-3041 | `kubernetes` and `externalSecret` references work only in environments whose targets are all Kubernetes; `edgeDpAdminJwt` may use them wherever no VM data plane needs it |
 | BST-3042 / 3043 | one Kubernetes Secret takes some keys from an existing Secret and others from another source / its `kubernetes` references name different Secrets or another key than the chart reads, or `externalSecret` references are mixed with values Bastion would write |
 | BST-3044 | the managed PostgreSQL needs a `postgresPassword` that Bastion can read, to build the database URLs |
 | BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets; the data-plane admin JWT secret (`edgeDpAdminJwt`) differs from the admin, CP/DP and viewer secrets (by reference in `validate`, by value in `deploy`) and is not read from `ferrum-edge-credentials` |
@@ -729,7 +729,7 @@ Every code of the CLI:
 | BST-3048 | the existing Secret that supplies `foundryOidcClientSecret` must also hold the key `client-id` (warning) |
 | BST-3049 | `nexusBootstrapToken` is recommended with Nexus (warning) |
 | BST-3050 | `products.edge.env` holds a name that Bastion sets from a stack field, or one that carries secret material |
-| BST-3060 / 3061 / 3062 | a Kubernetes target needs an explicit `context` and `namespace` / a target has the settings block of another type / a VM target needs exactly one of `vm.hosts` and `vm.inventoryFile` |
+| BST-3060 / 3061 / 3062 | a Kubernetes target needs an explicit `context` and `namespace` / a target has the settings block of another type / a VM target needs exactly one of `vm.hosts` and `vm.inventoryFile`, unless its blueprint installs Edge (then neither, BST-3073) |
 | BST-3063 | two compose targets would share a Compose project (`compose.projectName`, default `<stack>_<env>`, the name `deploy` passes) |
 | BST-3064 | cp-dp mode is not offered on compose |
 | BST-3065 | cp-dp VM hosts: a host of a role `all` target in neither `ferrum_cp` nor `ferrum_dp`, or a host in both after the target role adds its group (`site.yml` would run only the control-plane play there, with the mode of whichever group's vars Ansible merges last) |

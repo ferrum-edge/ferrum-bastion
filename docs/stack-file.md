@@ -206,7 +206,7 @@ Reserved. Bastion does not run backups; validate refuses enabled: true (BST-3022
 | Field | Type | Default | Effect |
 |---|---|---|---|
 | `name` | DNS label | required | name of the environment, given as --env |
-| `protected` | boolean | `false` | production safeguards: approvals, no generated local secrets, no insecure modes, no destroy without --confirm |
+| `protected` | boolean | `false` | production safeguards: approvals, no generated secrets for compose and vm targets, no insecure modes, no destroy without --allow-protected |
 | `inherits` | DNS label |  | environment whose overrides are applied before this one's; nothing else is inherited |
 | `overrides` | [spec.environments.overrides](#specenvironmentsoverrides) |  | changes to the stack-level sections for this environment |
 | `targets` | list of [spec.environments.targets](#specenvironmentstargets) | required | where this environment is deployed |
@@ -315,10 +315,10 @@ Order and pace of a deployment.
 | Field | Type | Default | Effect |
 |---|---|---|---|
 | `maxParallel` | integer, 1 to 64 | `4` | targets of one wave that deploy at the same time; --max-parallel wins |
-| `waves` | list of lists of DNS label | one wave | lists of target names, deployed one list after the other; targets in no list follow in a last wave. In cp-dp mode the targets of a wave that run a control plane come first |
+| `waves` | list of lists of DNS label | one list with all targets | lists of target names, deployed one list after the other; targets in no list follow after them. In cp-dp mode every list, the implicit one too, becomes two waves when it has both kinds: first the targets that run a control plane, then the others |
 | `haltOnFailure` | boolean | `true` | do not start the next wave after a failed one |
-| `healthTimeoutSeconds` | integer, 10 to 7200 | `600` | timeout of each command and health wait; --timeout wins; OpenTofu and Terraform get at least 1800 |
-| `pauseBetweenWavesSeconds` | integer, 0 to 86400 | `0` | wait between two waves |
+| `healthTimeoutSeconds` | integer, 10 to 7200 | `600` | timeout of each command and health wait; OpenTofu and Terraform get at least 1800. With --timeout, that value applies to all of them instead |
+| `pauseBetweenWavesSeconds` | integer, 0 to 86400 | `0` | wait between two waves, those of one list included |
 
 ## spec.environments.maintenanceWindow
 
@@ -351,11 +351,11 @@ Where a secret value lives. Exactly one source.
 
 | Field | Type | Default | Effect |
 |---|---|---|---|
-| `generate` | object |  | Bastion generates a random value once and stores it in the target's secret store (local 0600 file store, or a Kubernetes Secret). Never written to rendered output |
+| `generate` | object |  | Bastion generates a random value once and keeps it in a 0600 file below .bastion/secrets, and for kubernetes targets also in a Kubernetes Secret. Never written to rendered output. Protected environments refuse it for compose and vm targets (BST-3031) |
 | `generate.length` | integer, 32 to 128 | `48` (foundryOidcCookieSecret: `32`) | characters of the generated value; no effect on a value that already exists |
 | `env` | variable name |  | name of a variable in the environment of ferrum-bastion that holds the value |
 | `file` | string |  | file that holds the value, relative to the stack file; trailing line breaks are removed |
-| `kubernetes` | object |  | a key of an existing Secret in the target's namespace, which Bastion refers to and does not read (kubernetes targets only, BST-3041) |
+| `kubernetes` | object |  | a key of an existing Secret in the target's namespace, which Bastion refers to and does not read. Exception: it reads nexusSecretKey (needs get on the Secret) to compare it with the deployed key. kubernetes targets only (BST-3041) |
 | `kubernetes.name` | string | required | name of the Secret |
 | `kubernetes.key` | string | required | key in the Secret |
 | `externalSecret` | object |  | Bastion renders an ExternalSecret and the External Secrets Operator of the cluster reads the value (kubernetes targets only, BST-3041) |
