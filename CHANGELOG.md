@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Documentation
+
+- [Making a release](docs/guides/releasing.md) and the [implementation status](docs/STATUS.md) record that 1.5.0 was
+  published, and that the job which creates the draft release, corrected after 1.4.0, passed. The
+  [website notes](docs/website-integration.md) describe the 1.5.0 product page.
+
 ## [1.5.0] - 2026-12-29
 
 New stacks start on suite `2026.12.2`, the 1.5.0 releases of the Ferrum products.
