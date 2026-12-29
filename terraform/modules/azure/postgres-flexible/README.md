@@ -19,6 +19,7 @@ It needs OpenTofu or Terraform 1.11 or later: ephemeral values and write-only ar
 ## Secrets
 
 An ephemeral `random_password` generates the administrator password. It is never in state or plans.
+With `password_auth_enabled = true` (the default):
 
 | `key_vault_id` | `write_database_url_secret` | What is stored |
 |---|---|---|
@@ -26,9 +27,12 @@ An ephemeral `random_password` generates the administrator password. It is never
 | set | `false` (default) | The administrator password in `admin_password_secret_name` (default `<name>-admin-password`) |
 | set | `true` | Also `FERRUM_DB_URL`, with the administrator login, in `database_url_secret_name`. For evaluation only. |
 
-- The identity that runs OpenTofu or Terraform needs "Key Vault Secrets Officer" on the vault: it
-  writes the password, then reads it back, so the server and the URL get the same one even when an
-  apply is retried.
+With `password_auth_enabled = false` nothing is stored, whatever `key_vault_id` says.
+
+- The identity that runs OpenTofu or Terraform looks up the vault whenever `key_vault_id` is set
+  (`Microsoft.KeyVault/vaults/read`). When the password is stored, it also needs "Key Vault Secrets
+  Officer" there: it writes the password, then reads it back, so the server and the URL get the same
+  one even when an apply is retried.
 - Edge should use a role of its own. An Azure resource cannot create a PostgreSQL role, so that is a
   one-time step: [Bootstrap the Edge role](../../../blueprints/azure-postgres-flexible/README.md#bootstrap-the-edge-role-once)
   in the blueprint README.

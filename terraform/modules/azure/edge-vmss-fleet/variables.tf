@@ -151,7 +151,7 @@ variable "key_vault_id" {
 }
 
 variable "edge_secrets" {
-  description = "Map of Edge base variable name (for example FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_FRONTEND_TLS_KEY_SOURCE) to a Key Vault secret name, optionally '<name>/<version>' to pin a version. The fleet identity is granted read on exactly these secrets."
+  description = "Map of Edge base variable name (for example FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_FRONTEND_TLS_KEY_SOURCE) to a Key Vault secret name, optionally '<name>/<version>' to pin a version. By default the fleet identity is granted read on exactly these secrets (key_vault_access_scope, create_role_assignments)."
   type        = map(string)
   default     = {}
 

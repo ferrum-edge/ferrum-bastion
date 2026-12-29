@@ -35,8 +35,10 @@ Edge's `_AZURE` references accept only a client secret, not a managed identity
 ([`docs/providers/azure.md`](../../../../docs/providers/azure.md)). So the instances fetch the
 values themselves:
 
-1. The fleet identity gets read access to exactly the declared secrets. The vault must use the Azure
-   RBAC authorization model; the plan is refused otherwise.
+1. The fleet identity gets "Key Vault Secrets User" on each declared secret, and on no other. With
+   `key_vault_access_scope = "vault"` it gets the role on the whole vault, other secrets included. With
+   `create_role_assignments = false` it gets nothing here: assign the role yourself. The vault must use
+   the Azure RBAC authorization model; the plan is refused otherwise.
 2. `ferrum-edge-azure-secrets.service` runs before Edge on every boot. It reads each secret with the
    managed identity and writes `/run/ferrum-secrets/<NAME>` (tmpfs, mode 0440, root:ferrum).
 3. The env file sets `<NAME>_FILE` to that path, and Edge reads it at startup.
@@ -74,7 +76,7 @@ Refused at plan time when missing:
 | `database_type` | `string` | `"postgres"` | FERRUM_DB_TYPE in database mode. |
 | `database_tls_mode` | `string` | `"verify-full"` | FERRUM_DB_TLS_MODE in database mode. verify-full works with Azure Database for PostgreSQL (publicly trusted server certificate, FQDN in the URL). |
 | `key_vault_id` | `string` | `null` | Resource ID of the Key Vault (RBAC authorization model) holding the Edge secrets. Required when edge_secrets is not empty. |
-| `edge_secrets` | `map(string)` | `{}` | Map of Edge base variable name (for example FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_FRONTEND_TLS_KEY_SOURCE) to a Key Vault secret name, optionally '`<name>/<version>`' to pin a version. The fleet identity is granted read on exactly these secrets. |
+| `edge_secrets` | `map(string)` | `{}` | Map of Edge base variable name (for example FERRUM_ADMIN_JWT_SECRET, FERRUM_DB_URL, FERRUM_FRONTEND_TLS_KEY_SOURCE) to a Key Vault secret name, optionally '`<name>/<version>`' to pin a version. By default the fleet identity is granted read on exactly these secrets (key_vault_access_scope, create_role_assignments). |
 | `key_vault_access_scope` | `string` | `"secret"` | Scope of the 'Key Vault Secrets User' role assignment: 'secret' (one assignment per declared secret, least privilege) or 'vault'. |
 | `key_vault_token_resource` | `string` | `"https://vault.azure.net"` | Entra ID resource for Key Vault tokens (https://vault.azure.net in Azure public cloud; differs in sovereign clouds). |
 | `existing_user_assigned_identity_id` | `string` | `null` | Use an existing user-assigned managed identity instead of creating one. |
@@ -149,7 +151,8 @@ module "fleet" {
 ## Brownfield usage and imports
 
 The module never modifies the subnet, the Key Vault or an existing identity; it only adds role
-assignments on the secrets. Set `create_role_assignments = false` when those are managed elsewhere.
+assignments on the declared secrets, or on the vault with `key_vault_access_scope = "vault"`. Set
+`create_role_assignments = false` when those are managed elsewhere.
 To adopt resources created by hand, use `import` blocks; the
 [blueprint README](../../../blueprints/azure-vmss-fleet/README.md#brownfield-first) has examples.
 

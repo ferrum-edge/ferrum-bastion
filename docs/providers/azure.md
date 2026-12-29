@@ -48,7 +48,8 @@ AKS workload identity are **not** supported by `_AZURE`. Bastion does not put lo
 secrets on hosts, so:
 
 - **VMs (VMSS blueprint, Bicep).** A user-assigned managed identity gets
-  "Key Vault Secrets User" on each declared secret. `ferrum-edge-azure-secrets.service` (Python
+  "Key Vault Secrets User" on each declared secret (on the whole vault with the blueprint's
+  `key_vault_access_scope = "vault"`). `ferrum-edge-azure-secrets.service` (Python
   standard library, runs before Edge) reads them through IMDS into `/run/ferrum-secrets` (tmpfs,
   0440 root:ferrum). Edge reads `<NAME>_FILE`, which every `FERRUM_*` setting accepts (upstream
   `FEATURES.md`, Secrets Management). It also fails closed: a missing secret stops Edge from

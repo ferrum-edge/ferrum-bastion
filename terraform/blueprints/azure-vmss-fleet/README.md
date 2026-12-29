@@ -32,20 +32,26 @@ These keys are merged after `labels`, so they cannot be overridden.
 
 ## Operator permissions
 
-What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
-means create, read, change, tag and delete. The list follows from the resources and data sources of
-this blueprint. It has not been tried with a restricted identity on a real subscription (ADR-0009).
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the azurerm provider. It has not been tried with a restricted identity on a real
+subscription (ADR-0009).
 
-| Scope | Role | When |
+| Scope | Role or permission | When |
 |---|---|---|
 | `resource_group_name` | Contributor | always |
-| The subscription | Contributor, to create the resource group | `create_resource_group = true` |
-| The Key Vault | Role Based Access Control Administrator (or User Access Administrator): read the vault and assign "Key Vault Secrets User" | `edge_secrets` is not empty |
-| The existing subnet, or the existing VNet | Network Contributor: join the subnet, or add one | `existing_edge_subnet_id` or `existing_vnet_id` is set |
+| The subscription | A custom role with `Microsoft.Resources/subscriptions/resourceGroups/read`, `write` and `delete` | `create_resource_group = true` |
+| The Key Vault | `Microsoft.KeyVault/vaults/read` (Reader contains it) | `key_vault_id` is set, even with empty `edge_secrets` |
+| The Key Vault | Role Based Access Control Administrator, with a condition that allows only the role "Key Vault Secrets User" | `edge_secrets` is not empty |
+| The existing subnet | `Microsoft.Network/virtualNetworks/subnets/join/action` (Network Contributor contains it) | `existing_edge_subnet_id` is set |
+| The existing VNet | Network Contributor: add the subnet | `existing_vnet_id` is set and `existing_edge_subnet_id` is null |
 | The existing identity | Managed Identity Operator | `existing_user_assigned_identity_id` is set |
 | The disk encryption set | Reader | `disk_encryption_set_id` is set |
 | The DNS zone | DNS Zone Contributor, or Private DNS Zone Contributor with `dns_private_zone = true` | `dns_zone_name` is set |
 
+- Prefer an existing resource group (`create_resource_group = false`, the default). The roles can then
+  be assigned on the group before the first run, and the custom role on the subscription is not needed.
 - Contributor alone cannot assign roles.
 - The identity needs no permission to read a secret value. Only the fleet's managed identity reads them.
 - The azurerm provider registers resource providers in the subscription at the start of a run. For an
@@ -60,8 +66,8 @@ this blueprint. It has not been tried with a restricted identity on a real subsc
 | A subnet for the instances | `existing_edge_subnet_id` | Creates no network resource. The subnet needs outbound internet (NAT gateway or firewall) for the binary download. |
 | A VNet | `existing_vnet_id` | Adds one subnet (`edge_subnet_prefix`, default outbound access off) and a NAT gateway for it |
 | A resource group | `resource_group_name` (default) | Uses it; `create_resource_group = true` creates it instead |
-| A user-assigned identity | `existing_user_assigned_identity_id` | Attaches it; role assignments are still per declared secret |
-| A Key Vault (RBAC model) | `key_vault_id`, `edge_secrets` | Grants "Key Vault Secrets User" on exactly those secrets |
+| A user-assigned identity | `existing_user_assigned_identity_id` | Attaches it; the role assignments stay the same |
+| A Key Vault (RBAC model) | `key_vault_id`, `edge_secrets` | Grants the fleet identity "Key Vault Secrets User" on each of those secrets, or on the whole vault with `key_vault_access_scope = "vault"` |
 | A DNS zone | `dns_zone_name`, `dns_zone_resource_group_name`, `dns_record_name` | Adds one A record (public or `dns_private_zone = true`) |
 | Nothing | `create_resource_group = true` | Creates the resource group, a /16 VNet, an Edge subnet and a NAT gateway |
 

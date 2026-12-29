@@ -24,20 +24,32 @@ Give `database_url_secret_name` to the fleet as `edge_secrets.FERRUM_DB_URL` (sa
 
 ## Operator permissions
 
-What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
-means create, read, change, tag and delete. The list follows from the resources and data sources of
-this blueprint. It has not been tried with a restricted identity on a real subscription (ADR-0009).
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the azurerm provider. It has not been tried with a restricted identity on a real
+subscription (ADR-0009).
 
-| Scope | Role | When |
+| Scope | Role or permission | When |
 |---|---|---|
 | `resource_group_name` | Contributor | always |
-| The subscription | Contributor, to create the resource group | `create_resource_group = true` |
-| `resource_group_name` | User Access Administrator (or Owner instead of both roles): create the management lock | `deletion_protection = true` (default) |
-| The Key Vault | Key Vault Secrets Officer, to write the secrets and read the password back; Reader, to look up the vault | `key_vault_id` is set |
-| The existing VNets | Network Contributor: join the subnet or add one, and link the private DNS zone | `existing_postgres_subnet_id`, `existing_vnet_id` or `additional_dns_link_vnet_ids` is set |
-| The existing private DNS zone | Private DNS Zone Contributor | `private_dns_zone_id` is set |
+| The subscription | A custom role with `Microsoft.Resources/subscriptions/resourceGroups/read`, `write` and `delete` | `create_resource_group = true` |
+| `resource_group_name` | A custom role with `Microsoft.Authorization/locks/read` and `write`: create the management lock | `deletion_protection = true` (default) |
+| The Key Vault | `Microsoft.KeyVault/vaults/read` (Reader contains it) | `key_vault_id` is set |
+| The Key Vault | Key Vault Secrets Officer: write the administrator password and read it back, and write `FERRUM_DB_URL` with `write_database_url_secret = true` | `key_vault_id` is set and `password_auth_enabled = true` (default) |
+| The existing subnet | `Microsoft.Network/virtualNetworks/subnets/join/action` | `existing_postgres_subnet_id` is set |
+| The existing VNet | Network Contributor: add the subnet | `existing_vnet_id` is set and `existing_postgres_subnet_id` is null |
+| The VNet of the subnet, and each one in `additional_dns_link_vnet_ids` | `Microsoft.Network/virtualNetworks/join/action`: link the new private DNS zone | `private_dns_zone_id` is null |
+| The existing private DNS zone | `Microsoft.Network/privateDnsZones/join/action` | `private_dns_zone_id` is set |
 
+- Prefer an existing resource group (`create_resource_group = false`, the default). The roles can then
+  be assigned on the group before the first run, and the custom role on the subscription is not needed.
+- The run never deletes the lock (`prevent_destroy`). Give `Microsoft.Authorization/locks/delete` only
+  to the person who [removes the protection](#removing-deletion-protection) on purpose.
+- The blueprint assigns no roles, so neither Owner nor User Access Administrator is needed.
 - The identity needs network access to the Key Vault, because it reads and writes secrets there.
+- When azurerm refreshes or deletes these secrets before it has read the vault in the same run, it
+  lists the Key Vaults of the subscription. That needs `Microsoft.KeyVault/vaults/read` there.
 - The azurerm provider registers resource providers in the subscription at the start of a run. For an
   identity that may not do that, register them beforehand (`Microsoft.DBforPostgreSQL`,
   `Microsoft.Network`, `Microsoft.KeyVault`) and set `ARM_RESOURCE_PROVIDER_REGISTRATIONS=none` in the
