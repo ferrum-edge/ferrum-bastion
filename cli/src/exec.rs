@@ -9044,17 +9044,78 @@ impl<'a> Executor<'a> {
 const LOAD_SUITE: &str = "BASTION_ANVIL_OPENAPI";
 
 /// The OpenAPI document of a load test from the caller's [`LOAD_SUITE`]. The bundled suite has no
-/// real route, so the script refuses a load test without one. Absolute: the script runs in a
-/// directory of its own.
+/// real route, so the script refuses a load test without one. Refused when its requests would not
+/// all go to the gateway under test. Absolute: the script runs in a directory of its own.
 fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> {
     let path = given.filter(|p| !p.is_empty()).ok_or_else(|| {
         AnvilError::Failed(format!(
             "the load test needs {LOAD_SUITE}, an OpenAPI document that names real routes of the gateway"
         ))
     })?;
-    std::path::absolute(&path)
-        .map(|p| p.display().to_string())
-        .map_err(|e| AnvilError::Failed(format!("{LOAD_SUITE}: {e}")))
+    let failed = |why: String| AnvilError::Failed(format!("{LOAD_SUITE} {why}"));
+    let path = std::path::absolute(&path)
+        .map_err(|e| failed(format!("is not a path: {e}")))?
+        .display()
+        .to_string();
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| failed(format!("is not a readable file: {path}: {e}")))?;
+    // JSON first, as Anvil does: YAML does not take every escape of a JSON string.
+    let doc: Value = serde_json::from_str(&text)
+        .or_else(|_| serde_norway::from_str(&text))
+        .map_err(|e| failed(format!("is neither JSON nor YAML: {path}: {e}")))?;
+    // Anvil also imports other formats, whose requests carry complete URLs.
+    if doc.get("openapi").is_none() && doc.get("swagger").is_none() {
+        return Err(failed(format!("is not an OpenAPI document: {path}")));
+    }
+    if let Some((route, servers)) = own_servers(&doc) {
+        return Err(failed(format!(
+            "names servers for the path {route} ({servers}), and its requests would go there instead of to the gateway under test; only `servers` at the top level of the document are allowed: {path}"
+        )));
+    }
+    Ok(path)
+}
+
+/// The first path of an OpenAPI document with servers of its own, and where they are. Anvil sends
+/// the requests of such a path to them, not to the address it is given. It follows the `$ref` of a
+/// path within the document and fetches no other.
+fn own_servers(doc: &Value) -> Option<(&str, String)> {
+    for (route, item) in doc.get("paths")?.as_object()? {
+        let mut at = format!("/paths/{}", crate::util::escape_pointer(route));
+        let mut item = item;
+        let mut seen = BTreeSet::new();
+        loop {
+            if let Some(servers) = servers_of(item, &at) {
+                return Some((route, servers));
+            }
+            let target = item
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix('#'))
+                .map(crate::util::percent_decode);
+            let Some((target, next)) = target.and_then(|t| doc.pointer(&t).map(|v| (t, v))) else {
+                break;
+            };
+            if !seen.insert(target.clone()) {
+                break;
+            }
+            (item, at) = (next, target);
+        }
+    }
+    None
+}
+
+/// Where the operations in `item`, which is at `at`, name servers: for all of them or for one.
+fn servers_of(item: &Value, at: &str) -> Option<String> {
+    let named = |v: &Value, at: &str| v.get("servers").map(|_| format!("{at}/servers"));
+    named(item, at).or_else(|| {
+        item.as_object()?.iter().find_map(|(name, field)| {
+            let at = format!("{at}/{}", crate::util::escape_pointer(name));
+            match name.as_str() {
+                "additionalOperations" => servers_of(field, &at),
+                _ => named(field, &at),
+            }
+        })
+    })
 }
 
 /// The command of an acceptance run from the copy of the suite in `root`, with the load test and
@@ -10171,6 +10232,81 @@ mod tests {
         let at = longest.args.iter().position(|a| a == "--duration").unwrap();
         assert_eq!(longest.args[at + 1], "3600");
         assert_eq!(command(Some(30)).timeout, Duration::from_secs(3630));
+    }
+
+    /// The load must reach the gateway under test: servers of a path or an operation would win.
+    #[test]
+    fn a_load_test_document_sends_every_request_to_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("routes");
+        let load = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            match load_suite(Some(file.display().to_string())) {
+                Ok(path) => {
+                    assert_eq!(path, file.display().to_string());
+                    None
+                }
+                Err(AnvilError::Failed(why)) => Some(why),
+                Err(AnvilError::NotRun(why)) => panic!("{why}"),
+            }
+        };
+        let other = "servers: [{url: 'https://other.example.com'}]";
+        let referenced = |r: &str, item: &str| {
+            format!(
+                "openapi: 3.1.0\npaths: {{/orders: {{$ref: '{r}'}}}}\ncomponents: {{pathItems: {{a/b c: {item}}}}}\n"
+            )
+        };
+        for (text, at) in [
+            (
+                format!("openapi: 3.0.3\npaths: {{/orders: {{{other}, get: {{}}}}}}\n"),
+                "/paths/~1orders/servers",
+            ),
+            (
+                format!("openapi: 3.0.3\npaths: {{/orders: {{get: {{{other}}}}}}}\n"),
+                "/paths/~1orders/get/servers",
+            ),
+            (
+                format!(
+                    "openapi: 3.2.0\npaths: {{/orders: {{additionalOperations: {{PURGE: {{{other}}}}}}}}}\n"
+                ),
+                "/paths/~1orders/additionalOperations/PURGE/servers",
+            ),
+            (
+                referenced(
+                    "#/components/pathItems/a~1b%20c",
+                    &format!("{{get: {{{other}}}}}"),
+                ),
+                "/components/pathItems/a~1b c/get/servers",
+            ),
+            // JSON, with a character that a YAML parser does not take in this form.
+            (
+                r#"{"openapi": "3.0.3", "info": {"title": "\ud83d\ude80"}, "paths": {"/orders": {"get": {"servers": [{"url": "https://other.example.com"}]}}}}"#
+                    .to_string(),
+                "/paths/~1orders/get/servers",
+            ),
+        ] {
+            let why = load(&text).unwrap_or_else(|| panic!("accepted: {text}"));
+            assert!(why.contains(&format!("the path /orders ({at})")), "{why}");
+        }
+        for text in [
+            format!("openapi: 3.0.3\n{other}\npaths: {{/orders: {{get: {{}}}}}}\n"),
+            "swagger: '2.0'\npaths: {/orders: {get: {}}}\n".into(),
+            // Not servers of the operation, but data that it takes.
+            "openapi: 3.0.3\npaths: {/orders: {post: {requestBody: {content: {application/json: {example: {servers: [a]}}}}}}}\n".into(),
+            referenced("#/components/pathItems/a~1b%20c", "{get: {}}"),
+            // References that lead nowhere, or back.
+            referenced("#/paths/~1orders", "{}"),
+            referenced("other.yaml", "{}"),
+        ] {
+            assert_eq!(load(&text), None, "{text}");
+        }
+        for (text, why) in [
+            ("log: {entries: []}\n", "not an OpenAPI document"),
+            ("a: b: c\n", "neither JSON nor YAML"),
+        ] {
+            let found = load(text).unwrap_or_else(|| panic!("accepted: {text}"));
+            assert!(found.contains(why), "{found}");
+        }
     }
 
     #[test]

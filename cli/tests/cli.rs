@@ -448,12 +448,32 @@ fn a_load_test_uses_the_openapi_document_of_the_caller() {
     let first = seen.lines().next().unwrap();
     assert!(std::path::Path::new(first).is_absolute(), "{first}");
     assert!(first.ends_with("/routes.yaml"), "{first}");
-    // The script writes why it refuses to start to stderr, before its usage text.
-    let doc = deploy(Some("missing.yaml"));
-    assert!(
-        doc.contains("BASTION_ANVIL_OPENAPI is not a readable file: "),
-        "{doc}"
-    );
+    // Refused before Anvil starts: a file that is not there, and documents whose requests would go
+    // to another server than the gateway.
+    std::fs::remove_file(&log).unwrap();
+    let other = "servers: [{url: 'https://other.example.com'}]";
+    for (name, item, why) in [
+        ("missing.yaml", None, "is not a readable file: "),
+        (
+            "path.yaml",
+            Some(format!("{{{other}, get: {{}}}}")),
+            "the path /orders (/paths/~1orders/servers)",
+        ),
+        (
+            "operation.yaml",
+            Some(format!("{{get: {{{other}}}}}")),
+            "the path /orders (/paths/~1orders/get/servers)",
+        ),
+    ] {
+        if let Some(item) = item {
+            let text = format!("openapi: 3.0.3\npaths: {{/orders: {item}}}\n");
+            std::fs::write(f.dir.join(name), text).unwrap();
+        }
+        let doc = deploy(Some(name));
+        assert!(doc.contains("BASTION_ANVIL_OPENAPI "), "{doc}");
+        assert!(doc.contains(why), "{doc}");
+        assert!(!log.exists(), "{doc}");
+    }
 }
 
 /// Edge and Nexus keep their databases on one PostgreSQL volume: Edge's size wins, and that of Nexus
