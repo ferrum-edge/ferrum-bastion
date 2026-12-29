@@ -6,6 +6,8 @@
 #
 # Secret values reach ansible-playbook only through its environment (BASTION_SECRET_*), and the
 # hosts only as /etc/ferrum/ferrum-edge.secrets.env (0600 root:root).
+#
+# The suite below is for a new stack. To move a stack that already runs, follow docs/guides/upgrading.md.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:
