@@ -22,7 +22,10 @@ How 1.4.0, the first release, went on 2026-12-26:
   with the corrected `release.py`, and then did step 5, also with the corrected script. The script at the
   commit of `v1.4.0` still has the mistake.
 
-The corrected job runs for the first time with the tag `v1.5.0`: watch it.
+1.5.0 followed on 2026-12-29. The rehearsal
+([run 52554272528](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52554272528)) and the whole release
+workflow ([run 52572762894](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52572762894)) passed, the
+corrected last job included. The draft was verified, installed from and published as in step 5.
 
 ## 1. Prepare
 
@@ -96,17 +99,18 @@ Nothing publishes the draft automatically. Before you do:
    or none).
 
 For step 2 the machine needs Git, Python 3.10 or later, `cosign` 3 or later and `gh`, signed in as someone who may
-write to the repository, because GitHub shows drafts to nobody else. Set `COMMIT` to the full commit you
-meant to release, from the machine where you made the tag (`git rev-parse "v1.5.0^{commit}"`), not from
-the draft:
+write to the repository, because GitHub shows drafts to nobody else. Set `VERSION` to the version from
+step 1 of [Prepare](#1-prepare), without the `v`, and `COMMIT` to the full commit you meant to release, from
+the machine where you made the tag (`git rev-parse "vX.Y.Z^{commit}"`), not from the draft:
 
 ```bash
-VERSION=1.5.0
+VERSION=
 COMMIT=
 (
   set -eu
+  : "${VERSION:?set VERSION, for example 1.5.1}" "${COMMIT:?set COMMIT to the full commit}"
   git clone --quiet https://github.com/ferrum-edge/ferrum-bastion.git release-tools
-  git -C release-tools checkout --quiet "${COMMIT:?set COMMIT to the full commit}"
+  git -C release-tools checkout --quiet "$COMMIT"
   python3 release-tools/scripts/release/release.py verify "$VERSION" --commit "$COMMIT" --keep verified
 )
 ```

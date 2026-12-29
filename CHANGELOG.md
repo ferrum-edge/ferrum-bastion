@@ -43,6 +43,9 @@ All notable changes to this project are documented here. The format follows
   (exit 6).
 - The Google Cloud `network` module, and with it `gcp-mig-fleet`, refuses `existing_subnetwork_self_link` without
   `existing_network_self_link`. Before, the plan was accepted and created a new VPC next to the existing subnetwork.
+- [Making a release](docs/guides/releasing.md) and the [implementation status](docs/STATUS.md) record that 1.5.0 was
+  published, and that the job which creates the draft release, corrected after 1.4.0, passed. The
+  [website notes](docs/website-integration.md) describe the 1.5.0 product page.
 
 ### Fixed
 
