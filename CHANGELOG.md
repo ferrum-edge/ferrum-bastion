@@ -57,6 +57,7 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
 - The upgrade steps in the Nexus chart's README backed up before Nexus was stopped, and left out Edge.
 - The texts of the evaluation PostgreSQL chart said that it creates its databases on the first start only. It creates
   missing ones at every pod start (#150).
+- `ferrum-bastion build nexus` under a umask such as 027 or 077 built an image in which Nexus does not start on a VM.
 - On macOS, `make test-terraform` and the Helm and Terraform linters could pass although one step failed.
 - The Alloy integration test could remove containers, a network or an image that it had not created.
 - `make check` and `make security` reported secrets in git-ignored build output. They now scan the files that can
