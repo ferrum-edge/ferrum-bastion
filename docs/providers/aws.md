@@ -244,6 +244,9 @@ The annotation names below come from the AWS Load Balancer Controller v2 documen
 documents no cloud annotations (upstream search: none found). **Not tested by Bastion.** Check
 them against the controller version you run.
 
+In `ferrum-stack.yaml`, the target fields `kubernetes.serviceType` and `kubernetes.serviceAnnotations`
+set `service.type` and `service.annotations`.
+
 ```yaml
 service:
   type: LoadBalancer

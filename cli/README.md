@@ -16,7 +16,7 @@ ferrum-bastion deploy --env dev
 
 | Option | Meaning |
 |---|---|
-| `--stack <PATH>` | stack file (default `ferrum-stack.yaml`) |
+| `--stack <PATH>` | stack file (default `ferrum-stack.yaml`; [every field](../docs/stack-file.md)) |
 | `-e, --env <ENV>` | environment to act on (required by environment commands; BST-1020) |
 | `--target <NAME>` | restrict to these targets (repeatable; unknown name BST-1021) |
 | `-o, --output human\|json` | output format |

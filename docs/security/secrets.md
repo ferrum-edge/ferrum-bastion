@@ -7,7 +7,8 @@ The rules are in ADR-0006; this page describes what the CLI does today.
 
 - In `ferrum-stack.yaml` a secret is a **reference** with exactly one source: `generate`, `env`, `file`,
   `kubernetes`, `externalSecret`, `aws`, `azure`, `gcp`, `vault` or `sops`. No value is ever written in
-  the stack file.
+  the stack file. The [stack file reference](../stack-file.md#secret-reference) lists the fields of
+  each source, with an example.
 - Values are resolved only during `deploy`/`apply`, and only for the products that use them.
 - A value never appears in:
   - command-line arguments;

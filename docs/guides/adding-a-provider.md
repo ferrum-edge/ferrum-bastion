@@ -125,7 +125,7 @@ first, and record the design decisions in a new ADR.
 | Native bundle | a new top-level directory (as `containers/compose/`, `kubernetes/` and `ansible/` are), usable without Bastion, with a README that shows how to apply it by hand |
 | Embedding | add the directory to `BUNDLE_DIRS` in [`cli/build.rs`](../../cli/build.rs) if it is not under an existing one |
 | Render contract | a new section in [`docs/architecture/render-contract.md`](../architecture/render-contract.md): the parameter files the CLI writes and the keys it sets |
-| Schema | the `target.type` enum (`compose`, `kubernetes`, `vm` today) and the target's own settings block in `schemas/ferrum-stack.v1alpha1.schema.json` |
+| Schema | the `target.type` enum (`compose`, `kubernetes`, `vm` today) and the target's own settings block in `schemas/ferrum-stack.v1alpha1.schema.json`, each field with a `description` for [`docs/stack-file.md`](../stack-file.md) (`make docs`) |
 | Model | `TargetType` and the target settings in [`cli/src/model.rs`](../../cli/src/model.rs) |
 | Validation | semantic rules in [`cli/src/validate.rs`](../../cli/src/validate.rs), each with a new BST code and a unit test in `cli/src/validate/tests.rs` |
 | Render | a new `cli/src/render/<type>.rs`, wired into `cli/src/render/mod.rs` |

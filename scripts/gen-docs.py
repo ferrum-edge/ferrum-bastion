@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Generate the reference matrices in docs/ from catalog/ and profiles/.
+"""Generate the reference pages in docs/ from catalog/, profiles/ and the stack schema.
 
 Writes:
   docs/profiles.md                    deployment profiles (status, targets, footprint, cost, limits)
   docs/matrices/providers.md          targets, infrastructure providers, blueprints and statuses
   docs/matrices/compatibility.md      suite releases, product versions and upstream evidence
+  docs/stack-file.md                  every field of ferrum-stack.yaml
   README.md (marked block only)       the current suite and its product versions
 
 `--check` exits 1 when a generated file is missing or out of date (CI runs it via `make catalog`).
-Edit the YAML sources, never the generated files.
+Edit the YAML sources and the schema, never the generated files.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -221,7 +224,149 @@ def readme_doc() -> str:
     return text[:start] + readme_block() + text[end + len(README_END):]
 
 
+STACK_SCHEMA = "schemas/ferrum-stack.v1alpha1.schema.json"
+# Definitions with a section of their own because several fields use them.
+SHARED = {"tlsSource": "TLS source", "secretRef": "Secret reference"}
+SCALARS = {
+    "dnsLabel": "DNS label",
+    "labels": "map of strings",
+    "relativePath": "relative path",
+    "hostname": "host name",
+    "httpUrl": "`http(s)://` URL",
+    "httpsUrl": "`https://` URL",
+    "cidr": "CIDR",
+    "envName": "variable name",
+}
+STACK_INTRO = """# Stack file reference
+
+Every field of `ferrum-stack.yaml` (`apiVersion: bastion.ferrumedge.com/v1alpha1`, `kind:
+FerrumStack`), generated from [the JSON Schema](../schemas/ferrum-stack.v1alpha1.schema.json), which
+`validate` applies first. An unknown field is an error.
+
+- Defaults are those without a profile. A [profile](profiles.md) can set another default for
+  `products`, `databases`, `secrets` and `observability`; the stack file overrides the profile, and
+  the `overrides` of an environment override the stack file. An empty column means that nothing is
+  set. "required" on a field of a block applies when the block is present.
+- "compose targets", "kubernetes targets" and "vm targets" name the target types a field applies to.
+  A vm target whose infrastructure blueprint installs Edge takes its Edge settings from
+  `infrastructure.variables` ([VM fleets](guides/fleet-and-cloud.md)).
+- The [CLI reference](../cli/README.md) lists the diagnostics (`BST-...`), and the directories under
+  [`examples/`](../examples/) hold complete stack files.
+
+"""
+SECRET_EXAMPLES = """One example per source, for `spec.secrets`, `spec.databases.<name>.url` and `keyFile` (see
+[secrets](security/secrets.md) for where the values go):
+
+```yaml
+spec:
+  secrets:
+    edgeAdminJwt: {generate: {}}
+    edgeCpDpJwt: {env: FERRUM_CP_DP_JWT}
+    edgeDpAdminJwt: {file: secrets/dp-admin.jwt}
+    edgeBasicAuthHmac: {kubernetes: {name: my-edge-secrets, key: hmac}}
+    edgeMetricsBearer: {externalSecret: {storeName: my-store, remoteKey: ferrum/edge, property: bearer}}
+    foundryTrustedProxy: {aws: {secretId: ferrum/foundry, jsonKey: trusted-proxy, region: eu-west-1}}
+    nexusSecretKey: {azure: {vaultName: my-vault, secretName: nexus-secret-key}}
+    nexusBootstrapToken: {gcp: {project: my-project, secret: nexus-bootstrap, version: "3"}}
+    nexusSmtpPassword: {vault: {path: secret/ferrum/nexus, field: smtp-password}}
+    postgresPassword: {sops: {file: secrets.enc.yaml, key: postgres.password}}
+```
+"""
+
+
+def stack_doc() -> str:
+    schema = json.loads((ROOT / STACK_SCHEMA).read_text(encoding="utf-8"))
+    defs = schema["$defs"]
+    sections: list[tuple[str, dict]] = []
+
+    def ref_name(node: dict) -> str:
+        return node.get("$ref", "").removeprefix("#/$defs/")
+
+    def resolve(node: dict) -> dict:
+        return {**defs[ref_name(node)], **node} if "$ref" in node else node
+
+    def link(title: str) -> str:
+        anchor = re.sub(r"[^a-z0-9 _-]", "", title.lower()).replace(" ", "-")
+        return f"[{title}](#{anchor})"
+
+    def text(value: str) -> str:
+        """Prose of a table cell: `<name>` outside code would vanish as an HTML tag."""
+        parts = cell(value).split("`")
+        return "`".join(p if i % 2 else p.replace("<", "&lt;") for i, p in enumerate(parts))
+
+    def kind(node: dict) -> str:
+        name, full = ref_name(node), resolve(node)
+        if name in SHARED:
+            return link(SHARED[name])
+        if name in SCALARS:
+            return SCALARS[name]
+        if "enum" in full:
+            return " \\| ".join(f"`{v}`" for v in full["enum"])
+        if "const" in full:
+            return f"`{full['const']}`"
+        if full["type"] == "array":
+            return "list of " + kind(full["items"]).replace("list of ", "lists of ")
+        if full["type"] == "object":
+            values = full.get("additionalProperties")
+            return "map of strings" if isinstance(values, dict) and values.get("type") == "string" else "map"
+        if full["type"] == "integer" and "minimum" in full:
+            return f"integer, {full['minimum']} to {full['maximum']}" if "maximum" in full else f"integer, from {full['minimum']}"
+        return full["type"]
+
+    def rows(path: str, node: dict, prefix: str = "") -> list[str]:
+        """The table rows of an object; an object without a section of its own adds its fields."""
+        out = []
+        for key, prop in node["properties"].items():
+            full, name, here = resolve(prop), prefix + key, f"{path}.{key}"
+            effect, _, default = full.get("description", "").partition("Default: ")
+            if "default" in full:
+                default = f"`{full['default']}`"
+            if key in node.get("required", []):
+                default = "required"
+            nested, child = "", full
+            if full.get("type") == "array" and "properties" in resolve(full["items"]):
+                nested, child = "list of ", resolve(full["items"])
+            elif isinstance(full.get("additionalProperties"), dict) and "properties" in resolve(full["additionalProperties"]):
+                nested, child, here = "map of ", resolve(full["additionalProperties"]), f"{here}.<name>"
+            fields: list[str] = []
+            if "properties" not in child or ref_name(prop) in SHARED:
+                shown = kind(prop)
+            elif nested or "$ref" in prop or path == "spec.products":
+                sections.append((here, child))
+                shown = f"{nested}{link(here)}"
+            else:
+                shown = "object"
+                fields = rows(here, child, f"{name}.")
+            effect = effect.strip().removesuffix(".")
+            out.append(f"| `{name}` | {shown} | {text(default)} | {text(effect)} |\n")
+            out += fields
+        return out
+
+    def section(title: str, node: dict, path: str) -> str:
+        intro = text(node.get("description", ""))
+        if intro:
+            intro = f"{intro[0].upper()}{intro[1:].removesuffix('.')}.\n\n"
+        table = "".join(rows(path, node))
+        return f"## {title.replace('<', '&lt;')}\n\n{intro}| Field | Type | Default | Effect |\n|---|---|---|---|\n{table}\n"
+
+    out = [HEADER.format(sources=STACK_SCHEMA), STACK_INTRO]
+    out.append(section("metadata", schema["properties"]["metadata"], "metadata"))
+    sections.append(("spec", resolve(schema["properties"]["spec"])))
+    while sections:
+        path, node = sections.pop(0)
+        before = len(sections)
+        body = section(path, node, path)
+        # Depth first: the sections of an object follow it.
+        sections[:] = sections[before:] + sections[:before]
+        out.append(body)
+    for name, title in SHARED.items():
+        out.append(section(title, defs[name], name))
+    out.append(SECRET_EXAMPLES)
+    return "".join(out)
+
+
 TARGETS = {
+    "docs/stack-file.md": stack_doc,
     "docs/profiles.md": profiles_doc,
     "docs/matrices/providers.md": providers_doc,
     "docs/matrices/compatibility.md": compatibility_doc,
@@ -230,7 +375,7 @@ TARGETS = {
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate docs matrices from the catalog")
+    parser = argparse.ArgumentParser(description="Generate reference docs from the catalog, the profiles and the stack schema")
     parser.add_argument("--check", action="store_true", help="fail if generated files are out of date")
     args = parser.parse_args()
     stale = []

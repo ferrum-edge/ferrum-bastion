@@ -121,6 +121,9 @@ env:
   FERRUM_ENABLE_HTTP3: "true"  # the chart then also publishes UDP on the HTTPS port
 ```
 
+In `ferrum-stack.yaml`, the target fields `kubernetes.serviceType` and `kubernetes.serviceAnnotations`
+set `service.type` and `service.annotations`.
+
 - **Mixed TCP/UDP on one Service.** With HTTP/3 enabled, the chart renders TCP and UDP entries
   on the same port of one `LoadBalancer` Service. That needs mixed-protocol Service support
   (Kubernetes 1.26+) and the Standard Load Balancer, which is the AKS default; Basic is retired.

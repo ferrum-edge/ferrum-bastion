@@ -267,6 +267,7 @@ Reference:
 - [Implementation status](docs/STATUS.md)
 - [Support, versioning and deprecation policy](docs/support-policy.md)
 - [CLI reference](cli/README.md): options, commands, diagnostics (BST codes), state directory
+- [Stack file reference](docs/stack-file.md): every field of `ferrum-stack.yaml`
 - [Profiles](docs/profiles.md), [provider matrix](docs/matrices/providers.md),
   [compatibility matrix](docs/matrices/compatibility.md)
 - Cloud providers: [AWS](docs/providers/aws.md), [Azure](docs/providers/azure.md),

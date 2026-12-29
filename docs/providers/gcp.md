@@ -135,6 +135,9 @@ env:
   FERRUM_ENABLE_HTTP3: "true"
 ```
 
+In `ferrum-stack.yaml`, the target fields `kubernetes.serviceType` and `kubernetes.serviceAnnotations`
+set `service.type` and `service.annotations`.
+
 - **Mixed TCP/UDP on one Service.** With HTTP/3, the chart publishes TCP and UDP on the HTTPS
   port of one `LoadBalancer` Service. GKE support for mixed-protocol LoadBalancer Services
   depends on the GKE version and load balancer type. Check the current GKE documentation;
