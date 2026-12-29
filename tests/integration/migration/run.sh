@@ -263,8 +263,9 @@ jsonschema.Draft202012Validator(json.load(open(sys.argv[1]))).validate(yaml.safe
   set -e
   check H 0 "$h_rc" "Kong evaluation ferrum-stack.yaml validates against the stack schema"
 fi
-expect_true H "Kong settings are expressible by ferrum-stack.yaml (ferrum-bastion path eligible)" \
-  grep -qx yes "$work/it-h/05-evaluation/expressible.txt"
+expect_true H "--eval-network is the only thing that rules out the ferrum-bastion path" \
+  test "$(cat "$work/it-h/05-evaluation/expressible.txt")" = "no
+--eval-network cannot be passed on to ferrum-bastion; only the evaluation container applies it"
 
 # --- case I ------------------------------------------------------------------------------------------
 mkdir -p "$work/gfo/repo/resources"
@@ -345,7 +346,9 @@ if [ -n "${BASTION_BIN:-}" ]; then
   rc="$(run_case it-j "$work/case-j.log" --from kong --input "$work/kong.yaml" --accept-review-required \
     --deploy-via bastion --acceptance curl --http-port 18184 --https-port 18547 --teardown-after)"
   check J 7 "$rc" "Kong example through ferrum-bastion: acceptance fails only where stub backends are absent"
-  expect_true J "step 5 used ferrum-bastion" grep -qx bastion "$work/it-j/05-evaluation/deploy-path.txt"
+  expect_true J "Kong settings are expressible by ferrum-stack.yaml, and step 5 used ferrum-bastion" \
+    test "$(cat "$work/it-j/05-evaluation/expressible.txt" "$work/it-j/05-evaluation/deploy-path.txt")" = "yes
+bastion"
   expect_true J "ferrum-bastion deploy log shows the compose project up" \
     grep -q 'compose project it-j-mig-eval is up' "$work/it-j/05-evaluation/bastion.log"
   tsv="$work/it-j/06-acceptance/results.tsv"
