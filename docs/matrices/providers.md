@@ -8,11 +8,9 @@ Statuses are defined in [qualification](../architecture/qualification.md). A sta
 
 | Target | Tier | Status | Tools | Evidence |
 |---|---|---|---|---|
-| Docker Compose (single host) (`compose`) | 1 | partial | docker | tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). Not exercised: Nexus through the CLI, the production overlay (BST-3068) |
+| Docker Compose (single host) (`compose`) | 1 | partial | docker | tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). By hand: Nexus through the CLI on PostgreSQL and SQLite ([record](../qualification/2026-12-26-suite-upgrade.md)). Not exercised: the production overlay (BST-3068) |
 | Generic Kubernetes (existing cluster, Helm) (`kubernetes`) | 1 | partial | helm, kubectl | tests/e2e/kubernetes (bundle on kind); tests/e2e/cli/kind.sh (CLI deploy, verify, drift, destroy on kind). Not exercised: managed clusters (EKS/AKS/GKE), cert-manager, Ingress |
 | Linux virtual machines and bare metal (Ansible, systemd) (`vm`) | 1 | partial | ansible-playbook | tests/integration/ansible (role converge into a systemd container). The CLI VM path ran only against a fake runner |
-
-On Docker Compose, Nexus ran through the CLI by hand, on PostgreSQL and on SQLite ([record](../qualification/2026-12-26-suite-upgrade.md)). This line holds where the table says otherwise.
 
 ## Infrastructure providers
 

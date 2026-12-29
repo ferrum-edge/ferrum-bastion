@@ -102,6 +102,18 @@ def profiles_doc() -> str:
     return "".join(out)
 
 
+# The evidence texts in catalog/providers.yaml count towards the digest in every lock, so a later
+# record cannot edit them. Key: the exact catalog text; value: what the matrix says instead.
+LATER_EVIDENCE = {
+    "tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). Not "
+    "exercised: Nexus through the CLI, the production overlay (BST-3068)":
+    "tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). By "
+    "hand: Nexus through the CLI on PostgreSQL and SQLite "
+    "([record](../qualification/2026-12-26-suite-upgrade.md)). Not exercised: the production overlay "
+    "(BST-3068)",
+}
+
+
 def providers_doc() -> str:
     doc = load(ROOT / "catalog" / "providers.yaml")["spec"]
     out = [HEADER.format(sources="catalog/providers.yaml"), "# Provider support matrix\n\n"]
@@ -111,10 +123,9 @@ def providers_doc() -> str:
     )
     out.append("| Target | Tier | Status | Tools | Evidence |\n|---|---|---|---|---|\n")
     for item in doc.get("targets") or []:
-        out.append(f"| {cell(item['name'])} (`{item['id']}`) | {item.get('tier', '')} | {item['status']} | {cell(item.get('tools'))} | {cell(item.get('evidence'))} |\n")
-    # The evidence texts count towards the digest in every lock, so a later record cannot edit them.
-    out.append("\nOn Docker Compose, Nexus ran through the CLI by hand, on PostgreSQL and on SQLite "
-               "([record](../qualification/2026-12-26-suite-upgrade.md)). This line holds where the table says otherwise.\n")
+        evidence = item.get("evidence")
+        evidence = LATER_EVIDENCE.get(evidence, evidence)
+        out.append(f"| {cell(item['name'])} (`{item['id']}`) | {item.get('tier', '')} | {item['status']} | {cell(item.get('tools'))} | {cell(evidence)} |\n")
     out.append("\n## Infrastructure providers\n\n| Provider | Tier | Status | Blueprints | Evidence |\n|---|---|---|---|---|\n")
     for item in doc.get("infrastructure") or []:
         out.append(f"| {cell(item['name'])} (`{item['id']}`) | {item.get('tier', '')} | {item['status']} | {cell(item.get('blueprints'))} | {cell(item.get('evidence'))} |\n")
