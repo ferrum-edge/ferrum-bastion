@@ -272,7 +272,7 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "enabled": {"type": "boolean", "description": "allow the load test; it runs only when the command also has --allow-load-test. Default: `false`"},
+                "enabled": {"type": "boolean", "description": "allow the load test; it runs only when the command also has --allow-load-test, and it needs BASTION_ANVIL_OPENAPI in the environment of ferrum-bastion: the path of an OpenAPI document that names real routes. Default: `false`"},
                 "virtualUsers": {"type": "integer", "minimum": 1, "maximum": 500, "description": "iterations that run at the same time. Default: `1`"},
                 "durationSeconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "how long the load lasts. Default: `30`"},
                 "maxRequestsPerSecond": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "upper limit of the request rate. Default: `10`"}

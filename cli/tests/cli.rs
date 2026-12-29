@@ -359,6 +359,79 @@ fn build_nexus_takes_the_current_suite_only_without_a_stack() {
     assert!(called.exists(), "{doc:#}");
 }
 
+/// `run-acceptance.sh` runs from a directory of its own and sees only the variables Bastion hands
+/// on: a load test gets the caller's document, and without one it says what is missing.
+#[test]
+fn a_load_test_uses_the_openapi_document_of_the_caller() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("local-compose");
+    edit(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true, load: {enabled: true}}\n",
+    );
+    json(&f, &["lock"]);
+    let tools = f.dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let services: String = ["edge", "postgres", "foundry"]
+        .iter()
+        .map(|s| {
+            format!(r#"{{"Service":"{s}","State":"running","Health":"healthy","Image":"{s}"}}"#)
+                + "\n"
+        })
+        .collect();
+    std::fs::write(tools.join("services"), services).unwrap();
+    let log = tools.join("anvil.log");
+    for (tool, script) in [
+        (
+            "docker",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'ps --all --format json'*) cat '{}/services' ;; esac\n",
+                tools.display()
+            ),
+        ),
+        // Refuses its first command, so the script stops there: only what it was handed counts.
+        (
+            "anvil",
+            format!(
+                "#!/bin/sh\necho \"$BASTION_ANVIL_OPENAPI\" >> '{}'\nexit 3\n",
+                log.display()
+            ),
+        ),
+    ] {
+        let path = tools.join(tool);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(f.dir.join("routes.yaml"), "openapi: 3.0.3\n").unwrap();
+    let deploy = |document: Option<&str>| {
+        let mut c = bin();
+        c.current_dir(&f.dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env_remove("BASTION_ANVIL_OPENAPI")
+            .args(["--stack", "ferrum-stack.yaml", "--non-interactive"])
+            .args(["-o", "json", "deploy", "--env", "dev", "--allow-load-test"]);
+        if let Some(d) = document {
+            c.env("BASTION_ANVIL_OPENAPI", d);
+        }
+        let out = c.output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap()
+            .to_string()
+    };
+    let doc = deploy(None);
+    assert!(
+        doc.contains("the load test needs BASTION_ANVIL_OPENAPI"),
+        "{doc}"
+    );
+    assert!(!log.exists(), "{doc}");
+    let doc = deploy(Some("routes.yaml"));
+    let seen = std::fs::read_to_string(&log).unwrap_or_else(|_| panic!("{doc}"));
+    let first = seen.lines().next().unwrap();
+    assert!(std::path::Path::new(first).is_absolute(), "{first}");
+    assert!(first.ends_with("/routes.yaml"), "{first}");
+}
+
 #[test]
 fn missing_env_and_unknown_target_are_usage_errors() {
     let f = Fixture::new("kubernetes-api-management");

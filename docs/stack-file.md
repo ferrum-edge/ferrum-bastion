@@ -141,7 +141,7 @@ Ferrum Anvil, the test client that verify runs.
 |---|---|---|---|
 | `acceptance` | boolean | `false` | run the acceptance suite after a deployment and in verify, on compose and vm targets |
 | `load` | object |  | a load test after the acceptance suite passed |
-| `load.enabled` | boolean | `false` | allow the load test; it runs only when the command also has --allow-load-test |
+| `load.enabled` | boolean | `false` | allow the load test; it runs only when the command also has --allow-load-test, and it needs BASTION_ANVIL_OPENAPI in the environment of ferrum-bastion: the path of an OpenAPI document that names real routes |
 | `load.virtualUsers` | integer, 1 to 500 | `1` | iterations that run at the same time |
 | `load.durationSeconds` | integer, 1 to 3600 | `30` | how long the load lasts |
 | `load.maxRequestsPerSecond` | integer, 1 to 10000 | `10` | upper limit of the request rate |

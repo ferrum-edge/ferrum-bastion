@@ -81,6 +81,9 @@ where that address is reachable and only when `BASTION_ANVIL_ADMIN_URL` is set.
 
 ## Optional environment
 
+For your own calls of the script. `ferrum-bastion` hands on only `BASTION_ANVIL_OPENAPI`, and only for a load
+test (`products.anvil.load.enabled` with `--allow-load-test`).
+
 | Variable | Effect |
 |---|---|
 | `ANVIL_BIN` | path of the `anvil` binary (default: `anvil` on `PATH`) |

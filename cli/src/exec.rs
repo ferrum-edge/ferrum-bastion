@@ -8980,6 +8980,12 @@ impl<'a> Executor<'a> {
     fn anvil(&self, tc: &TargetCtx) -> std::result::Result<String, AnvilError> {
         let eff = self.ctx.eff;
         let url = self.proxy_url(tc).map_err(AnvilError::NoAddress)?;
+        let load = eff.products.anvil.load.clone().unwrap_or_default();
+        let load = if load.enabled.unwrap_or(false) && self.allow_load_test {
+            Some((load, load_suite(std::env::var(LOAD_SUITE).ok())?))
+        } else {
+            None
+        };
         let files: Vec<_> = crate::embedded::under("integrations/anvil/").collect();
         if files.is_empty() {
             return Err(AnvilError::Failed(
@@ -9014,8 +9020,7 @@ impl<'a> Executor<'a> {
                 "--report-dir".into(),
                 report.display().to_string(),
             ];
-            let load = eff.products.anvil.load.clone().unwrap_or_default();
-            if load.enabled.unwrap_or(false) && self.allow_load_test {
+            if let Some((load, _)) = &load {
                 args.extend([
                     "--load".to_string(),
                     "--i-am-authorized".into(),
@@ -9028,11 +9033,13 @@ impl<'a> Executor<'a> {
                 ]);
             }
             let script = root.join("run-acceptance.sh");
-            self.probe(
-                &CommandSpec::new(&script.display().to_string(), args)
-                    .cwd(&root)
-                    .timeout(Duration::from_secs(3600)),
-            )
+            let mut spec = CommandSpec::new(&script.display().to_string(), args)
+                .cwd(&root)
+                .timeout(Duration::from_secs(3600));
+            if let Some((_, suite)) = &load {
+                spec = spec.env(LOAD_SUITE, suite);
+            }
+            self.probe(&spec)
         })();
         let _ = std::fs::remove_dir_all(&root);
         match res {
@@ -9048,6 +9055,23 @@ impl<'a> Executor<'a> {
             Err(e) => Err(AnvilError::Failed(e.message)),
         }
     }
+}
+
+/// The variable of `integrations/anvil/run-acceptance.sh` that names the requests to send.
+const LOAD_SUITE: &str = "BASTION_ANVIL_OPENAPI";
+
+/// The OpenAPI document of a load test from the caller's [`LOAD_SUITE`]. The bundled suite has no
+/// real route, so the script refuses a load test without one. Absolute: the script runs in a
+/// directory of its own.
+fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> {
+    let path = given.filter(|p| !p.is_empty()).ok_or_else(|| {
+        AnvilError::Failed(format!(
+            "the load test needs {LOAD_SUITE}, an OpenAPI document that names real routes of the gateway"
+        ))
+    })?;
+    std::path::absolute(&path)
+        .map(|p| p.display().to_string())
+        .map_err(|e| AnvilError::Failed(format!("{LOAD_SUITE}: {e}")))
 }
 
 /// Why Anvil acceptance did not pass.
