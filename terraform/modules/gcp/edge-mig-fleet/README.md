@@ -19,7 +19,7 @@ It needs OpenTofu or Terraform 1.11 or later.
 | `google_compute_region_instance_group_manager` | `target_size` instances, autohealing, proactive replacement with a surge and zero unavailable |
 | `google_compute_address`, forwarding rules, backend services | One external address. TCP on the enabled proxy ports, plus UDP on `https_port` with `enable_http3`. No port translation. |
 | `google_compute_region_health_check` | Two TCP checks on the proxy port: load balancer and autohealing |
-| `google_compute_firewall` | Scoped to the network tag `<name_prefix>-edge`. Allows the enabled proxy ports from `proxy_ingress_cidrs` and the Google health checkers; allows the admin ports and SSH through IAP only when asked, and denies them otherwise. |
+| `google_compute_firewall` | Scoped to the network tag `<name_prefix>-edge`. Allows the enabled proxy ports from `proxy_ingress_cidrs`; the health-checked port only (`http_port`, or `https_port` when `enable_http_listener = false`) from the Google health checkers; the admin ports from `admin_ingress_cidrs`; SSH from IAP with `enable_iap_ssh`. Denies the admin ports and SSH otherwise. |
 | `google_service_account` | Unless `existing_service_account_email` is set |
 | `google_secret_manager_secret_iam_member` | `roles/secretmanager.secretAccessor`, one per declared secret, never project-wide |
 
