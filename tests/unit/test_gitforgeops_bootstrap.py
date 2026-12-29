@@ -160,7 +160,8 @@ class NamespaceTest(unittest.TestCase):
                                 "--namespace", namespace)
 
         # The CLI reads the first two as strings and the others as numbers.
-        for value, namespace in (("0123", "0123"), ("1_000", "1_000"), ("123", "123"), ("0x7b", "123"), ("0o17", "15")):
+        for value, namespace in (("0123", "0123"), ("1_000", "1_000"), ("123", "123"), ("0x7b", "123"), ("0o17", "15"),
+                                 ("18446744073709551615", "18446744073709551615")):
             with self.subTest(value=value):
                 done = fleet_plan(value, namespace)
                 self.assertEqual(done.returncode, 0, done.stderr)
@@ -168,7 +169,7 @@ class NamespaceTest(unittest.TestCase):
         done = fleet_plan("0x7b", "0x7b")
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertIn("runs in the namespace '123'", done.stderr)
-        for value in ("true", "12.0", "1e3"):
+        for value in ("true", "12.0", "1e3", "18446744073709551616", "0x100000000000000000000000000000001"):
             with self.subTest(value=value):
                 done = fleet_plan(value, value.replace(".", "-"))
                 self.assertNotEqual(done.returncode, 0, done.stdout)
