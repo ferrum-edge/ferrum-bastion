@@ -1,9 +1,11 @@
 # Kubernetes bundle
 
 Bastion's Kubernetes target: Helm charts, values profiles, plain manifests, a kustomize variant and
-GitOps examples. `ferrum-bastion render` copies this directory verbatim into
-`rendered/<stack>/<environment>/kubernetes/` and adds `values/<release>.yaml`, `manifests/*.yaml` and
-`deploy.sh` (render contract section 3). Everything here also works **without Bastion**: see
+GitOps examples. For each Kubernetes target, `ferrum-bastion render` writes
+`rendered/<stack>/<environment>/<target>/`: the charts the target's releases use, copied unchanged to
+`helm/charts/` and `helm/vendor/`, and generated `values/<release>.yaml`, `manifests/*.yaml`,
+`deploy.sh` and `uninstall.sh` (render contract section 3). The values profiles, the sample manifests
+and `kustomize/` below are not copied. Everything here also works **without Bastion**: see
 [Hand install](#hand-install-without-bastion).
 
 | Path | Content |
@@ -44,7 +46,7 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.4.0`, co
 | Order | Release | Chart | Secrets it reads (render contract 3.4) |
 |---|---|---|---|
 | 0 | `ferrum-postgres` (evaluation only) | `helm/charts/bastion-postgres` | `ferrum-postgres-credentials` |
-| 1 | `ferrum-edge` (or `ferrum-cp` + `ferrum-dp`) | `helm/vendor/ferrum-gateway` | `ferrum-edge-credentials`, `ferrum-edge-db`, `ferrum-edge-admin-tls` |
+| 1 | `ferrum-edge` (or `ferrum-cp` + `ferrum-dp`) | `helm/vendor/ferrum-gateway` | `ferrum-edge-credentials`, `ferrum-edge-db`, `ferrum-edge-admin-tls`; `ferrum-dp` reads `ferrum-edge-dp-credentials` for its admin key and no database or admin TLS Secret |
 | 2 | `ferrum-foundry` | `helm/charts/ferrum-foundry` | `ferrum-foundry-credentials`, `ferrum-foundry-oauth2-proxy`, CA from `ferrum-edge-admin-tls` |
 | 3 | `ferrum-nexus` | `helm/charts/ferrum-nexus` | `ferrum-nexus-credentials`, `ferrum-nexus-db`, CA from `ferrum-edge-admin-tls` |
 
@@ -64,9 +66,10 @@ the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.4.0`, co
 - `cp-dp` additionally needs the gRPC TLS Secret `ferrum-cp-grpc-tls` (profile `distributed`) for the
   control plane, and for the data planes `ferrum-cp-grpc-ca` holding only its `ca.crt` (the chart
   mounts the whole `tls.dpGrpc` Secret, so pointing data planes at `ferrum-cp-grpc-tls` would give
-  them the control plane's gRPC private key), and
+  them the control plane's gRPC private key) and `ferrum-edge-dp-credentials` holding an
+  `admin-jwt-secret` of their own (never the control plane's value), and
   `gateway-http3` the proxy TLS Secret `ferrum-edge-frontend-tls` (`kubernetes.io/tls`, SANs for
-  your public host names); render contract 3.4 lists neither yet.
+  your public host names).
 
 ## HTTP/3 (QUIC) port rule
 
