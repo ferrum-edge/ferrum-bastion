@@ -15,8 +15,9 @@ Docker Compose and on a one-node kind cluster, not on VMs, managed Kubernetes or
 ([what has been exercised](#what-has-been-exercised)).
 
 **No path leads to 2026.12.2 yet**: `lock` refuses that move too. New stacks can use the suite. Its Edge and Nexus are
-the first with [database migrations](#to-the-products-150-releases), and nobody has rehearsed the upgrade with Bastion.
-A path is listed only after a rehearsal ([new suite release](new-suite-release.md), section 7).
+the first with [database migrations](#to-the-products-150-releases). The upgrade was rehearsed, but with a provisional
+suite ([record](../qualification/2026-12-29-suite-upgrade.md)): the path is listed when the final suite has passed too
+([new suite release](new-suite-release.md), section 7).
 
 ## Before you start
 
@@ -511,8 +512,8 @@ After Ctrl-C, `deploy` ends in order and prints `resume with: ...`. A killed pro
 things behind. In both cases the environment can run a mix of both suites, and Edge can already
 have migrated its database. `ferrum-bastion history --env <environment>` shows the run, as `running` if it was killed.
 
-1. Check that the old `ferrum-bastion` process and the `helm`, `kubectl` and `docker` processes it started have
-   ended.
+1. Check that the old `ferrum-bastion` process and the `helm`, `kubectl`, `docker` and `ansible-playbook` processes
+   it started have ended. A killed `ferrum-bastion` can leave a `helm` that goes on: end it.
 2. On Kubernetes after a kill, look at the release that the run was working on, and remove only the record of the
    revision that Helm still counts as busy. This starts and stops nothing:
 
@@ -667,8 +668,15 @@ stacks: Compose with Nexus on PostgreSQL, Compose with Nexus on SQLite, and a on
 and put back from its backup. On Compose and on kind an upgrade was also killed halfway and
 put back. The [record](../qualification/2026-12-26-suite-upgrade.md) has the commands' results and the limits.
 
-**Not exercised:** a move with pending migrations, such as the one to 2026.12.2 (these two suites have none, so the
-migrate command had nothing to do); VMs; managed Kubernetes, managed databases, and the cloud blueprints; control planes with data
-planes; several targets or nodes; `promotesFrom` and going back through environments; MySQL and
-MongoDB; an autoscaler; production data volumes. For these, sections 4, 5 and "Going back" follow
+**The move from 2026.12.1 to 2026.12.2 was rehearsed on 2026-12-29**, with the published products and a provisional
+Anvil entry, on stacks that Bastion 1.4.0 had deployed: Compose with Nexus on PostgreSQL and on SQLite, Compose with
+staging and production (`promotesFrom`), a one-node kind cluster, and two systemd hosts with a control plane and a data
+plane as separate targets. Both databases migrated: the first `deploy` failed at Nexus as described, the migrate command
+and the second `deploy` worked, and Edge and Nexus 1.4.0 refused the migrated databases. All stacks were put back from
+their backups, also after upgrades that were cut off. The [record](../qualification/2026-12-29-suite-upgrade.md) has the
+results and the limits.
+
+**Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
+databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per target or
+several nodes; MySQL and MongoDB; an autoscaler; production data volumes; traffic during the upgrade. For these, sections 4, 5 and "Going back" follow
 the products' documentation at their release tags and Bastion's charts, Compose bundle and systemd units.

@@ -15,7 +15,7 @@ It also covers the database blueprints (`aws-rds-postgres`, `azure-postgres-flex
 
 | Area | Status ([`docs/matrices/providers.md`](../matrices/providers.md)) | What exists as evidence |
 |---|---|---|
-| VM target (Ansible, systemd) | see the matrix | `tests/integration/ansible`: the Ansible roles converged into a systemd container (Ubuntu 24.04, binary install, file mode). The CLI's VM deploy path has been exercised only by the CLI's unit tests, which use a fake command runner. |
+| VM target (Ansible, systemd) | see the matrix | `tests/integration/ansible`: the Ansible roles converged into a systemd container (Ubuntu 24.04, binary install, file mode). The CLI's VM deploy path ran by hand over SSH against two such containers, a control plane with Foundry and Nexus and a data plane, in the [suite-upgrade rehearsal](../qualification/2026-12-29-suite-upgrade.md); CI covers it with a fake command runner only. |
 | AWS (`aws-vm-fleet`, `aws-rds-postgres`) | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy, cfn-lint (`tests/terraform/aws/run.sh`) |
 | Azure (`azure-vmss-fleet`, `azure-postgres-flexible`) | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy (`tests/terraform/azure/run.sh`) |
 | Google Cloud (`gcp-mig-fleet`, `gcp-cloudsql-postgres`) | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy (`tests/terraform/gcp/run.sh`) |
@@ -166,9 +166,10 @@ Limits worth knowing before you plan a fleet:
   still accepts a stack BST-3088 refuses, so an earlier deployment of it can be removed.
 - VM targets have no Bastion-managed database (BST-3069, from `validate`). Database mode needs a
   referenced database with a `url` secret reference.
-- Only the binary install method in file mode on Ubuntu 24.04 is converge-tested; the container
-  method, Foundry, Nexus, database and cp/dp modes, RHEL and the dynamic inventory examples are
-  lint- and syntax-checked only (`ansible/README.md`).
+- CI's converge test covers only the binary install method in file mode on Ubuntu 24.04. Control plane, data plane,
+  Foundry and Nexus (on Docker) ran by hand on systemd containers ([record](../qualification/2026-12-29-suite-upgrade.md)).
+  Edge's container method, database mode, RHEL and the dynamic inventory examples are lint- and syntax-checked only
+  (`ansible/README.md`).
 
 Rollouts across data centers use waves. The example's protected `production` environment rolls
 `dc1` first, then `dc2`, and stops on the first failure:

@@ -20,8 +20,8 @@ New stacks start on suite `2026.12.2`, the 1.5.0 releases of the Ferrum products
   that this version accepts.
 - **An existing stack cannot move to suite `2026.12.2` yet.** `lock` refuses it (BST-2004); do not delete the lock to
   get around that. Edge 1.5.0 and Nexus 1.5.0 have the first database migrations of the 1.x line, 1.4.0 of either does
-  not start on a migrated database, and nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.1`, which
-  1.5.0 supports.
+  not start on a migrated database. The upgrade was rehearsed with a provisional suite only
+  ([record](docs/qualification/2026-12-29-suite-upgrade.md)). Stay on `2026.12.1`, which 1.5.0 supports.
 - **If you copied the Flux example**, remove `upgrade.remediation` from the `ferrum-edge` release before you ever move
   to Edge 1.5.0. It rolls a failed upgrade back to the old Edge, which refuses the migrated database.
 
