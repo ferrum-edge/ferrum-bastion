@@ -78,7 +78,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["secretId"],
-          "properties": {"secretId": {"type": "string", "minLength": 1, "description": "name or ARN of the secret"}, "jsonKey": {"type": "string", "description": "field to take when the secret's string is a JSON object; its value must be a string (BST-6106). Default: the whole string"}, "region": {"type": "string", "description": "region passed to the aws CLI; Edge on a VM uses the host's own AWS configuration instead (BST-4108). Default: that of the aws CLI"}}
+          "properties": {"secretId": {"type": "string", "minLength": 1, "description": "name or ARN of the secret"}, "jsonKey": {"type": "string", "description": "field to take when the secret's string is a JSON object; where Bastion resolves the value, it must be a string (BST-6106). Default: the whole string"}, "region": {"type": "string", "description": "region passed to the aws CLI; Edge on a VM uses the host's own AWS configuration instead (BST-4108). Default: that of the aws CLI"}}
         },
         "azure": {
           "description": "Azure Key Vault; read with the az CLI, or by Edge itself for an Edge secret on a vm target",

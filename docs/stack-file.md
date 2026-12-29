@@ -365,7 +365,7 @@ Where a secret value lives. Exactly one source.
 | `externalSecret.property` | string | the whole entry | field of the entry |
 | `aws` | object |  | AWS Secrets Manager; read with the aws CLI, or by Edge itself for an Edge secret on a vm target |
 | `aws.secretId` | string | required | name or ARN of the secret |
-| `aws.jsonKey` | string | the whole string | field to take when the secret's string is a JSON object; its value must be a string (BST-6106) |
+| `aws.jsonKey` | string | the whole string | field to take when the secret's string is a JSON object; where Bastion resolves the value, it must be a string (BST-6106) |
 | `aws.region` | string | that of the aws CLI | region passed to the aws CLI; Edge on a VM uses the host's own AWS configuration instead (BST-4108) |
 | `azure` | object |  | Azure Key Vault; read with the az CLI, or by Edge itself for an Edge secret on a vm target |
 | `azure.vaultName` | string | required | name of the vault, without .vault.azure.net |
