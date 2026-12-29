@@ -213,7 +213,8 @@ range, or use Azure Bastion. Port 22 is denied by default.
 ## Example
 
 `terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 off. The
-equivalent stack-file fragment:
+equivalent stack-file fragment (Bastion sets the common variables, and `mode` from
+`products.edge.mode`, here `database`):
 
 ```yaml
 infrastructure:
@@ -224,9 +225,17 @@ infrastructure:
     resource_group_name: rg-shop-prod-edge
     existing_edge_subnet_id: /subscriptions/.../subnets/snet-edge
     proxy_ingress_cidrs: [0.0.0.0/0]
+    admin_ssh_public_key: ssh-ed25519 AAAA... replace-with-your-public-key
     key_vault_id: /subscriptions/.../vaults/kv-shop-prod
-    edge_secrets: { FERRUM_DB_URL: ferrum-edge-db-url, FERRUM_ADMIN_JWT_SECRET: ferrum-admin-jwt }
+    edge_secrets:
+      FERRUM_DB_URL: ferrum-edge-db-url
+      FERRUM_ADMIN_JWT_SECRET: ferrum-admin-jwt
+      FERRUM_FRONTEND_TLS_CERT_SOURCE: ferrum-edge-tls-cert
+      FERRUM_FRONTEND_TLS_KEY_SOURCE: ferrum-edge-tls-key
 ```
+
+The two TLS secrets are for the HTTPS listener, which is on by default. For an HTTP-only fleet, set
+`enable_https_listener: false` and leave them out.
 
 ## Cost drivers
 

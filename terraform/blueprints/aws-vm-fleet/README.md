@@ -186,7 +186,8 @@ using it.
 ## Example
 
 `terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 off. The
-equivalent stack-file fragment:
+equivalent stack-file fragment (Bastion sets the common variables, and `edge_mode` from
+`products.edge.mode`, here `database`):
 
 ```yaml
 infrastructure:
@@ -197,7 +198,19 @@ infrastructure:
     vpc_id: vpc-0123456789abcdef0
     private_subnet_ids: [subnet-0aaaaaaaaaaaaaaa1, subnet-0aaaaaaaaaaaaaaa2]
     proxy_ingress_cidrs: [10.0.0.0/8]
+    database_url_secret_arn: arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/db-url-AbCdEf
+    edge_env:
+      FERRUM_FRONTEND_TLS_CERT_SOURCE: aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#cert
+      FERRUM_FRONTEND_TLS_KEY_SOURCE: aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#key
+    edge_secret_env:
+      FERRUM_ADMIN_JWT_SECRET_AWS: arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf
+    secret_arns:
+      - arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf
+      - arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf
 ```
+
+The TLS sources are for the HTTPS listener, which is on by default. For an HTTP-only fleet, set
+`enable_https_listener: false` and leave them and their ARN out.
 
 ## Cost drivers
 

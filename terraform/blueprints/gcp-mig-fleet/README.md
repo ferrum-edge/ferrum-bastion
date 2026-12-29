@@ -213,7 +213,8 @@ and updates replace instances.
 ## Example
 
 `terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 on (frontend TLS
-from Secret Manager).
+from Secret Manager). The equivalent stack-file fragment (Bastion sets the common variables, HTTP/3
+included, and `mode` from `products.edge.mode`, here `database`):
 
 ```yaml
 infrastructure:
@@ -225,7 +226,15 @@ infrastructure:
     existing_network_self_link: projects/shop-prod-net/global/networks/shop
     existing_subnetwork_self_link: projects/shop-prod-net/regions/europe-west1/subnetworks/edge
     proxy_ingress_cidrs: [0.0.0.0/0]
+    edge_secrets:
+      FERRUM_DB_URL: { secret: ferrum-edge-db-url }
+      FERRUM_ADMIN_JWT_SECRET: { secret: ferrum-admin-jwt }
+      FERRUM_FRONTEND_TLS_CERT_SOURCE: { secret: edge-tls-cert }
+      FERRUM_FRONTEND_TLS_KEY_SOURCE: { secret: edge-tls-key }
 ```
+
+The two TLS secrets are for the HTTPS listener, which is on by default, and for HTTP/3. For an
+HTTP-only fleet, set `enable_https_listener: false` and leave them out.
 
 ## Cost drivers
 
