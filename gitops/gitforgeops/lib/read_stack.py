@@ -70,7 +70,11 @@ class UniqueKeyLoader(yaml.SafeLoader):
 UniqueKeyLoader.add_implicit_resolver(
     "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
 UniqueKeyLoader.add_implicit_resolver(
-    "tag:yaml.org,2002:int", re.compile(r"^[-+]?(?:0|[1-9][0-9]*)$"), list("-+0123456789"))
+    "tag:yaml.org,2002:int", re.compile(r"^[-+]?(?:0|[1-9][0-9]*|0x[0-9A-Fa-f]+|0o[0-7]+|0b[01]+)$"),
+    list("-+0123456789"))
+# YAML 1.1 wants a decimal point in a number with an exponent.
+UniqueKeyLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float", re.compile(r"^[-+]?[0-9]+[eE][-+]?[0-9]+$"), list("-+0123456789"))
 
 
 def _construct_mapping(loader, node, deep=False):
@@ -156,7 +160,10 @@ def check_fleets(env, namespace):
         variable = FLEET_NAMESPACE_VARIABLES.get(str(dig(infra, "blueprint")))
         if variable is None or infra.get("ownership") != "managed":
             continue
-        deployed = safe("edge_namespace", dig(infra, "variables", variable)) or DEFAULT_EDGE_NAMESPACE
+        deployed = dig(infra, "variables", variable)
+        if type(deployed) is int:  # Terraform makes this text of it. A boolean is refused below.
+            deployed = str(deployed)
+        deployed = safe("edge_namespace", deployed) or DEFAULT_EDGE_NAMESPACE
         if deployed != namespace:
             fail(f"environment {env['name']}, target {safe('target', target.get('name'))}: the fleet runs in the "
                  f"namespace '{deployed}' (infrastructure.variables.{variable}, default '{DEFAULT_EDGE_NAMESPACE}'), "

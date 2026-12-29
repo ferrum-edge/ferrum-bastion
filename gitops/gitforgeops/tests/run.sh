@@ -164,6 +164,9 @@ if [ -n "${PYTHON_YAML:-}" ]; then
     grep -qF "namespaces: [team-a]" "$work/t6g-layout/.gitforgeops/config.yaml"
   run_bs t6h --stack "$fx/stack-gateway-namespace.yaml" --gateway-url https://admin.acme.example:9443 --namespace other
   check "T6h --namespace contradicting the stack is refused" 2 "$rc"
+  run_bs t6i --stack "$fx/stack-gateway-fleet-namespace.yaml" --gateway-url https://admin.acme.example:9443
+  check "T6i a fleet whose namespace variable is a number has the stack's namespace" 0 "$rc"
+  expect_true "T6i the plan uses the number as a name" has t6i "mkdir -p overlays/prod/123/proxies"
   if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
     for f in "$fx"/*.yaml; do
       set +e

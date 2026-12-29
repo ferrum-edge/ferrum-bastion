@@ -153,6 +153,27 @@ class NamespaceTest(unittest.TestCase):
                 done = self.plan_of("    - name: prod\n" + fleet(provider, blueprint, f"{variable}: team-b", "existing"))
                 self.assertEqual(done.returncode, 0, done.stderr)
 
+    def test_a_number_as_the_namespace_of_a_fleet_is_the_text_that_terraform_makes_of_it(self) -> None:
+        def fleet_plan(value: str, namespace: str) -> subprocess.CompletedProcess[str]:
+            environment = "    - name: prod\n" + OVERRIDE.replace("team-b", f'"{namespace}"')
+            return self.plan_of(environment + fleet(*FLEETS[0][:2], f"ferrum_namespace: {value}"),
+                                "--namespace", namespace)
+
+        # The CLI reads the first two as strings and the others as numbers.
+        for value, namespace in (("0123", "0123"), ("1_000", "1_000"), ("123", "123"), ("0x7b", "123"), ("0o17", "15")):
+            with self.subTest(value=value):
+                done = fleet_plan(value, namespace)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"mkdir -p overlays/prod/{namespace}/proxies", done.stdout)
+        done = fleet_plan("0x7b", "0x7b")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("runs in the namespace '123'", done.stderr)
+        for value in ("true", "12.0", "1e3"):
+            with self.subTest(value=value):
+                done = fleet_plan(value, value.replace(".", "-"))
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("unexpected value for edge_namespace", done.stderr)
+
     def test_names_are_strings_as_the_cli_reads_them(self) -> None:
         # Each of these words is a boolean in YAML 1.1, and a string in YAML 1.2.
         for name in ("on", "off", "yes", "no"):
