@@ -109,8 +109,9 @@ LATER_EVIDENCE = {
     "exercised: Nexus through the CLI, the production overlay (BST-3068)":
     "tests/e2e/compose (bundle); tests/e2e/cli/compose.sh (CLI deploy, verify, drift, destroy). By "
     "hand: Nexus through the CLI on PostgreSQL and SQLite "
-    "([record](../qualification/2026-12-26-suite-upgrade.md)). Not exercised: the production overlay "
-    "(BST-3068)",
+    "([record](../qualification/2026-12-26-suite-upgrade.md)) and the production overlay's nginx and "
+    "TLS. tests/integration/foundry-oidc: the overlay's sign-in, with a test OIDC provider and a stand-in "
+    "for Foundry. Not exercised: the production overlay through the CLI, which does not render it (BST-3068)",
 }
 
 

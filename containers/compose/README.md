@@ -270,8 +270,9 @@ started, `Alt-Svc: h3=":18443"` on a proxied HTTPS response). An actual HTTP/3 r
 not made (no HTTP/3-capable client in the test environment). Binding ports 80/443 as UID 65532
 with all capabilities dropped was checked by hand on Docker 29.5.2. The production overlay passed
 `docker compose config` and `nginx -t`, and a manual run (2026-12-06) showed Nexus served through
-nginx/TLS and Foundry healthy in trusted-proxy mode; the OIDC login path was **not** exercised
-(no identity provider in the test environment).
+nginx/TLS and Foundry healthy in trusted-proxy mode; that run did **not** exercise the OIDC login path.
+`make test-foundry-oidc` signs in through the overlay's nginx and oauth2-proxy, with a test OIDC
+provider and a stand-in for Foundry.
 
 ## Limitations
 
