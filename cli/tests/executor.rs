@@ -5297,6 +5297,137 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
     }
 }
 
+/// A control plane has no proxy listener: acceptance and `status` use a data-plane host, wherever
+/// it is in the list, and a target of control planes only is skipped.
+#[test]
+fn vm_acceptance_addresses_a_host_that_runs_the_proxy() {
+    let f = Fixture::new("vm-gateway");
+    std::fs::write(
+        f.stack(),
+        VM_CP_DP_STACK
+            .replace(
+                "    foundry: {enabled: false}\n",
+                "    foundry: {enabled: false}\n    anvil: {acceptance: true}\n",
+            )
+            .replace(
+                "    edgeCpDpJwt: {file: cpdp.jwt}\n",
+                "    edgeCpDpJwt: {file: cpdp.jwt}\n    edgeDpAdminJwt: {file: dp-admin.jwt}\n",
+            ),
+    )
+    .unwrap();
+    std::fs::write(
+        f.dir.join("edge-db.url"),
+        "postgres://ferrum:pw@db.internal:5432/ferrum",
+    )
+    .unwrap();
+    for file in ["admin.jwt", "cpdp.jwt", "dp-admin.jwt"] {
+        std::fs::write(
+            f.dir.join(file),
+            format!("{file}-value-0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+    }
+    f.lock();
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let mut urls: Vec<String> = find(&fake.calls(), &["--base-url"])
+        .iter()
+        .map(|c| after(&c.argv(), "--base-url", 1).to_string())
+        .collect();
+    urls.sort();
+    assert_eq!(urls, ["http://10.0.1.10:8000", "http://10.0.2.11:8000"]);
+
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging", "--target", "cp"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let acceptance = acceptance_check(&doc);
+    assert_eq!(acceptance["skipped"], true, "{doc:#}");
+    assert!(
+        acceptance["detail"]
+            .as_str()
+            .unwrap()
+            .contains("only control planes"),
+        "{doc:#}"
+    );
+
+    let (code, doc) = f.json(&FakeRunner::new(), &["status", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let urls: Vec<_> = doc["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap_or("?"), t["proxyUrl"].as_str()))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            ("cp", None),
+            ("edge-dc", Some("http://10.0.1.10:8000")),
+            ("mixed", Some("http://10.0.2.11:8000")),
+        ]
+    );
+}
+
+/// Bastion reads no address from an external inventory, so acceptance is skipped for that reason
+/// and `doctor` does not ask for Anvil.
+#[test]
+fn acceptance_is_skipped_with_its_own_reason_for_an_external_inventory() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "            hosts:\n              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n",
+        "            inventoryFile: inventory/hosts.yml\n",
+    );
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    std::fs::create_dir_all(f.dir.join("inventory")).unwrap();
+    std::fs::write(
+        f.dir.join("inventory/hosts.yml"),
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-3: {ansible_host: 10.21.0.11}\n",
+    )
+    .unwrap();
+    f.lock();
+    let on_dc2 = ["--env", "staging", "--target", "dc2"];
+    let args = |cmd: &'static str| [&[cmd], &on_dc2[..]].concat();
+    let fake = vm_fake();
+    let (code, doc) = f.json(&fake, &args("deploy"));
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let (code, doc) = f.json(&fake, &args("verify"));
+    assert_eq!(code, 0, "{doc:#}");
+    let acceptance = acceptance_check(&doc);
+    assert_eq!(acceptance["skipped"], true, "{doc:#}");
+    let detail = acceptance["detail"].as_str().unwrap();
+    assert!(detail.contains("vm.inventoryFile"), "{detail}");
+    assert!(!detail.contains("ClusterIP"), "{detail}");
+    assert!(find(&fake.calls(), &["--base-url"]).is_empty());
+
+    let (_, doc) = f.json(&FakeRunner::new(), &args("doctor"));
+    let anvil = doc["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "anvil")
+        .unwrap();
+    assert_eq!(anvil["required"], false, "{doc:#}");
+}
+
+/// The `anvil acceptance` check of a verification of one target.
+fn acceptance_check(doc: &Value) -> Value {
+    doc["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["name"] == "anvil acceptance")
+        .cloned()
+        .unwrap_or_else(|| panic!("no acceptance check in {doc:#}"))
+}
+
 /// The staging target whose rendered directory a command runs in.
 fn target_of(spec: &CommandSpec) -> String {
     spec.cwd

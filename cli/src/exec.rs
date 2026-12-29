@@ -8850,12 +8850,8 @@ impl<'a> Executor<'a> {
         if eff.products.anvil.acceptance.unwrap_or(false) {
             let (ok, skipped, detail) = match self.anvil(tc) {
                 Ok(d) => (true, false, d),
-                Err(Some(d)) => (false, false, d),
-                Err(None) => (
-                    false,
-                    true,
-                    "not run: the proxy has no address reachable from this machine (ClusterIP service); run integrations/anvil/run-acceptance.sh from inside the network".into(),
-                ),
+                Err(AnvilError::Failed(d)) => (false, false, d),
+                Err(AnvilError::NoAddress(why)) => (false, true, format!("not run: {why}")),
             };
             checks.push(Check {
                 target: t.name.clone(),
@@ -8945,9 +8941,12 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Gateway proxy base URL reachable from this machine, when there is one.
-    pub fn proxy_url(&self, tc: &TargetCtx) -> Option<String> {
+    /// Gateway proxy base URL reachable from this machine, or why there is none.
+    pub fn proxy_url(&self, tc: &TargetCtx) -> std::result::Result<String, &'static str> {
         let t = &tc.target;
+        if let Some(why) = no_proxy_address(self.ctx.eff, t) {
+            return Err(why);
+        }
         match t.kind {
             TargetType::Compose => {
                 let c = t.compose.clone().unwrap_or_default();
@@ -8957,7 +8956,7 @@ impl<'a> Executor<'a> {
                 } else {
                     bind
                 };
-                Some(format!(
+                Ok(format!(
                     "http://{host}:{}",
                     c.ports.proxy_http.unwrap_or(8000)
                 ))
@@ -8967,26 +8966,22 @@ impl<'a> Executor<'a> {
                 .endpoints(&t.name)
                 .into_iter()
                 .find(|e| e.name == "http" && !e.udp())
-                .map(|e| e.url("http")),
-            TargetType::Vm => {
-                t.vm.as_ref()
-                    .and_then(|v| v.hosts.first())
-                    .map(|h| format!("http://{}:8000", h.address))
-            }
-            TargetType::Kubernetes => None,
+                .map(|e| e.url("http"))
+                .ok_or("the infrastructure outputs name no http endpoint (gateway_endpoints)"),
+            TargetType::Vm => render::vm::proxy_host(self.ctx.eff, t)
+                .map(|h| format!("http://{}:8000", h.address))
+                .ok_or("no host of the target runs the Edge proxy"),
+            TargetType::Kubernetes => Err(IN_CLUSTER_PROXY),
         }
     }
 
-    /// Run the Anvil acceptance suite. `Err(None)`: cannot run from here (no reachable proxy
-    /// address); `Err(Some(reason))`: ran or tried to run, and failed.
-    fn anvil(&self, tc: &TargetCtx) -> std::result::Result<String, Option<String>> {
+    /// Run the Anvil acceptance suite.
+    fn anvil(&self, tc: &TargetCtx) -> std::result::Result<String, AnvilError> {
         let eff = self.ctx.eff;
-        let Some(url) = self.proxy_url(tc) else {
-            return Err(None);
-        };
+        let url = self.proxy_url(tc).map_err(AnvilError::NoAddress)?;
         let files: Vec<_> = crate::embedded::under("integrations/anvil/").collect();
         if files.is_empty() {
-            return Err(Some(
+            return Err(AnvilError::Failed(
                 "integrations/anvil is not part of this ferrum-bastion build".into(),
             ));
         }
@@ -9041,14 +9036,44 @@ impl<'a> Executor<'a> {
         let _ = std::fs::remove_dir_all(&root);
         match res {
             Ok(o) if o.success() => Ok(format!("passed against {url}")),
-            Ok(o) if o.status == Some(6) => Err(Some("anvil is not installed (exit 6)".into())),
-            Ok(o) => Err(Some(format!(
+            Ok(o) if o.status == Some(6) => {
+                Err(AnvilError::Failed("anvil is not installed (exit 6)".into()))
+            }
+            Ok(o) => Err(AnvilError::Failed(format!(
                 "exit {:?}: {}",
                 o.status,
                 tail(&self.redactor, &o.stdout, 3)
             ))),
-            Err(e) => Err(Some(e.message)),
+            Err(e) => Err(AnvilError::Failed(e.message)),
         }
+    }
+}
+
+/// Why Anvil acceptance did not pass.
+enum AnvilError {
+    /// Bastion knows no proxy address to test from this machine; the reason.
+    NoAddress(&'static str),
+    /// It ran, or tried to run, and failed; the reason.
+    Failed(String),
+}
+
+const IN_CLUSTER_PROXY: &str = "the proxy has no address reachable from this machine (ClusterIP service); run integrations/anvil/run-acceptance.sh from inside the network";
+
+/// Why the stack alone rules out a proxy address for `t` that this machine can test; `None` when
+/// the target can have one.
+pub fn no_proxy_address(
+    eff: &crate::model::Effective,
+    t: &crate::model::Target,
+) -> Option<&'static str> {
+    match t.kind {
+        TargetType::Kubernetes => Some(IN_CLUSTER_PROXY),
+        TargetType::Vm if !render::vm::edge_roles(eff, t).1 => {
+            Some("the target runs only control planes, which have no proxy listener")
+        }
+        TargetType::Vm if t.vm.as_ref().is_some_and(|v| v.inventory_file.is_some()) => Some(
+            "the hosts are in vm.inventoryFile, from which Bastion takes no proxy address; run integrations/anvil/run-acceptance.sh --base-url http://<gateway host>:8000",
+        ),
+        TargetType::Vm | TargetType::Compose => None,
     }
 }
 

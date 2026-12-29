@@ -237,6 +237,16 @@ pub fn edge_roles(eff: &Effective, t: &Target) -> (bool, bool) {
     }
 }
 
+/// The first inline host of a VM target that serves proxy traffic: `site.yml` runs a gateway or a
+/// data plane on `ferrum_edge:ferrum_dp:!ferrum_cp`, and a control plane has no proxy listener.
+pub fn proxy_host<'a>(eff: &Effective, t: &'a Target) -> Option<&'a crate::model::VmHost> {
+    t.vm.as_ref()?.hosts.iter().find(|h| {
+        let groups = host_groups(eff, t, &h.groups);
+        let member = |g: &str| groups.iter().any(|x| x == g);
+        (member("ferrum_edge") || member("ferrum_dp")) && !member("ferrum_cp")
+    })
+}
+
 /// CP gRPC URLs of every VM control-plane host in the environment: the inline hosts in
 /// `ferrum_cp` of the targets that run a control plane as deployed (`edge_roles`).
 pub fn cp_grpc_urls(eff: &Effective) -> Vec<String> {

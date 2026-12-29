@@ -3806,7 +3806,7 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
                 }
             }
         }
-        if let Some(url) = ex.proxy_url(tc) {
+        if let Ok(url) = ex.proxy_url(tc) {
             entry["proxyUrl"] = json!(url);
         }
         let outputs = ex.outputs_file(&t.name);
@@ -8768,13 +8768,12 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
         .flat_map(|(e, t)| secretplan::read_refs(e, t))
         .map(|r| r.kind())
         .collect();
-    // Verification runs Anvil only where this machine can reach the proxy (`Exec::proxy_url`):
-    // never on Kubernetes.
+    // Verification runs Anvil only where Bastion has a proxy address to test (`Exec::proxy_url`).
     let anvil = effs.iter().any(|e| {
         e.products.anvil.acceptance.unwrap_or(false)
             && s.selected(e)
                 .iter()
-                .any(|t| t.kind != TargetType::Kubernetes)
+                .any(|t| crate::exec::no_proxy_address(e, t).is_none())
     });
     let tools: Vec<(&str, &str, Vec<&str>, bool)> = vec![
         (
