@@ -27,7 +27,7 @@ Run it by hand like any root module (`tofu init`, `tofu plan -out`, review, `tof
 plan; OpenTofu or Terraform >= 1.11). Azure credentials come from the operator's Azure CLI login,
 `ARM_*` environment or the runner's managed identity. Bastion never stores them.
 
-Every resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it).
+Every taggable resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it).
 These keys are merged after `labels`, so they cannot be overridden.
 
 ## Operator permissions

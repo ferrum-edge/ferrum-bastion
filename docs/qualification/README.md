@@ -155,10 +155,14 @@ provider can be called more than `partial`.
   token when they need them.
 - One run per provider at a time (workflow concurrency group). A running qualification is never
   cancelled automatically.
-- Every resource carries `managed-by=ferrum-bastion`, `bastion-stack=<label>`,
-  `bastion-qualification=<label>` and `bastion-expires=<UTC time>`. `bastion-expires` is an
-  identification label for manual recovery (cloud providers do not delete resources automatically
-  when it passes); these labels let you find leftovers by hand.
+- Every resource that supports labels or tags carries `managed-by=ferrum-bastion`,
+  `bastion-stack=<label>`, `bastion-qualification=<label>` and `bastion-expires=<UTC time>`.
+  `bastion-expires` is an identification label for manual recovery (cloud providers do not delete
+  resources automatically when it passes); these labels let you find leftovers by hand. On Google
+  Cloud they are not enough: the network, subnetwork, Cloud Router, Cloud NAT, health checks,
+  instance group manager, backend services, firewall rules and service account take no labels.
+  Search there for the names `<prefix>-*` as well
+  ([below](#recovering-from-a-run-that-did-not-tear-down)).
 - The workflow cannot raise its own limits: changing a size or a limit is a reviewed change to
   this repository.
 - Set a budget alarm on the qualification account, subscription or project. Bastion cannot do this
@@ -237,7 +241,8 @@ non-zero as **unverified** for pre-state resources until you confirm in the prov
 nothing remains under label `bastion-qualification=bq-<run id>` or the deterministic names (GCP
 regional external address `<prefix>-edge` and `<prefix>-*` where `<prefix>` is `<run_label>-qual`
 truncated to 24 characters without trailing `-`, Azure resource group `<run_label>`, and AWS
-`<run_label>-qual-*`). Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
+`<run_label>-qual-*`). Check both: on Google Cloud, Cloud NAT and other resources have no labels and
+are found only by name. Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
 required; set `QUAL_MODE=qualify` only for in-run teardown). Destroy runs from the new runner's
 empty state directory because the blueprint's state is remote: the owner check of the destroy plan
 (BST-5204, BST-5205) confirms that state belongs to the run's stack and environment before anything

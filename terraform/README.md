@@ -93,7 +93,8 @@ review the plan before applying.
   - Instances get no public IPs.
   - Proxy ingress CIDRs must be given explicitly.
 - **Brownfield first** (ADR-0008). Pass existing network, database and DNS zone IDs; those
-  resources are then looked up, never modified. Created resources carry the ownership tags.
+  resources are then looked up, never modified. Created resources carry the ownership tags where the
+  provider supports them.
 
 ## Checks
 

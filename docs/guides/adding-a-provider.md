@@ -56,9 +56,11 @@ Follow the existing providers (`terraform/modules/aws/`, `terraform/blueprints/a
   `environment`, `target_name`, `region`, `labels`, `ferrum_edge_image`, `ferrum_edge_version`,
   `ferrum_edge_binary_sha256`, `enable_http3`. It may ignore the ones that do not apply. The
   stack's `infrastructure.variables` may not set them (BST-3093).
-- Every resource a blueprint creates carries the labels `managed-by = ferrum-bastion`,
-  `bastion-stack`, `bastion-environment` and `bastion-target` (from `target_name`), and the
-  caller cannot override them. Destroy requires all four on the state it removes.
+- Every resource a blueprint creates that supports labels or tags carries
+  `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` and `bastion-target` (from
+  `target_name`), and the caller cannot override them. Destroy requires all four on the state it
+  removes. Give every resource a name with the blueprint's prefix: some take no labels (on Google
+  Cloud, for example Cloud NAT and firewall rules) and are found only by name.
 - Blueprints emit the outputs every existing blueprint has: `gateway_endpoints` (a list of
   `{name, address, port, protocol}`), `database_url_secret_ref` (a provider-native reference,
   never the value) and `ansible_inventory` (group to host list, for VM fleets). The CLI uses only

@@ -74,8 +74,10 @@ Nothing billable is created without an explicit `provision` or `apply` confirmat
   of a stack may not share a remote state (BST-3025).
   Targets with `ownership: existing` render no infrastructure and are never touched.
 - Blueprints are brownfield first: pass the IDs of networks, databases and DNS zones you already
-  have and they are looked up, not created or modified. Everything a blueprint creates is tagged
-  `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.
+  have and they are looked up, not created or modified. Everything a blueprint creates
+  is tagged `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`
+  where the provider supports it. On Google Cloud, networks, Cloud NAT, firewall rules and some other
+  resources take no labels; find them by name prefix.
 - DNS records in an existing zone: the AWS (Route 53, `allow_overwrite` not set) and Azure DNS
   records fail to create when a record of that name already exists (import it to adopt it). The
   GCP record (`google_dns_record_set`) is authoritative and would replace an existing A record set

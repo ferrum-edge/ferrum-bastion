@@ -31,7 +31,10 @@ them.
 
 Labels are sanitized to GCP rules: lowercase `[a-z0-9_-]`, at most 63 characters, keys start with
 a letter. `managed-by`, `bastion-stack`, `bastion-environment` and (with `target_name`) `bastion-target` are always added and cannot be
-overridden. `name_prefix` is limited to 24 characters, because the service account ID
+overridden. Only the instance template and its disks, the external address and the forwarding rules
+take labels. Find the rest (network, Cloud NAT, health checks, MIG, backend services, firewall rules,
+service account) by the name prefix `<name_prefix>-`. `name_prefix` is limited to 24 characters,
+because the service account ID
 `<prefix>-edge` must fit in 30.
 
 ## Operator permissions
