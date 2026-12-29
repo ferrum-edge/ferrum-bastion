@@ -12,11 +12,12 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
 
 **Before you update from 1.4.0:**
 
-- **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, and review and commit the
-  result. Every lock pins the Foundry, Nexus and evaluation PostgreSQL charts that Bastion maintains, and those
+- **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, review and commit the result,
+  and deploy it. Every lock pins the Foundry, Nexus and evaluation PostgreSQL charts that Bastion maintains, and those
   changed, so the commands that need a lock refuse one written by 1.4.0 (exit 3). With `promotesFrom`, production
-  accepts the new lock after staging ran it. On Kubernetes the next deployment restarts Foundry and Nexus, not
-  PostgreSQL.
+  accepts the new lock after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and
+  Nexus, not PostgreSQL. Do this before you move the stack to another suite: going back from the move needs a lock
+  that this version accepts.
 - **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
   get around that. Edge 1.5.0 and Nexus 1.5.0 have the first database migrations of the 1.x line, 1.4.0 of either does
   not start on a migrated database, and nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.1`, which
@@ -57,6 +58,9 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
 - The upgrade steps in the Nexus chart's README backed up before Nexus was stopped, and left out Edge.
 - The texts of the evaluation PostgreSQL chart said that it creates its databases on the first start only. It creates
   missing ones at every pod start (#150).
+- The upgrade guide said to never lock again when going back. A lock written by an older Bastion is stale then, and
+  `deploy` refuses it. The guide now brings the lock up to date before the upgrade.
+- The upgrade guide's one-off unit for the Nexus migration on a VM ended as failed although the migration had worked.
 - `ferrum-bastion build nexus` under a umask such as 027 or 077 built an image in which Nexus does not start on a VM.
 - On macOS, `make test-terraform` and the Helm and Terraform linters could pass although one step failed.
 - The Alloy integration test could remove containers, a network or an image that it had not created.

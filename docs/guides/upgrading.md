@@ -66,10 +66,7 @@ A path is listed only after a rehearsal ([new suite release](new-suite-release.m
 Each `ferrum-bastion` build embeds the catalog. A build that adds a suite keeps every older suite,
 and a stack that has not moved keeps the products and images it had. Its lock can still become stale:
 the version number is not compared, but the lock also pins the charts that Bastion maintains, which all
-suites share. After an update run `ferrum-bastion lock --check`. If it exits with 3, run
-`ferrum-bastion lock`, review the difference, and deploy environment by environment as usual: production with
-`promotesFrom` accepts the new lock only after staging ran it (BST-5103). See
-[the lockfile](../support-policy.md#the-lockfile).
+suites share. See [the lockfile](../support-policy.md#the-lockfile).
 
 ```bash
 ferrum-bastion catalog suites
@@ -79,6 +76,16 @@ The current suite (the newest stable, supported one) is marked `current`; new st
 `-o json` adds each suite's `upgradeFrom`. For an existing stack, `ferrum-bastion lock` says when a
 newer suite exists. In JSON it reports `newerSuite.id`, and `newerSuite.upgradesFromThisSuite` says
 whether that suite upgrades in place from the stack's suite.
+
+**Before you change `spec.suite`, bring the lock of the suite you run up to date:**
+
+1. Run `ferrum-bastion lock --check`. If it exits with 0, there is nothing to do.
+2. If it exits with 3, run `ferrum-bastion lock`, review the difference and commit it. Then deploy that commit
+   environment by environment as usual: production with `promotesFrom` accepts the new lock only after staging
+   deployed and verified it (BST-5103).
+
+[Going back](#going-back) returns to this lock. `deploy` refuses a stale one (BST-4001), and a recovery is a bad moment
+to find that out.
 
 ## 2. Move the stack file, build Nexus and re-lock
 
@@ -118,7 +125,8 @@ the state directory knows cannot be judged, so take the reference from `build ne
 
 A local Compose build has no registry digest. There `deploy` compares the image behind the local tag
 with the image ID that `build nexus` recorded, before it changes a container, and refuses (BST-2006) when
-the tag names another image. Run `ferrum-bastion build nexus` again in that case.
+the tag names another image. Run `ferrum-bastion build nexus` again in that case. Without any build of the new version
+and without a reference, `deploy` stops with BST-4011 before it changes anything: do step 2.
 
 If no environment of the stack has ever run `<from>`, nothing needs an upgrade path: delete
 `ferrum-stack.lock` and run `lock` again. Never do that for a stack that is deployed: nothing would then stop
@@ -139,7 +147,7 @@ everything the environment will run.
 ## 4. Check the databases with the new versions
 
 The commands of this guide use one shell function (bash or zsh) per platform, so that each one reaches what
-Bastion deployed, whatever else your shell has set. Define it for each target:
+Bastion deployed, whatever else your shell has set. Define it for each target. Commands for a VM run on the host that the text names.
 
 ```bash
 # Compose: DIR is an absolute path beside the stack file; deploy keeps there what it deployed last
@@ -229,6 +237,23 @@ With the old versions still running:
 
     Repeat the last command for each namespace, with `-m cp` for `ferrum-cp`.
 
+  - **VM**, with the default install method `binary`, on a host that runs Edge in `database` or `cp` mode. The new lock
+    has the URL, the asset name and the checksum under `products.edge`: `binaryReleaseUrl` and `binaries`. Put the
+    exports into a directory of that host that only you can read, and run there:
+
+    ```bash
+    curl -fsSLo ferrum-edge "<binaryReleaseUrl><asset>"
+    echo "<sha256>  ferrum-edge" | sha256sum -c - && chmod 755 ferrum-edge
+    edge_check() (   # with the settings of the running Edge
+      sudo systemd-run --quiet --pipe --wait -p EnvironmentFile=/etc/ferrum/ferrum-edge.env \
+        -p EnvironmentFile=-/etc/ferrum/ferrum-edge.secrets.env "$PWD/ferrum-edge" "$@"
+    )
+    edge_check validate; echo "exit status $?"
+    edge_check validate -m cp --backup "$PWD/<namespace>.json"; echo "exit status $?"    # -m database without data planes
+    ```
+
+    Delete the exports from the host afterwards.
+
   Success is `Validation passed.` and exit status 0.
 
 - **Nexus.** Follow the "Upgrading to Edge ..." section of ferrum-nexus `docs/operations.md` for
@@ -254,10 +279,11 @@ Suite @@SUITE@@ has Edge and Nexus 1.5.0. This is a summary of what their docume
   remediation.
 - **Nexus migrates only with its command** (section 5, step 4), so the first `deploy` fails at Nexus. The new indexes
   need free disk space: check it first. The ledger must then list `016_access_requests_latest` and
-  `017_api_specs_rolled_back_from_index` as `applied`, on every kind of database.
+  `017_api_specs_rolled_back_from_index` as `applied`, on every kind of database. `000_base_v0_6` has no state.
 - **Control planes and data planes** must both be `1.5.0+configsync.r12`. A 1.4.0 data plane keeps its last
   configuration, and refuses new traffic once it has had no control plane for `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` (one
-  hour by default). Upgrade data planes on their own targets before that (section 5, step 3).
+  hour by default). Upgrade data planes on targets of their own, which only VM control planes have, before that
+  (section 5, step 3).
 - **No new settings and no changed defaults.** Edge 1.5.0 refuses no configuration or backup that 1.4.0 accepted.
 
 ### From the products of suite 2026.12.0 to their 1.4.0 releases
@@ -325,12 +351,12 @@ step 3. An environment can have several targets on the same databases: stop, and
    | nothing for Nexus | nothing for Nexus | SQLite on its data volume | Compose: below. Kubernetes: a snapshot of the volume |
 
    On a VM, `spec.products.<product>.database` names the entry of `spec.databases`. SQLite is in
-   `/var/lib/ferrum-nexus`: `sqlite3 nexus.sqlite ".backup '<file>'"`.
+   `/var/lib/ferrum-nexus` on the Nexus host, unless you set `ferrum_nexus_data_dir`.
 
    Run only the lines for what the products use:
 
    ```bash
-   umask 077
+   mkdir -m 700 <backup>    # only you can read what is in it
    # Compose: Edge, Nexus
    dc exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$POSTGRES_DB"' > <backup>/edge.dump
    dc exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$NEXUS_DB_NAME"' > <backup>/nexus.dump
@@ -341,10 +367,14 @@ step 3. An environment can have several targets on the same databases: stop, and
    k exec ferrum-postgres-0 -- sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom ferrum' > <backup>/edge.dump
    k exec ferrum-postgres-0 -- sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom nexus' > <backup>/nexus.dump
    k exec -i ferrum-postgres-0 -- pg_restore --list < <backup>/<product>.dump
+   # VM, Nexus on SQLite: on the Nexus host, with sqlite3 installed there. Then copy the file off the host
+   sudo mkdir -m 700 <backup>
+   sudo sqlite3 /var/lib/ferrum-nexus/nexus.sqlite ".backup <backup>/nexus.sqlite"
+   sudo sqlite3 -readonly <backup>/nexus.sqlite 'PRAGMA integrity_check'
    ```
 
-   Check every exit status, and that `pg_restore --list` shows tables with data: a failed `pg_dump` leaves an
-   empty file behind.
+   Check every exit status, that `pg_restore --list` shows tables with data (a failed `pg_dump` leaves an empty file
+   behind), and that the integrity check prints `ok`.
 
    Also keep:
    - **An export of every Edge namespace** (`GET /backup`): unfiltered, with `X-Ferrum-Namespace` set, and
@@ -362,15 +392,31 @@ step 3. An environment can have several targets on the same databases: stop, and
 
    `deploy` upgrades in catalog order: Edge control planes before data planes, then Foundry, then
    Nexus. Edge applies its migrations as it starts. If the new Nexus release has migrations, its
-   server refuses to start, and `deploy` fails at Nexus after its timeout. That failure is expected;
-   the Nexus log names the pending migrations. A failure at any other step is not: stop and see
+   server refuses to start, and `deploy` fails at Nexus with BST-6004. That failure is expected:
+
+   | Target | `deploy` fails | What it reports |
+   |---|---|---|
+   | Compose | within seconds | the Nexus container is `unhealthy` |
+   | Kubernetes | after `--timeout` (600 seconds by default) | the release `ferrum-nexus` is not ready |
+   | VM | after 90 attempts to reach Nexus, a few minutes | the task `Wait until Nexus reports healthy` failed |
+
+   Only the Nexus log says why. It must name the pending migrations:
+
+   ```bash
+   dc logs --tail 5 nexus                                        # Compose
+   k logs -l app.kubernetes.io/instance=ferrum-nexus --tail=5    # Kubernetes
+   sudo journalctl -u ferrum-nexus.service --no-pager -n 20      # VM, on the Nexus host
+   ```
+
+   A failure at any other step, or for another reason, is not expected: stop and see
    [Going back](#going-back). If `deploy` was cut off, see
    [A deployment that was cut off](#a-deployment-that-was-cut-off). If `deploy` succeeds, no Nexus
    migration was pending: go to step 5.
 
-   After the failure at Nexus, `deploy` does not reach the targets that come later, for example data planes on
-   targets of their own. They still run the old version and get no configuration from the new control plane. Do step
-   4 at once, or upgrade them first with `ferrum-bastion deploy --env staging --target <target>`.
+   After the failure at Nexus, `deploy` does not reach the targets that come later. This matters for data planes on
+   targets of their own, which only VM control planes have. They still run the old version and keep serving their last
+   configuration, but the new control plane refuses them (`build mismatch` in the data plane's log). Do step 4 at once, or
+   upgrade them first with `ferrum-bastion deploy --env staging --target <target>`.
 
 4. **Migrate the Nexus database.** Stop the new Nexus and wait as in step 1, then run its migrate
    command once, from the new image and with the deployment's own settings.
@@ -393,15 +439,16 @@ step 3. An environment can have several targets on the same databases: stop, and
 
    - **Compose:** `dc run --rm --no-deps nexus node server/dist/db/migrate-cli.js`
 
-   - **VM.** A one-off copy of the unit that `deploy` just installed, on the Nexus host:
+   - **VM.** A one-off copy of the unit that `deploy` just installed, on the Nexus host. It has no `ExecStop`, which
+     would look for a container that is gone by then and mark a successful migration as failed:
 
      ```bash
-     sed -e 's/^Type=simple/Type=oneshot/' -e '/^Restart/d' \
+     sed -e 's/^Type=simple/Type=oneshot/' -e '/^Restart/d' -e '/^ExecStop/d' \
        -e '/^  .*[^\\]$/s|$| node server/dist/db/migrate-cli.js|' \
        /etc/systemd/system/ferrum-nexus.service | sudo tee /run/systemd/system/ferrum-nexus-migrate.service
      sudo systemctl daemon-reload
-     sudo systemctl start ferrum-nexus-migrate.service
-     sudo journalctl -u ferrum-nexus-migrate.service
+     sudo systemctl start ferrum-nexus-migrate.service; echo "exit status $?"
+     sudo journalctl -u ferrum-nexus-migrate.service --no-pager
      sudo rm /run/systemd/system/ferrum-nexus-migrate.service && sudo systemctl daemon-reload
      ```
 
@@ -413,13 +460,20 @@ step 3. An environment can have several targets on the same databases: stop, and
    any other Nexus version on that database.
 
    An older image prints `Schema ready` too, and applies nothing. So check that the ledger lists every migration of
-   the new release with the state `applied`. On the PostgreSQL that Bastion deploys:
+   the new release with the state `applied`. The base entry of a database that Nexus created itself, such as
+   `000_base_v0_6`, has no state.
 
    ```bash
-   # Compose
+   # Compose, the PostgreSQL that Bastion deploys
    dc exec -T postgres sh -c 'exec psql -U "$POSTGRES_USER" -d "$NEXUS_DB_NAME" -c "SELECT id, state FROM schema_migrations ORDER BY id"'
-   # Kubernetes
+   # Kubernetes, the PostgreSQL that Bastion deploys
    k exec ferrum-postgres-0 -- sh -c 'exec psql -U "$POSTGRES_USER" -d nexus -c "SELECT id, state FROM schema_migrations ORDER BY id"'
+   # Compose, Nexus on SQLite (Node.js warns that its SQLite module is experimental)
+   dc run --rm --no-deps -T nexus node -e 'const { DatabaseSync } = require("node:sqlite");
+     const db = new DatabaseSync("/app/data/nexus.sqlite", { readOnly: true });
+     console.table(db.prepare("SELECT id, state FROM schema_migrations ORDER BY id").all())'
+   # VM, Nexus on SQLite, on the Nexus host
+   sudo sqlite3 -readonly /var/lib/ferrum-nexus/nexus.sqlite 'SELECT id, state FROM schema_migrations ORDER BY id'
    ```
 
    For another database, `ferrum-nexus@v1.5.0 docs/operations.md`, "Schema and upgrades", has the query.
@@ -540,12 +594,15 @@ If staging cannot go back, production cannot either. There is no flag that skips
      systemctl is-active ferrum-nexus.service ferrum-nexus-migrate.service ferrum-edge.service
      ```
 
+     The first command complains that `ferrum-nexus-migrate.service` is not loaded when no migration was started. That
+     is fine.
+
    Then check on the database server that no client of either database is connected. Do not restore
    before that.
 2. Restore both databases, each into an **empty** database of the same kind, with the tool that took the
    backup (`pg_restore`, `mysql`, `mongorestore`, the managed service's restore, or the SQLite file). If
    the restore creates a new managed instance, point the stack's database secret at it.
-   For a product that uses the PostgreSQL that Bastion deploys, or SQLite on Compose, these commands
+   For a product that uses the PostgreSQL that Bastion deploys, or SQLite on Compose or a VM, these commands
    **delete the current database** and restore the backup. Before the first one, check again that `dc` or `k`
    reaches this stack and environment ([section 4](#4-check-the-databases-with-the-new-versions)), and run only the lines for the
    databases you backed up:
@@ -563,6 +620,9 @@ If staging cannot go back, production cannot either. There is no flag that skips
    # Compose, Nexus on SQLite. Copy -wal and -shm files of the backup in the same way.
    dc run --rm --no-deps -T nexus sh -ec 'rm -f /app/data/nexus.sqlite /app/data/nexus.sqlite-wal /app/data/nexus.sqlite-shm
      cat > /app/data/nexus.sqlite' < <backup>/nexus-data/nexus.sqlite
+   # VM, Nexus on SQLite, on the Nexus host
+   sudo sh -c 'cd /var/lib/ferrum-nexus && test -s <backup>/nexus.sqlite && rm -f nexus.sqlite nexus.sqlite-wal nexus.sqlite-shm &&
+     install -m 0600 -o ferrum-nexus -g ferrum-nexus <backup>/nexus.sqlite nexus.sqlite'
    ```
 
    `dropdb` refuses while a client is connected; go back to step 1 then. This lists the clients (on Kubernetes
@@ -572,9 +632,13 @@ If staging cannot go back, production cannot either. There is no flag that skips
    dc exec -T postgres sh -c 'exec psql -U "$POSTGRES_USER" -d postgres -c "$1"' sh \
      "select datname, usename, client_addr from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()"
    ```
-3. Revert the stack-and-lock commit, both files together, and deploy this environment. `lock` refuses the
-   downgrade (BST-2005) as long as the lock on disk names the newer suite, so never re-lock here. The
-   reverted lock names the old Nexus image. On Compose with a local build it does not: `deploy` uses the
+3. Revert the stack-and-lock commit, both files together, and deploy this environment. The reverted lock is the one
+   you deployed before the upgrade ([section 1](#1-get-a-bastion-build-that-knows-the-new-suite)). If `deploy` calls it
+   stale (BST-4001), another Bastion version wrote it: run `ferrum-bastion lock`, which now keeps the old suite, and
+   commit the result. Do that once and use the same lock for every environment. Do not run `lock` before the revert: it
+   refuses the downgrade (BST-2005) as long as the lock on disk names the newer suite.
+
+   The reverted lock names the old Nexus image. On Compose with a local build it does not: `deploy` uses the
    recorded build of the old version, and refuses when its tag names another image. The secrets must be
    the ones the backup was used with. If a Deployment has an autoscaler, its chart sets no replica count and
    `deploy` leaves it at 0: scale it to its minimum with `k scale`, then deploy again.
