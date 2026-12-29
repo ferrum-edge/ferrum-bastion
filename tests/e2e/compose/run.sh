@@ -119,7 +119,8 @@ cleanup() {
         docker logs --timestamps "$name" 2>&1 | redact > "$evidence/failure-$name.log" || true
       done
     fi
-    docker ps -aq --filter "label=com.docker.compose.project=$p" | while read -r id; do docker rm -f "$id" >/dev/null 2>&1 || true; done
+    # -v: the PostgreSQL image declares a volume, so its containers can hold an anonymous one without a project label.
+    docker ps -aq --filter "label=com.docker.compose.project=$p" | while read -r id; do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
     docker network ls -q --filter "label=com.docker.compose.project=$p" | while read -r id; do docker network rm "$id" >/dev/null 2>&1 || true; done
     docker volume ls -q --filter "label=com.docker.compose.project=$p" | while read -r id; do docker volume rm "$id" >/dev/null 2>&1 || true; done
   done
