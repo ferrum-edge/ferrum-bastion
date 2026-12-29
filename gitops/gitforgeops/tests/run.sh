@@ -152,6 +152,11 @@ if [ -n "${PYTHON_YAML:-}" ]; then
   expect_true "T6d reason records Nexus disabled" has t6d "Nexus enabled=false"
   run_bs t6e --stack "$fx/stack-gateway.yaml" --owner someone-else --gateway-url https://admin.acme.example:9443
   check "T6e a flag contradicting the stack is refused" 2 "$rc"
+  sed 's/^  suite: .*/  suite: 2026.12.1/' "$fx/stack-gateway.yaml" >"$work/stack-old-suite.yaml"
+  run_bs t6f --stack "$work/stack-old-suite.yaml" --gateway-url https://admin.acme.example:9443 --out "$work/t6f-layout"
+  check "T6f a stack whose suite pins another GitForgeOps release is refused" 3 "$rc"
+  expect_true "T6f refusal names both releases" has_err t6f "suite 2026.12.1, which pins GitForgeOps 1.4.0; this script sets up $GFO_TAG"
+  expect_true "T6f nothing was written" test ! -e "$work/t6f-layout"
   if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
     for f in "$fx"/*.yaml; do
       set +e

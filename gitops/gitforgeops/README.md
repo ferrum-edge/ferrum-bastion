@@ -72,7 +72,7 @@ BASTION_PYTHON=/path/to/python-with-pyyaml gitops/gitforgeops/bootstrap.sh --sta
 | `--visibility private\|internal\|public` | Default `private`. GitHub Environments on private repositories need Pro, Team or Enterprise; required reviewers on them need Enterprise (GitForgeOps `docs/quickstart.md` section 0). |
 | `--namespace NS` | Edge namespace the repository manages. Default `ferrum`. Used for overlay directories and for `ownership.namespaces` in exclusive mode. |
 | `--ownership-mode`, `--nexus-shares-namespace` | See the table above. |
-| `--stack FILE` | Reads `products.gitforgeops.repository.{owner,name,visibility}`, `.ownershipMode`, `.environments`, `products.edge.namespace` and Nexus enablement (profile defaults, `spec.products`, `environments[].overrides`). A flag that contradicts the stack is refused. Needs Python with PyYAML (`BASTION_PYTHON`, default `python3`). |
+| `--stack FILE` | Reads `products.gitforgeops.repository.{owner,name,visibility}`, `.ownershipMode`, `.environments`, `products.edge.namespace` and Nexus enablement (profile defaults, `spec.products`, `environments[].overrides`). A flag that contradicts the stack is refused, and so is a stack whose `spec.suite` pins another GitForgeOps release than this script. Needs Python with PyYAML (`BASTION_PYTHON`, default `python3`). |
 | `--reviewer LOGIN`, `--reviewer-team ORG/SLUG` | Required environment reviewers, passed to `bootstrap_repo_settings.py`. Upstream sets `prevent_self_review: true`, so this must be a second person. |
 | `--state-writer-app-id N` | The state-writer App (step 2). Required for `--execute`. |
 | `--out DIR` | Also write the planned `.gitforgeops/config.yaml`, `overlays/<env>/<ns>/proxies/.gitkeep` and an empty `resources/<ns>/` into `DIR` (new or empty). |
@@ -82,7 +82,7 @@ BASTION_PYTHON=/path/to/python-with-pyyaml gitops/gitforgeops/bootstrap.sh --sta
 | `--execute --i-understand-this-modifies-github` | Act; see below. |
 
 Exit codes: `0` plan printed (and validated) or execute finished · `2` usage or invalid input · `3` refused
-(ownership conflict, or one of the two execute flags without the other) · `4` the configuration failed
+(ownership conflict, a stack whose suite pins another GitForgeOps release, or one of the two execute flags without the other) · `4` the configuration failed
 upstream validation · `5` an execute step failed · `8` prerequisite missing.
 
 ## What the plan contains

@@ -14,8 +14,8 @@
 # calls a gateway admin API. See gitops/gitforgeops/README.md.
 #
 # Exit codes: 0 plan printed (and validated when asked) or execute finished · 2 usage or invalid input ·
-# 3 refused (ownership conflict, or --execute without its acknowledgement flag) · 4 the generated
-# .gitforgeops/config.yaml failed upstream validation · 5 an --execute step failed · 8 prerequisite missing.
+# 3 refused (ownership conflict, a stack whose suite pins another GitForgeOps release, or --execute without
+# its acknowledgement flag) · 4 the generated .gitforgeops/config.yaml failed upstream validation · 5 an --execute step failed · 8 prerequisite missing.
 set -euo pipefail
 
 # Pinned GitForgeOps release (catalog/products/gitforgeops.yaml; checked against the catalog at startup).
@@ -131,6 +131,11 @@ if [ -n "$stack" ]; then
   stack_facts="$("$py" -I "$script_dir/lib/read_stack.py" "$stack" "$repo_root/profiles")" \
     || die "$EXIT_PREREQ" "could not read $stack (see above; set BASTION_PYTHON to an interpreter with PyYAML)"
   fact() { printf '%s\n' "$stack_facts" | sed -n "s/^$1=//p"; }
+  # A GitForgeOps release supports only the Edge release of its own suite, and this script can copy one release.
+  suite="$(fact suite)" suite_file="$repo_root/catalog/releases/$(fact suite).yaml"
+  [ -n "$suite" ] && [ -f "$suite_file" ] || die "$EXIT_USAGE" "$stack: spec.suite '$suite' is not a suite of this catalog"
+  suite_gfo="$(sed -n '/^  products:/,/^  [a-z]/s/^    gitforgeops: *//p' "$suite_file" | tr -d "\"'")"
+  [ "v$suite_gfo" = "$GFO_TAG" ] || die "$EXIT_REFUSED" "$stack runs suite $suite, which pins GitForgeOps $suite_gfo; this script sets up $GFO_TAG, which does not support that suite's Edge. Move the stack to a suite with GitForgeOps $GFO_TAG first (docs/guides/upgrading.md), or run the bootstrap.sh of a Bastion release that pins v$suite_gfo"
   # Stack values fill unset flags; a flag that contradicts the stack is refused rather than silently winning.
   merge() {
     local flag="$1" current="$2" from_stack="$3"
