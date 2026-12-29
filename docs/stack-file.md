@@ -153,7 +153,7 @@ Ferrum Anvil, the test client that verify runs.
 | `engine` | `postgres` \| `mysql` \| `sqlite` \| `mongodb` | required | database engine; which ones a product supports is in the catalog (BST-2020, BST-2021), and compose targets take postgres, and sqlite for Nexus (BST-3067) |
 | `ownership` | `managed` \| `referenced` | required | managed: Bastion runs the database (postgres or sqlite, for evaluation; not on vm targets); referenced: an existing database at url |
 | `version` | string |  | not used by Bastion; the suite pins the image of a managed PostgreSQL |
-| `url` | [Secret reference](#secret-reference) |  | connection URL; required with ownership referenced and another engine than sqlite (BST-3040), never generated (BST-3047) |
+| `url` | [Secret reference](#secret-reference) |  | connection URL; needed for a referenced database that an enabled product uses, sqlite excepted (BST-3040), and cannot be `generate` (BST-3047) |
 | `storageSize` | string | `1Gi` for Nexus on SQLite, `2Gi` for PostgreSQL | kubernetes targets: size of the volume of Nexus on SQLite or of the managed PostgreSQL. Edge and Nexus share one managed PostgreSQL volume, which gets the size set for Edge's database, else the one set for Nexus's |
 
 ## spec.secrets
@@ -175,7 +175,7 @@ Where each secret value lives.
 | `nexusSecretKey` | [Secret reference](#secret-reference) |  | NEXUS_SECRET_KEY, which encrypts settings in the Nexus database: at least 32 characters, and losing it makes them unreadable; required with Nexus |
 | `nexusBootstrapToken` | [Secret reference](#secret-reference) |  | NEXUS_BOOTSTRAP_TOKEN, with which the first administrator is created; recommended (BST-3049) |
 | `nexusSmtpPassword` | [Secret reference](#secret-reference) |  | NEXUS_SMTP_PASSWORD, the password of nexus.smtp.username; required with it |
-| `postgresPassword` | [Secret reference](#secret-reference) |  | password of the managed PostgreSQL; required when a database is managed PostgreSQL |
+| `postgresPassword` | [Secret reference](#secret-reference) |  | password of the managed PostgreSQL; required when an enabled product uses a managed PostgreSQL database |
 
 ## spec.observability
 
@@ -365,7 +365,7 @@ Where a secret value lives. Exactly one source.
 | `externalSecret.property` | string | the whole entry | field of the entry |
 | `aws` | object |  | AWS Secrets Manager; read with the aws CLI, or by Edge itself for an Edge secret on a vm target |
 | `aws.secretId` | string | required | name or ARN of the secret |
-| `aws.jsonKey` | string | the whole string | field to take when the secret's string is a JSON object |
+| `aws.jsonKey` | string | the whole string | field to take when the secret's string is a JSON object; its value must be a string (BST-6106) |
 | `aws.region` | string | that of the aws CLI | region passed to the aws CLI; Edge on a VM uses the host's own AWS configuration instead (BST-4108) |
 | `azure` | object |  | Azure Key Vault; read with the az CLI, or by Edge itself for an Edge secret on a vm target |
 | `azure.vaultName` | string | required | name of the vault, without .vault.azure.net |

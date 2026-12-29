@@ -265,7 +265,7 @@ impl<'a> Resolver<'a> {
                             .ok_or_else(|| {
                                 BastionError::failure(
                                     "BST-6106",
-                                    format!("{what}: JSON key '{k}' not found"),
+                                    format!("{what}: JSON key '{k}' not found, or its value is not a string"),
                                 )
                             })?;
                         SecretValue::new(s.to_string())
@@ -594,6 +594,28 @@ mod tests {
             assert!(!l.contains("-value-1234"), "value leaked into argv: {l}");
         }
         assert!(fake.calls().iter().all(|c| c.sensitive_stdout));
+    }
+
+    #[test]
+    fn an_aws_json_key_must_hold_a_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let aws = SecretRef::Aws(AwsRef {
+            secret_id: "prod/ferrum".into(),
+            json_key: Some("jwt".into()),
+            region: None,
+        });
+        for (secret, why) in [
+            ("no json", "is not JSON"),
+            ("{\"other\": \"value\"}", "'jwt' not found"),
+            ("{\"jwt\": 12345}", "not a string"),
+        ] {
+            let fake = FakeRunner::new();
+            fake.ok(&["aws", "secretsmanager"], secret);
+            let r = Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"));
+            let e = r.resolve("a", &aws).unwrap_err();
+            assert_eq!(e.code, "BST-6106", "{secret}");
+            assert!(e.message.contains(why), "{}", e.message);
+        }
     }
 
     #[test]

@@ -720,13 +720,13 @@ Every code of the CLI:
 | BST-3025 | two targets of the stack select the same remote state (bucket and key, storage account, container and key, or bucket and prefix), as OpenTofu resolves it in the default workspace Bastion uses: an s3 `workspace_key_prefix` does not make two states distinct |
 | BST-3026 | an environment's `overrides` set `products.nexus.image`: the lockfile pins one Nexus image for the whole stack, so set it in the stack spec only |
 | BST-3030 / 3031 / 3032 / 3033 | protected environments: Foundry or Nexus on Kubernetes needs Edge admin TLS / no `generate` secrets with Compose or VM targets / no managed (evaluation) database on Kubernetes / cp-dp gRPC needs TLS |
-| BST-3040 | a secret that the configuration requires, or the `url` of a referenced database, is not declared |
+| BST-3040 | a secret that the configuration requires, or the `url` of a referenced database that an enabled product uses (not SQLite), is not declared |
 | BST-3041 | `kubernetes` and `externalSecret` references work only in environments whose targets are all Kubernetes; `edgeDpAdminJwt` may use them wherever no VM data plane needs it |
 | BST-3042 / 3043 | one Kubernetes Secret takes some keys from an existing Secret and others from another source / its `kubernetes` references name different Secrets or another key than the chart reads, or `externalSecret` references are mixed with values Bastion would write |
-| BST-3044 | the managed PostgreSQL needs a `postgresPassword` that Bastion can read, to build the database URLs |
+| BST-3044 | an enabled product uses the managed PostgreSQL, which needs a `postgresPassword` that Bastion can read, to build the database URLs |
 | BST-3045 | the viewer JWT secret differs from the admin and CP/DP secrets; the data-plane admin JWT secret (`edgeDpAdminJwt`) differs from the admin, CP/DP and viewer secrets (by reference in `validate`, by value in `deploy`) and is not read from `ferrum-edge-credentials` |
 | BST-3046 | `edgeCpDpJwt` must differ from `edgeAdminJwt` |
-| BST-3047 | the `url` of a referenced database cannot be `generate` |
+| BST-3047 | the `url` of a referenced database that an enabled product uses (not SQLite) cannot be `generate` |
 | BST-3048 | the existing Secret that supplies `foundryOidcClientSecret` must also hold the key `client-id` (warning) |
 | BST-3049 | `nexusBootstrapToken` is recommended with Nexus (warning) |
 | BST-3050 | `products.edge.env` holds a name that Bastion sets from a stack field, or one that carries secret material |
@@ -811,7 +811,7 @@ Every code of the CLI:
 | BST-6100 / 6101 / 6102 | the CLI of a secret store is not installed / could not be started / could not read the secret |
 | BST-6103 / 6104 | the variable of an `env` reference is not set / the file of a `file` reference cannot be read |
 | BST-6105 | Bastion needs the value of a secret whose reference (`kubernetes`, `externalSecret`) leaves it in the cluster |
-| BST-6106 | an `aws` reference with `jsonKey`: the secret is not JSON, or has no such key |
+| BST-6106 | an `aws` reference with `jsonKey`: the secret is not JSON, has no such key, or the value of the key is not a string |
 | BST-6107 / 6108 / 6109 | a secret value is empty / contains a newline / contains a quote or newline that a Compose env file cannot hold |
 | BST-6110 | an existing Kubernetes Secret that the stack refers to is not in the target's namespace |
 | BST-6112 | the `nexusSecretKey` is shorter than the 32 characters Nexus requires, or the resolved `foundryOidcCookieSecret` is not 16, 24 or 32 bytes (raw or base64url-decoded), so oauth2-proxy would not start; only its length is reported |
