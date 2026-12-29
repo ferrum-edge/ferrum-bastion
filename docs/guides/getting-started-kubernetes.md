@@ -190,7 +190,7 @@ How they are written:
   a referenced Secret (BST-3042, BST-3043).
 - **`externalSecret` references** render `ExternalSecret` objects (`external-secrets.io/v1`) into
   `manifests/external-secrets.yaml`, targeting the same Secret names. External Secrets Operator
-  then owns the whole Secret, so all keys of one Secret must come from it (BST-3043).
+  then owns the whole Secret, so all secret references of one Secret must use it (BST-3043).
 
 The generated admin certificate covers the admin Service names, `localhost` and `127.0.0.1`. A
 generated frontend certificate covers only the in-cluster Service names, `localhost` and

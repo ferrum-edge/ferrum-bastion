@@ -59,7 +59,7 @@ Ferrum Edge, the gateway.
 | `enabled` | boolean | `true` | deploy Edge |
 | `variant` | `default` | `default` | image variant from the catalog |
 | `mode` | `file` \| `database` \| `cp-dp` | `file` | file: resources from configFile; database: resources in a database; cp-dp: control planes with a database and data planes that follow them |
-| `namespace` | string | `ferrum` | FERRUM_NAMESPACE, the Edge namespace that the deployment serves |
+| `namespace` | string | `ferrum` | FERRUM_NAMESPACE, the Edge namespace that the deployment serves; an instance fleet takes its blueprint's variable instead (`ferrum_namespace` on AWS, `namespace` on Azure and Google Cloud) |
 | `replicas` | integer, 1 to 1000 | `1` | kubernetes targets: replicas of the gateway, or of the control plane in cp-dp mode; with SQLite it must be 1 on every target type (BST-3005) |
 | `dataPlane` | object |  | settings of the data planes in cp-dp mode |
 | `dataPlane.replicas` | integer, 1 to 1000 | products.edge.replicas | kubernetes targets: replicas of the data plane |
@@ -107,7 +107,7 @@ Ferrum Nexus, the developer portal.
 |---|---|---|---|
 | `enabled` | boolean | `false` | deploy Nexus |
 | `database` | string |  | key into spec.databases; required when Nexus is enabled (BST-3007) |
-| `publicUrl` | `http(s)://` URL | `https://<hostname>`; without a hostname, the published loopback port on compose targets | NEXUS_PUBLIC_URL, the portal's public origin |
+| `publicUrl` | `http(s)://` URL | `https://<hostname>`; without a hostname, the published loopback port on compose targets and `http://127.0.0.1:8787` on kubernetes targets of the `local` profile. All other targets need one of the two fields | NEXUS_PUBLIC_URL, the portal's public origin |
 | `hostname` | host name |  | public host name, used for publicUrl when that is not set |
 | `image` | object |  | digest-pinned Nexus image, locked once for the whole stack: environment overrides may not set it (BST-3026) |
 | `image.reference` | string | required | repository and digest of the image |
@@ -154,7 +154,7 @@ Ferrum Anvil, the test client that verify runs.
 | `ownership` | `managed` \| `referenced` | required | managed: Bastion runs the database (postgres or sqlite, for evaluation; not on vm targets); referenced: an existing database at url |
 | `version` | string |  | not used by Bastion; the suite pins the image of a managed PostgreSQL |
 | `url` | [Secret reference](#secret-reference) |  | connection URL; required with ownership referenced and another engine than sqlite (BST-3040), never generated (BST-3047) |
-| `storageSize` | string | `1Gi` for Nexus on SQLite, `2Gi` for PostgreSQL | kubernetes targets: size of the volume of Nexus on SQLite or of the managed PostgreSQL |
+| `storageSize` | string | `1Gi` for Nexus on SQLite, `2Gi` for PostgreSQL | kubernetes targets: size of the volume of Nexus on SQLite or of the managed PostgreSQL. Edge and Nexus share one managed PostgreSQL volume, which gets the size set for Edge's database, else the one set for Nexus's |
 
 ## spec.secrets
 
@@ -317,7 +317,7 @@ Order and pace of a deployment.
 | `maxParallel` | integer, 1 to 64 | `4` | targets of one wave that deploy at the same time; --max-parallel wins |
 | `waves` | list of lists of DNS label | one list with all targets | lists of target names, deployed one list after the other; targets in no list follow after them. In cp-dp mode every list, the implicit one too, becomes two waves when it has both kinds: first the targets that run a control plane, then the others |
 | `haltOnFailure` | boolean | `true` | do not start the next wave after a failed one |
-| `healthTimeoutSeconds` | integer, 10 to 7200 | `600` | timeout of each command and health wait; OpenTofu and Terraform get at least 1800. With --timeout, that value applies to all of them instead |
+| `healthTimeoutSeconds` | integer, 10 to 7200 | `600` | timeout of each command and health wait. Helm and `compose up` processes get up to 60 more, the Ansible deployment gets it once per host, OpenTofu and Terraform get at least 1800, and probes and Anvil have limits of their own. --timeout replaces this value, that minimum included |
 | `pauseBetweenWavesSeconds` | integer, 0 to 86400 | `0` | wait between two waves, those of one list included |
 
 ## spec.environments.maintenanceWindow
@@ -397,8 +397,8 @@ spec:
     postgresPassword: {sops: {file: secrets.enc.yaml, key: postgres.password}}
 ```
 
-Two more sources leave the value in the cluster, on Kubernetes targets only (BST-3041). A Secret that has one key
-from `externalSecret` needs all its keys from there (BST-3043):
+Two more sources leave the value in the cluster, on Kubernetes targets only (BST-3041). A Kubernetes Secret with one
+key from `externalSecret` needs all its secret references from there (BST-3043):
 
 ```yaml
 spec:

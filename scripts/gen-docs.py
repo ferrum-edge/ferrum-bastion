@@ -270,8 +270,8 @@ spec:
     postgresPassword: {sops: {file: secrets.enc.yaml, key: postgres.password}}
 ```
 
-Two more sources leave the value in the cluster, on Kubernetes targets only (BST-3041). A Secret that has one key
-from `externalSecret` needs all its keys from there (BST-3043):
+Two more sources leave the value in the cluster, on Kubernetes targets only (BST-3041). A Kubernetes Secret with one
+key from `externalSecret` needs all its secret references from there (BST-3043):
 
 ```yaml
 spec:

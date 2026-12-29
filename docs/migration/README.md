@@ -83,7 +83,7 @@ integrations/migration/onboard.sh --teardown --name shop
 | `--secret-env-file F` | Env file with secret settings the evaluation needs. Must have no group or other permissions (`chmod 600`). Never printed. |
 | `--edge-image REPO@sha256:D` | Override the catalog image (for example a mirror). Must be digest-pinned. |
 | `--acceptance auto\|anvil\|curl` | Step 6 tool. Default `auto`: Anvil if installed, otherwise curl. |
-| `--ready-timeout S` | How long step 5 waits for the evaluation gateway. Default 90 on the container path. On the `ferrum-bastion` path a given value becomes `--timeout`, which limits each external command; without it the CLI's own default (600) applies. |
+| `--ready-timeout S` | How long step 5 waits for the evaluation gateway. Default 90 on the container path. On the `ferrum-bastion` path a given value becomes `--timeout`, the timeout of its external commands (exceptions: `cli/README.md`); without it the CLI's own default (600) applies. |
 | `--probe-timeout S` | Timeout of each curl probe in step 6. Default 10. |
 | `--teardown-after` | Remove the evaluation container and network after step 6. |
 

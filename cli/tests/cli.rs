@@ -456,6 +456,37 @@ fn a_load_test_uses_the_openapi_document_of_the_caller() {
     );
 }
 
+/// Edge and Nexus keep their databases on one PostgreSQL volume: Edge's size wins, and that of Nexus
+/// counts when Edge's has none.
+#[test]
+fn one_size_applies_to_the_shared_postgres_volume() {
+    let size = |edge: &str| {
+        let f = Fixture::new("kubernetes-api-management");
+        let managed = "engine: postgres, ownership: managed";
+        edit(
+            &f,
+            "  products:\n",
+            &format!(
+                "  databases:\n    edge: {{{managed}{edge}}}\n    nexus: {{{managed}, storageSize: 20Gi}}\n  products:\n"
+            ),
+        );
+        json(&f, &["lock"]);
+        let out = f.dir.join("out");
+        let dir = out.display().to_string();
+        let (code, doc) = json(&f, &["render", "--env", "staging", "--out", &dir]);
+        assert_eq!(code, 0, "{doc:#}");
+        let values = common::files_under(&out)
+            .into_iter()
+            .find(|p| p.ends_with("values/ferrum-postgres.yaml"))
+            .unwrap();
+        let text = std::fs::read_to_string(out.join(values)).unwrap();
+        let line = text.lines().find(|l| l.trim().starts_with("size:"));
+        line.unwrap().trim().to_string()
+    };
+    assert_eq!(size(", storageSize: 5Gi"), "size: 5Gi");
+    assert_eq!(size(""), "size: 20Gi");
+}
+
 #[test]
 fn missing_env_and_unknown_target_are_usage_errors() {
     let f = Fixture::new("kubernetes-api-management");
