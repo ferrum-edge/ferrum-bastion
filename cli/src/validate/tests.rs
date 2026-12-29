@@ -634,6 +634,58 @@ fn cpdp(protected: bool, grpc: &str) -> Value {
     }})
 }
 
+/// The secret examples of the stack file reference, each in a stack that uses every secret.
+#[test]
+fn the_documented_secret_examples_are_valid() {
+    let reference = include_str!("../../../docs/stack-file.md");
+    let examples: Vec<&str> = reference
+        .split("```yaml\n")
+        .skip(1)
+        .filter_map(|b| b.split("```").next())
+        .filter(|b| b.starts_with("spec:\n  secrets:\n"))
+        .collect();
+    assert_eq!(examples.len(), 2);
+    let mut sources = BTreeSet::new();
+    for example in examples {
+        let mut p = cpdp(false, "generated");
+        p["spec"]["products"]["foundry"] = json!({"enabled": true, "authMode": "trusted-proxy"});
+        p["spec"]["products"]["nexus"] = json!({
+            "enabled": true, "database": "nexus", "publicUrl": "https://n.example.com",
+            "image": {"reference": "registry.example.com/nexus@sha256:".to_string() + &"1".repeat(64)},
+            "smtp": {"host": "smtp.example.com", "from": "n@example.com", "username": "nexus"},
+        });
+        p["spec"]["databases"]["nexus"] = json!({"engine": "postgres", "ownership": "managed"});
+        p["spec"]["products"]["edge"]["backendAllowIps"] = json!("public");
+        for name in [
+            "edgeBasicAuthHmac",
+            "foundryTrustedProxy",
+            "nexusSecretKey",
+            "nexusSmtpPassword",
+            "postgresPassword",
+        ] {
+            p["spec"]["secrets"][name] = json!({"env": name.to_uppercase()});
+        }
+        p["spec"]["environments"][0]["targets"] = json!([{"name": "eu", "type": "kubernetes",
+            "kubernetes": {"context": "c", "namespace": "ferrum"}}]);
+        let documented: Value = serde_norway::from_str(example).unwrap();
+        for (name, source) in documented["spec"]["secrets"].as_object().unwrap() {
+            p["spec"]["secrets"][name] = source.clone();
+            sources.extend(source.as_object().unwrap().keys().cloned());
+        }
+        let f = fixture(p);
+        let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+        let e: Vec<_> = found.iter().filter(|d| d.is_error()).collect();
+        assert!(e.is_empty(), "{e:#?}\n{example}");
+        let eff = crate::load::effective(&f.loaded, &Catalog::load().unwrap(), "prod").unwrap();
+        let used = used_secrets(&eff);
+        for name in documented["spec"]["secrets"].as_object().unwrap().keys() {
+            assert!(used.contains(name.as_str()), "{name} is not used");
+        }
+    }
+    // Every source has an example.
+    assert_eq!(sources.len(), 10, "{sources:?}");
+}
+
 #[test]
 fn cp_dp_rules() {
     assert!(has(&errors(cpdp(true, "disabled")), "BST-3033"));

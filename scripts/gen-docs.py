@@ -254,7 +254,7 @@ FerrumStack`), generated from [the JSON Schema](../schemas/ferrum-stack.v1alpha1
   [`examples/`](../examples/) hold complete stack files.
 
 """
-SECRET_EXAMPLES = """One example per source, for `spec.secrets`, `spec.databases.<name>.url` and `keyFile` (see
+SECRET_EXAMPLES = """Examples per source, for `spec.secrets`, `spec.databases.<name>.url` and `keyFile` (see
 [secrets](security/secrets.md) for where the values go):
 
 ```yaml
@@ -263,13 +263,21 @@ spec:
     edgeAdminJwt: {generate: {}}
     edgeCpDpJwt: {env: FERRUM_CP_DP_JWT}
     edgeDpAdminJwt: {file: secrets/dp-admin.jwt}
-    edgeBasicAuthHmac: {kubernetes: {name: my-edge-secrets, key: hmac}}
-    edgeMetricsBearer: {externalSecret: {storeName: my-store, remoteKey: ferrum/edge, property: bearer}}
     foundryTrustedProxy: {aws: {secretId: ferrum/foundry, jsonKey: trusted-proxy, region: eu-west-1}}
     nexusSecretKey: {azure: {vaultName: my-vault, secretName: nexus-secret-key}}
     nexusBootstrapToken: {gcp: {project: my-project, secret: nexus-bootstrap, version: "3"}}
     nexusSmtpPassword: {vault: {path: secret/ferrum/nexus, field: smtp-password}}
     postgresPassword: {sops: {file: secrets.enc.yaml, key: postgres.password}}
+```
+
+Two more sources leave the value in the cluster, on Kubernetes targets only (BST-3041). A Secret that has one key
+from `externalSecret` needs all its keys from there (BST-3043):
+
+```yaml
+spec:
+  secrets:
+    edgeBasicAuthHmac: {kubernetes: {name: my-edge-secrets, key: hmac}}
+    edgeDpAdminJwt: {externalSecret: {storeName: my-store, remoteKey: ferrum/edge-dp, property: admin-jwt}}
 ```
 """
 
