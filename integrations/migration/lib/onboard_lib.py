@@ -418,7 +418,7 @@ def catalog_image(edge_yaml: str, version: str) -> None:
 
 
 def write_stack(args: list[str]) -> None:
-    (out_path, name, org, conf_path, platform, http_port, https_port, tls_mode) = args
+    (out_path, name, org, conf_path, platform, http_port, https_port, tls_mode, *container_only) = args
     conf = read_conf(conf_path)
     ok, _reasons, passthrough = stack_expressible(conf)
     edge: dict = {
@@ -472,8 +472,8 @@ def write_stack(args: list[str]) -> None:
         "# Never protected, never production. migration/resources.yaml is customer content produced by\n"
         "# ferrum-migration; Bastion only mounts it (ADR-0005).\n"
     )
-    if not ok:
-        header += ("# NOTE: this ferrum.conf sets listener or other settings the stack cannot express exactly\n"
+    if not ok or container_only:
+        header += ("# NOTE: this evaluation has settings or options the stack cannot express exactly\n"
                    "# (see 05-evaluation/deploy-path.txt); onboard.sh therefore ran the evaluation container\n"
                    "# directly with ferrum.env instead of `ferrum-bastion deploy`.\n")
     with open(out_path, "w", encoding="utf-8") as fh:
@@ -481,9 +481,13 @@ def write_stack(args: list[str]) -> None:
         yaml.safe_dump(stack, fh, sort_keys=False)
 
 
-def expressible(conf_path: str) -> None:
-    ok, reasons, _ = stack_expressible(read_conf(conf_path))
-    print("yes" if ok else "no")
+def expressible(conf_path: str, container_only: list[str]) -> None:
+    """Print yes or no, then the reasons for no. `container_only` holds the onboard.sh options given
+    that only the evaluation container can apply."""
+    _ok, reasons, _ = stack_expressible(read_conf(conf_path))
+    reasons += [f"{option} cannot be passed on to ferrum-bastion; only the evaluation container applies it"
+                for option in container_only]
+    print("no" if reasons else "yes")
     for r in reasons:
         print(r)
 
@@ -561,7 +565,7 @@ def main(argv: list[str]) -> None:
         elif cmd == "stack":
             write_stack(args)
         elif cmd == "expressible":
-            expressible(args[0])
+            expressible(args[0], args[1:])
         elif cmd == "anvil-results":
             anvil_results(args[0], args[1])
         elif cmd == "sha256":
