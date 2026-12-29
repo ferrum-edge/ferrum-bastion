@@ -122,6 +122,10 @@ held 18 tables of Edge and 33 of Nexus with data. The restores ran with `pg_rest
 stopped at the first command that failed; none did. Durations of `deploy` in round 2: Compose A 6 s (fails), 4 s, 7 s
 (back); kind 170 s (fails), 18 s, 22 s (back).
 
+The program without a local edit, built after this record had put 2026.12.1 into `upgradeFrom` (commit
+`1f5bb08`), accepted both locks of each round 2 stack (`lock --check` exit 0). `lock` moved both stacks from 2026.12.1
+to 2026.12.2 (exit 0) and wrote the same files, byte for byte.
+
 ### What the runs showed
 
 - **The error is clear.** Nexus says: "This database needs schema migrations this release ships
@@ -184,9 +188,9 @@ networks and volumes that carry the stack's name:
 |---|---|---|
 | Compose B | 0 | nothing |
 | Compose C, production, then staging | 0, 0 | nothing |
+| Compose A, after round 2 | 0 | nothing |
+| kind, after round 2 | 0 | nothing: the namespace `ferrum` is gone, and no persistent volume or cluster role with the stack's name exists |
 | VM | `destroy` was not run at the end: the two systemd containers and the database container were removed with their volumes | nothing |
-
-Compose A and kind stay up until the last checks of this branch have passed.
 
 ## Not covered
 
