@@ -432,8 +432,8 @@ Examples:
   `ferrum-foundry` and `ferrum-nexus` (assuming referenced external databases for production; for an
   environment using managed PostgreSQL, add a `HelmRelease` for `ferrum-postgres` pointing at
   `helm/charts/bastion-postgres` and `values/ferrum-postgres.yaml` before Edge and Nexus, without
-  destructive remediation) where Foundry and Nexus depend on Edge and Nexus has no upgrade
-  remediation; a `Kustomization` for the manifests with `prune: false`.
+  destructive remediation) where Foundry and Nexus depend on Edge, and Edge and Nexus have no upgrade
+  remediation, because an older version refuses a migrated database; a `Kustomization` for the manifests with `prune: false`.
 
 Before you use them:
 

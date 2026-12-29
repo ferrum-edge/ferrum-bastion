@@ -219,7 +219,7 @@ networkPolicy: {enabled: true}
 ```yaml
 image: {repository: docker.io/library/postgres, digest: "sha256:..."}   # the image the suite pins (ADR-0012)
 existingSecret: ferrum-postgres-credentials   # key: postgres-password
-databases: [ferrum, nexus]                     # created at first start
+databases: [ferrum, nexus]                     # missing ones are created at every pod start
 persistence: {enabled: true, size: 2Gi, storageClass: ""}
 resources: {}
 commonLabels: {}
@@ -322,7 +322,7 @@ Variables the CLI writes (role defaults document the rest):
 ```yaml
 bastion_stack: ""                 # labels and paths
 bastion_environment: ""
-ferrum_edge_version: "1.4.0"
+ferrum_edge_version: "1.5.0"
 ferrum_edge_install_method: binary          # binary | container
 ferrum_edge_binary_url: ""                  # from the lock (release asset URL for the host arch)
 ferrum_edge_binary_sha256: {x86_64: "", aarch64: ""}

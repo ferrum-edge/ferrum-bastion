@@ -33,8 +33,8 @@
 # See docs/migration/README.md for the full guide.
 set -euo pipefail
 
-readonly MIGRATION_VERSION="1.4.0"   # catalog/products/migration.yaml (suite 2026.12.1)
-readonly EDGE_VERSION="1.4.0"        # catalog/products/edge.yaml
+readonly MIGRATION_VERSION="1.5.0"   # catalog/products/migration.yaml (suite 2026.12.2)
+readonly EDGE_VERSION="1.5.0"        # catalog/products/edge.yaml
 readonly EXIT_USAGE=2 EXIT_MIGRATE=3 EXIT_REVIEW=4 EXIT_VALIDATE=5 EXIT_DEPLOY=6 EXIT_ACCEPT=7 EXIT_PREREQ=8
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -769,7 +769,9 @@ done <"$cfg/routes.list"
 column -t -s "$(printf '\t')" "$results" >&2 2>/dev/null || cat "$results" >&2
 acc_label="curl route probes (Anvil not used)"
 if [ "$tool" = anvil ] && [ "$anvil_n" -gt 0 ]; then
-  acc_label="Anvil 1.4.0 via integrations/anvil/run-acceptance.sh for $anvil_n route(s) (run-acceptance exit $anvil_rc), curl route probes for the others"
+  # The version that ran: run-acceptance.sh only warns when it is not the catalog's.
+  anvil_version="$("$anvil_bin" --version 2>/dev/null | sed -n '1s/^anvil \([0-9A-Za-z.+-]*\).*/\1/p' || true)"
+  acc_label="Anvil ${anvil_version:-of unknown version} via integrations/anvil/run-acceptance.sh for $anvil_n route(s) (run-acceptance exit $anvil_rc), curl route probes for the others"
 elif [ "$tool" = anvil ]; then
   acc_label="curl route probes (the generated Anvil suite had no route to carry; Anvil not run)"
 fi

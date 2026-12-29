@@ -2,6 +2,7 @@
 
 Run with `python3 -I read_stack.py STACK PROFILES_DIR`. Prints `key=value` lines and nothing else:
 
+  suite              spec.suite
   nexus_enabled      true|false  effective over profile defaults, spec.products and every
                                  environment's overrides.products (true if any environment enables it)
   nexus_reason       where that answer came from (no spaces)
@@ -25,6 +26,7 @@ except ImportError:  # pragma: no cover - reported to the caller
     sys.exit(8)
 
 SAFE = {
+    "suite": re.compile(r"^[0-9]{4}\.[0-9]{2}\.[0-9]+$"),
     "owner": re.compile(r"^[A-Za-z0-9-]{1,39}$"),
     "repo": re.compile(r"^[A-Za-z0-9._-]{1,100}$"),
     "visibility": re.compile(r"^(private|internal|public)$"),
@@ -131,6 +133,7 @@ def main():
         edge_ns = dig(defaults, "edge", "namespace")
 
     out = {
+        "suite": safe("suite", spec.get("suite")),
         "nexus_enabled": "true" if nexus else "false",
         "nexus_reason": reason,
         "gfo_enabled": "unset" if enabled is None else ("true" if enabled else "false"),

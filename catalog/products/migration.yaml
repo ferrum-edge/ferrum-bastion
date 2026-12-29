@@ -15,6 +15,25 @@ spec:
     - product: edge
       interface: "ferrum-edge validate --settings ferrum.conf --spec resources.yaml"
   versions:
+    - version: 1.5.0
+      tag: v1.5.0
+      commit: 8f8cd20631742f27e1c3cccc36e0fcd380d073f6
+      released: '2026-12-29'
+      contracts: none
+      distribution:
+        pypi: ferrum-migration==1.5.0
+        python: '>=3.11'
+        wheel:
+          asset: ferrum_migration-1.5.0-py3-none-any.whl
+          sha256: 877239cdeabea33528ae479eaff95c2ae2f943a890c6bf59865fb666e5adb3d3
+        sdist:
+          asset: ferrum_migration-1.5.0.tar.gz
+          sha256: e18f6cae404ee3c47a8a0bf266b7214a7a722dae90e5b4dacd7ec419b4ae7697
+        checksumsAsset: SHA256SUMS
+      requires:
+        edge: 1.5.0
+      declaredIn:
+        - README.md (prose, confirmed by the maintainer)
     - version: 1.4.0
       tag: v1.4.0
       commit: 095d90f008ca62b10c0732fecd26a97ce6744e1e

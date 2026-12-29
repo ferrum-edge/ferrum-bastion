@@ -3,7 +3,7 @@
 #
 #   bootstrap.sh --owner OWNER --repo NAME --environments ENV[,ENV...] --gateway-url [ENV=]https://URL [options]
 #
-# Default mode is --dry-run: it prints, for GitForgeOps v1.4.0, the copy-at-release-commit steps, the
+# Default mode is --dry-run: it prints, for GitForgeOps v1.5.0, the copy-at-release-commit steps, the
 # bootstrap_repo_settings.py invocations, the environment secret NAMES, and the .gitforgeops/config.yaml it
 # would commit. A dry run changes nothing and makes no network call. Acting needs BOTH --execute and
 # --i-understand-this-modifies-github; either one alone is refused (exit 3).
@@ -14,14 +14,14 @@
 # calls a gateway admin API. See gitops/gitforgeops/README.md.
 #
 # Exit codes: 0 plan printed (and validated when asked) or execute finished · 2 usage or invalid input ·
-# 3 refused (ownership conflict, or --execute without its acknowledgement flag) · 4 the generated
-# .gitforgeops/config.yaml failed upstream validation · 5 an --execute step failed · 8 prerequisite missing.
+# 3 refused (ownership conflict, a stack whose suite pins another GitForgeOps release, or --execute without
+# its acknowledgement flag) · 4 the generated .gitforgeops/config.yaml failed upstream validation · 5 an --execute step failed · 8 prerequisite missing.
 set -euo pipefail
 
 # Pinned GitForgeOps release (catalog/products/gitforgeops.yaml; checked against the catalog at startup).
-readonly GFO_TAG="v1.4.0"
-readonly GFO_SHA="0b3d0eb1b77e74097b4bf9b7e378f3c762c479bd"
-readonly GFO_DIGEST="sha256:a40290dce4a78b0cc2134f33aaff72ff18acf0932e03a256102d2411cfac5b13"
+readonly GFO_TAG="v1.5.0"
+readonly GFO_SHA="ba2233bb1cd99e78f045eb97510354894c8c8257"
+readonly GFO_DIGEST="sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428"
 readonly GFO_IMAGE="docker.io/ferrumedge/ferrum-edge-git-forge-ops@${GFO_DIGEST}"
 readonly GFO_UPSTREAM="https://github.com/ferrum-edge/ferrum-edge-git-forge-ops.git"
 readonly CONFIG_BRANCH="gitforgeops/bootstrap-config"
@@ -131,6 +131,11 @@ if [ -n "$stack" ]; then
   stack_facts="$("$py" -I "$script_dir/lib/read_stack.py" "$stack" "$repo_root/profiles")" \
     || die "$EXIT_PREREQ" "could not read $stack (see above; set BASTION_PYTHON to an interpreter with PyYAML)"
   fact() { printf '%s\n' "$stack_facts" | sed -n "s/^$1=//p"; }
+  # A GitForgeOps release supports only the Edge release of its own suite, and this script can copy one release.
+  suite="$(fact suite)" suite_file="$repo_root/catalog/releases/$(fact suite).yaml"
+  [ -n "$suite" ] && [ -f "$suite_file" ] || die "$EXIT_USAGE" "$stack: spec.suite '$suite' is not a suite of this catalog"
+  suite_gfo="$(sed -n '/^  products:/,/^  [a-z]/s/^    gitforgeops: *//p' "$suite_file" | tr -d "\"'")"
+  [ "v$suite_gfo" = "$GFO_TAG" ] || die "$EXIT_REFUSED" "$stack runs suite $suite, which pins GitForgeOps $suite_gfo; this script sets up $GFO_TAG, which does not support that suite's Edge. Move the stack to a suite with GitForgeOps $GFO_TAG first (docs/guides/upgrading.md), or run the bootstrap.sh of a Bastion release that pins v$suite_gfo"
   # Stack values fill unset flags; a flag that contradicts the stack is refused rather than silently winning.
   merge() {
     local flag="$1" current="$2" from_stack="$3"

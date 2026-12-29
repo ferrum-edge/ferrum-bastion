@@ -5,7 +5,7 @@ metadata:
   name: acme-gw-plain
   organization: acme
 spec:
-  suite: 2026.12.1
+  suite: 2026.12.2
   profile: gateway
   products:
     gitforgeops:
