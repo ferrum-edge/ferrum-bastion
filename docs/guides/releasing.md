@@ -22,7 +22,7 @@ How 1.4.0, the first release, went on 2026-12-26:
   with the corrected `release.py`, and then did step 5, also with the corrected script. The script at the
   commit of `v1.4.0` still has the mistake.
 
-The corrected job has not run in a workflow yet. Watch it at the next release.
+The corrected job runs for the first time with the tag `v1.5.0`: watch it.
 
 ## 1. Prepare
 
@@ -51,8 +51,8 @@ of the run shows the release notes.
 
 ```bash
 git switch main && git pull --ff-only
-git tag -a v1.4.0 -m "Ferrum Bastion 1.4.0"      # the version from step 1
-git push origin v1.4.0
+git tag -a v1.5.0 -m "Ferrum Bastion 1.5.0"      # the version from step 1
+git push origin v1.5.0
 ```
 
 The last job, **Draft GitHub release**, creates the draft with eleven files (five archives, four SBOMs,
@@ -97,11 +97,11 @@ Nothing publishes the draft automatically. Before you do:
 
 For step 2 the machine needs Git, Python 3.10 or later, `cosign` 3 or later and `gh`, signed in as someone who may
 write to the repository, because GitHub shows drafts to nobody else. Set `COMMIT` to the full commit you
-meant to release, from the machine where you made the tag (`git rev-parse "v1.4.0^{commit}"`), not from
+meant to release, from the machine where you made the tag (`git rev-parse "v1.5.0^{commit}"`), not from
 the draft:
 
 ```bash
-VERSION=1.4.0
+VERSION=1.5.0
 COMMIT=
 (
   set -eu

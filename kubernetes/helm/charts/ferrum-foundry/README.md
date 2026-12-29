@@ -1,13 +1,14 @@
 # ferrum-foundry (Bastion bridge chart)
 
-Deploys [Ferrum Foundry](https://github.com/ferrum-edge/ferrum-foundry) v1.4.0 (commit
-`bc1e78a0b7f2afbe19eb257d1845a6d3799cd263`), the admin UI/BFF for Ferrum Edge. Upstream publishes
+Deploys [Ferrum Foundry](https://github.com/ferrum-edge/ferrum-foundry) v1.5.0 (commit
+`@@FOUNDRY_COMMIT@@`), the admin UI/BFF for Ferrum Edge. Upstream publishes
 an image but no Helm chart; this chart is a thin Bastion-owned bridge that only maps documented
 upstream settings (`server/config.ts`) to Kubernetes objects. Every environment variable it sets is
 cited in `templates/deployment.yaml`.
 
 It is usable without Bastion: install it with your own values file (examples below and in `ci/`).
-The Bastion CLI sets only the keys of render contract section 3.2.
+`docs/architecture/render-contract.md`, section 3.2, lists most of the keys that the Bastion CLI sets;
+`cli/src/render/kubernetes.rs` has all of them.
 
 ## What it renders
 

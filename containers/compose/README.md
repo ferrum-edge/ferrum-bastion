@@ -255,9 +255,11 @@ overlay's nginx and oauth2-proxy.
   bind mount pins the old inode after an atomic rename, so `docker compose kill -s HUP edge` only sees
   in-place edits, which upstream warns against. The file must be readable by UID 65532 (0644 on
   Docker Desktop/colima shares; Edge logs a world-readable warning).
-- Upgrade: change image digests in `bastion.env`, back up first (Edge `GET /backup`, `pg_dump`, Nexus
-  database), then `up -d --wait`. Nexus schema upgrades need `node server/dist/db/migrate-cli.js` from
-  the new image with Nexus stopped (ferrum-nexus `docs/operations.md`).
+- Upgrade: stop Nexus, back up the Edge and Nexus databases together (`pg_dump`), and only then change the image
+  digests in `bastion.env` and run `up -d --wait edge`. Edge in database mode migrates its database when it starts, and
+  an older Edge or Nexus refuses a migrated database: the backup is the only way back. If the new Nexus release has
+  schema migrations, run `docker compose --env-file bastion.env run --rm --no-deps nexus node
+  server/dist/db/migrate-cli.js` before the full `up -d --wait` (ferrum-nexus `docs/operations.md`).
 - Remove: `docker compose --env-file bastion.env down` keeps volumes; `down -v` deletes all data.
 
 ## What is verified

@@ -301,7 +301,7 @@ class ReleaseTest(unittest.TestCase):
     def test_notes_carry_the_version_and_the_commit(self) -> None:
         text = self.notes.read_text()
         self.assertIn(f"\nVERSION={VERSION}\n", text)
-        self.assertNotIn("VERSION=1.4.0", text)
+        self.assertEqual(text.count("\nVERSION="), 1, "the version of the guide must not stay in the notes")
         self.assertIn(release.commit_marker(COMMIT), text)
         self.assertNotRegex(text, r"\]\((?!https://)", "a relative link does not work in release notes")
 

@@ -5,9 +5,8 @@ with the example stacks, the native bundles (Compose, Helm, Ansible, OpenTofu/Te
 and this documentation. You need no Git checkout and no Rust toolchain.
 
 A version exists only when it is listed on the
-[releases page](https://github.com/ferrum-edge/ferrum-bastion/releases). The first public release is
-1.4.0. Until it is listed there, and for anything newer than the latest release,
-[build from source](#build-from-source).
+[releases page](https://github.com/ferrum-edge/ferrum-bastion/releases). For anything newer than the latest
+release, [build from source](#build-from-source).
 
 ## Supported platforms
 
@@ -37,7 +36,7 @@ your platform, the bundles and the signed list of checksums, verifies them, and 
 for your user. Any failure stops it before anything is extracted or run, and leaves your shell open:
 
 ```bash
-VERSION=1.4.0
+VERSION=1.5.0
 (
   set -eu
   case "$(uname -s)-$(uname -m)" in

@@ -6,30 +6,54 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] - @@RELEASE_DATE@@
+
+New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products.
+
+**Before you update from 1.4.0:**
+
+- **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, and review and commit the
+  result. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the commands that
+  need a lock refuse one written by 1.4.0 (exit 3). With `promotesFrom`, production accepts the new lock after staging
+  ran it. On Kubernetes the next deployment restarts Foundry and Nexus.
+- **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
+  get around that. Edge 1.5.0 and Nexus 1.5.0 have the first database migrations of the 1.x line, 1.4.0 of either does
+  not start on a migrated database, and nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.1`, which
+  1.5.0 supports.
+- **If you copied the Flux example**, remove `upgrade.remediation` from the `ferrum-edge` release before you ever move
+  to Edge 1.5.0. It rolls a failed upgrade back to the old Edge, which refuses the migrated database.
+
 ### Added
 
+- Suite `@@SUITE@@`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.5.0 with
+  `contracts-edge-1.5.0`. The older suites stay available.
 - Suite 2026.12.1 upgrades in place from 2026.12.0. The upgrade and the recovery from a backup were rehearsed on
   Docker Compose and on a one-node kind cluster, not on VMs or in a cloud
-  ([record](docs/qualification/2026-12-26-suite-upgrade.md)). Existing locks stay valid.
+  ([record](docs/qualification/2026-12-26-suite-upgrade.md)).
+- The [upgrade guide](docs/guides/upgrading.md#to-the-products-150-releases) describes the database migrations of
+  Edge and Nexus 1.5.0, how to check that Nexus applied its own, and what happens to data planes on their own
+  targets meanwhile.
 
 ### Changed
 
 - A suite release pins its third-party images (PostgreSQL, oauth2-proxy, nginx) itself. A release that only moves
-  such an image is a new suite, and the locks of stacks on other suites stay valid. Suites 2026.12.0 and
-  2026.12.1 keep their images, and locks written by 1.4.0 need no new `lock`.
+  such an image is a new suite and leaves the locks of stacks on other suites valid. Suites 2026.12.0 and 2026.12.1
+  keep their images.
 - The rendered `README.bundle.md` of a Compose target names no image pins any more, so it differs once from the
   one 1.4.0 rendered.
 - The [upgrade guide](docs/guides/upgrading.md) has commands for validation, backup and restore that act only on
   the stack's own Compose project or cluster, a check of which database each product uses, and a section for a
   deployment that was cut off.
 - When Helm refuses a release that a killed run left pending, BST-6004 says how to clear it.
-- The Alloy reference service's Edge resources are the output of Alloy 1.4.0. The GitForgeOps tree holds a
+- The Alloy reference service's Edge resources are the output of the Alloy CLI. The GitForgeOps tree holds a
   credential-broker placeholder instead of the collector's address; seed it before the first `gitforgeops plan`
   ([Alloy integration](integrations/alloy/README.md)).
 - `make check` runs `test-terraform` too, and lists what it skipped and what it does not cover.
 
 ### Fixed
 
+- The Flux example no longer rolls a failed Edge upgrade back.
+- The upgrade steps in the Nexus chart's README backed up before Nexus was stopped, and left out Edge.
 - On macOS, `make test-terraform` and the Helm and Terraform linters could pass although one step failed.
 - The Alloy integration test could remove containers, a network or an image that it had not created.
 - `make check` and `make security` reported secrets in git-ignored build output. They now scan the files that can

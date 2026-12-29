@@ -32,11 +32,10 @@ Ansible, OpenTofu/Terraform) and runs those tools.
 
 ## Status
 
-Version 1.4.0 is the first public release. A version is available only when the
-[releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists it; until 1.4.0 is there,
-[build from source](docs/guides/installation.md#build-from-source). A release has programs for Linux and
-macOS and an archive of the bundles; there is no container image and no package. The [support policy](docs/support-policy.md) says which releases are
-supported and what stays compatible.
+The [releases page](https://github.com/ferrum-edge/ferrum-bastion/releases) lists the available versions; for
+anything newer, [build from source](docs/guides/installation.md#build-from-source). A release has programs for
+Linux and macOS and an archive of the bundles; there is no container image and no package. The
+[support policy](docs/support-policy.md) says which releases are supported and what stays compatible.
 
 No target is `qualified`. Some targets were exercised against real Docker Compose and a real kind
 cluster; no cloud provider has been applied for real. `upgrade` and `rollback` do not exist.

@@ -57,7 +57,7 @@ class InstallationTest(unittest.TestCase):
         release.check_complete(cls.version, cls.server)
 
         cls.install, cls.enter = bash_blocks(section(INSTALL_GUIDE, "## Download, verify and install"))
-        cls.install, count = re.subn(r"(?m)^VERSION=1\.4\.0$", f"VERSION={cls.version}", cls.install)
+        cls.install, count = re.subn(r"(?m)^VERSION=\d+\.\d+\.\d+$", f"VERSION={cls.version}", cls.install)
         assert count == 1, "the version is the only thing a user edits"
 
         cls.stubs = cls.tmp / "stubs"

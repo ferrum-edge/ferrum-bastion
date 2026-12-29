@@ -37,6 +37,8 @@ ferrum-migration `README.md` "Supported sources", "Options" and "Safety model".
 | `envoy` | v3 static bootstrap (`static_resources`) with HTTP connection managers and inline `route_config`. Dynamic xDS (RDS/LDS/CDS) is reported, not translated. | The bootstrap file the proxy starts with. |
 | `istio` | `Gateway`, `VirtualService`, `DestinationRule` and `ServiceEntry` objects, as multi-document YAML or a `kind: List`. This is an **ingress projection**: only Gateway-bound routes become Ferrum proxies. Mesh routing, sidecars and workload mTLS are reported, not migrated. | `kubectl get gateway,virtualservice,destinationrule,serviceentry -n <ns> -o yaml`. With `--kubernetes-service-discovery`, also include the `Service` objects. |
 
+ferrum-migration 1.5.0 and later also read Tyk Gateway definitions; `onboard.sh` does not take them.
+
 Only HTTP(S) reverse proxying is migrated. TCP, UDP, TLS passthrough, mail, static files, dynamic xDS and
 Istio subsets are reported, not translated. File mode serves one default frontend certificate.
 
@@ -195,9 +197,9 @@ docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g
   ferrum-migration v1.4.0 the NGINX example also needs it for `request_termination`: its
   `headers.location` values are redirect paths.
 - When anything was captured as a secret, `--credential-bundle-output PRIVATE_PATH` is required. Keep it
-  outside the tree and any Git worktree. With ferrum-migration v1.4.0 the Istio example needs it too:
-  GitForgeOps takes the template `$(client_ip)` for a secret and writes a placeholder instead. Seed
-  that slot from the bundle before you apply.
+  outside the tree and any Git worktree. With GitForgeOps 1.4.0 and earlier the Istio example needs it too:
+  they take the template `$(client_ip)` for a secret and write a placeholder instead. Seed that slot
+  from the bundle before you apply.
 - Copy `tree/<namespace>/` into `resources/<namespace>/` on a branch of your GitForgeOps repository. Run
   `gitforgeops validate`, then open a pull request (GitForgeOps README steps 3-5).
 - `gitforgeops validate` runs Edge's own check, which reads the certificate files the resources name. They
