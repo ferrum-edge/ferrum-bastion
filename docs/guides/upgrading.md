@@ -61,8 +61,11 @@ Docker Compose and on a one-node kind cluster, not on VMs, managed Kubernetes or
 ## 1. Get a Bastion build that knows the new suite
 
 Each `ferrum-bastion` build embeds the catalog. A build that adds a suite keeps every older suite,
-so stacks that have not moved keep locking and rendering what they did. A newer Bastion version
-alone never makes a lock stale.
+so stacks that have not moved can keep locking and rendering. The version number of the CLI is not
+compared, but a release that changes an embedded bundle (a bridge chart) or a tool minimum makes the
+lock stale and can change the render although your stack did not change. Run
+`ferrum-bastion lock --check` with the new build before a pipeline uses it. See
+[the lockfile](../support-policy.md#the-lockfile).
 
 ```bash
 ferrum-bastion catalog suites
