@@ -15,26 +15,24 @@ spec:
     - product: edge
       interface: proxy-listeners
   versions:
-    # PROVISIONAL, not a release: Anvil 1.5.0 was not published when this was written. The commit, the date and the
-    # checksums are invented (zeros). Replace this entry with the published release before Bastion is released.
     - version: 1.5.0
       tag: anvil-v1.5.0
-      commit: '0000000000000000000000000000000000000000'
-      released: '1970-01-01'
+      commit: e68dc79f97733ae5906ac2ee8cab1eab8e0eeaa1
+      released: '2026-12-29'
       contracts: contracts-edge-1.5.0
       cliArchives:
         - target: x86_64-unknown-linux-gnu
           asset: anvil-cli-1.5.0-x86_64-unknown-linux-gnu.tar.gz
-          sha256: '0000000000000000000000000000000000000000000000000000000000000004'
+          sha256: 85b6768c3a7d6cd88f32c686f2820465d896dae6878eddcaa18947be7df534ad
         - target: aarch64-apple-darwin
           asset: anvil-cli-1.5.0-aarch64-apple-darwin.tar.gz
-          sha256: '0000000000000000000000000000000000000000000000000000000000000001'
+          sha256: 518d3893ba29bef507229a60839179e5fa56ec742851e073f11db37d94d6d6cb
         - target: x86_64-apple-darwin
           asset: anvil-cli-1.5.0-x86_64-apple-darwin.tar.gz
-          sha256: '0000000000000000000000000000000000000000000000000000000000000002'
+          sha256: 07f7a6b1ae68df5e8cdd5eed68a3a99e77bf3c89d7676f2ec3b7bc00c78590ba
         - target: x86_64-pc-windows-msvc
           asset: anvil-cli-1.5.0-x86_64-pc-windows-msvc.zip
-          sha256: '0000000000000000000000000000000000000000000000000000000000000003'
+          sha256: 6a51f18495458170d415959a5c46f01342b5e834e4bbfec2123d95452c2ac9af
       checksumsAsset: SHA256SUMS
       sbom: CycloneDX per archive (*.cdx.json)
       releaseUrl: https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.5.0/
