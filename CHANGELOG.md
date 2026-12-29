@@ -57,9 +57,9 @@ All notable changes to this project are documented here. The format follows
 - `proxyUrl`, acceptance and the control-plane URLs of data planes put an IPv6 host address in brackets.
 - Load tests of the CLI (`products.anvil.load.enabled` with `--allow-load-test`) get the caller's
   `BASTION_ANVIL_OPENAPI`. Before, they always failed, because the variable did not reach the acceptance script. Without
-  it, the load test fails with a message that names it. A document that names `servers` for a path or an operation is
-  refused before Anvil starts, because those requests would go there instead of to the gateway. The timeout of the
-  acceptance run now includes the requested duration of the load.
+  it, the load test fails with a message that names it. A document that names `servers` for a path or an operation, or
+  has a path that does not start with `/`, is refused before Anvil starts, because its requests could go elsewhere than
+  to the gateway. The timeout of the acceptance run now includes the requested duration of the load.
 - A failed Anvil acceptance run reports the reason that the acceptance script gives; it was empty before.
 - BST-6106 also says so when the value of `aws.jsonKey` is there but is not a string.
 - `onboard.sh --ready-timeout` reads a value with leading zeros as decimal.

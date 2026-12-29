@@ -412,7 +412,7 @@ fn a_load_test_uses_the_openapi_document_of_the_caller() {
         (
             "anvil",
             format!(
-                "#!/bin/sh\necho \"$BASTION_ANVIL_OPENAPI\" >> '{}'\nexit 3\n",
+                "#!/bin/sh\nexec >> '{}'\necho \"$BASTION_ANVIL_OPENAPI\"\ncat \"$BASTION_ANVIL_OPENAPI\"\nexit 3\n",
                 log.display()
             ),
         ),
@@ -445,9 +445,12 @@ fn a_load_test_uses_the_openapi_document_of_the_caller() {
     assert!(!log.exists(), "{doc}");
     let doc = deploy(Some("routes.yaml"));
     let seen = std::fs::read_to_string(&log).unwrap_or_else(|_| panic!("{doc}"));
-    let first = seen.lines().next().unwrap();
+    // A copy of Bastion's own, for this run only: the caller's file can change after the check.
+    let (first, content) = seen.split_once('\n').unwrap();
     assert!(std::path::Path::new(first).is_absolute(), "{first}");
-    assert!(first.ends_with("/routes.yaml"), "{first}");
+    assert!(!first.ends_with("/routes.yaml"), "{first}");
+    assert!(content.starts_with("openapi: 3.0.3\n"), "{content}");
+    assert!(!std::path::Path::new(first).exists(), "{first}");
     // Refused before Anvil starts: a file that is not there, and documents whose requests would go
     // to another server than the gateway.
     std::fs::remove_file(&log).unwrap();

@@ -8989,8 +8989,8 @@ impl<'a> Executor<'a> {
         let eff = self.ctx.eff;
         let url = self.proxy_url(tc).map_err(AnvilError::NotRun)?;
         let load = eff.products.anvil.load.clone().unwrap_or_default();
-        let load = if load.enabled.unwrap_or(false) && self.allow_load_test {
-            Some((load, load_suite(std::env::var(LOAD_SUITE).ok())?))
+        let document = if load.enabled.unwrap_or(false) && self.allow_load_test {
+            Some(load_suite(std::env::var(LOAD_SUITE).ok())?)
         } else {
             None
         };
@@ -9015,6 +9015,9 @@ impl<'a> Executor<'a> {
                     Some(if f.executable { 0o700 } else { 0o600 }),
                 )?;
             }
+            if let Some(text) = &document {
+                write_atomic(&root.join(LOAD_COPY), text.as_bytes(), Some(0o600))?;
+            }
             let report = self
                 .ctx
                 .state
@@ -9022,7 +9025,8 @@ impl<'a> Executor<'a> {
                 .join("reports")
                 .join(&self.run_id)
                 .join(&tc.target.name);
-            self.probe(&acceptance_command(&root, &url, &report, load.as_ref()))
+            let load = document.as_ref().map(|_| &load);
+            self.probe(&acceptance_command(&root, &url, &report, load))
         })();
         let _ = std::fs::remove_dir_all(&root);
         match res {
@@ -9043,9 +9047,16 @@ impl<'a> Executor<'a> {
 /// The variable of `integrations/anvil/run-acceptance.sh` that names the requests to send.
 const LOAD_SUITE: &str = "BASTION_ANVIL_OPENAPI";
 
+/// Bastion's copy of that document, beside its copy of the script: what was checked is what Anvil
+/// reads, also when the caller's file changes meanwhile.
+const LOAD_COPY: &str = "load-test.openapi";
+
+/// The most that Anvil reads of a document.
+const MAX_LOAD_SUITE: u64 = 32 * 1024 * 1024;
+
 /// The OpenAPI document of a load test from the caller's [`LOAD_SUITE`]. The bundled suite has no
 /// real route, so the script refuses a load test without one. Refused when its requests would not
-/// all go to the gateway under test. Absolute: the script runs in a directory of its own.
+/// all go to the gateway under test.
 fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> {
     let path = given.filter(|p| !p.is_empty()).ok_or_else(|| {
         AnvilError::Failed(format!(
@@ -9057,35 +9068,76 @@ fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> 
         .map_err(|e| failed(format!("is not a path: {e}")))?
         .display()
         .to_string();
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| failed(format!("is not a readable file: {path}: {e}")))?;
+    let text = read_load_suite(&path).map_err(failed)?;
     // JSON first, as Anvil does: YAML does not take every escape of a JSON string.
     let doc: Value = serde_json::from_str(&text)
         .or_else(|_| serde_norway::from_str(&text))
         .map_err(|e| failed(format!("is neither JSON nor YAML: {path}: {e}")))?;
-    // Anvil also imports other formats, whose requests carry complete URLs.
-    if doc.get("openapi").is_none() && doc.get("swagger").is_none() {
+    // Anvil also imports other formats, whose requests carry complete URLs. It knows XML and a curl
+    // command by the start of the text, whatever follows.
+    let start = text.trim_start_matches(|c: char| c.is_whitespace() || "\u{feff}$".contains(c));
+    let word = start.split_whitespace().next().unwrap_or_default();
+    let other = start.starts_with('<') || word.ends_with("curl") || word.ends_with("curl.exe");
+    if other || (doc.get("openapi").is_none() && doc.get("swagger").is_none()) {
         return Err(failed(format!("is not an OpenAPI document: {path}")));
     }
-    if let Some((route, servers)) = own_servers(&doc) {
-        return Err(failed(format!(
-            "names servers for the path {route} ({servers}), and its requests would go there instead of to the gateway under test; only `servers` at the top level of the document are allowed: {path}"
-        )));
+    if let Some(why) = leaves_the_gateway(&doc) {
+        return Err(failed(format!("{why}: {path}")));
     }
-    Ok(path)
+    Ok(text)
 }
 
-/// The first path of an OpenAPI document with servers of its own, and where they are. Anvil sends
-/// the requests of such a path to them, not to the address it is given. It follows the `$ref` of a
-/// path within the document and fetches no other.
-fn own_servers(doc: &Value) -> Option<(&str, String)> {
+/// The text of the file at `path`, or why there is none.
+fn read_load_suite(path: &str) -> std::result::Result<String, String> {
+    use std::io::Read as _;
+    let unreadable = |e: std::io::Error| format!("is not a readable file: {path}: {e}");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A pipe without a writer would block the open; it is refused below.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NONBLOCK.bits() as i32,
+    );
+    let file = options.open(path).map_err(unreadable)?;
+    if !file.metadata().map_err(unreadable)?.is_file() {
+        return Err(format!("is not a regular file: {path}"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOAD_SUITE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > MAX_LOAD_SUITE {
+        return Err(format!(
+            "is larger than 32 MiB, the most that Anvil reads: {path}"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("is not UTF-8 text: {path}"))
+}
+
+/// Why a request of an OpenAPI document would not go to the address that Anvil is given. Anvil
+/// appends the path to that address as it is written, and it sends the requests of a path or an
+/// operation with servers of its own to them. It follows the `$ref` of a path within the document
+/// and fetches no other.
+fn leaves_the_gateway(doc: &Value) -> Option<String> {
+    // The targets that were looked at, for all paths: many can refer to the same long chain.
+    let mut seen = BTreeSet::new();
     for (route, item) in doc.get("paths")?.as_object()? {
+        if route.starts_with("x-") {
+            continue;
+        }
+        if !route.starts_with('/') {
+            return Some(format!(
+                "has the path {route}, and without a `/` at its start it could change the host or the port of the gateway under test"
+            ));
+        }
         let mut at = format!("/paths/{}", crate::util::escape_pointer(route));
         let mut item = item;
-        let mut seen = BTreeSet::new();
         loop {
             if let Some(servers) = servers_of(item, &at) {
-                return Some((route, servers));
+                return Some(format!(
+                    "names servers for the path {route} ({servers}), and its requests would go there instead of to the gateway under test; only `servers` at the top level of the document are allowed"
+                ));
             }
             let target = item
                 .get("$ref")
@@ -9104,27 +9156,35 @@ fn own_servers(doc: &Value) -> Option<(&str, String)> {
     None
 }
 
-/// Where the operations in `item`, which is at `at`, name servers: for all of them or for one.
+/// Where the path item at `at` names servers: for all of its operations or for one. Anvil reads
+/// operations from these fields only, and an empty list counts as none.
 fn servers_of(item: &Value, at: &str) -> Option<String> {
-    let named = |v: &Value, at: &str| v.get("servers").map(|_| format!("{at}/servers"));
-    named(item, at).or_else(|| {
-        item.as_object()?.iter().find_map(|(name, field)| {
-            let at = format!("{at}/{}", crate::util::escape_pointer(name));
-            match name.as_str() {
-                "additionalOperations" => servers_of(field, &at),
-                _ => named(field, &at),
-            }
+    let named = |v: &Value, at: String| {
+        let list = v.get("servers")?.as_array()?;
+        (!list.is_empty()).then(|| format!("{at}/servers"))
+    };
+    let methods = [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace", "query",
+    ];
+    named(item, at.to_string())
+        .or_else(|| {
+            let mut fields = methods.iter().filter_map(|m| Some((m, item.get(m)?)));
+            fields.find_map(|(m, op)| named(op, format!("{at}/{m}")))
         })
-    })
+        .or_else(|| {
+            let at = format!("{at}/additionalOperations");
+            let mut more = item.get("additionalOperations")?.as_object()?.iter();
+            more.find_map(|(m, op)| named(op, format!("{at}/{}", crate::util::escape_pointer(m))))
+        })
 }
 
-/// The command of an acceptance run from the copy of the suite in `root`, with the load test and
-/// its document when one is requested.
+/// The command of an acceptance run from the copy of the suite in `root`, with the load test of
+/// [`LOAD_COPY`] when one is requested.
 fn acceptance_command(
     root: &Path,
     url: &str,
     report: &Path,
-    load: Option<&(crate::model::AnvilLoad, String)>,
+    load: Option<&crate::model::AnvilLoad>,
 ) -> CommandSpec {
     let mut args = vec![
         "--base-url".to_string(),
@@ -9133,7 +9193,7 @@ fn acceptance_command(
         report.display().to_string(),
     ];
     let mut timeout = Duration::from_secs(3600);
-    if let Some((load, _)) = load {
+    if let Some(load) = load {
         let duration = load.duration_seconds.unwrap_or(30);
         // The load runs after the acceptance run and for all of its duration.
         timeout += Duration::from_secs(duration.into());
@@ -9153,7 +9213,7 @@ fn acceptance_command(
         .cwd(root)
         .timeout(timeout);
     match load {
-        Some((_, suite)) => spec.env(LOAD_SUITE, suite),
+        Some(_) => spec.env(LOAD_SUITE, root.join(LOAD_COPY).display().to_string()),
         None => spec,
     }
 }
@@ -10209,12 +10269,9 @@ mod tests {
     #[test]
     fn the_acceptance_command_has_time_for_the_load() {
         let command = |load: Option<u32>| {
-            let load = load.map(|seconds| {
-                let load = crate::model::AnvilLoad {
-                    duration_seconds: Some(seconds),
-                    ..Default::default()
-                };
-                (load, "/stack/routes.yaml".to_string())
+            let load = load.map(|seconds| crate::model::AnvilLoad {
+                duration_seconds: Some(seconds),
+                ..Default::default()
             });
             acceptance_command(
                 Path::new("/suite"),
@@ -10242,8 +10299,8 @@ mod tests {
         let load = |text: &str| {
             std::fs::write(&file, text).unwrap();
             match load_suite(Some(file.display().to_string())) {
-                Ok(path) => {
-                    assert_eq!(path, file.display().to_string());
+                Ok(read) => {
+                    assert_eq!(read, text);
                     None
                 }
                 Err(AnvilError::Failed(why)) => Some(why),
@@ -10278,6 +10335,13 @@ mod tests {
                 ),
                 "/components/pathItems/a~1b c/get/servers",
             ),
+            // The end of a chain that another path has followed in part.
+            (
+                format!(
+                    "openapi: 3.1.0\npaths:\n  /a: {{$ref: '#/components/pathItems/a'}}\n  /orders: {{$ref: '#/components/pathItems/b'}}\ncomponents:\n  pathItems:\n    a: {{get: {{}}}}\n    b: {{$ref: '#/components/pathItems/c'}}\n    c: {{{other}}}\n"
+                ),
+                "/components/pathItems/c/servers",
+            ),
             // JSON, with a character that a YAML parser does not take in this form.
             (
                 r#"{"openapi": "3.0.3", "info": {"title": "\ud83d\ude80"}, "paths": {"/orders": {"get": {"servers": [{"url": "https://other.example.com"}]}}}}"#
@@ -10291,6 +10355,8 @@ mod tests {
         for text in [
             format!("openapi: 3.0.3\n{other}\npaths: {{/orders: {{get: {{}}}}}}\n"),
             "swagger: '2.0'\npaths: {/orders: {get: {}}}\n".into(),
+            // Fields that Anvil reads no operation from, and a list that names no server.
+            format!("openapi: 3.0.3\npaths: {{x-docs: {{{other}}}, /orders: {{x-monitoring: {{{other}}}, get: {{servers: []}}}}}}\n"),
             // Not servers of the operation, but data that it takes.
             "openapi: 3.0.3\npaths: {/orders: {post: {requestBody: {content: {application/json: {example: {servers: [a]}}}}}}}\n".into(),
             referenced("#/components/pathItems/a~1b%20c", "{get: {}}"),
@@ -10302,10 +10368,59 @@ mod tests {
         }
         for (text, why) in [
             ("log: {entries: []}\n", "not an OpenAPI document"),
+            // Anvil reads a curl command.
+            (
+                "$ curl : https://other.example.com\nopenapi: 3.0.3\n",
+                "not an OpenAPI document",
+            ),
+            // http://gateway:80 and this path would be port 8080.
+            (
+                "openapi: 3.0.3\npaths: {80/orders: {get: {}}}\n",
+                "has the path 80/orders, and without a `/` at its start",
+            ),
             ("a: b: c\n", "neither JSON nor YAML"),
         ] {
             let found = load(text).unwrap_or_else(|| panic!("accepted: {text}"));
             assert!(found.contains(why), "{found}");
+        }
+    }
+
+    /// Every path refers to the start of the same chain: each reference is followed once.
+    #[test]
+    fn a_shared_chain_of_references_is_followed_once() {
+        let (paths, links) = (4000, 4000);
+        let link = |i: usize| serde_json::json!({"$ref": format!("#/items/{i}")});
+        let doc = serde_json::json!({
+            "paths": (0..paths).map(|i| (format!("/{i}"), link(0))).collect::<serde_json::Map<_, _>>(),
+            "items": (1..=links).map(link).collect::<Vec<_>>(),
+        });
+        let begin = std::time::Instant::now();
+        assert_eq!(leaves_the_gateway(&doc), None);
+        assert!(begin.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Refused before a byte beyond the limit is kept, and without waiting for a writer.
+    #[test]
+    fn a_load_test_document_is_a_regular_file_of_limited_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let why = |path: &Path| match load_suite(Some(path.display().to_string())) {
+            Err(AnvilError::Failed(why)) => why,
+            _ => panic!("accepted: {}", path.display()),
+        };
+        let large = dir.path().join("large");
+        let file = std::fs::File::create(&large).unwrap();
+        file.set_len(MAX_LOAD_SUITE + 1).unwrap();
+        assert!(why(&large).contains("is larger than 32 MiB"));
+        // At the limit it is read, and refused for its content.
+        file.set_len(MAX_LOAD_SUITE).unwrap();
+        assert!(why(&large).contains("is neither JSON nor YAML"));
+        #[cfg(unix)]
+        {
+            assert!(why(dir.path()).contains("is not a regular file"));
+            let pipe = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            assert!(why(&pipe).contains("is not a regular file"));
         }
     }
 

@@ -33,8 +33,9 @@ similar = "3"
 wait-timeout = "0.2"
 
 [target.'cfg(unix)'.dependencies]
-# Safe killpg(2): a timed-out command's whole process group is killed (runner.rs).
-rustix = { version = "1", default-features = false, features = ["process", "std"] }
+# Safe killpg(2): a timed-out command's whole process group is killed (runner.rs). `fs` for the
+# flag that keeps opening a pipe from waiting (exec.rs).
+rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 # Safe signal handling: operator interrupts are forwarded to the running command (runner.rs).
 signal-hook = "0.3"
 
