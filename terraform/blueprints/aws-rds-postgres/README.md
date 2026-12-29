@@ -6,7 +6,7 @@ target) in an existing VPC. It creates:
 - an empty Secrets Manager secret for the full database URL
 - a least-privilege read policy document for that secret
 
-It creates no network, no compute and no IAM role.
+It creates no network, no compute, and no IAM role except the one RDS Enhanced Monitoring uses.
 
 Status: **experimental** (validated with mocked tests only; ADR-0009).
 
@@ -18,6 +18,26 @@ are accepted and ignored except `stack_name`, `environment`, `region` and `label
 Outputs:
 - `database_url_secret_ref`: the URL secret ARN.
 - `gateway_endpoints = []` and `ansible_inventory = {}` (no gateway or hosts here).
+
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
+means create, read, change, tag and delete. The list follows from the resources and data sources of
+this blueprint. It has not been tried with a restricted identity on a real account (ADR-0009).
+
+| Service | Permissions | When |
+|---|---|---|
+| EC2 | `ec2:Describe*`; manage the database security group and its rules | always |
+| RDS | Manage the instance (final snapshot included) and its parameter group | always |
+| RDS | Manage the DB subnet group | `db_subnet_group_name` is null |
+| IAM | Manage the Enhanced Monitoring role (`<name>-rdsmon-*`, `<name>` cut to 24 characters) and its attachment of `AmazonRDSEnhancedMonitoringRole`; `iam:PassRole` on that role | always |
+| Secrets Manager | Manage the URL secret. `secretsmanager:CreateSecret`, `secretsmanager:TagResource` and `kms:DescribeKey` for the master secret, which RDS creates on behalf of the caller. | always |
+| KMS | `kms:DescribeKey`, `kms:CreateGrant`, `kms:Decrypt` and `kms:GenerateDataKey` on the key | `storage_kms_key_arn` or `url_secret_kms_key_arn` is set |
+
+- In an account that has never used RDS, the first run also needs `iam:CreateServiceLinkedRole` for it.
+- The identity needs no permission to read a secret value. The person who does the
+  [bootstrap](#bootstrap) needs `secretsmanager:GetSecretValue` on the master secret and
+  `secretsmanager:PutSecretValue` on the URL secret.
 
 ## Wiring the URL into the chart on EKS
 

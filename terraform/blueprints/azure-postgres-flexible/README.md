@@ -22,6 +22,27 @@ The rendered layout and common variables are the same as in
 
 Give `database_url_secret_name` to the fleet as `edge_secrets.FERRUM_DB_URL` (same vault).
 
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
+means create, read, change, tag and delete. The list follows from the resources and data sources of
+this blueprint. It has not been tried with a restricted identity on a real subscription (ADR-0009).
+
+| Scope | Role | When |
+|---|---|---|
+| `resource_group_name` | Contributor | always |
+| The subscription | Contributor, to create the resource group | `create_resource_group = true` |
+| `resource_group_name` | User Access Administrator (or Owner instead of both roles): create the management lock | `deletion_protection = true` (default) |
+| The Key Vault | Key Vault Secrets Officer, to write the secrets and read the password back; Reader, to look up the vault | `key_vault_id` is set |
+| The existing VNets | Network Contributor: join the subnet or add one, and link the private DNS zone | `existing_postgres_subnet_id`, `existing_vnet_id` or `additional_dns_link_vnet_ids` is set |
+| The existing private DNS zone | Private DNS Zone Contributor | `private_dns_zone_id` is set |
+
+- The identity needs network access to the Key Vault, because it reads and writes secrets there.
+- The azurerm provider registers resource providers in the subscription at the start of a run. For an
+  identity that may not do that, register them beforehand (`Microsoft.DBforPostgreSQL`,
+  `Microsoft.Network`, `Microsoft.KeyVault`) and set `ARM_RESOURCE_PROVIDER_REGISTRATIONS=none` in the
+  environment.
+
 ## Brownfield first
 
 | You already have | Pass | The blueprint then |

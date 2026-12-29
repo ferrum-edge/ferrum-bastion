@@ -1,4 +1,5 @@
-"""Every Terraform module and blueprint has a README that names all its inputs and outputs."""
+"""Every Terraform module and blueprint has a README that names all its inputs and outputs, and every
+blueprint README lists the operator permissions the threat model (T10) points to."""
 import re
 import unittest
 from pathlib import Path
@@ -38,6 +39,14 @@ class TerraformReadmeTests(unittest.TestCase):
             with self.subTest(directory=str(directory.relative_to(ROOT))):
                 self.assertTrue((directory / "README.md").is_file(), "README.md is missing")
                 self.assertEqual([], sorted(declared(directory) - documented(directory)))
+
+    def test_blueprints_list_operator_permissions(self):
+        for directory in DIRECTORIES:
+            if directory.parent.name != "blueprints":
+                continue
+            with self.subTest(directory=str(directory.relative_to(ROOT))):
+                text = (directory / "README.md").read_text(encoding="utf-8")
+                self.assertIn("\n## Operator permissions\n", text)
 
 
 if __name__ == "__main__":

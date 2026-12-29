@@ -109,8 +109,9 @@ fleet. Add its Edge mode variable to `EDGE_MODE_VARIABLES` in
 
 - `docs/providers/<provider>.md`, like [`docs/providers/aws.md`](../providers/aws.md): what the
   blueprints create, the variables, cost drivers, and what is unverified.
-- A `README.md` in every module and blueprint directory, naming every input and output
-  (`tests/unit/test_terraform_readmes.py` checks this).
+- A `README.md` in every module and blueprint directory, naming every input and output. A blueprint's
+  README also has an "Operator permissions" section. `tests/unit/test_terraform_readmes.py` checks
+  both.
 - `docs/STATUS.md`, `CHANGELOG.md` (`[Unreleased]`) and, if the CLI changed, the render contract
   and [`cli/README.md`](../../cli/README.md), in the same pull request.
 - Run `make docs` to regenerate `docs/matrices/providers.md`.

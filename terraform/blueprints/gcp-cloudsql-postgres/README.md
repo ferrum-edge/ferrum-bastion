@@ -21,9 +21,17 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
   `edge_secrets.FERRUM_DB_URL`, and `server_ca_cert_pem` as `database_ca_cert_pem` for
   `verify-ca`.
 
-The identity running Terraform needs Cloud SQL Admin, Secret Manager Admin, and network
-permissions for Private Service Access (`servicenetworking.services.addPeering`, or
-`roles/compute.networkAdmin`).
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
+means create, read, change, tag and delete. The list follows from the resources and data sources of
+this blueprint. It has not been tried with a restricted identity on a real project (ADR-0009).
+
+| Scope | Role | When |
+|---|---|---|
+| `project_id` | `roles/cloudsql.admin`: instance, database and user | always |
+| `project_id` | `roles/secretmanager.admin`: create both secrets, write them, and read the password back | `create_edge_user = true` (default) |
+| `project_id` | `roles/compute.networkAdmin`: the VPC when it is created, the Private Service Access range and its peering (`servicenetworking.services.addPeering`) | `existing_network_self_link` is null, or `create_private_service_access = true` (default) |
 
 ## Brownfield first
 

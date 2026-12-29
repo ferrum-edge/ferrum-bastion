@@ -30,6 +30,29 @@ plan; OpenTofu or Terraform >= 1.11). Azure credentials come from the operator's
 Every resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it).
 These keys are merged after `labels`, so they cannot be overridden.
 
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
+means create, read, change, tag and delete. The list follows from the resources and data sources of
+this blueprint. It has not been tried with a restricted identity on a real subscription (ADR-0009).
+
+| Scope | Role | When |
+|---|---|---|
+| `resource_group_name` | Contributor | always |
+| The subscription | Contributor, to create the resource group | `create_resource_group = true` |
+| The Key Vault | Role Based Access Control Administrator (or User Access Administrator): read the vault and assign "Key Vault Secrets User" | `edge_secrets` is not empty |
+| The existing subnet, or the existing VNet | Network Contributor: join the subnet, or add one | `existing_edge_subnet_id` or `existing_vnet_id` is set |
+| The existing identity | Managed Identity Operator | `existing_user_assigned_identity_id` is set |
+| The disk encryption set | Reader | `disk_encryption_set_id` is set |
+| The DNS zone | DNS Zone Contributor, or Private DNS Zone Contributor with `dns_private_zone = true` | `dns_zone_name` is set |
+
+- Contributor alone cannot assign roles.
+- The identity needs no permission to read a secret value. Only the fleet's managed identity reads them.
+- The azurerm provider registers resource providers in the subscription at the start of a run. For an
+  identity that may not do that, register them beforehand (`Microsoft.Compute`, `Microsoft.Network`,
+  `Microsoft.ManagedIdentity`, `Microsoft.KeyVault`) and set
+  `ARM_RESOURCE_PROVIDER_REGISTRATIONS=none` in the environment.
+
 ## Brownfield first
 
 | You already have | Pass | The blueprint then |

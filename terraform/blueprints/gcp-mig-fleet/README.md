@@ -34,6 +34,26 @@ a letter. `managed-by`, `bastion-stack`, `bastion-environment` and (with `target
 overridden. `name_prefix` is limited to 24 characters, because the service account ID
 `<prefix>-edge` must fit in 30.
 
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
+means create, read, change, tag and delete. The list follows from the resources and data sources of
+this blueprint. It has not been tried with a restricted identity on a real project (ADR-0009).
+
+| Scope | Role | When |
+|---|---|---|
+| `project_id` | `roles/compute.instanceAdmin.v1`: instance template and MIG | always |
+| `project_id` | `roles/compute.networkAdmin`: address, forwarding rules, backend services, health checks, and the VPC, subnetwork, router and Cloud NAT when they are created | always |
+| `project_id` | `roles/compute.securityAdmin`: firewall rules | always |
+| `project_id` | `roles/iam.serviceAccountAdmin`: create the fleet's service account | `existing_service_account_email` is null |
+| The fleet's service account, or `project_id` | `roles/iam.serviceAccountUser`: attach it to the instances | always |
+| Each secret in `edge_secrets`, or its project | `roles/secretmanager.admin`: grant the fleet read access | `edge_secrets` is not empty |
+| `dns_project_id` | `roles/dns.admin` | `dns_managed_zone` is set |
+
+The run itself reads no secret value; only the fleet's service account does.
+`secretmanager.secrets.getIamPolicy` and `secretmanager.secrets.setIamPolicy` on the secrets, in a
+custom role, are enough in place of `roles/secretmanager.admin`, which can read them.
+
 ## Brownfield first
 
 | You already have | Pass | The blueprint then |

@@ -36,6 +36,29 @@ Every taggable resource carries `managed-by = ferrum-bastion`, `bastion-stack` a
   volumes and ENIs
 - these three keys cannot be overridden through `labels`
 
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
+means create, read, change, tag and delete. The list follows from the resources and data sources of
+this blueprint. It has not been tried with a restricted identity on a real account (ADR-0009).
+
+| Service | Permissions | When |
+|---|---|---|
+| EC2 | `ec2:Describe*`; manage security groups and their rules, and the launch template with its versions. `ec2:RunInstances` and `ec2:CreateTags`: Auto Scaling checks that the caller may launch from the template. | always |
+| EC2 Auto Scaling | Manage the group, its scaling policy and instance refreshes | always |
+| Elastic Load Balancing | Manage the load balancer, its listeners and target groups | always |
+| IAM | Manage the instance role, its inline policies and the instance profile; `iam:PassRole` on that role. Both names start with `<name>-edge-` (a `<name>` over 18 characters is shortened). | always |
+| Systems Manager | `ssm:GetParameter` on `/aws/service/ami-amazon-linux-latest/*` | `ami_id` is null |
+| EC2 networking | Manage the VPC, its subnets, route tables, internet gateway, NAT gateways, Elastic IPs, VPC endpoints and flow log | `vpc_id` is null |
+| CloudWatch Logs, IAM | Manage the flow-log group and its role; `iam:PassRole` on that role | `vpc_id` is null and `flow_logs_enabled` |
+| RDS and its Secrets Manager secrets | As in [`aws-rds-postgres`](../aws-rds-postgres/README.md#operator-permissions) | `create_database = true` |
+| Route 53 | Find the zone by name; read and change record sets in it | `dns_record_names` is not empty |
+
+- In an account that has never used Auto Scaling, Elastic Load Balancing or RDS, the first run also
+  needs `iam:CreateServiceLinkedRole` for them.
+- The identity needs no permission to read a secret value. The secrets in `secret_arns` are read by
+  the instance role only.
+
 ## Ports
 
 The NLB, the target groups and Edge use the same ports: `http_port` (80) and `https_port` (443),

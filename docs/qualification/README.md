@@ -197,8 +197,9 @@ Use a dedicated sandbox account, subscription or project with nothing else in it
    - Google Cloud: a workload identity pool and provider with an attribute condition on the repository
      and environment, and a service account it may impersonate.
 
-   Grant only what the blueprint's resources need. The resource lists are in each blueprint's
-   README under `terraform/blueprints/`.
+   Grant only what the blueprint's resources need. Each blueprint's README under
+   `terraform/blueprints/` lists it under "Operator permissions". Those lists have not been tried on a
+   real account yet, so a first run may show that something is missing.
 4. Set these environment **variables** (identifiers, not secrets) on `cloud-qualification`:
 
    | Provider | Variables |
