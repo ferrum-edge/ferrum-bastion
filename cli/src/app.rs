@@ -2908,8 +2908,8 @@ fn cluster_hint(p: &Prepared, tc: &TargetCtx, then: &str) -> String {
 /// Two targets whose kube contexts (two names for one cluster) reach the same namespace of the
 /// same cluster are refused too (BST-5210): they would install the same releases and Secrets,
 /// and a destroy of either would remove the other's. That covers the selected targets and the
-/// records of the environment's other targets (a `--target` run included). Where a cluster
-/// cannot be identified only validation's same context and namespace check (BST-3066) applies.
+/// records of the environment's other targets (a `--target` run included). Two targets with the
+/// same namespace whose clusters cannot be proven distinct are refused as well.
 fn check_deploy_cluster(
     s: &Session,
     p: &Prepared,
