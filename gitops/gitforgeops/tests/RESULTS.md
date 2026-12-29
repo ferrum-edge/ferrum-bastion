@@ -6,12 +6,17 @@ dry runs, and T8 runs `--execute` only with `PATH` holding stubs instead of `gh 
 
 ## Suite 2026.12.2, 2026-12-29
 
-Started 2026-12-29T12:03:07Z at Bastion commit `da42ad4`, macOS on Apple silicon, Docker 29.5.2 linux/arm64. The suite
-was provisional: its Anvil entry was a stand-in, which this test does not use.
+Started 2026-12-29T14:36:36Z at Bastion commit `cac0e48`, macOS on Apple silicon, Docker 29.5.2 linux/arm64.
 GitForgeOps: checkout at v1.5.0 = `ba2233bb1cd99e78f045eb97510354894c8c8257`, image
 `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428`.
 
-Result: **exit 0, 72 PASS, `failures: 0`**, 7 s. The cases are those of the table below.
+Result: **exit 0, 75 PASS, `failures: 0`**, 5 s. The cases are those of the table below, with these differences:
+
+- T3 compares with the template tree of GitForgeOps v1.5.0, the release this suite pins, not with v1.4.0's.
+- T6f is new (3 checks): `--stack` refuses a stack whose suite pins another GitForgeOps release with exit 3, names both
+  releases, and writes nothing.
+
+An earlier run on the same day, at `da42ad4` and without T6f, passed its 72 checks.
 
 ## Suite 2026.12.1, 2026-12-26
 

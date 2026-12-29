@@ -48,6 +48,7 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 15 | 2026-12-07T17:38:46Z | `tests/e2e/kubernetes/run.sh` at commit `7f3c2b8` (review round 20 fixes: `bastion-postgres` integrated `startupProbe` + live `postgres-add-database` on existing PVC; [record 21](../../../docs/qualification/2026-12-07-local-21.md)) | PASS | 36 passed, 0 failed | 141 s |
 | 16 | 2026-12-26T03:44:41Z | `make e2e-kind` at commit `0a7ff9e` (suite 2026.12.1; [record](../../../docs/qualification/2026-12-26-local.md)) | PASS | 39 passed, 0 failed | 175 s |
 | 17 | 2026-12-29T12:03:44Z | `make e2e-kind` at commit `da42ad4` (provisional suite 2026.12.2; [record](../../../docs/qualification/2026-12-29-local.md)) | PASS | 39 passed, 0 failed | 167 s |
+| 18 | 2026-12-29T14:36:41Z | `make e2e-kind` at commit `cac0e48` (suite 2026.12.2 as released; [record](../../../docs/qualification/2026-12-29-local.md)) | PASS | 39 passed, 0 failed | 167 s |
 
 Run 16 used the same host, tools and node image as the table above, with the images of suite 2026.12.1:
 
@@ -63,8 +64,8 @@ assertions are the 36 of run 15 and three for a redeployment of hand-scaled work
 (`redeploy-after-hand-scale-succeeds`, `redeploy-restores-hand-scaled-replicas`,
 `redeploy-release-is-server-side-applied`).
 
-Run 17 used the same host, tools and node image, and has the same 39 assertions. Its images are those of suite 2026.12.2. The
-suite's Anvil entry was provisional; this test does not use Anvil.
+Runs 17 and 18 used the same host, tools and node image, and have the same 39 assertions. Their images are those of suite
+2026.12.2. In run 17 the suite's Anvil entry was provisional; this test does not use Anvil.
 
 | Image | Digest |
 |---|---|

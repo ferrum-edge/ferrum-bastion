@@ -8,16 +8,19 @@ estimated.
 
 | | |
 |---|---|
-| Bastion | commit `da42ad4`, `BASTION_BIN` = its release build; the suite's Anvil entry was a stand-in, which this run did not use |
+| Bastion | commits as below, `BASTION_BIN` = the release build of each. At `da42ad4` the suite's Anvil entry was a stand-in, which that run did not use |
 | Host | macOS on Apple silicon; Docker 29.5.2, linux/arm64 |
 | ferrum-migrate | `ferrum-migration 1.5.0 (Ferrum Edge reference bb0ac8d7ef7b)` from PyPI, fixtures from the v1.5.0 checkout (commit `8f8cd20631742f27e1c3cccc36e0fcd380d073f6`) |
 | Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12` (1.5.0) |
 | GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428` (1.5.0) |
-| Anvil | none: 1.5.0 was not published yet |
+| Anvil | 1.5.0, published macOS arm64 program (second run); not published yet at the first |
 
-| Started (UTC) | Anvil | Result |
-|---|---|---|
-| 2026-12-29T12:03:21Z | not given: cases G, N, O and P skipped | exit 0, 80 PASS, `failures: 0`, 72 s |
+| Started (UTC) | Commit | Anvil | Result |
+|---|---|---|---|
+| 2026-12-29T12:03:21Z | `da42ad4` | not given: cases G, N, O and P skipped | exit 0, 80 PASS, `failures: 0`, 72 s |
+| 2026-12-29T14:32:59Z | `cac0e48` | `ANVIL_BIN` set: all cases A to Q | exit 0, 96 PASS, `failures: 0`, 93 s |
+
+The 96th check is new: in case G the cutover plan names the version of the Anvil that ran.
 
 ## Suite 2026.12.1, 2026-12-26
 

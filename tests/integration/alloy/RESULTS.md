@@ -4,7 +4,7 @@
 
 | Item | Value |
 |---|---|
-| Bastion commit | `da42ad4` (provisional suite 2026.12.2: the Anvil entry was a stand-in, which this test does not use) |
+| Bastion commit | as below. At `da42ad4` the suite's Anvil entry was a stand-in, which this test does not use |
 | Host | macOS arm64, Docker 29.5.2 (`linux/arm64`), OpenSSL 3.6.4 |
 | ferrum-alloy | `1.5.0`, tag `v1.5.0` = `d5ece941d307d69cb7f3a64aad4d08256f8f90a2` (`Cargo.lock`) |
 | ferrum-alloy-cli | `1.5.0` from crates.io; `ferrum-alloy version` prints Edge contract v1.5.0 (`bb0ac8d7ef7b…`) |
@@ -12,9 +12,10 @@
 | GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428` (1.5.0) |
 | Rust | host `rustc 1.100.1` |
 
-| Started (UTC) | Command | Result |
-|---|---|---|
-| 2026-12-29T12:10:11Z | `ALLOY_CLI_PATH=<ferrum-alloy 1.5.0> tests/integration/alloy/run.sh` | exit 0, 42 PASS, 0 FAIL, 0 SKIP, 100 s |
+| Started (UTC) | Commit | Command | Result |
+|---|---|---|---|
+| 2026-12-29T12:10:11Z | `da42ad4` | `ALLOY_CLI_PATH=<ferrum-alloy 1.5.0> tests/integration/alloy/run.sh` | exit 0, 42 PASS, 0 FAIL, 0 SKIP, 100 s |
+| 2026-12-29T14:45:02Z | `cac0e48` | the same | exit 0, 42 PASS, 0 FAIL, 0 SKIP, 12 s, with the first run's build output |
 
 The committed export is that of Alloy 1.5.0. The run compared it with the CLI's output, validated it in both images
 and ran the snippet in Edge.
