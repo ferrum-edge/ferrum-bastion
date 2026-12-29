@@ -320,9 +320,9 @@ Secrets and the contexts, not the deployment.
 - `rbac/edge-k8s-secret-sources.yaml`: only for `k8s://` secret sources; no product uses Leases.
 - `externalsecrets/`: External Secrets Operator (`external-secrets.io/v1`) stores for AWS Secrets
   Manager, Azure Key Vault, Google Secret Manager and Vault/OpenBao (all named `bastion-secrets`),
-  plus `externalsecrets.yaml` producing every fixed Secret name with `dataFrom.extract` (each remote
-  secret is a JSON object / KV entry keyed like the Kubernetes Secret). For `ferrum-cp-grpc-ca` it
-  copies only `ca.crt`.
+  plus `externalsecrets.yaml` producing every fixed Secret name (each remote secret is a JSON object /
+  KV entry keyed like the Kubernetes Secret): `ferrum-cp-grpc-ca` with `data`, which copies only
+  `ca.crt`, and all others with `dataFrom.extract`.
 - **SOPS**: if you prefer encrypted Secrets in Git, encrypt only `data`/`stringData`
   (`sops --encrypt --encrypted-regex '^(data|stringData)$'`) with age or a cloud KMS. Flux decrypts
   natively (`spec.decryption.provider: sops` on the Kustomization, see `gitops/flux`); Argo CD has no
