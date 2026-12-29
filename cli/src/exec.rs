@@ -1120,9 +1120,7 @@ pub fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
                 "{what} is too short for NEXUS_SECRET_KEY: Ferrum Nexus requires at least 32 characters (got {len})"
             ),
         )
-        .with_hint(
-            "supply a NEXUS_SECRET_KEY of at least 32 characters (or use `generate: {}`, which generates 64 characters)",
-        ));
+        .with_hint(crate::secrets::nexus_key_length_hint()));
     }
     Ok(())
 }

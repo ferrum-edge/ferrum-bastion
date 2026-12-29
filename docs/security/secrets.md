@@ -46,6 +46,9 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
   `.bastion/secrets/<stack>/<env>/generated.env` (directory 0700, file 0600), for every target
   type, Kubernetes included, so later deploys reuse it. On Kubernetes the Secret is also created
   only if it does not exist. A later deploy never rotates it.
+- A generated value has 48 alphanumeric characters (`foundryOidcCookieSecret`: 32).
+  `generate: {length: N}` sets another length, from 32 to 128; it has no effect on a value that already
+  exists. For `foundryOidcCookieSecret`, `validate` refuses a length oauth2-proxy cannot use (BST-3087).
 - Generated TLS for Kubernetes (`frontendTls`/`admin.tls` `mode: generated`) is issued by the CLI. The
   Secret holds `ca.crt`, `tls.crt` and `tls.key`. The CA private key is discarded right after
   issuance; nothing is written under `.bastion/`. Use `existing` or `cert-manager` for certificates
