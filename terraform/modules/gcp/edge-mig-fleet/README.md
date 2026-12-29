@@ -130,7 +130,9 @@ module "fleet" {
 ## Brownfield usage and imports
 
 The module never modifies the VPC or subnetwork it is given. The firewall rules it adds to that VPC
-target only the fleet's network tag. To adopt resources created by hand, use `import` blocks; the
+target only the fleet's network tag. An existing service account keeps the permissions it already has;
+the module adds the accessor role on the declared secrets. To adopt resources created by hand, use
+`import` blocks; the
 [blueprint README](../../../blueprints/gcp-mig-fleet/README.md#brownfield-first) has examples.
 
 ## Cost drivers

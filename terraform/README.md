@@ -101,8 +101,9 @@ rights.
     hands Edge `_FILE` settings (`terraform/modules/azure/edge-vmss-fleet`,
     `docs/providers/azure.md`).
   - Details per backend: `terraform/modules/common/edge-cloud-init/README.md`.
-- **Least privilege.** The instance identity can read only the secrets it is given. The exception is
-  opt-in: `key_vault_access_scope = "vault"` on Azure opens the whole vault.
+- **Least privilege.** Bastion grants the instance identity read access to the declared secrets only,
+  or, opt-in with `key_vault_access_scope = "vault"` on Azure, to the whole vault. An existing identity
+  keeps the permissions it already has, inherited ones included: check them before you reuse it.
 - **No port translation in front of Edge.** Load balancers forward to the same port Edge listens
   on (default 80/443), because Edge advertises HTTP/3 as `Alt-Svc: h3=":<FERRUM_PROXY_HTTPS_PORT>"`.
   edge-cloud-init lowers `net.ipv4.ip_unprivileged_port_start` when a listener is below 1024.
