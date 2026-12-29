@@ -8979,8 +8979,7 @@ impl<'a> Executor<'a> {
                 .map(|e| e.url("http"))
                 .ok_or("the infrastructure outputs name no http endpoint (gateway_endpoints)"),
             TargetType::Vm => render::vm::proxy_host(self.ctx.eff, t)
-                .map(|h| format!("http://{}:8000", render::vm::url_host(&h.address)))
-                .ok_or("no host of the target runs the Edge proxy"),
+                .map(|h| format!("http://{}:8000", render::vm::url_host(&h.address))),
             TargetType::Kubernetes => Err(IN_CLUSTER_PROXY),
         }
     }

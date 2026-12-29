@@ -5431,6 +5431,57 @@ fn acceptance_is_skipped_when_the_hosts_are_not_verified() {
     }
 }
 
+/// A baseline of an earlier version can list a host twice. Its inventory kept one of the two
+/// addresses, so none is tested, even when the current stack is correct.
+#[test]
+fn acceptance_is_skipped_when_the_deployed_stack_lists_the_proxy_host_twice() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    f.lock();
+    let on_dc1 = ["--env", "staging", "--target", "dc1"];
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &[&["deploy"], &on_dc1[..]].concat());
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+
+    let dir = f.state().join("baseline/edge-gw/staging/dc1");
+    let record = f.state().join("deployments/edge-gw/staging/dc1.json");
+    let verify = |second: &str| {
+        edit_json(&dir.join("bastion.deployed.json"), &|v| {
+            let targets = v["application"]["document"]["spec"]["environments"][0]["targets"]
+                .as_array_mut()
+                .unwrap();
+            let dc1 = targets.iter_mut().find(|t| t["name"] == "dc1").unwrap();
+            let hosts = dc1["vm"]["hosts"].as_array_mut().unwrap();
+            hosts.truncate(2);
+            hosts.push(json!({"name": "gw-1", "address": second, "user": "ubuntu"}));
+        });
+        seal(&dir, &record);
+        let fake = vm_fake();
+        fake.ok(&["--base-url"], "passed");
+        let (code, doc) = f.json(&fake, &[&["verify"], &on_dc1[..]].concat());
+        assert_eq!(code, 0, "{doc:#}");
+        let urls: Vec<String> = find(&fake.calls(), &["--base-url"])
+            .iter()
+            .map(|c| after(&c.argv(), "--base-url", 1).to_string())
+            .collect();
+        (acceptance_check(&doc), urls)
+    };
+    let (acceptance, urls) = verify("10.20.0.99");
+    assert_eq!(acceptance["skipped"], true, "{acceptance:#}");
+    let detail = acceptance["detail"].as_str().unwrap();
+    assert!(detail.contains("more than once"), "{detail}");
+    assert!(urls.is_empty(), "{urls:?}");
+    // The same address twice is no question.
+    let (acceptance, urls) = verify("10.20.0.11");
+    assert_eq!(acceptance["ok"], true, "{acceptance:#}");
+    assert_eq!(urls, ["http://10.20.0.11:8000"]);
+}
+
 /// Bastion reads no address from an external inventory, so acceptance is skipped for that reason
 /// and `doctor` does not ask for Anvil.
 #[test]

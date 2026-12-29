@@ -239,12 +239,33 @@ pub fn edge_roles(eff: &Effective, t: &Target) -> (bool, bool) {
 
 /// The first inline host of a VM target that serves proxy traffic: `site.yml` runs a gateway or a
 /// data plane on `ferrum_edge:ferrum_dp:!ferrum_cp`, and a control plane has no proxy listener.
-pub fn proxy_host<'a>(eff: &Effective, t: &'a Target) -> Option<&'a crate::model::VmHost> {
-    t.vm.as_ref()?.hosts.iter().find(|h| {
-        let groups = host_groups(eff, t, &h.groups);
-        let member = |g: &str| groups.iter().any(|x| x == g);
-        (member("ferrum_edge") || member("ferrum_dp")) && !member("ferrum_cp")
-    })
+/// Or why there is none to name.
+pub fn proxy_host<'a>(
+    eff: &Effective,
+    t: &'a Target,
+) -> std::result::Result<&'a crate::model::VmHost, &'static str> {
+    let hosts =
+        t.vm.as_ref()
+            .map(|v| v.hosts.as_slice())
+            .unwrap_or_default();
+    let host = hosts
+        .iter()
+        .find(|h| {
+            let groups = host_groups(eff, t, &h.groups);
+            let member = |g: &str| groups.iter().any(|x| x == g);
+            (member("ferrum_edge") || member("ferrum_dp")) && !member("ferrum_cp")
+        })
+        .ok_or("no host of the target runs the Edge proxy")?;
+    // A stack deployed before names had to be unique: its inventory kept one of the addresses.
+    if hosts
+        .iter()
+        .any(|h| h.name == host.name && h.address != host.address)
+    {
+        return Err(
+            "the stack that was deployed lists the host that runs the Edge proxy more than once, with different addresses (vm.hosts); correct it and deploy again",
+        );
+    }
+    Ok(host)
 }
 
 /// `address` as the host of a URL: an IPv6 address needs brackets.
