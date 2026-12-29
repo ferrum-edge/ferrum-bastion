@@ -68,6 +68,7 @@ The upgrade from `2026.12.0` is offered; it and the recovery were rehearsed ([re
 | Ferrum GitForgeOps | 1.5.0 | `v1.5.0` | `ba2233bb1cd9` | edge 1.5.0 | contracts-edge-1.5.0 |
 | Ferrum GitForgeOps | 1.4.0 | `v1.4.0` | `0b3d0eb1b77e` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum GitForgeOps | 1.0.1 | `v1.0.1` | `a8e5757b1092` | edge 1.0.1 | contracts-edge-1.0.1 |
+| Ferrum Anvil | 1.5.0 | `anvil-v1.5.0` | `000000000000` | edge 1.5.0 | contracts-edge-1.5.0 |
 | Ferrum Anvil | 1.4.0 | `anvil-v1.4.0` | `305a9ac64d9a` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum Anvil | 1.0.0 | `anvil-v1.0.0` | `f0ecc08888ac` | edge 1.0.1, alloy 1.0.0 | contracts-edge-1.0.1 |
 | Ferrum Alloy | 1.5.0 | `v1.5.0` | `d5ece941d307` | edge 1.5.0 | contracts-edge-1.5.0 |

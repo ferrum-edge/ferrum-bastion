@@ -15,6 +15,35 @@ spec:
     - product: edge
       interface: proxy-listeners
   versions:
+    # PROVISIONAL, not a release: Anvil 1.5.0 was not published when this was written. The commit, the date and the
+    # checksums are invented (zeros). Replace this entry with the published release before Bastion is released.
+    - version: 1.5.0
+      tag: anvil-v1.5.0
+      commit: '0000000000000000000000000000000000000000'
+      released: '1970-01-01'
+      contracts: contracts-edge-1.5.0
+      cliArchives:
+        - target: x86_64-unknown-linux-gnu
+          asset: anvil-cli-1.5.0-x86_64-unknown-linux-gnu.tar.gz
+          sha256: '0000000000000000000000000000000000000000000000000000000000000004'
+        - target: aarch64-apple-darwin
+          asset: anvil-cli-1.5.0-aarch64-apple-darwin.tar.gz
+          sha256: '0000000000000000000000000000000000000000000000000000000000000001'
+        - target: x86_64-apple-darwin
+          asset: anvil-cli-1.5.0-x86_64-apple-darwin.tar.gz
+          sha256: '0000000000000000000000000000000000000000000000000000000000000002'
+        - target: x86_64-pc-windows-msvc
+          asset: anvil-cli-1.5.0-x86_64-pc-windows-msvc.zip
+          sha256: '0000000000000000000000000000000000000000000000000000000000000003'
+      checksumsAsset: SHA256SUMS
+      sbom: CycloneDX per archive (*.cdx.json)
+      releaseUrl: https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.5.0/
+      platformNotes:
+        - No Linux arm64 or musl CLI build; no container image; also on crates.io (ferrum-anvil-cli) and in the Homebrew tap ferrum-edge/tap.
+        - Linux build baseline is Ubuntu 26.04 glibc (22.04/24.04 are not release targets).
+      declaredIn: [contracts/ferrum-contracts/PIN]
+      requires:
+        edge: 1.5.0
     - version: 1.4.0
       tag: anvil-v1.4.0
       commit: 305a9ac64d9a1c5c5cc19e3481cfe1709e8651e2
