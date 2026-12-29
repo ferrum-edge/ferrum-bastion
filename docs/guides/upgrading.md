@@ -9,15 +9,16 @@ ADR-0012).
 The examples below write `<from>` for the suite the stack runs now and `<to>` for the suite it moves
 to, both `YYYY.MM.N` ids.
 
-**One upgrade path is offered: 2026.12.0 to 2026.12.1**, in builds newer than Bastion 1.4.0. Bastion 1.4.0
-itself offers none: there `lock` refuses the move (BST-2004). The upgrade and the recovery were rehearsed on
-Docker Compose and on a one-node kind cluster, not on VMs, managed Kubernetes or cloud databases
-([what has been exercised](#what-has-been-exercised)).
+**Two upgrade paths are offered, one suite at a time:**
 
-**No path leads to 2026.12.2 yet**: `lock` refuses that move too. New stacks can use the suite. Its Edge and Nexus are
-the first with [database migrations](#to-the-products-150-releases). The upgrade was rehearsed, but with a provisional
-suite ([record](../qualification/2026-12-29-suite-upgrade.md)): the path is listed when the final suite has passed too
-([new suite release](new-suite-release.md), section 7).
+| Path | Offered by | Database migrations | Rehearsed on |
+|---|---|---|---|
+| 2026.12.0 to 2026.12.1 | builds newer than Bastion 1.4.0 | none | Docker Compose, one-node kind |
+| 2026.12.1 to 2026.12.2 | builds newer than Bastion 1.4.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
+
+Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the suite of the second is
+unknown. Neither path was rehearsed on real VMs, managed Kubernetes or managed databases ([what has been
+exercised](#what-has-been-exercised)).
 
 ## Before you start
 
@@ -48,10 +49,10 @@ suite ([record](../qualification/2026-12-29-suite-upgrade.md)): the path is list
   ([Going back](#going-back)). Keep the paired backup of every upgraded environment until the last one
   runs the new suite and is verified.
 - **Rehearse on a copy** of the production databases first.
-- **State written before 1.4.0** has no record of what was deployed. With such a state directory
-  `verify` exits with 4 and `drift` reports `not-checked` until the next successful `deploy` or `apply`
-  writes that record (for managed infrastructure, `provision` or `apply`). Neither result says that something is wrong. To have a verified starting point,
-  deploy the suite you run now with the new Bastion build before you change `spec.suite`.
+- **State written before 1.4.0** has no record of what was deployed. With such a state directory `verify` exits with 4
+  and `drift` reports `not-checked` until the next successful `deploy` or `apply` writes that record (for managed
+  infrastructure, `provision` or `apply`). Neither result says that something is wrong. To have a verified starting
+  point, deploy the suite you run now with the new Bastion build before you change `spec.suite`.
 - **Fleets that a blueprint installs have no in-place procedure.** This is a `vm` target with managed
   infrastructure and neither `vm.hosts` nor `vm.inventoryFile`, for example `aws-vm-fleet`: its instances
   install Edge at boot, from the release in the launch template. `deploy` does not install anything there
@@ -147,8 +148,9 @@ everything the environment will run.
 
 ## 4. Check the databases with the new versions
 
-The commands of this guide use one shell function (bash or zsh) per platform, so that each one reaches what
-Bastion deployed, whatever else your shell has set. Define it for each target. Commands for a VM run on the host that the text names.
+The commands of this guide use one shell function (bash or zsh) per platform, so that each one reaches what Bastion
+deployed, whatever else your shell has set. Define it for each target. Commands for a VM run on the host that the text
+names.
 
 ```bash
 # Compose: DIR is an absolute path beside the stack file; deploy keeps there what it deployed last
@@ -603,13 +605,12 @@ If staging cannot go back, production cannot either. There is no flag that skips
 
    Then check on the database server that no client of either database is connected. Do not restore
    before that.
-2. Restore both databases, each into an **empty** database of the same kind, with the tool that took the
-   backup (`pg_restore`, `mysql`, `mongorestore`, the managed service's restore, or the SQLite file). If
-   the restore creates a new managed instance, point the stack's database secret at it.
-   For a product that uses the PostgreSQL that Bastion deploys, or SQLite on Compose or a VM, these commands
-   **delete the current database** and restore the backup. Before the first one, check again that `dc` or `k`
-   reaches this stack and environment ([section 4](#4-check-the-databases-with-the-new-versions)), and run only the lines for the
-   databases you backed up:
+2. Restore both databases, each into an **empty** database of the same kind, with the tool that took the backup
+   (`pg_restore`, `mysql`, `mongorestore`, the managed service's restore, or the SQLite file). If the restore creates a
+   new managed instance, point the stack's database secret at it. For a product that uses the PostgreSQL that Bastion
+   deploys, or SQLite on Compose or a VM, these commands **delete the current database** and restore the backup. Before
+   the first one, check again that `dc` or `k` reaches this stack and environment ([section
+   4](#4-check-the-databases-with-the-new-versions)), and run only the lines for the databases you backed up:
 
    ```bash
    pg_replace='dropdb -U "$POSTGRES_USER" "$1"
@@ -673,15 +674,17 @@ stacks: Compose with Nexus on PostgreSQL, Compose with Nexus on SQLite, and a on
 and put back from its backup. On Compose and on kind an upgrade was also killed halfway and
 put back. The [record](../qualification/2026-12-26-suite-upgrade.md) has the commands' results and the limits.
 
-**The move from 2026.12.1 to 2026.12.2 was rehearsed on 2026-12-29**, with the published products and a provisional
-Anvil entry, on stacks that Bastion 1.4.0 had deployed: Compose with Nexus on PostgreSQL and on SQLite, Compose with
-staging and production (`promotesFrom`), a one-node kind cluster, and two systemd containers with a control plane and a
-data plane as separate targets. Both databases migrated: the first `deploy` failed at Nexus as described, the migrate command
-and the second `deploy` worked, and Edge and Nexus 1.4.0 refused the migrated databases. All stacks were put back from
-their backups, also after upgrades that were cut off. The [record](../qualification/2026-12-29-suite-upgrade.md) has the
-results and the limits.
+**The move from 2026.12.1 to 2026.12.2 was rehearsed on 2026-12-29**, on stacks that Bastion 1.4.0 had deployed. The
+full rehearsal used the published products and a provisional Anvil entry, which no step used: Compose with Nexus on
+PostgreSQL and on SQLite, Compose with staging and production (`promotesFrom`), a one-node kind cluster, and two
+systemd containers with a control plane and a data plane as separate targets. Both databases migrated: the first
+`deploy` failed at Nexus as described, the migrate command and the second `deploy` worked, and Edge and Nexus 1.4.0
+refused the migrated databases. All stacks were put back from their backups, also after upgrades that were cut off.
+With the final suite one upgrade and one recovery were repeated on Compose and on kind. The
+[record](../qualification/2026-12-29-suite-upgrade.md) has the results and the limits.
 
 **Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
-databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per target or
-several nodes; MySQL and MongoDB; an autoscaler; production data volumes; traffic during the upgrade. For these, sections 4, 5 and "Going back" follow
-the products' documentation at their release tags and Bastion's charts, Compose bundle and systemd units.
+databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per
+target or several nodes; MySQL and MongoDB; an autoscaler; production data volumes; traffic during the upgrade. For
+these, sections 4, 5 and "Going back" follow the products' documentation at their release tags and Bastion's charts,
+Compose bundle and systemd units.
