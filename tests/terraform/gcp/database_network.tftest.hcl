@@ -71,6 +71,23 @@ run "network_existing_path_creates_nothing" {
   }
 }
 
+run "network_refuses_a_subnetwork_without_its_network" {
+  command = plan
+
+  module {
+    source = "../../../terraform/modules/gcp/network"
+  }
+
+  variables {
+    project_id                    = "ferrum-test"
+    region                        = "europe-west1"
+    name_prefix                   = "demo-prod"
+    existing_subnetwork_self_link = "https://www.googleapis.com/compute/v1/projects/ferrum-test/regions/europe-west1/subnetworks/edge"
+  }
+
+  expect_failures = [var.existing_subnetwork_self_link]
+}
+
 run "network_existing_vpc_adds_subnet_and_nat" {
   command = plan
 

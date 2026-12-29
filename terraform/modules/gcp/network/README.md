@@ -17,7 +17,9 @@ What a created subnetwork looks like:
   release binary.
 
 With `create_subnetwork = false` the module creates or references only the VPC, for a database-only
-deployment. It creates no firewall rules: the [edge-mig-fleet](../edge-mig-fleet/README.md) module
+deployment. `create_cloud_nat = true` still adds Cloud NAT then, and needs an existing subnetwork.
+
+The module creates no firewall rules: the [edge-mig-fleet](../edge-mig-fleet/README.md) module
 adds its own, scoped to the fleet's network tag. It handles no secret.
 
 Status: **experimental** (mocked tests only; see
