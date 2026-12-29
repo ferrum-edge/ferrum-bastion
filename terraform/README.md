@@ -67,6 +67,23 @@ verbatim, plus the Edge variables above) and `backend.tf` when the stack declare
 customer (ADR-0008). The generated README runs `init`, `plan -out` and `apply <plan file>`;
 review the plan before applying.
 
+## State backend permissions
+
+The identity that runs `init`, `plan` and `apply` needs these besides the "Operator permissions" in
+each blueprint README. They follow from the backend documentation and have not been tried with a
+restricted identity (ADR-0009).
+
+| Backend | Permissions |
+|---|---|
+| `s3` | `s3:ListBucket` on the bucket; `s3:GetObject` and `s3:PutObject` on the state key |
+| `s3` with `use_lockfile` | Also `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `<key>.tflock` |
+| `s3` with `kms_key_id` | Also `kms:Encrypt`, `kms:Decrypt` and `kms:GenerateDataKey` on that key |
+| `gcs` | `storage.objects.list`, `get`, `create` and `delete` on the bucket, for the state `<prefix>/default.tfstate` and the lock `<prefix>/default.tflock`. `roles/storage.objectUser` contains them. |
+| `azurerm` with `use_azuread_auth` | Storage Blob Data Contributor on the container |
+
+Without `use_azuread_auth` the `azurerm` backend looks up the storage account key, which needs more
+rights.
+
 ## Security rules for all modules
 
 - **Secrets are references** (ADR-0006).

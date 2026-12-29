@@ -202,8 +202,9 @@ Use a dedicated sandbox account, subscription or project with nothing else in it
      and environment, and a service account it may impersonate.
 
    Grant only what the blueprint's resources need. Each blueprint's README under
-   `terraform/blueprints/` lists it under "Operator permissions". Those lists have not been tried on a
-   real account yet, so a first run may show that something is missing.
+   `terraform/blueprints/` lists it under "Operator permissions". The state bucket or container needs
+   the [state backend permissions](../../terraform/README.md#state-backend-permissions) as well. Those
+   lists have not been tried on a real account yet, so a first run may show that something is missing.
 4. Set these environment **variables** (identifiers, not secrets) on `cloud-qualification`:
 
    | Provider | Variables |
