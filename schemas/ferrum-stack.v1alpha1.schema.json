@@ -266,7 +266,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "acceptance": {"type": "boolean", "description": "run the acceptance suite after a deployment and in verify, on compose and vm targets. Default: `false`"},
+            "acceptance": {"type": "boolean", "description": "run the acceptance suite after a deployment and in verify, on compose and vm targets that have a plaintext proxy address known to Bastion. Default: `false`"},
             "load": {
               "description": "a load test after the acceptance suite passed",
               "type": "object",

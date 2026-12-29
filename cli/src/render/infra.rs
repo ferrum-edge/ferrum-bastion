@@ -68,6 +68,15 @@ pub fn edge_secrets_variable(t: &Target) -> Option<&'static str> {
         .map(|(_, v)| *v)
 }
 
+/// `t`'s blueprint installs Edge without its plaintext proxy listener. The variable has this name
+/// in each of those blueprints.
+pub fn no_http_listener(t: &Target) -> bool {
+    crate::render::vm::blueprint_installed(t)
+        && t.managed_infra()
+            .and_then(|i| i.variables.as_ref()?.get("enable_http_listener")?.as_bool())
+            == Some(false)
+}
+
 /// What Bastion derives from `products.edge` for a target whose infrastructure blueprint
 /// installs Edge (contract section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]

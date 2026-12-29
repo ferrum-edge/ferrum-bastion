@@ -9096,7 +9096,10 @@ pub fn no_proxy_address(
             Some("the target runs only control planes, which have no proxy listener")
         }
         TargetType::Vm if t.vm.as_ref().is_some_and(|v| v.inventory_file.is_some()) => Some(
-            "the hosts are in vm.inventoryFile, from which Bastion takes no proxy address; run integrations/anvil/run-acceptance.sh --base-url http://<gateway host>:8000",
+            "the hosts are in vm.inventoryFile, from which Bastion takes no proxy address; run integrations/anvil/run-acceptance.sh --base-url http://<gateway host>:8000 --report-dir ./anvil-report",
+        ),
+        TargetType::Vm if render::infra::no_http_listener(t) => Some(
+            "the fleet has no plaintext listener (infrastructure.variables.enable_http_listener: false), and Bastion tests no other; run integrations/anvil/run-acceptance.sh --base-url https://<gateway host> --report-dir ./anvil-report",
         ),
         TargetType::Vm | TargetType::Compose => None,
     }

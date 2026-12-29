@@ -5408,6 +5408,9 @@ fn acceptance_is_skipped_with_its_own_reason_for_an_external_inventory() {
     assert_eq!(acceptance["skipped"], true, "{doc:#}");
     let detail = acceptance["detail"].as_str().unwrap();
     assert!(detail.contains("vm.inventoryFile"), "{detail}");
+    // The command it gives has every argument the script requires.
+    assert!(detail.contains("--base-url http://"), "{detail}");
+    assert!(detail.contains("--report-dir "), "{detail}");
     assert!(!detail.contains("ClusterIP"), "{detail}");
     assert!(find(&fake.calls(), &["--base-url"]).is_empty());
 
@@ -5419,6 +5422,49 @@ fn acceptance_is_skipped_with_its_own_reason_for_an_external_inventory() {
         .find(|t| t["tool"] == "anvil")
         .unwrap();
     assert_eq!(anvil["required"], false, "{doc:#}");
+}
+
+/// A fleet with the HTTPS listener only has no address that acceptance can test: `doctor` knows it
+/// from the stack, before any outputs exist.
+#[test]
+fn acceptance_is_skipped_for_a_fleet_without_the_plaintext_listener() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    let anvil_required = || {
+        let (_, doc) = f.json(&FakeRunner::new(), &["doctor", "--env", "staging"]);
+        let tools = doc["tools"].as_array().unwrap().clone();
+        tools.iter().find(|t| t["tool"] == "anvil").unwrap()["required"].clone()
+    };
+    assert_eq!(anvil_required(), true);
+    edit_stack(
+        &f,
+        "              lb_internal: true\n",
+        "              lb_internal: false\n              enable_http_listener: false\n",
+    );
+    assert_eq!(anvil_required(), false);
+    f.lock();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 0 to destroy.\n");
+    fake.ok(
+        &["tofu", "output", "-json"],
+        &FLEET_OUTPUTS
+            .replace(r#""name":"http""#, r#""name":"https""#)
+            .replace(r#""port":80"#, r#""port":443"#),
+    );
+    fake.ok(&["curl"], "200");
+    let apply = ["apply", "--env", "staging", "--yes", "--allow-experimental"];
+    let (code, doc) = f.json(&fake, &apply);
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let acceptance = acceptance_check(&doc);
+    assert_eq!(acceptance["skipped"], true, "{doc:#}");
+    let detail = acceptance["detail"].as_str().unwrap();
+    assert!(detail.contains("enable_http_listener"), "{detail}");
+    assert!(find(&fake.calls(), &["--base-url"]).is_empty());
 }
 
 /// The `anvil acceptance` check of a verification of one target.
