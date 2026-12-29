@@ -77,6 +77,7 @@ restricted identity (ADR-0009).
 |---|---|
 | `s3` | `s3:ListBucket` on the bucket; `s3:GetObject` and `s3:PutObject` on the state key |
 | `s3` with `use_lockfile` | Also `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on `<key>.tflock` |
+| `s3` with `dynamodb_table` | Also `dynamodb:DescribeTable`, `dynamodb:GetItem`, `dynamodb:PutItem` and `dynamodb:DeleteItem` on that table |
 | `s3` with `kms_key_id` | Also `kms:Encrypt`, `kms:Decrypt` and `kms:GenerateDataKey` on that key |
 | `gcs` | `storage.objects.list`, `get`, `create` and `delete` on the bucket, for the state `<prefix>/default.tfstate` and the lock `<prefix>/default.tflock`. `roles/storage.objectUser` contains them. |
 | `azurerm` with `use_azuread_auth` | Storage Blob Data Contributor on the container |
