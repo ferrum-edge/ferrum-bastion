@@ -232,6 +232,8 @@ if [ -n "${ANVIL_BIN:-}" ]; then
   rc="$(run_case it-g "$work/case-g.log" --from nginx --input "$work/nginx.conf" --deploy-via container \
     --acceptance anvil --eval-network "$NET" --http-port 18182 --https-port 18545 --teardown-after)"
   check G 0 "$rc" "NGINX example with Anvil acceptance (run-acceptance.sh, BASTION_ANVIL_OPENAPI)"
+  expect_true G "the cutover plan names the Anvil version that ran" \
+    grep -qF "$("$ANVIL_BIN" --version | head -n 1 | sed 's/^anvil /acceptance: Anvil /') via " "$work/it-g/cutover-plan.md"
 else
   note "SKIP G: ANVIL_BIN not set"
 fi
