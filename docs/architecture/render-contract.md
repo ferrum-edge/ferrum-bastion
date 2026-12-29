@@ -160,9 +160,10 @@ here — it is delivered through `extraEnv` with `valueFrom.secretKeyRef`), `ext
 `networkPolicy.*`, `metrics.*`, `commonLabels`, `podLabels`, `podAnnotations`
 (`bastion.ferrumedge.com/db-ownership` with a database, `bastion.ferrumedge.com/config-sha256` in file
 mode: a change of either rolls the pods). With the profiles `enterprise` and `air-gapped` also
-`podDisruptionBudget.*` and `topologySpreadConstraints`. With `products.edge.http3` also
+`podDisruptionBudget.*` and `topologySpreadConstraints`. With `products.edge.http3`, also
 `ports.proxyHttps` and `service.httpsPort`, both `443`, and `podSecurityContext.sysctls`
-(`net.ipv4.ip_unprivileged_port_start`, so the non-root process can bind 443).
+(`net.ipv4.ip_unprivileged_port_start`, so the non-root process can bind 443), except on
+`ferrum-cp`, which has no proxy listener.
 
 The values schema is strict (`additionalProperties: false`); the CLI validates generated values
 against the vendored `values.schema.json` before writing them.
@@ -265,7 +266,7 @@ charts; names are fixed per release:
 | `ferrum-cp-grpc-ca` | `ca.crt` only (cp-dp only, generated `grpcTls`; mounted by `ferrum-dp` as the CA) |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
-| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` (only with `spec.secrets.nexusBootstrapToken`; the chart's reference is `optional: true`), optional `smtp-password` (`spec.secrets.nexusSmtpPassword`, with `products.nexus.smtp.username`) |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` (only with `spec.secrets.nexusBootstrapToken`; the chart's reference is `optional: true`), optional `smtp-password` (with `spec.secrets.nexusSmtpPassword`; the chart refers to it only with `products.nexus.smtp.username`) |
 | `ferrum-nexus-db` | `url` |
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 
