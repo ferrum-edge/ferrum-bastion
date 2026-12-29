@@ -21,23 +21,36 @@ Outputs:
 
 ## Operator permissions
 
-What the identity that runs OpenTofu or Terraform needs, besides access to the state backend. "Manage"
-means create, read, change, tag and delete. The list follows from the resources and data sources of
-this blueprint. It has not been tried with a restricted identity on a real account (ADR-0009).
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the AWS provider. It has not been tried with a restricted identity on a real account
+(ADR-0009).
 
 | Service | Permissions | When |
 |---|---|---|
-| EC2 | `ec2:Describe*`; manage the database security group and its rules | always |
-| RDS | Manage the instance (final snapshot included) and its parameter group | always |
-| RDS | Manage the DB subnet group | `db_subnet_group_name` is null |
+| EC2 | Manage the security group `<name>-db` and its rules. Reads: `ec2:DescribeSecurityGroups`, `ec2:DescribeSecurityGroupRules`, `ec2:DescribeNetworkInterfaces`. | always |
+| EC2, reads | `ec2:DescribeVpcs`, `ec2:DescribeVpcAttribute`, `ec2:DescribeSubnets`, `ec2:DescribeRouteTables` | `private_subnet_ids` is not empty |
+| RDS | Manage the instance `<name>`, its final snapshot `<name>-final` and the parameter group `<name>-pg*` | always |
+| RDS | Manage the DB subnet group `<name>` | `db_subnet_group_name` is null |
 | IAM | Manage the Enhanced Monitoring role (`<name>-rdsmon-*`, `<name>` cut to 24 characters) and its attachment of `AmazonRDSEnhancedMonitoringRole`; `iam:PassRole` on that role | always |
-| Secrets Manager | Manage the URL secret. `secretsmanager:CreateSecret`, `secretsmanager:TagResource` and `kms:DescribeKey` for the master secret, which RDS creates on behalf of the caller. | always |
-| KMS | `kms:DescribeKey`, `kms:CreateGrant`, `kms:Decrypt` and `kms:GenerateDataKey` on the key | `storage_kms_key_arn` or `url_secret_kms_key_arn` is set |
+| Secrets Manager | Manage the URL secret `<name>/ferrum-edge/db-url`, but not its value | always |
+| Secrets Manager, KMS | `secretsmanager:CreateSecret`, `secretsmanager:TagResource` and `kms:DescribeKey` for the master secret, which RDS creates on behalf of the caller | always |
+| KMS | `kms:CreateGrant` and `kms:DescribeKey` on the storage key, limited with `kms:ViaService` to `rds.<region>.amazonaws.com` | `storage_kms_key_arn` is set |
+| KMS | `kms:GenerateDataKey` and `kms:Decrypt` on the key of the URL secret, limited with `kms:ViaService` to `secretsmanager.<region>.amazonaws.com` | `url_secret_kms_key_arn` is set |
 
+- EC2 `Describe` actions accept only `*` as the resource.
 - In an account that has never used RDS, the first run also needs `iam:CreateServiceLinkedRole` for it.
-- The identity needs no permission to read a secret value. The person who does the
-  [bootstrap](#bootstrap) needs `secretsmanager:GetSecretValue` on the master secret and
-  `secretsmanager:PutSecretValue` on the URL secret.
+- The identity needs no permission to read a secret value.
+- Not confirmed: whether RDS checks further EC2 reads of the caller when it creates the instance. The
+  AWS managed policy `AmazonRDSFullAccess` lists the candidates.
+
+The person who does the [bootstrap](#bootstrap) needs other permissions:
+
+| Permissions | When |
+|---|---|
+| `secretsmanager:GetSecretValue` on the master secret, `secretsmanager:PutSecretValue` on the URL secret | always |
+| `kms:GenerateDataKey` on the key of the URL secret; `kms:Decrypt` as well to replace a value later | `url_secret_kms_key_arn` is set |
 
 ## Wiring the URL into the chart on EKS
 
