@@ -12,6 +12,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = json.loads((ROOT / "schemas/ferrum-stack.v1alpha1.schema.json").read_text(encoding="utf-8"))
 PAGE = (ROOT / "docs/stack-file.md").read_text(encoding="utf-8")
+# Definitions with a section of their own, because several fields use them.
+SHARED = {"tlsSource": "TLS source", "secretRef": "Secret reference"}
 
 
 def fields(node: object, path: str = ""):
@@ -29,6 +31,21 @@ def fields(node: object, path: str = ""):
                 yield from fields(value, f"{path}/{key}")
 
 
+def paths(node: dict, path: str):
+    """The path of every field below `node`, as the page writes it: section, then row."""
+    name = node.get("$ref", "").removeprefix("#/$defs/")
+    if name in SHARED:
+        return
+    node = {**SCHEMA["$defs"].get(name, {}), **node}
+    for key, prop in node.get("properties", {}).items():
+        yield f"{path}.{key}"
+        yield from paths(prop, f"{path}.{key}")
+    if "items" in node:
+        yield from paths(node["items"], path)
+    if isinstance(node.get("additionalProperties"), dict):
+        yield from paths(node["additionalProperties"], f"{path}.<name>")
+
+
 class StackReference(unittest.TestCase):
     def test_every_field_has_a_description(self):
         # apiVersion, kind, metadata and spec are the document itself, not settings.
@@ -43,9 +60,15 @@ class StackReference(unittest.TestCase):
         self.assertEqual(missing, [])
 
     def test_every_field_is_on_the_page(self):
-        listed = {name.rsplit(".", 1)[-1] for name in re.findall(r"^\| `([^`]+)` \|", PAGE, re.M)}
-        defined = {path.rsplit(".", 1)[-1] for path, _ in fields(SCHEMA)}
-        self.assertEqual(sorted(defined - listed - {"apiVersion", "kind", "metadata", "spec"}), [])
+        listed = {
+            f"{title.replace('&lt;', '<')}.{name}"
+            for title, table in re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", PAGE, re.M | re.S)
+            for name in re.findall(r"^\| `([^`]+)` \|", table, re.M)
+        }
+        defined = {path for part in ("metadata", "spec") for path in paths(SCHEMA["properties"][part], part)}
+        for name, title in SHARED.items():
+            defined.update(paths(SCHEMA["$defs"][name], title))
+        self.assertEqual(sorted(defined ^ listed), [])
 
     def test_every_secret_source_has_an_example(self):
         examples = [yaml.safe_load(block)["spec"]["secrets"] for block in re.findall(r"```yaml\n(.*?)```", PAGE, re.S)]
