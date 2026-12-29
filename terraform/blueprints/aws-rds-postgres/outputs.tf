@@ -14,7 +14,7 @@ output "ansible_inventory" {
 }
 
 output "labels" {
-  description = "Tags applied to every resource."
+  description = "Tags applied to every resource that supports them."
   value       = local.labels
 }
 

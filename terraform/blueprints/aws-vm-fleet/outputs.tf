@@ -25,7 +25,7 @@ output "ansible_inventory" {
 }
 
 output "labels" {
-  description = "Tags applied to every resource (provider default_tags and launch template tag specifications)."
+  description = "Tags applied to every resource that supports them (provider default_tags and launch template tag specifications)."
   value       = local.labels
 }
 

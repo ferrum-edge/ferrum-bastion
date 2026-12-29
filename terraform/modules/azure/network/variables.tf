@@ -19,7 +19,7 @@ variable "location" {
 }
 
 variable "tags" {
-  description = "Tags applied to every resource this module creates."
+  description = "Tags applied to every resource this module creates that supports them."
   type        = map(string)
   default     = {}
 }

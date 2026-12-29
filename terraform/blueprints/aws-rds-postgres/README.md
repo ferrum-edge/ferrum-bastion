@@ -112,7 +112,7 @@ commands.
 | `gateway_endpoints` | Not applicable (no gateway in this blueprint); always empty. |
 | `database_url_secret_ref` | Secrets Manager ARN of the secret that must hold Edge's full database URL (reference, never the value). |
 | `ansible_inventory` | Not applicable (no hosts); always empty. |
-| `labels` | Tags applied to every resource. |
+| `labels` | Tags applied to every resource that supports them. |
 | `database_address` | RDS endpoint hostname. |
 | `database_port` | Database port. |
 | `database_name` | Database name. |

@@ -44,7 +44,7 @@ is set, because nobody could administer the server.
 | `name` | `string` | required | Server name (globally unique, lowercase letters, digits and hyphens, 3-63 characters). |
 | `resource_group_name` | `string` | required | Existing resource group. |
 | `location` | `string` | required | Azure region. |
-| `tags` | `map(string)` | `{}` | Tags applied to every resource. |
+| `tags` | `map(string)` | `{}` | Tags applied to every resource that supports them. |
 | `delegated_subnet_id` | `string` | required | Subnet delegated to Microsoft.DBforPostgreSQL/flexibleServers (existing or from the network module). The server gets no public endpoint. |
 | `private_dns_zone_id` | `string` | `null` | Existing private DNS zone (name ending in .postgres.database.azure.com) already linked to the VNet. Null creates `<name>.private.postgres.database.azure.com` and links it. |
 | `additional_dns_link_vnet_ids` | `list(string)` | `[]` | Other virtual networks (for example the Edge VNet if it differs) to link to a created private DNS zone so they resolve the server FQDN. |

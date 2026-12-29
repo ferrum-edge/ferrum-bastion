@@ -175,7 +175,7 @@ range, or use Azure Bastion. Port 22 is denied by default.
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
 | `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | Azure location, for example westeurope. |
-| `labels` | `map(string)` | `{}` | Tags for every resource; the ownership tags managed-by, bastion-stack and bastion-environment are always added. |
+| `labels` | `map(string)` | `{}` | Tags for every resource that supports them; the ownership tags managed-by, bastion-stack and bastion-environment are always added. |
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |
 | `ferrum_edge_version` | `string` | required | Ferrum Edge release version, for example 1.0.1. |
 | `ferrum_edge_binary_sha256` | `map(string)` | required | Release binary sha256 per architecture (x86_64, aarch64) from the lockfile. |
@@ -231,7 +231,7 @@ range, or use Azure Bastion. Port 22 is denied by default.
 | `identity` | Fleet managed identity (principal and client IDs). |
 | `network_created` | Which network resources this blueprint created. |
 | `scale_set_name` | Scale set name. |
-| `tags` | Tags applied to every resource (labels plus ownership tags). |
+| `tags` | Tags applied to every resource that supports them (labels plus ownership tags). |
 
 ## Example
 

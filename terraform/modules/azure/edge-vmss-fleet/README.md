@@ -59,7 +59,7 @@ Refused at plan time when missing:
 | `name_prefix` | `string` | required | Prefix for every resource this module creates. |
 | `resource_group_name` | `string` | required | Existing resource group for the fleet. |
 | `location` | `string` | required | Azure region. |
-| `tags` | `map(string)` | `{}` | Tags applied to every resource (the blueprint passes the render-contract labels). |
+| `tags` | `map(string)` | `{}` | Tags applied to every resource that supports them (the blueprint passes the render-contract labels). |
 | `subnet_id` | `string` | required | Subnet for the scale set NICs (existing or from the network module). It needs an egress path (NAT gateway, firewall or proxy) to download the release binary and reach Key Vault. |
 | `stack_name` | `string` | required | Bastion stack name (metadata.name); recorded on the hosts by the common cloud-init module. |
 | `environment` | `string` | required | Bastion environment name. |

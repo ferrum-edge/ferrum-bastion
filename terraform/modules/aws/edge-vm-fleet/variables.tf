@@ -21,7 +21,7 @@ variable "environment" {
 }
 
 variable "tags" {
-  description = "Tags for every resource and for launched instances, volumes and network interfaces (provider default_tags do not reach ASG-launched instances)."
+  description = "Tags for every resource that supports them and for launched instances, volumes and network interfaces (provider default_tags do not reach ASG-launched instances)."
   type        = map(string)
   default     = {}
 }

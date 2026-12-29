@@ -135,7 +135,7 @@ edge-cloud-init):
 | `name` | `string` | required | Name of the fleet; prefixes every resource. Names longer than 18 characters are shortened with a hash suffix where AWS limits apply (load balancer and target group names: 32). |
 | `stack_name` | `string` | required | Bastion stack name (recorded on hosts). |
 | `environment` | `string` | required | Bastion environment name (recorded on hosts). |
-| `tags` | `map(string)` | `{}` | Tags for every resource and for launched instances, volumes and network interfaces (provider default_tags do not reach ASG-launched instances). |
+| `tags` | `map(string)` | `{}` | Tags for every resource that supports them and for launched instances, volumes and network interfaces (provider default_tags do not reach ASG-launched instances). |
 | `vpc_id` | `string` | required | VPC of the fleet. |
 | `instance_subnet_ids` | `list(string)` | required | Subnets the Auto Scaling group spreads instances across (private subnets; use two or more AZs). |
 | `lb_subnet_ids` | `list(string)` | required | Subnets for the Network Load Balancer (public subnets when lb_internal = false). One per AZ. |

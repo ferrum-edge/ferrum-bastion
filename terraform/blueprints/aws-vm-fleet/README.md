@@ -194,7 +194,7 @@ using it.
 | `gateway_endpoints` | List of {name, address, port, protocol}. address is the first DNS record when dns_record_names is set, else the NLB DNS name. |
 | `database_url_secret_ref` | Provider-native reference (Secrets Manager ARN) of the secret holding Edge's full database URL; use as FERRUM_DB_URL_AWS. Never the value. null without a database. |
 | `ansible_inventory` | Group -> hosts (instance IDs for the community.aws.aws_ssm connection plugin, or private IPs). Snapshot at the last refresh: the Auto Scaling group changes membership. |
-| `labels` | Tags applied to every resource (provider default_tags and launch template tag specifications). |
+| `labels` | Tags applied to every resource that supports them (provider default_tags and launch template tag specifications). |
 | `lb_dns_name` | NLB DNS name. |
 | `autoscaling_group_name` | Auto Scaling group (start an instance refresh here to roll the fleet). |
 | `instance_role_arn` | Instance role of the fleet. |

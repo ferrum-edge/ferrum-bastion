@@ -32,7 +32,7 @@ It needs OpenTofu or Terraform 1.11 or later.
 | `name_prefix` | `string` | required | Prefix for every resource this module creates (letters, digits and hyphens). |
 | `resource_group_name` | `string` | required | Existing resource group that receives any network resources this module creates. |
 | `location` | `string` | required | Azure region (for example westeurope). |
-| `tags` | `map(string)` | `{}` | Tags applied to every resource this module creates. |
+| `tags` | `map(string)` | `{}` | Tags applied to every resource this module creates that supports them. |
 | `existing_edge_subnet_id` | `string` | `null` | Resource ID of an existing subnet for the Edge instances. When set, no virtual network, Edge subnet or NAT gateway is created. |
 | `existing_postgres_subnet_id` | `string` | `null` | Resource ID of an existing subnet delegated to Microsoft.DBforPostgreSQL/flexibleServers. When set, no PostgreSQL subnet is created. |
 | `existing_vnet_id` | `string` | `null` | Resource ID of an existing virtual network in which missing subnets are created. Ignored for a subnet whose existing ID is given. |

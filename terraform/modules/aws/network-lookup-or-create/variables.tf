@@ -9,7 +9,7 @@ variable "name" {
 }
 
 variable "tags" {
-  description = "Tags applied to every resource (the blueprint also sets provider default_tags)."
+  description = "Tags applied to every resource that supports them (the blueprint also sets provider default_tags)."
   type        = map(string)
   default     = {}
 }

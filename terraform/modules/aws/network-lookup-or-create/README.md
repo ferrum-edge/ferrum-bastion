@@ -31,7 +31,7 @@ should create the VPC with the community module and pass `vpc_id` and the subnet
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `name` | `string` | required | Name prefix for created resources (Name tags). |
-| `tags` | `map(string)` | `{}` | Tags applied to every resource (the blueprint also sets provider default_tags). |
+| `tags` | `map(string)` | `{}` | Tags applied to every resource that supports them (the blueprint also sets provider default_tags). |
 | `vpc_id` | `string` | `null` | Existing VPC ID. When set, nothing is created: the module only looks up the VPC and the subnets below (ownership: referenced). |
 | `private_subnet_ids` | `list(string)` | `[]` | Existing private subnet IDs for instances and databases (required with vpc_id). |
 | `public_subnet_ids` | `list(string)` | `[]` | Existing public subnet IDs for an internet-facing load balancer (optional with vpc_id). |

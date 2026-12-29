@@ -157,7 +157,7 @@ and the second fails until the first is done.
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
 | `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | Azure location. |
-| `labels` | `map(string)` | `{}` | Tags for every resource; ownership tags are always added. |
+| `labels` | `map(string)` | `{}` | Tags for every resource that supports them; ownership tags are always added. |
 | `ferrum_edge_image` | `string` | `""` | Accepted for the common interface; unused by this database blueprint. |
 | `ferrum_edge_version` | `string` | `""` | Accepted for the common interface; unused by this database blueprint. |
 | `ferrum_edge_binary_sha256` | `map(string)` | `{}` | Accepted for the common interface; unused by this database blueprint. |
@@ -198,7 +198,7 @@ and the second fails until the first is done.
 | `database_url_secret_name` | Secret name to use as edge_secrets.FERRUM_DB_URL in azure-vmss-fleet. |
 | `admin_password_secret_ref` | Key Vault URL of the generated administrator password (null when not stored). |
 | `network_created` | Which network resources this blueprint created. |
-| `tags` | Tags applied to every resource (labels plus ownership tags). |
+| `tags` | Tags applied to every resource that supports them (labels plus ownership tags). |
 
 ## Cost drivers
 

@@ -9,7 +9,7 @@ variable "name" {
 }
 
 variable "tags" {
-  description = "Tags applied to every resource."
+  description = "Tags applied to every resource that supports them."
   type        = map(string)
   default     = {}
 }

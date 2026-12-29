@@ -23,7 +23,7 @@ variable "location" {
 }
 
 variable "tags" {
-  description = "Tags applied to every resource (the blueprint passes the render-contract labels)."
+  description = "Tags applied to every resource that supports them (the blueprint passes the render-contract labels)."
   type        = map(string)
   default     = {}
 }
