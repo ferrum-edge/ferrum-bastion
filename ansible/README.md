@@ -204,7 +204,9 @@ installer per host: re-rendered user data no longer applies to it.
   by the standalone cloud-init user data)
   is refused too when `bastion_target` is set. Check that the host is this target's, then run
   `site.yml` once with `-e bastion_adopt_legacy_target=true`: unlike `bastion_adopt_host`, it still
-  requires the same stack and environment.
+  requires the same stack and environment. `upgrade.yml` and `remove.yml` accept such a record with the
+  same flag, or for the hosts in `bastion_adopt_legacy_target_hosts`, which the CLI fills with hosts it
+  verified before.
   A host **without** a record is also refused, before any change, when it already holds a Ferrum
   installation Bastion did not record: any entry in `/etc/ferrum`, a product role's configuration
   directory (`ferrum_edge_config_dir`, `ferrum_foundry_config_dir`, `ferrum_nexus_config_dir` as
@@ -221,7 +223,8 @@ installer per host: re-rendered user data no longer applies to it.
   `-e bastion_adopt_host=true` once.
 - **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
   Hosts whose `/etc/ferrum/bastion.json` does not record this stack, environment and target as
-  `managed` are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless
+  `managed` are refused (see Ownership for a record without a target). Data (`/var/lib/ferrum`,
+  `/var/lib/ferrum-nexus`) is kept unless
   `-e bastion_remove_data=true`; kept data directories get a `.bastion-kept.json` marker so that
   this stack and environment can take them back (see Ownership), and the removal deletes the
   record. A later `remove.yml -e bastion_remove_data=true` (the CLI's `destroy --delete-data`

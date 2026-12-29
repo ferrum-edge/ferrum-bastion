@@ -145,7 +145,9 @@ What happens per target:
 - `deploy` runs `ansible-playbook -i inventory.yml playbooks/site.yml`; `verify` runs
   `playbooks/verify.yml`.
 - `destroy --env <env> --confirm <env>` runs `playbooks/remove.yml`, which acts only on hosts whose
-  `/etc/ferrum/bastion.json` records this stack, environment and target as `managed`. It keeps the
+  `/etc/ferrum/bastion.json` records this stack, environment and target as `managed`. A record of this
+  stack and environment without a target is accepted only for a host this target's earlier runs
+  verified. It keeps the
   data directories, marked as this stack's; a later `destroy --delete-data` deletes them through those
   markers once the record is gone, and refuses a host whose data is unmarked or another stack's,
   or that holds a Ferrum installation Bastion did not record.
