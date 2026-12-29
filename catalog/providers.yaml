@@ -6,6 +6,8 @@
 #   planned      - on the roadmap; nothing shipped
 #   unsupported  - not planned
 # `ferrum-bastion` refuses targets whose status is planned/unsupported and warns on experimental.
+# Every value below counts towards the digest in the lock of every suite (ADR-0012): a changed text
+# makes published locks stale. scripts/gen-docs.py adds what the evidence texts do not say yet.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: ProviderCatalog
 spec:

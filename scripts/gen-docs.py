@@ -112,6 +112,9 @@ def providers_doc() -> str:
     out.append("| Target | Tier | Status | Tools | Evidence |\n|---|---|---|---|---|\n")
     for item in doc.get("targets") or []:
         out.append(f"| {cell(item['name'])} (`{item['id']}`) | {item.get('tier', '')} | {item['status']} | {cell(item.get('tools'))} | {cell(item.get('evidence'))} |\n")
+    # The evidence texts count towards the digest in every lock, so a later record cannot edit them.
+    out.append("\nOn Docker Compose, Nexus ran through the CLI by hand, on PostgreSQL and on SQLite "
+               "([record](../qualification/2026-12-26-suite-upgrade.md)). This line holds where the table says otherwise.\n")
     out.append("\n## Infrastructure providers\n\n| Provider | Tier | Status | Blueprints | Evidence |\n|---|---|---|---|---|\n")
     for item in doc.get("infrastructure") or []:
         out.append(f"| {cell(item['name'])} (`{item['id']}`) | {item.get('tier', '')} | {item['status']} | {cell(item.get('blueprints'))} | {cell(item.get('evidence'))} |\n")

@@ -12,6 +12,8 @@ Statuses are defined in [qualification](../architecture/qualification.md). A sta
 | Generic Kubernetes (existing cluster, Helm) (`kubernetes`) | 1 | partial | helm, kubectl | tests/e2e/kubernetes (bundle on kind); tests/e2e/cli/kind.sh (CLI deploy, verify, drift, destroy on kind). Not exercised: managed clusters (EKS/AKS/GKE), cert-manager, Ingress |
 | Linux virtual machines and bare metal (Ansible, systemd) (`vm`) | 1 | partial | ansible-playbook | tests/integration/ansible (role converge into a systemd container). The CLI VM path ran only against a fake runner |
 
+On Docker Compose, Nexus ran through the CLI by hand, on PostgreSQL and on SQLite ([record](../qualification/2026-12-26-suite-upgrade.md)). This line holds where the table says otherwise.
+
 ## Infrastructure providers
 
 | Provider | Tier | Status | Blueprints | Evidence |
