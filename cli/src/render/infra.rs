@@ -48,6 +48,26 @@ const EDGE_MODE_VARIABLES: &[(&str, &str)] = &[
     ("gcp-mig-fleet", "mode"),
 ];
 
+/// The variable of the same blueprints that takes references to Edge's secrets. The name differs
+/// per blueprint (`terraform/blueprints/<blueprint>/variables.tf`).
+const EDGE_SECRETS_VARIABLES: &[(&str, &str)] = &[
+    ("aws-vm-fleet", "edge_secret_env"),
+    ("azure-vmss-fleet", "edge_secrets"),
+    ("gcp-mig-fleet", "edge_secrets"),
+];
+
+/// The variable for secret Edge settings of `t`'s blueprint, when that blueprint installs Edge.
+pub fn edge_secrets_variable(t: &Target) -> Option<&'static str> {
+    if !crate::render::vm::blueprint_installed(t) {
+        return None;
+    }
+    let bp = t.managed_infra()?.blueprint.as_deref()?;
+    EDGE_SECRETS_VARIABLES
+        .iter()
+        .find(|(b, _)| *b == bp)
+        .map(|(_, v)| *v)
+}
+
 /// What Bastion derives from `products.edge` for a target whose infrastructure blueprint
 /// installs Edge (contract section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]

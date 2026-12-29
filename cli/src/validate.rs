@@ -1510,7 +1510,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                         ),
                     )
                     .path(pp)
-                    .hint("keep Nexus on a single control-plane target (use role: dp on additional targets or deploy Nexus in one target only)"),
+                    .hint("run Nexus in one target only (in cp-dp mode, give additional targets role: data-plane)"),
                 );
             }
         }
@@ -2143,10 +2143,9 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
             TargetType::Vm => push(
                 Diagnostic::warning(
                     "BST-3017",
-                    if crate::render::vm::blueprint_installed(t) {
-                        "frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables (edge_env / edge_secret_env)"
-                    } else {
-                        "frontend TLS for VM hosts is not rendered by the CLI: provide FERRUM_FRONTEND_TLS_CERT_PATH / FERRUM_FRONTEND_TLS_KEY_PATH on the hosts (ansible/README)"
+                    match crate::render::infra::edge_secrets_variable(t) {
+                        Some(secrets) => format!("frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables (edge_env / {secrets})"),
+                        None => "frontend TLS for VM hosts is not rendered by the CLI: provide FERRUM_FRONTEND_TLS_CERT_PATH / FERRUM_FRONTEND_TLS_KEY_PATH on the hosts (ansible/README)".to_string(),
                     },
                 )
                 .target(&t.name)

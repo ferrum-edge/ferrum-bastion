@@ -34194,6 +34194,10 @@ spec:
         v_out.contains("BST-3076") || v_err.contains("BST-3076"),
         "expected BST-3076 for two K8s targets on referenced Nexus DB: out={v_out} err={v_err}"
     );
+    assert!(
+        v_out.contains("role: data-plane"),
+        "the hint names an accepted role: {v_out}"
+    );
 
     // 2) Mixed Kubernetes + external-inventory VM target whose inventory defines ferrum_nexus ->
     //    refused pre-mutation with BST-3076 before any Helm/Ansible mutation runs.

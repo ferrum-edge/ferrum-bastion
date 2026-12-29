@@ -1285,6 +1285,33 @@ fn fleet(protected: bool, infra: Value) -> Value {
 }
 
 #[test]
+fn frontend_tls_warning_names_a_variable_the_blueprint_declares() {
+    for (provider, blueprint, variable) in [
+        ("aws", "aws-vm-fleet", "edge_secret_env"),
+        ("azure", "azure-vmss-fleet", "edge_secrets"),
+        ("gcp", "gcp-mig-fleet", "edge_secrets"),
+    ] {
+        let declared =
+            crate::embedded::text(&format!("terraform/blueprints/{blueprint}/variables.tf"))
+                .unwrap();
+        assert!(
+            declared.contains(&format!("variable \"{variable}\"")),
+            "{blueprint} does not declare {variable}"
+        );
+        let mut patch = fleet(false, json!({"provider": provider, "blueprint": blueprint}));
+        patch["spec"]["products"] = json!({"edge": {"frontendTls": {"mode": "generated"}}});
+        let f = fixture(patch);
+        let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+        let tls = found.iter().find(|d| d.code == "BST-3017").unwrap();
+        assert!(
+            tls.message.contains(&format!("(edge_env / {variable})")),
+            "{blueprint}: {}",
+            tls.message
+        );
+    }
+}
+
+#[test]
 fn protected_managed_infrastructure_needs_a_remote_backend() {
     let s3 = json!({"backend": {"type": "s3", "config": {"bucket": "b", "key": "k", "region": "eu-west-1"}}});
     let local = json!({"backend": {"type": "local", "config": {"path": "x.tfstate"}}});
