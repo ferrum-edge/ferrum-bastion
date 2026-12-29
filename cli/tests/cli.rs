@@ -88,6 +88,24 @@ fn help_documents_exit_codes() {
     }
 }
 
+/// `init` writes no resources file for a profile that keeps resources in a database.
+#[test]
+fn init_help_says_when_the_resources_file_is_written() {
+    let out = bin().args(["init", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "when the profile runs Edge in file mode",
+        "the file does not exist, gateway/resources.yaml",
+    ] {
+        assert!(
+            text.contains(needle),
+            "init --help lacks {needle:?}: {text}"
+        );
+    }
+}
+
 /// Issue #30: a `--timeout` below the 10 s minimum is a usage error instead of being raised to it
 /// silently.
 #[test]
