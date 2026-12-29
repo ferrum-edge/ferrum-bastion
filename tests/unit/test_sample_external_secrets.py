@@ -34,7 +34,8 @@ def secret_names(node: object) -> set[str]:
 class SampleExternalSecretsTest(unittest.TestCase):
     def setUp(self) -> None:
         objects = [d for d in yaml.safe_load_all(MANIFEST.read_text()) if d]
-        self.names = {o["metadata"]["name"] for o in objects}
+        self.specs = {o["metadata"]["name"]: o["spec"] for o in objects}
+        self.names = set(self.specs)
         self.assertEqual(len(self.names), len(objects))
         for o in objects:
             self.assertEqual(o["spec"]["target"]["name"], o["metadata"]["name"])
@@ -51,6 +52,15 @@ class SampleExternalSecretsTest(unittest.TestCase):
                 named = secret_names(yaml.safe_load(path.read_text()))
                 # The others are Ingress certificates under names of the operator's choice.
                 self.assertEqual({n for n in named if n.startswith("ferrum-")} - self.names, set())
+
+    def test_the_data_planes_get_the_ca_certificate_only(self) -> None:
+        # The chart mounts the whole Secret, so a key in the same remote entry must not reach it.
+        spec = self.specs["ferrum-cp-grpc-ca"]
+        self.assertNotIn("dataFrom", spec)
+        self.assertEqual(spec["data"], [{
+            "secretKey": "ca.crt",
+            "remoteRef": {"key": "ferrum-cp-grpc-ca", "property": "ca.crt"},
+        }])
 
 
 if __name__ == "__main__":
