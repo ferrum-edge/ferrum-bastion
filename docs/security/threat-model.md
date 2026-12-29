@@ -77,8 +77,10 @@ their repositories.
   could have been repointed), so an unbound sibling or unreadable selected uid fails closed with
   BST-5210. When both same-namespace targets are selected together in one `destroy` (e.g.
   whole-environment destroy) and either uid cannot be read, `destroy` proceeds because both
-  targets were requested for removal. `deploy` and `apply` fail closed with BST-5210 whenever two
-  targets share a namespace and distinct cluster uids cannot be proven, so without `get` on
+  targets were requested for removal. `deploy` and `apply` compare each selected target with the
+  other selected ones and with the recorded deployments of the rest. They fail closed with BST-5210
+  when two share a namespace and distinct cluster uids cannot be proven (with BST-5207 when a
+  selected target's record names a uid that cannot be read now). So without `get` on
   `kube-system` give each target its own namespace, or grant the deploying identity that access.
 
 See also: [shared responsibility](shared-responsibility.md), [secrets](secrets.md),
