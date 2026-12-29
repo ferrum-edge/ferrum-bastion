@@ -240,11 +240,14 @@ object lookup that the exact remote state object exists; if it is absent, teardo
 **unverified** rather than initializing an empty state and reporting clean. After destroying all
 tracked state on a recovery runner (or after an interrupted/failed provision), teardown also exits
 non-zero as **unverified** for pre-state resources until you confirm in the provider's console that
-nothing remains under label `bastion-qualification=bq-<run id>` or the deterministic names (GCP
-regional external address `<prefix>-edge` and `<prefix>-*` where `<prefix>` is `<run_label>-qual`
-truncated to 24 characters without trailing `-`, Azure resource group `<run_label>`, and AWS
-`<run_label>-qual-*`). Check both: on Google Cloud, Cloud NAT and other resources have no labels and
-are found only by name. Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
+nothing remains under label `bastion-qualification=bq-<run id>` and nothing under the deterministic
+names (GCP regional external address `<prefix>-edge` and `<prefix>-*` where `<prefix>` is
+`<run_label>-qual` truncated to 24 characters without trailing `-`, Azure resource group
+`<run_label>`, and AWS `<run_label>-qual`, `<run_label>-qual-*` and, when `<run_label>-qual` is
+longer than 18 characters, `<short>-*`, where `<short>` is the first 11 characters of
+`<run_label>-qual`, `-` and the first 6 of its SHA-1). The messages of the script give the names of
+the run. Check both: on Google Cloud, Cloud NAT and other resources have no labels and are found
+only by name. Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
 required; set `QUAL_MODE=qualify` only for in-run teardown). Destroy runs from the new runner's
 empty state directory because the blueprint's state is remote: the owner check of the destroy plan
 (BST-5204, BST-5205) confirms that state belongs to the run's stack and environment before anything

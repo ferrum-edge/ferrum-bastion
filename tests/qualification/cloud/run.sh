@@ -56,10 +56,15 @@ die() { log "FAIL: $*"; exit 1; }
 # Where to look for leftovers of this run in a cloud console, for every message that asks for it. Both
 # searches are needed: some resources, such as a Google Cloud router and its NAT, take no labels.
 leftovers() {
-  local gcp_prefix="${LABEL}-qual"
-  gcp_prefix="${gcp_prefix:0:24}"
+  local name="${LABEL}-qual" gcp_prefix aws_names
+  gcp_prefix="${name:0:24}"
   gcp_prefix="${gcp_prefix%-}"
-  printf '%s' "label bastion-qualification=$LABEL or deterministic names (GCP address ${gcp_prefix}-edge and ${gcp_prefix}-*, Azure resource group $LABEL, AWS ${LABEL}-qual-*)"
+  aws_names="$name, ${name}-*"
+  # The AWS fleet module shortens a name over 18 characters for the load balancer and others.
+  if [ "${#name}" -gt 18 ]; then
+    aws_names="$aws_names and ${name:0:11}-$(python3 -I -c 'import hashlib, sys; print(hashlib.sha1(sys.argv[1].encode()).hexdigest()[:6])' "$name")-*"
+  fi
+  printf '%s' "label bastion-qualification=$LABEL and, in a second search because some have no labels, with these names (GCP address ${gcp_prefix}-edge and ${gcp_prefix}-*, Azure resource group $LABEL, AWS $aws_names)"
 }
 
 check_inputs() {
