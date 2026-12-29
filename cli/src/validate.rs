@@ -831,8 +831,9 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                             .path(format!("{tp}/vm")),
                     );
                 }
+                let mut names = BTreeSet::new();
                 for (i, h) in vm.hosts.iter().enumerate() {
-                    if vm.hosts.iter().take(i).any(|x| x.name == h.name) {
+                    if !names.insert(&h.name) {
                         push(
                             Diagnostic::error(
                                 "BST-1012",
