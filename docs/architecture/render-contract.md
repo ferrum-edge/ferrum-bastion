@@ -33,7 +33,7 @@ Rules:
 - **No secret value is ever written into `rendered/`.** Secret material is resolved at deploy time
   into the target's secret store (Kubernetes Secret, host env file with mode 0600, or a runtime
   directory under `.bastion/run/` that the CLI deletes after use).
-- Every generated resource carries ownership labels (section 7).
+- Every generated resource that supports labels or tags carries ownership labels (section 7).
 
 ## 2. Compose target (`containers/compose/`)
 
@@ -446,7 +446,7 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 |---|---|
 | Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` on objects Bastion creates and as Helm release labels (`helm upgrade --labels`) |
 | Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed` |
-| Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` (the target name as a label) |
+| Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` (the target name as a label), on the resources that support labels or tags |
 | Hosts | `/etc/ferrum/bastion.json` records stack and environment. The Ansible roles also record the target and the lock digest. The cloud-init documents (blueprints, `vm/cloud-init/`) record no target |
 
 Ownership values: `managed` (created and may be destroyed by Bastion), `referenced` (used, never
