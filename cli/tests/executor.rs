@@ -5271,6 +5271,7 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let record = seen.clone();
     fake.on_fn(&["--base-url"], move |spec| {
+        assert_eq!(spec.timeout, std::time::Duration::from_secs(3600));
         let cwd = spec.cwd.clone().unwrap_or_default();
         let script = cwd.join("run-acceptance.sh");
         let at_start = script.is_file();

@@ -430,6 +430,12 @@ fn a_load_test_uses_the_openapi_document_of_the_caller() {
     let first = seen.lines().next().unwrap();
     assert!(std::path::Path::new(first).is_absolute(), "{first}");
     assert!(first.ends_with("/routes.yaml"), "{first}");
+    // The script writes why it refuses to start to stderr, before its usage text.
+    let doc = deploy(Some("missing.yaml"));
+    assert!(
+        doc.contains("BASTION_ANVIL_OPENAPI is not a readable file: "),
+        "{doc}"
+    );
 }
 
 #[test]

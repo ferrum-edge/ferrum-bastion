@@ -9014,32 +9014,7 @@ impl<'a> Executor<'a> {
                 .join("reports")
                 .join(&self.run_id)
                 .join(&tc.target.name);
-            let mut args = vec![
-                "--base-url".to_string(),
-                url.clone(),
-                "--report-dir".into(),
-                report.display().to_string(),
-            ];
-            if let Some((load, _)) = &load {
-                args.extend([
-                    "--load".to_string(),
-                    "--i-am-authorized".into(),
-                    "--vus".into(),
-                    load.virtual_users.unwrap_or(1).to_string(),
-                    "--duration".into(),
-                    load.duration_seconds.unwrap_or(30).to_string(),
-                    "--max-rps".into(),
-                    load.max_requests_per_second.unwrap_or(10).to_string(),
-                ]);
-            }
-            let script = root.join("run-acceptance.sh");
-            let mut spec = CommandSpec::new(&script.display().to_string(), args)
-                .cwd(&root)
-                .timeout(Duration::from_secs(3600));
-            if let Some((_, suite)) = &load {
-                spec = spec.env(LOAD_SUITE, suite);
-            }
-            self.probe(&spec)
+            self.probe(&acceptance_command(&root, &url, &report, load.as_ref()))
         })();
         let _ = std::fs::remove_dir_all(&root);
         match res {
@@ -9050,7 +9025,7 @@ impl<'a> Executor<'a> {
             Ok(o) => Err(AnvilError::Failed(format!(
                 "exit {:?}: {}",
                 o.status,
-                tail(&self.redactor, &o.stdout, 3)
+                acceptance_failure(&self.redactor, &o)
             ))),
             Err(e) => Err(AnvilError::Failed(e.message)),
         }
@@ -9072,6 +9047,60 @@ fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> 
     std::path::absolute(&path)
         .map(|p| p.display().to_string())
         .map_err(|e| AnvilError::Failed(format!("{LOAD_SUITE}: {e}")))
+}
+
+/// The command of an acceptance run from the copy of the suite in `root`, with the load test and
+/// its document when one is requested.
+fn acceptance_command(
+    root: &Path,
+    url: &str,
+    report: &Path,
+    load: Option<&(crate::model::AnvilLoad, String)>,
+) -> CommandSpec {
+    let mut args = vec![
+        "--base-url".to_string(),
+        url.to_string(),
+        "--report-dir".into(),
+        report.display().to_string(),
+    ];
+    let mut timeout = Duration::from_secs(3600);
+    if let Some((load, _)) = load {
+        let duration = load.duration_seconds.unwrap_or(30);
+        // The load runs after the acceptance run and for all of its duration.
+        timeout += Duration::from_secs(duration.into());
+        args.extend([
+            "--load".to_string(),
+            "--i-am-authorized".into(),
+            "--vus".into(),
+            load.virtual_users.unwrap_or(1).to_string(),
+            "--duration".into(),
+            duration.to_string(),
+            "--max-rps".into(),
+            load.max_requests_per_second.unwrap_or(10).to_string(),
+        ]);
+    }
+    let script = root.join("run-acceptance.sh");
+    let spec = CommandSpec::new(&script.display().to_string(), args)
+        .cwd(root)
+        .timeout(timeout);
+    match load {
+        Some((_, suite)) => spec.env(LOAD_SUITE, suite),
+        None => spec,
+    }
+}
+
+/// What a failed acceptance run says about itself: the script's own messages, which it writes to
+/// stderr with its name (a usage error is followed by the usage text), or else the last output.
+fn acceptance_failure(redactor: &Redactor, out: &CommandOutput) -> String {
+    let stderr = redactor.redact(&out.stderr);
+    let own: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("run-acceptance: "))
+        .collect();
+    if own.is_empty() {
+        return tail(redactor, &format!("{}\n{}", out.stdout, out.stderr), 3);
+    }
+    own[own.len().saturating_sub(3)..].join("\n")
 }
 
 /// Why Anvil acceptance did not pass.
@@ -10105,6 +10134,52 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("expected an error"));
         assert_eq!(e.code, "BST-6001");
+    }
+
+    /// A load test runs after the acceptance run, which keeps its own time.
+    #[test]
+    fn the_acceptance_command_has_time_for_the_load() {
+        let command = |load: Option<u32>| {
+            let load = load.map(|seconds| {
+                let load = crate::model::AnvilLoad {
+                    duration_seconds: Some(seconds),
+                    ..Default::default()
+                };
+                (load, "/stack/routes.yaml".to_string())
+            });
+            acceptance_command(
+                Path::new("/suite"),
+                "http://gw:8000",
+                Path::new("/reports"),
+                load.as_ref(),
+            )
+        };
+        let plain = command(None);
+        assert_eq!(plain.timeout, Duration::from_secs(3600));
+        assert!(!plain.args.iter().any(|a| a == "--load"), "{plain:?}");
+        // The longest duration that the schema accepts.
+        let longest = command(Some(3600));
+        assert_eq!(longest.timeout, Duration::from_secs(7200));
+        let at = longest.args.iter().position(|a| a == "--duration").unwrap();
+        assert_eq!(longest.args[at + 1], "3600");
+        assert_eq!(command(Some(30)).timeout, Duration::from_secs(3630));
+    }
+
+    #[test]
+    fn a_failed_acceptance_run_reports_the_messages_of_the_script() {
+        let r = Redactor::new();
+        r.add("s3cr3t-value-0123456789");
+        let mut out = CommandOutput::failed(
+            3,
+            "run-acceptance: not a readable file: /x/s3cr3t-value-0123456789\nusage: a\n b\n c\ncaps: d\n",
+        );
+        let why = acceptance_failure(&r, &out);
+        assert!(why.starts_with("not a readable file: /x/"), "{why}");
+        assert!(!why.contains("s3cr3t") && !why.contains("usage"), "{why}");
+        // Nothing from the script itself: the last output, from either stream.
+        out.stdout = "one\ntwo\n".into();
+        out.stderr = "three\nfour\n".into();
+        assert_eq!(acceptance_failure(&r, &out), "two\nthree\nfour");
     }
 
     #[test]
