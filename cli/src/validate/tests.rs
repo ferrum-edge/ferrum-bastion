@@ -634,6 +634,33 @@ fn cpdp(protected: bool, grpc: &str) -> Value {
     }})
 }
 
+/// The inventory has one entry per host name, so a repeated name would drop an address.
+#[test]
+fn a_host_name_is_unique_in_its_target() {
+    let targets = |names: [&str; 3]| {
+        let host = |i: usize| json!({"name": names[i], "address": format!("10.0.1.{i}"), "groups": ["ferrum_dp"]});
+        let mut p = cpdp(false, "disabled");
+        p["spec"]["profile"] = json!("distributed");
+        p["spec"]["environments"][0]["targets"][1]["vm"]["hosts"] = json!([host(0), host(1)]);
+        let targets = p["spec"]["environments"][0]["targets"]
+            .as_array_mut()
+            .unwrap();
+        targets.push(
+            json!({"name": "dp2", "type": "vm", "role": "data-plane", "vm": {"hosts": [host(2)]}}),
+        );
+        p
+    };
+    // Each target has an inventory of its own.
+    assert!(!has(&errors(targets(["dp1", "dp2", "dp1"])), "BST-1012"));
+    let f = fixture(targets(["dp1", "dp1", "dp2"]));
+    let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    let repeated: Vec<_> = found.iter().filter(|d| d.code == "BST-1012").collect();
+    assert_eq!(repeated.len(), 1, "{found:?}");
+    assert!(repeated[0].message.contains("'dp1'"), "{repeated:?}");
+    let path = repeated[0].path.as_deref().unwrap();
+    assert!(path.ends_with("/vm/hosts/1/name"), "{path}");
+}
+
 /// The secret examples of the stack file reference, each in a stack that uses every secret.
 #[test]
 fn the_documented_secret_examples_are_valid() {

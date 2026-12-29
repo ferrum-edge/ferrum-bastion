@@ -151,7 +151,8 @@ impl Session<'_> {
         // a missing data-plane admin key, or one its targets cannot use (BST-3040, BST-3031 and
         // BST-3041 for edgeDpAdminJwt), which teardown never needs and which stacks deployed
         // before data planes had their own key do not declare; also admin.allowedCidrs on a
-        // Compose target (BST-3110, accepted and ignored by earlier releases).
+        // Compose target (BST-3110, accepted and ignored by earlier releases) and a repeated
+        // host name in `vm.hosts` (BST-1012, of which the inventory has the last address).
         let tolerated_for_destroy = |d: &Diagnostic| {
             matches!(
                 d.code.as_ref(),
@@ -161,6 +162,8 @@ impl Session<'_> {
                     .as_deref()
                     .and_then(|p| p.strip_prefix("/spec/secrets/"))
                     == Some(crate::secretplan::EDGE_DP_ADMIN_JWT))
+                || (d.code == "BST-1012"
+                    && d.path.as_deref().is_some_and(|p| p.contains("/vm/hosts/")))
         };
         let blocking = diags
             .iter()

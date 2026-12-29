@@ -394,7 +394,7 @@
             "additionalProperties": false,
             "required": ["name", "address"],
             "properties": {
-              "name": {"type": "string", "description": "inventory name of the host"},
+              "name": {"type": "string", "description": "inventory name of the host, unique in the target (BST-1012)"},
               "address": {"type": "string", "description": "address Ansible connects to; acceptance tests and status use it for the proxy"},
               "groups": {"type": "array", "items": {"enum": ["ferrum_edge", "ferrum_cp", "ferrum_dp", "ferrum_foundry", "ferrum_nexus"]}, "description": "what the host runs; in cp-dp mode the target's role adds ferrum_cp or ferrum_dp. Default: `[ferrum_edge]`"},
               "user": {"type": "string", "description": "SSH user. Default: that of Ansible"},

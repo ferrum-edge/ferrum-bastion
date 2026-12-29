@@ -687,7 +687,7 @@ Every code of the CLI:
 | BST-1003 / 1004 | a file, such as the stack file, is not valid YAML / the stack file cannot be read (`--stack`) |
 | BST-1010 | the environment is not defined in the stack file |
 | BST-1011 | an environment `inherits` from an unknown one, or from itself through others |
-| BST-1012 | an environment, or a target of one environment, is defined more than once |
+| BST-1012 | an environment, a target of one environment, or a host name in `vm.hosts` of one target is defined more than once |
 | BST-1020 / 1021 | the command needs `--env` / `--target` names a target the environment does not have |
 | BST-1100 | internal: a state record cannot be serialized |
 | BST-2001 | the suite release is not in the catalog of this build, or for `init` the catalog has no stable, supported one |

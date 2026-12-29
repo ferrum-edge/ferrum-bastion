@@ -287,7 +287,7 @@ Settings of a vm target.
 
 | Field | Type | Default | Effect |
 |---|---|---|---|
-| `name` | string | required | inventory name of the host |
+| `name` | string | required | inventory name of the host, unique in the target (BST-1012) |
 | `address` | string | required | address Ansible connects to; acceptance tests and status use it for the proxy |
 | `groups` | list of `ferrum_edge` \| `ferrum_cp` \| `ferrum_dp` \| `ferrum_foundry` \| `ferrum_nexus` | `[ferrum_edge]` | what the host runs; in cp-dp mode the target's role adds ferrum_cp or ferrum_dp |
 | `user` | string | that of Ansible | SSH user |

@@ -831,6 +831,20 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                             .path(format!("{tp}/vm")),
                     );
                 }
+                for (i, h) in vm.hosts.iter().enumerate() {
+                    if vm.hosts.iter().take(i).any(|x| x.name == h.name) {
+                        push(
+                            Diagnostic::error(
+                                "BST-1012",
+                                Category::Validation,
+                                format!("host '{}' is defined more than once", h.name),
+                            )
+                            .target(&t.name)
+                            .path(format!("{tp}/vm/hosts/{i}/name"))
+                            .hint("the name is the host's key in the Ansible inventory; list all groups of a host in one entry"),
+                        );
+                    }
+                }
                 if mode == EdgeMode::CpDp {
                     for h in &vm.hosts {
                         let has_cp = h.groups.iter().any(|g| g == "ferrum_cp");

@@ -8181,6 +8181,27 @@ fn compose_destroy_is_not_blocked_by_bst_3110() {
     );
 }
 
+/// A repeated host name stops a deployment, and not the removal of what an earlier release deployed.
+#[test]
+fn vm_destroy_is_not_blocked_by_a_repeated_host_name() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let on_dc2 = ["--env", "staging", "--target", "dc2"];
+    let deploy = [&["deploy"], &on_dc2[..]].concat();
+    let (code, doc) = f.json(&vm_fake(), &deploy);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let host = "              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n";
+    edit_stack(&f, host, &host.repeat(2));
+    let (code, doc) = f.json(&vm_fake(), &deploy);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-1012"), "{doc:#}");
+
+    let destroy = [&["destroy"], &on_dc2[..], &["--confirm", "staging"]].concat();
+    let (code, doc) = f.json(&vm_fake(), &destroy);
+    assert_eq!(code, 0, "{doc:#}");
+}
+
 #[test]
 fn compose_destroy_keeps_volumes_unless_asked() {
     let f = Fixture::new("local-compose");
