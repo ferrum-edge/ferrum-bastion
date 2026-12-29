@@ -108,9 +108,10 @@ VERSION=
 COMMIT=
 (
   set -eu
+  : "${VERSION:?set VERSION, for example 1.5.1}" "${COMMIT:?set COMMIT to the full commit}"
   git clone --quiet https://github.com/ferrum-edge/ferrum-bastion.git release-tools
-  git -C release-tools checkout --quiet "${COMMIT:?set COMMIT to the full commit}"
-  python3 release-tools/scripts/release/release.py verify "${VERSION:?set VERSION, for example 1.5.1}" --commit "$COMMIT" --keep verified
+  git -C release-tools checkout --quiet "$COMMIT"
+  python3 release-tools/scripts/release/release.py verify "$VERSION" --commit "$COMMIT" --keep verified
 )
 ```
 
