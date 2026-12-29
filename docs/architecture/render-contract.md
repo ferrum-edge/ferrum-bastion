@@ -231,8 +231,9 @@ networkPolicy: {enabled: true, allowedNamespaceSelectors: [], allowedPodSelector
 ```
 
 `secretKeySecret` is set only when the Nexus key comes from an `externalSecret` reference: `deploy` and
-`deploy.sh` copy the verified key into the immutable Secret `ferrum-nexus-key-<fingerprint>` and pass
-its name with `--set secretKeySecret=...`.
+`deploy.sh` copy the verified key into the immutable Secret `ferrum-nexus-key-<id>`, where `<id>` is the
+first 12 lowercase hex characters of the key's SHA-256, and pass its name with
+`--set secretKeySecret=...`.
 
 `replicaCount` is fixed at 1 and `strategy` is `Recreate` (one active writer, upstream rule).
 
@@ -368,6 +369,24 @@ ferrum_nexus_image: ""
 ferrum_nexus_public_url: ""                 # with nexus.publicUrl or nexus.hostname
 ferrum_nexus_db_driver: sqlite              # the engine of the Nexus database
 ferrum_nexus_env: {}                        # NEXUS_ALLOW_PRIVATE_UPSTREAMS, admin JWT audience, mail relay
+```
+
+Variables the CLI passes with `-e` when it runs a playbook, each only when it applies. They are in no
+generated file:
+
+```yaml
+# identify.yml and site.yml (deploy), remove.yml (destroy)
+bastion_allowed_hosts: []                   # the only hosts the run may change
+bastion_expected_host_ids: {}               # host -> machine identity of an earlier run
+bastion_adopt_legacy_target_hosts: []       # hosts whose ownership record may lack the target name
+# identify.yml and site.yml (deploy)
+bastion_required_groups: []                 # groups that need an allowed host
+bastion_allowed_nexus_hosts: []             # the exact members of ferrum_nexus
+# remove.yml (destroy), and the identify.yml run before it
+bastion_remove_confirm: ""                  # the environment name
+bastion_remove_data: false                  # with --delete-data
+bastion_remove_protected: false             # with --allow-protected
+bastion_verify_remove_ownership: false      # identify.yml only: check the ownership of the hosts first
 ```
 
 Secrets reach Ansible only through the controller process environment as

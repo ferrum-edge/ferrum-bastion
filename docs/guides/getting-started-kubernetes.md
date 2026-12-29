@@ -500,7 +500,7 @@ the data and what is needed to use it again: the PersistentVolumeClaims; the gen
 superuser password in `ferrum-postgres-credentials` (or, when that Secret is missing or has no
 `postgres-password`, the managed-database URL Secrets `ferrum-edge-db` / `ferrum-nexus-db` that
 carry it); and the Nexus secret key, in `ferrum-nexus-credentials` or, when an ExternalSecret
-supplied it, in the immutable `ferrum-nexus-key-<fingerprint>` copy, with the
+supplied it, in the immutable `ferrum-nexus-key-<first-12-hex-of-sha256>` copy, with the
 `ferrum-nexus-key-marker` ConfigMap. Each kept Secret is reported as `skipped` (the reason is in
 the `detail` field of `-o json`). `--delete-data` also deletes the PVCs of `ferrum-postgres` and
 `ferrum-nexus` and those Secrets. When a PVC deletion fails or one of those PVCs survives (for

@@ -86,6 +86,13 @@ class RenderContractTest(unittest.TestCase):
         contract = set(yaml.safe_load(block[1]))
         self.assertEqual(self.missing("**/group_vars/**/bastion.yml", contract), {})
 
+    def test_ansible_variables_of_a_run(self) -> None:
+        # The golden files do not have these: the CLI passes them on the command line.
+        _, block = re.findall(r"```yaml\n(.*?)```", section("## 4. "), re.S)
+        passed = {name for source in ("exec", "app")
+                  for name in re.findall(r'"(bastion_[a-z_]+)"', (ROOT / f"cli/src/{source}.rs").read_text())}
+        self.assertEqual(passed, set(yaml.safe_load(block)))
+
 
 if __name__ == "__main__":
     unittest.main()
