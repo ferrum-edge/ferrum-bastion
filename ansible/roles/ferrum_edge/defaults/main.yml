@@ -59,8 +59,8 @@ ferrum_edge_secret_env_names:
   FERRUM_DB_URL: EDGE_DB_URL
 # Native Edge indirection instead of a value: {FERRUM_ADMIN_JWT_SECRET: {aws: "<secret arn>"}}
 # writes FERRUM_ADMIN_JWT_SECRET_AWS=<ref> (suffixes _VAULT, _AWS, _AZURE, _GCP; ferrum-edge
-# docs/configuration.md:8-9), so the value never lands on disk. Provider credentials (AWS_*, VAULT_*)
-# go in ferrum_edge_env or the instance identity.
+# docs/configuration.md:8-9), so Edge's secrets file holds no value. Provider credentials (AWS_*,
+# VAULT_*) go in ferrum_edge_env or the instance identity.
 ferrum_edge_secret_refs: {}
 # dp hosts: the native reference of the data planes' own admin JWT key ({aws: "<secret arn>"}),
 # instead of BASTION_SECRET_EDGE_DP_ADMIN_JWT. FERRUM_ADMIN_JWT_SECRET in ferrum_edge_secret_refs is

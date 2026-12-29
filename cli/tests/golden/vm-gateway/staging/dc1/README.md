@@ -21,7 +21,8 @@ environment (tasks with `no_log: true`) and writes `/etc/ferrum/<service>.secret
 - `BASTION_SECRET_EDGE_METRICS_BEARER`
 
 Edge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`
-references (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.
+references (`ferrum_edge_secret_refs`) instead. Foundry and Nexus still need the values they share
+with Edge.
 
 ## Apply without Bastion
 

@@ -112,11 +112,12 @@ in task output or `--diff`. Required secrets are checked by name before anything
 | `NEXUS_DB_URL` | Nexus `NEXUS_DB_URL` | Nexus with postgres/mysql/mongodb |
 | `NEXUS_SMTP_PASSWORD` | Nexus `NEXUS_SMTP_PASSWORD` | optional |
 
-Edge can avoid secrets on disk with its native references: set `ferrum_edge_secret_refs`, for
+Edge can read secrets through native references instead: set `ferrum_edge_secret_refs`, for
 example `{FERRUM_DB_URL: {aws: "arn:aws:secretsmanager:…"}}`, which writes `FERRUM_DB_URL_AWS=…`
 (suffixes `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) and skips `BASTION_SECRET_EDGE_DB_URL`. Provider
 credentials come from the instance identity or `ferrum_edge_env`. Foundry and Nexus read secrets
-from the environment only (no `_FILE` or reference support upstream).
+from the environment only (no `_FILE` or reference support upstream), so they need the admin JWT key
+(and Nexus the metrics bearer token) as a value even when Edge gets a reference.
 
 A secret that is unset on a later run is removed from the secrets file (the file is declarative).
 

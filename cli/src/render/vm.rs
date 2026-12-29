@@ -116,8 +116,8 @@ pub const GROUPS: &[&str] = &[
     "ferrum_nexus",
 ];
 
-/// Edge's native secret-resolution suffix and reference for a cloud/Vault ref, so the value
-/// never lands on the host (Edge `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes).
+/// Edge's native secret-resolution suffix and reference for a cloud/Vault ref, so Edge's own
+/// settings hold no value (Edge `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes).
 pub fn native_ref(r: &SecretRef) -> Option<(&'static str, String)> {
     match r {
         SecretRef::Aws(a) => Some((
@@ -357,7 +357,7 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         env.insert("FERRUM_ADMIN_ALLOWED_CIDRS".into(), json!(cidrs.join(",")));
     }
     // Edge-native references (`<NAME>_AWS` / `_AZURE` / `_GCP` / `_VAULT`) go through the role's
-    // ferrum_edge_secret_refs, so the value never reaches the host disk.
+    // ferrum_edge_secret_refs, so Edge's secrets file holds no value.
     let mut refs = Map::new();
     if edge.mode() != EdgeMode::File
         && let Some((_, db)) = eff.edge_database()
@@ -620,7 +620,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         .copied()
         .unwrap_or("BASTION_SECRET_EDGE_ADMIN_JWT");
     r.push_str(&format!(
-        "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.\n\n## Apply without Bastion\n\n```sh\nexport {first}=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
+        "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead. Foundry and Nexus still need the values they share\nwith Edge.\n\n## Apply without Bastion\n\n```sh\nexport {first}=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
     ));
     Ok((files, diags, r))
 }

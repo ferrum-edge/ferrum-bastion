@@ -109,7 +109,7 @@ Always take the digests from the catalog, as above, or from your `ferrum-stack.l
 Secret files are read by the Compose CLI on the host (mode 0600 is fine). Foundry and Nexus have no
 `_FILE` secret indirection, so these values reach the containers as environment variables. Edge
 accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `edge.env`
-(ferrum-edge `docs/configuration.md:8-9`), so the value never touches disk.
+(ferrum-edge `docs/configuration.md:8-9`), so that file holds a reference instead of the value.
 
 ## `bastion.env` variables
 

@@ -37,8 +37,10 @@ every secret value. On Kubernetes they also check that no Secret carries a
 | Terraform/OpenTofu | Blueprints use provider-managed secrets (for example the RDS-managed master password) and write references, not values. | Your state backend. It must be encrypted, because providers can still record sensitive attributes. |
 
 Edge reads `_AWS`, `_AZURE`, `_GCP` and `_VAULT` references natively. When a stack uses one of those
-sources for an Edge credential, a VM target with hosts (Ansible) passes the reference and the value
-never touches the host disk. Foundry and Nexus read secrets only from environment variables.
+sources for an Edge credential, a VM target with hosts (Ansible) gives Edge the reference, not the
+value. Foundry and Nexus read secrets only from environment variables, so a credential they share with
+Edge is still written as a value to their own secrets file on the host: the admin JWT key for both,
+and for Nexus also the metrics bearer token.
 
 Bastion does not deliver `spec.secrets` to a fleet that a blueprint installs (BST-3073, a warning).
 Give those instances their references in the target's `infrastructure.variables` instead:
