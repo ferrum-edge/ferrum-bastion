@@ -247,6 +247,7 @@ them against the controller version you run.
 ```yaml
 service:
   type: LoadBalancer
+  httpsPort: 443
   annotations:
     service.beta.kubernetes.io/aws-load-balancer-type: external          # handled by the LB Controller, not the in-tree provider
     service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip     # pods as targets
@@ -260,8 +261,6 @@ env:
   FERRUM_ENABLE_HTTP3: "true"
 ports:
   proxyHttps: 443
-service:
-  httpsPort: 443
 podSecurityContext:
   sysctls:
     - name: net.ipv4.ip_unprivileged_port_start
