@@ -25,8 +25,9 @@ The rendered layout, common variables and outputs are the same as in
 
 The CLI reads only `gateway_endpoints`; the other two are for you.
 
-Credentials come from Application Default Credentials on the runner (`gcloud auth
-application-default login`, or a CI workload identity). Bastion never stores them.
+It needs OpenTofu or Terraform >= 1.11. Credentials come from Application Default Credentials on the
+runner (`gcloud auth application-default login`, or a CI workload identity). Bastion never stores
+them.
 
 Labels are sanitized to GCP rules: lowercase `[a-z0-9_-]`, at most 63 characters, keys start with
 a letter. `managed-by`, `bastion-stack`, `bastion-environment` and (with `target_name`) `bastion-target` are always added and cannot be

@@ -269,9 +269,9 @@ token; no other command does. `provision` saves the blueprint outputs (`tofu out
 `verify`, Anvil acceptance and the proxy URL). Outputs such as `database_url_secret_ref` and
 `ansible_inventory` are for you; Bastion does not read them.
 
-Some blueprint READMEs state their own minimum tool version (for example `azure-vmss-fleet`:
-OpenTofu or Terraform 1.11 or later), which can be newer than the catalog minimum that `doctor`
-checks (`tofu` 1.8, `terraform` 1.6).
+The Azure and Google Cloud blueprints need OpenTofu or Terraform 1.11 or later. That is newer than
+the catalog minimum that `doctor` checks (`tofu` 1.8, `terraform` 1.6), so `doctor` can pass where
+`tofu init` then refuses the version.
 
 ### Things the blueprints do on purpose
 

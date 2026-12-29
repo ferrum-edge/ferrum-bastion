@@ -3,7 +3,8 @@
 Provider-native infrastructure for the Ferrum suite. There is no cross-cloud abstraction
 (render contract section 5): each provider has small modules in its own vocabulary, plus runnable
 root configurations ("blueprints"). OpenTofu (`tofu`) is the default tool. Terraform works as
-well; `infrastructure.tool` in the stack file selects it.
+well; `infrastructure.tool` in the stack file selects it. The Azure and Google Cloud blueprints and
+modules need version 1.11 or later of either tool; the AWS ones need OpenTofu 1.8 or Terraform 1.6.
 
 Status of every module and blueprint: **experimental**. They are validated offline (`tofu
 validate`, mocked `tofu test`, checkov, trivy), with no recorded real-cloud qualification yet

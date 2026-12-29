@@ -17,6 +17,9 @@ to a real project.
 | [`cloud-native/gcp`](../../cloud-native/gcp/README.md) | gcloud walkthrough (dry run by default): one VM, firewall, service account, same cloud-init | experimental; dry run only |
 | GKE | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.4.0` (generic Helm path) | not exercised on GKE |
 
+Both blueprints need OpenTofu or Terraform 1.11 or later. `ferrum-bastion doctor` checks only the
+catalog minimum (`tofu` 1.8, `terraform` 1.6).
+
 ## Protocol limits: why a passthrough Network Load Balancer
 
 - Edge terminates TLS and serves HTTP/1.1, HTTP/2, gRPC, WebSocket, raw streams and HTTP/3. The

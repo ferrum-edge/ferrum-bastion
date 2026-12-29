@@ -17,6 +17,9 @@ to a real subscription. The Bicep template has not been compiled.
 | [`cloud-native/azure`](../../cloud-native/azure/README.md) | Bicep: one VM, NSG, managed identity, the same cloud-init | experimental; **Bicep not compiled** |
 | AKS | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.4.0` (generic Helm path) | not exercised on AKS |
 
+Both blueprints need OpenTofu or Terraform 1.11 or later. `ferrum-bastion doctor` checks only the
+catalog minimum (`tofu` 1.8, `terraform` 1.6).
+
 ## Protocol limits: why a Standard Load Balancer with passthrough
 
 - Edge terminates TLS and speaks HTTP/1.1, HTTP/2, gRPC, WebSocket, raw TCP/UDP streams and
