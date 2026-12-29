@@ -9,7 +9,7 @@ step with this one through a reviewed pull request there.
 
 - `bastion.html`, a Ferrum Family tool page with the shared layout (`tests/tool-pages.test.js` in the site
   repository enforces the section order). Its claims follow [`STATUS.md`](STATUS.md),
-  [`catalog/providers.yaml`](../catalog/providers.yaml) and the README at tag `v1.5.0`: Compose, Kubernetes and VM
+  the [provider support matrix](matrices/providers.md) and the README at tag `v1.5.0`: Compose, Kubernetes and VM
   targets are `partial`; AWS, Azure and Google Cloud are `experimental`; no target is `qualified`; Bastion offers
   only the suite upgrades that the project has rehearsed; and suite `2026.12.2` pins the 1.5.0 product releases.
 - The page's install block, which is the one between the `release notes` markers of

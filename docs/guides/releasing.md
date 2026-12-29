@@ -99,18 +99,18 @@ Nothing publishes the draft automatically. Before you do:
    or none).
 
 For step 2 the machine needs Git, Python 3.10 or later, `cosign` 3 or later and `gh`, signed in as someone who may
-write to the repository, because GitHub shows drafts to nobody else. Set `COMMIT` to the full commit you
-meant to release, from the machine where you made the tag (`git rev-parse "v1.5.0^{commit}"`), not from
-the draft:
+write to the repository, because GitHub shows drafts to nobody else. Set `VERSION` to the version from
+step 1 of [Prepare](#1-prepare), without the `v`, and `COMMIT` to the full commit you meant to release, from
+the machine where you made the tag (`git rev-parse "vX.Y.Z^{commit}"`), not from the draft:
 
 ```bash
-VERSION=1.5.0
+VERSION=
 COMMIT=
 (
   set -eu
   git clone --quiet https://github.com/ferrum-edge/ferrum-bastion.git release-tools
   git -C release-tools checkout --quiet "${COMMIT:?set COMMIT to the full commit}"
-  python3 release-tools/scripts/release/release.py verify "$VERSION" --commit "$COMMIT" --keep verified
+  python3 release-tools/scripts/release/release.py verify "${VERSION:?set VERSION, for example 1.5.1}" --commit "$COMMIT" --keep verified
 )
 ```
 
