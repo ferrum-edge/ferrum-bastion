@@ -47,8 +47,10 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 |---|---|---|
 | `COMPOSE_PROJECT_NAME` | `<stack>_<environment>` (stack and environment are DNS labels, so `_` cannot occur in either and distinct pairs never share a project; overridable with `compose.projectName`) | required |
 | `COMPOSE_PROFILES` | comma list from: `edge`, `postgres`, `foundry`, `nexus` | `edge` |
+| `COMPOSE_FILE` | the Compose files to load; written only with `products.edge.http3`, as `compose.yaml:compose.http3.yaml`. The overlay publishes UDP on the HTTPS port | unset (`compose.yaml`) |
 | `BASTION_SECRETS_DIR` | absolute path holding the secret env files below | required |
 | `BASTION_STACK`, `BASTION_ENVIRONMENT` | written to `com.ferrumedge.bastion.*` labels | required |
+| `BASTION_TARGET` | the target's name, written to the label `com.ferrumedge.bastion.target` | empty |
 | `BASTION_BIND_ADDRESS` | host address for published ports | `127.0.0.1` |
 | `BASTION_NETWORK_SUBNET` | subnet of the private compose network (the CLI renders `compose.networkSubnet`, or `10.231.<n>.0/24` derived from the project name) | `10.231.0.0/24` |
 | `FERRUM_EDGE_IMAGE` | `repo@sha256:...` (digest-pinned) | required |
@@ -57,7 +59,7 @@ Generated parameter file: `bastion.env` (`KEY=value`, sorted). Variables:
 | `FERRUM_EDGE_LOG_LEVEL` | Edge `FERRUM_LOG_LEVEL` | `warn` |
 | `FERRUM_EDGE_HTTP_PORT` / `FERRUM_EDGE_HTTPS_PORT` | proxy ports, identical on host and in the container (Edge listens on them; HTTP/3 `Alt-Svc` advertises `FERRUM_PROXY_HTTPS_PORT`, so the public and listener ports must match) | `8000` / `8443` |
 | `FERRUM_EDGE_ADMIN_PORT` | host port for the admin API, always bound to 127.0.0.1 (container port 9000) | `9000` |
-| `FERRUM_EDGE_ENABLE_HTTP3` | `true` publishes UDP on the HTTPS port as well | `false` |
+| `FERRUM_EDGE_ENABLE_HTTP3` | Edge `FERRUM_ENABLE_HTTP3`: `true` switches the HTTP/3 listener on, which starts only with frontend TLS. It does not publish the UDP port: that takes `COMPOSE_FILE` above | `false` |
 | `FERRUM_EDGE_BACKEND_ALLOW_IPS` | Edge `FERRUM_BACKEND_ALLOW_IPS` (`both`, `private`, `public`); written only when `products.edge.backendAllowIps` is set | `both` |
 | `FERRUM_EDGE_CONFIG_FILE` | host path of the file-mode resources document (file mode) | `./config/resources.yaml` |
 | `FERRUM_FOUNDRY_IMAGE` / `FERRUM_FOUNDRY_PORT` | Foundry image (digest) and host port | — / `3000` |
@@ -72,9 +74,9 @@ bundle README for manual use):
 
 | File | Keys |
 |---|---|
-| `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode); `FERRUM_ADMIN_READ_ONLY` when `products.edge.admin.readOnly` is set and `FERRUM_ADMIN_JWT_AUDIENCE` when `admin.jwtAudience` is set |
+| `edge.env` | `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_BASIC_AUTH_HMAC_SECRET`, `FERRUM_METRICS_BEARER_TOKEN`, and `FERRUM_DB_URL` (database mode); `FERRUM_ADMIN_JWT_VIEWER_SECRET` with `spec.secrets.edgeAdminJwtViewer`; `FERRUM_FRONTEND_TLS_CERT_SOURCE` and `FERRUM_FRONTEND_TLS_KEY_SOURCE` (inline PEM) with `products.edge.frontendTls`; `FERRUM_ADMIN_READ_ONLY` when `products.edge.admin.readOnly` is set and `FERRUM_ADMIN_JWT_AUDIENCE` when `admin.jwtAudience` is set |
 | `postgres.env` | `POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `NEXUS_DB_NAME`, `NEXUS_DB_PASSWORD` |
-| `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth), `FERRUM_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
+| `foundry.env` | `FERRUM_JWT_SECRET` (= Edge admin JWT secret), `FERRUM_BFF_AUTH_TOKEN` (static auth), `FERRUM_TRUSTED_PROXY_SECRET` (with `spec.secrets.foundryTrustedProxy`; only `compose.production.yaml`, applied by hand, reads it), `FERRUM_JWT_AUDIENCE` (= `admin.jwtAudience`, when set) |
 | `nexus.env` | `NEXUS_SECRET_KEY`, `FERRUM_ADMIN_JWT_SECRET`, `NEXUS_BOOTSTRAP_TOKEN`, `NEXUS_DB_URL` (postgres), `FERRUM_ADMIN_JWT_AUDIENCE` (= `admin.jwtAudience`, when set); with `products.nexus.smtp`: `NEXUS_SMTP_HOST`, `NEXUS_SMTP_PORT` (default `587`), `NEXUS_SMTP_SECURE` (default `false`), `NEXUS_EMAIL_FROM`, and with `smtp.username` `NEXUS_SMTP_USER` and `NEXUS_SMTP_PASSWORD` |
 
 The admin settings and the mail relay settings (except `NEXUS_SMTP_PASSWORD`) are not secret; they
@@ -145,28 +147,37 @@ Ownership (section 7) on Kubernetes:
 ### 3.1 `ferrum-gateway` (upstream) keys the CLI sets
 
 `mode`, `image.repository`, `image.tag` (`"v1.0.1@sha256:<digest>"` — the schema rejects
-`image.digest`), `replicaCount`, `ferrumNamespace`, `resources`, `admin.bindAddress`,
+`image.digest`), `image.pullSecrets`, `replicaCount`, `ferrumNamespace`, `resources`, `admin.bindAddress`,
 `admin.allowedCidrs`, `admin.service.enabled`, `admin.jwtSecret.existingSecret.{name,key}`,
-`grpc.jwtSecret.existingSecret.{name,key}`, `database.type`,
+`admin.allowInsecureHttp` (plaintext admin API for Foundry or Nexus without `admin.allowedCidrs`),
+`grpc.jwtSecret.existingSecret.{name,key}`, `grpc.allowPlaintext` (cp-dp without gRPC TLS),
+`database.type`,
 `database.existingSecret.{name,urlKey}`, `file.inlineConfig` / `file.existingConfigMap`,
-`dp.cpGrpcUrls`, `tls.admin.*`, `tls.frontend.*`, `tls.cpGrpc.*`, `tls.dpGrpc.*`, `ports.adminHttp`,
+`dp.cpGrpcUrls`, `dp.configMaxStaleSeconds`, `dp.configStaleAction`, `tls.admin.*`, `tls.frontend.*`, `tls.cpGrpc.*`, `tls.dpGrpc.*`, `ports.adminHttp`,
 `service.type`, `service.annotations`, `env` (non-reserved names only, e.g. `FERRUM_ENABLE_HTTP3`,
 `FERRUM_LOG_LEVEL`, `FERRUM_BACKEND_ALLOW_IPS`, `FERRUM_BASIC_AUTH_HMAC_SECRET` is NOT allowed
 here — it is delivered through `extraEnv` with `valueFrom.secretKeyRef`), `extraEnv`,
-`networkPolicy.*`, `metrics.*`, `commonLabels`, `podLabels`.
+`networkPolicy.*`, `metrics.*`, `commonLabels`, `podLabels`, `podAnnotations`
+(`bastion.ferrumedge.com/db-ownership` with a database, `bastion.ferrumedge.com/config-sha256` in file
+mode: a change of either rolls the pods). With the profiles `enterprise` and `air-gapped` also
+`podDisruptionBudget.*` and `topologySpreadConstraints`. With `products.edge.http3` also
+`ports.proxyHttps` and `service.httpsPort`, both `443`, and `podSecurityContext.sysctls`
+(`net.ipv4.ip_unprivileged_port_start`, so the non-root process can bind 443).
 
 The values schema is strict (`additionalProperties: false`); the CLI validates generated values
 against the vendored `values.schema.json` before writing them.
 
-### 3.2 Bridge chart `ferrum-foundry` values (the CLI sets only these; others keep defaults)
+### 3.2 Bridge chart `ferrum-foundry` values (the CLI sets no others)
 
 ```yaml
 image: {repository: "", digest: "", pullPolicy: IfNotPresent, pullSecrets: []}
 replicaCount: 2
 edge:
   adminUrl: ""                 # https://ferrum-edge-ferrum-gateway-admin.<ns>.svc:9443
+  allowInsecureHttp: false     # true without Edge admin TLS
   caSecret: {name: "", key: ca.crt}
   jwtAudience: ""
+  jwtNamespaces: ""            # the Edge namespace
 auth:
   mode: trusted-proxy          # or static (refused by the chart unless allowInsecureStatic=true)
   allowInsecureStatic: false
@@ -185,32 +196,42 @@ oauth2Proxy:
 service: {type: ClusterIP, port: 80}
 resources: {}
 commonLabels: {}
-networkPolicy: {enabled: true}
+networkPolicy: {enabled: true, allowedNamespaceSelectors: [], allowedPodSelectors: []}
 ```
 
-### 3.3 Bridge chart `ferrum-nexus` values
+A key the CLI leaves out keeps the chart's default.
+
+### 3.3 Bridge chart `ferrum-nexus` values (the CLI sets no others)
 
 ```yaml
 image: {repository: "", digest: "", pullPolicy: IfNotPresent, pullSecrets: []}
 edge:
   adminUrl: ""
+  allowInsecureHttp: false     # true without Edge admin TLS
   caSecret: {name: "", key: ca.crt}
   namespace: ferrum            # must equal Edge FERRUM_NAMESPACE
   jwtAudience: ""
   gatewayPublicUrl: ""
 publicUrl: ""                  # NEXUS_PUBLIC_URL
 trustedProxies: ""             # NEXUS_TRUSTED_PROXIES
+allowPrivateUpstreams: false   # NEXUS_ALLOW_PRIVATE_UPSTREAMS (products.nexus.allowPrivateUpstreams)
 database:
   driver: sqlite               # sqlite|postgres|mysql|mongodb
   existingSecret: ""           # key: url  (not used for sqlite)
 persistence: {enabled: true, size: 1Gi, storageClass: ""}   # sqlite only
-existingSecret: ""             # keys: secret-key, admin-jwt-secret, optional bootstrap-token
+existingSecret: ""             # keys: secret-key, admin-jwt-secret, optional bootstrap-token, smtp-password
+secretKeySecret: ""            # never in the values file; see below
+podAnnotations: {}             # bastion.ferrumedge.com/db-ownership, except with sqlite
 smtp: {host: "", port: 587, secure: false, user: "", from: "", passwordSecret: {name: "", key: smtp-password}}
 service: {type: ClusterIP, port: 80}
 resources: {}
 commonLabels: {}
-networkPolicy: {enabled: true}
+networkPolicy: {enabled: true, allowedNamespaceSelectors: [], allowedPodSelectors: []}
 ```
+
+`secretKeySecret` is set only when the Nexus key comes from an `externalSecret` reference: `deploy` and
+`deploy.sh` copy the verified key into the immutable Secret `ferrum-nexus-key-<fingerprint>` and pass
+its name with `--set secretKeySecret=...`.
 
 `replicaCount` is fixed at 1 and `strategy` is `Recreate` (one active writer, upstream rule).
 
@@ -244,7 +265,7 @@ charts; names are fixed per release:
 | `ferrum-cp-grpc-ca` | `ca.crt` only (cp-dp only, generated `grpcTls`; mounted by `ferrum-dp` as the CA) |
 | `ferrum-foundry-credentials` | `jwt-secret`, `trusted-proxy-secret` or `bff-auth-token` |
 | `ferrum-foundry-oauth2-proxy` | `client-id`, `client-secret`, `cookie-secret` |
-| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` (only with `spec.secrets.nexusBootstrapToken`; the chart's reference is `optional: true`) |
+| `ferrum-nexus-credentials` | `secret-key`, `admin-jwt-secret`, optional `bootstrap-token` (only with `spec.secrets.nexusBootstrapToken`; the chart's reference is `optional: true`), optional `smtp-password` (`spec.secrets.nexusSmtpPassword`, with `products.nexus.smtp.username`) |
 | `ferrum-nexus-db` | `url` |
 | `ferrum-postgres-credentials` | `postgres-password` (evaluation database only) |
 
@@ -322,6 +343,9 @@ Variables the CLI writes (role defaults document the rest):
 ```yaml
 bastion_stack: ""                 # labels and paths
 bastion_environment: ""
+bastion_target: ""                # the target's name
+bastion_lock_digest: ""           # recorded in /etc/ferrum/bastion.json
+bastion_environment_protected: false
 ferrum_edge_version: "1.4.0"
 ferrum_edge_install_method: binary          # binary | container
 ferrum_edge_binary_url: ""                  # from the lock (release asset URL for the host arch)
@@ -330,11 +354,19 @@ ferrum_edge_image: ""                       # repo@sha256 (container method)
 ferrum_edge_mode: file                      # file | database | cp | dp (per host via group vars)
 ferrum_edge_namespace: ferrum
 ferrum_edge_env: {}                         # non-secret FERRUM_* settings
+ferrum_edge_secret_refs: {}                 # native references: {FERRUM_ADMIN_JWT_SECRET: {aws: "..."}}
+ferrum_edge_secret_env_names: {}            # Edge variable -> BASTION_SECRET_ suffix; written only with edgeAdminJwtViewer
 ferrum_edge_config_src: ""                  # file mode resources document on the controller
 ferrum_edge_cp_grpc_urls: ""                # dp hosts
 ferrum_edge_dp_admin_jwt_ref: {}            # dp hosts: native reference of their own admin JWT key
 ferrum_foundry_image: ""
+ferrum_foundry_auth_mode: trusted-proxy     # trusted-proxy | static
+ferrum_foundry_allow_insecure_static_auth: false   # true with static
+ferrum_foundry_env: {}                      # FERRUM_JWT_AUDIENCE, with admin.jwtAudience
 ferrum_nexus_image: ""
+ferrum_nexus_public_url: ""                 # with nexus.publicUrl or nexus.hostname
+ferrum_nexus_db_driver: sqlite              # the engine of the Nexus database
+ferrum_nexus_env: {}                        # NEXUS_ALLOW_PRIVATE_UPSTREAMS, admin JWT audience, mail relay
 ```
 
 Secrets reach Ansible only through the controller process environment as
@@ -443,9 +475,9 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 | Where | Labels / tags |
 |---|---|
 | Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` on objects Bastion creates and as Helm release labels (`helm upgrade --labels`) |
-| Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed` |
+| Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed`, `com.ferrumedge.bastion.target` (the target's name) |
 | Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` (the target name as a label) |
-| Hosts | `/etc/ferrum/bastion.json` records stack, environment and the lock digest |
+| Hosts | `/etc/ferrum/bastion.json` records stack, environment, target and the lock digest |
 
 Ownership values: `managed` (created and may be destroyed by Bastion), `referenced` (used, never
 modified or destroyed), `external` (owned by another system such as GitForgeOps — Bastion must
