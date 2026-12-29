@@ -104,7 +104,8 @@ backend.
   because Edge stores gateway configuration that can carry credentials.
 - The Edge user is built-in, since Edge has no IAM database authentication. It is created
   through the API (a `cloudsqlsuperuser` member, needed for migrations). The `FERRUM_DB_URL`
-  secret is written in the same apply, without the password entering state.
+  secret is written in the same apply, without the password entering state. A second secret,
+  `<database_url_secret_id>-password`, holds the password alone, for later applies.
 - The URL host is the private IP, so Edge uses `require`, or `verify-ca` with the server CA
   output.
 

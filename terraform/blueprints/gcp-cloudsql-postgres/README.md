@@ -2,7 +2,8 @@
 
 Cloud SQL for PostgreSQL for Ferrum Edge database mode. The instance has a private IP only, and
 TLS is required on every connection. Deletion protection is on, backups have point-in-time
-recovery, and the blueprint creates a dedicated Edge user whose URL is stored in Secret Manager.
+recovery, and the blueprint creates a dedicated Edge user whose URL and password are stored in
+Secret Manager.
 
 Composition:
 - [`network`](../../modules/gcp/network) (references the VPC; creates one without subnetworks only when none is given)
@@ -65,6 +66,16 @@ import {
   Manager (`secret_data_wo`) only through write-only arguments, so **it is never in state or
   plans** (OpenTofu/Terraform >= 1.11). `deletion_policy = ABANDON` leaves the role in place on
   destroy, because owned objects would block `DROP ROLE`.
+- With `create_edge_user = true` (the default), the credential is stored in **two** Secret Manager
+  secrets. Cover both in access rules, audit alerts and inventories:
+
+  | Secret | Default name | Holds | Read by |
+  |---|---|---|---|
+  | `<database_url_secret_id>` | `ferrum-edge-db-url` | The full `FERRUM_DB_URL`, password included | The fleet's service account |
+  | `<database_url_secret_id>-password` | `ferrum-edge-db-url-password` | The Edge user's password alone | Only the identity that runs OpenTofu or Terraform: it reads the password back, so the user and the URL get the same one even when an apply is retried |
+
+  The blueprint grants no access to either. `gcp-mig-fleet` grants its service account the URL secret
+  only; do not give it the password secret.
 
 ## Known limitations
 
@@ -86,8 +97,8 @@ SQL API joins that role and gets `CREATEROLE` and `CREATEDB` (Cloud SQL docs, "A
 users"). The module accepts this so that the generated password stays out of state. To run Edge as a
 plain role instead:
 
-1. Set `create_edge_user = false` and apply. The module then creates neither the user nor the
-   `database_url_secret_id` secret.
+1. Set `create_edge_user = false` and apply. The module then creates neither the user nor the two
+   secrets.
 2. Set a password for the `postgres` user (prompted, not on the command line):
    `gcloud sql users set-password postgres --instance=<instance> --prompt-for-password`.
 3. From a host in the VPC (`tofu output -raw server_ca_cert_pem > server-ca.pem`):
@@ -112,7 +123,7 @@ plain role instead:
 
 ## Rotation
 
-Bump `edge_password_version`. Terraform sets a new password and writes a new secret version.
+Bump `edge_password_version`. Terraform sets a new password and writes a new version of both secrets.
 Connections Edge opens after that fail until Edge reads the new `latest` version. Rotate in a
 maintenance window, then roll the fleet:
 `gcloud compute instance-groups managed rolling-action replace <mig> --region <region>`.
@@ -155,11 +166,11 @@ maintenance window, then roll the fleet:
 | `iam_authentication` | `bool` | `true` | cloudsql.iam_authentication flag (people and tools; Edge uses the built-in user). |
 | `ssl_mode` | `string` | `"ENCRYPTED_ONLY"` | ENCRYPTED_ONLY (default) or TRUSTED_CLIENT_CERTIFICATE_REQUIRED (client certificates issued out of band; see the module). |
 | `additional_database_flags` | `map(string)` | `{}` | Extra Cloud SQL flags (for example pgAudit). Statement logging can record credential-bearing statements; review before enabling. |
-| `create_edge_user` | `bool` | `true` | Create the Edge built-in user and the FERRUM_DB_URL secret (password write-only, never in state). |
+| `create_edge_user` | `bool` | `true` | Create the Edge built-in user, the FERRUM_DB_URL secret and the password secret (password write-only, never in state). |
 | `edge_user_name` | `string` | `"ferrum_edge"` | Built-in user for Edge. |
-| `edge_password_version` | `number` | `1` | Bump to rotate the Edge password and write a new secret version. |
-| `database_url_secret_id` | `string` | `"ferrum-edge-db-url"` | Secret Manager secret ID for FERRUM_DB_URL. |
-| `secret_replica_locations` | `list(string)` | `[]` | User-managed replica locations for the secret (empty = automatic). |
+| `edge_password_version` | `number` | `1` | Bump to rotate the Edge password and write a new version of both secrets. |
+| `database_url_secret_id` | `string` | `"ferrum-edge-db-url"` | Secret Manager secret ID for FERRUM_DB_URL. A second secret, `<database_url_secret_id>-password`, holds the Edge user's password alone. |
+| `secret_replica_locations` | `list(string)` | `[]` | User-managed replica locations for both secrets (empty = automatic). |
 
 | Output | Description |
 |---|---|
@@ -181,5 +192,5 @@ maintenance window, then roll the fleet:
 | Instance | db-custom-2-7680, Enterprise, ZONAL | `tier`, `edition`; `REGIONAL` roughly doubles compute and storage |
 | Storage | 20 GB SSD, auto-resize | Growth is automatic and does not shrink |
 | Backups and PITR logs | 14 backups, 7 days | `retained_backups`, `transaction_log_retention_days` |
-| Secret Manager | 1 secret | Versions and accesses |
+| Secret Manager | 2 secrets (URL, password) | Versions and accesses |
 | Cloud Logging | connection and checkpoint logs | Ingestion volume |
