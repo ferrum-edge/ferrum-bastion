@@ -35,10 +35,21 @@ the calls of the Google provider. It has not been tried with a restricted identi
 | `project_id` | `roles/compute.networkAdmin`: the VPC, or the Private Service Access range and its peering (`servicenetworking.services.addPeering`) | `existing_network_self_link` is null, or `create_private_service_access = true` (default) |
 | `project_id` | A custom role with `secretmanager.secrets.create` | `create_edge_user = true` (default) |
 | The secrets `<database_url_secret_id>` and `<database_url_secret_id>-password` | A custom role with `secretmanager.secrets.get`, `update` and `delete`, and `secretmanager.versions.add`, `get`, `enable`, `disable` and `destroy` | `create_edge_user = true` (default) |
-| The secret `<database_url_secret_id>-password` | `secretmanager.versions.access` (`roles/secretmanager.secretAccessor` contains it): read the password back | `create_edge_user = true` (default) |
+| The versions of the secret `<database_url_secret_id>-password` | `secretmanager.versions.access` (`roles/secretmanager.secretAccessor` contains it): read the password back | `create_edge_user = true` (default) |
 
-- The two secrets do not exist before the first run. Grant their roles on the project with the IAM
-  condition that `resource.name` starts with `projects/<project number>/secrets/<secret>`.
+- The two secrets do not exist before the first run. Grant their roles on the project, with IAM
+  conditions that match only these secrets. For the custom role, one condition per secret:
+
+  ```
+  resource.name == "projects/<project number>/secrets/<secret>" ||
+  resource.name.startsWith("projects/<project number>/secrets/<secret>/versions/")
+  ```
+
+  For `secretmanager.versions.access`, only the versions of the password secret:
+
+  ```
+  resource.name.startsWith("projects/<project number>/secrets/<database_url_secret_id>-password/versions/")
+  ```
 - Not confirmed: whether Cloud SQL checks further network permissions of the caller when Private Service
   Access already exists and `create_private_service_access = false`.
 
