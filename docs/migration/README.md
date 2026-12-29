@@ -131,9 +131,10 @@ value it cannot pass safely as an environment value.
 ## Deploy path (step 5)
 
 - **`ferrum-bastion`**: used when the CLI is on `PATH` **and** the converted settings and the options you
-  give can be expressed exactly by `ferrum-stack.yaml`. The script runs `ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive`
+  give can be expressed by `ferrum-stack.yaml`. The script runs `ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive`
   in `05-evaluation/`.
-  - "Expressible" means that the stack has a field for every converted setting. A compose target does not
+  - "Expressible" means that the stack has a field for every converted setting, except for the admin
+    listener below. A compose target does not
     apply `products.edge.env` (BST-3096), so for example `FERRUM_TRUSTED_PROXIES` or
     `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES` makes the conversion not expressible, as do reserved variables
     (cli/src/validate.rs `RESERVED_EDGE_ENV`) and secret-looking ones. Listener ports and the frontend TLS
@@ -141,6 +142,10 @@ value it cannot pass safely as an environment value.
     the container listens on the evaluation port rather than the source's), and the evaluation certificate
     becomes `frontendTls` `existing`. A source that disables the plaintext listener
     (`FERRUM_PROXY_HTTP_PORT=0`) is not expressible: the compose target always runs it.
+  - The admin listener differs. ferrum-migration writes `FERRUM_ADMIN_BIND_ADDRESS=127.0.0.1`, which step 4
+    validates and the evaluation container runs with. On the compose target the container listens on
+    `0.0.0.0`, its allowlist admits loopback and the project subnet, and the host port is published on
+    loopback only.
   - When the settings are not expressible, `auto` takes the container path and `--deploy-via bastion` is
     refused (exit 6). `05-evaluation/expressible.txt` names the settings, not their values. The NGINX example
     is not expressible; the Kong example is.

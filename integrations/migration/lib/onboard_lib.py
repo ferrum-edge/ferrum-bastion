@@ -46,9 +46,11 @@ SEP = "\x1f"
 # `products.edge.env` of the generated ferrum-stack.yaml, but ferrum-bastion does not apply that field
 # on compose targets (BST-3096), so an evaluation that has one runs in the evaluation container.
 STACK_EXPRESSIBLE = {
-    # key: value the Bastion compose target produces by itself
+    # key: value of the evaluation that the Bastion compose target can stand in for
     "FERRUM_MODE": "file",
-    "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",  # admin stays on loopback (published to 127.0.0.1 only)
+    # Not the same setting there: the container listens on 0.0.0.0, its allowlist admits loopback and the
+    # project subnet, and the host port is published on loopback only (containers/compose/compose.yaml).
+    "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",
 }
 LOG_LEVELS = ("error", "warn", "info", "debug", "trace")  # values of products.edge.logLevel
 # Listener and frontend TLS settings that write_stack maps onto stack fields: the evaluation's host
@@ -230,16 +232,17 @@ def render_env(conf_path: str, out_path: str) -> None:
 
 
 def stack_expressible(conf: dict[str, str]) -> tuple[bool, list[str], dict[str, str]]:
-    """Whether the ferrum-bastion compose target can reproduce these settings exactly.
+    """Whether the ferrum-bastion compose target can run an evaluation with these settings.
 
-    The reasons name the settings, never their values.
+    It applies them, except for the admin listener (see STACK_EXPRESSIBLE). The reasons name the
+    settings, never their values.
     """
     reasons: list[str] = []
     passthrough: dict[str, str] = {}
     for key, value in conf.items():
         if key in STACK_EXPRESSIBLE:
             if value.lower() != STACK_EXPRESSIBLE[key].lower():
-                reasons.append(f"{key} differs from what the Bastion compose target sets")
+                reasons.append(f"{key} has a value that the Bastion compose target does not provide")
             continue
         if key == "FERRUM_LOG_LEVEL":
             if value not in LOG_LEVELS:
