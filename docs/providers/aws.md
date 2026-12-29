@@ -235,8 +235,8 @@ matters.
 ### NLB through the AWS Load Balancer Controller (*unverified*)
 
 The chart exposes only `service.type` and free-form `service.annotations`. It has no
-`loadBalancerClass`, `loadBalancerSourceRanges` or `externalTrafficPolicy` values. With
-`FERRUM_ENABLE_HTTP3: "true"` it publishes the HTTPS port twice on the same port number: TCP
+`loadBalancerClass`, `loadBalancerSourceRanges` or `externalTrafficPolicy` values. With frontend
+TLS and `FERRUM_ENABLE_HTTP3: "true"` it publishes the HTTPS port twice on the same port number: TCP
 `https` and UDP `https-quic` (vendored `templates/service.yaml:45-53`). Both target the container
 port, which must equal the Service port (above).
 
@@ -260,6 +260,10 @@ service:
     service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: preserve_client_ip.enabled=true,stickiness.enabled=true,stickiness.type=source_ip,deregistration_delay.timeout_seconds=120
     service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: TCP
     service.beta.kubernetes.io/load-balancer-source-ranges: 10.0.0.0/8
+tls:
+  frontend:                  # in mode file or database, no HTTPS or UDP port without it
+    enabled: true
+    secretName: ferrum-edge-frontend-tls   # your kubernetes.io/tls Secret
 env:
   FERRUM_ENABLE_HTTP3: "true"
 ports:

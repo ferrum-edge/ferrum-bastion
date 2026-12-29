@@ -117,6 +117,10 @@ podSecurityContext:          # merged with the chart's hardened defaults
   sysctls:
     - name: net.ipv4.ip_unprivileged_port_start   # a namespaced "safe" sysctl
       value: "443"
+tls:
+  frontend:                  # in mode file or database, no HTTPS or UDP port without it
+    enabled: true
+    secretName: ferrum-edge-frontend-tls   # your kubernetes.io/tls Secret
 env:
   FERRUM_ENABLE_HTTP3: "true"  # the chart then also publishes UDP on the HTTPS port
 ```

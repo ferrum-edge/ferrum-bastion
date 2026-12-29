@@ -131,6 +131,10 @@ podSecurityContext:          # merged with the chart's hardened defaults
 serviceAccount:
   annotations:
     iam.gke.io/gcp-service-account: edge@shop-prod-edge.iam.gserviceaccount.com
+tls:
+  frontend:                  # in mode file or database, no HTTPS or UDP port without it
+    enabled: true
+    secretName: ferrum-edge-frontend-tls   # your kubernetes.io/tls Secret
 env:
   FERRUM_ENABLE_HTTP3: "true"
 ```
