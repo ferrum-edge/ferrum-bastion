@@ -115,8 +115,8 @@ Generated from `profiles/*/profile.yaml`; see [profiles.md](profiles.md) for evi
 | Single-instance cloud-native templates (`cloud-native/`) | experimental: rendered and linted only. |
 | Ansible roles `ferrum_host` and `ferrum_edge` | partial: converge-tested in a systemd container (`ferrum_edge` with the binary install method and file mode only). |
 | Ansible role `ferrum_foundry` | partial: role logic is unit-tested, and the pinned image is started with the role's account and container restrictions (`tests/integration/ansible`); no Foundry converge on a host. |
-| Ansible role `ferrum_nexus` | experimental: linted and syntax-checked; its account, data-directory ownership and path checks are tested on their own. The role was never run on a host. |
-| Ansible role `ferrum_container_runtime` | experimental: linted and syntax-checked; never run on a host. |
+| Ansible role `ferrum_nexus` | experimental: linted and syntax-checked; its account, data-directory ownership and path checks are tested on their own, and its refusal of a missing secret ran in the systemd container. No Nexus converge on a host. |
+| Ansible role `ferrum_container_runtime` | experimental: linted and syntax-checked; ran in the systemd container only with a stand-in Podman and installation turned off. It never installed a runtime. |
 | Helm charts (Foundry, Nexus, bastion-postgres) and the vendored upstream chart `ferrum-gateway` | partial: installed on kind. |
 | Vendored upstream chart `ferrum-mesh` | not used by Bastion and never installed; the profile for it, `mesh`, is planned. |
 | Kustomize base and overlays | experimental: built and schema-checked only. |
