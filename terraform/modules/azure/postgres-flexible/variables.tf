@@ -168,7 +168,7 @@ variable "administrator_password_version" {
 }
 
 variable "key_vault_id" {
-  description = "Key Vault (RBAC model) that receives the generated administrator password and, optionally, the Edge DB URL. The identity running OpenTofu needs 'Key Vault Secrets Officer' and network access to the vault. Null discards the generated password (administer through Entra ID)."
+  description = "Key Vault (RBAC model) that receives the generated administrator password and, optionally, the Edge DB URL. The identity running OpenTofu must be able to read the vault's metadata and, with password_auth_enabled, also needs 'Key Vault Secrets Officer' and network access to the vault. Null discards the generated password (administer through Entra ID)."
   type        = string
   default     = null
 }

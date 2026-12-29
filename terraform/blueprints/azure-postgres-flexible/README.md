@@ -47,7 +47,8 @@ subscription (ADR-0009).
 - The run never deletes the lock (`prevent_destroy`). Give `Microsoft.Authorization/locks/delete` only
   to the person who [removes the protection](#removing-deletion-protection) on purpose.
 - The blueprint assigns no roles, so neither Owner nor User Access Administrator is needed.
-- The identity needs network access to the Key Vault, because it reads and writes secrets there.
+- With `key_vault_id` and `password_auth_enabled = true` (default), the identity needs network access to
+  the Key Vault, because it reads and writes secrets there.
 - When azurerm refreshes or deletes these secrets before it has read the vault in the same run, it
   lists the Key Vaults of the subscription. That needs `Microsoft.KeyVault/vaults/read` there.
 - The azurerm provider registers resource providers in the subscription at the start of a run. For an
@@ -89,8 +90,8 @@ import {
 - The administrator password comes from an ephemeral `random_password`. It reaches the server
   (`administrator_password_wo`) and Key Vault (`value_wo`) only through write-only arguments, so
   **it is never in Terraform state or plans**. Bump `administrator_password_version` to rotate
-  it. This needs OpenTofu/Terraform >= 1.11. The identity running Terraform needs "Key Vault
-  Secrets Officer" on the vault.
+  it. This needs OpenTofu/Terraform >= 1.11. When the password goes to Key Vault, the identity
+  running Terraform needs "Key Vault Secrets Officer" on the vault.
 - Entra authentication is on, for people and tools. Ferrum Edge has no Entra token support
   upstream: it reads a password URL from `FERRUM_DB_URL` (`docs/configuration.md:241`). Password
   authentication therefore stays on.
