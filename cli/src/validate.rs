@@ -1234,8 +1234,8 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         }
         frontend_tls_rules(eff, &mut push);
         grpc_tls_kubernetes_rules(eff, &mut push);
-        unread_ca_file_rules(eff, &mut push);
     }
+    unread_ca_file_rules(eff, &mut push);
 
     // --- Foundry ----------------------------------------------------------------------------
     // Blueprint-installed VM fleets install Edge only via cloud-init; data-plane targets never run
@@ -2168,21 +2168,24 @@ fn unread_ca_file_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
         (
             "frontendTls",
             edge.frontend_tls.as_ref(),
-            "remove it: on compose targets put the whole chain in certFile; on kubernetes targets put it in tls.crt of the kubernetesSecret",
+            "on compose targets put the whole chain in certFile; on kubernetes targets put it in tls.crt of the kubernetesSecret",
         ),
         (
             "admin/tls",
             edge.admin.as_ref().and_then(|a| a.tls.as_ref()),
-            "remove it: on kubernetes targets the CA is ca.crt of the kubernetesSecret",
+            "on kubernetes targets the CA is ca.crt of the kubernetesSecret",
         ),
         (
             "grpcTls",
             edge.grpc_tls.as_ref(),
-            "remove it: on kubernetes targets name the CA-only Secret in caKubernetesSecret",
+            "on kubernetes targets name the CA-only Secret in caKubernetesSecret",
         ),
     ];
-    for (field, src, hint) in fields {
-        if src.is_some_and(|s| s.ca_file.is_some()) {
+    for (field, src, instead) in fields {
+        if let Some(src) = src.filter(|s| s.ca_file.is_some()) {
+            // The other modes take no Secret or certificate from the stack.
+            let supplied = src.mode == TlsMode::Existing
+                || (field == "grpcTls" && src.mode == TlsMode::CertManager);
             push(
                 Diagnostic::warning(
                     "BST-3089",
@@ -2192,7 +2195,11 @@ fn unread_ca_file_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
                     ),
                 )
                 .path(format!("/spec/products/edge/{field}/caFile"))
-                .hint(hint),
+                .hint(if supplied {
+                    format!("remove it: {instead}")
+                } else {
+                    "remove it".into()
+                }),
             );
         }
     }

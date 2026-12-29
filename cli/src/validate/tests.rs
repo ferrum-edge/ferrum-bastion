@@ -1311,6 +1311,30 @@ fn a_ca_file_is_reported_because_nothing_reads_it() {
         json!({"spec": {"products": {"edge": {"frontendTls": {"mode": "existing", "certFile": "tls.crt", "keyFile": {"file": "tls.key"}}}}}}),
     );
     assert!(!has(&w, "BST-3089"), "{w:?}");
+
+    // The hint names a Secret only in the modes that take one, and a disabled Edge has the
+    // warning too.
+    for (mode, names_a_secret) in [
+        ("disabled", false),
+        ("generated", false),
+        ("existing", true),
+        ("cert-manager", true),
+    ] {
+        for enabled in [true, false] {
+            let f = fixture(json!({"spec": {"products": {"edge": {
+                "enabled": enabled,
+                "grpcTls": {"mode": mode, "caFile": "ca.crt"},
+            }}}}));
+            let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+            let d = found.iter().find(|d| d.code == "BST-3089").unwrap();
+            let hint = d.hint.clone().unwrap();
+            assert_eq!(
+                hint.contains("caKubernetesSecret"),
+                names_a_secret,
+                "{mode}, enabled {enabled}: {hint}"
+            );
+        }
+    }
 }
 
 #[test]
