@@ -427,7 +427,15 @@ fn enterprise_edge_allows_one_disruption_and_prefers_zones() {
 /// The rendered files of the first (Kubernetes) target of a distributed stack: Foundry uses the
 /// control plane's admin API, and `secrets` replaces the stack secrets.
 fn k8s_cpdp_files(secrets: Value) -> std::collections::BTreeMap<String, String> {
-    let doc = json!({
+    k8s_cpdp_files_with(json!({}), secrets)
+}
+
+/// [`k8s_cpdp_files`] with `products` merged into the stack's.
+fn k8s_cpdp_files_with(
+    products: Value,
+    secrets: Value,
+) -> std::collections::BTreeMap<String, String> {
+    let mut doc = json!({
         "apiVersion": "bastion.ferrumedge.com/v1alpha1",
         "kind": "FerrumStack",
         "metadata": {"name": "demo", "organization": "acme"},
@@ -442,6 +450,9 @@ fn k8s_cpdp_files(secrets: Value) -> std::collections::BTreeMap<String, String> 
             "secrets": secrets,
             "environments": [{"name": "prod", "targets": k8s_all()}]
         }
+    });
+    crate::util::deep_merge(&mut doc["spec"]["products"], &products, "", &|_: &str| {
+        false
     });
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ferrum-stack.yaml");
@@ -529,6 +540,58 @@ fn data_planes_hold_no_control_plane_admin_credential_or_path() {
         assert!(
             files["deploy.sh"].contains("apply -f manifests/network-policies.yaml"),
             "deploy.sh does not apply the policy"
+        );
+    }
+}
+
+/// Render contract, sections 3.1 and 3.4: the HTTP/3 port and sysctl go to the releases with a
+/// proxy listener, and a declared SMTP password is in the Secret whether or not the chart uses it.
+#[test]
+fn conditional_chart_values_follow_the_render_contract() {
+    let external = |key: &str| json!({"externalSecret": {"storeName": "store", "remoteKey": key}});
+    let names = [
+        "edgeAdminJwt",
+        "edgeCpDpJwt",
+        "edgeDpAdminJwt",
+        "edgeBasicAuthHmac",
+        "edgeMetricsBearer",
+        "foundryTrustedProxy",
+        "nexusSecretKey",
+        "nexusSmtpPassword",
+    ];
+    let secrets: serde_json::Map<String, Value> =
+        names.iter().map(|n| (n.to_string(), external(n))).collect();
+    for username in [None, Some("mailer")] {
+        let mut smtp = json!({"host": "smtp.example.com", "from": "portal@example.com"});
+        if let Some(u) = username {
+            smtp["username"] = json!(u);
+        }
+        let products = json!({
+            "edge": {"http3": true, "frontendTls": {"mode": "generated"}},
+            "nexus": {"enabled": true, "database": "edge", "publicUrl": "https://portal.example.com",
+                      "image": {"reference": format!("registry.example.com/nexus@sha256:{}", "1".repeat(64))},
+                      "smtp": smtp},
+        });
+        let files = k8s_cpdp_files_with(products, Value::Object(secrets.clone()));
+
+        let dp = yaml(&files, "values/ferrum-dp.yaml");
+        assert_eq!(dp["ports"]["proxyHttps"], 443, "{dp:#}");
+        assert_eq!(dp["service"]["httpsPort"], 443, "{dp:#}");
+        assert!(dp["podSecurityContext"]["sysctls"].is_array(), "{dp:#}");
+        let cp = yaml(&files, "values/ferrum-cp.yaml");
+        assert!(cp["ports"].get("proxyHttps").is_none(), "{cp:#}");
+        assert!(cp["service"].get("httpsPort").is_none(), "{cp:#}");
+        assert!(cp.get("podSecurityContext").is_none(), "{cp:#}");
+
+        assert!(
+            files["manifests/external-secrets.yaml"].contains("smtp-password"),
+            "username {username:?}"
+        );
+        let nexus = yaml(&files, "values/ferrum-nexus.yaml");
+        assert_eq!(
+            nexus["smtp"].get("passwordSecret").is_some(),
+            username.is_some(),
+            "{nexus:#}"
         );
     }
 }

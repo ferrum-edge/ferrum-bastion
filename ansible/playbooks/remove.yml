@@ -1,5 +1,6 @@
-# Remove what Bastion installed on hosts whose /etc/ferrum/bastion.json records this stack and
-# environment as managed. Data (/var/lib/ferrum, /var/lib/ferrum-nexus) is kept unless
+# Remove what Bastion installed on hosts whose /etc/ferrum/bastion.json records this stack,
+# environment and target as managed (a record without a target: ansible/README.md, Ownership).
+# Data (/var/lib/ferrum, /var/lib/ferrum-nexus) is kept unless
 # bastion_remove_data=true; kept data is marked as this stack's, and a later run with
 # bastion_remove_data=true removes it from a host that no longer has a record only when every data
 # directory there carries that marker and nothing else of a Ferrum installation is left

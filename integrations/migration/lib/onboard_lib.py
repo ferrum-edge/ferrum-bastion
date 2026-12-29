@@ -42,14 +42,17 @@ KEY_RE = re.compile(r"^FERRUM_[A-Z0-9_]+$")
 SEP = "\x1f"
 
 # Names the ferrum-bastion CLI refuses in `products.edge.env` (cli/src/validate.rs RESERVED_EDGE_ENV,
-# plus the secret-name rules of `edge_env_violation`). Settings outside this set can be carried into
-# the generated ferrum-stack.yaml; the listener settings below cannot be expressed there.
+# plus the secret-name rules of `edge_env_violation`). Settings outside this set are written into
+# `products.edge.env` of the generated ferrum-stack.yaml, but ferrum-bastion does not apply that field
+# on compose targets (BST-3096), so an evaluation that has one runs in the evaluation container.
 STACK_EXPRESSIBLE = {
-    # key: value the Bastion compose target produces by itself
+    # key: value of the evaluation that the Bastion compose target can stand in for
     "FERRUM_MODE": "file",
-    "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",  # admin stays on loopback (published to 127.0.0.1 only)
+    # Not the same setting there: the container listens on 0.0.0.0, its allowlist admits loopback and the
+    # project subnet, and the host port is published on loopback only (containers/compose/compose.yaml).
+    "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",
 }
-STACK_FIELD_KEYS = {"FERRUM_LOG_LEVEL"}  # mapped to products.edge.logLevel
+LOG_LEVELS = ("error", "warn", "info", "debug", "trace")  # values of products.edge.logLevel
 # Listener and frontend TLS settings that write_stack maps onto stack fields: the evaluation's host
 # ports become compose.ports (Bastion publishes them N:N, so the container listens on the evaluation
 # port instead of the source's), and the evaluation certificate becomes frontendTls existing.
@@ -229,15 +232,21 @@ def render_env(conf_path: str, out_path: str) -> None:
 
 
 def stack_expressible(conf: dict[str, str]) -> tuple[bool, list[str], dict[str, str]]:
-    """Whether the ferrum-bastion compose target can reproduce these settings exactly."""
+    """Whether the ferrum-bastion compose target can run an evaluation with these settings.
+
+    It applies them, except for the admin listener (see STACK_EXPRESSIBLE). The reasons name the
+    settings, never their values.
+    """
     reasons: list[str] = []
     passthrough: dict[str, str] = {}
     for key, value in conf.items():
         if key in STACK_EXPRESSIBLE:
             if value.lower() != STACK_EXPRESSIBLE[key].lower():
-                reasons.append(f"{key}={value} differs from what the Bastion compose target sets")
+                reasons.append(f"{key} has a value that the Bastion compose target does not provide")
             continue
-        if key in STACK_FIELD_KEYS:
+        if key == "FERRUM_LOG_LEVEL":
+            if value not in LOG_LEVELS:
+                reasons.append("FERRUM_LOG_LEVEL has a value that products.edge.logLevel does not accept")
             continue
         if key in LISTENER_KEYS:
             if key == "FERRUM_PROXY_HTTP_PORT" and value.strip() == "0":
@@ -251,6 +260,7 @@ def stack_expressible(conf: dict[str, str]) -> tuple[bool, list[str], dict[str, 
             reasons.append(f"{key} looks like secret material; it belongs in spec.secrets")
             continue
         passthrough[key] = value
+        reasons.append(f"{key} is not applied by ferrum-bastion on a compose target")
     return (not reasons, reasons, passthrough)
 
 
@@ -418,7 +428,7 @@ def catalog_image(edge_yaml: str, version: str) -> None:
 
 
 def write_stack(args: list[str]) -> None:
-    (out_path, name, org, conf_path, platform, http_port, https_port, tls_mode) = args
+    (out_path, name, org, conf_path, platform, http_port, https_port, tls_mode, *container_only) = args
     conf = read_conf(conf_path)
     ok, _reasons, passthrough = stack_expressible(conf)
     edge: dict = {
@@ -429,13 +439,12 @@ def write_stack(args: list[str]) -> None:
         "configFile": "migration/resources.yaml",
     }
     level = conf.get("FERRUM_LOG_LEVEL")
-    if level in ("error", "warn", "info", "debug", "trace"):
+    if level in LOG_LEVELS:
         edge["logLevel"] = level
     if passthrough:
         edge["env"] = dict(sorted(passthrough.items()))
     if tls_mode == "https":
-        edge["frontendTls"] = {"mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"},
-                               "caFile": "tls/eval-ca.crt"}
+        edge["frontendTls"] = {"mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"}}
     ports: dict = {}
     if int(http_port):
         ports["proxyHttp"] = int(http_port)
@@ -473,8 +482,8 @@ def write_stack(args: list[str]) -> None:
         "# Never protected, never production. migration/resources.yaml is customer content produced by\n"
         "# ferrum-migration; Bastion only mounts it (ADR-0005).\n"
     )
-    if not ok:
-        header += ("# NOTE: this ferrum.conf sets listener or other settings the stack cannot express exactly\n"
+    if not ok or container_only:
+        header += ("# NOTE: this evaluation has settings or options the stack cannot express exactly\n"
                    "# (see 05-evaluation/deploy-path.txt); onboard.sh therefore ran the evaluation container\n"
                    "# directly with ferrum.env instead of `ferrum-bastion deploy`.\n")
     with open(out_path, "w", encoding="utf-8") as fh:
@@ -482,9 +491,13 @@ def write_stack(args: list[str]) -> None:
         yaml.safe_dump(stack, fh, sort_keys=False)
 
 
-def expressible(conf_path: str) -> None:
-    ok, reasons, _ = stack_expressible(read_conf(conf_path))
-    print("yes" if ok else "no")
+def expressible(conf_path: str, container_only: list[str]) -> None:
+    """Print yes or no, then the reasons for no. `container_only` holds the onboard.sh options given
+    that only the evaluation container can apply."""
+    _ok, reasons, _ = stack_expressible(read_conf(conf_path))
+    reasons += [f"{option} cannot be passed on to ferrum-bastion; only the evaluation container applies it"
+                for option in container_only]
+    print("no" if reasons else "yes")
     for r in reasons:
         print(r)
 
@@ -562,7 +575,7 @@ def main(argv: list[str]) -> None:
         elif cmd == "stack":
             write_stack(args)
         elif cmd == "expressible":
-            expressible(args[0])
+            expressible(args[0], args[1:])
         elif cmd == "anvil-results":
             anvil_results(args[0], args[1])
         elif cmd == "sha256":

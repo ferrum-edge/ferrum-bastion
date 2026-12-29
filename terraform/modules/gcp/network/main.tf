@@ -43,13 +43,6 @@ resource "google_compute_subnetwork" "this" {
       metadata             = "INCLUDE_ALL_METADATA"
     }
   }
-
-  lifecycle {
-    precondition {
-      condition     = !(var.existing_network_self_link == null && var.existing_subnetwork_self_link != null)
-      error_message = "existing_subnetwork_self_link needs existing_network_self_link."
-    }
-  }
 }
 
 resource "google_compute_router" "nat" {

@@ -109,7 +109,7 @@ Always take the digests from the catalog, as above, or from your `ferrum-stack.l
 Secret files are read by the Compose CLI on the host (mode 0600 is fine). Foundry and Nexus have no
 `_FILE` secret indirection, so these values reach the containers as environment variables. Edge
 accepts `<NAME>_VAULT`, `_AWS`, `_AZURE`, `_GCP` instead of a literal value in `edge.env`
-(ferrum-edge `docs/configuration.md:8-9`), so the value never touches disk.
+(ferrum-edge `docs/configuration.md:8-9`), so that file holds a reference instead of the value.
 
 ## `bastion.env` variables
 
@@ -301,8 +301,9 @@ started, `Alt-Svc: h3=":18443"` on a proxied HTTPS response). An actual HTTP/3 r
 not made (no HTTP/3-capable client in the test environment). Binding ports 80/443 as UID 65532
 with all capabilities dropped was checked by hand on Docker 29.5.2. The production overlay passed
 `docker compose config` and `nginx -t`, and a manual run (2026-12-06) showed Nexus served through
-nginx/TLS and Foundry healthy in trusted-proxy mode; the OIDC login path was **not** exercised
-(no identity provider in the test environment).
+nginx/TLS and Foundry healthy in trusted-proxy mode; that run did **not** exercise the OIDC login path.
+`make test-foundry-oidc` signs in through the overlay's nginx and oauth2-proxy, with a test OIDC
+provider and a stand-in for Foundry.
 
 ## Limitations
 

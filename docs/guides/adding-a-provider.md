@@ -56,9 +56,11 @@ Follow the existing providers (`terraform/modules/aws/`, `terraform/blueprints/a
   `environment`, `target_name`, `region`, `labels`, `ferrum_edge_image`, `ferrum_edge_version`,
   `ferrum_edge_binary_sha256`, `enable_http3`. It may ignore the ones that do not apply. The
   stack's `infrastructure.variables` may not set them (BST-3093).
-- Every resource a blueprint creates carries the labels `managed-by = ferrum-bastion`,
-  `bastion-stack`, `bastion-environment` and `bastion-target` (from `target_name`), and the
-  caller cannot override them. Destroy requires all four on the state it removes.
+- Every resource a blueprint creates that supports labels or tags carries
+  `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` and `bastion-target` (from
+  `target_name`), and the caller cannot override them. Destroy requires all four on the state it
+  removes. Give every resource a name with the blueprint's prefix: some take no labels (on Google
+  Cloud, for example Cloud NAT and firewall rules) and are found only by name.
 - Blueprints emit the outputs every existing blueprint has: `gateway_endpoints` (a list of
   `{name, address, port, protocol}`), `database_url_secret_ref` (a provider-native reference,
   never the value) and `ansible_inventory` (group to host list, for VM fleets). The CLI uses only
@@ -109,7 +111,9 @@ fleet. Add its Edge mode variable to `EDGE_MODE_VARIABLES` in
 
 - `docs/providers/<provider>.md`, like [`docs/providers/aws.md`](../providers/aws.md): what the
   blueprints create, the variables, cost drivers, and what is unverified.
-- A `README.md` in every module and blueprint directory.
+- A `README.md` in every module and blueprint directory, naming every input and output. A blueprint's
+  README also has an "Operator permissions" section. `tests/unit/test_terraform_readmes.py` checks
+  both.
 - `docs/STATUS.md`, `CHANGELOG.md` (`[Unreleased]`) and, if the CLI changed, the render contract
   and [`cli/README.md`](../../cli/README.md), in the same pull request.
 - Run `make docs` to regenerate `docs/matrices/providers.md`.
@@ -125,7 +129,7 @@ first, and record the design decisions in a new ADR.
 | Native bundle | a new top-level directory (as `containers/compose/`, `kubernetes/` and `ansible/` are), usable without Bastion, with a README that shows how to apply it by hand |
 | Embedding | add the directory to `BUNDLE_DIRS` in [`cli/build.rs`](../../cli/build.rs) if it is not under an existing one |
 | Render contract | a new section in [`docs/architecture/render-contract.md`](../architecture/render-contract.md): the parameter files the CLI writes and the keys it sets |
-| Schema | the `target.type` enum (`compose`, `kubernetes`, `vm` today) and the target's own settings block in `schemas/ferrum-stack.v1alpha1.schema.json` |
+| Schema | the `target.type` enum (`compose`, `kubernetes`, `vm` today) and the target's own settings block in `schemas/ferrum-stack.v1alpha1.schema.json`, each field with a `description` for [`docs/stack-file.md`](../stack-file.md) (`make docs`) |
 | Model | `TargetType` and the target settings in [`cli/src/model.rs`](../../cli/src/model.rs) |
 | Validation | semantic rules in [`cli/src/validate.rs`](../../cli/src/validate.rs), each with a new BST code and a unit test in `cli/src/validate/tests.rs` |
 | Render | a new `cli/src/render/<type>.rs`, wired into `cli/src/render/mod.rs` |

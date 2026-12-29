@@ -135,10 +135,11 @@ edge-cloud-init):
 | `name` | `string` | required | Name of the fleet; prefixes every resource. Names longer than 18 characters are shortened with a hash suffix where AWS limits apply (load balancer and target group names: 32). |
 | `stack_name` | `string` | required | Bastion stack name (recorded on hosts). |
 | `environment` | `string` | required | Bastion environment name (recorded on hosts). |
-| `tags` | `map(string)` | `{}` | Tags for every resource and for launched instances, volumes and network interfaces (provider default_tags do not reach ASG-launched instances). |
+| `tags` | `map(string)` | `{}` | Tags for every resource that supports them and for launched instances, volumes and network interfaces (provider default_tags do not reach ASG-launched instances). |
 | `vpc_id` | `string` | required | VPC of the fleet. |
 | `instance_subnet_ids` | `list(string)` | required | Subnets the Auto Scaling group spreads instances across (private subnets; use two or more AZs). |
 | `lb_subnet_ids` | `list(string)` | required | Subnets for the Network Load Balancer (public subnets when lb_internal = false). One per AZ. |
+| `lb_subnet_cidrs` | `list(string)` | `[]` | IPv4 CIDRs of lb_subnet_ids, when known at plan time (for example from network-lookup-or-create). Used only with health_check_mode = "admin-http" or proxy_protocol_v2 = true. Avoids data.aws_subnet lookups keyed on unknown subnet IDs when creating a new VPC; empty looks the CIDRs up by subnet ID. |
 | `lb_internal` | `bool` | `true` | Create an internal NLB (default). Set false for an internet-facing NLB in public subnets. |
 | `proxy_ingress_cidrs` | `list(string)` | required | Client IPv4 CIDRs allowed to reach the proxy listeners (NLB security group and, because NLB preserves client IPs for instance targets, the instance security group). Required: there is no implicit 0.0.0.0/0. |
 | `admin_ingress_cidrs` | `list(string)` | `[]` | IPv4 CIDRs allowed to reach the admin API (9000/9443). Empty by default: the admin API stays on loopback and is reached with SSM Session Manager port forwarding. Setting this binds admin to 0.0.0.0 with FERRUM_ADMIN_ALLOWED_CIDRS restricted to these CIDRs plus loopback. Prefixes shorter than /8 are rejected. |

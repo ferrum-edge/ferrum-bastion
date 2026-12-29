@@ -9,7 +9,7 @@ output "postgres_subnet_id" {
 }
 
 output "vnet_id" {
-  description = "Virtual network ID that holds created subnets (existing_vnet_id or the created VNet); null when only existing subnets are used."
+  description = "Virtual network ID (existing_vnet_id when set, otherwise the created VNet); null when there is neither."
   value       = local.vnet_id
 }
 

@@ -27,6 +27,14 @@ pub fn default_generated_length(name: &str) -> usize {
     }
 }
 
+/// What to do about a `nexusSecretKey` that is too short for Nexus (`BST-6112`).
+pub fn nexus_key_length_hint() -> String {
+    format!(
+        "supply a NEXUS_SECRET_KEY of at least 32 characters (or use `generate: {{}}`, which generates {} characters)",
+        default_generated_length(crate::secretplan::NEXUS_SECRET_KEY)
+    )
+}
+
 /// Local store for values Bastion generates (`<state>/secrets/<stack>/<env>/generated.env`,
 /// directory 0700, file 0600), so later deployments reuse them.
 #[derive(Debug)]
@@ -257,7 +265,7 @@ impl<'a> Resolver<'a> {
                             .ok_or_else(|| {
                                 BastionError::failure(
                                     "BST-6106",
-                                    format!("{what}: JSON key '{k}' not found"),
+                                    format!("{what}: JSON key '{k}' not found, or its value is not a string"),
                                 )
                             })?;
                         SecretValue::new(s.to_string())
@@ -347,9 +355,7 @@ impl<'a> Resolver<'a> {
                     value.expose().chars().count()
                 ),
             )
-            .with_hint(
-                "supply a NEXUS_SECRET_KEY of at least 32 characters (or use `generate: {}`, which generates 64 characters)",
-            ));
+            .with_hint(nexus_key_length_hint()));
         }
         if name == crate::secretplan::FOUNDRY_OIDC_COOKIE_SECRET
             && !crate::secretplan::oauth2_proxy_cookie_secret_ok(value.expose())
@@ -591,6 +597,28 @@ mod tests {
     }
 
     #[test]
+    fn an_aws_json_key_must_hold_a_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let aws = SecretRef::Aws(AwsRef {
+            secret_id: "prod/ferrum".into(),
+            json_key: Some("jwt".into()),
+            region: None,
+        });
+        for (secret, why) in [
+            ("no json", "is not JSON"),
+            ("{\"other\": \"value\"}", "'jwt' not found"),
+            ("{\"jwt\": 12345}", "not a string"),
+        ] {
+            let fake = FakeRunner::new();
+            fake.ok(&["aws", "secretsmanager"], secret);
+            let r = Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"));
+            let e = r.resolve("a", &aws).unwrap_err();
+            assert_eq!(e.code, "BST-6106", "{secret}");
+            assert!(e.message.contains(why), "{}", e.message);
+        }
+    }
+
+    #[test]
     fn missing_cli_is_exit_6_and_failures_are_redacted() {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeRunner::new();
@@ -666,6 +694,36 @@ mod tests {
             r.resolve("x", &SecretRef::File("cookie.txt".into()))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn short_nexus_key_hint_names_the_generated_length() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("key.txt"), "too-short-key-123\n").unwrap();
+        let fake = FakeRunner::new();
+        let r = Resolver::new(&fake, Redactor::new(), dir.path(), &dir.path().join("s"));
+        let name = crate::secretplan::NEXUS_SECRET_KEY;
+        let resolved = r
+            .resolve(name, &SecretRef::File("key.txt".into()))
+            .unwrap_err();
+        let checked =
+            crate::exec::validate_nexus_key_length("key", "too-short-key-123").unwrap_err();
+        let generated = r
+            .resolve(
+                name,
+                &SecretRef::Generate(crate::model::GenerateSpec { length: None }),
+            )
+            .unwrap();
+        let length = generated.expose().chars().count();
+        assert_eq!(length, DEFAULT_LENGTH);
+        for e in [resolved, checked] {
+            assert_eq!(e.code, "BST-6112");
+            let hint = format!("{:?}", e.hint);
+            assert!(
+                hint.contains(&format!("generates {length} characters")),
+                "{hint}"
+            );
+        }
     }
 
     #[test]

@@ -151,7 +151,8 @@ impl Session<'_> {
         // a missing data-plane admin key, or one its targets cannot use (BST-3040, BST-3031 and
         // BST-3041 for edgeDpAdminJwt), which teardown never needs and which stacks deployed
         // before data planes had their own key do not declare; also admin.allowedCidrs on a
-        // Compose target (BST-3110, accepted and ignored by earlier releases).
+        // Compose target (BST-3110, accepted and ignored by earlier releases) and a repeated
+        // host name in `vm.hosts` (BST-1012, of which the inventory has the last address).
         let tolerated_for_destroy = |d: &Diagnostic| {
             matches!(
                 d.code.as_ref(),
@@ -161,6 +162,8 @@ impl Session<'_> {
                     .as_deref()
                     .and_then(|p| p.strip_prefix("/spec/secrets/"))
                     == Some(crate::secretplan::EDGE_DP_ADMIN_JWT))
+                || (d.code == "BST-1012"
+                    && d.path.as_deref().is_some_and(|p| p.contains("/vm/hosts/")))
         };
         let blocking = diags
             .iter()
@@ -2908,8 +2911,8 @@ fn cluster_hint(p: &Prepared, tc: &TargetCtx, then: &str) -> String {
 /// Two targets whose kube contexts (two names for one cluster) reach the same namespace of the
 /// same cluster are refused too (BST-5210): they would install the same releases and Secrets,
 /// and a destroy of either would remove the other's. That covers the selected targets and the
-/// records of the environment's other targets (a `--target` run included). Where a cluster
-/// cannot be identified only validation's same context and namespace check (BST-3066) applies.
+/// records of the environment's other targets (a `--target` run included). Two targets with the
+/// same namespace whose clusters cannot be proven distinct are refused as well.
 fn check_deploy_cluster(
     s: &Session,
     p: &Prepared,
@@ -3806,7 +3809,7 @@ fn cmd_status(s: &Session, summary: bool) -> Result<Report> {
                 }
             }
         }
-        if let Some(url) = ex.proxy_url(tc) {
+        if let Ok(url) = ex.proxy_url(tc) {
             entry["proxyUrl"] = json!(url);
         }
         let outputs = ex.outputs_file(&t.name);
@@ -8768,13 +8771,12 @@ fn cmd_doctor(s: &Session) -> Result<Report> {
         .flat_map(|(e, t)| secretplan::read_refs(e, t))
         .map(|r| r.kind())
         .collect();
-    // Verification runs Anvil only where this machine can reach the proxy (`Exec::proxy_url`):
-    // never on Kubernetes.
+    // Verification runs Anvil only where Bastion has a proxy address to test (`Exec::proxy_url`).
     let anvil = effs.iter().any(|e| {
         e.products.anvil.acceptance.unwrap_or(false)
             && s.selected(e)
                 .iter()
-                .any(|t| t.kind != TargetType::Kubernetes)
+                .any(|t| crate::exec::no_proxy_address(e, t).is_none())
     });
     let tools: Vec<(&str, &str, Vec<&str>, bool)> = vec![
         (

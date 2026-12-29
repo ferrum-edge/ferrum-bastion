@@ -14,7 +14,8 @@
 #                  Edge image digest (docker run --rm, read-only mounts, --network none)
 #   5 evaluate     ferrum-stack.yaml (profile migration-evaluation, compose target, own project, loopback);
 #                  `ferrum-bastion lock` + `deploy --env evaluation` when the CLI is on PATH and can
-#                  express the settings, otherwise the Edge container directly in file mode on 127.0.0.1
+#                  express the settings and options, otherwise the Edge container directly in file mode
+#                  on 127.0.0.1
 #   6 acceptance   Anvil (integrations/anvil/run-acceptance.sh) if installed, otherwise curl route probes
 #   7 cutover-plan.md   (human-approval gates; this script never changes DNS or load balancers)
 #   8 rollback.md
@@ -45,7 +46,7 @@ readonly lib="$script_dir/lib/onboard_lib.py"
 from="" input="" name="" workdir="" organization="local" input_format="" tls_only=0 strict=0
 k8s_sd=0 traefik_assert=0 accept_review=0 deploy_via="auto" http_host_port=18080 https_host_port=18443
 eval_network="" tls_cert="" tls_key="" tls_ca="" secret_env_file="" edge_image="" acceptance="auto"
-ready_timeout=90 probe_timeout=10 teardown_after=0 replace=0 teardown=0
+ready_timeout="" probe_timeout=10 teardown_after=0 replace=0 teardown=0
 mounts=()
 
 log() { printf '[onboard] %s\n' "$*" >&2; }
@@ -64,7 +65,9 @@ options:
   --assert-traefik-input-includes-effective-controls
                                  passed to ferrum-migrate unchanged (the Traefik one is YOUR statement)
   --accept-review-required       continue after ferrum-migrate exit 4 (evaluation only; cutover stays gated)
-  --deploy-via auto|bastion|container   step 5 path (default auto)
+  --deploy-via auto|bastion|container   step 5 path (default auto). --eval-network, --mount,
+                                 --secret-env-file and --edge-image need the container path: auto then
+                                 takes it, bastion is refused
   --http-port N / --https-port N host ports on 127.0.0.1 (default 18080 / 18443)
   --eval-network NAME            attach the evaluation container to this existing Docker network
   --tls-cert F --tls-key F [--tls-ca F]   evaluation frontend certificate (default: throwaway CA + leaf)
@@ -72,7 +75,10 @@ options:
   --secret-env-file F            env file with secret settings the evaluation needs (mode 0600; never printed)
   --edge-image REPO@sha256:D     override the catalog image (must be digest-pinned, e.g. a mirror)
   --acceptance auto|anvil|curl   step 6 tool (default auto: anvil if installed, else curl)
-  --ready-timeout S (default 90)  --probe-timeout S (default 10)
+  --ready-timeout S              wait for the evaluation gateway (default 90 on the container path; the
+                                 ferrum-bastion path passes a given value, at least 10, as --timeout,
+                                 whose default is 600)
+  --probe-timeout S (default 10)
   --teardown-after               remove the evaluation container and network after step 6
   --teardown --name N            remove an evaluation environment created by this script
 EOF
@@ -308,8 +314,10 @@ case "$deploy_via" in auto|bastion|container) ;; *) die "$EXIT_USAGE" "--deploy-
 case "$acceptance" in auto|anvil|curl) ;; *) die "$EXIT_USAGE" "--acceptance must be auto, anvil or curl" ;; esac
 is_port "$http_host_port" || die "$EXIT_USAGE" "--http-port must be 1024-65535"
 is_port "$https_host_port" || die "$EXIT_USAGE" "--https-port must be 1024-65535"
-is_uint "$ready_timeout" || die "$EXIT_USAGE" "--ready-timeout must be 1-3600"
+[ -z "$ready_timeout" ] || is_uint "$ready_timeout" || die "$EXIT_USAGE" "--ready-timeout must be 1-3600"
 is_uint "$probe_timeout" || die "$EXIT_USAGE" "--probe-timeout must be 1-3600"
+# Bash arithmetic reads a leading zero as octal.
+[ -z "$ready_timeout" ] || ready_timeout=$((10#$ready_timeout))
 [[ "$organization" =~ ^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$ ]] || die "$EXIT_USAGE" "--organization must be a DNS label"
 if [ -n "$tls_cert$tls_key" ] && { [ -z "$tls_cert" ] || [ -z "$tls_key" ]; }; then
   die "$EXIT_USAGE" "--tls-cert and --tls-key go together"
@@ -325,6 +333,26 @@ if [ -n "$secret_env_file" ]; then
 fi
 if [ -n "$edge_image" ]; then
   [[ "$edge_image" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "$EXIT_USAGE" "--edge-image must be REPO@sha256:<64 hex>"
+fi
+# Options given that ferrum-stack.yaml and `ferrum-bastion deploy` cannot carry. Step 4 validates with
+# them, so step 5 must not deploy without them.
+container_only=()
+[ -z "$eval_network" ] || container_only+=("--eval-network")
+[ -z "$edge_image" ] || container_only+=("--edge-image")
+[ "${#mounts[@]}" -eq 0 ] || container_only+=("--mount")
+[ -z "$secret_env_file" ] || container_only+=("--secret-env-file")
+bastion_timeout=()
+if [ -n "$ready_timeout" ]; then
+  # 10 seconds is the least `ferrum-bastion --timeout` accepts.
+  if [ "$ready_timeout" -ge 10 ]; then
+    bastion_timeout=(--timeout "$ready_timeout")
+  else
+    container_only+=("--ready-timeout $ready_timeout")
+  fi
+fi
+ready_timeout="${ready_timeout:-90}"
+if [ "$deploy_via" = bastion ] && [ "${#container_only[@]}" -gt 0 ]; then
+  die "$EXIT_USAGE" "--deploy-via bastion cannot apply ${container_only[*]}; leave them out, or use --deploy-via auto or container"
 fi
 
 # ---------------------------------------------------------------------------- prerequisites
@@ -559,8 +587,9 @@ stack_http=0; stack_https=0
 [ "$http_enabled" = true ] && stack_http="$http_host_port"
 [ "$https_enabled" = true ] && stack_https="$https_host_port"
 pylib stack "$ev/ferrum-stack.yaml" "$project" "$organization" "$conf" "$from" \
-  "$stack_http" "$stack_https" "$([ "$https_enabled" = true ] && echo https || echo http)"
-pylib expressible "$conf" >"$ev/expressible.txt"
+  "$stack_http" "$stack_https" "$([ "$https_enabled" = true ] && echo https || echo http)" \
+  "${container_only[@]+"${container_only[@]}"}"
+pylib expressible "$conf" "${container_only[@]+"${container_only[@]}"}" >"$ev/expressible.txt"
 expressible="$(head -n1 "$ev/expressible.txt")"
 via="container"
 if [ "$deploy_via" != container ] && command -v ferrum-bastion >/dev/null 2>&1; then
@@ -577,7 +606,7 @@ fi
   echo "$via"
   if [ "$via" = container ]; then
     if command -v ferrum-bastion >/dev/null 2>&1; then
-      echo "ferrum-bastion is on PATH but the stack cannot express these settings exactly:"
+      echo "ferrum-bastion is on PATH but the stack cannot express these settings or options exactly:"
       tail -n +2 "$ev/expressible.txt"
     else
       echo "ferrum-bastion is not on PATH."
@@ -596,7 +625,7 @@ fi
 
 if [ "$via" = bastion ]; then
   log "deploying with ferrum-bastion (lock, deploy --env evaluation) in $ev"
-  (cd "$ev" && ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive) >"$ev/bastion.log" 2>&1 \
+  (cd "$ev" && ferrum-bastion lock && ferrum-bastion deploy --env evaluation --non-interactive "${bastion_timeout[@]+"${bastion_timeout[@]}"}") >"$ev/bastion.log" 2>&1 \
     || { cat "$ev/bastion.log" >&2; die "$EXIT_DEPLOY" "ferrum-bastion deploy failed; see $ev/bastion.log"; }
   ready_cmd=()
 else

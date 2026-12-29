@@ -19,7 +19,7 @@ variable "location" {
 }
 
 variable "tags" {
-  description = "Tags applied to every resource this module creates."
+  description = "Tags applied to every resource this module creates that supports them."
   type        = map(string)
   default     = {}
 }
@@ -27,7 +27,7 @@ variable "tags" {
 # ---- Brownfield inputs: set these and the module creates nothing for them. ----
 
 variable "existing_edge_subnet_id" {
-  description = "Resource ID of an existing subnet for the Edge instances. When set, no virtual network, Edge subnet or NAT gateway is created."
+  description = "Resource ID of an existing subnet for the Edge instances. When set, no Edge subnet or NAT gateway is created. A PostgreSQL subnet created by this module goes into a new virtual network unless existing_vnet_id is set."
   type        = string
   default     = null
 }

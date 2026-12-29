@@ -30,6 +30,12 @@ variable "existing_subnetwork_self_link" {
   description = "Self link of an existing subnetwork in var.region. When set, no subnetwork is created (existing_network_self_link is then required too)."
   type        = string
   default     = null
+
+  # Here and not on the subnetwork resource, which has no instance when this input is set.
+  validation {
+    condition     = var.existing_subnetwork_self_link == null || var.existing_network_self_link != null
+    error_message = "existing_subnetwork_self_link needs existing_network_self_link."
+  }
 }
 
 # ---- Greenfield inputs ----------------------------------------------------------------------

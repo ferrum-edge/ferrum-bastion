@@ -189,9 +189,12 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 | `compose` | Docker Engine 25.0, Compose v2 plugin 2.24 |
 | `kubernetes` | Helm 3.14, kubectl 1.29, a Kubernetes 1.29 or later cluster |
 | `vm` | ansible-core 2.17 |
-| infrastructure | OpenTofu 1.8 (preferred) or Terraform 1.6 |
+| infrastructure on AWS | OpenTofu 1.8 (preferred) or Terraform 1.6 |
+| infrastructure on Azure and Google Cloud | OpenTofu 1.11 (preferred) or Terraform 1.11 |
 
-`ferrum-bastion doctor` checks the tools installed on your machine against these minimums.
+`ferrum-bastion doctor` checks the tools installed on your machine against the catalog minimums. The
+1.11 comes from the Azure and Google Cloud blueprints themselves, and `doctor` does not check it:
+`provision` stops at `tofu init` with an older version.
 
 ## Commands
 
@@ -200,7 +203,7 @@ The CLI calls these tools; it never bundles them. Minimum versions come from
 
 | Command | What it does |
 |---|---|
-| `init` | Writes a commented starter `ferrum-stack.yaml` and `gateway/resources.yaml`. Never overwrites a file. When the starter needs edits before it validates, says which and exits non-zero |
+| `init` | Writes a commented starter `ferrum-stack.yaml` and, when the profile runs Edge in file mode, `gateway/resources.yaml`. Never overwrites a file. When the starter needs edits before it validates, says which and exits non-zero |
 | `validate` | Checks the stack: JSON Schema, profile and environment merge, semantic rules |
 | `lock` | Writes `ferrum-stack.lock`; `--check` exits 3 when it is missing or stale |
 | `render` | Writes the parameter files of an environment to `rendered/` |
@@ -266,6 +269,7 @@ Reference:
 - [Implementation status](docs/STATUS.md)
 - [Support, versioning and deprecation policy](docs/support-policy.md)
 - [CLI reference](cli/README.md): options, commands, diagnostics (BST codes), state directory
+- [Stack file reference](docs/stack-file.md): every field of `ferrum-stack.yaml`
 - [Profiles](docs/profiles.md), [provider matrix](docs/matrices/providers.md),
   [compatibility matrix](docs/matrices/compatibility.md)
 - Cloud providers: [AWS](docs/providers/aws.md), [Azure](docs/providers/azure.md),

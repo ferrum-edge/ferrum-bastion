@@ -1,0 +1,24 @@
+# Test fixture: gateway profile without Nexus, exclusive ownership of an Edge namespace other than ferrum.
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: acme-gw-namespace
+  organization: acme
+spec:
+  suite: 2026.12.2
+  profile: gateway
+  products:
+    edge:
+      namespace: team-a
+    gitforgeops:
+      enabled: true
+      ownershipMode: exclusive
+      repository:
+        owner: acme-platform
+        name: acme-gw-namespace-config
+      environments: [prod]
+  environments:
+    - name: prod
+      targets:
+        - name: local
+          type: compose

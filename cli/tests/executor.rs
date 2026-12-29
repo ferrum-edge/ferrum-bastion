@@ -5271,6 +5271,7 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let record = seen.clone();
     fake.on_fn(&["--base-url"], move |spec| {
+        assert_eq!(spec.timeout, std::time::Duration::from_secs(3600));
         let cwd = spec.cwd.clone().unwrap_or_default();
         let script = cwd.join("run-acceptance.sh");
         let at_start = script.is_file();
@@ -5295,6 +5296,293 @@ fn targets_of_one_wave_run_anvil_from_copies_of_their_own() {
         assert!(name.ends_with(&format!("-{target}")), "{name}");
         assert!(!cwd.exists(), "runtime copy left behind: {cwd:?}");
     }
+}
+
+/// A control plane has no proxy listener: acceptance and `status` use a data-plane host, wherever
+/// it is in the list, and a target of control planes only is skipped.
+#[test]
+fn vm_acceptance_addresses_a_host_that_runs_the_proxy() {
+    let f = Fixture::new("vm-gateway");
+    std::fs::write(
+        f.stack(),
+        VM_CP_DP_STACK
+            .replace("10.0.2.11", "2001:db8::11")
+            .replace(
+                "    foundry: {enabled: false}\n",
+                "    foundry: {enabled: false}\n    anvil: {acceptance: true}\n",
+            )
+            .replace(
+                "    edgeCpDpJwt: {file: cpdp.jwt}\n",
+                "    edgeCpDpJwt: {file: cpdp.jwt}\n    edgeDpAdminJwt: {file: dp-admin.jwt}\n",
+            ),
+    )
+    .unwrap();
+    std::fs::write(
+        f.dir.join("edge-db.url"),
+        "postgres://ferrum:pw@db.internal:5432/ferrum",
+    )
+    .unwrap();
+    for file in ["admin.jwt", "cpdp.jwt", "dp-admin.jwt"] {
+        std::fs::write(
+            f.dir.join(file),
+            format!("{file}-value-0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
+    }
+    f.lock();
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let mut urls: Vec<String> = find(&fake.calls(), &["--base-url"])
+        .iter()
+        .map(|c| after(&c.argv(), "--base-url", 1).to_string())
+        .collect();
+    urls.sort();
+    assert_eq!(
+        urls,
+        ["http://10.0.1.10:8000", "http://[2001:db8::11]:8000"]
+    );
+
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging", "--target", "cp"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let acceptance = acceptance_check(&doc);
+    assert_eq!(acceptance["skipped"], true, "{doc:#}");
+    assert!(
+        acceptance["detail"]
+            .as_str()
+            .unwrap()
+            .contains("only control planes"),
+        "{doc:#}"
+    );
+
+    let (code, doc) = f.json(&FakeRunner::new(), &["status", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let urls: Vec<_> = doc["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap_or("?"), t["proxyUrl"].as_str()))
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            ("cp", None),
+            ("edge-dc", Some("http://10.0.1.10:8000")),
+            ("mixed", Some("http://[2001:db8::11]:8000")),
+        ]
+    );
+}
+
+/// Acceptance, and a load test with it, sends requests only to hosts that are the deployed ones as
+/// far as `verify.yml` can tell.
+#[test]
+fn acceptance_is_skipped_when_the_hosts_are_not_verified() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true, load: {enabled: true}}\n",
+    );
+    f.lock();
+    let on_dc1 = ["--env", "staging", "--target", "dc1"];
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &[&["deploy"], &on_dc1[..]].concat());
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(find(&fake.calls(), &["--base-url"]).len(), 1);
+
+    let passed = ansible_output("verify", &["gw-1", "gw-2"]);
+    assert!(passed.contains("mid-gw-1"), "{passed}");
+    for (output, why) in [
+        (
+            // Ansible writes its results to stdout.
+            CommandOutput {
+                stdout: "fatal: [gw-1]: FAILED! the ownership record names another stack".into(),
+                ..CommandOutput::failed(2, "")
+            },
+            "the ownership record names another stack",
+        ),
+        (
+            CommandOutput::ok(&ansible_output("verify", &["gw-1"])),
+            "did not cover recorded VM host(s): gw-2",
+        ),
+        (
+            CommandOutput::ok(&passed.replace("mid-gw-1", "mid-replacement")),
+            "mid-replacement",
+        ),
+    ] {
+        let fake = vm_fake();
+        fake.on_fn(&["ansible-playbook", "playbooks/verify.yml"], move |_| {
+            output.clone()
+        });
+        fake.ok(&["--base-url"], "passed");
+        let args = [&["verify"], &on_dc1[..], &["--allow-load-test"]].concat();
+        let (code, doc) = f.json(&fake, &args);
+        assert_ne!(code, 0, "{why}: {doc:#}");
+        assert!(doc.to_string().contains(why), "{why}: {doc:#}");
+        let acceptance = acceptance_check(&doc);
+        assert_eq!(acceptance["skipped"], true, "{why}: {doc:#}");
+        let detail = acceptance["detail"].as_str().unwrap();
+        assert!(detail.contains("playbook verify.yml"), "{detail}");
+        assert!(find(&fake.calls(), &["--base-url"]).is_empty(), "{why}");
+    }
+}
+
+/// A baseline of an earlier version can list a host twice. Its inventory kept one of the two
+/// addresses, so none is tested, even when the current stack is correct.
+#[test]
+fn acceptance_is_skipped_when_the_deployed_stack_lists_the_proxy_host_twice() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    f.lock();
+    let on_dc1 = ["--env", "staging", "--target", "dc1"];
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &[&["deploy"], &on_dc1[..]].concat());
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+
+    let dir = f.state().join("baseline/edge-gw/staging/dc1");
+    let record = f.state().join("deployments/edge-gw/staging/dc1.json");
+    let verify = |second: &str| {
+        edit_json(&dir.join("bastion.deployed.json"), &|v| {
+            let targets = v["application"]["document"]["spec"]["environments"][0]["targets"]
+                .as_array_mut()
+                .unwrap();
+            let dc1 = targets.iter_mut().find(|t| t["name"] == "dc1").unwrap();
+            let hosts = dc1["vm"]["hosts"].as_array_mut().unwrap();
+            hosts.truncate(2);
+            hosts.push(json!({"name": "gw-1", "address": second, "user": "ubuntu"}));
+        });
+        seal(&dir, &record);
+        let fake = vm_fake();
+        fake.ok(&["--base-url"], "passed");
+        let (code, doc) = f.json(&fake, &[&["verify"], &on_dc1[..]].concat());
+        assert_eq!(code, 0, "{doc:#}");
+        let urls: Vec<String> = find(&fake.calls(), &["--base-url"])
+            .iter()
+            .map(|c| after(&c.argv(), "--base-url", 1).to_string())
+            .collect();
+        (acceptance_check(&doc), urls)
+    };
+    let (acceptance, urls) = verify("10.20.0.99");
+    assert_eq!(acceptance["skipped"], true, "{acceptance:#}");
+    let detail = acceptance["detail"].as_str().unwrap();
+    assert!(detail.contains("more than once"), "{detail}");
+    assert!(urls.is_empty(), "{urls:?}");
+    // The same address twice is no question.
+    let (acceptance, urls) = verify("10.20.0.11");
+    assert_eq!(acceptance["ok"], true, "{acceptance:#}");
+    assert_eq!(urls, ["http://10.20.0.11:8000"]);
+}
+
+/// Bastion reads no address from an external inventory, so acceptance is skipped for that reason
+/// and `doctor` does not ask for Anvil.
+#[test]
+fn acceptance_is_skipped_with_its_own_reason_for_an_external_inventory() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "            hosts:\n              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n",
+        "            inventoryFile: inventory/hosts.yml\n",
+    );
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    std::fs::create_dir_all(f.dir.join("inventory")).unwrap();
+    std::fs::write(
+        f.dir.join("inventory/hosts.yml"),
+        "all:\n  children:\n    ferrum_edge:\n      hosts:\n        gw-3: {ansible_host: 10.21.0.11}\n",
+    )
+    .unwrap();
+    f.lock();
+    let on_dc2 = ["--env", "staging", "--target", "dc2"];
+    let args = |cmd: &'static str| [&[cmd], &on_dc2[..]].concat();
+    let fake = vm_fake();
+    let (code, doc) = f.json(&fake, &args("deploy"));
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    let (code, doc) = f.json(&fake, &args("verify"));
+    assert_eq!(code, 0, "{doc:#}");
+    let acceptance = acceptance_check(&doc);
+    assert_eq!(acceptance["skipped"], true, "{doc:#}");
+    let detail = acceptance["detail"].as_str().unwrap();
+    assert!(detail.contains("vm.inventoryFile"), "{detail}");
+    // The command it gives has every argument the script requires.
+    assert!(detail.contains("--base-url http://"), "{detail}");
+    assert!(detail.contains("--report-dir "), "{detail}");
+    assert!(!detail.contains("ClusterIP"), "{detail}");
+    assert!(find(&fake.calls(), &["--base-url"]).is_empty());
+
+    let (_, doc) = f.json(&FakeRunner::new(), &args("doctor"));
+    let anvil = doc["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool"] == "anvil")
+        .unwrap();
+    assert_eq!(anvil["required"], false, "{doc:#}");
+}
+
+/// A fleet with the HTTPS listener only has no address that acceptance can test: `doctor` knows it
+/// from the stack, before any outputs exist.
+#[test]
+fn acceptance_is_skipped_for_a_fleet_without_the_plaintext_listener() {
+    let f = Fixture::new("aws-vm-fleet");
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true}\n",
+    );
+    let anvil_required = || {
+        let (_, doc) = f.json(&FakeRunner::new(), &["doctor", "--env", "staging"]);
+        let tools = doc["tools"].as_array().unwrap().clone();
+        tools.iter().find(|t| t["tool"] == "anvil").unwrap()["required"].clone()
+    };
+    assert_eq!(anvil_required(), true);
+    edit_stack(
+        &f,
+        "              lb_internal: true\n",
+        "              lb_internal: false\n              enable_http_listener: false\n",
+    );
+    assert_eq!(anvil_required(), false);
+    f.lock();
+    let fake = fleet_fake("Plan: 1 to add, 0 to change, 0 to destroy.\n");
+    fake.ok(
+        &["tofu", "output", "-json"],
+        &FLEET_OUTPUTS
+            .replace(r#""name":"http""#, r#""name":"https""#)
+            .replace(r#""port":80"#, r#""port":443"#),
+    );
+    fake.ok(&["curl"], "200");
+    let apply = ["apply", "--env", "staging", "--yes", "--allow-experimental"];
+    let (code, doc) = f.json(&fake, &apply);
+    assert_eq!(code, 0, "{doc:#}");
+    let (code, doc) = f.json(&fake, &["verify", "--env", "staging"]);
+    assert_eq!(code, 0, "{doc:#}");
+    let acceptance = acceptance_check(&doc);
+    assert_eq!(acceptance["skipped"], true, "{doc:#}");
+    let detail = acceptance["detail"].as_str().unwrap();
+    assert!(detail.contains("enable_http_listener"), "{detail}");
+    assert!(find(&fake.calls(), &["--base-url"]).is_empty());
+}
+
+/// The `anvil acceptance` check of a verification of one target.
+fn acceptance_check(doc: &Value) -> Value {
+    doc["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["name"] == "anvil acceptance")
+        .cloned()
+        .unwrap_or_else(|| panic!("no acceptance check in {doc:#}"))
 }
 
 /// The staging target whose rendered directory a command runs in.
@@ -7997,6 +8285,27 @@ fn compose_destroy_is_not_blocked_by_bst_3110() {
         "{:#?}",
         fake.lines()
     );
+}
+
+/// A repeated host name stops a deployment, and not the removal of what an earlier release deployed.
+#[test]
+fn vm_destroy_is_not_blocked_by_a_repeated_host_name() {
+    let f = vm_gateway_with_two_staging_targets();
+    f.lock();
+    let on_dc2 = ["--env", "staging", "--target", "dc2"];
+    let deploy = [&["deploy"], &on_dc2[..]].concat();
+    let (code, doc) = f.json(&vm_fake(), &deploy);
+    assert_eq!(code, 0, "{doc:#}");
+
+    let host = "              - {name: gw-3, address: 10.21.0.11, user: ubuntu}\n";
+    edit_stack(&f, host, &host.repeat(2));
+    let (code, doc) = f.json(&vm_fake(), &deploy);
+    assert_ne!(code, 0, "{doc:#}");
+    assert!(doc.to_string().contains("BST-1012"), "{doc:#}");
+
+    let destroy = [&["destroy"], &on_dc2[..], &["--confirm", "staging"]].concat();
+    let (code, doc) = f.json(&vm_fake(), &destroy);
+    assert_eq!(code, 0, "{doc:#}");
 }
 
 #[test]
@@ -34193,6 +34502,10 @@ spec:
     assert!(
         v_out.contains("BST-3076") || v_err.contains("BST-3076"),
         "expected BST-3076 for two K8s targets on referenced Nexus DB: out={v_out} err={v_err}"
+    );
+    assert!(
+        v_out.contains("role: data-plane"),
+        "the hint names an accepted role: {v_out}"
     );
 
     // 2) Mixed Kubernetes + external-inventory VM target whose inventory defines ferrum_nexus ->

@@ -73,7 +73,7 @@ aws secretsmanager create-secret --name ferrum/rds-ca-bundle --secret-string fil
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `name` | `string` | required | DB instance identifier and name prefix. |
-| `tags` | `map(string)` | `{}` | Tags applied to every resource. |
+| `tags` | `map(string)` | `{}` | Tags applied to every resource that supports them. |
 | `vpc_id` | `string` | required | VPC of the database. |
 | `subnet_ids` | `list(string)` | `[]` | Private subnets for a new DB subnet group (two or more AZs). Ignored when db_subnet_group_name is set. |
 | `db_subnet_group_name` | `string` | `null` | Existing DB subnet group to use instead of creating one. |

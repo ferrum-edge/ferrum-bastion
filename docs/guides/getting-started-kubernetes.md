@@ -190,7 +190,7 @@ How they are written:
   a referenced Secret (BST-3042, BST-3043).
 - **`externalSecret` references** render `ExternalSecret` objects (`external-secrets.io/v1`) into
   `manifests/external-secrets.yaml`, targeting the same Secret names. External Secrets Operator
-  then owns the whole Secret, so all keys of one Secret must come from it (BST-3043).
+  then owns the whole Secret, so all secret references of one Secret must use it (BST-3043).
 
 The generated admin certificate covers the admin Service names, `localhost` and `127.0.0.1`. A
 generated frontend certificate covers only the in-cluster Service names, `localhost` and
@@ -370,7 +370,7 @@ ferrum-bastion deploy --env production --confirm production
 | Plaintext CP/DP gRPC | BST-3033 |
 | `generate` secrets on compose or VM targets | BST-3031 |
 | A profile or target type whose catalog status is `experimental` is refused unless `--allow-experimental` is given | BST-5106, exit 5 |
-| `destroy` needs `--allow-protected` in addition to `--confirm <env>` | BST-5201, BST-5202 |
+| `destroy` needs `--allow-protected` in addition to its confirmation (`--confirm <env>` or the typed name) | BST-5201, BST-5202 |
 
 Promotion is checked against the local deployment history, so deploy `staging` and `production`
 from the same state directory (`.bastion/` next to the stack file, or `--state-dir`), or persist
@@ -500,7 +500,7 @@ the data and what is needed to use it again: the PersistentVolumeClaims; the gen
 superuser password in `ferrum-postgres-credentials` (or, when that Secret is missing or has no
 `postgres-password`, the managed-database URL Secrets `ferrum-edge-db` / `ferrum-nexus-db` that
 carry it); and the Nexus secret key, in `ferrum-nexus-credentials` or, when an ExternalSecret
-supplied it, in the immutable `ferrum-nexus-key-<fingerprint>` copy, with the
+supplied it, in the immutable `ferrum-nexus-key-<first-12-hex-of-sha256>` copy, with the
 `ferrum-nexus-key-marker` ConfigMap. Each kept Secret is reported as `skipped` (the reason is in
 the `detail` field of `-o json`). `--delete-data` also deletes the PVCs of `ferrum-postgres` and
 `ferrum-nexus` and those Secrets. When a PVC deletion fails or one of those PVCs survives (for

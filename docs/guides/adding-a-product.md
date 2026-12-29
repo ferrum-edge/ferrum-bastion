@@ -152,7 +152,7 @@ A deployable product touches every layer. Expect to change:
 
 | Area | Files |
 |---|---|
-| Stack schema | a property under `$defs/products` in [`schemas/ferrum-stack.v1alpha1.schema.json`](../../schemas/ferrum-stack.v1alpha1.schema.json); the object does not allow unknown products |
+| Stack schema | a property under `$defs/products` in [`schemas/ferrum-stack.v1alpha1.schema.json`](../../schemas/ferrum-stack.v1alpha1.schema.json); the object does not allow unknown products. Give every field a `description`: `make docs` writes them to [`docs/stack-file.md`](../stack-file.md) |
 | Model | `Products` and the product's settings in [`cli/src/model.rs`](../../cli/src/model.rs) |
 | Validation | semantic rules in [`cli/src/validate.rs`](../../cli/src/validate.rs), each with a BST code and a test in `cli/src/validate/tests.rs` |
 | Secrets | the secrets the product needs, and how they reach each target type, in [`cli/src/secretplan.rs`](../../cli/src/secretplan.rs) ([ADR-0006](../adr/0006-secrets.md)) |
@@ -185,7 +185,7 @@ usually reaches several places at once:
 
 ```bash
 make catalog        # verify-catalog.py, gen-docs.py --check, verify-vendored-charts.sh
-make docs           # regenerate docs/profiles.md and docs/matrices/ after catalog or profile changes
+make docs           # regenerate docs/profiles.md, docs/stack-file.md and docs/matrices/ after catalog, profile or stack schema changes
 make check          # every check of CI that needs no containers, with the tools installed here
 make cli-test       # cargo fmt, clippy -D warnings, cargo test, cargo deny
 make catalog-online # network: re-resolve every digest and checksum

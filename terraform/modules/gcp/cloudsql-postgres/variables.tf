@@ -1,5 +1,5 @@
 variable "project_id" {
-  description = "Project for the instance and the Secret Manager secret."
+  description = "Project for the instance and the Secret Manager secrets."
   type        = string
 }
 
@@ -19,7 +19,7 @@ variable "name" {
 }
 
 variable "labels" {
-  description = "Labels (sanitized to GCP rules) for the instance and the secret."
+  description = "Labels (sanitized to GCP rules) for the instance and the secrets."
   type        = map(string)
   default     = {}
 }
@@ -165,7 +165,7 @@ variable "database_name" {
 }
 
 variable "create_edge_user" {
-  description = "Create the built-in PostgreSQL user Edge connects with and write FERRUM_DB_URL to Secret Manager. Its password is generated ephemerally and sent only through write-only arguments: it is never in state."
+  description = "Create the built-in PostgreSQL user Edge connects with and write FERRUM_DB_URL and the password to Secret Manager. The password is generated ephemerally and sent only through write-only arguments: it is never in state."
   type        = bool
   default     = true
 }
@@ -177,19 +177,19 @@ variable "edge_user_name" {
 }
 
 variable "edge_password_version" {
-  description = "Bump to rotate the Edge user's password and write a new secret version (restart Edge afterwards)."
+  description = "Bump to rotate the Edge user's password and write a new version of both secrets (restart Edge afterwards)."
   type        = number
   default     = 1
 }
 
 variable "database_url_secret_id" {
-  description = "Secret Manager secret ID that holds FERRUM_DB_URL."
+  description = "Secret Manager secret ID that holds FERRUM_DB_URL. A second secret, <database_url_secret_id>-password, holds the Edge user's password alone."
   type        = string
   default     = "ferrum-edge-db-url"
 }
 
 variable "secret_replica_locations" {
-  description = "Secret Manager user-managed replica locations; empty uses automatic replication."
+  description = "Secret Manager user-managed replica locations for both secrets; empty uses automatic replication."
   type        = list(string)
   default     = []
 }

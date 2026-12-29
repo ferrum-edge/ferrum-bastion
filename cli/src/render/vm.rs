@@ -116,8 +116,8 @@ pub const GROUPS: &[&str] = &[
     "ferrum_nexus",
 ];
 
-/// Edge's native secret-resolution suffix and reference for a cloud/Vault ref, so the value
-/// never lands on the host (Edge `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes).
+/// Edge's native secret-resolution suffix and reference for a cloud/Vault ref, so Edge's own
+/// settings hold that reference, not the value (`_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes).
 pub fn native_ref(r: &SecretRef) -> Option<(&'static str, String)> {
     match r {
         SecretRef::Aws(a) => Some((
@@ -237,6 +237,46 @@ pub fn edge_roles(eff: &Effective, t: &Target) -> (bool, bool) {
     }
 }
 
+/// The first inline host of a VM target that serves proxy traffic: `site.yml` runs a gateway or a
+/// data plane on `ferrum_edge:ferrum_dp:!ferrum_cp`, and a control plane has no proxy listener.
+/// Or why there is none to name.
+pub fn proxy_host<'a>(
+    eff: &Effective,
+    t: &'a Target,
+) -> std::result::Result<&'a crate::model::VmHost, &'static str> {
+    let hosts =
+        t.vm.as_ref()
+            .map(|v| v.hosts.as_slice())
+            .unwrap_or_default();
+    let host = hosts
+        .iter()
+        .find(|h| {
+            let groups = host_groups(eff, t, &h.groups);
+            let member = |g: &str| groups.iter().any(|x| x == g);
+            (member("ferrum_edge") || member("ferrum_dp")) && !member("ferrum_cp")
+        })
+        .ok_or("no host of the target runs the Edge proxy")?;
+    // A stack deployed before names had to be unique: its inventory kept one of the addresses.
+    if hosts
+        .iter()
+        .any(|h| h.name == host.name && h.address != host.address)
+    {
+        return Err(
+            "the stack that was deployed lists the host that runs the Edge proxy more than once, with different addresses (vm.hosts); correct it and deploy again",
+        );
+    }
+    Ok(host)
+}
+
+/// `address` as the host of a URL: an IPv6 address needs brackets.
+pub fn url_host(address: &str) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    }
+}
+
 /// CP gRPC URLs of every VM control-plane host in the environment: the inline hosts in
 /// `ferrum_cp` of the targets that run a control plane as deployed (`edge_roles`).
 pub fn cp_grpc_urls(eff: &Effective) -> Vec<String> {
@@ -258,7 +298,7 @@ pub fn cp_grpc_urls(eff: &Effective) -> Vec<String> {
                     .iter()
                     .any(|g| g == "ferrum_cp")
                 {
-                    out.push(format!("{scheme}://{}:50051", h.address));
+                    out.push(format!("{scheme}://{}:50051", url_host(&h.address)));
                 }
             }
         }
@@ -357,7 +397,7 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         env.insert("FERRUM_ADMIN_ALLOWED_CIDRS".into(), json!(cidrs.join(",")));
     }
     // Edge-native references (`<NAME>_AWS` / `_AZURE` / `_GCP` / `_VAULT`) go through the role's
-    // ferrum_edge_secret_refs, so the value never reaches the host disk.
+    // ferrum_edge_secret_refs, so Edge's secrets file does not hold those values.
     let mut refs = Map::new();
     if edge.mode() != EdgeMode::File
         && let Some((_, db)) = eff.edge_database()
@@ -620,7 +660,7 @@ pub fn render(ctx: &Context, t: &Target) -> Result<(Vec<RenderedFile>, Vec<Diagn
         .copied()
         .unwrap_or("BASTION_SECRET_EDGE_ADMIN_JWT");
     r.push_str(&format!(
-        "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead, so those values never reach the host disk.\n\n## Apply without Bastion\n\n```sh\nexport {first}=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
+        "\nEdge credentials stored in AWS/Azure/GCP/Vault are passed as Edge-native `_AWS`/`_AZURE`/`_GCP`/`_VAULT`\nreferences (`ferrum_edge_secret_refs`) instead. Foundry and Nexus still need the values they share\nwith Edge.\n\n## Apply without Bastion\n\n```sh\nexport {first}=...   # and the other variables above\nansible-playbook -i {inv} {PLAYBOOK}\nansible-playbook -i {inv} {VERIFY_PLAYBOOK}\n```\n"
     ));
     Ok((files, diags, r))
 }

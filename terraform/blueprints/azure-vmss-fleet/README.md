@@ -5,10 +5,10 @@ official release binary (sha256 verified) through the shared cloud-init module a
 Azure DNS A record.
 
 Composition:
-- [`network`](../../modules/azure/network) (brownfield first: existing subnet, existing VNet, or a minimal new VNet)
-- [`edge-vmss-fleet`](../../modules/azure/edge-vmss-fleet) (scale set, load balancer, NSG, managed identity, Key Vault access)
-- [`dns`](../../modules/azure/dns) (optional)
-- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init) (install, systemd unit, env file)
+- [`network`](../../modules/azure/network/README.md) (brownfield first: existing subnet, existing VNet, or a minimal new VNet)
+- [`edge-vmss-fleet`](../../modules/azure/edge-vmss-fleet/README.md) (scale set, load balancer, NSG, managed identity, Key Vault access)
+- [`dns`](../../modules/azure/dns/README.md) (optional)
+- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init/README.md) (install, systemd unit, env file)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/azure/run.sh`), checkov and trivy. No real-subscription run is recorded
@@ -19,15 +19,45 @@ Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 `ferrum-bastion render` copies this directory to `infrastructure/blueprints/azure-vmss-fleet/` and
 `terraform/modules/` to `infrastructure/modules/`. Keep that layout: the `../../modules/...`
 sources depend on it. `bastion.auto.tfvars.json` carries the common variables plus the stack's
-`infrastructure.variables`. The CLI reads `gateway_endpoints`, `database_url_secret_ref` and
-`ansible_inventory`.
+`infrastructure.variables`. Of the contract outputs, the CLI reads only `gateway_endpoints`
+(`verify` probes and the proxy URL). `database_url_secret_ref` and `ansible_inventory` are for you:
+Bastion does not pass them to another target or to Ansible.
 
 Run it by hand like any root module (`tofu init`, `tofu plan -out`, review, `tofu apply` the
 plan; OpenTofu or Terraform >= 1.11). Azure credentials come from the operator's Azure CLI login,
 `ARM_*` environment or the runner's managed identity. Bastion never stores them.
 
-Every resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it).
+Every taggable resource carries `managed-by = ferrum-bastion`, `bastion-stack` and `bastion-environment`, and `bastion-target` when `target_name` is set (Bastion always sets it).
 These keys are merged after `labels`, so they cannot be overridden.
+
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the azurerm provider. It has not been tried with a restricted identity on a real
+subscription (ADR-0009).
+
+| Scope | Role or permission | When |
+|---|---|---|
+| `resource_group_name` | Contributor | always |
+| The subscription | A custom role with `Microsoft.Resources/subscriptions/resourceGroups/read`, `write` and `delete` | `create_resource_group = true` |
+| The Key Vault | `Microsoft.KeyVault/vaults/read` (Reader contains it) | `key_vault_id` is set, even with empty `edge_secrets` |
+| The Key Vault | Role Based Access Control Administrator, with a condition that allows only the role "Key Vault Secrets User" | `edge_secrets` is not empty |
+| The existing subnet | `Microsoft.Network/virtualNetworks/subnets/join/action` (Network Contributor contains it) | `existing_edge_subnet_id` is set |
+| The existing VNet | Network Contributor: add the subnet | `existing_vnet_id` is set and `existing_edge_subnet_id` is null |
+| The existing identity | Managed Identity Operator | `existing_user_assigned_identity_id` is set |
+| The disk encryption set | Reader | `disk_encryption_set_id` is set |
+| The DNS zone | DNS Zone Contributor, or Private DNS Zone Contributor with `dns_private_zone = true` | `dns_zone_name` is set |
+
+- Prefer an existing resource group (`create_resource_group = false`, the default). The roles can then
+  be assigned on the group before the first run, and the custom role on the subscription is not needed.
+- Contributor alone cannot assign roles.
+- The identity needs no permission to read a secret value. Only the fleet's managed identity reads them.
+- The azurerm provider registers resource providers in the subscription at the start of a run. For an
+  identity that may not do that, register them beforehand (`Microsoft.Compute`, `Microsoft.Network`,
+  `Microsoft.ManagedIdentity`, `Microsoft.KeyVault`) and set
+  `ARM_RESOURCE_PROVIDER_REGISTRATIONS=none` in the environment.
 
 ## Brownfield first
 
@@ -36,8 +66,8 @@ These keys are merged after `labels`, so they cannot be overridden.
 | A subnet for the instances | `existing_edge_subnet_id` | Creates no network resource. The subnet needs outbound internet (NAT gateway or firewall) for the binary download. |
 | A VNet | `existing_vnet_id` | Adds one subnet (`edge_subnet_prefix`, default outbound access off) and a NAT gateway for it |
 | A resource group | `resource_group_name` (default) | Uses it; `create_resource_group = true` creates it instead |
-| A user-assigned identity | `existing_user_assigned_identity_id` | Attaches it; role assignments are still per declared secret |
-| A Key Vault (RBAC model) | `key_vault_id`, `edge_secrets` | Grants "Key Vault Secrets User" on exactly those secrets |
+| A user-assigned identity | `existing_user_assigned_identity_id` | Attaches it; the role assignments stay the same, and the permissions it already has stay in force |
+| A Key Vault (RBAC model) | `key_vault_id`, `edge_secrets` | Grants the fleet identity "Key Vault Secrets User" on each of those secrets, or on the whole vault with `key_vault_access_scope = "vault"` |
 | A DNS zone | `dns_zone_name`, `dns_zone_resource_group_name`, `dns_record_name` | Adds one A record (public or `dns_private_zone = true`) |
 | Nothing | `create_resource_group = true` | Creates the resource group, a /16 VNet, an Edge subnet and a NAT gateway |
 
@@ -47,13 +77,16 @@ blueprint (for example `imports.tf`; check the addresses with `tofu plan`):
 ```hcl
 import {
   to = module.network.azurerm_virtual_network.this[0]
-  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-shop"
+  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod-edge/providers/Microsoft.Network/virtualNetworks/shop-prod-vnet"
 }
 import {
   to = module.fleet.azurerm_lb.edge
   id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod-edge/providers/Microsoft.Network/loadBalancers/shop-prod-edge"
 }
 ```
+
+The resources must be in `resource_group_name` and have the generated names (`<name_prefix>-vnet`,
+`<name_prefix>-edge`), or the plan replaces them. Reference any other VNet through `existing_vnet_id`.
 
 ## Secrets and identity
 
@@ -156,7 +189,7 @@ range, or use Azure Bastion. Port 22 is denied by default.
 | `environment` | `string` | required | Bastion environment name, a DNS label. |
 | `target_name` | `string` | `null` | Bastion target name as a label (lowercase letters, digits, `-`), tagged `bastion-target` with the other ownership tags. Bastion always sets it; destroy requires it. |
 | `region` | `string` | required | Azure location, for example westeurope. |
-| `labels` | `map(string)` | `{}` | Tags for every resource; the ownership tags managed-by, bastion-stack and bastion-environment are always added. |
+| `labels` | `map(string)` | `{}` | Tags for every resource that supports them; the ownership tags managed-by, bastion-stack and bastion-environment are always added. |
 | `ferrum_edge_image` | `string` | `""` | Digest-pinned image reference. Accepted for the common interface; this VM blueprint installs the release binary instead. |
 | `ferrum_edge_version` | `string` | required | Ferrum Edge release version, for example 1.0.1. |
 | `ferrum_edge_binary_sha256` | `map(string)` | required | Release binary sha256 per architecture (x86_64, aarch64) from the lockfile. |
@@ -212,12 +245,13 @@ range, or use Azure Bastion. Port 22 is denied by default.
 | `identity` | Fleet managed identity (principal and client IDs). |
 | `network_created` | Which network resources this blueprint created. |
 | `scale_set_name` | Scale set name. |
-| `tags` | Tags applied to every resource (labels plus ownership tags). |
+| `tags` | Tags applied to every resource that supports them (labels plus ownership tags). |
 
 ## Example
 
 `terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 off. The
-equivalent stack-file fragment:
+equivalent stack-file fragment (Bastion sets the common variables, and `mode` from
+`products.edge.mode`, here `database`):
 
 ```yaml
 infrastructure:
@@ -228,9 +262,17 @@ infrastructure:
     resource_group_name: rg-shop-prod-edge
     existing_edge_subnet_id: /subscriptions/.../subnets/snet-edge
     proxy_ingress_cidrs: [0.0.0.0/0]
+    admin_ssh_public_key: ssh-ed25519 AAAA... replace-with-your-public-key
     key_vault_id: /subscriptions/.../vaults/kv-shop-prod
-    edge_secrets: { FERRUM_DB_URL: ferrum-edge-db-url, FERRUM_ADMIN_JWT_SECRET: ferrum-admin-jwt }
+    edge_secrets:
+      FERRUM_DB_URL: ferrum-edge-db-url
+      FERRUM_ADMIN_JWT_SECRET: ferrum-admin-jwt
+      FERRUM_FRONTEND_TLS_CERT_SOURCE: ferrum-edge-tls-cert
+      FERRUM_FRONTEND_TLS_KEY_SOURCE: ferrum-edge-tls-key
 ```
+
+The two TLS secrets are for the HTTPS listener, which is on by default. For an HTTP-only fleet, set
+`enable_https_listener: false` and leave them out.
 
 ## Cost drivers
 
@@ -238,7 +280,7 @@ infrastructure:
 |---|---|---|
 | VMs | 2 × Standard_D2s_v5 | `vm_sku`, `instance_count` |
 | OS disks | 2 × Premium SSD (P4 class) | `os_disk_storage_account_type` |
-| Standard Load Balancer | 1 | Rule count (2, or 3 with HTTP/3) plus data processed |
+| Standard Load Balancer | 1 | Rule count (one per enabled listener, plus one with HTTP/3) plus data processed |
 | Public IPs | 1 (frontend) + 1 (NAT, created subnet only) | Standard static IPs are billed hourly |
 | NAT gateway | created subnet only | Hourly plus per-GB processing |
 | Key Vault | per operation | Reads at every boot (one per secret per instance) |

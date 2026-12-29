@@ -1,0 +1,31 @@
+# Test fixture: an instance fleet whose namespace variable is a number, which Terraform turns into the string "123".
+apiVersion: bastion.ferrumedge.com/v1alpha1
+kind: FerrumStack
+metadata:
+  name: acme-gw-fleet
+  organization: acme
+spec:
+  suite: 2026.12.2
+  profile: gateway
+  products:
+    edge:
+      namespace: "123"
+    gitforgeops:
+      enabled: true
+      ownershipMode: exclusive
+      repository:
+        owner: acme-platform
+        name: acme-gw-fleet-config
+      environments: [prod]
+  environments:
+    - name: prod
+      targets:
+        - name: gateways
+          type: vm
+          region: eu-west-1
+          infrastructure:
+            provider: aws
+            ownership: managed
+            blueprint: aws-vm-fleet
+            variables:
+              ferrum_namespace: 123

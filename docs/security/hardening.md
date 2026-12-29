@@ -52,8 +52,9 @@ pins every artifact by digest or checksum; deploying commands refuse a missing o
 
 Mark every production environment `protected: true`. A protected environment:
 
-- needs `--confirm <env>` to deploy (BST-5101) and never accepts `--update-lock`;
-- needs `--allow-protected` as well as `--confirm` to destroy (BST-5201, BST-5202);
+- needs `--confirm <env>`, or the environment name typed at the prompt, to deploy (BST-5101) and never
+  accepts `--update-lock`;
+- needs `--allow-protected` as well as that confirmation to destroy (BST-5201, BST-5202);
 - applies a saved infrastructure plan that destroys or replaces resources only with `--allow-destroy`
   or a second typed confirmation (BST-5105);
 - refuses experimental profiles, target types and infrastructure providers without
@@ -112,9 +113,9 @@ Compose targets are for evaluation and single hosts.
 
 ## VM targets (Ansible)
 
-- The `ferrum_host` role records the owning stack and environment in `/etc/ferrum/bastion.json` and
-  refuses a host recorded for another one; take a host over only deliberately
-  (`-e bastion_adopt_host=true`).
+- The `ferrum_host` role records the owning stack, environment and target in
+  `/etc/ferrum/bastion.json` and refuses a host recorded for another one; take a host over only
+  deliberately (`-e bastion_adopt_host=true`).
 - Secret values are written to `<config dir>/<product>.secrets.env` (owner and group root,
   mode 0600, `no_log`); systemd reads it as root, and no service account can. Edge, Foundry and
   Nexus each run as an account of their own. Encrypt the disk and restrict who can log in.

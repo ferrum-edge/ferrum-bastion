@@ -6,10 +6,8 @@ controller-defined stopping point, final reporting, and the prohibition on mergi
 orchestrator must provide absolute paths to both briefs; do not use this continuation brief alone.
 
 Follow the validation policy in `agent-brief.md`: run the local checks for the surface changed and report any that
-could not run. The repository has no CI workflow yet, so report results as local evidence;
-once one exists, use failed remote job logs to drive fixes and confirm with CI results for the
-pushed head. Report
-pending CI honestly and preserve the assigned stopping point.
+could not run. Use failed remote job logs to drive fixes and confirm with the `CI` workflow's results
+for the pushed head. Report pending CI honestly and preserve the assigned stopping point.
 
 ## Implement directly
 

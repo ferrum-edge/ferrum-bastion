@@ -20,11 +20,12 @@ resolve inside that layout, so keep it when moving the files.
 
 `bastion.auto.tfvars.json` holds the common variables (`stack_name`, `environment`, `region`,
 `labels`, `ferrum_edge_image`, `ferrum_edge_version`, `ferrum_edge_binary_sha256`,
-`enable_http3`) plus the stack's `infrastructure.variables`, copied verbatim. The CLI reads three
-outputs:
-- `gateway_endpoints`
-- `database_url_secret_ref`
-- `ansible_inventory`
+`enable_http3`) plus the stack's `infrastructure.variables`, copied verbatim.
+
+Contract outputs:
+- `gateway_endpoints`: the only one of the three the CLI reads (`verify` probes and the proxy URL).
+- `database_url_secret_ref` and `ansible_inventory`: for you. Bastion does not pass them to another
+  target or to Ansible; use them by hand ([Ansible](#ansible)).
 
 Run it by hand like any root module (`tofu init`, `plan -out`, review, `apply` the plan). AWS
 credentials come from the operator's normal AWS configuration. Bastion never stores them.
@@ -34,6 +35,44 @@ Every taggable resource carries `managed-by = ferrum-bastion`, `bastion-stack` a
 - through provider `default_tags`, and through the launch template for ASG-launched instances,
   volumes and ENIs
 - these three keys cannot be overridden through `labels`
+
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the AWS provider. It has not been tried with a restricted identity on a real account
+(ADR-0009).
+
+| Service | Permissions | When |
+|---|---|---|
+| EC2 | Manage the security groups `<name>-nlb`, `<name>-fleet` and `<name>-admin` with their rules, and the launch template `<name>-*` with its versions | always |
+| EC2 | `ec2:RunInstances` and `ec2:CreateTags`: Auto Scaling checks that the caller may launch from the template | always |
+| EC2, reads | `ec2:DescribeSecurityGroups`, `ec2:DescribeSecurityGroupRules`, `ec2:DescribeLaunchTemplates`, `ec2:DescribeLaunchTemplateVersions`, `ec2:DescribeInstanceTypes`, `ec2:DescribeInstances`, `ec2:DescribeNetworkInterfaces` | always |
+| EC2 Auto Scaling | Manage the group `<name>` and its instance refreshes | always |
+| EC2 Auto Scaling | `autoscaling:PutScalingPolicy`, `autoscaling:DescribePolicies`, `autoscaling:DeletePolicy` | `cpu_target_utilization` is not null (default 65) |
+| Elastic Load Balancing | Manage the load balancer, its listeners and target groups; `elasticloadbalancing:DescribeTargetHealth` | always |
+| IAM | Manage the instance role, its inline policies and the instance profile; `iam:PassRole` on that role. Both names start with `<name>-edge-` (a `<name>` over 18 characters is shortened). | always |
+| Systems Manager | `ssm:GetParameter` on `/aws/service/ami-amazon-linux-latest/*` | `ami_id` is null |
+| EC2, reads | `ec2:DescribeVpcs`, `ec2:DescribeVpcAttribute`, `ec2:DescribeSubnets`, `ec2:DescribeRouteTables` | always: a lookup when `vpc_id` is set, otherwise part of managing the VPC |
+| EC2 networking | Manage the VPC, its default security group, private subnets and route tables; `ec2:DescribeNetworkAcls` | `vpc_id` is null |
+| EC2, reads | `ec2:DescribeAvailabilityZones` | `vpc_id` is null and `availability_zones` is empty |
+| EC2 networking | Manage public subnets, their route table and the internet gateway | `vpc_id` is null, and `lb_internal = false` or `nat_gateway_mode` is not `none` |
+| EC2 networking | Manage NAT gateways and Elastic IPs; `ec2:DescribeAddressesAttribute` | `vpc_id` is null and `nat_gateway_mode` is not `none` (default `single`) |
+| EC2 networking | Manage VPC endpoints and the security group `<name>-vpc-endpoints`; `ec2:DescribePrefixLists` | `vpc_id` is null and `create_vpc_endpoints = true` (default false) |
+| EC2, CloudWatch Logs, IAM | Manage the flow log, the log group `/ferrum-bastion/<name>/vpc-flow-logs` and the role `<name>-flowlogs-*` (`<name>` cut to 24 characters); `iam:PassRole` on that role | `vpc_id` is null and `flow_logs_enabled` (default true) |
+| RDS and its Secrets Manager secrets | As in [`aws-rds-postgres`](../aws-rds-postgres/README.md#operator-permissions), with `<name>-edge` as the name and without the rows for `storage_kms_key_arn` and `url_secret_kms_key_arn` | `create_database = true` |
+| Route 53 | `route53:GetHostedZone`, `route53:ListResourceRecordSets` and `route53:ChangeResourceRecordSets` on the zone; `route53:GetChange` | `dns_record_names` is not empty |
+| Route 53 | `route53:ListHostedZones`, `route53:ListTagsForResource`: find the zone by name | `dns_record_names` is not empty and `route53_zone_id` is null |
+
+- EC2 `Describe` actions accept only `*` as the resource.
+- In an account that has never used Auto Scaling or Elastic Load Balancing, the first run also needs
+  `iam:CreateServiceLinkedRole` for them; with `create_database = true`, for RDS too.
+- The identity needs no permission to read a secret value. The secrets in `secret_arns` are read by
+  the instance role only.
+- With `ebs_kms_key_arn`, the key policy must let the service-linked role of Auto Scaling use the key.
+- Not confirmed: whether Elastic Load Balancing checks further EC2 reads of the caller when it creates
+  the load balancer. The AWS managed policy `ElasticLoadBalancingFullAccess` lists the candidates.
 
 ## Ports
 
@@ -170,7 +209,7 @@ using it.
 | `gateway_endpoints` | List of {name, address, port, protocol}. address is the first DNS record when dns_record_names is set, else the NLB DNS name. |
 | `database_url_secret_ref` | Provider-native reference (Secrets Manager ARN) of the secret holding Edge's full database URL; use as FERRUM_DB_URL_AWS. Never the value. null without a database. |
 | `ansible_inventory` | Group -> hosts (instance IDs for the community.aws.aws_ssm connection plugin, or private IPs). Snapshot at the last refresh: the Auto Scaling group changes membership. |
-| `labels` | Tags applied to every resource (provider default_tags and launch template tag specifications). |
+| `labels` | Tags applied to every resource that supports them (provider default_tags and launch template tag specifications). |
 | `lb_dns_name` | NLB DNS name. |
 | `autoscaling_group_name` | Auto Scaling group (start an instance refresh here to roll the fleet). |
 | `instance_role_arn` | Instance role of the fleet. |
@@ -185,7 +224,8 @@ using it.
 ## Example
 
 `terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 off. The
-equivalent stack-file fragment:
+equivalent stack-file fragment (Bastion sets the common variables, and `edge_mode` from
+`products.edge.mode`, here `database`):
 
 ```yaml
 infrastructure:
@@ -196,7 +236,19 @@ infrastructure:
     vpc_id: vpc-0123456789abcdef0
     private_subnet_ids: [subnet-0aaaaaaaaaaaaaaa1, subnet-0aaaaaaaaaaaaaaa2]
     proxy_ingress_cidrs: [10.0.0.0/8]
+    database_url_secret_arn: arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/db-url-AbCdEf
+    edge_env:
+      FERRUM_FRONTEND_TLS_CERT_SOURCE: aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#cert
+      FERRUM_FRONTEND_TLS_KEY_SOURCE: aws://arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf#key
+    edge_secret_env:
+      FERRUM_ADMIN_JWT_SECRET_AWS: arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf
+    secret_arns:
+      - arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/edge-tls-AbCdEf
+      - arn:aws:secretsmanager:eu-west-1:111122223333:secret:shop/admin-jwt-AbCdEf
 ```
+
+The TLS sources are for the HTTPS listener, which is on by default. For an HTTP-only fleet, set
+`enable_https_listener: false` and leave them and their ARN out.
 
 ## Cost drivers
 

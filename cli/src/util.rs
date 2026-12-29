@@ -371,6 +371,27 @@ pub fn create_dir_mode(path: &Path, mode: u32) -> Result<()> {
     set_mode(path, mode)
 }
 
+/// `s` with its percent escapes decoded; a `%` that starts none stays as written.
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let digit = |i: usize| bytes.get(i).and_then(|b| char::from(*b).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match (b, digit(i + 1), digit(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Percent-encode a URL userinfo component (RFC 3986 unreserved characters kept).
 pub fn percent_encode_userinfo(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

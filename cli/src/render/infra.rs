@@ -48,6 +48,35 @@ const EDGE_MODE_VARIABLES: &[(&str, &str)] = &[
     ("gcp-mig-fleet", "mode"),
 ];
 
+/// The variable of the same blueprints that takes references to Edge's secrets. The name differs
+/// per blueprint (`terraform/blueprints/<blueprint>/variables.tf`).
+const EDGE_SECRETS_VARIABLES: &[(&str, &str)] = &[
+    ("aws-vm-fleet", "edge_secret_env"),
+    ("azure-vmss-fleet", "edge_secrets"),
+    ("gcp-mig-fleet", "edge_secrets"),
+];
+
+/// The variable for secret Edge settings of `t`'s blueprint, when that blueprint installs Edge.
+pub fn edge_secrets_variable(t: &Target) -> Option<&'static str> {
+    if !crate::render::vm::blueprint_installed(t) {
+        return None;
+    }
+    let bp = t.managed_infra()?.blueprint.as_deref()?;
+    EDGE_SECRETS_VARIABLES
+        .iter()
+        .find(|(b, _)| *b == bp)
+        .map(|(_, v)| *v)
+}
+
+/// `t`'s blueprint installs Edge without its plaintext proxy listener. The variable has this name
+/// in each of those blueprints.
+pub fn no_http_listener(t: &Target) -> bool {
+    crate::render::vm::blueprint_installed(t)
+        && t.managed_infra()
+            .and_then(|i| i.variables.as_ref()?.get("enable_http_listener")?.as_bool())
+            == Some(false)
+}
+
 /// What Bastion derives from `products.edge` for a target whose infrastructure blueprint
 /// installs Edge (contract section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,7 +569,7 @@ pub fn render(
     }
     let tool = infra.tool();
     let section = format!(
-        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Every resource is tagged\n`managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target`.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
+        "\n## Infrastructure ({provider}, blueprint `{bp}`)\n\nWorking directory `{wd}` (modules in `infrastructure/modules`). `{TFVARS}` holds the\ncommon variables plus `infrastructure.variables` verbatim{edge}{backend}. Resources that support tags\nor labels carry `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment` and\n`bastion-target`; find the others by name.\n\n```sh\n{tool} -chdir={wd} init -input=false\n{tool} -chdir={wd} plan -input=false -out={PLAN_FILE}\n{tool} -chdir={wd} apply -input=false {PLAN_FILE}   # review the plan first\n```\n",
         provider = infra.provider,
         edge = match edge_binding(ctx.eff, t) {
             Some(b) if b.resources => format!(

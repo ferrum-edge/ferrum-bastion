@@ -757,8 +757,10 @@ file the hint names.
 
 The check needs the uid: where a cluster cannot be identified (RBAC without `get` on the
 `kube-system` namespace), or a record of an older build names no `clusterUid`, `deploy` and `apply`
-fail closed with BST-5210 whenever two targets share a namespace and distinct cluster UIDs cannot be
-proven. Grant `get` on `kube-system` to the deploying identity so distinct clusters can be verified.
+fail closed with BST-5210 whenever a selected target shares a namespace with another selected
+target or a recorded deployment and distinct cluster UIDs cannot be proven. When the target's own
+record names a uid that cannot be read now, the refusal is BST-5207 (above). Grant `get` on
+`kube-system` to the deploying identity so distinct clusters can be verified.
 
 ### `namespace <ns> is already bound to target '...'` / `holds legacy untargeted Bastion resources` (BST-5210, exit 5)
 
