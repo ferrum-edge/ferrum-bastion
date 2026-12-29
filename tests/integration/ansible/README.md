@@ -154,10 +154,12 @@ ansible-lint 26.11.1):
   the resources document is invalid or missing (step 8).
 - The standalone cloud-init user data installs and starts Edge (applied by a harness, see below).
 
-Not proven (lint, argument specs and syntax-check only):
+Not proven (lint, argument specs and syntax-check only, unless stated):
 
-- `ferrum_edge` container method, `ferrum_container_runtime`, `ferrum_foundry`, `ferrum_nexus`
-  (Docker-in-Docker inside the systemd container was not attempted).
+- A converge with the `ferrum_edge` container method, `ferrum_foundry` or `ferrum_nexus`, and an
+  installation by `ferrum_container_runtime` (Docker-in-Docker inside the systemd container was not
+  attempted). There, `site.yml` with Foundry or Nexus ran only up to a refusal (for example of a missing
+  secret), and `ferrum_container_runtime` only with a stand-in Podman and installation turned off.
 - Edge database, cp and dp modes; `ferrum_edge_secret_refs` (native references); x86_64; Debian,
   RHEL; real SSH targets; multi-host serial upgrades; the AWS/Azure/GCP dynamic inventory examples.
 - A real cloud-init boot: cloud-init itself is not run in the privileged container because its
