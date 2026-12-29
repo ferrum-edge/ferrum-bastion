@@ -75,12 +75,12 @@ existing self links unset:
 ```hcl
 import {
   to = module.network.google_compute_network.this[0]
-  id = "projects/shop-prod-edge/global/networks/shop"
+  id = "projects/shop-prod-edge/global/networks/shop-prod-vpc"
 }
 ```
 
-The project, the names and the range must match, or the plan will replace the resources. Referencing
-is almost always the better choice.
+The project, the names (`<name_prefix>-vpc`, `<name_prefix>-edge`, `<name_prefix>-nat`) and the range
+must match, or the plan will replace the resources. Referencing is almost always the better choice.
 
 ## Cost drivers
 

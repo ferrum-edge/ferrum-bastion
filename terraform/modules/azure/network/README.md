@@ -33,7 +33,7 @@ It needs OpenTofu or Terraform 1.11 or later.
 | `resource_group_name` | `string` | required | Existing resource group that receives any network resources this module creates. |
 | `location` | `string` | required | Azure region (for example westeurope). |
 | `tags` | `map(string)` | `{}` | Tags applied to every resource this module creates that supports them. |
-| `existing_edge_subnet_id` | `string` | `null` | Resource ID of an existing subnet for the Edge instances. When set, no virtual network, Edge subnet or NAT gateway is created. |
+| `existing_edge_subnet_id` | `string` | `null` | Resource ID of an existing subnet for the Edge instances. When set, no Edge subnet or NAT gateway is created. A PostgreSQL subnet created by this module goes into a new virtual network unless existing_vnet_id is set. |
 | `existing_postgres_subnet_id` | `string` | `null` | Resource ID of an existing subnet delegated to Microsoft.DBforPostgreSQL/flexibleServers. When set, no PostgreSQL subnet is created. |
 | `existing_vnet_id` | `string` | `null` | Resource ID of an existing virtual network in which missing subnets are created. Ignored for a subnet whose existing ID is given. |
 | `vnet_address_space` | `list(string)` | `["10.60.0.0/16"]` | Address space of the virtual network created when neither existing_vnet_id nor existing subnets cover the need. |
@@ -47,7 +47,7 @@ It needs OpenTofu or Terraform 1.11 or later.
 |---|---|
 | `edge_subnet_id` | Subnet ID for the Edge instances (existing or created); null when no Edge subnet is wanted. |
 | `postgres_subnet_id` | Delegated PostgreSQL subnet ID (existing or created); null when none is wanted. |
-| `vnet_id` | Virtual network ID that holds created subnets (existing_vnet_id or the created VNet); null when only existing subnets are used. |
+| `vnet_id` | Virtual network ID (existing_vnet_id when set, otherwise the created VNet); null when there is neither. |
 | `created` | Which network resources this module created (false means referenced or not wanted). |
 | `nat_public_ip` | Egress public IP of the created NAT gateway (null when none was created). |
 
@@ -75,12 +75,13 @@ To adopt resources rather than reference them, add `import` blocks in the root m
 ```hcl
 import {
   to = module.network.azurerm_virtual_network.this[0]
-  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-shop"
+  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod-edge/providers/Microsoft.Network/virtualNetworks/shop-prod-vnet"
 }
 ```
 
-The names must match (`<name_prefix>-vnet`, `<name_prefix>-edge`, `<name_prefix>-postgres`), or the
-plan will replace the resources. Referencing is almost always the better choice.
+The resource group (`resource_group_name`) and the names (`<name_prefix>-vnet`, `<name_prefix>-edge`,
+`<name_prefix>-postgres`) must match, or the plan will replace the resources. Referencing is almost
+always the better choice.
 
 ## Cost drivers
 
