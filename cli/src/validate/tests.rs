@@ -1416,9 +1416,32 @@ fn a_ca_file_is_reported_because_nothing_reads_it() {
     }
 }
 
+/// Two targets with a control plane would run two Nexus writers on one database. The hint offers a
+/// data plane only with the VM control plane that it needs.
+#[test]
+fn a_second_nexus_target_becomes_a_data_plane_of_a_vm_control_plane_only() {
+    let target = |name: &str, role: &str| json!({"name": name, "type": "kubernetes", "role": role, "kubernetes": {"context": name, "namespace": "ferrum"}});
+    let stack = |second: &str| {
+        let mut p = cpdp(false, "generated");
+        p["spec"]["products"]["nexus"] = json!({"enabled": true, "database": "edge"});
+        p["spec"]["environments"][0]["targets"] = json!([target("a", "all"), target("b", second)]);
+        p
+    };
+    let f = fixture(stack("all"));
+    let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    let writers = found.iter().find(|d| d.code == "BST-3076").unwrap();
+    let hint = writers.hint.as_deref().unwrap();
+    assert!(hint.contains("needs a vm target"), "{hint}");
+    assert!(hint.contains("keep one target with role: all"), "{hint}");
+    // On Kubernetes alone, a data plane only exchanges one error for another.
+    let e = errors(stack("data-plane"));
+    assert!(!has(&e, "BST-3076") && has(&e, "BST-3072"), "{e:?}");
+}
+
 #[test]
 fn frontend_tls_warning_names_a_variable_the_blueprint_declares() {
     for (provider, blueprint, variable) in [
+        ("aws", "aws-vm-fleet", "edge_env"),
         ("aws", "aws-vm-fleet", "edge_secret_env"),
         ("azure", "azure-vmss-fleet", "edge_secrets"),
         ("gcp", "gcp-mig-fleet", "edge_secrets"),
@@ -1436,7 +1459,15 @@ fn frontend_tls_warning_names_a_variable_the_blueprint_declares() {
         let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
         let tls = found.iter().find(|d| d.code == "BST-3017").unwrap();
         assert!(
-            tls.message.contains(&format!("(edge_env / {variable})")),
+            tls.message.contains(&format!("in {variable}")),
+            "{blueprint}: {}",
+            tls.message
+        );
+        // Only the map of AWS takes names with a native suffix, and no others.
+        assert_eq!(
+            tls.message
+                .contains("with the suffix _AWS in edge_secret_env"),
+            provider == "aws",
             "{blueprint}: {}",
             tls.message
         );

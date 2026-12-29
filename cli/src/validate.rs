@@ -1525,7 +1525,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                         ),
                     )
                     .path(pp)
-                    .hint("run Nexus in one target only (in cp-dp mode, give additional targets role: data-plane)"),
+                    .hint("run Nexus in one target only. In cp-dp mode a target with role: data-plane does not run it, but needs a vm target that runs the control plane (BST-3072); with Kubernetes targets alone, keep one target with role: all"),
                 );
             }
         }
@@ -2159,7 +2159,10 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
                 Diagnostic::warning(
                     "BST-3017",
                     match crate::render::infra::edge_secrets_variable(t) {
-                        Some(secrets) => format!("frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables (edge_env / {secrets})"),
+                        // AWS takes Edge's aws:// sources as plain settings; its secret map takes only
+                        // names with a native suffix, unlike those of Azure and Google Cloud.
+                        Some("edge_secret_env") => "frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables, in edge_env as aws://<secret>#<key>, or with the suffix _AWS in edge_secret_env as <secret>#<key>".to_string(),
+                        Some(secrets) => format!("frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables, in {secrets}"),
                         None => "frontend TLS for VM hosts is not rendered by the CLI: provide FERRUM_FRONTEND_TLS_CERT_PATH / FERRUM_FRONTEND_TLS_KEY_PATH on the hosts (ansible/README)".to_string(),
                     },
                 )
