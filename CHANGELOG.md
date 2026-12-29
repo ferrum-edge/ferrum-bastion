@@ -70,9 +70,10 @@ All notable changes to this project are documented here. The format follows
 - The AWS load balancer example had the key `service` twice, so its type and annotations were lost. The AWS, Azure and
   Google Cloud examples now turn frontend TLS on, without which the chart publishes no HTTPS or UDP port.
 - `onboard.sh` no longer writes a `caFile` that nothing reads into the evaluation stack.
-- When a host's ownership record names no target, the refusal of the `ferrum_host` role suggests
-  `-e bastion_adopt_legacy_target=true` instead of `bastion_adopt_host=true`, which skips the whole comparison. The
-  Ansible README and the role's argument specs describe the target.
+- When a host's ownership record lacks only the target (it is managed, names the same stack and environment, and the run
+  has a target), the refusal of the `ferrum_host` role suggests `-e bastion_adopt_legacy_target=true` instead of
+  `bastion_adopt_host=true`, which skips the whole comparison. The Ansible README and the role's argument specs describe
+  the target.
 - The stack-file fragment in the `azure-vmss-fleet` README left out the SSH key and the TLS secrets, so its plan was
   refused. The fragments for AWS and Google Cloud show the database, admin and TLS secrets as well.
 - The documentation now says that the Azure and Google Cloud blueprints need OpenTofu or Terraform 1.11 and that
@@ -85,8 +86,8 @@ All notable changes to this project are documented here. The format follows
   existing identity that a fleet reuses keeps the permissions it already has.
 - The import examples for an existing network in the Azure and Google Cloud READMEs used names that made the plan replace
   the network. They now use the names that the modules generate.
-- When the teardown of the cloud qualification script leaves or may leave resources, every message asks
-  for two searches, by the run label and by the generated resource names, because some Google Cloud resources carry no
+- Where the teardown of the cloud qualification script asks you to look for resources that are left, it names two
+  searches, by the run label and by the generated resource names, because some Google Cloud resources carry no
   labels. The AWS names include the one without a suffix and the shortened prefix that a long run label leads to.
 
 ## [1.5.0] - 2026-12-29
