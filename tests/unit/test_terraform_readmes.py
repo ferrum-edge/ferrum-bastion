@@ -5,17 +5,17 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DIRECTORIES = sorted(
+DIRECTORIES = sorted({
     path.parent
-    for pattern in ("terraform/modules/*/*/variables.tf", "terraform/blueprints/*/variables.tf")
+    for pattern in ("terraform/modules/*/*/*.tf", "terraform/blueprints/*/*.tf")
     for path in ROOT.glob(pattern)
-)
+})
 
 
 def declared(directory):
     names = set()
-    for name in ("variables.tf", "outputs.tf"):
-        text = (directory / name).read_text(encoding="utf-8")
+    for path in directory.glob("*.tf"):
+        text = path.read_text(encoding="utf-8")
         names.update(re.findall(r'^(?:variable|output) "(\w+)"', text, re.MULTILINE))
     return names
 
@@ -33,6 +33,9 @@ class TerraformReadmeTests(unittest.TestCase):
     def test_directories_are_found(self):
         self.assertIn(ROOT / "terraform/modules/common/edge-cloud-init", DIRECTORIES)
         self.assertIn(ROOT / "terraform/blueprints/aws-vm-fleet", DIRECTORIES)
+        # This module declares its inputs and outputs in main.tf.
+        self.assertIn(ROOT / "terraform/modules/aws/dns", DIRECTORIES)
+        self.assertIn("zone_id", declared(ROOT / "terraform/modules/aws/dns"))
 
     def test_readme_names_every_input_and_output(self):
         for directory in DIRECTORIES:
