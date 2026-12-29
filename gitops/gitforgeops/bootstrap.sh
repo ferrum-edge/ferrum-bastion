@@ -130,7 +130,7 @@ if [ -n "$stack" ]; then
   py="${BASTION_PYTHON:-python3}"
   command -v "$py" >/dev/null 2>&1 || die "$EXIT_PREREQ" "--stack needs Python with PyYAML ($py not found; set BASTION_PYTHON)"
   stack_facts="$("$py" -I "$script_dir/lib/read_stack.py" "$stack" "$repo_root/profiles")" \
-    || die "$EXIT_PREREQ" "could not read $stack (see above; set BASTION_PYTHON to an interpreter with PyYAML)"
+    || die "$EXIT_PREREQ" "could not use $stack (see above; if PyYAML is missing, set BASTION_PYTHON to an interpreter that has it)"
   fact() { printf '%s\n' "$stack_facts" | sed -n "s/^$1=//p"; }
   # Stack values fill unset flags; a flag that contradicts the stack is refused rather than silently winning.
   merge() {

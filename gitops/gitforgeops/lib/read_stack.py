@@ -13,6 +13,9 @@ Run with `python3 -I read_stack.py STACK PROFILES_DIR`. Prints `key=value` lines
   edge_namespace.ENV the Edge namespace environment ENV of the stack is deployed with (its `inherits`
                      chain and overrides.products applied, as inheritance_chain in cli/src/load.rs)
 
+An instance fleet takes its namespace from infrastructure.variables instead. A target in which the two
+differ is refused.
+
 Field names follow schemas/ferrum-stack.v1alpha1.schema.json (products.gitforgeops.repository.owner/name/
 visibility, products.gitforgeops.ownershipMode, products.gitforgeops.environments, products.edge.namespace,
 products.nexus.enabled; environments[].overrides.products). Profile defaults come from
@@ -34,14 +37,38 @@ SAFE = {
     "visibility": re.compile(r"^(private|internal|public)$"),
     "ownership_mode": re.compile(r"^(shared|exclusive)$"),
     "environment": re.compile(r"^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"),  # $defs/dnsLabel
+    "target": re.compile(r"^[a-z]([a-z0-9-]{0,38}[a-z0-9])?$"),  # $defs/dnsLabel
     "edge_namespace": re.compile(r"^[a-z0-9]([a-z0-9_-]{0,62})$"),
     "profile": re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$"),
 }
 DEFAULT_EDGE_NAMESPACE = "ferrum"
+# The namespace variable of the blueprints that install Edge (terraform/blueprints/<id>/variables.tf). Bastion
+# passes it through unchanged and does not set it, so a fleet without it runs with the default.
+FLEET_NAMESPACE_VARIABLES = {
+    "aws-vm-fleet": "ferrum_namespace",
+    "azure-vmss-fleet": "namespace",
+    "gcp-mig-fleet": "namespace",
+}
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses duplicate mapping keys."""
+    """SafeLoader that refuses duplicate mapping keys and reads plain scalars as the CLI does.
+
+    The CLI reads YAML 1.2. In YAML 1.1, SafeLoader's version, `on`, `off`, `yes` and `no` are booleans,
+    `2026-12-25` is a date and `1_000` is a number; all of them are valid names in a stack.
+    """
+
+    yaml_implicit_resolvers = {
+        first: [(tag, pattern) for tag, pattern in resolvers
+                if tag.rpartition(":")[2] not in ("bool", "int", "timestamp")]
+        for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+UniqueKeyLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+UniqueKeyLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:int", re.compile(r"^[-+]?(?:0|[1-9][0-9]*)$"), list("-+0123456789"))
 
 
 def _construct_mapping(loader, node, deep=False):
@@ -81,6 +108,12 @@ def dig(obj, *keys):
     return obj
 
 
+def flag(name, value):
+    if value is not None and not isinstance(value, bool):
+        fail(f"{name} must be true or false")
+    return value
+
+
 def safe(kind, value):
     if value is None:
         return ""
@@ -107,7 +140,25 @@ def edge_namespaces(envs, stack_level):
             found = dig(by_name[current], "overrides", "products", "edge", "namespace")
             current = safe("environment", by_name[current].get("inherits")) or None
         out[name] = safe("edge_namespace", found) or stack_level
+        check_fleets(by_name[name], out[name])
     return out
+
+
+def check_fleets(env, namespace):
+    """Fail when a fleet of `env` runs in another namespace than the stack gives the environment."""
+    targets = env.get("targets") or []
+    if not isinstance(targets, list):
+        fail("spec.environments[].targets must be a list")
+    for target in targets:
+        infra = dig(target, "infrastructure") or {}
+        variable = FLEET_NAMESPACE_VARIABLES.get(str(dig(infra, "blueprint")))
+        if variable is None or infra.get("ownership") != "managed":
+            continue
+        deployed = safe("edge_namespace", dig(infra, "variables", variable)) or DEFAULT_EDGE_NAMESPACE
+        if deployed != namespace:
+            fail(f"environment {env['name']}, target {safe('target', target.get('name'))}: the fleet runs in the "
+                 f"namespace '{deployed}' (infrastructure.variables.{variable}, default '{DEFAULT_EDGE_NAMESPACE}'), "
+                 f"but the stack gives the environment the Edge namespace '{namespace}'. Give both the same value")
 
 
 def main():
@@ -127,8 +178,8 @@ def main():
         profile = load(prof_path)
         defaults = dig(profile, "spec", "defaults", "products") or {}
 
-    nexus_default = dig(defaults, "nexus", "enabled")
-    nexus_stack = dig(spec, "products", "nexus", "enabled")
+    nexus_default = flag("nexus.enabled", dig(defaults, "nexus", "enabled"))
+    nexus_stack = flag("nexus.enabled", dig(spec, "products", "nexus", "enabled"))
     nexus = bool(nexus_default) if nexus_default is not None else False
     reason = f"profile:{profile_id}" if nexus_default is not None else "default:false"
     if nexus_stack is not None:
@@ -140,14 +191,14 @@ def main():
     for env in envs:
         if not isinstance(env, dict):
             fail("spec.environments[] must be mappings")
-        override = dig(env, "overrides", "products", "nexus", "enabled")
+        override = flag("nexus.enabled", dig(env, "overrides", "products", "nexus", "enabled"))
         if override is True:
             nexus = True
             reason = f"environments.{safe('environment', env.get('name'))}.overrides"
 
     gfo = dig(spec, "products", "gitforgeops") or {}
     gfo_default = dig(defaults, "gitforgeops") or {}
-    enabled = gfo.get("enabled", gfo_default.get("enabled"))
+    enabled = flag("gitforgeops.enabled", gfo.get("enabled", gfo_default.get("enabled")))
     mode = gfo.get("ownershipMode", gfo_default.get("ownershipMode"))
     gfo_envs = gfo.get("environments") or []
     if not isinstance(gfo_envs, list):

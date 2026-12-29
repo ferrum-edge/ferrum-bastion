@@ -26,6 +26,18 @@ OVERRIDES = {
                  + "    - name: middle\n      inherits: base\n" + TARGETS
                  + "    - name: base\n" + OVERRIDE + TARGETS,
 }
+FLEETS = (
+    ("aws", "aws-vm-fleet", "ferrum_namespace"),
+    ("azure", "azure-vmss-fleet", "namespace"),
+    ("gcp", "gcp-mig-fleet", "namespace"),
+)
+
+
+def fleet(provider: str, blueprint: str, variables: str, ownership: str = "managed") -> str:
+    """The targets of an environment: one instance fleet."""
+    return ("      targets:\n        - name: gateways\n          type: vm\n          infrastructure:\n"
+            f"            {{provider: {provider}, ownership: {ownership}, blueprint: {blueprint}, "
+            f"variables: {{{variables}}}}}\n")
 
 
 def plan(fixture: str | Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -117,6 +129,61 @@ class NamespaceTest(unittest.TestCase):
         done = self.plan_of(OVERRIDES["direct"].replace("team-b", "team-a"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("mkdir -p overlays/prod/team-a/proxies", done.stdout)
+
+    def test_a_fleet_in_another_namespace_stops_the_plan(self) -> None:
+        for provider, blueprint, variable in FLEETS:
+            # The environment is deployed with team-b. Without the variable, the fleet has the default.
+            for variables, deployed in ((f"{variable}: team-a", "team-a"), ("", "ferrum")):
+                for flag in ((), ("--namespace", "team-a"), ("--namespace", "team-b")):
+                    with self.subTest(blueprint=blueprint, variables=variables, flag=flag):
+                        done = self.plan_of("    - name: prod\n" + OVERRIDE + fleet(provider, blueprint, variables), *flag)
+                        self.assertNotEqual(done.returncode, 0, done.stdout)
+                        self.assertIn("environment prod, target gateways", done.stderr)
+                        self.assertIn(f"namespace '{deployed}' (infrastructure.variables.{variable}", done.stderr)
+                        self.assertIn("Edge namespace 'team-b'", done.stderr)
+                        self.assertFalse((self.dir / "plan").exists())
+
+    def test_a_fleet_in_the_namespace_of_its_environment_is_accepted(self) -> None:
+        for provider, blueprint, variable in FLEETS:
+            with self.subTest(blueprint=blueprint):
+                done = self.plan_of("    - name: prod\n" + fleet(provider, blueprint, f"{variable}: team-a"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("mkdir -p overlays/prod/team-a/proxies", done.stdout)
+                # Bastion uses the variables of managed infrastructure only.
+                done = self.plan_of("    - name: prod\n" + fleet(provider, blueprint, f"{variable}: team-b", "existing"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_names_are_strings_as_the_cli_reads_them(self) -> None:
+        # Each of these words is a boolean in YAML 1.1, and a string in YAML 1.2.
+        for name in ("on", "off", "yes", "no"):
+            with self.subTest(name=name):
+                base = f"    - name: {name}\n" + OVERRIDE + TARGETS
+                done = self.plan_of("    - name: prod\n" + TARGETS + base)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("mkdir -p overlays/prod/team-a/proxies", done.stdout)
+                done = self.plan_of(f"    - name: prod\n      inherits: {name}\n" + TARGETS + base,
+                                    "--namespace", "team-b")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("mkdir -p overlays/prod/team-b/proxies", done.stdout)
+        # A date and a number with a separator, likewise.
+        for namespace in ("2026-12-25", "1_000"):
+            with self.subTest(namespace=namespace):
+                done = self.plan_of(OVERRIDES["direct"].replace("team-b", namespace), "--namespace", namespace)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"mkdir -p overlays/prod/{namespace}/proxies", done.stdout)
+
+    def test_booleans_are_the_words_that_the_cli_accepts(self) -> None:
+        def nexus(value: str) -> subprocess.CompletedProcess[str]:
+            return self.plan_of("    - name: prod\n      overrides: {products: {nexus: {enabled: " + value + "}}}\n"
+                                + TARGETS)
+
+        self.assertEqual(nexus("false").returncode, 0)
+        done = nexus("true")  # The stack manages its namespace exclusively, which Nexus rules out.
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertIn("Nexus", done.stderr)
+        for word in ("on", "no"):
+            with self.subTest(word=word):
+                self.assertIn("nexus.enabled must be true or false", nexus(word).stderr)
 
     def test_a_stack_without_a_namespace_leaves_the_flag_and_the_default(self) -> None:
         done = plan("stack-gateway.yaml")
