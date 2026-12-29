@@ -13,9 +13,10 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
 **Before you update from 1.4.0:**
 
 - **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, and review and commit the
-  result. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the commands that
-  need a lock refuse one written by 1.4.0 (exit 3). With `promotesFrom`, production accepts the new lock after staging
-  ran it. On Kubernetes the next deployment restarts Foundry and Nexus.
+  result. Every lock pins the Foundry, Nexus and evaluation PostgreSQL charts that Bastion maintains, and those
+  changed, so the commands that need a lock refuse one written by 1.4.0 (exit 3). With `promotesFrom`, production
+  accepts the new lock after staging ran it. On Kubernetes the next deployment restarts Foundry and Nexus, not
+  PostgreSQL.
 - **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
   get around that. Edge 1.5.0 and Nexus 1.5.0 have the first database migrations of the 1.x line, 1.4.0 of either does
   not start on a migrated database, and nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.1`, which
@@ -54,6 +55,8 @@ New stacks start on suite `@@SUITE@@`, the 1.5.0 releases of the Ferrum products
 
 - The Flux example no longer rolls a failed Edge upgrade back.
 - The upgrade steps in the Nexus chart's README backed up before Nexus was stopped, and left out Edge.
+- The texts of the evaluation PostgreSQL chart said that it creates its databases on the first start only. It creates
+  missing ones at every pod start (#150).
 - On macOS, `make test-terraform` and the Helm and Terraform linters could pass although one step failed.
 - The Alloy integration test could remove containers, a network or an image that it had not created.
 - `make check` and `make security` reported secrets in git-ignored build output. They now scan the files that can
