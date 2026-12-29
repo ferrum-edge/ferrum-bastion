@@ -33,7 +33,7 @@ are a usage error (exit 2): only the later ones would count.
 
 | Command | What it does |
 |---|---|
-| `init [--profile P] [--name N] [--org O] [--target compose\|kubernetes\|vm]` | writes a commented starter stack on the current suite (the newest stable, supported suite release) and `gateway/resources.yaml`; refuses to overwrite (BST-8001) |
+| `init [--profile P] [--name N] [--org O] [--target compose\|kubernetes\|vm]` | writes a commented starter stack on the current suite (the newest stable, supported suite release) and, only when the profile runs Edge in file mode, `gateway/resources.yaml` (an existing one is kept); refuses to overwrite the stack (BST-8001). In the other modes Edge reads its resources from the database: create them through the admin API or GitForgeOps |
 | `validate` | JSON Schema, precedence merge (catalog < profile < spec < environment < target) and semantic rules; exit 2 on errors |
 | `lock [--check]` | writes `ferrum-stack.lock` (sorted JSON: suite, `suiteCatalogSha256` of that suite's catalog facts, image digests (third-party ones as the suite pins them), binary sha256, chart tree sha256, normalized-spec sha256); `--check` exits 3 when missing or stale. A suite change must follow the new suite's `upgradeFrom` (BST-2004) and never go back (BST-2005), and a suite that moves Nexus needs a Nexus image built from the new commit (BST-2006); the lock is then left untouched. Reports a newer current suite (`newerSuite` in JSON) without changing the stack ([upgrading](../docs/guides/upgrading.md)) |
 | `render --env E [--out DIR] [--update-lock]` | writes `rendered/<stack>/<env>/<target>/` (bundle copy + parameter files + `bastion.render.json`); refuses a directory Bastion did not write (BST-4101) |
@@ -302,7 +302,7 @@ exit "$code"
 | `DiffReport` | diff |
 | `DriftReport` | drift (`drifted`, `notChecked` (count), `items[]` with `status` `in-sync`, `drifted` or `not-checked`; `message` when `--fail-on-drift` fails on `not-checked` items; `targets[]` with `name`, `inStack`, `baseline`, `runId`, `reason` and `pendingRun`, see [Baseline](#baseline-of-verify-and-drift)) |
 | `DestroyResult` | destroy (`status` `succeeded`, `partial` or `failed`; `actions[]` with `status` `done`, `failed` or `skipped` and a `detail`) |
-| `InitResult` | init (`ready`: whether the starter validates as written; `false` exits non-zero with the errors in `diagnostics`) |
+| `InitResult` | init (`files`: the files this run wrote, so read it instead of assuming `gateway/resources.yaml`; `ready`: whether the starter validates as written; `false` exits non-zero with the errors in `diagnostics`) |
 | `DoctorReport` | doctor (`ok`: every required tool passed; `stack`, `null` when there is none; `tools[]` with `required`, `found`, `version`, `minimum`, `ok` and `problem`, why a tool is not `ok`) |
 | `Inventory` | inventory (`environments[]` with `targets[]` and `waves[]`, each wave a list of target names) |
 | `Catalog` | catalog |
