@@ -18,10 +18,9 @@ model deliberately.
 
 ## Validation
 
-Dispatched workers follow the "Validation" section of the implementer brief: they run the local checks `AGENTS.md` names for the surface they change, report every check
-that could not run, and treat CI results for the exact pushed head SHA as the source of truth
-once the repository has a CI workflow. It has none yet, so until then they report validation
-as local evidence and state that no remote CI ran. Pending,
+Dispatched workers follow the "Validation" section of the implementer brief: they run `make check`
+and the targets `AGENTS.md` lists for the surface they change, report every check that could not run,
+and treat the `CI` workflow's results for the exact pushed head SHA as the source of truth. Pending,
 skipped, unavailable, or earlier-head checks are not evidence that a change passed. The
 controller owns post-push CI monitoring unless a worker is explicitly assigned a CI repair or
 shepherd round, and never reports build/test success without matching remote evidence.
@@ -186,9 +185,8 @@ prompt. Keep the role pin above, then state that this round is read-only:
 
 List the specific risks to check for this change, such as semantic equivalence with the code it
 replaces, catalog-source accuracy, secret handling, the ADR boundaries, and docs parity. The
-reviewer is read-only: it reads CI results for the exact head when a workflow exists (none
-does yet) and runs no command that
-writes to the worktree. After the worker exits, confirm that its worktree is unchanged
+reviewer is read-only: it reads CI results for the exact head and runs no command that writes to the
+worktree. After the worker exits, confirm that its worktree is unchanged
 (`git status --short` is empty and `HEAD` is still the reviewed SHA). Then verify every finding
 against the code yourself before acting on it. A finding is evidence, not an instruction.
 

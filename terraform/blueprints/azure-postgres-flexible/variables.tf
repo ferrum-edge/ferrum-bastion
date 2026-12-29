@@ -27,7 +27,7 @@ variable "region" {
 }
 
 variable "labels" {
-  description = "Tags for every resource; ownership tags are always added."
+  description = "Tags for every resource that supports them; ownership tags are always added."
   type        = map(string)
   default     = {}
 }

@@ -6,11 +6,93 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Documentation
+### Added
 
+- [Stack file reference](docs/stack-file.md): every field of `ferrum-stack.yaml` with type, default and effect, and
+  an example per secret source. It is generated from the descriptions in the JSON Schema (`make docs`).
+- `validate` warns (BST-3089) when `frontendTls`, `admin.tls` or `grpcTls` sets `caFile`: no target type uses it.
+  The stack still deploys as before.
+- The sample `kubernetes/manifests/externalsecrets/externalsecrets.yaml` has the three Secrets that the
+  `distributed` values profile reads: `ferrum-edge-dp-credentials`, `ferrum-cp-grpc-tls` and `ferrum-cp-grpc-ca`
+  (`ca.crt` only).
+- Each Terraform blueprint README has an "Operator permissions" section: what the identity that runs OpenTofu or
+  Terraform needs, with the condition for each optional part. `terraform/README.md` lists the permissions for the state
+  backend. The lists follow from the resources and were not tried on a real account.
+- The Azure and Google Cloud Terraform modules have READMEs with their inputs, outputs and an example.
+
+### Changed
+
+- The [CLI reference](cli/README.md#diagnostics) lists every diagnostic code, and the
+  [render contract](docs/architecture/render-contract.md) every parameter that the CLI writes.
+- `gitops/gitforgeops/bootstrap.sh --stack FILE` takes the Edge namespace from `products.edge.namespace`. A
+  `--namespace` that contradicts the stack is refused (exit 2); before, it was only noted, and without the option
+  the script used `ferrum` whatever the stack said. When a requested environment overrides the namespace, directly or
+  through `inherits`, the script stops with exit 2, unless `--namespace` gives the one that all requested environments
+  have. It also refuses a stack in which the namespace variable of an instance fleet (`ferrum_namespace` of
+  `aws-vm-fleet`, `namespace` of `azure-vmss-fleet` and `gcp-mig-fleet`; `ferrum` when unset) differs from the Edge
+  namespace of its environment.
+- `validate` refuses two `vm.hosts` entries with the same name in one target (BST-1012): the inventory kept only the
+  last address, and acceptance and `status` used the first. List all groups of a host in one entry. `destroy` still
+  works with such a stack.
+- `integrations/migration/onboard.sh` takes the container path when `--eval-network`, `--edge-image`, `--mount`,
+  `--secret-env-file` or a `--ready-timeout` below 10 is given, because the `ferrum-bastion` path cannot apply
+  them; before, it dropped them. `--deploy-via bastion` together with one of them is refused (exit 2). On the
+  `ferrum-bastion` path, a given `--ready-timeout` is passed on as `--timeout`.
+- `onboard.sh` also takes the container path when the conversion has a setting that a Compose target ignores, for example
+  `FERRUM_TRUSTED_PROXIES`; before, the `ferrum-bastion` path dropped it. `--deploy-via bastion` is then refused
+  (exit 6).
+- The Google Cloud `network` module, and with it `gcp-mig-fleet`, refuses `existing_subnetwork_self_link` without
+  `existing_network_self_link`. Before, the plan was accepted and created a new VPC next to the existing subnetwork.
 - [Making a release](docs/guides/releasing.md) and the [implementation status](docs/STATUS.md) record that 1.5.0 was
   published, and that the job which creates the draft release, corrected after 1.4.0, passed. The
   [website notes](docs/website-integration.md) describe the 1.5.0 product page.
+
+### Fixed
+
+- With `products.anvil.acceptance`, a VM target in cp-dp mode could be tested at a control-plane host, which has no
+  proxy listener. Acceptance and the `proxyUrl` of `status` now use the first host that runs the proxy. A target with
+  only control planes, with `vm.inventoryFile`, or with a blueprint fleet that has `enable_http_listener: false`, is
+  reported `skipped` with its own reason, and `doctor` asks for Anvil only when a selected target can have a proxy
+  address.
+- Anvil is no longer run against a VM target whose hosts did not pass `verify.yml` (ownership, a missing host, a changed
+  machine identity, a failed health check). Acceptance is reported `skipped`. The same holds when the deployed stack
+  lists the host that runs the proxy more than once with different addresses, which an earlier version accepted.
+- `proxyUrl`, acceptance and the control-plane URLs of data planes put an IPv6 host address in brackets.
+- Load tests of the CLI (`products.anvil.load.enabled` with `--allow-load-test`) get the caller's
+  `BASTION_ANVIL_OPENAPI`. Before, they always failed, because the variable did not reach the acceptance script. Without
+  it, the load test fails with a message that names it. A document that names `servers` for a path or an operation, or
+  has a path that does not start with `/`, is refused before Anvil starts, because its requests could go elsewhere than
+  to the gateway. This does not cover redirects: Anvil follows them, also to another host. The timeout of the
+  acceptance run now includes the requested duration of the load.
+- A failed Anvil acceptance run reports the reason that the acceptance script gives; it was empty before.
+- BST-6106 also says so when the value of `aws.jsonKey` is there but is not a string.
+- `onboard.sh --ready-timeout` reads a value with leading zeros as decimal.
+- Hints that named something that does not exist: BST-6112 gave 64 characters for a generated secret (it is 48),
+  BST-3076 named the role `dp` (it is `data-plane`), and BST-3017 named the AWS blueprint's variable for Azure and
+  Google Cloud fleets too. The BST-3076 hint now says that a data plane needs a VM control plane, and BST-3017 gives the
+  form that the AWS blueprint accepts.
+- The AWS load balancer example had the key `service` twice, so its type and annotations were lost. The AWS, Azure and
+  Google Cloud examples now turn frontend TLS on, without which the chart publishes no HTTPS or UDP port.
+- `onboard.sh` no longer writes a `caFile` that nothing reads into the evaluation stack.
+- When a host's ownership record lacks only the target (it is managed, names the same stack and environment, and the run
+  has a target), the refusal of the `ferrum_host` role suggests `-e bastion_adopt_legacy_target=true` instead of
+  `bastion_adopt_host=true`, which skips the whole comparison. The Ansible README and the role's argument specs describe
+  the target.
+- The stack-file fragment in the `azure-vmss-fleet` README left out the SSH key and the TLS secrets, so its plan was
+  refused. The fragments for AWS and Google Cloud show the database, admin and TLS secrets as well.
+- The documentation now says that the Azure and Google Cloud blueprints need OpenTofu or Terraform 1.11 and that
+  `doctor` does not check it, that Cloud SQL credentials are stored in two secrets, which Google Cloud resources
+  carry no labels, that blueprint-installed fleets do not get `spec.secrets`, and that `site.yml` restarts one
+  host at a time.
+- The documentation promised too much in four places. A native secret reference keeps only Edge's copy of that one value
+  off the host: Foundry and Nexus still get the values they share with Edge. Only resources that support tags or labels
+  carry the ownership tags. With `key_vault_access_scope = "vault"`, the Azure fleet identity can read the whole vault. An
+  existing identity that a fleet reuses keeps the permissions it already has.
+- The import examples for an existing network in the Azure and Google Cloud READMEs used names that made the plan replace
+  the network. They now use the names that the modules generate.
+- Where the teardown of the cloud qualification script asks you to look for resources that are left, it names two
+  searches, by the run label and by the generated resource names, because some Google Cloud resources carry no
+  labels. The AWS names include the one without a suffix and the shortened prefix that a long run label leads to.
 
 ## [1.5.0] - 2026-12-29
 

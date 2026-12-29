@@ -1120,9 +1120,7 @@ pub fn validate_nexus_key_length(what: &str, key: &str) -> Result<()> {
                 "{what} is too short for NEXUS_SECRET_KEY: Ferrum Nexus requires at least 32 characters (got {len})"
             ),
         )
-        .with_hint(
-            "supply a NEXUS_SECRET_KEY of at least 32 characters (or use `generate: {}`, which generates 64 characters)",
-        ));
+        .with_hint(crate::secrets::nexus_key_length_hint()));
     }
     Ok(())
 }
@@ -8591,6 +8589,8 @@ impl<'a> Executor<'a> {
     pub fn verify_target(&self, tc: &TargetCtx) -> Result<Vec<Check>> {
         let eff = self.ctx.eff;
         let t = &tc.target;
+        // Whether the machines are the deployed ones, as far as Bastion can tell.
+        let mut hosts_verified = true;
         let mut checks = Vec::new();
         let mut check = |name: &str, r: std::result::Result<String, String>| {
             let (ok, detail) = match r {
@@ -8826,38 +8826,41 @@ impl<'a> Executor<'a> {
                 expected.extend(hosts);
                 let missing: Vec<String> = expected.difference(&completed_names).cloned().collect();
                 let id_mismatch = vm_host_id_mismatch(&recorded_ids, &completed, &[]);
-                check(
-                    "playbook verify.yml",
-                    if let Some(err) = ext_err {
-                        Err(err)
-                    } else if !o.success() {
-                        Err(tail(&self.redactor, &o.stdout, 5))
-                    } else if completed.is_empty() {
-                        Err("ansible-playbook verify.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)".into())
-                    } else if !missing.is_empty() {
-                        Err(format!(
-                            "playbook verify.yml did not cover recorded VM host(s): {} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)",
-                            missing.join(", ")
-                        ))
-                    } else if let Some(mismatch) = id_mismatch {
-                        Err(format!(
-                            "{mismatch} (confirm the original machine is stopped and pass --accept-vm-host-id <host> on deploy/destroy to adopt the rebuilt machine)"
-                        ))
-                    } else {
-                        Ok("passed".into())
-                    },
-                );
+                let verified = if let Some(err) = ext_err {
+                    Err(err)
+                } else if !o.success() {
+                    Err(tail(&self.redactor, &o.stdout, 5))
+                } else if completed.is_empty() {
+                    Err("ansible-playbook verify.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)".into())
+                } else if !missing.is_empty() {
+                    Err(format!(
+                        "playbook verify.yml did not cover recorded VM host(s): {} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)",
+                        missing.join(", ")
+                    ))
+                } else if let Some(mismatch) = id_mismatch {
+                    Err(format!(
+                        "{mismatch} (confirm the original machine is stopped and pass --accept-vm-host-id <host> on deploy/destroy to adopt the rebuilt machine)"
+                    ))
+                } else {
+                    Ok("passed".into())
+                };
+                hosts_verified = verified.is_ok();
+                check("playbook verify.yml", verified);
             }
         }
         if eff.products.anvil.acceptance.unwrap_or(false) {
-            let (ok, skipped, detail) = match self.anvil(tc) {
+            // Nothing is sent to a machine that may not be the deployed one.
+            let result = if hosts_verified {
+                self.anvil(tc)
+            } else {
+                Err(AnvilError::NotRun(
+                    "the hosts did not pass the check `playbook verify.yml`, so they may not be the ones that were deployed",
+                ))
+            };
+            let (ok, skipped, detail) = match result {
                 Ok(d) => (true, false, d),
-                Err(Some(d)) => (false, false, d),
-                Err(None) => (
-                    false,
-                    true,
-                    "not run: the proxy has no address reachable from this machine (ClusterIP service); run integrations/anvil/run-acceptance.sh from inside the network".into(),
-                ),
+                Err(AnvilError::Failed(d)) => (false, false, d),
+                Err(AnvilError::NotRun(why)) => (false, true, format!("not run: {why}")),
             };
             checks.push(Check {
                 target: t.name.clone(),
@@ -8947,9 +8950,12 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Gateway proxy base URL reachable from this machine, when there is one.
-    pub fn proxy_url(&self, tc: &TargetCtx) -> Option<String> {
+    /// Gateway proxy base URL reachable from this machine, or why there is none.
+    pub fn proxy_url(&self, tc: &TargetCtx) -> std::result::Result<String, &'static str> {
         let t = &tc.target;
+        if let Some(why) = no_proxy_address(self.ctx.eff, t) {
+            return Err(why);
+        }
         match t.kind {
             TargetType::Compose => {
                 let c = t.compose.clone().unwrap_or_default();
@@ -8959,8 +8965,9 @@ impl<'a> Executor<'a> {
                 } else {
                     bind
                 };
-                Some(format!(
-                    "http://{host}:{}",
+                Ok(format!(
+                    "http://{}:{}",
+                    render::vm::url_host(&host),
                     c.ports.proxy_http.unwrap_or(8000)
                 ))
             }
@@ -8969,26 +8976,27 @@ impl<'a> Executor<'a> {
                 .endpoints(&t.name)
                 .into_iter()
                 .find(|e| e.name == "http" && !e.udp())
-                .map(|e| e.url("http")),
-            TargetType::Vm => {
-                t.vm.as_ref()
-                    .and_then(|v| v.hosts.first())
-                    .map(|h| format!("http://{}:8000", h.address))
-            }
-            TargetType::Kubernetes => None,
+                .map(|e| e.url("http"))
+                .ok_or("the infrastructure outputs name no http endpoint (gateway_endpoints)"),
+            TargetType::Vm => render::vm::proxy_host(self.ctx.eff, t)
+                .map(|h| format!("http://{}:8000", render::vm::url_host(&h.address))),
+            TargetType::Kubernetes => Err(IN_CLUSTER_PROXY),
         }
     }
 
-    /// Run the Anvil acceptance suite. `Err(None)`: cannot run from here (no reachable proxy
-    /// address); `Err(Some(reason))`: ran or tried to run, and failed.
-    fn anvil(&self, tc: &TargetCtx) -> std::result::Result<String, Option<String>> {
+    /// Run the Anvil acceptance suite.
+    fn anvil(&self, tc: &TargetCtx) -> std::result::Result<String, AnvilError> {
         let eff = self.ctx.eff;
-        let Some(url) = self.proxy_url(tc) else {
-            return Err(None);
+        let url = self.proxy_url(tc).map_err(AnvilError::NotRun)?;
+        let load = eff.products.anvil.load.clone().unwrap_or_default();
+        let document = if load.enabled.unwrap_or(false) && self.allow_load_test {
+            Some(load_suite(std::env::var(LOAD_SUITE).ok())?)
+        } else {
+            None
         };
         let files: Vec<_> = crate::embedded::under("integrations/anvil/").collect();
         if files.is_empty() {
-            return Err(Some(
+            return Err(AnvilError::Failed(
                 "integrations/anvil is not part of this ferrum-bastion build".into(),
             ));
         }
@@ -9007,6 +9015,9 @@ impl<'a> Executor<'a> {
                     Some(if f.executable { 0o700 } else { 0o600 }),
                 )?;
             }
+            if let Some(text) = &document {
+                write_atomic(&root.join(LOAD_COPY), text.as_bytes(), Some(0o600))?;
+            }
             let report = self
                 .ctx
                 .state
@@ -9014,43 +9025,243 @@ impl<'a> Executor<'a> {
                 .join("reports")
                 .join(&self.run_id)
                 .join(&tc.target.name);
-            let mut args = vec![
-                "--base-url".to_string(),
-                url.clone(),
-                "--report-dir".into(),
-                report.display().to_string(),
-            ];
-            let load = eff.products.anvil.load.clone().unwrap_or_default();
-            if load.enabled.unwrap_or(false) && self.allow_load_test {
-                args.extend([
-                    "--load".to_string(),
-                    "--i-am-authorized".into(),
-                    "--vus".into(),
-                    load.virtual_users.unwrap_or(1).to_string(),
-                    "--duration".into(),
-                    load.duration_seconds.unwrap_or(30).to_string(),
-                    "--max-rps".into(),
-                    load.max_requests_per_second.unwrap_or(10).to_string(),
-                ]);
-            }
-            let script = root.join("run-acceptance.sh");
-            self.probe(
-                &CommandSpec::new(&script.display().to_string(), args)
-                    .cwd(&root)
-                    .timeout(Duration::from_secs(3600)),
-            )
+            let load = document.as_ref().map(|_| &load);
+            self.probe(&acceptance_command(&root, &url, &report, load))
         })();
         let _ = std::fs::remove_dir_all(&root);
         match res {
             Ok(o) if o.success() => Ok(format!("passed against {url}")),
-            Ok(o) if o.status == Some(6) => Err(Some("anvil is not installed (exit 6)".into())),
-            Ok(o) => Err(Some(format!(
+            Ok(o) if o.status == Some(6) => {
+                Err(AnvilError::Failed("anvil is not installed (exit 6)".into()))
+            }
+            Ok(o) => Err(AnvilError::Failed(format!(
                 "exit {:?}: {}",
                 o.status,
-                tail(&self.redactor, &o.stdout, 3)
+                acceptance_failure(&self.redactor, &o)
             ))),
-            Err(e) => Err(Some(e.message)),
+            Err(e) => Err(AnvilError::Failed(e.message)),
         }
+    }
+}
+
+/// The variable of `integrations/anvil/run-acceptance.sh` that names the requests to send.
+const LOAD_SUITE: &str = "BASTION_ANVIL_OPENAPI";
+
+/// Bastion's copy of that document, beside its copy of the script: what was checked is what Anvil
+/// reads, also when the caller's file changes meanwhile.
+const LOAD_COPY: &str = "load-test.openapi";
+
+/// The most that Anvil reads of a document.
+const MAX_LOAD_SUITE: u64 = 32 * 1024 * 1024;
+
+/// The OpenAPI document of a load test from the caller's [`LOAD_SUITE`]. The bundled suite has no
+/// real route, so the script refuses a load test without one. Refused when the document itself
+/// sends requests elsewhere than to the gateway under test. A redirect that the gateway answers
+/// with is out of its reach: Anvil follows it, also to another host, and has no switch against
+/// that for imported requests.
+fn load_suite(given: Option<String>) -> std::result::Result<String, AnvilError> {
+    let path = given.filter(|p| !p.is_empty()).ok_or_else(|| {
+        AnvilError::Failed(format!(
+            "the load test needs {LOAD_SUITE}, an OpenAPI document that names real routes of the gateway"
+        ))
+    })?;
+    let failed = |why: String| AnvilError::Failed(format!("{LOAD_SUITE} {why}"));
+    let path = std::path::absolute(&path)
+        .map_err(|e| failed(format!("is not a path: {e}")))?
+        .display()
+        .to_string();
+    let text = read_load_suite(&path).map_err(failed)?;
+    // JSON first, as Anvil does: YAML does not take every escape of a JSON string.
+    let doc: Value = serde_json::from_str(&text)
+        .or_else(|_| serde_norway::from_str(&text))
+        .map_err(|e| failed(format!("is neither JSON nor YAML: {path}: {e}")))?;
+    // Anvil also imports other formats, whose requests carry complete URLs. It knows XML and a curl
+    // command by the start of the text, whatever follows.
+    let start = text.trim_start_matches(|c: char| c.is_whitespace() || "\u{feff}$".contains(c));
+    let word = start.split_whitespace().next().unwrap_or_default();
+    let other = start.starts_with('<') || word.ends_with("curl") || word.ends_with("curl.exe");
+    if other || (doc.get("openapi").is_none() && doc.get("swagger").is_none()) {
+        return Err(failed(format!("is not an OpenAPI document: {path}")));
+    }
+    if let Some(why) = leaves_the_gateway(&doc) {
+        return Err(failed(format!("{why}: {path}")));
+    }
+    Ok(text)
+}
+
+/// The text of the file at `path`, or why there is none.
+fn read_load_suite(path: &str) -> std::result::Result<String, String> {
+    use std::io::Read as _;
+    let unreadable = |e: std::io::Error| format!("is not a readable file: {path}: {e}");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A pipe without a writer would block the open; it is refused below.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NONBLOCK.bits() as i32,
+    );
+    let file = options.open(path).map_err(unreadable)?;
+    if !file.metadata().map_err(unreadable)?.is_file() {
+        return Err(format!("is not a regular file: {path}"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LOAD_SUITE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > MAX_LOAD_SUITE {
+        return Err(format!(
+            "is larger than 32 MiB, the most that Anvil reads: {path}"
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("is not UTF-8 text: {path}"))
+}
+
+/// Why a request of an OpenAPI document would not go to the address that Anvil is given. Anvil
+/// appends the path to that address as it is written, and it sends the requests of a path or an
+/// operation with servers of its own to them. It follows the `$ref` of a path within the document
+/// and fetches no other.
+fn leaves_the_gateway(doc: &Value) -> Option<String> {
+    // The targets that were looked at, for all paths: many can refer to the same long chain.
+    let mut seen = BTreeSet::new();
+    for (route, item) in doc.get("paths")?.as_object()? {
+        if route.starts_with("x-") {
+            continue;
+        }
+        if !route.starts_with('/') {
+            return Some(format!(
+                "has the path {route}, and without a `/` at its start it could change the host or the port of the gateway under test"
+            ));
+        }
+        let mut at = format!("/paths/{}", crate::util::escape_pointer(route));
+        let mut item = item;
+        loop {
+            if let Some(servers) = servers_of(item, &at) {
+                return Some(format!(
+                    "names servers for the path {route} ({servers}), and its requests would go there instead of to the gateway under test; only `servers` at the top level of the document are allowed"
+                ));
+            }
+            let target = item
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix('#'))
+                .map(crate::util::percent_decode);
+            let Some((target, next)) = target.and_then(|t| doc.pointer(&t).map(|v| (t, v))) else {
+                break;
+            };
+            if !seen.insert(target.clone()) {
+                break;
+            }
+            (item, at) = (next, target);
+        }
+    }
+    None
+}
+
+/// Where the path item at `at` names servers: for all of its operations or for one. Anvil reads
+/// operations from these fields only, and an empty list counts as none.
+fn servers_of(item: &Value, at: &str) -> Option<String> {
+    let named = |v: &Value, at: String| {
+        let list = v.get("servers")?.as_array()?;
+        (!list.is_empty()).then(|| format!("{at}/servers"))
+    };
+    let methods = [
+        "get", "put", "post", "delete", "options", "head", "patch", "trace", "query",
+    ];
+    named(item, at.to_string())
+        .or_else(|| {
+            let mut fields = methods.iter().filter_map(|m| Some((m, item.get(m)?)));
+            fields.find_map(|(m, op)| named(op, format!("{at}/{m}")))
+        })
+        .or_else(|| {
+            let at = format!("{at}/additionalOperations");
+            let mut more = item.get("additionalOperations")?.as_object()?.iter();
+            more.find_map(|(m, op)| named(op, format!("{at}/{}", crate::util::escape_pointer(m))))
+        })
+}
+
+/// The command of an acceptance run from the copy of the suite in `root`, with the load test of
+/// [`LOAD_COPY`] when one is requested.
+fn acceptance_command(
+    root: &Path,
+    url: &str,
+    report: &Path,
+    load: Option<&crate::model::AnvilLoad>,
+) -> CommandSpec {
+    let mut args = vec![
+        "--base-url".to_string(),
+        url.to_string(),
+        "--report-dir".into(),
+        report.display().to_string(),
+    ];
+    let mut timeout = Duration::from_secs(3600);
+    if let Some(load) = load {
+        let duration = load.duration_seconds.unwrap_or(30);
+        // The load runs after the acceptance run and for all of its duration.
+        timeout += Duration::from_secs(duration.into());
+        args.extend([
+            "--load".to_string(),
+            "--i-am-authorized".into(),
+            "--vus".into(),
+            load.virtual_users.unwrap_or(1).to_string(),
+            "--duration".into(),
+            duration.to_string(),
+            "--max-rps".into(),
+            load.max_requests_per_second.unwrap_or(10).to_string(),
+        ]);
+    }
+    let script = root.join("run-acceptance.sh");
+    let spec = CommandSpec::new(&script.display().to_string(), args)
+        .cwd(root)
+        .timeout(timeout);
+    match load {
+        Some(_) => spec.env(LOAD_SUITE, root.join(LOAD_COPY).display().to_string()),
+        None => spec,
+    }
+}
+
+/// What a failed acceptance run says about itself: the script's own messages, which it writes to
+/// stderr with its name (a usage error is followed by the usage text), or else the last output.
+fn acceptance_failure(redactor: &Redactor, out: &CommandOutput) -> String {
+    let stderr = redactor.redact(&out.stderr);
+    let own: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("run-acceptance: "))
+        .collect();
+    if own.is_empty() {
+        return tail(redactor, &format!("{}\n{}", out.stdout, out.stderr), 3);
+    }
+    own[own.len().saturating_sub(3)..].join("\n")
+}
+
+/// Why Anvil acceptance did not pass.
+enum AnvilError {
+    /// Bastion has no address to test, or may not send anything to it; the reason.
+    NotRun(&'static str),
+    /// It ran, or tried to run, and failed; the reason.
+    Failed(String),
+}
+
+const IN_CLUSTER_PROXY: &str = "the proxy has no address reachable from this machine (ClusterIP service); run integrations/anvil/run-acceptance.sh from inside the network";
+
+/// Why the stack alone rules out a proxy address for `t` that this machine can test; `None` when
+/// the target can have one.
+pub fn no_proxy_address(
+    eff: &crate::model::Effective,
+    t: &crate::model::Target,
+) -> Option<&'static str> {
+    match t.kind {
+        TargetType::Kubernetes => Some(IN_CLUSTER_PROXY),
+        TargetType::Vm if !render::vm::edge_roles(eff, t).1 => {
+            Some("the target runs only control planes, which have no proxy listener")
+        }
+        TargetType::Vm if t.vm.as_ref().is_some_and(|v| v.inventory_file.is_some()) => Some(
+            "the hosts are in vm.inventoryFile, from which Bastion takes no proxy address; run integrations/anvil/run-acceptance.sh --base-url http://<gateway host>:8000 --report-dir ./anvil-report",
+        ),
+        TargetType::Vm if render::infra::no_http_listener(t) => Some(
+            "the fleet has no plaintext listener (infrastructure.variables.enable_http_listener: false), and Bastion tests no other; run integrations/anvil/run-acceptance.sh --base-url https://<gateway host> --report-dir ./anvil-report",
+        ),
+        TargetType::Vm | TargetType::Compose => None,
     }
 }
 
@@ -9069,12 +9280,11 @@ impl Endpoint {
     }
 
     pub fn url(&self, scheme: &str) -> String {
-        let host = if self.address.contains(':') {
-            format!("[{}]", self.address)
-        } else {
-            self.address.clone()
-        };
-        format!("{scheme}://{host}:{}/", self.port)
+        format!(
+            "{scheme}://{}:{}/",
+            render::vm::url_host(&self.address),
+            self.port
+        )
     }
 }
 
@@ -10055,6 +10265,182 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("expected an error"));
         assert_eq!(e.code, "BST-6001");
+    }
+
+    /// A load test runs after the acceptance run, which keeps its own time.
+    #[test]
+    fn the_acceptance_command_has_time_for_the_load() {
+        let command = |load: Option<u32>| {
+            let load = load.map(|seconds| crate::model::AnvilLoad {
+                duration_seconds: Some(seconds),
+                ..Default::default()
+            });
+            acceptance_command(
+                Path::new("/suite"),
+                "http://gw:8000",
+                Path::new("/reports"),
+                load.as_ref(),
+            )
+        };
+        let plain = command(None);
+        assert_eq!(plain.timeout, Duration::from_secs(3600));
+        assert!(!plain.args.iter().any(|a| a == "--load"), "{plain:?}");
+        // The longest duration that the schema accepts.
+        let longest = command(Some(3600));
+        assert_eq!(longest.timeout, Duration::from_secs(7200));
+        let at = longest.args.iter().position(|a| a == "--duration").unwrap();
+        assert_eq!(longest.args[at + 1], "3600");
+        assert_eq!(command(Some(30)).timeout, Duration::from_secs(3630));
+    }
+
+    /// The load must reach the gateway under test: servers of a path or an operation would win.
+    #[test]
+    fn a_load_test_document_sends_every_request_to_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("routes");
+        let load = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            match load_suite(Some(file.display().to_string())) {
+                Ok(read) => {
+                    assert_eq!(read, text);
+                    None
+                }
+                Err(AnvilError::Failed(why)) => Some(why),
+                Err(AnvilError::NotRun(why)) => panic!("{why}"),
+            }
+        };
+        let other = "servers: [{url: 'https://other.example.com'}]";
+        let referenced = |r: &str, item: &str| {
+            format!(
+                "openapi: 3.1.0\npaths: {{/orders: {{$ref: '{r}'}}}}\ncomponents: {{pathItems: {{a/b c: {item}}}}}\n"
+            )
+        };
+        for (text, at) in [
+            (
+                format!("openapi: 3.0.3\npaths: {{/orders: {{{other}, get: {{}}}}}}\n"),
+                "/paths/~1orders/servers",
+            ),
+            (
+                format!("openapi: 3.0.3\npaths: {{/orders: {{get: {{{other}}}}}}}\n"),
+                "/paths/~1orders/get/servers",
+            ),
+            (
+                format!(
+                    "openapi: 3.2.0\npaths: {{/orders: {{additionalOperations: {{PURGE: {{{other}}}}}}}}}\n"
+                ),
+                "/paths/~1orders/additionalOperations/PURGE/servers",
+            ),
+            (
+                referenced(
+                    "#/components/pathItems/a~1b%20c",
+                    &format!("{{get: {{{other}}}}}"),
+                ),
+                "/components/pathItems/a~1b c/get/servers",
+            ),
+            // The end of a chain that another path has followed in part.
+            (
+                format!(
+                    "openapi: 3.1.0\npaths:\n  /a: {{$ref: '#/components/pathItems/a'}}\n  /orders: {{$ref: '#/components/pathItems/b'}}\ncomponents:\n  pathItems:\n    a: {{get: {{}}}}\n    b: {{$ref: '#/components/pathItems/c'}}\n    c: {{{other}}}\n"
+                ),
+                "/components/pathItems/c/servers",
+            ),
+            // JSON, with a character that a YAML parser does not take in this form.
+            (
+                r#"{"openapi": "3.0.3", "info": {"title": "\ud83d\ude80"}, "paths": {"/orders": {"get": {"servers": [{"url": "https://other.example.com"}]}}}}"#
+                    .to_string(),
+                "/paths/~1orders/get/servers",
+            ),
+        ] {
+            let why = load(&text).unwrap_or_else(|| panic!("accepted: {text}"));
+            assert!(why.contains(&format!("the path /orders ({at})")), "{why}");
+        }
+        for text in [
+            format!("openapi: 3.0.3\n{other}\npaths: {{/orders: {{get: {{}}}}}}\n"),
+            "swagger: '2.0'\npaths: {/orders: {get: {}}}\n".into(),
+            // Fields that Anvil reads no operation from, and a list that names no server.
+            format!("openapi: 3.0.3\npaths: {{x-docs: {{{other}}}, /orders: {{x-monitoring: {{{other}}}, get: {{servers: []}}}}}}\n"),
+            // Not servers of the operation, but data that it takes.
+            "openapi: 3.0.3\npaths: {/orders: {post: {requestBody: {content: {application/json: {example: {servers: [a]}}}}}}}\n".into(),
+            referenced("#/components/pathItems/a~1b%20c", "{get: {}}"),
+            // References that lead nowhere, or back.
+            referenced("#/paths/~1orders", "{}"),
+            referenced("other.yaml", "{}"),
+        ] {
+            assert_eq!(load(&text), None, "{text}");
+        }
+        for (text, why) in [
+            ("log: {entries: []}\n", "not an OpenAPI document"),
+            // Anvil reads a curl command.
+            (
+                "$ curl : https://other.example.com\nopenapi: 3.0.3\n",
+                "not an OpenAPI document",
+            ),
+            // http://gateway:80 and this path would be port 8080.
+            (
+                "openapi: 3.0.3\npaths: {80/orders: {get: {}}}\n",
+                "has the path 80/orders, and without a `/` at its start",
+            ),
+            ("a: b: c\n", "neither JSON nor YAML"),
+        ] {
+            let found = load(text).unwrap_or_else(|| panic!("accepted: {text}"));
+            assert!(found.contains(why), "{found}");
+        }
+    }
+
+    /// Every path refers to the start of the same chain: each reference is followed once.
+    #[test]
+    fn a_shared_chain_of_references_is_followed_once() {
+        let (paths, links) = (4000, 4000);
+        let link = |i: usize| serde_json::json!({"$ref": format!("#/items/{i}")});
+        let doc = serde_json::json!({
+            "paths": (0..paths).map(|i| (format!("/{i}"), link(0))).collect::<serde_json::Map<_, _>>(),
+            "items": (1..=links).map(link).collect::<Vec<_>>(),
+        });
+        let begin = std::time::Instant::now();
+        assert_eq!(leaves_the_gateway(&doc), None);
+        assert!(begin.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Refused before a byte beyond the limit is kept, and without waiting for a writer.
+    #[test]
+    fn a_load_test_document_is_a_regular_file_of_limited_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let why = |path: &Path| match load_suite(Some(path.display().to_string())) {
+            Err(AnvilError::Failed(why)) => why,
+            _ => panic!("accepted: {}", path.display()),
+        };
+        let large = dir.path().join("large");
+        let file = std::fs::File::create(&large).unwrap();
+        file.set_len(MAX_LOAD_SUITE + 1).unwrap();
+        assert!(why(&large).contains("is larger than 32 MiB"));
+        // At the limit it is read, and refused for its content.
+        file.set_len(MAX_LOAD_SUITE).unwrap();
+        assert!(why(&large).contains("is neither JSON nor YAML"));
+        #[cfg(unix)]
+        {
+            assert!(why(dir.path()).contains("is not a regular file"));
+            let pipe = dir.path().join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.unwrap().success());
+            assert!(why(&pipe).contains("is not a regular file"));
+        }
+    }
+
+    #[test]
+    fn a_failed_acceptance_run_reports_the_messages_of_the_script() {
+        let r = Redactor::new();
+        r.add("s3cr3t-value-0123456789");
+        let mut out = CommandOutput::failed(
+            3,
+            "run-acceptance: not a readable file: /x/s3cr3t-value-0123456789\nusage: a\n b\n c\ncaps: d\n",
+        );
+        let why = acceptance_failure(&r, &out);
+        assert!(why.starts_with("not a readable file: /x/"), "{why}");
+        assert!(!why.contains("s3cr3t") && !why.contains("usage"), "{why}");
+        // Nothing from the script itself: the last output, from either stream.
+        out.stdout = "one\ntwo\n".into();
+        out.stderr = "three\nfour\n".into();
+        assert_eq!(acceptance_failure(&r, &out), "two\nthree\nfour");
     }
 
     #[test]

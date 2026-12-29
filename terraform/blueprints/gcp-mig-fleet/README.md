@@ -5,10 +5,10 @@ Network Load Balancer, which is backend-service based. It installs the official 
 (sha256 verified) through the shared cloud-init module and can add a Cloud DNS A record.
 
 Composition:
-- [`network`](../../modules/gcp/network) (brownfield first; creates a VPC, subnetwork and Cloud NAT only when missing)
-- [`edge-mig-fleet`](../../modules/gcp/edge-mig-fleet) (service account, secret IAM, instance template, MIG, load balancer, firewall)
-- [`dns`](../../modules/gcp/dns) (optional)
-- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init)
+- [`network`](../../modules/gcp/network/README.md) (brownfield first; creates a VPC, subnetwork and Cloud NAT only when missing)
+- [`edge-mig-fleet`](../../modules/gcp/edge-mig-fleet/README.md) (service account, secret IAM, instance template, MIG, load balancer, firewall)
+- [`dns`](../../modules/gcp/dns/README.md) (optional)
+- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init/README.md)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/gcp/run.sh`), checkov and trivy. No real-project run is recorded (ADR-0009).
@@ -23,24 +23,57 @@ The rendered layout, common variables and outputs are the same as in
 - `database_url_secret_ref`: the `FERRUM_DB_URL_GCP` reference, or null.
 - `ansible_inventory`
 
-Credentials come from Application Default Credentials on the runner (`gcloud auth
-application-default login`, or a CI workload identity). Bastion never stores them.
+The CLI reads only `gateway_endpoints`; the other two are for you.
+
+It needs OpenTofu or Terraform >= 1.11. Credentials come from Application Default Credentials on the
+runner (`gcloud auth application-default login`, or a CI workload identity). Bastion never stores
+them.
 
 Labels are sanitized to GCP rules: lowercase `[a-z0-9_-]`, at most 63 characters, keys start with
 a letter. `managed-by`, `bastion-stack`, `bastion-environment` and (with `target_name`) `bastion-target` are always added and cannot be
-overridden. `name_prefix` is limited to 24 characters, because the service account ID
+overridden. Only the instance template and its disks, the external address and the forwarding rules
+take labels. Find the rest (network, Cloud NAT, health checks, MIG, backend services, firewall rules,
+service account) by the name prefix `<name_prefix>-`. `name_prefix` is limited to 24 characters,
+because the service account ID
 `<prefix>-edge` must fit in 30.
+
+## Operator permissions
+
+What the identity that runs OpenTofu or Terraform needs, besides access to the state backend
+([`terraform/README.md`](../../README.md#state-backend-permissions)). "Manage" means create, read,
+change, tag and delete. The list follows from the resources and data sources of this blueprint and
+the calls of the Google provider. It has not been tried with a restricted identity on a real project
+(ADR-0009).
+
+| Scope | Role or permission | When |
+|---|---|---|
+| `project_id` | `roles/compute.instanceAdmin.v1`: instance template and MIG | always |
+| `project_id` | `roles/compute.loadBalancerAdmin`: address, forwarding rules, backend services, health checks | always |
+| `project_id` | `roles/compute.securityAdmin`: firewall rules | always |
+| `project_id` | `roles/compute.networkAdmin`: VPC, subnetwork, router and Cloud NAT. It contains the permissions of `loadBalancerAdmin` used here. | `existing_network_self_link` or `existing_subnetwork_self_link` is null, or `create_cloud_nat = true` |
+| The account in `existing_service_account_email` | `roles/iam.serviceAccountUser`: attach it to the instances | it is set (recommended) |
+| `project_id` | `roles/iam.serviceAccountCreator`, `roles/iam.serviceAccountDeleter` and `roles/iam.serviceAccountUser` | `existing_service_account_email` is null |
+| Each secret in `edge_secrets` | A custom role with `secretmanager.secrets.getIamPolicy` and `secretmanager.secrets.setIamPolicy`: grant the fleet read access | `edge_secrets` is not empty |
+| The managed zone, in `dns_project_id` | `roles/dns.admin` | `dns_managed_zone` is set |
+
+- Prefer a service account made beforehand. An account that does not exist yet cannot carry a grant,
+  so `roles/iam.serviceAccountUser` would have to cover every account of the project.
+- The run itself reads no secret value; only the fleet's service account does.
+  `roles/secretmanager.admin` would work in place of the custom role, but it can read the values.
 
 ## Brownfield first
 
 | You already have | Pass | The blueprint then |
 |---|---|---|
-| VPC and subnetwork | `existing_network_self_link`, `existing_subnetwork_self_link` | Creates no network resource. The subnetwork needs egress (Cloud NAT) for the binary download; Private Google Access is enough for Secret Manager. |
+| VPC and subnetwork | `existing_network_self_link`, `existing_subnetwork_self_link` | Creates no network resource by default; `create_cloud_nat = true` adds a router and Cloud NAT for that subnetwork. The subnetwork needs egress (Cloud NAT) for the binary download; Private Google Access is enough for Secret Manager. |
 | A VPC only | `existing_network_self_link` | Adds a subnetwork (Private Google Access, flow logs) and Cloud NAT for it |
-| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret. The Compute Engine (`-compute@developer.gserviceaccount.com`) and App Engine (`@appspot.gserviceaccount.com`) default service accounts are refused: they may hold the project Editor role |
+| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret, and the permissions it already has stay in force. The Compute Engine (`-compute@developer.gserviceaccount.com`) and App Engine (`@appspot.gserviceaccount.com`) default service accounts are refused: they may hold the project Editor role |
 | Secrets in another project | `edge_secrets = { X = { secret = "...", project = "..." } }` | Binds the accessor role in that project, on that secret only |
 | A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`), `dns_record_replaces_existing = true` | Manages one A record set, replacing one of that name (see below) |
 | Nothing | (defaults) | Creates a custom-mode VPC, a /24 subnetwork and Cloud NAT |
+
+The VPC and the subnetwork must be in `project_id`, because the firewall rules are created there. A
+Shared VPC of another project is not supported.
 
 The DNS record is authoritative. The zone is only referenced, but the A record set named
 `dns_record_name` is managed as a whole by `google_dns_record_set`: Bastion does not check the
@@ -56,13 +89,16 @@ Adopt instead of reference:
 ```hcl
 import {
   to = module.network.google_compute_network.this[0]
-  id = "projects/shop-prod-net/global/networks/shop"
+  id = "projects/shop-prod-edge/global/networks/shop-prod-vpc"
 }
 import {
   to = module.fleet.google_compute_address.edge
   id = "projects/shop-prod-edge/regions/europe-west1/addresses/shop-prod-edge"
 }
 ```
+
+The names must be the generated ones (`<name_prefix>-vpc`, `<name_prefix>-edge`), or the plan replaces
+the resources. Reference a VPC with another name through `existing_network_self_link`.
 
 ## Secrets and identity
 
@@ -215,7 +251,8 @@ and updates replace instances.
 ## Example
 
 `terraform.tfvars.example` is a brownfield, database-mode example with HTTP/3 on (frontend TLS
-from Secret Manager).
+from Secret Manager). The equivalent stack-file fragment (Bastion sets the common variables, HTTP/3
+included, and `mode` from `products.edge.mode`, here `database`):
 
 ```yaml
 infrastructure:
@@ -224,10 +261,20 @@ infrastructure:
   ownership: managed
   variables:
     project_id: shop-prod-edge
-    existing_network_self_link: projects/shop-prod-net/global/networks/shop
-    existing_subnetwork_self_link: projects/shop-prod-net/regions/europe-west1/subnetworks/edge
+    existing_network_self_link: projects/shop-prod-edge/global/networks/shop
+    existing_subnetwork_self_link: projects/shop-prod-edge/regions/europe-west1/subnetworks/edge
     proxy_ingress_cidrs: [0.0.0.0/0]
+    edge_secrets:
+      FERRUM_DB_URL: { secret: ferrum-edge-db-url }
+      FERRUM_ADMIN_JWT_SECRET: { secret: ferrum-admin-jwt }
+      FERRUM_FRONTEND_TLS_CERT_SOURCE: { secret: edge-tls-cert }
+      FERRUM_FRONTEND_TLS_KEY_SOURCE: { secret: edge-tls-key }
 ```
+
+The two TLS secrets are for the HTTPS listener, which is on by default, and for HTTP/3. HTTP/3 also
+needs `products.edge.http3: true` and `products.edge.frontendTls` in the stack file (BST-3013). For an
+HTTP-only fleet, leave `products.edge.http3` off, set `enable_https_listener: false` and leave the TLS
+secrets out.
 
 ## Cost drivers
 
@@ -236,7 +283,7 @@ infrastructure:
 | Compute | 2 × e2-standard-2, 20 GB pd-balanced | `machine_type`, `target_size`; surge instances during updates |
 | Forwarding rules | 1 (2 with HTTP/3) | Hourly per rule plus data processed |
 | External IP | 1 static | Billed while reserved |
-| Cloud NAT | created subnetwork only | Per VM-hour plus per-GB processing |
+| Cloud NAT | created subnetwork only; an existing one with `create_cloud_nat = true` | Per VM-hour plus per-GB processing |
 | Logging | on | Firewall logs (all metadata), backend logs at sample rate 1.0, health-check logs, VPC flow logs (0.5): Cloud Logging ingestion can dominate at high traffic |
 | Secret Manager | per access | One access per secret per instance start |
 | Cloud DNS | optional | Zone and queries |

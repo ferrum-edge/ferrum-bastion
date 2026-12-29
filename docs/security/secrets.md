@@ -7,7 +7,8 @@ The rules are in ADR-0006; this page describes what the CLI does today.
 
 - In `ferrum-stack.yaml` a secret is a **reference** with exactly one source: `generate`, `env`, `file`,
   `kubernetes`, `externalSecret`, `aws`, `azure`, `gcp`, `vault` or `sops`. No value is ever written in
-  the stack file.
+  the stack file. The [stack file reference](../stack-file.md#secret-reference) lists the fields of
+  each source, with an example.
 - Values are resolved only during `deploy`/`apply`, and only for the products that use them.
 - A value never appears in:
   - command-line arguments;
@@ -37,8 +38,15 @@ every secret value. On Kubernetes they also check that no Secret carries a
 | Terraform/OpenTofu | Blueprints use provider-managed secrets (for example the RDS-managed master password) and write references, not values. | Your state backend. It must be encrypted, because providers can still record sensitive attributes. |
 
 Edge reads `_AWS`, `_AZURE`, `_GCP` and `_VAULT` references natively. When a stack uses one of those
-sources for an Edge credential, the VM and blueprint paths pass the reference and the value never
-touches the host disk. Foundry and Nexus read secrets only from environment variables.
+sources for an Edge credential, a VM target with hosts (Ansible) gives Edge the reference, not the
+value. Foundry and Nexus read secrets only from environment variables, so a credential they share with
+Edge is still written as a value to their own secrets file on the host: the admin JWT key for both,
+and for Nexus also the metrics bearer token.
+
+Bastion does not deliver `spec.secrets` to a fleet that a blueprint installs (BST-3073, a warning).
+Give those instances their references in the target's `infrastructure.variables` instead:
+`edge_secret_env` on AWS, `edge_secrets` on Azure and Google Cloud
+([fleets](../guides/fleet-and-cloud.md#instances-a-blueprint-creates-aws-azure-google-cloud)).
 
 ## Generated values
 
@@ -46,6 +54,9 @@ touches the host disk. Foundry and Nexus read secrets only from environment vari
   `.bastion/secrets/<stack>/<env>/generated.env` (directory 0700, file 0600), for every target
   type, Kubernetes included, so later deploys reuse it. On Kubernetes the Secret is also created
   only if it does not exist. A later deploy never rotates it.
+- A generated value has 48 alphanumeric characters (`foundryOidcCookieSecret`: 32).
+  `generate: {length: N}` sets another length, from 32 to 128; it has no effect on a value that already
+  exists. For `foundryOidcCookieSecret`, `validate` refuses a length oauth2-proxy cannot use (BST-3087).
 - Generated TLS for Kubernetes (`frontendTls`/`admin.tls` `mode: generated`) is issued by the CLI. The
   Secret holds `ca.crt`, `tls.crt` and `tls.key`. The CA private key is discarded right after
   issuance; nothing is written under `.bastion/`. Use `existing` or `cert-manager` for certificates

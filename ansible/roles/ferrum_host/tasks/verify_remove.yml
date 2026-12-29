@@ -1,6 +1,7 @@
 # Ownership check of playbooks/remove.yml (read-only). A host with an ownership record
 # (bastion.json) is removed only when the record names this stack, environment and target
-# (verify.yml), its recorded Ferrum groups are covered by the current inventory, and every product
+# (verify.yml, with its exception for a record without a target),
+# its recorded Ferrum groups are covered by the current inventory, and every product
 # data directory configured for removal is verified by:
 #   - Era-1 finalized binding (realpath + .bastion-id token),
 #   - Era-2 prior {dev, ino} binding (matching realpath + dev/ino, or matching ino + non-symlinked

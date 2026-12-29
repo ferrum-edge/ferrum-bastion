@@ -22,6 +22,7 @@ nothing and the engine must already be there.
 | `playbooks/upgrade.yml` | Ownership check, then rolling upgrade: CP one at a time, then gateways/DPs (`serial`, default 1), health gate per host, `max_fail_percentage: 0` |
 | `playbooks/remove.yml` | Removes what Bastion installed; needs `-e bastion_remove_confirm=<environment>` |
 | `playbooks/drift.yml` | `site.yml` in check mode; refuses to run without `--check` |
+| `playbooks/identify.yml` | Read-only: reports each host's machine identity and the state of an installed Nexus key; the CLI runs it before it changes a host |
 | `roles/ferrum_host` | Packages, time sync, kernel and file-descriptor tuning, `/etc/ferrum/bastion.json` |
 | `roles/ferrum_container_runtime` | Docker CE from Docker's repositories (key fingerprint checked) or Podman |
 | `roles/ferrum_edge` | Edge from the sha256-verified release binary (default) or the digest-pinned image |
@@ -59,6 +60,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | Variable | Default | Meaning |
 |---|---|---|
 | `bastion_stack`, `bastion_environment` | required | Recorded in `/etc/ferrum/bastion.json`; `remove.yml` acts only on matching hosts |
+| `bastion_target` | empty | Target name, recorded and compared like the stack and environment. By hand, set it when a host's record names a target |
 | `ferrum_edge_version` | `1.5.0` | Edge release |
 | `ferrum_edge_install_method` | `binary` | `binary` or `container` |
 | `ferrum_edge_binary_url` | GitHub release | Asset URL, or a base URL ending in `/` (the role appends `ferrum-edge-linux-<arch>`) |
@@ -74,6 +76,7 @@ ones, to avoid "Could not match supplied host pattern" warnings.
 | `ferrum_nexus_image` | — (required) | Nexus image; Nexus publishes none |
 | `bastion_lock_digest` | — | Optional: recorded as `lockDigest` in `bastion.json` |
 | `bastion_adopt_host` | `false` | Pass once as `-e bastion_adopt_host=true` to take over a host recorded for another stack or environment, or a host without a record that already holds a Ferrum installation (see Operations); the CLI never sets it |
+| `bastion_adopt_legacy_target` | `false` | Pass once as `-e bastion_adopt_legacy_target=true` to accept a record of this stack and environment that names no target (see Operations). The CLI never sets it; it lists the hosts an earlier run of its own verified in `bastion_adopt_legacy_target_hosts` |
 
 Role defaults (`roles/*/defaults/main.yml`) document everything else, for example
 `ferrum_foundry_admin_url`, `ferrum_foundry_auth_mode`, `ferrum_nexus_public_url` (required),
@@ -109,11 +112,12 @@ in task output or `--diff`. Required secrets are checked by name before anything
 | `NEXUS_DB_URL` | Nexus `NEXUS_DB_URL` | Nexus with postgres/mysql/mongodb |
 | `NEXUS_SMTP_PASSWORD` | Nexus `NEXUS_SMTP_PASSWORD` | optional |
 
-Edge can avoid secrets on disk with its native references: set `ferrum_edge_secret_refs`, for
+Edge can read secrets through native references instead: set `ferrum_edge_secret_refs`, for
 example `{FERRUM_DB_URL: {aws: "arn:aws:secretsmanager:…"}}`, which writes `FERRUM_DB_URL_AWS=…`
 (suffixes `_VAULT`, `_AWS`, `_AZURE`, `_GCP`) and skips `BASTION_SECRET_EDGE_DB_URL`. Provider
 credentials come from the instance identity or `ferrum_edge_env`. Foundry and Nexus read secrets
-from the environment only (no `_FILE` or reference support upstream).
+from the environment only (no `_FILE` or reference support upstream), so they need the admin JWT key
+(and Nexus the metrics bearer token) as a value even when Edge gets a reference.
 
 A secret that is unset on a later run is removed from the secrets file (the file is declarative).
 
@@ -171,9 +175,9 @@ installer per host: re-rendered user data no longer applies to it.
   file, and the validated swap replaces it with a new file that a running container never sees,
   so a SIGHUP alone would keep serving the previous document. Every run also restarts a running
   container whose mounted document is not the live file (for example after an earlier run that
-  only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` has no `serial`, so a
-  document change restarts every container-method gateway of the run at once; use
-  `--limit`/batches yourself if your load balancer needs some gateways up during the change. An invalid document, or a
+  only sent SIGHUP, or one interrupted before its handlers ran). `site.yml` restarts the
+  container-method gateways one host at a time, each ready before the next, unless
+  `-e bastion_deploy_serial` widens the batches (see below). An invalid document, or a
   missing `ferrum_edge_config_src`, fails the run and leaves the live file, the binary, the unit,
   the settings files and the running service untouched, so the service still restarts on its
   previous configuration. The staged binary runs from `ferrum_edge_download_dir`
@@ -190,12 +194,19 @@ installer per host: re-rendered user data no longer applies to it.
   first and add `-e bastion_upgrade_backup_confirmed=true`. `-e bastion_upgrade_serial=25%` widens batches.
   Remove a host from its load balancer yourself if you need zero-error drains.
 - **Ownership.** `site.yml` reads `/etc/ferrum/bastion.json` before it changes anything and
-  refuses a host whose record names another stack or environment, or an ownership other than
+  refuses a host whose record names another stack, environment or target, or an ownership other than
   `managed`, instead of overwriting the record (which would also let this stack's `remove.yml`
   delete the other install). `upgrade.yml` and `remove.yml` require the record to match. To move a
   host to this stack deliberately, run `ansible-playbook playbooks/site.yml -e bastion_adopt_host=true`
   once from the bundle (the CLI does not pass this flag); the units of the other stack's install
   are then converged to this stack's settings.
+  A record without a target (written before records named one, by hand without `bastion_target`, or
+  by the standalone cloud-init user data)
+  is refused too when `bastion_target` is set. Check that the host is this target's, then run
+  `site.yml` once with `-e bastion_adopt_legacy_target=true`: unlike `bastion_adopt_host`, it still
+  requires the same stack and environment. `upgrade.yml` and `remove.yml` accept such a record with the
+  same flag, or for the hosts in `bastion_adopt_legacy_target_hosts`, which the CLI fills with hosts it
+  verified before.
   A host **without** a record is also refused, before any change, when it already holds a Ferrum
   installation Bastion did not record: any entry in `/etc/ferrum`, a product role's configuration
   directory (`ferrum_edge_config_dir`, `ferrum_foundry_config_dir`, `ferrum_nexus_config_dir` as
@@ -206,13 +217,14 @@ installer per host: re-rendered user data no longer applies to it.
   stopped or disabled included; or a `ferrum-foundry`/`ferrum-nexus` container. Recording such a
   host as `managed` would let a later `remove.yml` (with `bastion_remove_data=true` for data)
   delete files Bastion never owned. Empty directories pass. Data kept by this stack's own
-  `remove.yml` carries a `.bastion-kept.json` marker naming the stack and environment and is taken
-  back without the flag (the marker is deleted once the record is written); anything else,
-  including a host built from the Packer image (its unit is installed and enabled) or set up by the
-  standalone cloud-init user data, needs `-e bastion_adopt_host=true` once.
+  `remove.yml` carries a `.bastion-kept.json` marker naming the stack, environment and target and is
+  taken back without the flag (the marker is deleted once the record is written); anything else,
+  including a host built from the Packer image (its unit is installed and enabled), needs
+  `-e bastion_adopt_host=true` once.
 - **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
-  Hosts whose `/etc/ferrum/bastion.json` does not record this stack and environment as `managed`
-  are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless
+  Hosts whose `/etc/ferrum/bastion.json` does not record this stack, environment and target as
+  `managed` are refused (see Ownership for a record without a target). Data (`/var/lib/ferrum`,
+  `/var/lib/ferrum-nexus`) is kept unless
   `-e bastion_remove_data=true`; kept data directories get a `.bastion-kept.json` marker so that
   this stack and environment can take them back (see Ownership), and the removal deletes the
   record. A later `remove.yml -e bastion_remove_data=true` (the CLI's `destroy --delete-data`

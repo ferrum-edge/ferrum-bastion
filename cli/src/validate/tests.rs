@@ -634,6 +634,85 @@ fn cpdp(protected: bool, grpc: &str) -> Value {
     }})
 }
 
+/// The inventory has one entry per host name, so a repeated name would drop an address.
+#[test]
+fn a_host_name_is_unique_in_its_target() {
+    let targets = |names: [&str; 3]| {
+        let host = |i: usize| json!({"name": names[i], "address": format!("10.0.1.{i}"), "groups": ["ferrum_dp"]});
+        let mut p = cpdp(false, "disabled");
+        p["spec"]["profile"] = json!("distributed");
+        p["spec"]["environments"][0]["targets"][1]["vm"]["hosts"] = json!([host(0), host(1)]);
+        let targets = p["spec"]["environments"][0]["targets"]
+            .as_array_mut()
+            .unwrap();
+        targets.push(
+            json!({"name": "dp2", "type": "vm", "role": "data-plane", "vm": {"hosts": [host(2)]}}),
+        );
+        p
+    };
+    // Each target has an inventory of its own.
+    assert!(!has(&errors(targets(["dp1", "dp2", "dp1"])), "BST-1012"));
+    let f = fixture(targets(["dp1", "dp1", "dp2"]));
+    let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    let repeated: Vec<_> = found.iter().filter(|d| d.code == "BST-1012").collect();
+    assert_eq!(repeated.len(), 1, "{found:?}");
+    assert!(repeated[0].message.contains("'dp1'"), "{repeated:?}");
+    let path = repeated[0].path.as_deref().unwrap();
+    assert!(path.ends_with("/vm/hosts/1/name"), "{path}");
+}
+
+/// The secret examples of the stack file reference, each in a stack that uses every secret.
+#[test]
+fn the_documented_secret_examples_are_valid() {
+    let reference = include_str!("../../../docs/stack-file.md");
+    let examples: Vec<&str> = reference
+        .split("```yaml\n")
+        .skip(1)
+        .filter_map(|b| b.split("```").next())
+        .filter(|b| b.starts_with("spec:\n  secrets:\n"))
+        .collect();
+    assert_eq!(examples.len(), 2);
+    let mut sources = BTreeSet::new();
+    for example in examples {
+        let mut p = cpdp(false, "generated");
+        p["spec"]["products"]["foundry"] = json!({"enabled": true, "authMode": "trusted-proxy"});
+        p["spec"]["products"]["nexus"] = json!({
+            "enabled": true, "database": "nexus", "publicUrl": "https://n.example.com",
+            "image": {"reference": "registry.example.com/nexus@sha256:".to_string() + &"1".repeat(64)},
+            "smtp": {"host": "smtp.example.com", "from": "n@example.com", "username": "nexus"},
+        });
+        p["spec"]["databases"]["nexus"] = json!({"engine": "postgres", "ownership": "managed"});
+        p["spec"]["products"]["edge"]["backendAllowIps"] = json!("public");
+        for name in [
+            "edgeBasicAuthHmac",
+            "foundryTrustedProxy",
+            "nexusSecretKey",
+            "nexusSmtpPassword",
+            "postgresPassword",
+        ] {
+            p["spec"]["secrets"][name] = json!({"env": name.to_uppercase()});
+        }
+        p["spec"]["environments"][0]["targets"] = json!([{"name": "eu", "type": "kubernetes",
+            "kubernetes": {"context": "c", "namespace": "ferrum"}}]);
+        let documented: Value = serde_norway::from_str(example).unwrap();
+        for (name, source) in documented["spec"]["secrets"].as_object().unwrap() {
+            p["spec"]["secrets"][name] = source.clone();
+            sources.extend(source.as_object().unwrap().keys().cloned());
+        }
+        let f = fixture(p);
+        let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+        let e: Vec<_> = found.iter().filter(|d| d.is_error()).collect();
+        assert!(e.is_empty(), "{e:#?}\n{example}");
+        let eff = crate::load::effective(&f.loaded, &Catalog::load().unwrap(), "prod").unwrap();
+        let used = used_secrets(&eff);
+        for name in documented["spec"]["secrets"].as_object().unwrap().keys() {
+            assert!(used.contains(name.as_str()), "{name} is not used");
+        }
+    }
+    // Every source has an example.
+    assert_eq!(sources.len(), 10, "{sources:?}");
+}
+
 #[test]
 fn cp_dp_rules() {
     assert!(has(&errors(cpdp(true, "disabled")), "BST-3033"));
@@ -935,7 +1014,7 @@ fn vm_roles_and_cp_urls_follow_the_hosts_resolved_groups() {
         ]}},
         {"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [
             {"name": "dp1", "address": "10.0.1.1"},
-            {"name": "dp2", "address": "10.0.1.2", "groups": ["ferrum_cp"]}
+            {"name": "dp2", "address": "2001:db8::2", "groups": ["ferrum_cp"]}
         ]}}
     ]);
     let f = fixture(p);
@@ -956,7 +1035,7 @@ fn vm_roles_and_cp_urls_follow_the_hosts_resolved_groups() {
         [
             "http://10.0.0.1:50051",
             "http://10.0.0.2:50051",
-            "http://10.0.1.2:50051"
+            "http://[2001:db8::2]:50051"
         ]
     );
 }
@@ -1282,6 +1361,117 @@ fn fleet(protected: bool, infra: Value) -> Value {
     json!({"spec": {"environments": [{"name": "prod", "protected": protected, "targets": [
         {"name": "fleet", "type": "vm", "region": "eu-west-1", "infrastructure": i}
     ]}]}})
+}
+
+#[test]
+fn a_ca_file_is_reported_because_nothing_reads_it() {
+    let existing = json!({"mode": "existing", "certFile": "tls.crt", "keyFile": {"file": "tls.key"}, "caFile": "ca.crt"});
+    let f = fixture(json!({"spec": {"products": {"edge": {
+        "frontendTls": existing,
+        "admin": {"tls": {"mode": "disabled", "caFile": "ca.crt"}},
+        "grpcTls": {"mode": "disabled", "caFile": "ca.crt"},
+    }}}}));
+    let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    assert!(!found.iter().any(Diagnostic::is_error), "{found:?}");
+    let paths: Vec<_> = found
+        .iter()
+        .filter(|d| d.code == "BST-3089")
+        .map(|d| d.path.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/spec/products/edge/frontendTls/caFile",
+            "/spec/products/edge/admin/tls/caFile",
+            "/spec/products/edge/grpcTls/caFile",
+        ]
+    );
+    let w = warnings(
+        json!({"spec": {"products": {"edge": {"frontendTls": {"mode": "existing", "certFile": "tls.crt", "keyFile": {"file": "tls.key"}}}}}}),
+    );
+    assert!(!has(&w, "BST-3089"), "{w:?}");
+
+    // The hint names a Secret only in the modes that take one, and a disabled Edge has the
+    // warning too.
+    for (mode, names_a_secret) in [
+        ("disabled", false),
+        ("generated", false),
+        ("existing", true),
+        ("cert-manager", true),
+    ] {
+        for enabled in [true, false] {
+            let f = fixture(json!({"spec": {"products": {"edge": {
+                "enabled": enabled,
+                "grpcTls": {"mode": mode, "caFile": "ca.crt"},
+            }}}}));
+            let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+            let d = found.iter().find(|d| d.code == "BST-3089").unwrap();
+            let hint = d.hint.clone().unwrap();
+            assert_eq!(
+                hint.contains("caKubernetesSecret"),
+                names_a_secret,
+                "{mode}, enabled {enabled}: {hint}"
+            );
+        }
+    }
+}
+
+/// Two targets with a control plane would run two Nexus writers on one database. The hint offers a
+/// data plane only with the VM control plane that it needs.
+#[test]
+fn a_second_nexus_target_becomes_a_data_plane_of_a_vm_control_plane_only() {
+    let target = |name: &str, role: &str| json!({"name": name, "type": "kubernetes", "role": role, "kubernetes": {"context": name, "namespace": "ferrum"}});
+    let stack = |second: &str| {
+        let mut p = cpdp(false, "generated");
+        p["spec"]["products"]["nexus"] = json!({"enabled": true, "database": "edge"});
+        p["spec"]["environments"][0]["targets"] = json!([target("a", "all"), target("b", second)]);
+        p
+    };
+    let f = fixture(stack("all"));
+    let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    let writers = found.iter().find(|d| d.code == "BST-3076").unwrap();
+    let hint = writers.hint.as_deref().unwrap();
+    assert!(hint.contains("needs a vm target"), "{hint}");
+    assert!(hint.contains("keep one target with role: all"), "{hint}");
+    // On Kubernetes alone, a data plane only exchanges one error for another.
+    let e = errors(stack("data-plane"));
+    assert!(!has(&e, "BST-3076") && has(&e, "BST-3072"), "{e:?}");
+}
+
+#[test]
+fn frontend_tls_warning_names_a_variable_the_blueprint_declares() {
+    for (provider, blueprint, variable) in [
+        ("aws", "aws-vm-fleet", "edge_env"),
+        ("aws", "aws-vm-fleet", "edge_secret_env"),
+        ("azure", "azure-vmss-fleet", "edge_secrets"),
+        ("gcp", "gcp-mig-fleet", "edge_secrets"),
+    ] {
+        let declared =
+            crate::embedded::text(&format!("terraform/blueprints/{blueprint}/variables.tf"))
+                .unwrap();
+        assert!(
+            declared.contains(&format!("variable \"{variable}\"")),
+            "{blueprint} does not declare {variable}"
+        );
+        let mut patch = fleet(false, json!({"provider": provider, "blueprint": blueprint}));
+        patch["spec"]["products"] = json!({"edge": {"frontendTls": {"mode": "generated"}}});
+        let f = fixture(patch);
+        let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+        let tls = found.iter().find(|d| d.code == "BST-3017").unwrap();
+        assert!(
+            tls.message.contains(&format!("in {variable}")),
+            "{blueprint}: {}",
+            tls.message
+        );
+        // Only the map of AWS takes names with a native suffix, and no others.
+        assert_eq!(
+            tls.message
+                .contains("with the suffix _AWS in edge_secret_env"),
+            provider == "aws",
+            "{blueprint}: {}",
+            tls.message
+        );
+    }
 }
 
 #[test]

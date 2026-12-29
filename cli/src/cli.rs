@@ -246,7 +246,8 @@ pub enum BuildCommand {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Write a commented starter ferrum-stack.yaml and gateway/resources.yaml.
+    /// Write a commented starter ferrum-stack.yaml and, when the profile runs Edge in file mode and
+    /// the file does not exist, gateway/resources.yaml.
     /// `--target compose|kubernetes|vm` picks the target type (default: the profile's first).
     Init {
         #[arg(long, default_value = "local")]

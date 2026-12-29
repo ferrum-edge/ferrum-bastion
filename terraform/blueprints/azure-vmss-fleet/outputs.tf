@@ -38,6 +38,6 @@ output "scale_set_name" {
 }
 
 output "tags" {
-  description = "Tags applied to every resource (labels plus ownership tags)."
+  description = "Tags applied to every resource that supports them (labels plus ownership tags)."
   value       = local.tags
 }

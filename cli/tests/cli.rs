@@ -88,6 +88,24 @@ fn help_documents_exit_codes() {
     }
 }
 
+/// `init` writes no resources file for a profile that keeps resources in a database.
+#[test]
+fn init_help_says_when_the_resources_file_is_written() {
+    let out = bin().args(["init", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "when the profile runs Edge in file mode",
+        "the file does not exist, gateway/resources.yaml",
+    ] {
+        assert!(
+            text.contains(needle),
+            "init --help lacks {needle:?}: {text}"
+        );
+    }
+}
+
 /// Issue #30: a `--timeout` below the 10 s minimum is a usage error instead of being raised to it
 /// silently.
 #[test]
@@ -357,6 +375,139 @@ fn build_nexus_takes_the_current_suite_only_without_a_stack() {
     let doc = build(&[]);
     assert_ne!(doc["code"], "BST-1004", "{doc:#}");
     assert!(called.exists(), "{doc:#}");
+}
+
+/// `run-acceptance.sh` runs from a directory of its own and sees only the variables Bastion hands
+/// on: a load test gets the caller's document, and without one it says what is missing.
+#[test]
+fn a_load_test_uses_the_openapi_document_of_the_caller() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("local-compose");
+    edit(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true, load: {enabled: true}}\n",
+    );
+    json(&f, &["lock"]);
+    let tools = f.dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let services: String = ["edge", "postgres", "foundry"]
+        .iter()
+        .map(|s| {
+            format!(r#"{{"Service":"{s}","State":"running","Health":"healthy","Image":"{s}"}}"#)
+                + "\n"
+        })
+        .collect();
+    std::fs::write(tools.join("services"), services).unwrap();
+    let log = tools.join("anvil.log");
+    for (tool, script) in [
+        (
+            "docker",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'ps --all --format json'*) cat '{}/services' ;; esac\n",
+                tools.display()
+            ),
+        ),
+        // Refuses its first command, so the script stops there: only what it was handed counts.
+        (
+            "anvil",
+            format!(
+                "#!/bin/sh\nexec >> '{}'\necho \"$BASTION_ANVIL_OPENAPI\"\ncat \"$BASTION_ANVIL_OPENAPI\"\nexit 3\n",
+                log.display()
+            ),
+        ),
+    ] {
+        let path = tools.join(tool);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(f.dir.join("routes.yaml"), "openapi: 3.0.3\n").unwrap();
+    let deploy = |document: Option<&str>| {
+        let mut c = bin();
+        c.current_dir(&f.dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env_remove("BASTION_ANVIL_OPENAPI")
+            .args(["--stack", "ferrum-stack.yaml", "--non-interactive"])
+            .args(["-o", "json", "deploy", "--env", "dev", "--allow-load-test"]);
+        if let Some(d) = document {
+            c.env("BASTION_ANVIL_OPENAPI", d);
+        }
+        let out = c.output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap()
+            .to_string()
+    };
+    let doc = deploy(None);
+    assert!(
+        doc.contains("the load test needs BASTION_ANVIL_OPENAPI"),
+        "{doc}"
+    );
+    assert!(!log.exists(), "{doc}");
+    let doc = deploy(Some("routes.yaml"));
+    let seen = std::fs::read_to_string(&log).unwrap_or_else(|_| panic!("{doc}"));
+    // A copy of Bastion's own, for this run only: the caller's file can change after the check.
+    let (first, content) = seen.split_once('\n').unwrap();
+    assert!(std::path::Path::new(first).is_absolute(), "{first}");
+    assert!(!first.ends_with("/routes.yaml"), "{first}");
+    assert!(content.starts_with("openapi: 3.0.3\n"), "{content}");
+    assert!(!std::path::Path::new(first).exists(), "{first}");
+    // Refused before Anvil starts: a file that is not there, and documents whose requests would go
+    // to another server than the gateway.
+    std::fs::remove_file(&log).unwrap();
+    let other = "servers: [{url: 'https://other.example.com'}]";
+    for (name, item, why) in [
+        ("missing.yaml", None, "is not a readable file: "),
+        (
+            "path.yaml",
+            Some(format!("{{{other}, get: {{}}}}")),
+            "the path /orders (/paths/~1orders/servers)",
+        ),
+        (
+            "operation.yaml",
+            Some(format!("{{get: {{{other}}}}}")),
+            "the path /orders (/paths/~1orders/get/servers)",
+        ),
+    ] {
+        if let Some(item) = item {
+            let text = format!("openapi: 3.0.3\npaths: {{/orders: {item}}}\n");
+            std::fs::write(f.dir.join(name), text).unwrap();
+        }
+        let doc = deploy(Some(name));
+        assert!(doc.contains("BASTION_ANVIL_OPENAPI "), "{doc}");
+        assert!(doc.contains(why), "{doc}");
+        assert!(!log.exists(), "{doc}");
+    }
+}
+
+/// Edge and Nexus keep their databases on one PostgreSQL volume: Edge's size wins, and that of Nexus
+/// counts when Edge's has none.
+#[test]
+fn one_size_applies_to_the_shared_postgres_volume() {
+    let size = |edge: &str| {
+        let f = Fixture::new("kubernetes-api-management");
+        let managed = "engine: postgres, ownership: managed";
+        edit(
+            &f,
+            "  products:\n",
+            &format!(
+                "  databases:\n    edge: {{{managed}{edge}}}\n    nexus: {{{managed}, storageSize: 20Gi}}\n  products:\n"
+            ),
+        );
+        json(&f, &["lock"]);
+        let out = f.dir.join("out");
+        let dir = out.display().to_string();
+        let (code, doc) = json(&f, &["render", "--env", "staging", "--out", &dir]);
+        assert_eq!(code, 0, "{doc:#}");
+        let values = common::files_under(&out)
+            .into_iter()
+            .find(|p| p.ends_with("values/ferrum-postgres.yaml"))
+            .unwrap();
+        let text = std::fs::read_to_string(out.join(values)).unwrap();
+        let line = text.lines().find(|l| l.trim().starts_with("size:"));
+        line.unwrap().trim().to_string()
+    };
+    assert_eq!(size(", storageSize: 5Gi"), "size: 5Gi");
+    assert_eq!(size(""), "size: 20Gi");
 }
 
 #[test]

@@ -831,6 +831,21 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                             .path(format!("{tp}/vm")),
                     );
                 }
+                let mut names = BTreeSet::new();
+                for (i, h) in vm.hosts.iter().enumerate() {
+                    if !names.insert(&h.name) {
+                        push(
+                            Diagnostic::error(
+                                "BST-1012",
+                                Category::Validation,
+                                format!("host '{}' is defined more than once", h.name),
+                            )
+                            .target(&t.name)
+                            .path(format!("{tp}/vm/hosts/{i}/name"))
+                            .hint("the name is the host's key in the Ansible inventory; list all groups of a host in one entry"),
+                        );
+                    }
+                }
                 if mode == EdgeMode::CpDp {
                     for h in &vm.hosts {
                         let has_cp = h.groups.iter().any(|g| g == "ferrum_cp");
@@ -1235,6 +1250,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         frontend_tls_rules(eff, &mut push);
         grpc_tls_kubernetes_rules(eff, &mut push);
     }
+    unread_ca_file_rules(eff, &mut push);
 
     // --- Foundry ----------------------------------------------------------------------------
     // Blueprint-installed VM fleets install Edge only via cloud-init; data-plane targets never run
@@ -1510,7 +1526,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
                         ),
                     )
                     .path(pp)
-                    .hint("keep Nexus on a single control-plane target (use role: dp on additional targets or deploy Nexus in one target only)"),
+                    .hint("run Nexus in one target only. In cp-dp mode a target with role: data-plane does not run it, but needs a vm target that runs the control plane (BST-3072); with Kubernetes targets alone, keep one target with role: all"),
                 );
             }
         }
@@ -2143,10 +2159,12 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
             TargetType::Vm => push(
                 Diagnostic::warning(
                     "BST-3017",
-                    if crate::render::vm::blueprint_installed(t) {
-                        "frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables (edge_env / edge_secret_env)"
-                    } else {
-                        "frontend TLS for VM hosts is not rendered by the CLI: provide FERRUM_FRONTEND_TLS_CERT_PATH / FERRUM_FRONTEND_TLS_KEY_PATH on the hosts (ansible/README)"
+                    match crate::render::infra::edge_secrets_variable(t) {
+                        // AWS takes Edge's aws:// sources as plain settings; its secret map takes only
+                        // names with a native suffix, unlike those of Azure and Google Cloud.
+                        Some("edge_secret_env") => "frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables, in edge_env as aws://<secret>#<key>, or with the suffix _AWS in edge_secret_env as <secret>#<key>".to_string(),
+                        Some(secrets) => format!("frontend TLS for blueprint-installed instances is not rendered by the CLI: pass FERRUM_FRONTEND_TLS_CERT_SOURCE / FERRUM_FRONTEND_TLS_KEY_SOURCE through infrastructure.variables, in {secrets}"),
+                        None => "frontend TLS for VM hosts is not rendered by the CLI: provide FERRUM_FRONTEND_TLS_CERT_PATH / FERRUM_FRONTEND_TLS_KEY_PATH on the hosts (ansible/README)".to_string(),
                     },
                 )
                 .target(&t.name)
@@ -2158,6 +2176,51 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
 
 fn has_type(eff: &Effective, t: TargetType) -> bool {
     eff.env.targets.iter().any(|x| x.kind == t)
+}
+
+/// `caFile` is part of the shared TLS source, but no target type takes a CA from a file. A stack
+/// that sets it deploys, so this is a warning: without it, the CA would seem to be in use.
+fn unread_ca_file_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let edge = &eff.products.edge;
+    let fields = [
+        (
+            "frontendTls",
+            edge.frontend_tls.as_ref(),
+            "on compose targets put the whole chain in certFile; on kubernetes targets put it in tls.crt of the kubernetesSecret",
+        ),
+        (
+            "admin/tls",
+            edge.admin.as_ref().and_then(|a| a.tls.as_ref()),
+            "on kubernetes targets the CA is ca.crt of the kubernetesSecret",
+        ),
+        (
+            "grpcTls",
+            edge.grpc_tls.as_ref(),
+            "on kubernetes targets name the CA-only Secret in caKubernetesSecret",
+        ),
+    ];
+    for (field, src, instead) in fields {
+        if let Some(src) = src.filter(|s| s.ca_file.is_some()) {
+            // The other modes take no Secret or certificate from the stack.
+            let supplied = src.mode == TlsMode::Existing
+                || (field == "grpcTls" && src.mode == TlsMode::CertManager);
+            push(
+                Diagnostic::warning(
+                    "BST-3089",
+                    format!(
+                        "products.edge.{}.caFile is not used: Bastion reads no CA from a file, on any target type",
+                        field.replace('/', ".")
+                    ),
+                )
+                .path(format!("/spec/products/edge/{field}/caFile"))
+                .hint(if supplied {
+                    format!("remove it: {instead}")
+                } else {
+                    "remove it".into()
+                }),
+            );
+        }
+    }
 }
 
 /// CP/DP gRPC TLS Secrets on Kubernetes. The vendored Edge chart mounts the whole

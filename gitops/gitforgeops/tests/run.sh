@@ -157,6 +157,16 @@ if [ -n "${PYTHON_YAML:-}" ]; then
   check "T6f a stack whose suite pins another GitForgeOps release is refused" 3 "$rc"
   expect_true "T6f refusal names both releases" has_err t6f "suite 2026.12.1, which pins GitForgeOps 1.4.0; this script sets up $GFO_TAG"
   expect_true "T6f nothing was written" test ! -e "$work/t6f-layout"
+  run_bs t6g --stack "$fx/stack-gateway-namespace.yaml" --gateway-url https://admin.acme.example:9443 \
+    --out "$work/t6g-layout" --validate-config
+  check "T6g stack with its own Edge namespace, exclusive: plan + validate" 0 "$rc"
+  expect_true "T6g exclusive config lists the stack's namespace" \
+    grep -qF "namespaces: [team-a]" "$work/t6g-layout/.gitforgeops/config.yaml"
+  run_bs t6h --stack "$fx/stack-gateway-namespace.yaml" --gateway-url https://admin.acme.example:9443 --namespace other
+  check "T6h --namespace contradicting the stack is refused" 2 "$rc"
+  run_bs t6i --stack "$fx/stack-gateway-fleet-namespace.yaml" --gateway-url https://admin.acme.example:9443
+  check "T6i a fleet whose namespace variable is a number has the stack's namespace" 0 "$rc"
+  expect_true "T6i the plan uses the number as a name" has t6i "mkdir -p overlays/prod/123/proxies"
   if [ -n "${PYTHON_JSONSCHEMA:-}" ]; then
     for f in "$fx"/*.yaml; do
       set +e

@@ -68,10 +68,10 @@ target, provider and profile is in [STATUS.md](../STATUS.md).
 | [2026-12-08-local-58.md](2026-12-08-local-58.md) | Commit `6101a14` (after the fifty-seventh review's fixes; `(dev, ino, via)` + `fsync` on transient `status: "binding"` records enabling pre-token Era-2/Era-3 resume while refusing empty replacements, marker `dev`/`ino` and symlinked-path enforcement in `verify_remove.yml`, per-product removal authorization + binding-level group coverage + group persistence on upgrade binds, two-phase per-product atomic legacy persistence, root proof-file retention during wipe, fail-closed absent `bound` removal with verified `status: "deleted"` journaling, and interruptible inter-wave rollout pauses via `poll_sleep`), live Ansible systemd-container integration (45/45 steps including 48 removal scenarios and live pre-token Era-3 resume / empty-replacement refusal / proof-retention checks), full Rust CLI tests (405/405), and clean-clone static/security/catalog/unit/lint checks (76/76 Kubernetes static + 42/42 `qualification_helpers.sh`; unchanged GCP Terraform offline suite 24/24 from record 52, CLI kind 6/6, CLI Compose 6/6, and migration 55/55 from record 49, standalone Kubernetes bundle 36/36 from record 45, standalone Compose bundle 6/6 from record 35, AWS Terraform suite from record 24, Azure Terraform suite from record 11); all checks pass. |
 | [2026-12-08-local-59.md](2026-12-08-local-59.md) | Commit `bc5c545` (after the fifty-eighth review's fixes; `via == "empty"` emptiness revalidation + deterministic `stage_file` journaling/resume, `require_strong_marker` enforcement for symlinked configured paths with canonical units, unmanaged Foundry refusal + deferred atomic `ferrum_foundry` group recording + `'groups' in record` guard, atomic all-product initial journaling in `persist_legacy_data_dirs.yml`, durable `status: "deleting"` / `.bastion-deleting-<product>.json` receipts + parent-dir `fsync` before/after `os.rmdir`, offline Era-2 refusal, and fail-closed `stop_and_disable_unit.yml`), live Ansible systemd-container integration (49/49 steps including 63 removal scenarios and live F1/F3/F5/F7/F8 checks), full Rust CLI tests (405/405), and clean-clone static/security/catalog/unit/lint checks (76/76 Kubernetes static + 42/42 `qualification_helpers.sh`; unchanged GCP Terraform offline suite 24/24 from record 52, CLI kind 6/6, CLI Compose 6/6, and migration 55/55 from record 49, standalone Kubernetes bundle 36/36 from record 45, standalone Compose bundle 6/6 from record 35, AWS Terraform suite from record 24, Azure Terraform suite from record 11); all checks pass. |
 | [2026-12-08-local-60.md](2026-12-08-local-60.md) | Commit `18a83d6` (after the fifty-ninth review's fixes; live Ansible at `c235190` with identical `ansible/` and `tests/integration/ansible/`: fail-closed Docker/Podman unmanaged container checks in `check_unmanaged_product.yml`, container runtime stop verification + `containers` persistence in `stop_and_disable_unit.yml`, deferred Edge/Foundry/Nexus group & binding ownership until role preconditions pass, `BST-3076` single active Nexus writer guard across static targets, external VM inventories, and live deployed siblings sharing a `referenced` database, safe `.bastion-deleting-<product>.json.tmp` retry recovery beside verified kept proof, and backing `parent_dev`/`parent_ino` verification before finalizing absent `deleting` states), live Ansible systemd-container integration (51/51 steps including 70 removal scenarios and live F1/F2/F3/F5/F6 checks), full Rust CLI tests (406/406), and clean-clone static/security/catalog/unit/lint checks (76/76 Kubernetes static + 42/42 `qualification_helpers.sh`; unchanged GCP Terraform offline suite 24/24 from record 52, CLI kind 6/6, CLI Compose 6/6, and migration 55/55 from record 49, standalone Kubernetes bundle 36/36 from record 45, standalone Compose bundle 6/6 from record 35, AWS Terraform suite from record 24, Azure Terraform suite from record 11); all checks pass. |
-| [2026-12-12-local-61.md](2026-12-12-local-61.md) | Commit `cce65a3` (after the sixtieth review's fixes: container-runtime client context env/drop-in refusal and sanitized probes in `check_unmanaged_product.yml`, effective unit/drop-in/EnvironmentFile runtime context capture and persistence across retries in `stop_and_disable_unit.yml`, legacy `groups`+`pending` ambiguity refusal and non-auth exclusion, owned runtime/container-name switch collision re-probing, `BST-3076` pending-sibling tracking via `nexus_attempted`, data-plane VM `ferrum_nexus` refusal, `bastion_allowed_nexus_hosts` pinning through `deploy_vm` and `site.yml`, SQLite exclusion, and `destroy` exemption), live Ansible systemd-container integration (51/51 steps including 72 removal scenarios and live F1/F2/F3/F5/F6 checks), full Rust CLI tests (407/407), and clean-clone static/security/catalog/unit/lint checks (76/76 Kubernetes static + 42/42 `qualification_helpers.sh`; unchanged GCP Terraform offline suite 24/24 from record 52, CLI kind 6/6, CLI Compose 6/6, and migration 55/55 from record 49, standalone Kubernetes bundle 36/36 from record 45, standalone Compose bundle 6/6 from record 35, AWS Terraform suite from record 24, Azure Terraform suite from record 11); all checks pass. The current evidence for the statuses above. |
-| [2026-12-26-local.md](2026-12-26-local.md) | Commit `0a7ff9e`, **suite 2026.12.1**, one arm64 workstation: the CLI and the bundles on Docker Compose and kind, the shipped Kubernetes example, the Ansible role in a systemd container, and the GitForgeOps, Migration, Alloy and Anvil integrations. All pass; one start of the CLI Compose suite failed on a port collision and was repeated. No cloud. |
+| [2026-12-12-local-61.md](2026-12-12-local-61.md) | Commit `cce65a3` (after the sixtieth review's fixes: container-runtime client context env/drop-in refusal and sanitized probes in `check_unmanaged_product.yml`, effective unit/drop-in/EnvironmentFile runtime context capture and persistence across retries in `stop_and_disable_unit.yml`, legacy `groups`+`pending` ambiguity refusal and non-auth exclusion, owned runtime/container-name switch collision re-probing, `BST-3076` pending-sibling tracking via `nexus_attempted`, data-plane VM `ferrum_nexus` refusal, `bastion_allowed_nexus_hosts` pinning through `deploy_vm` and `site.yml`, SQLite exclusion, and `destroy` exemption), live Ansible systemd-container integration (51/51 steps including 72 removal scenarios and live F1/F2/F3/F5/F6 checks), full Rust CLI tests (407/407), and clean-clone static/security/catalog/unit/lint checks (76/76 Kubernetes static + 42/42 `qualification_helpers.sh`; unchanged GCP Terraform offline suite 24/24 from record 52, CLI kind 6/6, CLI Compose 6/6, and migration 55/55 from record 49, standalone Kubernetes bundle 36/36 from record 45, standalone Compose bundle 6/6 from record 35, AWS Terraform suite from record 24, Azure Terraform suite from record 11); all checks pass. |
+| [2026-12-26-local.md](2026-12-26-local.md) | Commit `0a7ff9e`, **suite 2026.12.1**, one arm64 workstation: the CLI and the bundles on Docker Compose and kind, the shipped Kubernetes example, the Ansible role in a systemd container, and the GitForgeOps, Migration, Alloy and Anvil integrations. All pass; one start of the CLI Compose suite failed on a port collision and was repeated. No cloud. The last recorded local run of the Ansible test. |
 | [2026-12-26-suite-upgrade.md](2026-12-26-suite-upgrade.md) | Commit `fa00283` with `upgradeFrom` edited locally: the upgrade from suite 2026.12.0 to 2026.12.1 and the recovery from the backup, also after a killed upgrade, on Docker Compose and on one-node kind. No pending migrations, no VMs, no cloud. |
-| [2026-12-29-local.md](2026-12-29-local.md) | Commit `cac0e48`, **suite 2026.12.2**, one arm64 workstation: the CLI and the bundles on Docker Compose and kind, the shipped Kubernetes example, and the GitForgeOps, Migration, Alloy, Anvil and Foundry sign-in tests. An earlier round at `da42ad4` had a provisional Anvil entry. All pass; one start of the Compose bundle failed on a busy port and was repeated. The Ansible test did not run here; the record names its run in CI. No cloud. |
+| [2026-12-29-local.md](2026-12-29-local.md) | Commit `cac0e48`, **suite 2026.12.2**, one arm64 workstation: the CLI and the bundles on Docker Compose and kind, the shipped Kubernetes example, and the GitForgeOps, Migration, Alloy, Anvil and Foundry sign-in tests. An earlier round at `da42ad4` had a provisional Anvil entry. All pass; one start of the Compose bundle failed on a busy port and was repeated. The Ansible test did not run here; the record names its run in CI. No cloud. With the upgrade record below, the current evidence for the `partial` statuses. |
 | [2026-12-29-suite-upgrade.md](2026-12-29-suite-upgrade.md) | The upgrade from suite 2026.12.1 to 2026.12.2, where both databases migrate, and the recovery from the backup, with `upgradeFrom` edited locally. Full rehearsal at commit `b89ee7b` with a **provisional Anvil entry**, also with upgrades that were cut off: Docker Compose (also staging and production), one-node kind, and two systemd containers as VM targets (control plane and data plane). Repeated with the final suite at `cac0e48` on Compose and kind. No real VMs, no cloud. |
 
 No real-cloud run has been recorded. AWS, Azure and Google Cloud stay **experimental** until one is.
@@ -146,9 +146,9 @@ provider can be called more than `partial`.
   - Google Cloud: one `e2-small`, Cloud NAT, one passthrough network load balancer.
 - The workflow enforces per-step time budgets (not cloud-provider auto-termination): the provision
   phase has a step timeout of `ttl_minutes`, and every other step of the job has its own timeout,
-  setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5, prepare 10, probe 20,
-  deploy/verify 20 minutes). The job timeout, `ttl_minutes + 170`, is the sum of all step timeouts
-  (teardown credentials 5, teardown 45, record 5 and upload 5 included: `ttl_minutes + 155`) plus 15
+  setup included (checkout 5, toolchain 10, build 20, tools 5, credentials 5, prepare 10, prepare
+  upload 5, probe 20, deploy/verify 20 minutes). The job timeout, `ttl_minutes + 175`, is the sum of all step timeouts
+  (teardown credentials 5, teardown 45, record 5 and upload 5 included: `ttl_minutes + 160`) plus 15
   minutes of runner overhead, so teardown always gets its full 45-minute budget, however long the
   earlier steps took.
 - Teardown runs with fresh credentials. On AWS it assumes the role again for a one-hour session
@@ -157,17 +157,22 @@ provider can be called more than `partial`.
   token when they need them.
 - One run per provider at a time (workflow concurrency group). A running qualification is never
   cancelled automatically.
-- Every resource carries `managed-by=ferrum-bastion`, `bastion-stack=<label>`,
-  `bastion-qualification=<label>` and `bastion-expires=<UTC time>`. `bastion-expires` is an
-  identification label for manual recovery (cloud providers do not delete resources automatically
-  when it passes); these labels let you find leftovers by hand.
+- Every resource that supports labels or tags carries `managed-by=ferrum-bastion`,
+  `bastion-stack=<label>`, `bastion-qualification=<label>` and `bastion-expires=<UTC time>`.
+  `bastion-expires` is an identification label for manual recovery (cloud providers do not delete
+  resources automatically when it passes); these labels let you find leftovers by hand. On Google
+  Cloud they are not enough: the network, subnetwork, Cloud Router, Cloud NAT, health checks,
+  instance group manager, backend services, firewall rules and service account take no labels.
+  Search there for the names `<prefix>-*` as well
+  ([below](#recovering-from-a-run-that-did-not-tear-down)).
 - The workflow cannot raise its own limits: changing a size or a limit is a reviewed change to
   this repository.
 - Set a budget alarm on the qualification account, subscription or project. Bastion cannot do this
   for you.
 
 When teardown succeeds within its budget, resources run for up to `ttl_minutes + 85` minutes
-(provision, then up to 20 minutes of probing, 20 minutes of deploy/verify and 45 minutes of teardown). **If teardown fails or times
+(provision, then up to 20 minutes of probing, 20 minutes of deploy/verify and 45 minutes of teardown),
+and on AWS for up to `ttl_minutes + 90` minutes, with 5 minutes for the teardown credentials. **If teardown fails or times
 out (for example due to a remote state lock, quota/API outage, or runner crash), billable resources
 can remain after the workflow ends and charges continue until deletion succeeds.** Follow
 [Recovering from a run that did not tear down](#recovering-from-a-run-that-did-not-tear-down)
@@ -199,8 +204,10 @@ Use a dedicated sandbox account, subscription or project with nothing else in it
    - Google Cloud: a workload identity pool and provider with an attribute condition on the repository
      and environment, and a service account it may impersonate.
 
-   Grant only what the blueprint's resources need. The resource lists are in each blueprint's
-   README under `terraform/blueprints/`.
+   Grant only what the blueprint's resources need. Each blueprint's README under
+   `terraform/blueprints/` lists it under "Operator permissions". The state bucket or container needs
+   the [state backend permissions](../../terraform/README.md#state-backend-permissions) as well. Those
+   lists have not been tried on a real account yet, so a first run may show that something is missing.
 4. Set these environment **variables** (identifiers, not secrets) on `cloud-qualification`:
 
    | Provider | Variables |
@@ -235,10 +242,14 @@ object lookup that the exact remote state object exists; if it is absent, teardo
 **unverified** rather than initializing an empty state and reporting clean. After destroying all
 tracked state on a recovery runner (or after an interrupted/failed provision), teardown also exits
 non-zero as **unverified** for pre-state resources until you confirm in the provider's console that
-nothing remains under label `bastion-qualification=bq-<run id>` or the deterministic names (GCP
-regional external address `<prefix>-edge` and `<prefix>-*` where `<prefix>` is `<run_label>-qual`
-truncated to 24 characters without trailing `-`, Azure resource group `<run_label>`, and AWS
-`<run_label>-qual-*`). Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
+nothing remains under label `bastion-qualification=bq-<run id>` and nothing under the deterministic
+names (GCP regional external address `<prefix>-edge` and `<prefix>-*` where `<prefix>` is
+`<run_label>-qual` truncated to 24 characters without trailing `-`, Azure resource group
+`<run_label>`, and AWS `<run_label>-qual`, `<run_label>-qual-*` and, when `<run_label>-qual` is
+longer than 18 characters, `<short>-*`, where `<short>` is the first 11 characters of
+`<run_label>-qual`, `-` and the first 6 of its SHA-1). The messages of the script give the names of
+the run. Check both: on Google Cloud, Cloud NAT and other resources have no labels and are found
+only by name. Standalone `run.sh teardown` defaults to recovery mode (`QUAL_EXPECTED_PREPARE_JSON`
 required; set `QUAL_MODE=qualify` only for in-run teardown). Destroy runs from the new runner's
 empty state directory because the blueprint's state is remote: the owner check of the destroy plan
 (BST-5204, BST-5205) confirms that state belongs to the run's stack and environment before anything

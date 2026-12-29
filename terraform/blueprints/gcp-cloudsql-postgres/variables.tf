@@ -166,7 +166,7 @@ variable "additional_database_flags" {
 # ---- Edge user and URL secret -----------------------------------------------------------------
 
 variable "create_edge_user" {
-  description = "Create the Edge built-in user and the FERRUM_DB_URL secret (password write-only, never in state)."
+  description = "Create the Edge built-in user, the FERRUM_DB_URL secret and the password secret (password write-only, never in state)."
   type        = bool
   default     = true
 }
@@ -178,19 +178,19 @@ variable "edge_user_name" {
 }
 
 variable "edge_password_version" {
-  description = "Bump to rotate the Edge password and write a new secret version."
+  description = "Bump to rotate the Edge password and write a new version of both secrets."
   type        = number
   default     = 1
 }
 
 variable "database_url_secret_id" {
-  description = "Secret Manager secret ID for FERRUM_DB_URL."
+  description = "Secret Manager secret ID for FERRUM_DB_URL. A second secret, <database_url_secret_id>-password, holds the Edge user's password alone."
   type        = string
   default     = "ferrum-edge-db-url"
 }
 
 variable "secret_replica_locations" {
-  description = "User-managed replica locations for the secret (empty = automatic)."
+  description = "User-managed replica locations for both secrets (empty = automatic)."
   type        = list(string)
   default     = []
 }

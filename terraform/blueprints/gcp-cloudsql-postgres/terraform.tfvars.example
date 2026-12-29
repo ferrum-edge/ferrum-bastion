@@ -12,7 +12,7 @@ ferrum_edge_version = "1.5.0" # unused here; part of the common interface
 project_id = "shop-prod-edge"
 
 # --- Network ---
-existing_network_self_link    = "projects/shop-prod-net/global/networks/shop"
+existing_network_self_link    = "projects/shop-prod-edge/global/networks/shop"
 create_private_service_access = true # false when the VPC already peers with servicenetworking
 # allocated_ip_range          = "google-managed-services-shop"   # existing PSA range
 

@@ -1,5 +1,6 @@
-# Outputs consumed by ferrum-bastion (render contract section 5): gateway_endpoints,
-# database_url_secret_ref, ansible_inventory. Everything else is informational.
+# Render-contract outputs (docs/architecture/render-contract.md section 5): gateway_endpoints,
+# database_url_secret_ref, ansible_inventory. ferrum-bastion reads gateway_endpoints and, for the
+# owner check before an apply or destroy, labels. Everything else is for the operator.
 
 output "gateway_endpoints" {
   description = "List of {name, address, port, protocol}. address is the first DNS record when dns_record_names is set, else the NLB DNS name."
@@ -24,7 +25,7 @@ output "ansible_inventory" {
 }
 
 output "labels" {
-  description = "Tags applied to every resource (provider default_tags and launch template tag specifications)."
+  description = "Tags applied to every resource that supports them (provider default_tags and launch template tag specifications)."
   value       = local.labels
 }
 

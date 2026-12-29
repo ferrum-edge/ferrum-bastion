@@ -21,10 +21,9 @@ effort. This skill is only for sessions where the USER asked Codex to delegate t
 
 ## Validation
 
-Dispatched workers follow the "Validation" section of the implementer brief: they run the local checks `AGENTS.md` names for the surface they change, report every check
-that could not run, and treat CI results for the exact pushed head SHA as the source of truth
-once the repository has a CI workflow. It has none yet, so until then they report validation
-as local evidence and state that no remote CI ran. Pending,
+Dispatched workers follow the "Validation" section of the implementer brief: they run `make check`
+and the targets `AGENTS.md` lists for the surface they change, report every check that could not run,
+and treat the `CI` workflow's results for the exact pushed head SHA as the source of truth. Pending,
 skipped, unavailable, or earlier-head checks are not evidence that a change passed. The
 controller owns post-push CI monitoring unless a worker is explicitly assigned a CI repair or
 shepherd round, and never reports build/test success without matching remote evidence.

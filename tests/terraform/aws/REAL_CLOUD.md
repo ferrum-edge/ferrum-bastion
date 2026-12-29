@@ -20,7 +20,8 @@ from CI with long-lived keys, and never in an account that holds anything else.
 
 ## 2. Tag everything with a TTL
 
-Every resource gets the blueprint's ownership tags. Add a run ID and an expiry through `labels`:
+Every taggable resource gets the blueprint's ownership tags. Add a run ID and an expiry through
+`labels`:
 
 ```hcl
 labels = {

@@ -81,10 +81,13 @@ where that address is reachable and only when `BASTION_ANVIL_ADMIN_URL` is set.
 
 ## Optional environment
 
+For your own calls of the script. `ferrum-bastion` hands on only `BASTION_ANVIL_OPENAPI`, and only for a load
+test (`products.anvil.load.enabled` with `--allow-load-test`).
+
 | Variable | Effect |
 |---|---|
 | `ANVIL_BIN` | path of the `anvil` binary (default: `anvil` on `PATH`) |
-| `BASTION_ANVIL_OPENAPI` | OpenAPI/Swagger document that replaces the bundled proxy suite, e.g. one listing migrated routes. Use document-level `servers` only (or none): path- and operation-level servers override `baseUrl` (`docs/import.md:836-837`). Give every parameter an example. Header parameters are sent as request headers, `Host` included (verified over HTTP/1.1 and HTTPS). Required for `--load`. |
+| `BASTION_ANVIL_OPENAPI` | OpenAPI/Swagger document that replaces the bundled proxy suite, e.g. one listing migrated routes. Use document-level `servers` only (or none): path- and operation-level servers override `baseUrl` (`docs/import.md:836-837`), so `ferrum-bastion` refuses a document that has them, and one with a path that does not start with `/`. Give every parameter an example. Header parameters are sent as request headers, `Host` included (verified over HTTP/1.1 and HTTPS). Required for `--load`. |
 | `BASTION_ANVIL_FAIL_ON` | `transport`, `application`, `assertions` (comma list) for the proxy or custom suite. Example: `transport` when 401/403/404 answers are expected and you inspect `http_status` in the JSON report yourself. |
 | `BASTION_ANVIL_ADMIN_URL` | Edge admin listener base URL; enables the admin health suite. |
 | `BASTION_ANVIL_CA_FILE` | PEM CA bundle trusted **instead of** the system store, for evaluation gateways with a private or self-signed CA. Exported to anvil as `SSL_CERT_FILE` (and `SSL_CERT_DIR` unset). This relies on rustls-native-certs 0.8.5 (`Cargo.lock`), which Anvil loads in `crates/anvil-transport/src/tls.rs:84-90` and which reads only `SSL_CERT_FILE`/`SSL_CERT_DIR` when they are set; Anvil's own docs do not describe it. Anvil has no CLI command that creates a workspace TLS profile. Verification is never disabled. |
@@ -105,3 +108,9 @@ passed. Bastion's caps are stricter than Anvil's (5,000 VUs, 100,000/s, 24 h; `d
 Anvil's closed workload (`--vus`) has no rate limit, so it is not used: a cap on requests per second can
 only be enforced with the open arrival-rate workload. The plan also sets `--abort-failure-pct 25` (abort
 when more than 25 % of units fail over 10 s).
+
+**Redirects are followed, also to other hosts.** For an imported request Anvil follows up to 10 redirects
+(`crates/anvil-domain/src/settings.rs:77-81`), in the acceptance run and in the load test, and its CLI has no
+switch that turns this off (`--no-follow-redirects` exists for `anvil add` only). A route that answers with a
+redirect to another host can send the load there, and `--max-rps` does not count followed redirects. Leave such a
+route out of the document, unless you may load-test that host too.

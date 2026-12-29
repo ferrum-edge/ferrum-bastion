@@ -27,7 +27,7 @@ variable "region" {
 }
 
 variable "labels" {
-  description = "Tags for every resource; the ownership tags managed-by, bastion-stack and bastion-environment are always added."
+  description = "Tags for every resource that supports them; the ownership tags managed-by, bastion-stack and bastion-environment are always added."
   type        = map(string)
   default     = {}
 }

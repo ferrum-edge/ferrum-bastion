@@ -17,6 +17,9 @@ to a real subscription. The Bicep template has not been compiled.
 | [`cloud-native/azure`](../../cloud-native/azure/README.md) | Bicep: one VM, NSG, managed identity, the same cloud-init | experimental; **Bicep not compiled** |
 | AKS | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.5.0` (generic Helm path) | not exercised on AKS |
 
+Both blueprints need OpenTofu or Terraform 1.11 or later. `ferrum-bastion doctor` checks only the
+catalog minimum (`tofu` 1.8, `terraform` 1.6).
+
 ## Protocol limits: why a Standard Load Balancer with passthrough
 
 - Edge terminates TLS and speaks HTTP/1.1, HTTP/2, gRPC, WebSocket, raw TCP/UDP streams and
@@ -45,7 +48,8 @@ AKS workload identity are **not** supported by `_AZURE`. Bastion does not put lo
 secrets on hosts, so:
 
 - **VMs (VMSS blueprint, Bicep).** A user-assigned managed identity gets
-  "Key Vault Secrets User" on each declared secret. `ferrum-edge-azure-secrets.service` (Python
+  "Key Vault Secrets User" on each declared secret (on the whole vault with the blueprint's
+  `key_vault_access_scope = "vault"`). `ferrum-edge-azure-secrets.service` (Python
   standard library, runs before Edge) reads them through IMDS into `/run/ferrum-secrets` (tmpfs,
   0440 root:ferrum). Edge reads `<NAME>_FILE`, which every `FERRUM_*` setting accepts (upstream
   `FEATURES.md`, Secrets Management). It also fails closed: a missing secret stops Edge from
@@ -117,9 +121,16 @@ podSecurityContext:          # merged with the chart's hardened defaults
   sysctls:
     - name: net.ipv4.ip_unprivileged_port_start   # a namespaced "safe" sysctl
       value: "443"
+tls:
+  frontend:                  # in mode file or database, no HTTPS or UDP port without it
+    enabled: true
+    secretName: ferrum-edge-frontend-tls   # your kubernetes.io/tls Secret
 env:
   FERRUM_ENABLE_HTTP3: "true"  # the chart then also publishes UDP on the HTTPS port
 ```
+
+In `ferrum-stack.yaml`, the target fields `kubernetes.serviceType` and `kubernetes.serviceAnnotations`
+set `service.type` and `service.annotations`.
 
 - **Mixed TCP/UDP on one Service.** With HTTP/3 enabled, the chart renders TCP and UDP entries
   on the same port of one `LoadBalancer` Service. That needs mixed-protocol Service support

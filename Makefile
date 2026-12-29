@@ -41,7 +41,7 @@ catalog: ## Verify catalog, profiles, examples, vendored charts, generated docs 
 	@if [ -x scripts/verify-vendored-charts.sh ]; then scripts/verify-vendored-charts.sh; fi
 
 .PHONY: docs
-docs: ## Regenerate docs/profiles.md and docs/matrices/ from catalog/ and profiles/
+docs: ## Regenerate docs/profiles.md, docs/stack-file.md and docs/matrices/ from catalog/, profiles/ and the stack schema
 	$(PYTHON) scripts/gen-docs.py
 
 .PHONY: catalog-online

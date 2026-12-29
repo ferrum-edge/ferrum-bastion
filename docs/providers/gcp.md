@@ -17,6 +17,9 @@ to a real project.
 | [`cloud-native/gcp`](../../cloud-native/gcp/README.md) | gcloud walkthrough (dry run by default): one VM, firewall, service account, same cloud-init | experimental; dry run only |
 | GKE | The vendored upstream chart `kubernetes/helm/vendor/ferrum-gateway-v1.5.0` (generic Helm path) | not exercised on GKE |
 
+Both blueprints need OpenTofu or Terraform 1.11 or later. `ferrum-bastion doctor` checks only the
+catalog minimum (`tofu` 1.8, `terraform` 1.6).
+
 ## Protocol limits: why a passthrough Network Load Balancer
 
 - Edge terminates TLS and serves HTTP/1.1, HTTP/2, gRPC, WebSocket, raw streams and HTTP/3. The
@@ -104,7 +107,8 @@ backend.
   because Edge stores gateway configuration that can carry credentials.
 - The Edge user is built-in, since Edge has no IAM database authentication. It is created
   through the API (a `cloudsqlsuperuser` member, needed for migrations). The `FERRUM_DB_URL`
-  secret is written in the same apply, without the password entering state.
+  secret is written in the same apply, without the password entering state. A second secret,
+  `<database_url_secret_id>-password`, holds the password alone, for later applies.
 - The URL host is the private IP, so Edge uses `require`, or `verify-ca` with the server CA
   output.
 
@@ -131,9 +135,16 @@ podSecurityContext:          # merged with the chart's hardened defaults
 serviceAccount:
   annotations:
     iam.gke.io/gcp-service-account: edge@shop-prod-edge.iam.gserviceaccount.com
+tls:
+  frontend:                  # in mode file or database, no HTTPS or UDP port without it
+    enabled: true
+    secretName: ferrum-edge-frontend-tls   # your kubernetes.io/tls Secret
 env:
   FERRUM_ENABLE_HTTP3: "true"
 ```
+
+In `ferrum-stack.yaml`, the target fields `kubernetes.serviceType` and `kubernetes.serviceAnnotations`
+set `service.type` and `service.annotations`.
 
 - **Mixed TCP/UDP on one Service.** With HTTP/3, the chart publishes TCP and UDP on the HTTPS
   port of one `LoadBalancer` Service. GKE support for mixed-protocol LoadBalancer Services
