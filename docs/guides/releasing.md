@@ -22,7 +22,10 @@ How 1.4.0, the first release, went on 2026-12-26:
   with the corrected `release.py`, and then did step 5, also with the corrected script. The script at the
   commit of `v1.4.0` still has the mistake.
 
-The corrected job runs for the first time with the tag `v1.5.0`: watch it.
+1.5.0 followed on 2026-12-29. The rehearsal
+([run 52554272528](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52554272528)) and the whole release
+workflow ([run 52572762894](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52572762894)) passed, the
+corrected last job included. The draft was verified, installed from and published as in step 5.
 
 ## 1. Prepare
 
