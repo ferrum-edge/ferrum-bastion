@@ -446,7 +446,7 @@ fleets; the CLI does not read them (`status` shows the saved outputs as they are
 | Kubernetes | `app.kubernetes.io/managed-by: ferrum-bastion` is NOT used (Helm sets `Helm`); instead `bastion.ferrumedge.com/stack`, `bastion.ferrumedge.com/environment`, `bastion.ferrumedge.com/ownership: managed` on objects Bastion creates and as Helm release labels (`helm upgrade --labels`) |
 | Compose | `com.ferrumedge.bastion.stack`, `com.ferrumedge.bastion.environment`, `com.ferrumedge.bastion.ownership=managed` |
 | Cloud | `managed-by = ferrum-bastion`, `bastion-stack`, `bastion-environment`, `bastion-target` (the target name as a label) |
-| Hosts | `/etc/ferrum/bastion.json` records stack, environment, target and the lock digest |
+| Hosts | `/etc/ferrum/bastion.json` records stack and environment. The Ansible roles also record the target and the lock digest. The cloud-init documents (blueprints, `vm/cloud-init/`) record no target |
 
 Ownership values: `managed` (created and may be destroyed by Bastion), `referenced` (used, never
 modified or destroyed), `external` (owned by another system such as GitForgeOps — Bastion must

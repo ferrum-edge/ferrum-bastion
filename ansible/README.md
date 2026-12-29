@@ -200,7 +200,8 @@ installer per host: re-rendered user data no longer applies to it.
   host to this stack deliberately, run `ansible-playbook playbooks/site.yml -e bastion_adopt_host=true`
   once from the bundle (the CLI does not pass this flag); the units of the other stack's install
   are then converged to this stack's settings.
-  A record without a target (written before records named one, or by hand without `bastion_target`)
+  A record without a target (written before records named one, by hand without `bastion_target`, or
+  by the standalone cloud-init user data)
   is refused too when `bastion_target` is set. Check that the host is this target's, then run
   `site.yml` once with `-e bastion_adopt_legacy_target=true`: unlike `bastion_adopt_host`, it still
   requires the same stack and environment.
@@ -216,8 +217,8 @@ installer per host: re-rendered user data no longer applies to it.
   delete files Bastion never owned. Empty directories pass. Data kept by this stack's own
   `remove.yml` carries a `.bastion-kept.json` marker naming the stack, environment and target and is
   taken back without the flag (the marker is deleted once the record is written); anything else,
-  including a host built from the Packer image (its unit is installed and enabled) or set up by the
-  standalone cloud-init user data, needs `-e bastion_adopt_host=true` once.
+  including a host built from the Packer image (its unit is installed and enabled), needs
+  `-e bastion_adopt_host=true` once.
 - **Remove.** `ansible-playbook playbooks/remove.yml -e bastion_remove_confirm=<environment>`.
   Hosts whose `/etc/ferrum/bastion.json` does not record this stack, environment and target as
   `managed` are refused. Data (`/var/lib/ferrum`, `/var/lib/ferrum-nexus`) is kept unless

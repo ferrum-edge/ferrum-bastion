@@ -44,6 +44,7 @@ class RefusalMessage(unittest.TestCase):
         task = next(t for t in tasks if t.get("name") == TASK)
         content = {"ownership": "managed", "stack": "shop", "environment": "prod", "target": ""}
         content.update(record)
+        content = {key: value for key, value in content.items() if value is not None}
         variables = {
             "bastion_stack": "shop",
             "bastion_environment": "prod",
@@ -61,10 +62,13 @@ class RefusalMessage(unittest.TestCase):
         return " ".join(str(message).split())
 
     def test_record_without_a_target(self):
-        message = self.refusal()
-        self.assertIn("target=(untargeted)", message)
-        self.assertIn("-e bastion_adopt_legacy_target=true", message)
-        self.assertNotIn("bastion_adopt_host", message)
+        # None leaves the key out, as in the records the cloud-init documents write.
+        for target in ("", None):
+            with self.subTest(target=target):
+                message = self.refusal(target=target)
+                self.assertIn("target=(untargeted)", message)
+                self.assertIn("-e bastion_adopt_legacy_target=true", message)
+                self.assertNotIn("bastion_adopt_host", message)
 
     def test_every_other_record(self):
         for case in (
