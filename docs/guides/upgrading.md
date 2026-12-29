@@ -13,8 +13,8 @@ to, both `YYYY.MM.N` ids.
 
 | Path | Offered by | Database migrations | Rehearsed on |
 |---|---|---|---|
-| 2026.12.0 to 2026.12.1 | builds newer than Bastion 1.4.0 | none | Docker Compose, one-node kind |
-| 2026.12.1 to 2026.12.2 | builds newer than Bastion 1.4.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
+| 2026.12.0 to 2026.12.1 | Bastion 1.5.0 | none | Docker Compose, one-node kind |
+| 2026.12.1 to 2026.12.2 | Bastion 1.5.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 
 Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the suite of the second is
 unknown. Neither path was rehearsed on real VMs, managed Kubernetes or managed databases ([what has been
