@@ -434,8 +434,7 @@ def write_stack(args: list[str]) -> None:
     if passthrough:
         edge["env"] = dict(sorted(passthrough.items()))
     if tls_mode == "https":
-        edge["frontendTls"] = {"mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"},
-                               "caFile": "tls/eval-ca.crt"}
+        edge["frontendTls"] = {"mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"}}
     ports: dict = {}
     if int(http_port):
         ports["proxyHttp"] = int(http_port)

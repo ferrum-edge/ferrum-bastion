@@ -704,6 +704,7 @@ Rules worth knowing:
 | BST-3077 / 3078 | cp-dp gRPC TLS on Kubernetes: data-plane pods mount a CA-only Secret (`grpcTls.caKubernetesSecret` for `cert-manager`, and for `existing` with a Kubernetes control plane, which also needs `kubernetesSecret`) / `caKubernetesSecret` is grpcTls-only, not for `generated`, and never the server Secret |
 | BST-3086 / 3087 | Foundry OIDC on Kubernetes: `redirectUrl` is `https://<host>/oauth2/callback` and `emailDomains` is not empty / a generated `foundryOidcCookieSecret` length oauth2-proxy accepts (omit `length`: 32 characters) |
 | BST-3088 | cp-dp gRPC TLS (`grpcTls.mode` other than `disabled`) with a VM target that runs a control plane: Bastion installs no gRPC server certificate on VM hosts, so Edge would refuse to start the control plane; use a Kubernetes control plane, or `disabled` in a non-protected environment (Bastion then sets `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT` on the VM hosts) |
+| BST-3089 | `caFile` of `frontendTls`, `admin.tls` or `grpcTls` is accepted but not used on any target type (warning). On Compose put the whole chain in `frontendTls.certFile`; on Kubernetes the CA is part of the Secrets you name |
 | BST-3094 | managed infrastructure in a protected environment needs a remote state backend (s3, azurerm, gcs) |
 | BST-3099 | Foundry static auth runs one replica (sessions live in process memory); set `products.foundry.replicas: 1` |
 | BST-4101 | render refuses a directory Bastion did not write |

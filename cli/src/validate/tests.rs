@@ -1285,6 +1285,35 @@ fn fleet(protected: bool, infra: Value) -> Value {
 }
 
 #[test]
+fn a_ca_file_is_reported_because_nothing_reads_it() {
+    let existing = json!({"mode": "existing", "certFile": "tls.crt", "keyFile": {"file": "tls.key"}, "caFile": "ca.crt"});
+    let f = fixture(json!({"spec": {"products": {"edge": {
+        "frontendTls": existing,
+        "admin": {"tls": {"mode": "disabled", "caFile": "ca.crt"}},
+        "grpcTls": {"mode": "disabled", "caFile": "ca.crt"},
+    }}}}));
+    let found = validate_stack(&f.loaded, &Catalog::load().unwrap(), None);
+    assert!(!found.iter().any(Diagnostic::is_error), "{found:?}");
+    let paths: Vec<_> = found
+        .iter()
+        .filter(|d| d.code == "BST-3089")
+        .map(|d| d.path.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/spec/products/edge/frontendTls/caFile",
+            "/spec/products/edge/admin/tls/caFile",
+            "/spec/products/edge/grpcTls/caFile",
+        ]
+    );
+    let w = warnings(
+        json!({"spec": {"products": {"edge": {"frontendTls": {"mode": "existing", "certFile": "tls.crt", "keyFile": {"file": "tls.key"}}}}}}),
+    );
+    assert!(!has(&w, "BST-3089"), "{w:?}");
+}
+
+#[test]
 fn frontend_tls_warning_names_a_variable_the_blueprint_declares() {
     for (provider, blueprint, variable) in [
         ("aws", "aws-vm-fleet", "edge_secret_env"),

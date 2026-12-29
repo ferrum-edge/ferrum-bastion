@@ -1234,6 +1234,7 @@ pub fn env_rules(loaded: &LoadedStack, catalog: &Catalog, eff: &Effective) -> Ve
         }
         frontend_tls_rules(eff, &mut push);
         grpc_tls_kubernetes_rules(eff, &mut push);
+        unread_ca_file_rules(eff, &mut push);
     }
 
     // --- Foundry ----------------------------------------------------------------------------
@@ -2157,6 +2158,44 @@ fn frontend_tls_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
 
 fn has_type(eff: &Effective, t: TargetType) -> bool {
     eff.env.targets.iter().any(|x| x.kind == t)
+}
+
+/// `caFile` is part of the shared TLS source, but no target type takes a CA from a file. A stack
+/// that sets it deploys, so this is a warning: without it, the CA would seem to be in use.
+fn unread_ca_file_rules(eff: &Effective, push: &mut dyn FnMut(Diagnostic)) {
+    let edge = &eff.products.edge;
+    let fields = [
+        (
+            "frontendTls",
+            edge.frontend_tls.as_ref(),
+            "remove it: on compose targets put the whole chain in certFile; on kubernetes targets put it in tls.crt of the kubernetesSecret",
+        ),
+        (
+            "admin/tls",
+            edge.admin.as_ref().and_then(|a| a.tls.as_ref()),
+            "remove it: on kubernetes targets the CA is ca.crt of the kubernetesSecret",
+        ),
+        (
+            "grpcTls",
+            edge.grpc_tls.as_ref(),
+            "remove it: on kubernetes targets name the CA-only Secret in caKubernetesSecret",
+        ),
+    ];
+    for (field, src, hint) in fields {
+        if src.is_some_and(|s| s.ca_file.is_some()) {
+            push(
+                Diagnostic::warning(
+                    "BST-3089",
+                    format!(
+                        "products.edge.{}.caFile is not used: Bastion reads no CA from a file, on any target type",
+                        field.replace('/', ".")
+                    ),
+                )
+                .path(format!("/spec/products/edge/{field}/caFile"))
+                .hint(hint),
+            );
+        }
+    }
 }
 
 /// CP/DP gRPC TLS Secrets on Kubernetes. The vendored Edge chart mounts the whole

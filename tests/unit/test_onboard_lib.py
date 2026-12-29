@@ -72,5 +72,20 @@ class EvaluationConfTest(unittest.TestCase):
             self.assertEqual(conf.read_text(encoding="utf-8"), HTTPS_ONLY)
 
 
+def write_stack(directory: str, *options: str) -> str:
+    conf, stack = Path(directory, "ferrum.conf"), Path(directory, "ferrum-stack.yaml")
+    conf.write_text("FERRUM_MODE=file\nFERRUM_PROXY_HTTPS_PORT=8443\n", encoding="utf-8")
+    ol.write_stack([str(stack), "shop-mig-eval", "local", str(conf), "kong", "18080", "18443", "https", *options])
+    return stack.read_text(encoding="utf-8")
+
+
+class StackTest(unittest.TestCase):
+    def test_the_evaluation_certificate_uses_only_fields_bastion_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            edge = ol.yaml.safe_load(write_stack(d))["spec"]["products"]["edge"]
+        self.assertEqual(edge["frontendTls"], {
+            "mode": "existing", "certFile": "tls/eval.crt", "keyFile": {"file": "tls/eval.key"}})
+
+
 if __name__ == "__main__":
     unittest.main()

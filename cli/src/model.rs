@@ -222,6 +222,7 @@ pub struct TlsSource {
     pub cert_file: Option<String>,
     #[serde(default)]
     pub key_file: Option<SecretRef>,
+    /// Accepted, but nothing reads it: `validate` warns (`BST-3089`).
     #[serde(default)]
     pub ca_file: Option<String>,
     #[serde(default)]
