@@ -354,7 +354,8 @@ step 3. An environment can have several targets on the same databases: stop, and
    On a VM, `spec.products.<product>.database` names the entry of `spec.databases`. SQLite is in
    `/var/lib/ferrum-nexus` on the Nexus host, unless you set `ferrum_nexus_data_dir`.
 
-   Run only the lines for what the products use:
+   Run only the lines for what the products use. `<backup>` is the absolute path of a new directory: later steps run in
+   other directories and shells.
 
    ```bash
    mkdir -m 700 <backup>    # only you can read what is in it
@@ -369,8 +370,9 @@ step 3. An environment can have several targets on the same databases: stop, and
    k exec ferrum-postgres-0 -- sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom nexus' > <backup>/nexus.dump
    k exec -i ferrum-postgres-0 -- pg_restore --list < <backup>/<product>.dump
    # VM, Nexus on SQLite: on the Nexus host, with sqlite3 installed there. Then copy the file off the host
-   sudo mkdir -m 700 <backup>
-   sudo sqlite3 /var/lib/ferrum-nexus/nexus.sqlite ".backup <backup>/nexus.sqlite"
+   data=/var/lib/ferrum-nexus    # your ferrum_nexus_data_dir, if you set one
+   sudo mkdir -p -m 700 <backup>
+   sudo sqlite3 "${data:?}/nexus.sqlite" ".backup <backup>/nexus.sqlite"
    sudo sqlite3 -readonly <backup>/nexus.sqlite 'PRAGMA integrity_check'
    ```
 
@@ -474,7 +476,8 @@ step 3. An environment can have several targets on the same databases: stop, and
      const db = new DatabaseSync("/app/data/nexus.sqlite", { readOnly: true });
      console.table(db.prepare("SELECT id, state FROM schema_migrations ORDER BY id").all())'
    # VM, Nexus on SQLite, on the Nexus host
-   sudo sqlite3 -readonly /var/lib/ferrum-nexus/nexus.sqlite 'SELECT id, state FROM schema_migrations ORDER BY id'
+   data=/var/lib/ferrum-nexus    # your ferrum_nexus_data_dir, if you set one
+   sudo sqlite3 -readonly "${data:?}/nexus.sqlite" 'SELECT id, state FROM schema_migrations ORDER BY id'
    ```
 
    For another database, `ferrum-nexus@v1.5.0 docs/operations.md`, "Schema and upgrades", has the query.
@@ -622,8 +625,10 @@ If staging cannot go back, production cannot either. There is no flag that skips
    dc run --rm --no-deps -T nexus sh -ec 'rm -f /app/data/nexus.sqlite /app/data/nexus.sqlite-wal /app/data/nexus.sqlite-shm
      cat > /app/data/nexus.sqlite' < <backup>/nexus-data/nexus.sqlite
    # VM, Nexus on SQLite, on the Nexus host
-   sudo sh -c 'cd /var/lib/ferrum-nexus && test -s <backup>/nexus.sqlite && rm -f nexus.sqlite nexus.sqlite-wal nexus.sqlite-shm &&
-     install -m 0600 -o ferrum-nexus -g ferrum-nexus <backup>/nexus.sqlite nexus.sqlite'
+   data=/var/lib/ferrum-nexus    # your ferrum_nexus_data_dir, if you set one
+   sudo sh -ec 'test -s "$2"
+     rm -f "$1/nexus.sqlite" "$1/nexus.sqlite-wal" "$1/nexus.sqlite-shm"
+     install -m 0600 -o "$(stat -c %u "$1")" -g "$(stat -c %g "$1")" "$2" "$1/nexus.sqlite"' sh "${data:?}" <backup>/nexus.sqlite
    ```
 
    `dropdb` refuses while a client is connected; go back to step 1 then. This lists the clients (on Kubernetes
@@ -670,8 +675,8 @@ put back. The [record](../qualification/2026-12-26-suite-upgrade.md) has the com
 
 **The move from 2026.12.1 to 2026.12.2 was rehearsed on 2026-12-29**, with the published products and a provisional
 Anvil entry, on stacks that Bastion 1.4.0 had deployed: Compose with Nexus on PostgreSQL and on SQLite, Compose with
-staging and production (`promotesFrom`), a one-node kind cluster, and two systemd hosts with a control plane and a data
-plane as separate targets. Both databases migrated: the first `deploy` failed at Nexus as described, the migrate command
+staging and production (`promotesFrom`), a one-node kind cluster, and two systemd containers with a control plane and a
+data plane as separate targets. Both databases migrated: the first `deploy` failed at Nexus as described, the migrate command
 and the second `deploy` worked, and Edge and Nexus 1.4.0 refused the migrated databases. All stacks were put back from
 their backups, also after upgrades that were cut off. The [record](../qualification/2026-12-29-suite-upgrade.md) has the
 results and the limits.

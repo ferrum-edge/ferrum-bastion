@@ -87,6 +87,12 @@ VM without Key Vault secrets (`edge_secrets` empty): the role does not run the K
 Carry the custom data inputs forward first (`ansible/README.md`, "Hosts installed by cloud-init").
 Redeploying in place does not re-run cloud-init.
 
+**Edge 1.5.0 has a database migration.** It concerns `database` and `cp` mode, not `file` and `dp`. The first 1.5.0 instance
+migrates the database when it starts, and Edge 1.4.0 cannot start on it any more, so deploying the old version again is no
+way back. Before you replace or upgrade the VM, let nobody write through the admin API and back up the database with its own tools. Replace every
+gateway that shares the database in the same window. To go back, stop all of them, restore that backup, then deploy the
+old version. The [upgrade guide](../../docs/guides/upgrading.md#to-the-products-150-releases) has more.
+
 ## Scanner results
 
 `checkov --framework bicep -f main.bicep` (checkov 3.4.14) parses the template and reports 30

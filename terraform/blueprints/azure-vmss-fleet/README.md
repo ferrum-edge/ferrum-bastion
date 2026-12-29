@@ -114,6 +114,11 @@ secret of its own, never the control plane's: no client administers the fleet th
 
 ## Upgrades
 
+Do not upgrade this fleet in place to a version with a database migration, such as Edge 1.5.0 in `database` or `cp` mode: the
+first new instance migrates the database, and an old one that is reimaged or repaired cannot start on it any more. Create a
+second fleet with its own database instead ([upgrade guide](../../../docs/guides/upgrading.md#before-you-start), "Fleets that
+a blueprint installs"). For other versions:
+
 Changing `ferrum_edge_version` changes the scale set's custom data. Azure applies custom data at
 provisioning, so existing instances keep the old version until they are reimaged. **Unverified:**
 whether the Rolling upgrade policy re-runs cloud-init on existing instances for a custom-data-only

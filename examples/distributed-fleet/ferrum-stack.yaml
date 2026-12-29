@@ -8,7 +8,10 @@
 #   ferrum-bastion plan --env production
 #   ferrum-bastion deploy --env production --confirm production
 #
-# CP and every DP must run the identical Edge build; upgrades go wave by wave.
+# CP and every DP must run the identical Edge build; upgrades go wave by wave. The suite below is for a new stack. To
+# move a stack that already runs, follow docs/guides/upgrading.md: Edge 1.5.0 migrates the shared database when the first
+# region's control plane starts. The other regions' 1.4.0 control planes keep running, but cannot start again on that
+# database, so roll out all waves in one maintenance window.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: FerrumStack
 metadata:

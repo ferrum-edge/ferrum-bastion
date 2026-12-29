@@ -264,7 +264,12 @@ Use `tofu state list` after a plan to get the exact addresses. Imported resource
 - **Upgrades**: change `ferrum_edge_version` and `binary_sha256`. The launch template gets a new
   version and the instance refresh replaces instances one at a time, keeping 100 % healthy
   capacity. Edge drains on SIGTERM. The 120 s deregistration delay covers its 30 s default drain
-  and its 78 s worst case (docs/graceful_shutdown.md).
+  and its 78 s worst case (docs/graceful_shutdown.md). Do this only for a version without a database migration.
+- **Upgrades with a database migration** (Edge 1.5.0 in `database` or `cp` mode): do not roll the fleet. The first new
+  instance migrates the database, and no instance of the old version can start on it any more. The instance refresh always has
+  `auto_rollback = true`: if it fails, the group goes back to the old version, whose new instances never become healthy.
+  Create a second fleet with its own name, state and database instead, test it, and move the traffic
+  ([upgrade guide](../../../../docs/guides/upgrading.md#before-you-start), "Fleets that a blueprint installs").
 - **CP/DP**: every DP must run the same build as the CP (identity `1.5.0+configsync.r12`), so
   upgrade the CP and the DP fleets together.
 - **AMI**: `ami_id = null` resolves the latest Amazon Linux 2023 AMI at plan time. A new AMI

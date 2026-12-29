@@ -255,12 +255,41 @@ overlay's nginx and oauth2-proxy.
   bind mount pins the old inode after an atomic rename, so `docker compose kill -s HUP edge` only sees
   in-place edits, which upstream warns against. The file must be readable by UID 65532 (0644 on
   Docker Desktop/colima shares; Edge logs a world-readable warning).
-- Upgrade: stop Nexus, back up the Edge and Nexus databases together (`pg_dump`), and only then change the image
-  digests in `bastion.env` and run `up -d --wait edge`. Edge in database mode migrates its database when it starts, and
-  an older Edge or Nexus refuses a migrated database: the backup is the only way back. If the new Nexus release has
-  schema migrations, run `docker compose --env-file bastion.env run --rm --no-deps nexus node
-  server/dist/db/migrate-cli.js` before the full `up -d --wait` (ferrum-nexus `docs/operations.md`).
+- Upgrade: see [below](#upgrade).
 - Remove: `docker compose --env-file bastion.env down` keeps volumes; `down -v` deletes all data.
+
+## Upgrade
+
+Edge in database mode migrates its database when the new version starts, Nexus only with its migrate command. An older
+Edge or Nexus refuses a migrated database, so the backup is the only way back.
+
+1. Stop Nexus: `docker compose --env-file bastion.env stop nexus`. Let nobody write through the Edge admin API until step 5
+   is done: going back loses such writes.
+2. Back up every database that is in use, all together, and keep the old `bastion.env` and the secrets directory. `<backup>`
+   is the absolute path of a new directory. Run only the lines for your settings:
+
+   | Setting | Database | Back up with |
+   |---|---|---|
+   | `FERRUM_EDGE_MODE=file` (default) | none | nothing; keep the resources document |
+   | `FERRUM_EDGE_MODE=database` | PostgreSQL, `$POSTGRES_DB` | the first `pg_dump` |
+   | `FERRUM_NEXUS_DB_DRIVER=sqlite` (default) | SQLite in the volume `nexus-data` | `cp`, with Nexus stopped |
+   | `FERRUM_NEXUS_DB_DRIVER=postgres` | PostgreSQL, `$NEXUS_DB_NAME` | the second `pg_dump` |
+   | a URL to a server of your own | there | that server's own tools |
+
+   ```bash
+   mkdir -m 700 <backup>
+   docker compose --env-file bastion.env exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$POSTGRES_DB"' > <backup>/edge.dump
+   docker compose --env-file bastion.env cp nexus:/app/data <backup>/nexus-data
+   docker compose --env-file bastion.env exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" --format=custom "$NEXUS_DB_NAME"' > <backup>/nexus.dump
+   ```
+
+   A failed `pg_dump` leaves an empty file behind: check every exit status.
+3. Change the image digests in `bastion.env` and run `docker compose --env-file bastion.env up -d --wait edge`.
+4. If the new Nexus release has schema migrations (1.5.0 does), run `docker compose --env-file bastion.env run --rm --no-deps
+   nexus node server/dist/db/migrate-cli.js` (ferrum-nexus `docs/operations.md`).
+5. `docker compose --env-file bastion.env up -d --wait`.
+
+The [upgrade guide](../../docs/guides/upgrading.md) has the checks for each step and the way back.
 
 ## What is verified
 
