@@ -115,6 +115,10 @@ LATER_EVIDENCE = {
     "([record](../qualification/2026-12-26-suite-upgrade.md)) and the production overlay's nginx and "
     "TLS. tests/integration/foundry-oidc: the overlay's sign-in, with a test OIDC provider and a stand-in "
     "for Foundry. Not exercised: the production overlay through the CLI, which does not render it (BST-3068)",
+    "tests/integration/ansible (role converge into a systemd container). The CLI VM path ran only against a "
+    "fake runner":
+    "tests/integration/ansible (role converge into a systemd container). By hand: the CLI against two systemd "
+    "containers as VM targets ([record](../qualification/2026-12-29-suite-upgrade.md)). Not exercised: real hosts",
 }
 
 

@@ -160,7 +160,8 @@ proxy, so Bastion does not run Anvil there.
 
 - **No cloud runs.** Nothing was provisioned on AWS, Azure or Google Cloud. The Terraform/OpenTofu
   modules and blueprints were validated offline only ([STATUS.md](STATUS.md)).
-- **No real hosts.** The VM (Ansible) path through the CLI ran only against a fake runner. The
+- **No real hosts.** The VM (Ansible) path through the CLI ran against a fake runner and, by hand,
+  against two systemd containers ([record](qualification/2026-12-29-suite-upgrade.md)). The
   Ansible role was converge-tested in a systemd container, without timings recorded here.
 - **No load or performance tests.** No throughput, latency or resource-usage figures exist for
   any product deployed by Bastion. The only load the project generated is a bounded Anvil run of
@@ -172,9 +173,11 @@ proxy, so Bastion does not run Anvil there.
   numbers come from a single-node kind cluster on an arm64 Mac. The CI workflow
   (`.github/workflows/ci.yml`) runs `make e2e-compose`, `make e2e-kind` and `make e2e-cli-kind`
   on amd64 Ubuntu runners, but no CI result is recorded in this repository.
-- **No upgrades between suite releases.** The catalog holds two suite releases, but the recorded
-  upgrade between them ([record](qualification/2026-12-26-suite-upgrade.md)) measured nothing, and
-  there is no `upgrade` command.
+- **No upgrades between suite releases.** The catalog holds three suite releases, with two recorded
+  upgrades between them. The [first](qualification/2026-12-26-suite-upgrade.md) measured nothing. The
+  [second](qualification/2026-12-29-suite-upgrade.md) notes how long some `deploy` runs took with
+  small databases, but not how long migrations take on large ones, traffic during the upgrade or
+  its downtime. There is no `upgrade` command.
 - **No full HTTP/3 request from a client outside the container network or cluster.** The QUIC
   checks prove that a QUIC endpoint answers on the expected UDP port.
 
