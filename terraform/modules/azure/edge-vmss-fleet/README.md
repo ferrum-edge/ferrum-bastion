@@ -107,7 +107,7 @@ Refused at plan time when missing:
 | `enable_https_listener` | `bool` | `true` | LB rule and NSG port for TCP https_port -> Edge TLS proxy on the same port (TLS passthrough: certificates live in Edge). Requires `FERRUM_FRONTEND_TLS_CERT_*/KEY_*` in edge_env or edge_secrets except in dp mode. false sets FERRUM_PROXY_HTTPS_PORT=0. |
 | `load_balancer_type` | `string` | `"public"` | public (Standard public IP frontend) or internal (private frontend in subnet_id). |
 | `internal_frontend_ip` | `string` | `null` | Static private frontend IP for an internal load balancer (null = dynamic). |
-| `nsg_priority_base` | `number` | `200` | Lowest NSG priority this module uses; rules occupy base..base+30 and the explicit admin/SSH denies use base+1000. |
+| `nsg_priority_base` | `number` | `200` | Lowest NSG priority this module uses; the allow rules occupy base..base+30, the explicit denies base+1000 (admin) and base+1010 (SSH). |
 
 | Output | Description |
 |---|---|

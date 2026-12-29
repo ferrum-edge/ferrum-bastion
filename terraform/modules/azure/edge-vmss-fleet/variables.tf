@@ -408,7 +408,7 @@ variable "internal_frontend_ip" {
 }
 
 variable "nsg_priority_base" {
-  description = "Lowest NSG priority this module uses; rules occupy base..base+30 and the explicit admin/SSH denies use base+1000."
+  description = "Lowest NSG priority this module uses; the allow rules occupy base..base+30, the explicit denies base+1000 (admin) and base+1010 (SSH)."
   type        = number
   default     = 200
 }
