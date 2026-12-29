@@ -15,9 +15,8 @@ Azure Database for PostgreSQL, an operator such as CloudNativePG) instead.
   (`persistence.size`, default 2Gi). The PVC is **kept** by `helm uninstall` (the StatefulSet keeps the default `persistentVolumeClaimRetentionPolicy` Retain, so Kubernetes never
   deletes StatefulSet claims automatically); delete it yourself to drop the data.
 - Service `<release>` (ClusterIP 5432) and headless Service `<release>-headless`.
-- ConfigMap with an init script that creates each database in `databases` (default
-  `[ferrum, nexus]`) that does not exist. It runs at **every pod start**, so a database you add to
-  the list later is created too. None is ever dropped.
+- ConfigMap with an init script that creates every database in `databases` (default
+  `[ferrum, nexus]`) on **first start only** (`/docker-entrypoint-initdb.d`).
 - ServiceAccount (no token mounted) and an ingress NetworkPolicy admitting only pods whose
   `app.kubernetes.io/instance` is `ferrum-edge`, `ferrum-cp` or `ferrum-nexus` (fail-closed).
 

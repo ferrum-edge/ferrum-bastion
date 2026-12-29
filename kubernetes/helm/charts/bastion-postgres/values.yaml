@@ -16,8 +16,7 @@ image:
 # Secret with key postgres-password (superuser `postgres`). Bastion creates it.
 existingSecret: ferrum-postgres-credentials
 
-# Databases, owned by `postgres`. Each one that does not exist is created at every pod start; none is
-# ever dropped.
+# Databases created on FIRST start only (empty data directory), owned by `postgres`.
 databases:
   - ferrum
   - nexus

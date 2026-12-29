@@ -219,7 +219,7 @@ networkPolicy: {enabled: true}
 ```yaml
 image: {repository: docker.io/library/postgres, digest: "sha256:..."}   # the image the suite pins (ADR-0012)
 existingSecret: ferrum-postgres-credentials   # key: postgres-password
-databases: [ferrum, nexus]                     # created at every pod start if missing, never dropped
+databases: [ferrum, nexus]                     # created at first start
 persistence: {enabled: true, size: 2Gi, storageClass: ""}
 resources: {}
 commonLabels: {}

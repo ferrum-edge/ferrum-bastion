@@ -7,7 +7,7 @@
 Release {{ .Release.Name }} in {{ .Release.Namespace }}
 Image:     {{ include "bastion-postgres.imageRef" (dict "image" .Values.image "path" "image") }}
 Service:   {{ include "bastion-postgres.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
-Databases: {{ join ", " .Values.databases }} (created at every pod start if missing; never dropped)
+Databases: {{ join ", " .Values.databases }} (created on first start only)
 Password:  Secret {{ .Values.existingSecret }}, key postgres-password (user postgres)
 
 Connection URL shape for the ferrum-edge-db / ferrum-nexus-db Secrets (key `url`):
