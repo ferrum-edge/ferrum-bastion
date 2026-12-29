@@ -5,10 +5,10 @@ Network Load Balancer, which is backend-service based. It installs the official 
 (sha256 verified) through the shared cloud-init module and can add a Cloud DNS A record.
 
 Composition:
-- [`network`](../../modules/gcp/network) (brownfield first; creates a VPC, subnetwork and Cloud NAT only when missing)
-- [`edge-mig-fleet`](../../modules/gcp/edge-mig-fleet) (service account, secret IAM, instance template, MIG, load balancer, firewall)
-- [`dns`](../../modules/gcp/dns) (optional)
-- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init)
+- [`network`](../../modules/gcp/network/README.md) (brownfield first; creates a VPC, subnetwork and Cloud NAT only when missing)
+- [`edge-mig-fleet`](../../modules/gcp/edge-mig-fleet/README.md) (service account, secret IAM, instance template, MIG, load balancer, firewall)
+- [`dns`](../../modules/gcp/dns/README.md) (optional)
+- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init/README.md)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/gcp/run.sh`), checkov and trivy. No real-project run is recorded (ADR-0009).

@@ -6,8 +6,8 @@ recovery, and the blueprint creates a dedicated Edge user whose URL and password
 Secret Manager.
 
 Composition:
-- [`network`](../../modules/gcp/network) (references the VPC; creates one without subnetworks only when none is given)
-- [`cloudsql-postgres`](../../modules/gcp/cloudsql-postgres)
+- [`network`](../../modules/gcp/network/README.md) (references the VPC; creates one without subnetworks only when none is given)
+- [`cloudsql-postgres`](../../modules/gcp/cloudsql-postgres/README.md)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/gcp/run.sh`), checkov and trivy. No real-project run is recorded (ADR-0009).

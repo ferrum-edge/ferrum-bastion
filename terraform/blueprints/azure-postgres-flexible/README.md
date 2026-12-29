@@ -5,8 +5,8 @@ private-only (VNet integration), TLS is required, the server is protected by a d
 backups have point-in-time restore. The generated administrator password goes only to Key Vault.
 
 Composition:
-- [`network`](../../modules/azure/network) (creates the delegated subnet only when none is given)
-- [`postgres-flexible`](../../modules/azure/postgres-flexible)
+- [`network`](../../modules/azure/network/README.md) (creates the delegated subnet only when none is given)
+- [`postgres-flexible`](../../modules/azure/postgres-flexible/README.md)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/azure/run.sh`), checkov and trivy. No real-subscription run is recorded

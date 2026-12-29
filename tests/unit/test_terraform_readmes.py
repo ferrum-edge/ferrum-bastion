@@ -1,0 +1,44 @@
+"""Every Terraform module and blueprint has a README that names all its inputs and outputs."""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DIRECTORIES = sorted(
+    path.parent
+    for pattern in ("terraform/modules/*/*/variables.tf", "terraform/blueprints/*/variables.tf")
+    for path in ROOT.glob(pattern)
+)
+
+
+def declared(directory):
+    names = set()
+    for name in ("variables.tf", "outputs.tf"):
+        text = (directory / name).read_text(encoding="utf-8")
+        names.update(re.findall(r'^(?:variable|output) "(\w+)"', text, re.MULTILINE))
+    return names
+
+
+def documented(directory):
+    """Names in the first column of the README's tables; one row may hold several."""
+    names = set()
+    for line in (directory / "README.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("| `"):
+            names.update(re.findall(r"`(\w+)`", line.split("|")[1]))
+    return names
+
+
+class TerraformReadmeTests(unittest.TestCase):
+    def test_directories_are_found(self):
+        self.assertIn(ROOT / "terraform/modules/common/edge-cloud-init", DIRECTORIES)
+        self.assertIn(ROOT / "terraform/blueprints/aws-vm-fleet", DIRECTORIES)
+
+    def test_readme_names_every_input_and_output(self):
+        for directory in DIRECTORIES:
+            with self.subTest(directory=str(directory.relative_to(ROOT))):
+                self.assertTrue((directory / "README.md").is_file(), "README.md is missing")
+                self.assertEqual([], sorted(declared(directory) - documented(directory)))
+
+
+if __name__ == "__main__":
+    unittest.main()

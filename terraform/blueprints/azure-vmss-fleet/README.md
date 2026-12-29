@@ -5,10 +5,10 @@ official release binary (sha256 verified) through the shared cloud-init module a
 Azure DNS A record.
 
 Composition:
-- [`network`](../../modules/azure/network) (brownfield first: existing subnet, existing VNet, or a minimal new VNet)
-- [`edge-vmss-fleet`](../../modules/azure/edge-vmss-fleet) (scale set, load balancer, NSG, managed identity, Key Vault access)
-- [`dns`](../../modules/azure/dns) (optional)
-- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init) (install, systemd unit, env file)
+- [`network`](../../modules/azure/network/README.md) (brownfield first: existing subnet, existing VNet, or a minimal new VNet)
+- [`edge-vmss-fleet`](../../modules/azure/edge-vmss-fleet/README.md) (scale set, load balancer, NSG, managed identity, Key Vault access)
+- [`dns`](../../modules/azure/dns/README.md) (optional)
+- [`common/edge-cloud-init`](../../modules/common/edge-cloud-init/README.md) (install, systemd unit, env file)
 
 Status: **experimental**. Validated with `tofu validate`, mocked `tofu test`
 (`tests/terraform/azure/run.sh`), checkov and trivy. No real-subscription run is recorded
