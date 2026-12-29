@@ -791,3 +791,42 @@ fn update_lock_is_refused_in_a_protected_environment() {
     assert_eq!((code, &doc["code"]), (5, &"BST-4003".into()), "{doc:#}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
+
+/// The diagnostics table of the reference has a row for every code the CLI can print, and no other.
+#[test]
+fn the_cli_reference_lists_every_diagnostic_code() {
+    fn codes(text: &str, before: &str) -> std::collections::BTreeSet<String> {
+        text.split(before)
+            .skip(1)
+            .filter_map(|rest| rest.get(..4))
+            .filter(|code| code.bytes().all(|b| b.is_ascii_digit()))
+            .map(String::from)
+            .collect()
+    }
+    let mut used = std::collections::BTreeSet::new();
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                used.extend(codes(&std::fs::read_to_string(&path).unwrap(), "\"BST-"));
+            }
+        }
+    }
+    let reference = include_str!("../README.md");
+    let table = reference.split("\n## Diagnostics\n").nth(1).unwrap();
+    let listed: std::collections::BTreeSet<String> = table
+        .lines()
+        .take_while(|l| !l.starts_with("## "))
+        .filter_map(|l| l.strip_prefix("| BST-")?.split(" | ").next())
+        .flat_map(|cell| cell.split(" / ").map(String::from))
+        .collect();
+    let missing: Vec<_> = used.difference(&listed).collect();
+    let unknown: Vec<_> = listed.difference(&used).collect();
+    assert!(
+        missing.is_empty() && unknown.is_empty(),
+        "codes without a row in cli/README.md: {missing:?}; rows without a code: {unknown:?}"
+    );
+}

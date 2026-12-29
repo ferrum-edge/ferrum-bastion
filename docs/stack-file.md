@@ -153,7 +153,7 @@ Ferrum Anvil, the test client that verify runs.
 | `engine` | `postgres` \| `mysql` \| `sqlite` \| `mongodb` | required | database engine; which ones a product supports is in the catalog (BST-2020, BST-2021), and compose targets take postgres, and sqlite for Nexus (BST-3067) |
 | `ownership` | `managed` \| `referenced` | required | managed: Bastion runs the database (postgres or sqlite, for evaluation; not on vm targets); referenced: an existing database at url |
 | `version` | string |  | not used by Bastion; the suite pins the image of a managed PostgreSQL |
-| `url` | [Secret reference](#secret-reference) |  | connection URL; required with ownership referenced (BST-3040) and never generated (BST-3047) |
+| `url` | [Secret reference](#secret-reference) |  | connection URL; required with ownership referenced and another engine than sqlite (BST-3040), never generated (BST-3047) |
 | `storageSize` | string | `1Gi` for Nexus on SQLite, `2Gi` for PostgreSQL | kubernetes targets: size of the volume of Nexus on SQLite or of the managed PostgreSQL |
 
 ## spec.secrets
