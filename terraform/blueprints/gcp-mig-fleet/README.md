@@ -65,9 +65,9 @@ the calls of the Google provider. It has not been tried with a restricted identi
 
 | You already have | Pass | The blueprint then |
 |---|---|---|
-| VPC and subnetwork | `existing_network_self_link`, `existing_subnetwork_self_link` | Creates no network resource. The subnetwork needs egress (Cloud NAT) for the binary download; Private Google Access is enough for Secret Manager. |
+| VPC and subnetwork | `existing_network_self_link`, `existing_subnetwork_self_link` | Creates no network resource by default; `create_cloud_nat = true` adds a router and Cloud NAT for that subnetwork. The subnetwork needs egress (Cloud NAT) for the binary download; Private Google Access is enough for Secret Manager. |
 | A VPC only | `existing_network_self_link` | Adds a subnetwork (Private Google Access, flow logs) and Cloud NAT for it |
-| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret. The Compute Engine (`-compute@developer.gserviceaccount.com`) and App Engine (`@appspot.gserviceaccount.com`) default service accounts are refused: they may hold the project Editor role |
+| A service account | `existing_service_account_email` | Uses it; secret IAM is still per declared secret, and the permissions it already has stay in force. The Compute Engine (`-compute@developer.gserviceaccount.com`) and App Engine (`@appspot.gserviceaccount.com`) default service accounts are refused: they may hold the project Editor role |
 | Secrets in another project | `edge_secrets = { X = { secret = "...", project = "..." } }` | Binds the accessor role in that project, on that secret only |
 | A Cloud DNS zone | `dns_managed_zone`, `dns_record_name` (`dns_project_id`), `dns_record_replaces_existing = true` | Manages one A record set, replacing one of that name (see below) |
 | Nothing | (defaults) | Creates a custom-mode VPC, a /24 subnetwork and Cloud NAT |
@@ -89,13 +89,16 @@ Adopt instead of reference:
 ```hcl
 import {
   to = module.network.google_compute_network.this[0]
-  id = "projects/shop-prod-edge/global/networks/shop"
+  id = "projects/shop-prod-edge/global/networks/shop-prod-vpc"
 }
 import {
   to = module.fleet.google_compute_address.edge
   id = "projects/shop-prod-edge/regions/europe-west1/addresses/shop-prod-edge"
 }
 ```
+
+The names must be the generated ones (`<name_prefix>-vpc`, `<name_prefix>-edge`), or the plan replaces
+the resources. Reference a VPC with another name through `existing_network_self_link`.
 
 ## Secrets and identity
 
@@ -275,7 +278,7 @@ secrets out.
 | Compute | 2 × e2-standard-2, 20 GB pd-balanced | `machine_type`, `target_size`; surge instances during updates |
 | Forwarding rules | 1 (2 with HTTP/3) | Hourly per rule plus data processed |
 | External IP | 1 static | Billed while reserved |
-| Cloud NAT | created subnetwork only | Per VM-hour plus per-GB processing |
+| Cloud NAT | created subnetwork only; an existing one with `create_cloud_nat = true` | Per VM-hour plus per-GB processing |
 | Logging | on | Firewall logs (all metadata), backend logs at sample rate 1.0, health-check logs, VPC flow logs (0.5): Cloud Logging ingestion can dominate at high traffic |
 | Secret Manager | per access | One access per secret per instance start |
 | Cloud DNS | optional | Zone and queries |

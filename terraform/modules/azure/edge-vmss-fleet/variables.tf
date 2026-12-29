@@ -3,7 +3,7 @@
 # ---------------------------------------------------------------------------------------------
 
 variable "name_prefix" {
-  description = "Prefix for every resource this module creates."
+  description = "Name prefix of the identity, network security group, public IP, load balancer and scale set."
   type        = string
 
   validation {

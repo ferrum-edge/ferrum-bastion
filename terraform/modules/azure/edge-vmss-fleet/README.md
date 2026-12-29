@@ -58,7 +58,7 @@ Refused at plan time when missing:
 
 | Name | Type | Default | Description |
 |---|---|---|---|
-| `name_prefix` | `string` | required | Prefix for every resource this module creates. |
+| `name_prefix` | `string` | required | Name prefix of the identity, network security group, public IP, load balancer and scale set. |
 | `resource_group_name` | `string` | required | Existing resource group for the fleet. |
 | `location` | `string` | required | Azure region. |
 | `tags` | `map(string)` | `{}` | Tags applied to every resource that supports them (the blueprint passes the render-contract labels). |
@@ -151,7 +151,8 @@ module "fleet" {
 ## Brownfield usage and imports
 
 The module never modifies the subnet, the Key Vault or an existing identity; it only adds role
-assignments on the declared secrets, or on the vault with `key_vault_access_scope = "vault"`. Set
+assignments on the declared secrets, or on the vault with `key_vault_access_scope = "vault"`. An existing
+identity keeps the permissions it already has. Set
 `create_role_assignments = false` when those are managed elsewhere.
 To adopt resources created by hand, use `import` blocks; the
 [blueprint README](../../../blueprints/azure-vmss-fleet/README.md#brownfield-first) has examples.
@@ -162,6 +163,6 @@ To adopt resources created by hand, use `import` blocks; the
 |---|---|
 | VMs | `vm_sku` × `instance_count` (default 2 × Standard_D2s_v5) |
 | OS disks | `os_disk_storage_account_type`, `os_disk_size_gb`, one per instance |
-| Standard Load Balancer | Rule count (2, or 3 with HTTP/3) plus data processed |
+| Standard Load Balancer | Rule count (one per enabled listener, plus one with HTTP/3) plus data processed |
 | Public IPv4 | One Standard static address (public frontend only) |
 | Key Vault | Operations: one read per secret per instance boot |

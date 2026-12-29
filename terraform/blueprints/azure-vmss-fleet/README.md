@@ -66,7 +66,7 @@ subscription (ADR-0009).
 | A subnet for the instances | `existing_edge_subnet_id` | Creates no network resource. The subnet needs outbound internet (NAT gateway or firewall) for the binary download. |
 | A VNet | `existing_vnet_id` | Adds one subnet (`edge_subnet_prefix`, default outbound access off) and a NAT gateway for it |
 | A resource group | `resource_group_name` (default) | Uses it; `create_resource_group = true` creates it instead |
-| A user-assigned identity | `existing_user_assigned_identity_id` | Attaches it; the role assignments stay the same |
+| A user-assigned identity | `existing_user_assigned_identity_id` | Attaches it; the role assignments stay the same, and the permissions it already has stay in force |
 | A Key Vault (RBAC model) | `key_vault_id`, `edge_secrets` | Grants the fleet identity "Key Vault Secrets User" on each of those secrets, or on the whole vault with `key_vault_access_scope = "vault"` |
 | A DNS zone | `dns_zone_name`, `dns_zone_resource_group_name`, `dns_record_name` | Adds one A record (public or `dns_private_zone = true`) |
 | Nothing | `create_resource_group = true` | Creates the resource group, a /16 VNet, an Edge subnet and a NAT gateway |
@@ -77,13 +77,16 @@ blueprint (for example `imports.tf`; check the addresses with `tofu plan`):
 ```hcl
 import {
   to = module.network.azurerm_virtual_network.this[0]
-  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-network/providers/Microsoft.Network/virtualNetworks/vnet-shop"
+  id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod-edge/providers/Microsoft.Network/virtualNetworks/shop-prod-vnet"
 }
 import {
   to = module.fleet.azurerm_lb.edge
   id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-shop-prod-edge/providers/Microsoft.Network/loadBalancers/shop-prod-edge"
 }
 ```
+
+The resources must be in `resource_group_name` and have the generated names (`<name_prefix>-vnet`,
+`<name_prefix>-edge`), or the plan replaces them. Reference any other VNet through `existing_vnet_id`.
 
 ## Secrets and identity
 
@@ -272,7 +275,7 @@ The two TLS secrets are for the HTTPS listener, which is on by default. For an H
 |---|---|---|
 | VMs | 2 × Standard_D2s_v5 | `vm_sku`, `instance_count` |
 | OS disks | 2 × Premium SSD (P4 class) | `os_disk_storage_account_type` |
-| Standard Load Balancer | 1 | Rule count (2, or 3 with HTTP/3) plus data processed |
+| Standard Load Balancer | 1 | Rule count (one per enabled listener, plus one with HTTP/3) plus data processed |
 | Public IPs | 1 (frontend) + 1 (NAT, created subnet only) | Standard static IPs are billed hourly |
 | NAT gateway | created subnet only | Hourly plus per-GB processing |
 | Key Vault | per operation | Reads at every boot (one per secret per instance) |
