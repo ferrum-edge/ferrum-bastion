@@ -161,10 +161,15 @@ def check_fleets(env, namespace):
         if variable is None or infra.get("ownership") != "managed":
             continue
         deployed = dig(infra, "variables", variable)
-        # Terraform makes this text of a number that the CLI passes on unchanged. No value means the default. Anything
-        # else that is no string, such as a boolean or a number of more than 64 bits, is refused below.
-        if type(deployed) is int and -2**63 <= deployed < 2**64:
+        # Terraform makes this text of a boolean, and of a whole number that the CLI passes on unchanged. The text of
+        # any other value is not certain. No value means the default.
+        if isinstance(deployed, bool):
+            deployed = str(deployed).lower()
+        elif isinstance(deployed, int) and -2**63 <= deployed < 2**64:
             deployed = str(deployed)
+        elif deployed is not None and not isinstance(deployed, str):
+            fail(f"environment {env['name']}, target {safe('target', target.get('name'))}: "
+                 f"infrastructure.variables.{variable} must be a string; put its value in quotes")
         deployed = safe("edge_namespace", deployed) or DEFAULT_EDGE_NAMESPACE
         if deployed != namespace:
             fail(f"environment {env['name']}, target {safe('target', target.get('name'))}: the fleet runs in the "
