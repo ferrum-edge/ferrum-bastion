@@ -10,6 +10,11 @@ argument_specs:
         type: str
         required: true
         description: Environment name; recorded in /etc/ferrum/bastion.json.
+      ferrum_host_target:
+        type: str
+        description: >-
+          Target name (from bastion_target); recorded in /etc/ferrum/bastion.json and compared with an
+          existing record. Empty when deployed by hand without a target.
       ferrum_host_lock_digest:
         type: str
         description: sha256 of ferrum-stack.lock (from bastion_lock_digest); empty when deployed by hand.
@@ -21,6 +26,17 @@ argument_specs:
           Take over a host whose /etc/ferrum/bastion.json records another stack, environment or a
           non-managed ownership, or a host without a record that already holds a Ferrum installation
           (from -e bastion_adopt_host=true; default false: such hosts are refused).
+      ferrum_host_adopt_legacy_target:
+        type: bool
+        description: >-
+          Accept a record of this stack and environment that names no target, when ferrum_host_target
+          is set (from -e bastion_adopt_legacy_target=true; default false: such hosts are refused).
+      ferrum_host_adopt_legacy_target_hosts:
+        type: list
+        elements: str
+        description: >-
+          Inventory hosts to accept that way, for the CLI (from bastion_adopt_legacy_target_hosts):
+          hosts its own deployment record already binds to the target.
       ferrum_host_edge_data_dir:
         type: path
         description: Canonicalized Edge state directory (defaults to ferrum_edge_state_dir or /var/lib/ferrum).

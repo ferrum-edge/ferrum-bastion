@@ -7,7 +7,7 @@
 # (Edge GET /backup + database dump, Nexus database) and confirm with -e bastion_upgrade_backup_confirmed=true.
 # This playbook neither stops Nexus for that backup nor migrates its database: a Nexus release with
 # migrations refuses to start until its migrate command ran (docs/guides/upgrading.md, section 5).
-# Only hosts whose /etc/ferrum/bastion.json records this stack and environment as managed are upgraded.
+# Only hosts whose /etc/ferrum/bastion.json records this stack, environment and target as managed are upgraded.
 - name: Check host ownership
   hosts: ferrum_edge:ferrum_cp:ferrum_dp:ferrum_foundry:ferrum_nexus
   any_errors_fatal: true
