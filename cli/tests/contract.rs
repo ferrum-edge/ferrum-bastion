@@ -310,7 +310,10 @@ const DOCUMENTED: &[(&str, &[&str])] = &[
             "actions[].detail string",
         ],
     ),
-    ("InitResult", &["ready bool", "diagnostics[] object"]),
+    (
+        "InitResult",
+        &["files[] string", "ready bool", "diagnostics[] object"],
+    ),
     (
         "DoctorReport",
         &[
