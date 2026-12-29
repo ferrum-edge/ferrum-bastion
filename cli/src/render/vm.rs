@@ -117,7 +117,7 @@ pub const GROUPS: &[&str] = &[
 ];
 
 /// Edge's native secret-resolution suffix and reference for a cloud/Vault ref, so Edge's own
-/// settings hold no value (Edge `_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes).
+/// settings hold that reference, not the value (`_AWS` / `_AZURE` / `_GCP` / `_VAULT` suffixes).
 pub fn native_ref(r: &SecretRef) -> Option<(&'static str, String)> {
     match r {
         SecretRef::Aws(a) => Some((
@@ -357,7 +357,7 @@ fn group_vars(ctx: &Context, t: &Target, diags: &mut Vec<Diagnostic>) -> Result<
         env.insert("FERRUM_ADMIN_ALLOWED_CIDRS".into(), json!(cidrs.join(",")));
     }
     // Edge-native references (`<NAME>_AWS` / `_AZURE` / `_GCP` / `_VAULT`) go through the role's
-    // ferrum_edge_secret_refs, so Edge's secrets file holds no value.
+    // ferrum_edge_secret_refs, so Edge's secrets file does not hold those values.
     let mut refs = Map::new();
     if edge.mode() != EdgeMode::File
         && let Some((_, db)) = eff.edge_database()
