@@ -4,6 +4,21 @@ Real run of [`run.sh`](run.sh) against [`integrations/migration/onboard.sh`](../
 Everything below is copied from `.work/run/results.txt` and the per-case outputs of that run. Nothing is
 estimated.
 
+## Suite 2026.12.2, 2026-12-29
+
+| | |
+|---|---|
+| Bastion | commit `da42ad4`, `BASTION_BIN` = its release build; the suite's Anvil entry was a stand-in, which this run did not use |
+| Host | macOS on Apple silicon; Docker 29.5.2, linux/arm64 |
+| ferrum-migrate | `ferrum-migration 1.5.0 (Ferrum Edge reference bb0ac8d7ef7b)` from PyPI, fixtures from the v1.5.0 checkout (commit `8f8cd20631742f27e1c3cccc36e0fcd380d073f6`) |
+| Edge image | `docker.io/ferrumedge/ferrum-edge@sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12` (1.5.0) |
+| GitForgeOps image | `docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428` (1.5.0) |
+| Anvil | none: 1.5.0 was not published yet |
+
+| Started (UTC) | Anvil | Result |
+|---|---|---|
+| 2026-12-29T12:03:21Z | not given: cases G, N, O and P skipped | exit 0, 80 PASS, `failures: 0`, 72 s |
+
 ## Suite 2026.12.1, 2026-12-26
 
 | | |

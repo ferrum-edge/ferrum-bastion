@@ -47,6 +47,7 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 14 | 2026-12-07T17:12:51Z | `tests/e2e/kubernetes/run.sh` at commit `d3c64fc` (review round 19 fixes: `bastion-postgres` `lifecycle.postStart` database reconciliation; [record 20](../../../docs/qualification/2026-12-07-local-20.md)) | PASS | 34 passed, 0 failed | 137 s |
 | 15 | 2026-12-07T17:38:46Z | `tests/e2e/kubernetes/run.sh` at commit `7f3c2b8` (review round 20 fixes: `bastion-postgres` integrated `startupProbe` + live `postgres-add-database` on existing PVC; [record 21](../../../docs/qualification/2026-12-07-local-21.md)) | PASS | 36 passed, 0 failed | 141 s |
 | 16 | 2026-12-26T03:44:41Z | `make e2e-kind` at commit `0a7ff9e` (suite 2026.12.1; [record](../../../docs/qualification/2026-12-26-local.md)) | PASS | 39 passed, 0 failed | 175 s |
+| 17 | 2026-12-29T12:03:44Z | `make e2e-kind` at commit `da42ad4` (provisional suite 2026.12.2; [record](../../../docs/qualification/2026-12-29-local.md)) | PASS | 39 passed, 0 failed | 167 s |
 
 Run 16 used the same host, tools and node image as the table above, with the images of suite 2026.12.1:
 
@@ -61,6 +62,16 @@ It ran beside the other suites of its record, so its phase times are not compara
 assertions are the 36 of run 15 and three for a redeployment of hand-scaled workloads
 (`redeploy-after-hand-scale-succeeds`, `redeploy-restores-hand-scaled-replicas`,
 `redeploy-release-is-server-side-applied`).
+
+Run 17 used the same host, tools and node image, and has the same 39 assertions. Its images are those of suite 2026.12.2. The
+suite's Anvil entry was provisional; this test does not use Anvil.
+
+| Image | Digest |
+|---|---|
+| Edge 1.5.0, vendored chart `ferrum-gateway-v1.5.0` | `sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12` |
+| Foundry 1.5.0 | `sha256:8cb67683cf25e9f00e2332bcc50cc6b47b63c70b24bc674cbd95527a178e4167` |
+| Nexus 1.5.0, local build of `8dc73e8` | `sha256:e6f64dcc4205905a78309254421295a30bfa03fe5c4b9be31629b5158b4b1d96` |
+| PostgreSQL 16.16-alpine | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` |
 
 ### Phase timings (seconds)
 

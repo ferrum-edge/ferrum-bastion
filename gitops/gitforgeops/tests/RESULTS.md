@@ -4,6 +4,15 @@ Real run of [`run.sh`](run.sh). Nothing here creates a repository or changes Git
 dry runs, and T8 runs `--execute` only with `PATH` holding stubs instead of `gh git docker python3 tar`, so
 `--execute` has never been run against GitHub.
 
+## Suite 2026.12.2, 2026-12-29
+
+Started 2026-12-29T12:03:07Z at Bastion commit `da42ad4`, macOS on Apple silicon, Docker 29.5.2 linux/arm64. The suite
+was provisional: its Anvil entry was a stand-in, which this test does not use.
+GitForgeOps: checkout at v1.5.0 = `ba2233bb1cd99e78f045eb97510354894c8c8257`, image
+`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428`.
+
+Result: **exit 0, 72 PASS, `failures: 0`**, 7 s. The cases are those of the table below.
+
 ## Suite 2026.12.1, 2026-12-26
 
 Started 2026-12-26T03:44:41Z at Bastion commit `0a7ff9e`, macOS on Apple silicon, Docker 29.5.2 linux/arm64.

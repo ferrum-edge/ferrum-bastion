@@ -134,3 +134,4 @@ repeated on Compose and on kind. Until this section has that result, 2026.12.2 l
 - A data plane that stays without a control plane longer than `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`.
 - A `deploy` cut off while the Nexus migrate command runs, and a failed migration.
 - GitForgeOps, Anvil, Alloy and Migration: they are not part of a deployed stack here. On kind, `verify` skips the Anvil acceptance.
+  The [local suites](2026-12-29-local.md) of the same day cover the integrations, without Anvil.
