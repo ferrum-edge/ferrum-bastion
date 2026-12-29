@@ -53,19 +53,26 @@ The upgrade from `2026.12.0` is offered; it and the recovery were rehearsed ([re
 
 | Product | Version | Tag | Commit | Requires | Contracts |
 |---|---|---|---|---|---|
+| Ferrum Edge | 1.5.0 | `v1.5.0` | `bb0ac8d7ef7b` |  | contracts-edge-1.5.0 |
 | Ferrum Edge | 1.4.0 | `v1.4.0` | `51db83be5d13` |  | contracts-edge-1.4.0 |
 | Ferrum Edge | 1.0.1 | `v1.0.1` | `a2974b9f1594` |  | contracts-edge-1.0.1 |
+| Ferrum Contracts | contracts-edge-1.5.0 | `contracts-edge-1.5.0` | `80d0953bc4bc` |  |  |
 | Ferrum Contracts | contracts-edge-1.4.0 | `contracts-edge-1.4.0` | `8f10c57c3293` |  |  |
 | Ferrum Contracts | contracts-edge-1.0.1 | `contracts-edge-1.0.1` | `fe3d0661d526` |  |  |
+| Ferrum Foundry | 1.5.0 | `v1.5.0` | `e50f3bc3a26f` | edge 1.5.0 | contracts-edge-1.5.0 |
 | Ferrum Foundry | 1.4.0 | `v1.4.0` | `bc1e78a0b7f2` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum Foundry | 1.0.0 | `v1.0.0` | `d7a294879693` | edge 1.0.1 | contracts-edge-1.0.1 |
+| Ferrum Nexus | 1.5.0 | `v1.5.0` | `8dc73e8492ae` | edge 1.5.0 | contracts-edge-1.5.0 |
 | Ferrum Nexus | 1.4.0 | `v1.4.0` | `0cbc43cff14f` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum Nexus | 1.0.0 | `v1.0.0` | `40e21d0fc16a` | edge 1.0.1 | contracts-edge-1.0.1 |
+| Ferrum GitForgeOps | 1.5.0 | `v1.5.0` | `ba2233bb1cd9` | edge 1.5.0 | contracts-edge-1.5.0 |
 | Ferrum GitForgeOps | 1.4.0 | `v1.4.0` | `0b3d0eb1b77e` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum GitForgeOps | 1.0.1 | `v1.0.1` | `a8e5757b1092` | edge 1.0.1 | contracts-edge-1.0.1 |
 | Ferrum Anvil | 1.4.0 | `anvil-v1.4.0` | `305a9ac64d9a` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum Anvil | 1.0.0 | `anvil-v1.0.0` | `f0ecc08888ac` | edge 1.0.1, alloy 1.0.0 | contracts-edge-1.0.1 |
+| Ferrum Alloy | 1.5.0 | `v1.5.0` | `d5ece941d307` | edge 1.5.0 | contracts-edge-1.5.0 |
 | Ferrum Alloy | 1.4.0 | `v1.4.0` | `91bda5f8d299` | edge 1.4.0 | contracts-edge-1.4.0 |
 | Ferrum Alloy | 1.0.0 | `v1.0.0` | `d95e7aecd526` | edge 1.0.1 | contracts-edge-1.0.1 |
+| Ferrum Migration | 1.5.0 | `v1.5.0` | `8f8cd2063174` | edge 1.5.0 | none |
 | Ferrum Migration | 1.4.0 | `v1.4.0` | `095d90f008ca` | edge 1.4.0 | none |
 | Ferrum Migration | 1.0.1 | `v1.0.1` | `77d5f430e4c4` | edge 1.0.1 | none |
