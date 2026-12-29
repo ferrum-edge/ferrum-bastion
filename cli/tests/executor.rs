@@ -5305,6 +5305,7 @@ fn vm_acceptance_addresses_a_host_that_runs_the_proxy() {
     std::fs::write(
         f.stack(),
         VM_CP_DP_STACK
+            .replace("10.0.2.11", "2001:db8::11")
             .replace(
                 "    foundry: {enabled: false}\n",
                 "    foundry: {enabled: false}\n    anvil: {acceptance: true}\n",
@@ -5337,7 +5338,10 @@ fn vm_acceptance_addresses_a_host_that_runs_the_proxy() {
         .map(|c| after(&c.argv(), "--base-url", 1).to_string())
         .collect();
     urls.sort();
-    assert_eq!(urls, ["http://10.0.1.10:8000", "http://10.0.2.11:8000"]);
+    assert_eq!(
+        urls,
+        ["http://10.0.1.10:8000", "http://[2001:db8::11]:8000"]
+    );
 
     let fake = vm_fake();
     fake.ok(&["--base-url"], "passed");
@@ -5366,7 +5370,7 @@ fn vm_acceptance_addresses_a_host_that_runs_the_proxy() {
         [
             ("cp", None),
             ("edge-dc", Some("http://10.0.1.10:8000")),
-            ("mixed", Some("http://10.0.2.11:8000")),
+            ("mixed", Some("http://[2001:db8::11]:8000")),
         ]
     );
 }

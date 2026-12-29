@@ -935,7 +935,7 @@ fn vm_roles_and_cp_urls_follow_the_hosts_resolved_groups() {
         ]}},
         {"name": "dp", "type": "vm", "role": "data-plane", "vm": {"hosts": [
             {"name": "dp1", "address": "10.0.1.1"},
-            {"name": "dp2", "address": "10.0.1.2", "groups": ["ferrum_cp"]}
+            {"name": "dp2", "address": "2001:db8::2", "groups": ["ferrum_cp"]}
         ]}}
     ]);
     let f = fixture(p);
@@ -956,7 +956,7 @@ fn vm_roles_and_cp_urls_follow_the_hosts_resolved_groups() {
         [
             "http://10.0.0.1:50051",
             "http://10.0.0.2:50051",
-            "http://10.0.1.2:50051"
+            "http://[2001:db8::2]:50051"
         ]
     );
 }

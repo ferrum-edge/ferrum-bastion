@@ -247,6 +247,15 @@ pub fn proxy_host<'a>(eff: &Effective, t: &'a Target) -> Option<&'a crate::model
     })
 }
 
+/// `address` as the host of a URL: an IPv6 address needs brackets.
+pub fn url_host(address: &str) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    }
+}
+
 /// CP gRPC URLs of every VM control-plane host in the environment: the inline hosts in
 /// `ferrum_cp` of the targets that run a control plane as deployed (`edge_roles`).
 pub fn cp_grpc_urls(eff: &Effective) -> Vec<String> {
@@ -268,7 +277,7 @@ pub fn cp_grpc_urls(eff: &Effective) -> Vec<String> {
                     .iter()
                     .any(|g| g == "ferrum_cp")
                 {
-                    out.push(format!("{scheme}://{}:50051", h.address));
+                    out.push(format!("{scheme}://{}:50051", url_host(&h.address)));
                 }
             }
         }

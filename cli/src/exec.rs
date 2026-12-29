@@ -8957,7 +8957,8 @@ impl<'a> Executor<'a> {
                     bind
                 };
                 Ok(format!(
-                    "http://{host}:{}",
+                    "http://{}:{}",
+                    render::vm::url_host(&host),
                     c.ports.proxy_http.unwrap_or(8000)
                 ))
             }
@@ -8969,7 +8970,7 @@ impl<'a> Executor<'a> {
                 .map(|e| e.url("http"))
                 .ok_or("the infrastructure outputs name no http endpoint (gateway_endpoints)"),
             TargetType::Vm => render::vm::proxy_host(self.ctx.eff, t)
-                .map(|h| format!("http://{}:8000", h.address))
+                .map(|h| format!("http://{}:8000", render::vm::url_host(&h.address)))
                 .ok_or("no host of the target runs the Edge proxy"),
             TargetType::Kubernetes => Err(IN_CLUSTER_PROXY),
         }
@@ -9092,12 +9093,11 @@ impl Endpoint {
     }
 
     pub fn url(&self, scheme: &str) -> String {
-        let host = if self.address.contains(':') {
-            format!("[{}]", self.address)
-        } else {
-            self.address.clone()
-        };
-        format!("{scheme}://{host}:{}/", self.port)
+        format!(
+            "{scheme}://{}:{}/",
+            render::vm::url_host(&self.address),
+            self.port
+        )
     }
 }
 
