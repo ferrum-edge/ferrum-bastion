@@ -52,8 +52,8 @@ required:
                                  or give one URL for every environment
 options:
   --visibility private|internal|public   new repository visibility (default private)
-  --namespace NS                 Edge namespace the repository manages (default: read from --stack,
-                                 otherwise ferrum)
+  --namespace NS                 Edge namespace the repository manages (default: products.edge.namespace
+                                 of --stack, otherwise ferrum)
   --ownership-mode shared|exclusive      GitForgeOps ownership.mode (default shared; see README)
   --nexus-shares-namespace yes|no        whether Ferrum Nexus writes the same Edge namespace
                                  (default: read from --stack, otherwise assumed yes)
@@ -145,13 +145,11 @@ if [ -n "$stack" ]; then
   visibility="$(merge --visibility "$visibility" "$(fact visibility)")"
   ownership_mode="$(merge --ownership-mode "$ownership_mode" "$(fact ownership_mode)")"
   environments_csv="$(merge --environments "$environments_csv" "$(fact environments)")"
-  namespace="$(merge --namespace "$namespace" "$(fact edge_namespace)")"
   stack_nexus="$(fact nexus_enabled)"
   stack_nexus_reason="$(fact nexus_reason)"
   [ "$(fact gfo_enabled)" = "false" ] && log "note: $stack sets products.gitforgeops.enabled: false"
 fi
 visibility="${visibility:-private}"
-namespace="${namespace:-ferrum}"
 
 # --- input validation (patterns cite their upstream rule) ------------------------------------------------
 [ -n "$owner" ] || { usage >&2; die "$EXIT_USAGE" "--owner is required"; }
@@ -163,7 +161,8 @@ namespace="${namespace:-ferrum}"
   || die "$EXIT_USAGE" "--repo '$repo' is not a valid repository name"
 case "$visibility" in private|internal|public) ;; *) die "$EXIT_USAGE" "--visibility must be private, internal or public" ;; esac
 # Edge namespace pattern (schemas/ferrum-stack.v1alpha1.schema.json products.edge.namespace).
-[[ "$namespace" =~ ^[a-z0-9]([a-z0-9_-]{0,62})$ ]] || die "$EXIT_USAGE" "--namespace '$namespace' is not a valid Edge namespace"
+[ -z "$namespace" ] || [[ "$namespace" =~ ^[a-z0-9]([a-z0-9_-]{0,62})$ ]] \
+  || die "$EXIT_USAGE" "--namespace '$namespace' is not a valid Edge namespace"
 [ -z "$state_app_id" ] || [[ "$state_app_id" =~ ^[1-9][0-9]{0,18}$ ]] || die "$EXIT_USAGE" "--state-writer-app-id must be a positive integer"
 for login in ${reviewers[@]+"${reviewers[@]}"}; do
   [[ "$login" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,38})$ ]] || die "$EXIT_USAGE" "--reviewer '$login' is not a GitHub login"
@@ -190,6 +189,31 @@ for env in "${raw_envs[@]}"; do
   done
   envs+=("$env")
 done
+
+# --- Edge namespace: one plan has one, so every environment must be deployed with it -----------------------
+if [ -n "$stack" ]; then
+  stack_namespace="$(fact edge_namespace)"
+  one_namespace="$(printf '%s\n' "$stack_facts" | sed -n 's/^edge_namespace\(\.[^=]*\)\{0,1\}=//p' | sort -u)"
+  advice="This script plans one namespace for all environments"
+  for env in "${envs[@]}"; do
+    env_namespace="$(fact "edge_namespace\.$env")"
+    if [ -z "$env_namespace" ]; then
+      # Not an environment of the stack: only a namespace that all of the stack's have is certain.
+      case "$one_namespace" in
+        *$'\n'*) die "$EXIT_USAGE" "environment '$env' is not in $stack, whose environments have different Edge namespaces ($(printf '%s' "$one_namespace" | tr '\n' ' ')). Use the environment names of the stack, or run this script without --stack" ;;
+      esac
+      env_namespace="$stack_namespace"
+    fi
+    if [ -z "$namespace" ]; then
+      [ "$env_namespace" = "$stack_namespace" ] \
+        || die "$EXIT_USAGE" "environment '$env' has the Edge namespace '$env_namespace' in $stack, but products.edge.namespace of the stack is '$stack_namespace'. $advice: pass --namespace $env_namespace if all of them have it, otherwise run it without --stack, once per namespace"
+    elif [ "$(fact edge_namespace_set)" = true ] && [ "$env_namespace" != "$namespace" ]; then
+      die "$EXIT_USAGE" "--namespace '$namespace' contradicts $stack: environment '$env' has the Edge namespace '$env_namespace'. $advice: pass the one that all of them have, otherwise run it without --stack, once per namespace"
+    fi
+  done
+  namespace="${namespace:-$stack_namespace}"
+fi
+namespace="${namespace:-ferrum}"
 
 valid_url() {
   # https only (GFO docs/reference.md: FERRUM_GATEWAY_URL "must be https://"); no credentials, query or

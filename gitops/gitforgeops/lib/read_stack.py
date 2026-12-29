@@ -6,8 +6,12 @@ Run with `python3 -I read_stack.py STACK PROFILES_DIR`. Prints `key=value` lines
                                  environment's overrides.products (true if any environment enables it)
   nexus_reason       where that answer came from (no spaces)
   gfo_enabled        true|false|unset
-  owner, repo, visibility, ownership_mode, environments (comma-separated), edge_namespace
+  owner, repo, visibility, ownership_mode, environments (comma-separated)
                      empty when the stack does not set them
+  edge_namespace     the stack-level Edge namespace, `ferrum` when the stack does not set it
+  edge_namespace_set true|false  whether the profile, spec.products or an environment sets one
+  edge_namespace.ENV the Edge namespace environment ENV of the stack is deployed with (its `inherits`
+                     chain and overrides.products applied, as inheritance_chain in cli/src/load.rs)
 
 Field names follow schemas/ferrum-stack.v1alpha1.schema.json (products.gitforgeops.repository.owner/name/
 visibility, products.gitforgeops.ownershipMode, products.gitforgeops.environments, products.edge.namespace,
@@ -33,6 +37,7 @@ SAFE = {
     "edge_namespace": re.compile(r"^[a-z0-9]([a-z0-9_-]{0,62})$"),
     "profile": re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$"),
 }
+DEFAULT_EDGE_NAMESPACE = "ferrum"
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -84,6 +89,27 @@ def safe(kind, value):
     return value
 
 
+def edge_namespaces(envs, stack_level):
+    """The Edge namespace of every environment: the nearest override along its `inherits` chain."""
+    by_name = {}
+    for env in envs:
+        name = safe("environment", env.get("name"))
+        if not name or name in by_name:
+            fail("spec.environments[] must have distinct names")
+        by_name[name] = env
+    out = {}
+    for name in by_name:
+        seen, current, found = set(), name, None
+        while found is None and current is not None:
+            if current in seen or current not in by_name:
+                fail(f"environment {name}: inherits a cycle or an unknown environment")
+            seen.add(current)
+            found = dig(by_name[current], "overrides", "products", "edge", "namespace")
+            current = safe("environment", by_name[current].get("inherits")) or None
+        out[name] = safe("edge_namespace", found) or stack_level
+    return out
+
+
 def main():
     if len(sys.argv) != 3:
         fail("usage: read_stack.py STACK PROFILES_DIR")
@@ -129,6 +155,11 @@ def main():
     edge_ns = dig(spec, "products", "edge", "namespace")
     if edge_ns is None:
         edge_ns = dig(defaults, "edge", "namespace")
+    stated_ns = safe("edge_namespace", edge_ns)
+    stack_ns = stated_ns or DEFAULT_EDGE_NAMESPACE
+    env_ns = edge_namespaces(envs, stack_ns)
+    ns_set = bool(stated_ns) or any(
+        dig(env, "overrides", "products", "edge", "namespace") is not None for env in envs)
 
     out = {
         "nexus_enabled": "true" if nexus else "false",
@@ -139,7 +170,9 @@ def main():
         "visibility": safe("visibility", dig(gfo, "repository", "visibility")),
         "ownership_mode": safe("ownership_mode", mode),
         "environments": ",".join(safe("environment", e) for e in gfo_envs),
-        "edge_namespace": safe("edge_namespace", edge_ns),
+        "edge_namespace": stack_ns,
+        "edge_namespace_set": "true" if ns_set else "false",
+        **{f"edge_namespace.{name}": ns for name, ns in env_ns.items()},
     }
     for key, value in out.items():
         print(f"{key}={value}")
