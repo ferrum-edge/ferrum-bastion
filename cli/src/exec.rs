@@ -8589,6 +8589,8 @@ impl<'a> Executor<'a> {
     pub fn verify_target(&self, tc: &TargetCtx) -> Result<Vec<Check>> {
         let eff = self.ctx.eff;
         let t = &tc.target;
+        // Whether the machines are the deployed ones, as far as Bastion can tell.
+        let mut hosts_verified = true;
         let mut checks = Vec::new();
         let mut check = |name: &str, r: std::result::Result<String, String>| {
             let (ok, detail) = match r {
@@ -8824,34 +8826,41 @@ impl<'a> Executor<'a> {
                 expected.extend(hosts);
                 let missing: Vec<String> = expected.difference(&completed_names).cloned().collect();
                 let id_mismatch = vm_host_id_mismatch(&recorded_ids, &completed, &[]);
-                check(
-                    "playbook verify.yml",
-                    if let Some(err) = ext_err {
-                        Err(err)
-                    } else if !o.success() {
-                        Err(tail(&self.redactor, &o.stdout, 5))
-                    } else if completed.is_empty() {
-                        Err("ansible-playbook verify.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)".into())
-                    } else if !missing.is_empty() {
-                        Err(format!(
-                            "playbook verify.yml did not cover recorded VM host(s): {} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)",
-                            missing.join(", ")
-                        ))
-                    } else if let Some(mismatch) = id_mismatch {
-                        Err(format!(
-                            "{mismatch} (confirm the original machine is stopped and pass --accept-vm-host-id <host> on deploy/destroy to adopt the rebuilt machine)"
-                        ))
-                    } else {
-                        Ok("passed".into())
-                    },
-                );
+                let verified = if let Some(err) = ext_err {
+                    Err(err)
+                } else if !o.success() {
+                    Err(tail(&self.redactor, &o.stdout, 5))
+                } else if completed.is_empty() {
+                    Err("ansible-playbook verify.yml exited 0 without completing on any Ferrum host (missing BASTION_PLAYBOOK_COMPLETE marker or PLAY RECAP entry)".into())
+                } else if !missing.is_empty() {
+                    Err(format!(
+                        "playbook verify.yml did not cover recorded VM host(s): {} (pass --retire-vm-host <host> on deploy/destroy if decommissioned)",
+                        missing.join(", ")
+                    ))
+                } else if let Some(mismatch) = id_mismatch {
+                    Err(format!(
+                        "{mismatch} (confirm the original machine is stopped and pass --accept-vm-host-id <host> on deploy/destroy to adopt the rebuilt machine)"
+                    ))
+                } else {
+                    Ok("passed".into())
+                };
+                hosts_verified = verified.is_ok();
+                check("playbook verify.yml", verified);
             }
         }
         if eff.products.anvil.acceptance.unwrap_or(false) {
-            let (ok, skipped, detail) = match self.anvil(tc) {
+            // Nothing is sent to a machine that may not be the deployed one.
+            let result = if hosts_verified {
+                self.anvil(tc)
+            } else {
+                Err(AnvilError::NotRun(
+                    "the hosts did not pass the check `playbook verify.yml`, so they may not be the ones that were deployed",
+                ))
+            };
+            let (ok, skipped, detail) = match result {
                 Ok(d) => (true, false, d),
                 Err(AnvilError::Failed(d)) => (false, false, d),
-                Err(AnvilError::NoAddress(why)) => (false, true, format!("not run: {why}")),
+                Err(AnvilError::NotRun(why)) => (false, true, format!("not run: {why}")),
             };
             checks.push(Check {
                 target: t.name.clone(),
@@ -8979,7 +8988,7 @@ impl<'a> Executor<'a> {
     /// Run the Anvil acceptance suite.
     fn anvil(&self, tc: &TargetCtx) -> std::result::Result<String, AnvilError> {
         let eff = self.ctx.eff;
-        let url = self.proxy_url(tc).map_err(AnvilError::NoAddress)?;
+        let url = self.proxy_url(tc).map_err(AnvilError::NotRun)?;
         let load = eff.products.anvil.load.clone().unwrap_or_default();
         let load = if load.enabled.unwrap_or(false) && self.allow_load_test {
             Some((load, load_suite(std::env::var(LOAD_SUITE).ok())?))
@@ -9105,8 +9114,8 @@ fn acceptance_failure(redactor: &Redactor, out: &CommandOutput) -> String {
 
 /// Why Anvil acceptance did not pass.
 enum AnvilError {
-    /// Bastion knows no proxy address to test from this machine; the reason.
-    NoAddress(&'static str),
+    /// Bastion has no address to test, or may not send anything to it; the reason.
+    NotRun(&'static str),
     /// It ran, or tried to run, and failed; the reason.
     Failed(String),
 }

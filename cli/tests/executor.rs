@@ -5376,6 +5376,61 @@ fn vm_acceptance_addresses_a_host_that_runs_the_proxy() {
     );
 }
 
+/// Acceptance, and a load test with it, sends requests only to hosts that are the deployed ones as
+/// far as `verify.yml` can tell.
+#[test]
+fn acceptance_is_skipped_when_the_hosts_are_not_verified() {
+    let f = vm_gateway_with_two_staging_targets();
+    edit_stack(
+        &f,
+        "  products:\n",
+        "  products:\n    anvil: {acceptance: true, load: {enabled: true}}\n",
+    );
+    f.lock();
+    let on_dc1 = ["--env", "staging", "--target", "dc1"];
+    let fake = vm_fake();
+    fake.ok(&["--base-url"], "passed");
+    let (code, doc) = f.json(&fake, &[&["deploy"], &on_dc1[..]].concat());
+    assert_eq!(code, 0, "{doc:#}\n{:#?}", fake.lines());
+    assert_eq!(find(&fake.calls(), &["--base-url"]).len(), 1);
+
+    let passed = ansible_output("verify", &["gw-1", "gw-2"]);
+    assert!(passed.contains("mid-gw-1"), "{passed}");
+    for (output, why) in [
+        (
+            // Ansible writes its results to stdout.
+            CommandOutput {
+                stdout: "fatal: [gw-1]: FAILED! the ownership record names another stack".into(),
+                ..CommandOutput::failed(2, "")
+            },
+            "the ownership record names another stack",
+        ),
+        (
+            CommandOutput::ok(&ansible_output("verify", &["gw-1"])),
+            "did not cover recorded VM host(s): gw-2",
+        ),
+        (
+            CommandOutput::ok(&passed.replace("mid-gw-1", "mid-replacement")),
+            "mid-replacement",
+        ),
+    ] {
+        let fake = vm_fake();
+        fake.on_fn(&["ansible-playbook", "playbooks/verify.yml"], move |_| {
+            output.clone()
+        });
+        fake.ok(&["--base-url"], "passed");
+        let args = [&["verify"], &on_dc1[..], &["--allow-load-test"]].concat();
+        let (code, doc) = f.json(&fake, &args);
+        assert_ne!(code, 0, "{why}: {doc:#}");
+        assert!(doc.to_string().contains(why), "{why}: {doc:#}");
+        let acceptance = acceptance_check(&doc);
+        assert_eq!(acceptance["skipped"], true, "{why}: {doc:#}");
+        let detail = acceptance["detail"].as_str().unwrap();
+        assert!(detail.contains("playbook verify.yml"), "{detail}");
+        assert!(find(&fake.calls(), &["--base-url"]).is_empty(), "{why}");
+    }
+}
+
 /// Bastion reads no address from an external inventory, so acceptance is skipped for that reason
 /// and `doctor` does not ask for Anvil.
 #[test]
