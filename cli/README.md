@@ -667,7 +667,8 @@ replace `--ssh-common-args` entirely and drop BatchMode, while extra args apply 
   `--allow-experimental` is given (BST-5106): the stack's profile; on `deploy`/`apply`, the
   selected target types; on `provision`/`apply`, the infrastructure providers (and so the
   blueprints) of managed infrastructure. The validation warnings (BST-2011, BST-2014) remain.
-- Protected environments need `--confirm <env>` to deploy (BST-5101), never accept
+- Protected environments need `--confirm <env>` to deploy, or the environment name typed at the
+  prompt (a `--non-interactive` run needs the flag, BST-5101). They never accept
   `--update-lock`, refuse Foundry static auth and in-cluster evaluation databases, and honour
   maintenance windows and promotion (`promotesFrom`, BST-5103).
 - One deployment or destroy per stack/environment at a time (local lock, plus the Kubernetes
@@ -783,12 +784,12 @@ Every code of the CLI:
 | BST-5013 | a deployment record (`.bastion/deployments/<stack>/<env>/<target>.json`) cannot be read, or is of another stack, environment or target (copied or restored into the wrong place); deploy, destroy and status stop (exit 1) |
 | BST-5014 | `--retire-vm-host`: invalid hostname, used with `provision` or without a selected Ansible-managed VM target, or names a host still declared in inline `vm.hosts` or external `vm.inventoryFile` |
 | BST-5015 | the run was stopped because its record could not be saved in the state directory |
-| BST-5101 / 5104 | a protected environment needs `--confirm <env>` / applying infrastructure was not confirmed (`--confirm <env>`, or `--yes` outside protected environments) |
+| BST-5101 / 5104 | a run on a protected environment / the infrastructure apply was not confirmed: pass `--confirm <env>` or type the environment name at the prompt (a `--non-interactive` run needs the flag); `--yes` also confirms the infrastructure apply of an environment that is not protected |
 | BST-5102 | outside the environment's maintenance window; `--ignore-maintenance-window` |
 | BST-5103 | the `promotesFrom` environment has not been deployed and verified with this lock on every target |
 | BST-5105 | protected environment: the saved infrastructure plan destroys or replaces resources (or is unreadable); `--allow-destroy` |
 | BST-5106 | protected environment uses experimental components; `--allow-experimental` |
-| BST-5201 / 5202 | destroy of a protected environment needs `--allow-protected` / destroy was not confirmed (`--confirm <env>`) |
+| BST-5201 / 5202 | destroy of a protected environment needs `--allow-protected` / destroy was not confirmed (`--confirm <env>`, or the environment name typed at the prompt) |
 | BST-5203 | destroy of a target with managed infrastructure without `--delete-data`: the whole blueprint (database, disks, load balancer) would go; refused before any prompt or removal (policy, exit 5) |
 | BST-5204 / 5205 | infrastructure destroy, provision and apply: the selected state (its ownership output, or the tags of a resource it holds or the plan deletes or changes) names another stack, environment or target / its owner cannot be established (and, for provision and apply, the plan would change its resources); nothing is destroyed or applied for that target (`failed`) |
 | BST-5206 | destroy: the stack no longer names what a target may run (`identity` in its deployment record, written before each deployment's first step, or without one in its deployed `bastion.render.json`: Compose project, kube context or namespace, VM inventory file, infrastructure blueprint), the deployed render records no identity, or the environment has a record or deployed render of a target the stack no longer has; refused before any prompt or removal (policy, exit 5). Also a Kubernetes target whose kube context now reaches another cluster than its record names (`clusterUid`), or one that cannot be identified: nothing is removed for it and it is `failed` |
@@ -823,7 +824,7 @@ Every code of the CLI:
 | BST-6302 | infrastructure destroy: the destroy plan deletes nothing although a provision of the target succeeded that no destroy undid (another state selected, or one emptied outside Bastion); nothing is applied (`failed`) |
 | BST-6303 | infrastructure destroy: `tofu state list` still reports managed resources or failed after `tofu apply` of the destroy plan; local state and the deployment record are kept (`failed`; `<target>/infra-destroy-apply` is durably journaled with the target's provider, blueprint, backend coordinates and workspace immediately after `tofu apply` succeeds, so retrying against the same backend after a transient read error or interruption verifies empty state directly) |
 | BST-7001 / 7002 | a verification check failed / nothing has been deployed from this state directory (`--state-dir`) |
-| BST-8001 / 8002 / 8003 | `init`: the stack file already exists / the profile is unknown / `--target` is not one of `compose`, `kubernetes` and `vm` |
+| BST-8001 / 8002 / 8003 | `init`: the stack file already exists / the profile is unknown / `--target` is given more than once, or is not one of `compose`, `kubernetes` and `vm` |
 | BST-9001 | a file or directory could not be read or written |
 | BST-9002 / 9003 | internal: YAML could not be written / the random number generator of the operating system failed |
 | BST-9010 / 9011 | internal: a catalog file is missing from this build / is invalid |

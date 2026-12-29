@@ -370,7 +370,7 @@ ferrum-bastion deploy --env production --confirm production
 | Plaintext CP/DP gRPC | BST-3033 |
 | `generate` secrets on compose or VM targets | BST-3031 |
 | A profile or target type whose catalog status is `experimental` is refused unless `--allow-experimental` is given | BST-5106, exit 5 |
-| `destroy` needs `--allow-protected` in addition to `--confirm <env>` | BST-5201, BST-5202 |
+| `destroy` needs `--allow-protected` in addition to its confirmation (`--confirm <env>` or the typed name) | BST-5201, BST-5202 |
 
 Promotion is checked against the local deployment history, so deploy `staging` and `production`
 from the same state directory (`.bastion/` next to the stack file, or `--state-dir`), or persist

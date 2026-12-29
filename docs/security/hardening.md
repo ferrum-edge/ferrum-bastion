@@ -52,8 +52,9 @@ pins every artifact by digest or checksum; deploying commands refuse a missing o
 
 Mark every production environment `protected: true`. A protected environment:
 
-- needs `--confirm <env>` to deploy (BST-5101) and never accepts `--update-lock`;
-- needs `--allow-protected` as well as `--confirm` to destroy (BST-5201, BST-5202);
+- needs `--confirm <env>`, or the environment name typed at the prompt, to deploy (BST-5101) and never
+  accepts `--update-lock`;
+- needs `--allow-protected` as well as that confirmation to destroy (BST-5201, BST-5202);
 - applies a saved infrastructure plan that destroys or replaces resources only with `--allow-destroy`
   or a second typed confirmation (BST-5105);
 - refuses experimental profiles, target types and infrastructure providers without
