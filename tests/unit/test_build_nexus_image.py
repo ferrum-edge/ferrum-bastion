@@ -58,7 +58,7 @@ class BuildNexusImageTest(unittest.TestCase):
         self.env["COMMIT"] = self.git("rev-parse", "HEAD")
 
     def git(self, *args: str) -> str:
-        return subprocess.run(["git", "-C", str(self.upstream), *args], check=True, capture_output=True, text=True, env=self.env).stdout.strip()
+        return subprocess.run(["git", "-C", str(self.upstream), *args], check=True, capture_output=True, text=True, env=self.env, timeout=60).stdout.strip()
 
     def test_the_files_are_readable_for_every_user_whatever_the_umask(self) -> None:
         for umask in (0o022, 0o027, 0o077):
@@ -66,7 +66,7 @@ class BuildNexusImageTest(unittest.TestCase):
                 seen = self.tmp / f"seen-{umask:03o}"
                 seen.mkdir()
                 argv = ["bash", str(SCRIPT), "--commit", self.env["COMMIT"], "--tag", "test/nexus:1"]
-                result = subprocess.run(argv, capture_output=True, text=True, check=False, umask=umask, env={**self.env, "SEEN": str(seen)})
+                result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=300, umask=umask, env={**self.env, "SEEN": str(seen)})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), {"image": "test/nexus:1", "id": IMAGE_ID})
                 files = (seen / "files").read_text().split()

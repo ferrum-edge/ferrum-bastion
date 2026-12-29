@@ -1,6 +1,7 @@
 # Ferrum Edge — verified product inventory entry.
-# Every value below was read from the upstream repository at the cited tag/commit
-# or from the published registry/release (2026-12-06). Do not edit by hand without
+# Every value below was read from the upstream repository at the cited tag/commit or from the
+# published registry/release: version 1.0.1 on 2026-12-06, later versions by
+# `scripts/suite-release.py` when their suite was made. Do not edit by hand without
 # re-verifying upstream; `scripts/verify-catalog.sh` re-checks digests and assets.
 apiVersion: bastion.ferrumedge.com/v1alpha1
 kind: Product
