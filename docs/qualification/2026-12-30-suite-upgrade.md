@@ -189,6 +189,25 @@ No product and no command of the guide failed. Two faults of the test script its
 - After the resumed upgrade of Compose B, the rest of the script did not run, because a Docker command had read it as its
   input. The checks were then started on their own.
 
+## Teardown
+
+At 16:49, after the local suites of the same day, with the new program:
+`ferrum-bastion destroy --env <env> --confirm <env> --delete-data --non-interactive`. The stacks had been stopped in between;
+the VM and kind containers were started again for it. The test backend was disconnected from the Compose networks first.
+
+| Stack | Exit | Left over |
+|---|---|---|
+| Compose A | 0 | nothing: no container, network or volume with the stack's name |
+| Compose B | 0 | nothing, checked the same way |
+| Compose C, production, then staging | 0, 0 | nothing, checked the same way |
+| kind | 0 | nothing: no Helm release, no object with the stack's label, the namespace `ferrum` and the persistent volume are gone |
+| VM, both targets | 0 | nothing: no `ferrum` unit, binary, user, container, `/etc/ferrum` or `/var/lib/ferrum*` on either host |
+| The Compose bundle without the CLI | 0 (`docker compose down -v`) | nothing |
+
+The persistent volume on kind went about 25 seconds after `destroy` had ended, when the cluster's storage provisioner, just
+started again, deleted it. The PostgreSQL of the VM stack is not Bastion's: its container, the two hosts and the kind cluster
+were removed by hand afterwards.
+
 ## Not covered
 
 - Real virtual machines or hosts, more than one host per target, RHEL, SELinux; managed Kubernetes, managed databases, every
