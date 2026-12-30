@@ -1,7 +1,7 @@
 # Website integration (ferrumedge.com)
 
-Bastion has a product page on [ferrumedge.com/bastion](https://ferrumedge.com/bastion). It describes 1.5.0
-since [ferrum-edge/ferrumedge#229](https://github.com/ferrum-edge/ferrumedge/pull/229).
+Bastion has a product page on [ferrumedge.com/bastion](https://ferrumedge.com/bastion). It describes 1.6.0
+since [ferrum-edge/ferrumedge#231](https://github.com/ferrum-edge/ferrumedge/pull/231).
 The page lives in the `ferrum-edge/ferrumedge` repository; Bastion does not change that repository, so keep it in
 step with this one through a reviewed pull request there.
 
@@ -9,9 +9,9 @@ step with this one through a reviewed pull request there.
 
 - `bastion.html`, a Ferrum Family tool page with the shared layout (`tests/tool-pages.test.js` in the site
   repository enforces the section order). Its claims follow [`STATUS.md`](STATUS.md),
-  the [provider support matrix](matrices/providers.md) and the README at tag `v1.5.0`: Compose, Kubernetes and VM
+  the [provider support matrix](matrices/providers.md) and the README at tag `v1.6.0`: Compose, Kubernetes and VM
   targets are `partial`; AWS, Azure and Google Cloud are `experimental`; no target is `qualified`; Bastion offers
-  only the suite upgrades that the project has rehearsed; and suite `2026.12.2` pins the 1.5.0 product releases.
+  only the suite upgrades that the project has rehearsed; and suite `2026.12.3` pins the 1.6.0 product releases.
 - The page's install block, which is the one between the `release notes` markers of
   [guides/installation.md](guides/installation.md) at that tag, followed by the Compose quick start from the extracted
   bundles directory.

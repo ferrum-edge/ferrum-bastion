@@ -27,6 +27,11 @@ How 1.4.0, the first release, went on 2026-12-26:
 workflow ([run 52572762894](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52572762894)) passed, the
 corrected last job included. The draft was verified, installed from and published as in step 5.
 
+1.6.0 followed on 2026-12-30 in the same way: the rehearsal
+([run 52772470730](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52772470730)) and the release workflow
+([run 52804890863](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52804890863)) passed, and the draft was verified,
+installed from and published as in step 5.
+
 ## 1. Prepare
 
 1. Set `version` in `cli/Cargo.toml` (and `Cargo.lock`), and move the changelog's `[Unreleased]` entries
