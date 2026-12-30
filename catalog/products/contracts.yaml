@@ -12,6 +12,17 @@ spec:
   description: Versioned cross-product wire contracts (JSON Schema 2020-12 schemas, vocabularies, conformance fixtures).
   deployable: false
   versions:
+    - version: contracts-edge-1.6.0
+      tag: contracts-edge-1.6.0
+      tagObject: 93ada44d275bd689083e06132b649b6a29be878a
+      commit: 844e283df52724a5ca98255224d44b702e5bc9ac
+      released: '2026-12-30'
+      edge: 1.6.0
+      releaseAssets: []
+      verification:
+        method: ssh-signed git tag
+        command: git verify-tag contracts-edge-1.6.0 (with gpg.ssh.allowedSignersFile = docs/allowed_signers)
+        signerFingerprint: SHA256:Vmu4Mlo+BWuA7Utxg3kBmxCak87nfJxwNN1uWKXRDJQ
     - version: contracts-edge-1.5.0
       tag: contracts-edge-1.5.0
       tagObject: ae1ac3b3fc966cf6ee340bbf110e5a8ca898f1da

@@ -1,7 +1,7 @@
 # Installing Ferrum Anvil for Bastion acceptance tests
 
-Bastion uses the headless `anvil` CLI from the official release `anvil-v1.5.0` (commit
-`e68dc79f97733ae5906ac2ee8cab1eab8e0eeaa1`). This page installs the GitHub release assets, whose
+Bastion uses the headless `anvil` CLI from the official release `anvil-v1.6.0` (commit
+`d3ee7411fde8430e065e4659f7830ed160a46dc4`). This page installs the GitHub release assets, whose
 checksums are in `catalog/products/anvil.yaml`. There is no container image. Anvil 1.0.0 is on no package
 index; later releases are also on crates.io (`ferrum-anvil-cli`) and in the Homebrew tap
 `ferrum-edge/tap`.
@@ -14,19 +14,19 @@ index; later releases are also on crates.io (`ferrum-anvil-cli`) and in the Home
 
 ## CLI archives (what Bastion pins)
 
-Release URL: `https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.5.0/`
+Release URL: `https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.6.0/`
 
 | Platform | Asset | SHA-256 |
 |---|---|---|
-| Linux x86_64 (glibc) | `anvil-cli-1.5.0-x86_64-unknown-linux-gnu.tar.gz` | `85b6768c3a7d6cd88f32c686f2820465d896dae6878eddcaa18947be7df534ad` |
-| macOS arm64 | `anvil-cli-1.5.0-aarch64-apple-darwin.tar.gz` | `518d3893ba29bef507229a60839179e5fa56ec742851e073f11db37d94d6d6cb` |
-| macOS x86_64 | `anvil-cli-1.5.0-x86_64-apple-darwin.tar.gz` | `07f7a6b1ae68df5e8cdd5eed68a3a99e77bf3c89d7676f2ec3b7bc00c78590ba` |
-| Windows x86_64 | `anvil-cli-1.5.0-x86_64-pc-windows-msvc.zip` | `6a51f18495458170d415959a5c46f01342b5e834e4bbfec2123d95452c2ac9af` |
+| Linux x86_64 (glibc) | `anvil-cli-1.6.0-x86_64-unknown-linux-gnu.tar.gz` | `5058fc18eef2bee71133e93cfd01c1bdcfa1a9b336b3e35639a757ccba5e829e` |
+| macOS arm64 | `anvil-cli-1.6.0-aarch64-apple-darwin.tar.gz` | `2d4ede985580a378014f48718cbb31b7eb74e68a596e2d0da5275b8dce018806` |
+| macOS x86_64 | `anvil-cli-1.6.0-x86_64-apple-darwin.tar.gz` | `1998fd56cf93c7659bee427848384542ea0f99aba011567b9d504a075718a69a` |
+| Windows x86_64 | `anvil-cli-1.6.0-x86_64-pc-windows-msvc.zip` | `98aa6188ddf166e2821e78c3e73f1900dab88b742a2bb23b5b40c0f131970b54` |
 
 Not published: Linux arm64, Linux musl, Windows arm64, any container image. Each archive holds
-`anvil-cli-1.5.0-<target>/anvil` (`anvil.exe` on Windows) plus `LICENSE`, `LICENSE-COMMERCIAL.md` and
+`anvil-cli-1.6.0-<target>/anvil` (`anvil.exe` on Windows) plus `LICENSE`, `LICENSE-COMMERCIAL.md` and
 `THIRD_PARTY_LICENSES.md`; the load worker is the same binary re-launched (`docs/release.md:122-126`).
-Each archive has a CycloneDX SBOM asset `anvil-cli-1.5.0-<target>.cdx.json`.
+Each archive has a CycloneDX SBOM asset `anvil-cli-1.6.0-<target>.cdx.json`.
 
 **Integrity.** The release states that installers are not code-signed and that downloads are verified
 with `SHA256SUMS`; Linux has no platform code signing at all (`docs/release.md:384-404`). `SHA256SUMS`
@@ -38,14 +38,14 @@ was audited). The macOS CLI binary carries only an ad-hoc signature (observed wi
 ### Linux x86_64
 
 ```bash
-asset=anvil-cli-1.5.0-x86_64-unknown-linux-gnu.tar.gz
-gh release download anvil-v1.5.0 -R ferrum-edge/ferrum-anvil -p "$asset" -p SHA256SUMS
-#   (or: curl -fLO https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.5.0/{$asset,SHA256SUMS})
+asset=anvil-cli-1.6.0-x86_64-unknown-linux-gnu.tar.gz
+gh release download anvil-v1.6.0 -R ferrum-edge/ferrum-anvil -p "$asset" -p SHA256SUMS
+#   (or: curl -fLO https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.6.0/{$asset,SHA256SUMS})
 grep -F "  $asset" SHA256SUMS | sha256sum --strict -c -
-echo "85b6768c3a7d6cd88f32c686f2820465d896dae6878eddcaa18947be7df534ad  $asset" | sha256sum --strict -c -
+echo "5058fc18eef2bee71133e93cfd01c1bdcfa1a9b336b3e35639a757ccba5e829e  $asset" | sha256sum --strict -c -
 tar -xzf "$asset"
-sudo install -m 0755 anvil-cli-1.5.0-x86_64-unknown-linux-gnu/anvil /usr/local/bin/anvil
-anvil --version          # anvil 1.5.0
+sudo install -m 0755 anvil-cli-1.6.0-x86_64-unknown-linux-gnu/anvil /usr/local/bin/anvil
+anvil --version          # anvil 1.6.0
 ```
 
 glibc baseline: the Linux release is built on Ubuntu 26.04, and upstream says installers "may require
@@ -56,12 +56,12 @@ Use a workstation, CI runner or job container whose glibc is at least that of Ub
 ### macOS (arm64 or x86_64)
 
 ```bash
-asset=anvil-cli-1.5.0-aarch64-apple-darwin.tar.gz      # x86_64: anvil-cli-1.5.0-x86_64-apple-darwin.tar.gz
-gh release download anvil-v1.5.0 -R ferrum-edge/ferrum-anvil -p "$asset" -p SHA256SUMS
+asset=anvil-cli-1.6.0-aarch64-apple-darwin.tar.gz      # x86_64: anvil-cli-1.6.0-x86_64-apple-darwin.tar.gz
+gh release download anvil-v1.6.0 -R ferrum-edge/ferrum-anvil -p "$asset" -p SHA256SUMS
 grep -F "  $asset" SHA256SUMS | shasum -a 256 -c -
-echo "518d3893ba29bef507229a60839179e5fa56ec742851e073f11db37d94d6d6cb  $asset" | shasum -a 256 -c -
+echo "2d4ede985580a378014f48718cbb31b7eb74e68a596e2d0da5275b8dce018806  $asset" | shasum -a 256 -c -
 tar -xzf "$asset"
-sudo install -m 0755 anvil-cli-1.5.0-aarch64-apple-darwin/anvil /usr/local/bin/anvil
+sudo install -m 0755 anvil-cli-1.6.0-aarch64-apple-darwin/anvil /usr/local/bin/anvil
 anvil --version
 ```
 
@@ -74,13 +74,13 @@ your MDM).
 ### Windows x86_64 (PowerShell)
 
 ```powershell
-$asset = 'anvil-cli-1.5.0-x86_64-pc-windows-msvc.zip'
-gh release download anvil-v1.5.0 -R ferrum-edge/ferrum-anvil -p $asset -p SHA256SUMS
+$asset = 'anvil-cli-1.6.0-x86_64-pc-windows-msvc.zip'
+gh release download anvil-v1.6.0 -R ferrum-edge/ferrum-anvil -p $asset -p SHA256SUMS
 $expected = ((Select-String -Path SHA256SUMS -SimpleMatch "  $asset").Line -split '\s+')[0]
 $actual   = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
-if ($actual -ne $expected -or $actual -ne '6a51f18495458170d415959a5c46f01342b5e834e4bbfec2123d95452c2ac9af') { throw "checksum mismatch" }
+if ($actual -ne $expected -or $actual -ne '98aa6188ddf166e2821e78c3e73f1900dab88b742a2bb23b5b40c0f131970b54') { throw "checksum mismatch" }
 Expand-Archive $asset -DestinationPath "$env:LOCALAPPDATA\Programs\ferrum-anvil-cli"
-# add "$env:LOCALAPPDATA\Programs\ferrum-anvil-cli\anvil-cli-1.5.0-x86_64-pc-windows-msvc" to PATH
+# add "$env:LOCALAPPDATA\Programs\ferrum-anvil-cli\anvil-cli-1.6.0-x86_64-pc-windows-msvc" to PATH
 anvil --version
 ```
 
@@ -98,14 +98,14 @@ anvil --version
 ## Desktop app: enterprise distribution
 
 The desktop app is optional for Bastion (it is where hand-built suites with assertions are authored).
-Release `anvil-v1.5.0` ships, all listed in `SHA256SUMS`:
+Release `anvil-v1.6.0` ships, all listed in `SHA256SUMS`:
 
 | Platform | Installer | Unattended install (upstream release tests) |
 |---|---|---|
-| Windows x86_64 | `Ferrum-Anvil_1.5.0_x64-setup.exe` (NSIS) | `Ferrum-Anvil_1.5.0_x64-setup.exe /S`: **per-user** install |
-| Windows x86_64 | `Ferrum-Anvil_1.5.0_x64_en-US.msi` | `msiexec /i Ferrum-Anvil_1.5.0_x64_en-US.msi /qn`: **per-machine** install |
-| macOS arm64 / x86_64 | `Ferrum-Anvil_1.5.0_aarch64.dmg` / `Ferrum-Anvil_1.5.0_x64.dmg` | `hdiutil attach`, then `ditto` the `.app` to `/Applications` |
-| Linux x86_64 | `Ferrum-Anvil_1.5.0_amd64.deb`, `Ferrum-Anvil-1.5.0-1.x86_64.rpm`, `Ferrum-Anvil_1.5.0_amd64.AppImage` | `apt-get install ./…deb`, `dnf install ./…rpm` |
+| Windows x86_64 | `Ferrum-Anvil_1.6.0_x64-setup.exe` (NSIS) | `Ferrum-Anvil_1.6.0_x64-setup.exe /S`: **per-user** install |
+| Windows x86_64 | `Ferrum-Anvil_1.6.0_x64_en-US.msi` | `msiexec /i Ferrum-Anvil_1.6.0_x64_en-US.msi /qn`: **per-machine** install |
+| macOS arm64 / x86_64 | `Ferrum-Anvil_1.6.0_aarch64.dmg` / `Ferrum-Anvil_1.6.0_x64.dmg` | `hdiutil attach`, then `ditto` the `.app` to `/Applications` |
+| Linux x86_64 | `Ferrum-Anvil_1.6.0_amd64.deb`, `Ferrum-Anvil-1.6.0-1.x86_64.rpm`, `Ferrum-Anvil_1.6.0_amd64.AppImage` | `apt-get install ./…deb`, `dnf install ./…rpm` |
 
 Sources: `docs/release.md:862-866` and `:928-938` (silent switches and install methods used by the
 release smoke tests; NSIS install-mode templating `apps/desktop/src-tauri/windows/installer.nsi:105-128`).

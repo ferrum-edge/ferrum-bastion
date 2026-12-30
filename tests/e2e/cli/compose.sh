@@ -256,7 +256,7 @@ metadata:
   name: h3demo
   organization: example
 spec:
-  suite: "2026.12.2"
+  suite: "2026.12.3"
   profile: local
   products:
     edge:

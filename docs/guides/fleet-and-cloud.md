@@ -15,7 +15,7 @@ It also covers the database blueprints (`aws-rds-postgres`, `azure-postgres-flex
 
 | Area | Status ([`docs/matrices/providers.md`](../matrices/providers.md)) | What exists as evidence |
 |---|---|---|
-| VM target (Ansible, systemd) | see the matrix | Two sources. **1.** `tests/integration/ansible`: the Ansible roles converged into a systemd container (Ubuntu 24.04, binary install, file mode). For suite 2026.12.2 it ran in CI only: job "Ansible against a systemd container", [CI on pull request 158](https://github.com/ferrum-edge/ferrum-bastion/actions/runs/52528338767/job/162515039889), commit `f8a41f7`, 2026-12-29. Its last recorded run on a workstation used Edge 1.4.0 ([record](../qualification/2026-12-26-local.md)). **2.** By hand, not in CI: the CLI's VM deploy path over SSH against two such containers, a control plane with Foundry and Nexus and a data plane, in the [suite-upgrade rehearsal](../qualification/2026-12-29-suite-upgrade.md). CI covers that path with a fake command runner only. |
+| VM target (Ansible, systemd) | see the matrix | Two sources. **1.** `tests/integration/ansible`: the Ansible roles converged into a systemd container (Ubuntu 24.04, binary install, file mode). It runs in CI; its last recorded run on a workstation is of 2026-12-30 with suite 2026.12.3 ([record](../qualification/2026-12-30-local.md)). **2.** By hand, not in CI: the CLI's VM deploy path over SSH against two such containers, a control plane with Foundry and Nexus and a data plane, in the suite-upgrade rehearsals ([to 2026.12.2](../qualification/2026-12-29-suite-upgrade.md), [to 2026.12.3](../qualification/2026-12-30-suite-upgrade.md)). CI covers that path with a fake command runner only. |
 | AWS (`aws-vm-fleet`, `aws-rds-postgres`) | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy, cfn-lint (`tests/terraform/aws/run.sh`) |
 | Azure (`azure-vmss-fleet`, `azure-postgres-flexible`) | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy (`tests/terraform/azure/run.sh`) |
 | Google Cloud (`gcp-mig-fleet`, `gcp-cloudsql-postgres`) | experimental | `tofu validate`, mocked `tofu test`, checkov, trivy (`tests/terraform/gcp/run.sh`) |
@@ -171,7 +171,7 @@ Limits worth knowing before you plan a fleet:
 - VM targets have no Bastion-managed database (BST-3069, from `validate`). Database mode needs a
   referenced database with a `url` secret reference.
 - CI's converge test covers only the binary install method in file mode on Ubuntu 24.04. Control plane, data plane,
-  Foundry and Nexus (on Docker) ran by hand on systemd containers ([record](../qualification/2026-12-29-suite-upgrade.md)).
+  Foundry and Nexus (on Docker) ran by hand on systemd containers ([record](../qualification/2026-12-30-suite-upgrade.md)).
   Edge's container method, database mode, RHEL and the dynamic inventory examples are lint- and syntax-checked only
   (`ansible/README.md`).
 

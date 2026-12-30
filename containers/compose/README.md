@@ -285,8 +285,8 @@ Edge or Nexus refuses a migrated database, so the backup is the only way back.
 
    A failed `pg_dump` leaves an empty file behind: check every exit status.
 3. Change the image digests in `bastion.env` and run `docker compose --env-file bastion.env up -d --wait edge`.
-4. If the new Nexus release has schema migrations (1.5.0 does), run `docker compose --env-file bastion.env run --rm --no-deps
-   nexus node server/dist/db/migrate-cli.js` (ferrum-nexus `docs/operations.md`).
+4. If the new Nexus release has schema migrations (1.5.0 and 1.6.0 do), run `docker compose --env-file bastion.env run
+   --rm --no-deps nexus node server/dist/db/migrate-cli.js` (ferrum-nexus `docs/operations.md`).
 5. `docker compose --env-file bastion.env up -d --wait`.
 
 The [upgrade guide](../../docs/guides/upgrading.md) has the checks for each step and the way back.

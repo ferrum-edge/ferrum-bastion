@@ -19,7 +19,7 @@ metadata:
   name: eval
   organization: example
 spec:
-  suite: "2026.12.2"
+  suite: "2026.12.3"
   profile: api-management
   products:
     edge:

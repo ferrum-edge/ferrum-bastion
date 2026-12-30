@@ -2,7 +2,7 @@
 # Ferrum Edge on a Linux VM without Ansible or Bastion: cloud-init user data that downloads the
 # release binary for the VM's architecture, verifies its sha256 BEFORE installing it, and runs it
 # with the canonical systemd unit (vm/systemd/ferrum-edge.service, embedded verbatim below;
-# tests/unit/systemd_unit_parity.sh checks the copy). Release: Ferrum Edge 1.5.0 (suite 2026.12.2,
+# tests/unit/systemd_unit_parity.sh checks the copy). Release: Ferrum Edge 1.6.0 (suite 2026.12.3,
 # catalog/products/edge.yaml). Needs glibc >= 2.34 and systemd (Ubuntu 22.04+, Debian 12, RHEL 9).
 #
 # Edit before use:
@@ -118,10 +118,10 @@ write_files:
       #!/bin/sh
       # Download, verify (sha256, before install) and start Ferrum Edge. Safe to re-run.
       set -eu
-      version=1.5.0
+      version=1.6.0
       case "$(uname -m)" in
-        x86_64 | amd64) arch=x86_64 sha256=925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a ;;
-        aarch64 | arm64) arch=aarch64 sha256=47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca ;;
+        x86_64 | amd64) arch=x86_64 sha256=9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17 ;;
+        aarch64 | arm64) arch=aarch64 sha256=9e64bc170fd29bbd4d8079b2ae09be007ee37ab2ae6c12fbc287b1945cb20427 ;;
         *) echo "ferrum-edge: unsupported architecture $(uname -m)" >&2; exit 1 ;;
       esac
       url="https://github.com/ferrum-edge/ferrum-edge/releases/download/v${version}/ferrum-edge-linux-${arch}"

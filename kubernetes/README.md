@@ -23,8 +23,8 @@ and `kustomize/` below are not copied. Everything here also works **without Bast
 ## Chart sources and vendoring policy
 
 Ferrum Edge does not publish its charts to any Helm or OCI repository, so Bastion vendors them from
-the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.5.0`, commit
-`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`).
+the release tag pinned in `catalog/products/edge.yaml` (ferrum-edge `v1.6.0`, commit
+`2c97e5870c91b6bef1e553496b6722a6fdb5f832`).
 
 - `scripts/vendor-upstream-charts.sh --source <ferrum-edge checkout> [--tag <tag>]` refuses a
   checkout whose HEAD or tag differs from the catalog commit or that has local changes, copies the
@@ -132,8 +132,9 @@ v1.4.0: they still hold, except where an item says otherwise.
    request; check endpoint and certificate trust" when the admin certificate comes from a private CA:
    the CLI verifies only against public web roots and has no CA option (`src/cli.rs:1744-1793`).
 3. **Digest pinning only through the tag:** `image.tag: "v1.0.1@sha256:<digest>"`; the strict schema
-   rejects `image.digest` (also checked by `static.sh`). The mesh chart appends `-ebpf` after a
-   digest for its node-agent/ambient tiers, which breaks digest references.
+   rejects `image.digest` (also checked by `static.sh`). Up to Edge 1.5.0 the mesh chart appends `-ebpf`
+   after a digest for its node-agent/ambient tiers, which breaks digest references. The 1.6.0 chart takes
+   `<tag>-ebpf@sha256:<digest>` and refuses a digest whose tag names another variant.
 4. **No Ingress or Gateway API templates** in `ferrum-gateway`, and no RBAC, except that the v1.4.0
    chart can grant data planes `get` on named Gateway listener Secrets
    (`gatewayApi.secretReaderRbac`, off by default; Bastion does not set it). Gateway API control lives in
@@ -245,8 +246,8 @@ it are what matters); checks that the Ingress certificates are there; and instal
   tr -d '\r\n' <"$OIDC_CLIENT_SECRET_FILE" >secrets/oidc-client-secret
   grep -q '[^[:space:]]' secrets/oidc-client-secret || { echo "$OIDC_CLIENT_SECRET_FILE is empty" >&2; exit 1; }
 
-  NEXUS_REF="$(scripts/build-nexus-image.sh --commit 8dc73e8492ae391e7d50ed3f5c0926a3e22f2242 \
-    --tag ferrum-bastion/nexus:1.5.0-8dc73e8 --push "$NEXUS_IMAGE" --platform "$NODE_PLATFORM" |
+  NEXUS_REF="$(scripts/build-nexus-image.sh --commit b055ae5a71601ae84080957fa3ba19ae193ed171 \
+    --tag ferrum-bastion/nexus:1.6.0-b055ae5 --push "$NEXUS_IMAGE" --platform "$NODE_PLATFORM" |
     sed -n 's/.*"reference":"\([^"]*\)".*/\1/p')"
   echo "${NEXUS_REF:?the Nexus build printed no reference}"
 
@@ -289,7 +290,7 @@ it are what matters); checks that the Ingress certificates are there; and instal
   kubectl -n "$NS" get secret foundry-tls portal-tls
   P=kubernetes/helm/values-profiles/api-management
   helm install ferrum-postgres kubernetes/helm/charts/bastion-postgres -n "$NS" -f "$P/ferrum-postgres.yaml" --wait
-  helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway-v1.5.0 -n "$NS" -f "$P/ferrum-edge.yaml" --wait
+  helm install ferrum-edge kubernetes/helm/vendor/ferrum-gateway-v1.6.0 -n "$NS" -f "$P/ferrum-edge.yaml" --wait
   helm install ferrum-foundry kubernetes/helm/charts/ferrum-foundry -n "$NS" -f "$P/ferrum-foundry.yaml" --wait
   helm install ferrum-nexus kubernetes/helm/charts/ferrum-nexus -n "$NS" -f "$P/ferrum-nexus.yaml" \
     --set image.repository="${NEXUS_REF%@*}" --set image.digest="${NEXUS_REF#*@}" --wait
@@ -384,8 +385,8 @@ See also `docs/upstream-proposals.md`.
 
 1. Publish `ferrum-gateway` and `ferrum-mesh` as signed OCI charts with each release (removes
    vendoring).
-2. Add `image.digest` to the gateway chart and per-variant digests to the mesh chart (the mesh
-   `-ebpf` suffix breaks digest pinning today).
+2. Add `image.digest` to the gateway chart and per-variant digests to the mesh chart (since Edge 1.6.0
+   both take a digest in the tag only).
 3. `ferrum-edge health`: accept a CA bundle (or honor `FERRUM_ADMIN_TLS_*` trust) so in-pod checks
    can verify private-CA admin certificates instead of requiring `--tls-no-verify`.
 4. Official Helm charts for Foundry and Nexus (the bridge charts here can be adopted), and a

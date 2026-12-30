@@ -228,6 +228,9 @@ gitops/gitforgeops/tests/run.sh --gfo-checkout <gfo-checkout>
   suite's version (`docs/migration/README.md`). `ANVIL_BIN`, `BASTION_BIN` and `PYTHON_JSONSCHEMA` add
   its optional cases.
 - **Checkouts.** The Migration test refuses a checkout at another commit or with changed fixtures.
+- **kind.** Stop other kind clusters and systemd containers first, also those of the upgrade rehearsal. A Linux host or
+  Docker VM with the usual limit of 128 inotify instances per user has no room for a second cluster: `kube-proxy` ends with
+  "too many open files", and PostgreSQL never becomes ready.
 
 Then, in the same pull request:
 

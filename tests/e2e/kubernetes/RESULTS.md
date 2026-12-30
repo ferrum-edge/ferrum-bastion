@@ -49,6 +49,8 @@ test proxy to the e2e backend, frontend TLS from the e2e CA.
 | 16 | 2026-12-26T03:44:41Z | `make e2e-kind` at commit `0a7ff9e` (suite 2026.12.1; [record](../../../docs/qualification/2026-12-26-local.md)) | PASS | 39 passed, 0 failed | 175 s |
 | 17 | 2026-12-29T12:03:44Z | `make e2e-kind` at commit `da42ad4` (provisional suite 2026.12.2; [record](../../../docs/qualification/2026-12-29-local.md)) | PASS | 39 passed, 0 failed | 167 s |
 | 18 | 2026-12-29T14:36:41Z | `make e2e-kind` at commit `cac0e48` (suite 2026.12.2 as released; [record](../../../docs/qualification/2026-12-29-local.md)) | PASS | 39 passed, 0 failed | 167 s |
+| 19 | 2026-12-30T13:39:40Z | `make e2e-kind` at commit `4ef97bf` (suite 2026.12.3; [record](../../../docs/qualification/2026-12-30-local.md)) | FAIL | none: PostgreSQL never became ready, because the machine had no room for a second kind cluster | 342 s |
+| 20 | 2026-12-30T14:09:59Z | the same, with the other cluster stopped | PASS | 39 passed, 0 failed | 162 s |
 
 Run 16 used the same host, tools and node image as the table above, with the images of suite 2026.12.1:
 
@@ -72,6 +74,16 @@ Runs 17 and 18 used the same host, tools and node image, and have the same 39 as
 | Edge 1.5.0, vendored chart `ferrum-gateway-v1.5.0` | `sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12` |
 | Foundry 1.5.0 | `sha256:8cb67683cf25e9f00e2332bcc50cc6b47b63c70b24bc674cbd95527a178e4167` |
 | Nexus 1.5.0, local build of `8dc73e8` | `sha256:e6f64dcc4205905a78309254421295a30bfa03fe5c4b9be31629b5158b4b1d96` |
+| PostgreSQL 16.16-alpine | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` |
+
+Runs 19 and 20 used the same host, tools and node image too. Run 20 has the same 39 assertions. Their images are those of
+suite 2026.12.3:
+
+| Image | Digest |
+|---|---|
+| Edge 1.6.0, vendored chart `ferrum-gateway-v1.6.0` | `sha256:ee8f41fba300e079d6955a0a88442904db18722513c74c68d3636b6e3099e076` |
+| Foundry 1.6.0 | `sha256:956b4758726fec5ba00a5ea947b5ce7343683bfffe2f877b17cdbbb113522d24` |
+| Nexus 1.6.0, local build of `b055ae5` | `sha256:09ea943331a1214136ddd1668efc79103a12c4f5fdf47c55e23370af602e6db2` |
 | PostgreSQL 16.16-alpine | `sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93` |
 
 ### Phase timings (seconds)

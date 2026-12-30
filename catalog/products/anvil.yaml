@@ -15,6 +15,33 @@ spec:
     - product: edge
       interface: proxy-listeners
   versions:
+    - version: 1.6.0
+      tag: anvil-v1.6.0
+      commit: d3ee7411fde8430e065e4659f7830ed160a46dc4
+      released: '2026-12-30'
+      contracts: contracts-edge-1.6.0
+      cliArchives:
+        - target: x86_64-unknown-linux-gnu
+          asset: anvil-cli-1.6.0-x86_64-unknown-linux-gnu.tar.gz
+          sha256: 5058fc18eef2bee71133e93cfd01c1bdcfa1a9b336b3e35639a757ccba5e829e
+        - target: aarch64-apple-darwin
+          asset: anvil-cli-1.6.0-aarch64-apple-darwin.tar.gz
+          sha256: 2d4ede985580a378014f48718cbb31b7eb74e68a596e2d0da5275b8dce018806
+        - target: x86_64-apple-darwin
+          asset: anvil-cli-1.6.0-x86_64-apple-darwin.tar.gz
+          sha256: 1998fd56cf93c7659bee427848384542ea0f99aba011567b9d504a075718a69a
+        - target: x86_64-pc-windows-msvc
+          asset: anvil-cli-1.6.0-x86_64-pc-windows-msvc.zip
+          sha256: 98aa6188ddf166e2821e78c3e73f1900dab88b742a2bb23b5b40c0f131970b54
+      checksumsAsset: SHA256SUMS
+      sbom: CycloneDX per archive (*.cdx.json)
+      releaseUrl: https://github.com/ferrum-edge/ferrum-anvil/releases/download/anvil-v1.6.0/
+      platformNotes:
+        - No Linux arm64 or musl CLI build; no container image; also on crates.io (ferrum-anvil-cli) and in the Homebrew tap ferrum-edge/tap.
+        - Linux build baseline is Ubuntu 26.04 glibc (22.04/24.04 are not release targets).
+      declaredIn: [contracts/ferrum-contracts/PIN]
+      requires:
+        edge: 1.6.0
     - version: 1.5.0
       tag: anvil-v1.5.0
       commit: e68dc79f97733ae5906ac2ee8cab1eab8e0eeaa1

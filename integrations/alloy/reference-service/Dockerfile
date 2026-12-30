@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Ferrum Bastion reference service (Ferrum Alloy v1.5.0). Build context: this directory.
+# Ferrum Bastion reference service (Ferrum Alloy v1.6.0). Build context: this directory.
 #   docker build -t reference-service:0.1.0 integrations/alloy/reference-service
 #
 # Every base image is pinned by digest:

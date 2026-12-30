@@ -13,7 +13,7 @@ metadata:
   name: shop
   organization: example
 spec:
-  suite: "2026.12.2"
+  suite: "2026.12.3"
   profile: api-management       # edge database mode x2, foundry trusted-proxy x2, nexus x1
   products:
     edge:

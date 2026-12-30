@@ -27,7 +27,7 @@
 # Requirements: docker, kind, kubectl, helm (v3.14+ or v4), openssl, curl, cargo (or BASTION_BIN).
 # Environment:
 #   BASTION_BIN               ferrum-bastion binary (default: cargo build --release)
-#   BASTION_E2E_NEXUS_IMAGE   local Nexus image (default ferrum-bastion/nexus:1.5.0-8dc73e8); when
+#   BASTION_E2E_NEXUS_IMAGE   local Nexus image (default ferrum-bastion/nexus:1.6.0-b055ae5); when
 #                             absent it is built with scripts/build-nexus-image.sh from the commit
 #                             pinned in catalog/products/nexus.yaml (BASTION_E2E_BUILD_NEXUS=0
 #                             disables the build)
@@ -51,7 +51,7 @@ PROFILE="$ROOT/kubernetes/helm/values-profiles/api-management"
 OVERRIDES="$HERE/values"
 CHARTS="$ROOT/kubernetes/helm/charts"
 # The current suite's vendored gateway chart (scripts/suite-release.py sync moves this path).
-GATEWAY_CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.5.0"
+GATEWAY_CHART="$ROOT/kubernetes/helm/vendor/ferrum-gateway-v1.6.0"
 ADMIN_PORT="${BASTION_E2E_ADMIN_PORT:-19443}"
 # HTTP/3 release: gateway-http3 profile + values/http3 overrides (file mode, 1 replica).
 H3_RELEASE=ferrum-edge-h3
@@ -65,12 +65,12 @@ KIND_NODE_IMAGE="kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553
 # Pins from catalog/products/edge.yaml, catalog/products/foundry.yaml and the current suite's
 # PostgreSQL (scripts/suite-release.py sync moves them).
 EDGE_REPO=docker.io/ferrumedge/ferrum-edge
-EDGE_DIGEST=sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12
+EDGE_DIGEST=sha256:ee8f41fba300e079d6955a0a88442904db18722513c74c68d3636b6e3099e076
 FOUNDRY_REPO=docker.io/ferrumedge/ferrum-foundry
-FOUNDRY_DIGEST=sha256:8cb67683cf25e9f00e2332bcc50cc6b47b63c70b24bc674cbd95527a178e4167
+FOUNDRY_DIGEST=sha256:956b4758726fec5ba00a5ea947b5ce7343683bfffe2f877b17cdbbb113522d24
 POSTGRES_REPO=docker.io/library/postgres
 POSTGRES_DIGEST=sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
-NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.5.0-8dc73e8}"
+NEXUS_IMAGE="${BASTION_E2E_NEXUS_IMAGE:-ferrum-bastion/nexus:1.6.0-b055ae5}"
 NEXUS_REPO=""
 NEXUS_DIGEST=""
 
@@ -445,8 +445,8 @@ case "$(docker exec "$NODE" uname -m)" in
   x86_64|amd64) NODE_ARCH=amd64 ;;
   *) die "unsupported node architecture" ;;
 esac
-load_pinned ferrumedge/ferrum-edge:v1.5.0 "$EDGE_REPO" "$EDGE_DIGEST"
-load_pinned ferrumedge/ferrum-foundry:v1.5.0 "$FOUNDRY_REPO" "$FOUNDRY_DIGEST"
+load_pinned ferrumedge/ferrum-edge:v1.6.0 "$EDGE_REPO" "$EDGE_DIGEST"
+load_pinned ferrumedge/ferrum-foundry:v1.6.0 "$FOUNDRY_REPO" "$FOUNDRY_DIGEST"
 load_pinned "$POSTGRES_REPO@$POSTGRES_DIGEST" "$POSTGRES_REPO" "$POSTGRES_DIGEST"
 load_built "$NEXUS_IMAGE"
 
@@ -872,7 +872,7 @@ metadata:
   name: scale
   organization: example
 spec:
-  suite: "2026.12.2"
+  suite: "2026.12.3"
   profile: gateway
   products:
     edge:

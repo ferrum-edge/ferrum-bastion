@@ -15,6 +15,19 @@ spec:
     - product: edge
       interface: backend-mtls (SPIFFE gateway identity)
   versions:
+    - version: 1.6.0
+      tag: v1.6.0
+      commit: e3ee933debffdfc34a2818dddef43e9e8038f1bf
+      released: '2026-12-30'
+      contracts: contracts-edge-1.6.0
+      distribution:
+        cargo: ferrum-alloy = { git = "https://github.com/ferrum-edge/ferrum-alloy", tag = "v1.6.0" }
+        cli: cargo install --locked --git https://github.com/ferrum-edge/ferrum-alloy --tag v1.6.0 ferrum-alloy-cli
+        msrv: '1.94'
+        toolchain: 1.100.1
+      declaredIn: [docs/compatibility.json, contracts/ferrum-contracts/PIN]
+      requires:
+        edge: 1.6.0
     - version: 1.5.0
       tag: v1.5.0
       commit: d5ece941d307d69cb7f3a64aad4d08256f8f90a2

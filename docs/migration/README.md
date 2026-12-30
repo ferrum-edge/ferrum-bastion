@@ -1,8 +1,8 @@
 # Migrating to Ferrum Edge with Bastion (evaluation onboarding)
 
 `integrations/migration/onboard.sh` takes one exported configuration file from Kong, NGINX, Traefik, Envoy or
-Istio, converts it with [ferrum-migration](https://github.com/ferrum-edge/ferrum-migration) 1.5.0, validates
-the result in the pinned Ferrum Edge 1.5.0 image, runs it in an isolated loopback-only evaluation
+Istio, converts it with [ferrum-migration](https://github.com/ferrum-edge/ferrum-migration) 1.6.0, validates
+the result in the pinned Ferrum Edge 1.6.0 image, runs it in an isolated loopback-only evaluation
 environment, tests every route, and writes a gated cutover plan and a rollback plan.
 
 It is an **evaluation** tool. It never changes DNS, load balancers or the source platform. It never touches
@@ -16,14 +16,14 @@ Real test results: [tests/integration/migration/RESULTS.md](../../tests/integrat
 
 | Tool | Why | Notes |
 |---|---|---|
-| `ferrum-migrate` **1.5.0** | steps 1-3 | The script refuses other versions (catalog/products/migration.yaml, suite 2026.12.2). Install it from the release wheel after checking `SHA256SUMS` and the provenance attestation (ferrum-migration `README.md`, "Install"): `grep -F "  $wheel" SHA256SUMS \| shasum -a 256 -c - && gh attestation verify "$wheel" -R ferrum-edge/ferrum-migration && python -m pip install "$wheel"`. Set `FERRUM_MIGRATE` if it is not on `PATH`. |
+| `ferrum-migrate` **1.6.0** | steps 1-3 | The script refuses other versions (catalog/products/migration.yaml, suite 2026.12.3). Install it from the release wheel after checking `SHA256SUMS` and the provenance attestation (ferrum-migration `README.md`, "Install"): `grep -F "  $wheel" SHA256SUMS \| shasum -a 256 -c - && gh attestation verify "$wheel" -R ferrum-edge/ferrum-migration && python -m pip install "$wheel"`. Set `FERRUM_MIGRATE` if it is not on `PATH`. |
 | Python with PyYAML | helper `integrations/migration/lib/onboard_lib.py` | The script tries, in order, `FERRUM_MIGRATE_PYTHON`, the interpreter ferrum-migrate runs on, then `python3`. ferrum-migration depends on PyYAML, so its own interpreter normally works. |
-| Docker | steps 4-6 | Pulls `docker.io/ferrumedge/ferrum-edge@sha256:12751507…` (catalog/products/edge.yaml). On Docker Desktop, `--workdir` must be in a directory Docker shares. `/private/tmp` is not shared by default, and mounts from it appear empty inside containers. |
+| Docker | steps 4-6 | Pulls `docker.io/ferrumedge/ferrum-edge@sha256:ee8f41fb…` (catalog/products/edge.yaml). On Docker Desktop, `--workdir` must be in a directory Docker shares. `/private/tmp` is not shared by default, and mounts from it appear empty inside containers. |
 | `openssl`, `curl` | evaluation TLS material, route probes | |
-| `anvil` 1.5.0 (optional) | step 6 | Used automatically when installed. See [integrations/anvil/INSTALL.md](../../integrations/anvil/INSTALL.md). Otherwise route probes use `curl`. |
+| `anvil` 1.6.0 (optional) | step 6 | Used automatically when installed. See [integrations/anvil/INSTALL.md](../../integrations/anvil/INSTALL.md). Otherwise route probes use `curl`. |
 | `ferrum-bastion` (optional) | step 5 | [Install a release](../guides/installation.md) or build it from source. See "Deploy path" below. |
 
-## Input formats (exactly what ferrum-migration 1.5.0 reads)
+## Input formats (exactly what ferrum-migration 1.6.0 reads)
 
 ferrum-migrate reads **one local regular file** (or stdin). It never follows includes. It never talks to a
 gateway, a database or an admin API. The default size limit is 8 MiB (`--max-input-bytes`). Source:
@@ -96,7 +96,7 @@ integrations/migration/onboard.sh --teardown --name shop
 | 0 | All eight steps done; acceptance passed. |
 | 2 | Usage error. |
 | 3 | ferrum-migrate rejected the input or failed. Its own exit code is printed. |
-| 4 | Review required (ferrum-migrate exit 4). Nothing was validated or deployed. Read `02-convert/migration-report.md`. |
+| 4 | Review required (ferrum-migrate exit 4). Nothing was validated or deployed. Read `02-convert/migration-report.md`. ferrum-migration 1.6.0 reports an error for many settings for which 1.5.0 gave only a warning or nothing, so an input that passed before can end here. With `--strict`, every conversion that migrates a route ends here. With `--accept-review-required` the script does not stop: it evaluates the output anyway, and cutover stays gated. |
 | 5 | `ferrum-edge validate` failed (`04-validate/validate.log`). |
 | 6 | Evaluation deploy failed. |
 | 7 | Acceptance failed (`06-acceptance/results.tsv`). The evaluation keeps running for inspection. |
@@ -199,7 +199,7 @@ imported from **your** `02-convert/resources.yaml`, not just the example:
 # pinned image from catalog/products/gitforgeops.yaml; no network needed
 docker run --rm --network none --read-only --tmpfs /tmp --user "$(id -u):$(id -g)" \
   -v "$PWD/handoff:/work" -w /work \
-  docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:213546cc1280539a9132c2318e1f20e1a390cb0ad3743fed12f4cf9d371e9428 \
+  docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:c51a91d27a6a1198c2300fd178c6e88ec80871d0661cee61de28492699e24f83 \
   import --from-file /work/resources.yaml --output-dir /work/tree
 ```
 
