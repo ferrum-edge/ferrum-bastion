@@ -2,18 +2,18 @@
 # Copy to ansible/group_vars/all/bastion.yml when deploying by hand.
 bastion_stack: shop
 bastion_environment: prod
-ferrum_edge_version: "1.5.0"
+ferrum_edge_version: "1.6.0"
 ferrum_edge_install_method: binary
 ferrum_edge_binary_url: ""
 ferrum_edge_binary_sha256:
-  x86_64: 925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a
-  aarch64: 47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca
-ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:12751507a8188894a3362439aa1eb3333bc90abddc6d4d5337608fe0fe34aa12
+  x86_64: 9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17
+  aarch64: 9e64bc170fd29bbd4d8079b2ae09be007ee37ab2ae6c12fbc287b1945cb20427
+ferrum_edge_image: docker.io/ferrumedge/ferrum-edge@sha256:ee8f41fba300e079d6955a0a88442904db18722513c74c68d3636b6e3099e076
 ferrum_edge_namespace: ferrum
 ferrum_edge_env:
   FERRUM_LOG_LEVEL: warn
 ferrum_edge_config_src: ""
-ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:8cb67683cf25e9f00e2332bcc50cc6b47b63c70b24bc674cbd95527a178e4167
+ferrum_foundry_image: docker.io/ferrumedge/ferrum-foundry@sha256:956b4758726fec5ba00a5ea947b5ce7343683bfffe2f877b17cdbbb113522d24
 # Nexus publishes no image: build and push one (scripts/build-nexus-image.sh --push <repo>) and
 # paste the printed repo@sha256 reference. The role refuses an empty value.
 ferrum_nexus_image: ""

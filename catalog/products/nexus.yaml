@@ -19,6 +19,27 @@ spec:
     - kind: database
       engines: [sqlite, postgres, mysql, mongodb]
   versions:
+    - version: 1.6.0
+      tag: v1.6.0
+      commit: b055ae5a71601ae84080957fa3ba19ae193ed171
+      released: '2026-12-30'
+      contracts: contracts-edge-1.6.0
+      images: []
+      build:
+        context: https://github.com/ferrum-edge/ferrum-nexus.git#b055ae5a71601ae84080957fa3ba19ae193ed171
+        dockerfile: docker/Dockerfile
+        base: node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+        script: scripts/build-nexus-image.sh
+      migrations:
+        automaticIn: [empty-database-only]
+        explicit: node server/dist/db/migrate-cli.js
+        requiresAllInstancesStopped: true
+        forwardOnly: true
+        rollback: restore-paired-backup (Nexus database + Edge database taken together)
+      declaredIn: [release/compatibility.env, contracts/ferrum-contracts/PIN]
+      requires:
+        edge: 1.6.0
+        edgeImageDigest: sha256:ee8f41fba300e079d6955a0a88442904db18722513c74c68d3636b6e3099e076
     - version: 1.5.0
       tag: v1.5.0
       commit: 8dc73e8492ae391e7d50ed3f5c0926a3e22f2242

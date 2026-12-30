@@ -2,7 +2,7 @@
 # Deployment so the identity tier scales and rolls independently.
 image:
   repository: docker.io/ferrumedge/ferrum-foundry
-  digest: sha256:8cb67683cf25e9f00e2332bcc50cc6b47b63c70b24bc674cbd95527a178e4167
+  digest: sha256:956b4758726fec5ba00a5ea947b5ce7343683bfffe2f877b17cdbbb113522d24
 replicaCount: 2
 edge:
   adminUrl: https://ferrum-edge-ferrum-gateway-admin.ferrum.svc:9443

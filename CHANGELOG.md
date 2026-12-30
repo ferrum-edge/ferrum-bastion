@@ -6,9 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.6.0] - @@RELEASE_DATE@@
+## [1.6.0] - 2026-12-30
 
-New stacks start on suite `@@SUITE@@`, the 1.6.0 releases of the Ferrum products.
+New stacks start on suite `2026.12.3`, the 1.6.0 releases of the Ferrum products.
 
 **Before you update from 1.5.0:**
 
@@ -16,7 +16,7 @@ New stacks start on suite `@@SUITE@@`, the 1.6.0 releases of the Ferrum products
   and deploy it. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the
   commands that need a lock refuse one written by 1.5.0 (exit 3). With `promotesFrom`, production accepts the new lock
   after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and Nexus, not PostgreSQL.
-- **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
+- **An existing stack cannot move to suite `2026.12.3` yet.** `lock` refuses it (BST-2004); do not delete the lock to
   get around that. The Nexus 1.6.0 server does not start on an existing database until its migrate command has run,
   Nexus 1.5.0 does not start on a migrated one, and nobody has rehearsed this upgrade with Bastion. Stay on
   `2026.12.2`, which 1.6.0 supports.
@@ -40,7 +40,7 @@ New stacks start on suite `@@SUITE@@`, the 1.6.0 releases of the Ferrum products
 
 ### Added
 
-- Suite `@@SUITE@@`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.6.0 with
+- Suite `2026.12.3`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.6.0 with
   `contracts-edge-1.6.0`. The older suites stay available.
 - The [upgrade guide](docs/guides/upgrading.md#to-the-products-160-releases) describes the move to the 1.6.0 products:
   the database migration of Nexus, and what Edge newly refuses.

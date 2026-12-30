@@ -41,15 +41,15 @@ variable "instance_type" {
 
 variable "ferrum_edge_version" {
   type    = string
-  default = "1.5.0"
+  default = "1.6.0"
 }
 
-# catalog/products/edge.yaml (Ferrum Edge 1.5.0, raw executables, glibc >= 2.34).
+# catalog/products/edge.yaml (Ferrum Edge 1.6.0, raw executables, glibc >= 2.34).
 variable "ferrum_edge_sha256" {
   type = map(string)
   default = {
-    x86_64  = "925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a"
-    aarch64 = "47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca"
+    x86_64  = "9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17"
+    aarch64 = "9e64bc170fd29bbd4d8079b2ae09be007ee37ab2ae6c12fbc287b1945cb20427"
   }
 }
 

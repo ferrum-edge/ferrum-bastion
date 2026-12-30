@@ -211,10 +211,10 @@ run "blueprint_fleet_brownfield_and_contract_outputs" {
     region              = "europe-west1"
     project_id          = "ferrum-test"
     labels              = { team = "edge" }
-    ferrum_edge_version = "1.5.0"
+    ferrum_edge_version = "1.6.0"
     ferrum_edge_binary_sha256 = {
-      x86_64  = "925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a"
-      aarch64 = "47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca"
+      x86_64  = "9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17"
+      aarch64 = "9e64bc170fd29bbd4d8079b2ae09be007ee37ab2ae6c12fbc287b1945cb20427"
     }
     enable_http3                  = false
     enable_https_listener         = false # no frontend TLS in this example
@@ -258,10 +258,10 @@ run "blueprint_fleet_dns_record_needs_acknowledgement" {
     environment         = "prod"
     region              = "europe-west1"
     project_id          = "ferrum-test"
-    ferrum_edge_version = "1.5.0"
+    ferrum_edge_version = "1.6.0"
     ferrum_edge_binary_sha256 = {
-      x86_64  = "925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a"
-      aarch64 = "47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca"
+      x86_64  = "9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17"
+      aarch64 = "9e64bc170fd29bbd4d8079b2ae09be007ee37ab2ae6c12fbc287b1945cb20427"
     }
     enable_https_listener         = false
     existing_network_self_link    = "https://www.googleapis.com/compute/v1/projects/ferrum-test/global/networks/corp"
@@ -286,10 +286,10 @@ run "blueprint_fleet_dns_record_with_acknowledgement" {
     environment         = "prod"
     region              = "europe-west1"
     project_id          = "ferrum-test"
-    ferrum_edge_version = "1.5.0"
+    ferrum_edge_version = "1.6.0"
     ferrum_edge_binary_sha256 = {
-      x86_64  = "925a094ef952708621b977ccbba7d69d4add5b013b05709d480574b98e3c4f2a"
-      aarch64 = "47ac773e9082792274801f00e6444db834713aec205114b0822ca548f05ec9ca"
+      x86_64  = "9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17"
+      aarch64 = "9e64bc170fd29bbd4d8079b2ae09be007ee37ab2ae6c12fbc287b1945cb20427"
     }
     enable_https_listener         = false
     existing_network_self_link    = "https://www.googleapis.com/compute/v1/projects/ferrum-test/global/networks/corp"

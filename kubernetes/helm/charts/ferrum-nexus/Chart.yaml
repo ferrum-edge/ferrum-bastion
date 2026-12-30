@@ -16,4 +16,4 @@ keywords: [ferrum, nexus, developer-portal, api-gateway]
 annotations:
   bastion.ferrumedge.com/artifact: bridge-chart
   bastion.ferrumedge.com/upstream-tag: v1.6.0
-  bastion.ferrumedge.com/upstream-commit: "@@NEXUS_COMMIT@@"
+  bastion.ferrumedge.com/upstream-commit: "b055ae5a71601ae84080957fa3ba19ae193ed171"

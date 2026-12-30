@@ -16,7 +16,7 @@ to, both `YYYY.MM.N` ids.
 | 2026.12.0 to 2026.12.1 | Bastion 1.5.0 | none | Docker Compose, one-node kind |
 | 2026.12.1 to 2026.12.2 | Bastion 1.5.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 
-**No path leads to `@@SUITE@@` yet**: its Nexus has a [database migration](#to-the-products-160-releases), and nobody has
+**No path leads to `2026.12.3` yet**: its Nexus has a [database migration](#to-the-products-160-releases), and nobody has
 rehearsed that upgrade. `lock` refuses it (BST-2004). Stay on 2026.12.2, which Bastion 1.6.0 supports.
 
 Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the suite of the second is
@@ -269,7 +269,7 @@ Resolve every finding before you stop anything.
 
 ### To the products' 1.6.0 releases
 
-Suite @@SUITE@@ has Edge and Nexus 1.6.0. This is a summary of what their documents say about the move from 1.5.0.
+Suite 2026.12.3 has Edge and Nexus 1.6.0. This is a summary of what their documents say about the move from 1.5.0.
 
 - **Nexus has a database migration, and the backup is the only way back.** `018_consumers_namespace_created` only adds
   an index, but Nexus 1.6.0 does not start on an existing database until its migrate command has run, and Nexus 1.5.0
@@ -716,7 +716,7 @@ refused the migrated databases. All stacks were put back from their backups, als
 With the final suite one upgrade and one recovery were repeated on Compose and on kind. The
 [record](../qualification/2026-12-29-suite-upgrade.md) has the results and the limits.
 
-**The move from 2026.12.2 to @@SUITE@@ has not been run.**
+**The move from 2026.12.2 to 2026.12.3 has not been run.**
 
 **Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
 databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per
