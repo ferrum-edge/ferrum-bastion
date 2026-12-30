@@ -207,7 +207,7 @@ Ferrum Edge service mesh through the upstream ferrum-mesh chart (control plane, 
   - nothing shipped
 - **Limitations:**
   - Planned: Bastion does not yet render ferrum-mesh values; use the vendored chart and upstream docs directly.
-  - The mesh chart cannot be digest-pinned for node-agent/ambient tiers (upstream gap).
+  - Digest pins for the node-agent and ambient tiers need the mesh chart of Edge 1.6.0 or later, and the digest of their own image variant.
 
 Source: [`profiles/mesh/profile.yaml`](../profiles/mesh/profile.yaml)
 

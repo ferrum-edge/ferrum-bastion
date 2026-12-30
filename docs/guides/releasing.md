@@ -54,8 +54,8 @@ of the run shows the release notes.
 
 ```bash
 git switch main && git pull --ff-only
-git tag -a v1.5.0 -m "Ferrum Bastion 1.5.0"      # the version from step 1
-git push origin v1.5.0
+git tag -a v1.6.0 -m "Ferrum Bastion 1.6.0"      # the version from step 1
+git push origin v1.6.0
 ```
 
 The last job, **Draft GitHub release**, creates the draft with eleven files (five archives, four SBOMs,

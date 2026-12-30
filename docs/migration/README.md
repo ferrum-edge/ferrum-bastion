@@ -96,7 +96,7 @@ integrations/migration/onboard.sh --teardown --name shop
 | 0 | All eight steps done; acceptance passed. |
 | 2 | Usage error. |
 | 3 | ferrum-migrate rejected the input or failed. Its own exit code is printed. |
-| 4 | Review required (ferrum-migrate exit 4). Nothing was validated or deployed. Read `02-convert/migration-report.md`. |
+| 4 | Review required (ferrum-migrate exit 4). Nothing was validated or deployed. Read `02-convert/migration-report.md`. ferrum-migration 1.6.0 reports an error for many settings for which 1.5.0 gave only a warning or nothing, so an input that passed before can end here. With `--strict`, every conversion that migrates a route ends here. |
 | 5 | `ferrum-edge validate` failed (`04-validate/validate.log`). |
 | 6 | Evaluation deploy failed. |
 | 7 | Acceptance failed (`06-acceptance/results.tsv`). The evaluation keeps running for inspection. |

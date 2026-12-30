@@ -79,8 +79,9 @@ Details are in `terraform/modules/aws/edge-vm-fleet/README.md`. Key decisions:
   - `admin_ingress_cidrs` opens admin to operator CIDRs (prefix `/8` or longer; never `/0`).
 - **Rollouts.** ASG instance refresh at 100 % minimum healthy, with auto rollback. A 120 s
   deregistration delay covers Edge's drain (30 s default, 78 s worst case). Do not roll a fleet to a version with a
-  database migration, such as Edge 1.5.0 in `database` or `cp` mode: the rollback would start an old version that refuses the
-  migrated database ([upgrade guide](../guides/upgrading.md#before-you-start), "Fleets that a blueprint installs").
+  database migration, such as from Edge 1.4.0 or older to 1.5.0 or later in `database` or `cp` mode: the rollback would
+  start an old version that refuses the migrated database ([upgrade guide](../guides/upgrading.md#before-you-start),
+  "Fleets that a blueprint installs").
 
 ## RDS for PostgreSQL
 

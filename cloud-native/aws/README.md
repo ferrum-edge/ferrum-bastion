@@ -119,12 +119,13 @@ aws ssm start-session --target "$id" --document-name AWS-StartPortForwardingSess
 - **Change settings or the version.** Re-render and run `aws cloudformation deploy` again. A new
   launch template version **replaces the instance**: there is a short outage, and the private IP
   changes. Use the Terraform fleet if you need rolling updates.
-- **Edge 1.5.0 has a database migration.** It concerns `database` and `cp` mode, not `file` and `dp`. The first 1.5.0
-  instance migrates the database when it starts, and Edge 1.4.0 cannot start on it any more, so deploying the old
-  version again is no way back. Before you deploy the new template, let nobody write through the admin API and back up
-  the database with its own tools. Replace every gateway that shares the database in the same window. To go back, stop
-  all of them, restore that backup, then deploy the old version. The [upgrade
-  guide](../../docs/guides/upgrading.md#to-the-products-150-releases) has more.
+- **From Edge 1.4.0 or older, a newer version migrates the database.** It concerns `database` and `cp` mode, not `file`
+  and `dp`. The first instance of 1.5.0 or later migrates the database when it starts, and the old version cannot start
+  on it any more, so deploying the old version again is no way back. Before you deploy the new template, let nobody
+  write through the admin API and back up the database with its own tools. Replace every gateway that shares the
+  database in the same window. To go back, stop all of them, restore that backup, then deploy the old version. The
+  [upgrade guide](../../docs/guides/upgrading.md#to-the-products-150-releases) has more. From 1.5.0 to 1.6.0 there is
+  no migration.
 - **Delete.** `aws cloudformation delete-stack --stack-name demo-dev-edge`. Secrets you created by
   hand are not part of the stack.
 

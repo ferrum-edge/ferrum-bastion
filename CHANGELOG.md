@@ -6,8 +6,44 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] - @@RELEASE_DATE@@
+
+New stacks start on suite `@@SUITE@@`, the 1.6.0 releases of the Ferrum products.
+
+**Before you update from 1.5.0:**
+
+- **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, review and commit the result,
+  and deploy it. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the
+  commands that need a lock refuse one written by 1.5.0 (exit 3). With `promotesFrom`, production accepts the new lock
+  after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and Nexus, not PostgreSQL.
+- **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
+  get around that. The Nexus 1.6.0 server does not start on an existing database until its migrate command has run,
+  Nexus 1.5.0 does not start on a migrated one, and nobody has rehearsed this upgrade with Bastion. Stay on
+  `2026.12.2`, which 1.6.0 supports.
+- **Breaking:** `validate`, and with it every command that deploys, refuses a target that lists two `vm.hosts` entries
+  with the same name (BST-1012). List all groups of a host in one entry.
+
+**What the products of the new suite change:**
+
+- **Edge 1.6.0 refuses configurations that 1.5.0 accepted**: some HTTPRoute matches, Istio and mesh resources, plugin
+  settings in FIPS mode, and AI requests. The profiles, charts and examples of Bastion use none of them, but your own
+  gateway configuration can. The [upgrade guide](docs/guides/upgrading.md#to-the-products-160-releases) says how to
+  check it before you upgrade. Edge has no database migration from 1.5.0.
+- **`ferrum-migrate` 1.6.0 ends with exit 4 for many inputs that 1.5.0 converted with exit 0**, so
+  `integrations/migration/onboard.sh` stops there more often (exit 4). Read the report before you use
+  `--accept-review-required`.
+- **A GitForgeOps repository made from the template of 1.5.0 or older updates to 1.6.0 in two pull requests**, because
+  the old check refuses the new workflow. GitForgeOps describes both in `docs/template-updates.md`.
+- **The `ferrum-mesh` chart** of Edge 1.6.0, which Bastion ships but does not install, takes a digest for every image
+  variant and extra volumes for the east-west gateway. The threshold of its alert for an expiring certificate is now
+  1200 seconds by default, not 604800.
+
 ### Added
 
+- Suite `@@SUITE@@`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.6.0 with
+  `contracts-edge-1.6.0`. The older suites stay available.
+- The [upgrade guide](docs/guides/upgrading.md#to-the-products-160-releases) describes the move to the 1.6.0 products:
+  the database migration of Nexus, and what Edge newly refuses.
 - [Stack file reference](docs/stack-file.md): every field of `ferrum-stack.yaml` with type, default and effect, and
   an example per secret source. It is generated from the descriptions in the JSON Schema (`make docs`).
 - `validate` warns (BST-3089) when `frontendTls`, `admin.tls` or `grpcTls` sets `caFile`: no target type uses it.
@@ -31,9 +67,9 @@ All notable changes to this project are documented here. The format follows
   have. It also refuses a stack in which the namespace variable of an instance fleet (`ferrum_namespace` of
   `aws-vm-fleet`, `namespace` of `azure-vmss-fleet` and `gcp-mig-fleet`; `ferrum` when unset) differs from the Edge
   namespace of its environment.
-- `validate` refuses two `vm.hosts` entries with the same name in one target (BST-1012): the inventory kept only the
-  last address, and acceptance and `status` used the first. List all groups of a host in one entry. `destroy` still
-  works with such a stack.
+- **Breaking:** `validate` refuses two `vm.hosts` entries with the same name in one target (BST-1012): the inventory
+  kept only the last address, and acceptance and `status` used the first. List all groups of a host in one entry.
+  `destroy` still works with such a stack.
 - `integrations/migration/onboard.sh` takes the container path when `--eval-network`, `--edge-image`, `--mount`,
   `--secret-env-file` or a `--ready-timeout` below 10 is given, because the `ferrum-bastion` path cannot apply
   them; before, it dropped them. `--deploy-via bastion` together with one of them is refused (exit 2). On the

@@ -132,8 +132,9 @@ v1.4.0: they still hold, except where an item says otherwise.
    request; check endpoint and certificate trust" when the admin certificate comes from a private CA:
    the CLI verifies only against public web roots and has no CA option (`src/cli.rs:1744-1793`).
 3. **Digest pinning only through the tag:** `image.tag: "v1.0.1@sha256:<digest>"`; the strict schema
-   rejects `image.digest` (also checked by `static.sh`). The mesh chart appends `-ebpf` after a
-   digest for its node-agent/ambient tiers, which breaks digest references.
+   rejects `image.digest` (also checked by `static.sh`). Up to Edge 1.5.0 the mesh chart appends `-ebpf`
+   after a digest for its node-agent/ambient tiers, which breaks digest references. The 1.6.0 chart takes
+   `<tag>-ebpf@sha256:<digest>` and refuses a digest whose tag names another variant.
 4. **No Ingress or Gateway API templates** in `ferrum-gateway`, and no RBAC, except that the v1.4.0
    chart can grant data planes `get` on named Gateway listener Secrets
    (`gatewayApi.secretReaderRbac`, off by default; Bastion does not set it). Gateway API control lives in
@@ -384,8 +385,8 @@ See also `docs/upstream-proposals.md`.
 
 1. Publish `ferrum-gateway` and `ferrum-mesh` as signed OCI charts with each release (removes
    vendoring).
-2. Add `image.digest` to the gateway chart and per-variant digests to the mesh chart (the mesh
-   `-ebpf` suffix breaks digest pinning today).
+2. Add `image.digest` to the gateway chart and per-variant digests to the mesh chart (since Edge 1.6.0
+   both take a digest in the tag only).
 3. `ferrum-edge health`: accept a CA bundle (or honor `FERRUM_ADMIN_TLS_*` trust) so in-pod checks
    can verify private-CA admin certificates instead of requiring `--tls-no-verify`.
 4. Official Helm charts for Foundry and Nexus (the bridge charts here can be adopted), and a

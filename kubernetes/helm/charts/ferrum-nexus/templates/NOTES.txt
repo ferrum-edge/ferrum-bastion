@@ -18,7 +18,7 @@ bootstrap-token from Secret {{ .Values.existingSecret }}), keep the portal off p
 Default registration is open - review the registration policy after bootstrap.
 
 UPGRADES: Nexus migrations require EVERY instance stopped. Do not rely on `helm upgrade` alone
-for a release that adds migrations (1.5.0 does):
+for a release that adds migrations (1.5.0 and 1.6.0 do):
   1. Scale this Deployment to 0 and wait until no Nexus pod is left: `kubectl scale` returns before that.
   2. Let nobody write through Edge's admin API until the new Nexus runs. Going back loses such writes.
   3. Back up the Nexus and the Edge database together. This backup is the only way back.

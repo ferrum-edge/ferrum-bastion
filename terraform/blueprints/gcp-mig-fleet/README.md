@@ -160,9 +160,9 @@ Changing the version, settings or secrets creates a new instance template
 zero unavailable. With `wait_for_instances` (default), the apply fails if the new fleet never
 becomes `STABLE`.
 
-Do not update this fleet to a version with a database migration, such as Edge 1.5.0 in `database` or `cp` mode: the first new
-instance migrates the database, and no instance of the old version can start on it any more, so applying the old version again
-is no way back. Create a second fleet with its own database instead
+Do not update this fleet to a version with a database migration, such as from Edge 1.4.0 or older to 1.5.0 or later in
+`database` or `cp` mode: the first new instance migrates the database, and no instance of the old version can start on
+it any more, so applying the old version again is no way back. Create a second fleet with its own database instead
 ([upgrade guide](../../../docs/guides/upgrading.md#before-you-start), "Fleets that a blueprint installs").
 
 ## Database TLS

@@ -58,7 +58,8 @@ changes or prunes plugin configs (ADR-0005). Nexus already creates a namespace-g
 | OTel Collector | `0.0.0.0:4318` OTLP/HTTP (TLS); `0.0.0.0:13133` health | `/v1/traces` | as configured | this directory |
 
 TLS notes: Edge refuses an `http://` OTLP endpoint unless its host is a loopback IP literal or
-`allow_plaintext: true` is set (`docs/plugins.md`, `otel_tracing` `endpoint`). Edge trusts the
+`allow_plaintext: true` is set (`docs/plugins.md`, `otel_tracing` `endpoint`). From 1.6.0, Edge refuses that option with
+`FERRUM_FIPS_MODE=enforce`, also for an `https://` endpoint. Edge trusts the
 collector certificate through the platform roots or `FERRUM_TLS_CA_BUNDLE_PATH`; when that variable
 is set it is the **sole** trust anchor for all outbound TLS, including backends
 (`docs/configuration.md:965`), so put both the collector CA and your backend CAs in it. How the Alloy
