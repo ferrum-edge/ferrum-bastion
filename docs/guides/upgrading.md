@@ -9,18 +9,16 @@ ADR-0012).
 The examples below write `<from>` for the suite the stack runs now and `<to>` for the suite it moves
 to, both `YYYY.MM.N` ids.
 
-**Two upgrade paths are offered, one suite at a time:**
+**Three upgrade paths are offered, one suite at a time:**
 
 | Path | Offered by | Database migrations | Rehearsed on |
 |---|---|---|---|
 | 2026.12.0 to 2026.12.1 | Bastion 1.5.0 | none | Docker Compose, one-node kind |
 | 2026.12.1 to 2026.12.2 | Bastion 1.5.0 | **[Edge and Nexus](#to-the-products-150-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
+| 2026.12.2 to 2026.12.3 | Bastion 1.6.0 | **[Nexus](#to-the-products-160-releases): the backup is the only way back** | Docker Compose, one-node kind, two systemd containers as VM targets |
 
-**No path leads to `2026.12.3` yet**: its Nexus has a [database migration](#to-the-products-160-releases), and nobody has
-rehearsed that upgrade. `lock` refuses it (BST-2004). Stay on 2026.12.2, which Bastion 1.6.0 supports.
-
-Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the suite of the second is
-unknown. Neither path was rehearsed on real VMs, managed Kubernetes or managed databases ([what has been
+Bastion 1.4.0 itself offers none: there `lock` refuses the first move (BST-2004), and the later suites are unknown. No
+path was rehearsed on real VMs, managed Kubernetes or managed databases ([what has been
 exercised](#what-has-been-exercised)).
 
 ## Before you start
@@ -716,7 +714,12 @@ refused the migrated databases. All stacks were put back from their backups, als
 With the final suite one upgrade and one recovery were repeated on Compose and on kind. The
 [record](../qualification/2026-12-29-suite-upgrade.md) has the results and the limits.
 
-**The move from 2026.12.2 to 2026.12.3 has not been run.**
+**The move from 2026.12.2 to 2026.12.3 was rehearsed on 2026-12-30**, on stacks that the published Bastion 1.5.0 had
+deployed: Compose with Nexus on PostgreSQL and on SQLite, Compose with staging and production, a one-node kind cluster,
+and two systemd containers with a control plane and a data plane as separate targets. Only Nexus migrated: the first
+`deploy` failed at Nexus as described, the migrate command and the second `deploy` worked, and Nexus 1.5.0 refused the
+migrated database. All stacks were put back from their backups, also after upgrades that were cut off. The
+[record](../qualification/2026-12-30-suite-upgrade.md) has the results and the limits.
 
 **Not exercised:** real virtual machines (the two hosts were containers with systemd); managed Kubernetes, managed
 databases, and the cloud blueprints; control planes with data planes on Kubernetes or Compose; several hosts per

@@ -16,10 +16,12 @@ New stacks start on suite `2026.12.3`, the 1.6.0 releases of the Ferrum products
   and deploy it. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the
   commands that need a lock refuse one written by 1.5.0 (exit 3). With `promotesFrom`, production accepts the new lock
   after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and Nexus, not PostgreSQL.
-- **An existing stack cannot move to suite `2026.12.3` yet.** `lock` refuses it (BST-2004); do not delete the lock to
-  get around that. The Nexus 1.6.0 server does not start on an existing database until its migrate command has run,
-  Nexus 1.5.0 does not start on a migrated one, and nobody has rehearsed this upgrade with Bastion. Stay on
-  `2026.12.2`, which 1.6.0 supports.
+- **Moving a stack from suite `2026.12.2` to `2026.12.3` migrates the Nexus database, and only a backup leads back.** The
+  Nexus 1.6.0 server does not start on an existing database until its migrate command has run, and Nexus 1.5.0 does not
+  start on a migrated one. **Bastion runs neither the migration nor the restore.** Stop Nexus and back up both databases
+  together before the first `deploy`, which then stops at Nexus until you have run the migrate command. Follow the
+  [upgrade guide](docs/guides/upgrading.md#to-the-products-160-releases). A stack without Nexus has no migration. A
+  stack can also stay on `2026.12.2`, which 1.6.0 supports; one on `2026.12.1` moves to `2026.12.2` first.
 - **Breaking:** `validate`, and with it every command that deploys, refuses a target that lists two `vm.hosts` entries
   with the same name (BST-1012). List all groups of a host in one entry.
 
@@ -44,6 +46,9 @@ New stacks start on suite `2026.12.3`, the 1.6.0 releases of the Ferrum products
   `contracts-edge-1.6.0`. The older suites stay available.
 - The [upgrade guide](docs/guides/upgrading.md#to-the-products-160-releases) describes the move to the 1.6.0 products:
   the database migration of Nexus, and what Edge newly refuses.
+- Suite 2026.12.3 upgrades in place from 2026.12.2. The upgrade and the recovery were rehearsed on Docker Compose, on a
+  one-node kind cluster and on two systemd containers as VM targets, not on real VMs, managed databases or in a cloud
+  ([record](docs/qualification/2026-12-30-suite-upgrade.md)).
 - [Stack file reference](docs/stack-file.md): every field of `ferrum-stack.yaml` with type, default and effect, and
   an example per secret source. It is generated from the descriptions in the JSON Schema (`make docs`).
 - `validate` warns (BST-3089) when `frontendTls`, `admin.tls` or `grpcTls` sets `caFile`: no target type uses it.
