@@ -1,5 +1,16 @@
 # Anvil acceptance integration: recorded results
 
+## Suite 2026.12.3, 2026-12-30
+
+- Started 2026-12-30T13:40:27Z at Bastion commit `4ef97bf`. Host: macOS (Darwin 27.2) arm64, Docker 29.5.2.
+- Anvil: `anvil 1.6.0` from release `anvil-v1.6.0`, asset `anvil-cli-1.6.0-aarch64-apple-darwin.tar.gz`, checked
+  against the catalog's checksum.
+- Edge: `docker.io/ferrumedge/ferrum-edge@sha256:ee8f41fba300e079d6955a0a88442904db18722513c74c68d3636b6e3099e076` (1.6.0), file mode.
+- Command: `ANVIL_BIN=<anvil 1.6.0> tests/integration/anvil/run.sh`.
+
+Result: **exit 0, 20 of 20 cases as expected**, 15 s. The cases, flags and exit codes are those of the table in
+section 2.
+
 ## Suite 2026.12.2, 2026-12-29
 
 - Started 2026-12-29T14:32:43Z at Bastion commit `cac0e48`. Host: macOS (Darwin 27.2) arm64, Docker 29.5.2.

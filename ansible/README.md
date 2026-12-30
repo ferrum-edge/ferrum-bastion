@@ -322,9 +322,10 @@ installer per host: re-rendered user data no longer applies to it.
 
 See `tests/integration/ansible/README.md` for what the integration test proves. In short: the
 binary method in file mode on Ubuntu 24.04 is converge-tested. The cp and dp modes (binary method, plaintext CP/DP
-gRPC), Foundry and Nexus on Docker, and an upgrade between two versions ran by hand through the CLI, over SSH on two systemd
-containers ([record](../docs/qualification/2026-12-29-suite-upgrade.md)), not in CI. Edge's container method, database mode,
-RHEL and the dynamic inventory examples are lint- and syntax-checked only.
+gRPC), Foundry and Nexus on Docker, and two upgrades between versions ran by hand through the CLI, over SSH on two systemd
+containers ([to 1.5.0](../docs/qualification/2026-12-29-suite-upgrade.md), [to
+1.6.0](../docs/qualification/2026-12-30-suite-upgrade.md)), not in CI. Edge's container method, database mode, RHEL and
+the dynamic inventory examples are lint- and syntax-checked only.
 
 On SELinux hosts (`ansible_facts.selinux.status == "enabled"`, enforcing or permissive), the Edge
 container method mounts the validation candidate, `ferrum_edge_resources_path` and

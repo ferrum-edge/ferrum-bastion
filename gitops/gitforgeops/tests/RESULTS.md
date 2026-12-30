@@ -4,6 +4,20 @@ Real run of [`run.sh`](run.sh). Nothing here creates a repository or changes Git
 dry runs, and T8 runs `--execute` only with `PATH` holding stubs instead of `gh git docker python3 tar`, so
 `--execute` has never been run against GitHub.
 
+## Suite 2026.12.3, 2026-12-30
+
+Started 2026-12-30T13:46:33Z at Bastion commit `4ef97bf`, macOS on Apple silicon, Docker 29.5.2 linux/arm64.
+GitForgeOps: checkout at v1.6.0 = `a102deedb8070a875ca370fce08aa7913da7e2fe`, image
+`docker.io/ferrumedge/ferrum-edge-git-forge-ops@sha256:c51a91d27a6a1198c2300fd178c6e88ec80871d0661cee61de28492699e24f83`.
+
+Result: **exit 0, 82 PASS, `failures: 0`**, 5 s. The cases are those of the table below, with the differences of suite
+2026.12.2 and these:
+
+- T3 compares with the template tree of GitForgeOps v1.6.0, the release this suite pins.
+- T6g, T6h and T6i are new (5 checks): with `--stack` the namespace is the stack's, a contradicting `--namespace` is
+  refused with exit 2, and a fleet whose namespace variable is a number has that number as its namespace.
+- Two more fixture stacks are checked against the schema (2 checks).
+
 ## Suite 2026.12.2, 2026-12-29
 
 Started 2026-12-29T14:36:36Z at Bastion commit `cac0e48`, macOS on Apple silicon, Docker 29.5.2 linux/arm64.

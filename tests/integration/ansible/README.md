@@ -6,10 +6,11 @@ tests/integration/ansible/run.sh --static-only  # static checks and the existing
 ```
 
 Needs Docker, Python 3, ansible-core 2.17+, ansible-lint, yamllint and the `community.docker`
-collection (set `BASTION_IT_COLLECTIONS_PATH` if it is not on Ansible's default path). The
-converge downloads the Edge release binary from GitHub. Output: `.work/evidence/RESULTS.md` and
-redacted playbook logs (CI uploads `.work/evidence/`). The test container and the test image tag
-are removed at the end; `BASTION_IT_KEEP_IMAGE=1` keeps the image for faster reruns.
+collection (set `BASTION_IT_COLLECTIONS_PATH` if it is not on Ansible's default path). The path
+of the checkout must not contain a space. The converge downloads the Edge release binary from GitHub.
+Output: `.work/evidence/RESULTS.md` and redacted playbook logs (CI uploads `.work/evidence/`). The
+test container and the test image tag are removed at the end; `BASTION_IT_KEEP_IMAGE=1` keeps the
+image for faster reruns.
 
 ## What it does
 
@@ -136,7 +137,7 @@ were checked on a VM (they need root), the fixture mount table stands in for the
 ## What is proven, and what is not
 
 Proven by this test (latest results in `.work/evidence/RESULTS.md`; last recorded run:
-2026-12-26T04:07:10Z with Edge 1.4.0, PASS, 62 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
+2026-12-30T14:15:11Z with Edge 1.6.0, PASS, 62 steps, Docker 29.5.2 on linux/arm64, ansible-core 2.22.1,
 ansible-lint 26.11.1):
 
 - `ferrum_host` and `ferrum_edge` (binary method, file mode) on Ubuntu 24.04 arm64: converge,
@@ -156,7 +157,7 @@ ansible-lint 26.11.1):
 
 Not proven by this test (lint, argument specs and syntax-check only, unless stated; the cp and dp modes, Foundry
 and Nexus also ran by hand in the
-[suite-upgrade rehearsal](../../../docs/qualification/2026-12-29-suite-upgrade.md)):
+[suite-upgrade rehearsal](../../../docs/qualification/2026-12-30-suite-upgrade.md)):
 
 - A converge with the `ferrum_edge` container method, `ferrum_foundry` or `ferrum_nexus`, and an
   installation by `ferrum_container_runtime` (Docker-in-Docker inside the systemd container was not

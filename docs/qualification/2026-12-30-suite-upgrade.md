@@ -124,6 +124,11 @@ backup (`pg_dump --format=custom`) was read back before the upgrade: 18 tables o
 restores ran with `pg_restore --exit-on-error`, and the script stopped at the first command that failed; none did. After
 going back, the lock files were those of the prepared stacks again, byte for byte.
 
+The program without a local edit, built after this record had put 2026.12.2 into `upgradeFrom`
+(commit `4ef97bf`), accepted the 2026.12.2 lock of Compose stack A and of the kind stack (`lock --check` exit 0). `lock`
+moved a copy of each stack file from 2026.12.2 to 2026.12.3 (exit 0) and wrote the same files as in the rehearsal, byte for
+byte.
+
 ### What the runs showed
 
 - **The error is clear.** Nexus says: "This database needs schema migrations this release ships
@@ -197,4 +202,4 @@ No product and no command of the guide failed. Two faults of the test script its
 - A data plane that stays without a control plane longer than `FERRUM_DP_CONFIG_MAX_STALE_SECONDS`.
 - A `deploy` cut off while the Nexus migrate command runs, and a failed migration.
 - GitForgeOps, Anvil, Alloy and Migration: they are not part of a deployed stack here. On kind, `verify` skips the Anvil
-  acceptance.
+  acceptance. The [local suites](2026-12-30-local.md) of the same day cover the integrations.
