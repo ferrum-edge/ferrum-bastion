@@ -243,6 +243,33 @@ fn lock_check_and_staleness() {
     assert_eq!(doc["kind"], "RenderResult");
 }
 
+/// A lock with merge conflict markers pins nothing: no command takes one of its sides, and none
+/// replaces the file, which holds both.
+#[test]
+fn a_lock_that_cannot_be_read_stops_every_command_and_is_kept() {
+    let f = Fixture::new("local-compose");
+    assert_eq!(json(&f, &["lock"]).0, 0);
+    let path = f.dir.join("ferrum-stack.lock");
+    let lock = std::fs::read_to_string(&path).unwrap();
+    let conflict = format!("<<<<<<< HEAD\n{lock}=======\n{lock}>>>>>>> update\n");
+    for broken in [conflict.as_str(), &lock[..lock.len() / 2], ""] {
+        std::fs::write(&path, broken).unwrap();
+        for args in [
+            &["lock", "--check"][..],
+            &["lock"],
+            &["render", "--env", "dev"],
+            &["render", "--env", "dev", "--update-lock"],
+            &["plan", "--env", "dev"],
+            &["deploy", "--env", "dev", "--confirm", "dev"],
+        ] {
+            let (code, doc) = json(&f, args);
+            assert_eq!(code, 3, "{args:?}: {doc:#}");
+            assert!(doc.to_string().contains("BST-4002"), "{args:?}: {doc:#}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken, "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn protected_environments_refuse_update_lock_even_with_a_current_lock() {
     let f = Fixture::new("kubernetes-api-management");

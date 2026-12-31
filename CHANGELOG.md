@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Tests for the scripts of the pipeline templates (`bastion-plan.sh`, `bastion-deploy.sh`, `cluster-login.sh`), for the
+  unit that fetches the Key Vault secrets of an Azure fleet, and for further failure cases of the CLI, the installer,
+  the migration helpers and the GitForgeOps bootstrap.
+
 ## [1.6.0] - 2026-12-30
 
 New stacks start on suite `2026.12.3`, the 1.6.0 releases of the Ferrum products.

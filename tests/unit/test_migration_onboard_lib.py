@@ -90,6 +90,45 @@ class AnvilSuiteTest(unittest.TestCase):
         self.assertEqual(list(doc["paths"]), ["/x/"])
 
 
+class RoutesTest(unittest.TestCase):
+    def routes(self, proxies: list[dict]) -> dict[str, dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            res = Path(tmp) / "resources.yaml"
+            res.write_text(yaml.safe_dump({"version": "1", "proxies": proxies}), encoding="utf-8")
+            return {r["id"]: r for r in ol.routes(str(res))}
+
+    def test_each_kind_of_route_is_probed_as_edge_matches_it(self) -> None:
+        got = self.routes([
+            proxy("prefix", "/api", ["a.example.com"]),
+            proxy("exact", "=/api", ["*", "*.example.com"]),
+            proxy("host-only", None, ["a.example.com"]),
+            proxy("nothing", None, []),
+            {**proxy("stream", None, []), "listen_port": 5432},
+            proxy("any-host", "/", ["*"], "refused"),
+        ])
+        self.assertEqual({i: (r["kind"], r["probe_path"], r["host"], bool(r["skip"])) for i, r in got.items()}, {
+            "prefix": ("prefix", "/api/", "a.example.com", False),
+            "exact": ("exact", "/api", "ferrum-eval.example.com", False),
+            "host-only": ("host-only", "/", "a.example.com", False),
+            "nothing": ("none", "", "", True),
+            "stream": ("stream", "", "", True),
+            "any-host": ("prefix", "/", "", True),
+        })
+        # A placeholder for a refused route must answer exactly 503; it never counts as migrated.
+        self.assertEqual({i: r["expect"] for i, r in got.items() if r["expect"] != "non-5xx"}, {"any-host": "503"})
+
+    def test_a_route_cannot_add_a_field_or_a_line_to_the_list(self) -> None:
+        for bad in ("a\nb", "a\tb", "a" + ol.SEP + "b"):
+            with self.subTest(id=bad), tempfile.TemporaryDirectory() as tmp:
+                res = Path(tmp) / "resources.yaml"
+                res.write_text(yaml.safe_dump({"version": "1", "proxies": [proxy(bad, "/x", [])]}), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as stopped:
+                        ol.routes_tsv(str(res))
+                self.assertEqual(stopped.exception.code, 3)
+                self.assertEqual(out.getvalue(), "")
+
+
 class AnvilResultsTest(unittest.TestCase):
     def results(self, steps: list[dict], ids: list[str]) -> dict[str, str]:
         with tempfile.TemporaryDirectory() as tmp:

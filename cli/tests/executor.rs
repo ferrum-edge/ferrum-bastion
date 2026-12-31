@@ -6906,6 +6906,48 @@ fn vm_data_plane_targets_resolve_no_foundry_secret() {
     );
 }
 
+/// The recorded outputs are read by later commands and kept in the state directory: a value that
+/// the blueprint marks sensitive is in no file there and in no output of the CLI.
+#[test]
+fn a_sensitive_infrastructure_output_is_recorded_without_its_value() {
+    let f = Fixture::new("aws-vm-fleet");
+    f.lock();
+    let fake = FakeRunner::new();
+    fake.ok(
+        &["tofu", "plan"],
+        "Plan: 12 to add, 0 to change, 0 to destroy.\n",
+    );
+    show_apply_plan(&fake, FRESH_APPLY_PLAN);
+    fake.ok(
+        &["tofu", "output", "-json"],
+        r#"{"region": {"sensitive": false, "value": "eu-west-1"}, "db_password": {"sensitive": true, "value": "never-recorded-1"}}"#,
+    );
+    let (code, stdout, stderr) = f.run(
+        &fake,
+        &["-o", "json", "provision", "--env", "staging", "--yes"],
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains("never-recorded"), "{stdout}");
+    assert!(!stderr.contains("never-recorded"), "{stderr}");
+    let recorded = ferrum_bastion::state::StateDir::new(f.state()).outputs_file(
+        "shop",
+        "staging",
+        "eu-west-1",
+    );
+    let outputs: Value = serde_json::from_slice(&std::fs::read(&recorded).unwrap()).unwrap();
+    assert_eq!(
+        outputs,
+        json!({"region": "eu-west-1", "db_password": {"sensitive": true}})
+    );
+    for file in common::files_under(&f.state()) {
+        let bytes = std::fs::read(f.state().join(&file)).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("never-recorded"),
+            "{file}"
+        );
+    }
+}
+
 #[test]
 fn infrastructure_provision_plans_then_applies_the_saved_plan() {
     let f = Fixture::new("aws-vm-fleet");
