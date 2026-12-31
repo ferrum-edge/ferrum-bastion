@@ -68,8 +68,9 @@ exercised](#what-has-been-exercised)).
 
 Each `ferrum-bastion` build embeds the catalog. A build that adds a suite keeps every older suite,
 and a stack that has not moved keeps the products and images it had. Its lock can still become stale:
-the version number is not compared, but the lock also pins the charts that Bastion maintains, which all
-suites share. See [the lockfile](../support-policy.md#the-lockfile).
+the version number is not compared, but the lock also covers what all suites share: the charts that
+Bastion maintains, the minimum versions of the tools, and the provider catalog. See
+[the lockfile](../support-policy.md#the-lockfile).
 
 ```bash
 ferrum-bastion catalog suites
@@ -569,8 +570,10 @@ have migrated its database. `ferrum-bastion history --env <environment>` shows t
 
    Only if that is the run that was killed, add `--force-unlock` to the next `deploy` (`--resume <run-id>` of
    that run does not need it). If it is another run, someone else is deploying: wait for it, and start again at step 1.
-4. **Forward**: run step 4 of section 5 if Nexus has pending migrations, then deploy again. **Back**: follow
-   [Going back](#going-back); the new Edge may have run, so restore the backup.
+4. **Forward**: go on at step 3 of section 5. Deploy again first, also if Nexus was not reached: step 4 takes the
+   Nexus version that `deploy` installed, and the old one applies no migration. If `deploy` then fails at Nexus and
+   the log names pending migrations, do steps 4 and 5. **Back**: follow [Going back](#going-back); the new Edge may
+   have run, so restore the backup.
 
 ## Going back
 
