@@ -265,7 +265,8 @@ which kills the running tool and exits with status 130 at once.
 - If another deployment is running, wait for it.
 - A Lease counts as held until its `leaseDurationSeconds` have passed since it was last renewed:
   `--timeout` × (number of Helm releases + 2) seconds, and at least 300 seconds. After that,
-  the next run takes it over without a flag.
+  the next run takes it over without a flag. A Lease that names a holder but has no readable
+  renewal time or no duration counts as held until you take it over.
 - If the run that the message names is one you know to be dead, take the Lease over. If it is another run,
   wait for it; `--force-unlock` does not ask who holds the Lease:
 
