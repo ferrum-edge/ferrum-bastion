@@ -1139,8 +1139,8 @@ pub fn last_history_entry(state: &StateDir, stack: &str, env: &str) -> Result<Op
 }
 
 /// Pass every entry of the environment's history to `f`, oldest first, reading one line at a
-/// time. A line that is not JSON (one cut off while it was appended) is left out; a file that
-/// is not UTF-8 is an error, whichever line it is on.
+/// time. Of a line that is not JSON (one cut off while it was appended), only the
+/// [`entries_after_a_cut`] count; a file that is not UTF-8 is an error, whichever line it is on.
 fn for_each_history_entry(
     state: &StateDir,
     stack: &str,
@@ -1163,10 +1163,27 @@ fn for_each_history_entry(
         if n == 0 {
             return Ok(());
         }
-        if let Ok(e) = serde_json::from_str(&line) {
-            f(e);
+        match serde_json::from_str(&line) {
+            Ok(e) => f(e),
+            Err(_) => entries_after_a_cut(&line).into_iter().for_each(&mut f),
         }
     }
+}
+
+/// The complete entries at the end of a damaged line: Bastion 1.6.0 and older appended the next
+/// entry directly to one that was cut off.
+fn entries_after_a_cut(line: &str) -> Vec<Value> {
+    let entries = |(at, _)| {
+        let all = serde_json::Deserializer::from_str(&line[at..]).into_iter::<Value>();
+        let all: Vec<Value> = all.collect::<std::result::Result<_, _>>().ok()?;
+        // Not an object inside the entry that was cut off.
+        all.iter()
+            .all(|e| e["kind"] == "HistoryEntry")
+            .then_some(all)
+    };
+    line.match_indices('{')
+        .find_map(entries)
+        .unwrap_or_default()
 }
 
 /// The latest runs of one or more environments: what sorting [`without_finished_starts`] of all
@@ -2145,6 +2162,31 @@ mod tests {
             append(entry("r3", "failed"));
             let text = std::fs::read_to_string(&p).unwrap();
             assert_eq!(text.lines().count(), 4, "{text}");
+        }
+        // Bastion 1.6.0 left no line break: what follows the cut is read all the same, and an
+        // object that is whole inside the entry cut off is no entry.
+        let started = crate::util::canonical_json(&entry("r3", RUN_STARTED));
+        let in_steps = whole.find("},{").unwrap() + 1;
+        for (cut, next, kept) in [
+            (
+                &whole[..whole.len() / 2],
+                started.as_str(),
+                &["r1", "r3"][..],
+            ),
+            (&whole[..in_steps], &started, &["r1", "r3"]),
+            (&whole, &started, &["r1", "r2", "r3"]),
+            (&whole[..in_steps], "", &["r1"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = StateDir::new(dir.path());
+            append_history(&state, "s", "staging", &entry("r1", "succeeded")).unwrap();
+            let p = state.history_file("s", "staging");
+            let first = std::fs::read_to_string(&p).unwrap();
+            std::fs::write(&p, format!("{first}{cut}{next}\n")).unwrap();
+            let history = read_history(&state, "s", "staging").unwrap();
+            assert_eq!(history.iter().map(run_id_of).collect::<Vec<_>>(), kept);
+            let gaps = promotion_gaps(&state, "s", "staging", &sources(&["a"], false), "sha256:x");
+            assert_eq!(gaps.unwrap().is_empty(), next.is_empty());
         }
     }
 

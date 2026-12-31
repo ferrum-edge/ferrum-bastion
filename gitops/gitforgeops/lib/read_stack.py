@@ -138,6 +138,8 @@ def edge_namespaces(envs, stack_level):
         name = safe("environment", env.get("name"))
         if not name or name in by_name:
             fail("spec.environments[] must have distinct names")
+        if env.get("inherits", "") is None:
+            fail(f"environment {name}: inherits has no value")
         by_name[name] = env
     out = {}
     for name in by_name:

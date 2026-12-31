@@ -10,21 +10,29 @@ All notable changes to this project are documented here. The format follows
 
 - A run recorded after a history entry that was cut off (the earlier run was killed, or the disk was full, while it
   wrote) was lost together with that entry. If it was a deployment that never finished, the promotion check passed
-  without it. The new entry now starts on its own line.
-- A change of the external key of Nexus, or a move away from External Secrets, was treated as if Nexus had never been
-  deployed when `helm history` failed with any "not found", such as a missing credential plugin of the kubeconfig. Only
-  Helm's own `release: not found` counts now; every other failure stops with BST-6113.
+  without it. The new entry now starts on its own line, and an entry that an earlier version appended to a cut-off one
+  is read again. `history` can therefore show runs that were missing, and a promotion can be refused because of them
+  until its source environment is deployed and verified again.
+- Two things are allowed only while Nexus was never deployed: changing the reference to its external key, and going back
+  to External Secrets after a move away from them stopped halfway. Bastion took it as never deployed when `helm history`
+  failed with any "not found", such as a missing credential plugin of the kubeconfig, and when it succeeded without
+  telling (no revisions, which Helm also prints when it cannot decode them, or a status such as `unknown`). Only Helm's
+  own `release: not found`, or a history of nothing but failed and pending attempts, counts now; anything else stops
+  with BST-6113.
 - `pipelines/scripts/bastion-plan.sh` without `BASTION_STATE_DIR`, and `cloud-native/gcp/deploy.sh` without `--secret`,
   stopped with "unbound variable" in the Bash 3.2 of macOS.
 - When a generated TLS certificate of the Compose store had lost its key, a run that was cut off while it replaced the
   two files could leave the old certificate next to the new key, and every later deployment used them as a pair. The old
   certificate is now removed first. A complete pair is still reused as it is. If Edge reports that the two do not match,
   delete `edge-frontend-tls.crt` and `edge-frontend-tls.key` in the store and deploy again.
-- The unit that fetches the Key Vault secrets of an Azure fleet stored a cut-off value when the system accepted only a
-  part of a write. The script is in the custom data of the instances, so the next plan of a fleet with such secrets
-  shows a change of its scale set.
+- The unit that fetches Key Vault secrets on Azure (the scale set blueprint and the standalone VM of
+  `cloud-native/azure`) stored a cut-off value when the system accepted only a part of a write. The script is part of
+  the custom data, which Azure applies when it provisions an instance: the next plan of a fleet with `edge_secrets`
+  changes the model of the scale set, and existing instances get the fix only when they are reimaged, one batch at a
+  time ([how](terraform/blueprints/azure-vmss-fleet/README.md#upgrades)). A standalone VM gets it only when it is
+  created again from newly rendered custom data.
 - The GitForgeOps bootstrap accepted an environment that inherits itself or an unknown environment when that environment
-  names its own Edge namespace. The CLI refuses such a stack.
+  names its own Edge namespace, and an `inherits` without a value. The CLI refuses such a stack.
 - `onboard.sh` took `FERRUM_PROXY_HTTP_PORT=00` for a listener that a Compose target can provide. Like `0`, it disables
   the plaintext listener.
 

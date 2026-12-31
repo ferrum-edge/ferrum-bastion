@@ -109,6 +109,14 @@ class NamespaceTest(unittest.TestCase):
                 self.assertIn("environment prod: inherits a cycle or an unknown environment", done.stderr)
                 self.assertFalse((self.dir / "plan").exists())
 
+    def test_an_empty_inherits_is_refused_as_the_cli_does(self) -> None:
+        # BST-1001. `prod` has no namespace of its own, so without the refusal it silently gets the stack's.
+        for value in ("", " null", " ~"):
+            with self.subTest(value=value):
+                done = self.plan_of(f"    - name: prod\n      inherits:{value}\n" + TARGETS)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("environment prod: inherits has no value", done.stderr)
+
     def test_the_namespace_of_all_requested_environments_is_accepted(self) -> None:
         for name, environments in OVERRIDES.items():
             with self.subTest(override=name):

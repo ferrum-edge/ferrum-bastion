@@ -253,6 +253,9 @@ const LEASE_RELEASE: &[&str] = &["kubectl", "delete", "--raw"];
 /// Ownership labels of shop/staging (render contract section 7).
 const OWNED: &str = r#"{"bastion.ferrumedge.com/environment":"staging","bastion.ferrumedge.com/ownership":"managed","bastion.ferrumedge.com/stack":"shop"}"#;
 
+/// In [`Cluster::helm_history`]: the release was never installed. Helm fails with this, not with `[]`.
+const HELM_NO_RELEASE: &str = "Error: release: not found";
+
 /// A minimal stateful API server behind the fake kubectl: objects (kind, name) -> labels JSON,
 /// and the coordination Lease (a JSON object with metadata.resourceVersion).
 #[derive(Default)]
@@ -1225,6 +1228,9 @@ fn k8s_fake_on(cluster: &Shared) -> FakeRunner {
         let rel = after(&argv, "history", 1);
         let c = c.lock().unwrap();
         if let Some(h) = c.helm_history.get(rel) {
+            if h == HELM_NO_RELEASE {
+                return CommandOutput::failed(1, h);
+            }
             CommandOutput::ok(h)
         } else {
             CommandOutput::ok(r#"[{"revision":1,"status":"deployed"}]"#)
@@ -4943,10 +4949,12 @@ fn only_helms_own_answer_proves_that_nexus_was_never_deployed() {
         let upgraded = !find(&fake.calls(), &["helm", "upgrade"]).is_empty();
         (code, doc, upgraded)
     };
-    // What Helm prints without the credential plugin of the context, and for a host name or an
+    // What Helm prints without the credential plugin of the context, with one that fails after it
+    // printed the same words for something of its own, and for a host name or an
     // API type that does not exist.
     for stderr in [
         "Error: kubernetes cluster unreachable: Get \"https://k8s.example.com/version\": getting credentials: exec: executable aws not found\n\nIt looks like you are trying to use a client-go credential plugin that is not installed.\n",
+        "Error: release: not found\nError: kubernetes cluster unreachable: getting credentials: exec: executable aws failed with exit code 1\n",
         "Error: kubernetes cluster unreachable: dial tcp: lookup k8s.example.com: host not found\n",
         "Error: query: failed to query with labels: the server could not find the requested resource: not found\n",
     ] {
@@ -4958,6 +4966,26 @@ fn only_helms_own_answer_proves_that_nexus_was_never_deployed() {
             "{stderr}: {doc:#}"
         );
         assert!(!upgraded, "{stderr}: {doc:#}");
+    }
+    // Answers that show no deployment, and do not rule one out either.
+    for history in [
+        "",
+        "[]",
+        r#"[{"revision":1}]"#,
+        r#"[{"revision":1,"status":"unknown"}]"#,
+        r#"[{"revision":1,"status":"uninstalled"},{"revision":2,"status":"failed"}]"#,
+    ] {
+        let fake = k8s_fake_on(&cluster);
+        fake.ok(&["helm", "history", "ferrum-nexus"], history);
+        let (code, doc) = f.json(&fake, &["deploy", "--env", "staging"]);
+        assert_ne!(code, 0, "{history}: {doc:#}");
+        let text = doc.to_string();
+        assert!(
+            text.contains("BST-6113") && text.contains("helm history ferrum-nexus"),
+            "{history}: {doc:#}"
+        );
+        let calls = fake.calls();
+        assert!(find(&calls, &["helm", "upgrade"]).is_empty(), "{history}");
     }
     let (code, doc, upgraded) = deploy("Error: release: not found\n");
     assert_eq!(code, 0, "{doc:#}");
@@ -24591,7 +24619,7 @@ fn round32_eso_redeploy_unchanged_refuse_changed_and_failed_first_deploy() {
     c1.lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     c1.lock().unwrap().eso_auto_sync.insert(
         "ferrum-nexus-credentials".into(),
         json!({"secret-key": key_v1_b64}),
@@ -25439,7 +25467,7 @@ fn round33_eso_typo_recovery_slash_tuple_rebuild_verify_interrupted_migration_an
     c1.lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     let fix_fake = k8s_fake_on(&c1);
     let (code, doc) = f1.json(&fix_fake, &["deploy", "--env", "staging"]);
     assert_eq!(
@@ -26202,7 +26230,7 @@ fn round34_k8s_surviving_pvc_helm_precedence_failed_adopted_release_staged_file_
     c3.lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
 
     // Attempt migration to `file:` with matching key, but fail `helm upgrade ferrum-edge`!
     let file_staging = format!(
@@ -26261,7 +26289,7 @@ fn round34_k8s_surviving_pvc_helm_precedence_failed_adopted_release_staged_file_
     c3.lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     let mut raw: Value =
         serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
     // 4a: Ambiguous legacy string with slashes -> record loads (no BST-5013), deploy fails BST-6113.
@@ -27360,7 +27388,7 @@ fn round36_eso_persists_fp_pre_helm_recovers_invalid_first_key_and_honors_rollou
     c1.lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     c1.lock().unwrap().eso_auto_sync.insert(
         "ferrum-nexus-credentials".into(),
         json!({"secret-key": base64::engine::general_purpose::STANDARD.encode("too-short-key")}),
@@ -27928,7 +27956,7 @@ fn round37_eso_remap_waits_past_stale_invalid_secret_and_vm_target_binding() {
     c.lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     let short_b64 = base64::engine::general_purpose::STANDARD.encode("too-short");
     c.lock().unwrap().eso_auto_sync.insert(
         "ferrum-nexus-credentials".into(),
@@ -28836,7 +28864,7 @@ fn round38_eso_polling_bounded_deadline_and_resume_preserves_remap() {
         .lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     let short_b64 = base64::engine::general_purpose::STANDARD.encode("too-short-key");
     let valid_b64 = base64::engine::general_purpose::STANDARD
         .encode("round38-resumed-valid-eso-key-thirty-two-chars!!");
@@ -29389,7 +29417,7 @@ fn round39_cli_target_binding_detects_legacy_crds_outside_layout_and_resume_befo
         .lock()
         .unwrap()
         .helm_history
-        .insert("ferrum-nexus".into(), "[]".into());
+        .insert("ferrum-nexus".into(), HELM_NO_RELEASE.into());
     let short_b64 = base64::engine::general_purpose::STANDARD.encode("too-short-key");
     let valid_b64 = base64::engine::general_purpose::STANDARD
         .encode("round39-resumed-valid-eso-key-thirty-two-chars!!");
