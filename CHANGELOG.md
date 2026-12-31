@@ -48,7 +48,8 @@ All notable changes to this project are documented here. The format follows
 - The unit that fetches Key Vault secrets on Azure (the scale set blueprint and the standalone VM of
   `cloud-native/azure`) stored a cut-off value when the system accepted only a part of a write. The script is part of
   the custom data, which Azure applies when it provisions an instance: the next plan of a fleet with `edge_secrets`
-  changes the model of the scale set. Reimage the existing instances, one batch at a time, so that they get the fix
+  shows a change of the scale set's model. Apply it first, then reimage the existing instances, one batch at a time, so that
+  they get the fix
   ([how](terraform/blueprints/azure-vmss-fleet/README.md#upgrades)). A standalone VM gets it only when it is
   created again from newly rendered custom data.
 - The GitForgeOps bootstrap accepted an environment that inherits itself or an unknown environment when that environment
