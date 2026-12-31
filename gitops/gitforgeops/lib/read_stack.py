@@ -129,21 +129,27 @@ def safe(kind, value):
 
 
 def edge_namespaces(envs, stack_level):
-    """The Edge namespace of every environment: the nearest override along its `inherits` chain."""
+    """The Edge namespace of every environment: the nearest override along its `inherits` chain.
+
+    Like the CLI, this refuses a chain that is not valid also beyond that override.
+    """
     by_name = {}
     for env in envs:
         name = safe("environment", env.get("name"))
         if not name or name in by_name:
             fail("spec.environments[] must have distinct names")
+        if env.get("inherits", "") is None:
+            fail(f"environment {name}: inherits has no value")
         by_name[name] = env
     out = {}
     for name in by_name:
         seen, current, found = set(), name, None
-        while found is None and current is not None:
+        while current is not None:
             if current in seen or current not in by_name:
                 fail(f"environment {name}: inherits a cycle or an unknown environment")
             seen.add(current)
-            found = dig(by_name[current], "overrides", "products", "edge", "namespace")
+            if found is None:
+                found = dig(by_name[current], "overrides", "products", "edge", "namespace")
             current = safe("environment", by_name[current].get("inherits")) or None
         out[name] = safe("edge_namespace", found) or stack_level
         check_fleets(by_name[name], out[name])

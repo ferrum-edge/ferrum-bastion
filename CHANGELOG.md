@@ -17,6 +17,46 @@ All notable changes to this project are documented here. The format follows
 - The agent guide says how to handle CodeRabbit findings before a pull request is ready, and the
   dispatch skills and worker briefs point to it.
 
+### Fixed
+
+- A run recorded after a history entry that was cut off (the earlier run was killed, or the disk was full, while it
+  wrote) was lost together with that entry. If it was a deployment that never finished, the promotion check passed
+  without it. The new entry now starts on its own line, and the complete entries on a line that an earlier version
+  damaged this way are read again. `history` can therefore show runs that were missing, and a promotion can be refused
+  because of them until its source environment is deployed and verified again.
+- Three steps need a Helm history that shows no deployed Nexus: correcting the `externalSecret` mapping of
+  `nexusSecretKey` after a first attempt that never got as far as Nexus, returning to that mapping after a move to
+  another source was interrupted before Nexus was installed, and `destroy` of a first attempt whose synced key is not
+  usable. Bastion went on when `helm history` failed with any "not found", such as a missing credential plugin of the
+  kubeconfig, and when it succeeded without telling: no revisions, a status such as `unknown`, or only later ones (Helm
+  leaves out revisions that it cannot decode). Now it goes on only with Helm's own `release: not found`, or with a
+  history that starts at revision 1, has no gap and holds nothing but failed and pending attempts; anything else stops
+  with BST-6113, in `destroy` too. Bastion cannot notice when Helm leaves out only the last revisions. That Helm keeps
+  no history does not prove that Nexus never existed, so the other checks of these steps still apply. Moving the same
+  key between sources that Bastion can verify does not depend on this.
+- When the generated `ferrum-cp-grpc-tls` Secret was lost, a deployment that stopped between writing it again and
+  updating `ferrum-cp-grpc-ca` left data planes with the CA of the earlier chain, and later deployments kept it. A
+  deployment now replaces a `ferrum-cp-grpc-ca` of its own that does not hold the CA of `ferrum-cp-grpc-tls`. One that
+  holds it, alone or in a bundle, is kept, and a Secret that Bastion does not own is still refused. If you replaced the
+  certificate in `ferrum-cp-grpc-tls` by hand, put the new CA into its `ca.crt` too, or the next deployment brings the
+  old CA back. Restart data planes that do not connect afterwards.
+- `pipelines/scripts/bastion-plan.sh` without `BASTION_STATE_DIR`, and `cloud-native/gcp/deploy.sh` without `--secret`,
+  stopped with "unbound variable" in the Bash 3.2 of macOS.
+- When a generated TLS certificate of the Compose store had lost its key, a run that was cut off while it replaced the
+  two files could leave the old certificate next to the new key, and every later deployment used them as a pair. The old
+  certificate is now removed first. A complete pair is still reused as it is. If Edge reports that the two do not match,
+  delete `edge-frontend-tls.crt` and `edge-frontend-tls.key` in the store and deploy again.
+- The unit that fetches Key Vault secrets on Azure (the scale set blueprint and the standalone VM of
+  `cloud-native/azure`) stored a cut-off value when the system accepted only a part of a write. The script is part of
+  the custom data, which Azure applies when it provisions an instance: the next plan of a fleet with `edge_secrets`
+  changes the model of the scale set. Reimage the existing instances, one batch at a time, so that they get the fix
+  ([how](terraform/blueprints/azure-vmss-fleet/README.md#upgrades)). A standalone VM gets it only when it is
+  created again from newly rendered custom data.
+- The GitForgeOps bootstrap accepted an environment that inherits itself or an unknown environment when that environment
+  names its own Edge namespace, and an `inherits` without a value. The CLI refuses such a stack.
+- `onboard.sh` took `FERRUM_PROXY_HTTP_PORT=00` for a listener that a Compose target can provide. Like `0`, it disables
+  the plaintext listener.
+
 ## [1.6.0] - 2026-12-30
 
 New stacks start on suite `2026.12.3`, the 1.6.0 releases of the Ferrum products.

@@ -118,6 +118,14 @@ impl LocalStore {
         }
         let g = crate::tls::generate(common_name, sans)?;
         create_dir_mode(&self.dir, 0o700)?;
+        // A certificate without its key goes first: were this run cut off between the two writes,
+        // the next one would take the old certificate and the new key for a pair.
+        match std::fs::remove_file(&crt) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(BastionError::io(crt.display(), e));
+            }
+            _ => {}
+        }
         // Leaf first, then the issuing CA: a complete chain for clients that pin the CA.
         let chain = format!("{}{}", g.cert_pem, g.ca_pem);
         write_atomic(&key, g.key_pem.expose().as_bytes(), Some(0o600))?;
@@ -475,6 +483,28 @@ mod tests {
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// The state in between two generations: a stored certificate is never next to a key that was
+    /// written after it, so a run cut off there leaves no pair that does not match.
+    #[test]
+    fn the_certificate_of_a_lost_key_is_gone_before_the_new_key_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path().join("secrets"));
+        let pair = || store.get_or_create_tls("cp", "cp", &["cp.example.com".to_string()]);
+        let first = pair().unwrap();
+        assert_eq!(pair().unwrap(), first, "a complete pair is kept");
+        let (crt, key) = (store.dir.join("cp.crt"), store.dir.join("cp.key"));
+        // The write of the new key fails.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::create_dir(&key).unwrap();
+        pair().unwrap_err();
+        assert!(!crt.exists());
+        std::fs::remove_dir(&key).unwrap();
+        let second = pair().unwrap();
+        assert_ne!(second.0, first.0);
+        assert_ne!(second.1, first.1);
+        assert_eq!(pair().unwrap(), second);
     }
 
     #[test]

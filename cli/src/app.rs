@@ -4077,7 +4077,10 @@ enum LiveValues {
 
 fn live_release_values(ex: &Executor, tc: &TargetCtx, release: &str) -> Result<LiveValues> {
     let what = format!("helm get values {release}");
-    let o = match ex.probe_pub(&tc.helm(&["get", "values", release, "--output", "json"])) {
+    let o = match ex.probe_pub(
+        &tc.helm(&["get", "values", release, "--output", "json"])
+            .env("HELM_DEBUG", "false"),
+    ) {
         Ok(o) => o,
         // No helm at all, or an interrupt: the command cannot go on.
         Err(e) if e.exit == Exit::MissingDependency || e.code == "BST-6005" => return Err(e),
@@ -4090,9 +4093,7 @@ fn live_release_values(ex: &Executor, tc: &TargetCtx, release: &str) -> Result<L
         )));
     }
     if !o.success() {
-        // Helm's own answer, not another "not found" (a kube context, a host name).
-        let absent = |l: &str| l.trim().trim_start_matches("Error: ") == "release: not found";
-        return Ok(if o.stderr.lines().any(absent) {
+        return Ok(if exec::helm_release_not_found(&o.stderr) {
             LiveValues::NoRelease
         } else {
             LiveValues::Unread(format!(
@@ -7713,19 +7714,31 @@ fn destroy_kubernetes_locked(
         // an invalid (< 32 chars, BST-6112) or empty key and never reached `helm upgrade` (no
         // Helm release/history, no Deployment, no marker, no PVC, no recorded history/fingerprint),
         // so operators can cleanly destroy and recover without manual kubectl cleanup.
-        let pre_helm_invalid_eso_only = !owned_nexus_release
+        let unusable_eso_key_only = !owned_nexus_release
             && pre_uninstall_live_dep_secret.is_none()
             && owned_nexus_creds_confirmed_external
             && nexus_creds_eso_owned
             && !nexus_marker_owned
             && !rm.established_nexus_history
             && !rm.nexus_key_fingerprint_recorded
-            && matches!(ex.helm_nexus_ever_deployed(tc), Ok(false))
             && matches!(ex.nexus_has_pvc(tc), Ok(false))
             && match ex.read_k8s_nexus_secret_key_fp(tc, &l.namespace, "ferrum-nexus-credentials") {
                 Ok(None) => true,
                 Err(e) if e.code == "BST-6112" => true,
                 _ => false,
+            };
+        // Then only the Helm history tells such an attempt from a Nexus whose key was lost.
+        let pre_helm_invalid_eso_only = unusable_eso_key_only
+            && match ex.helm_nexus_ever_deployed(tc) {
+                Ok(ever_deployed) => !ever_deployed,
+                Err(e) => {
+                    a.act(
+                        name,
+                        "check whether Nexus was ever deployed: nothing was removed".into(),
+                        Err(e),
+                    );
+                    return false;
+                }
             };
         let established_ext_nexus = (owned_nexus_release
             || pre_uninstall_live_dep_secret.is_some()
