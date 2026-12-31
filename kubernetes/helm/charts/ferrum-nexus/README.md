@@ -1,7 +1,7 @@
 # ferrum-nexus (Bastion bridge chart)
 
-Deploys [Ferrum Nexus](https://github.com/ferrum-edge/ferrum-nexus) v1.6.0 (commit
-`b055ae5a71601ae84080957fa3ba19ae193ed171`), the developer portal for Ferrum Edge. Upstream
+Deploys [Ferrum Nexus](https://github.com/ferrum-edge/ferrum-nexus) v1.7.0 (commit
+`@@NEXUS_COMMIT@@`), the developer portal for Ferrum Edge. Upstream
 publishes **no image and no chart**: build the image from the tagged commit
 (`scripts/build-nexus-image.sh`) or supply your own, push it to your registry and pin its digest.
 Every environment variable the chart sets is read by upstream `server/src/config/index.ts` and is
@@ -58,7 +58,7 @@ check so an Edge outage never restarts Nexus.
 ## Upgrades and schema migrations (runbook)
 
 Nexus creates its schema only in an **empty** database and **refuses to start** when migrations are
-pending. Nexus 1.5.0 and 1.6.0 both have new ones. A new Nexus version with schema changes therefore needs:
+pending. Nexus 1.5.0 and 1.6.0 both have new ones, 1.7.0 has none. A new Nexus version with schema changes therefore needs:
 
 1. Stop Nexus: `kubectl -n <ns> scale deployment/ferrum-nexus --replicas=0` returns before the pod has ended. Wait
    until `kubectl -n <ns> get pods -l app.kubernetes.io/instance=<release>` finds none; a `Terminating` one still
@@ -66,13 +66,14 @@ pending. Nexus 1.5.0 and 1.6.0 both have new ones. A new Nexus version with sche
 2. Back up the Nexus database **and** the Edge database together, plus `secret-key` and
    `admin-jwt-secret`. This backup is the only way back.
 3. If the new Nexus version pairs with a newer Edge, upgrade Edge now, control planes before data planes.
-   Nexus 1.6.0 needs Edge 1.6.0, which changes no database of Edge 1.5.0, but migrates an older one when it starts.
+   Nexus 1.7.0 needs Edge 1.7.0, which changes no database of Edge 1.5.0 or 1.6.0, but migrates an older one when it
+   starts.
 4. Run the migration once from the **new** image with the same environment, e.g. a one-off Job
    or pod using the new digest, the same `NEXUS_DB_DRIVER` / `NEXUS_DB_URL` (or SQLite volume) and
    command `node server/dist/db/migrate-cli.js`. For PostgreSQL it takes an advisory lock and needs
    a direct (not transaction-pooled) connection.
 5. Check the ledger. It must list every migration of the new version with the state `applied`. `Schema ready` alone is
-   no proof: an older image prints it too. The queries are those of `ferrum-nexus@v1.6.0 docs/operations.md`, "Schema and
+   no proof: an older image prints it too. The queries are those of `ferrum-nexus@v1.7.0 docs/operations.md`, "Schema and
    upgrades":
 
    | `database.driver` | Query |

@@ -6,8 +6,59 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - @@RELEASE_DATE@@
+
+New stacks start on suite `@@SUITE@@`, the 1.7.0 releases of the Ferrum products.
+
+**Before you update from 1.6.0:**
+
+- **Upgrade gateways with certain AI plugins soon.** In Edge 1.6.0 and older, one AI request can use up the memory of
+  the gateway, on a route with `ai_semantic_cache`, or with `ai_semantic_firewall` and request inspection
+  ([GHSA-7qw3-mh9h-85g8](https://github.com/ferrum-edge/ferrum-edge/security/advisories/GHSA-7qw3-mh9h-85g8)). Edge
+  1.7.0 has the fix, and only suite `@@SUITE@@` has Edge 1.7.0. A new Bastion alone does not change the gateway. Until
+  you upgrade, lower the request body limit on these routes.
+- **Run `ferrum-bastion lock` once per stack**, also when the stack stays on its suite, review and commit the result,
+  and deploy it. Every lock pins the Foundry and Nexus charts that Bastion maintains, and those changed, so the
+  commands that need a lock refuse one written by 1.6.0 (exit 3). With `promotesFrom`, production accepts the new lock
+  after staging deployed and verified it. On Kubernetes the next deployment restarts Foundry and Nexus, not PostgreSQL.
+- **An existing stack cannot move to suite `@@SUITE@@` yet.** `lock` refuses it (BST-2004); do not delete the lock to
+  get around that. Nobody has rehearsed this upgrade with Bastion. Stay on `2026.12.3`, which 1.7.0 supports.
+- **Azure: apply, then reimage.** The unit that fetches Key Vault secrets has a fix, which reaches only instances that
+  are provisioned anew. The next plan of an `azure-vmss-fleet` with `edge_secrets` shows a change of the scale set's
+  model. Apply it first, then reimage the instances, one batch at a time
+  ([how](terraform/blueprints/azure-vmss-fleet/README.md#upgrades)). Create a standalone VM of `cloud-native/azure`
+  again, from newly rendered custom data.
+- **Breaking:** a production deployment can be refused (BST-5103) because Bastion now reads runs in the history that
+  were lost before. Deploy and verify the environment that it promotes from again.
+- **Breaking:** a coordination Lease that names another run but has no duration now blocks `deploy` and `destroy`
+  (BST-5002). Check that no other run is active, then use `deploy --force-unlock`. Bastion always writes a duration.
+- **Breaking:** two changes of the secret behind `nexusSecretKey`, and `destroy` after a first attempt that failed
+  early, stop with BST-6113 when Helm's history does not show clearly that Nexus was never deployed. "Fixed" below has
+  the cases.
+
+**What the products of the new suite change:**
+
+- **Edge 1.7.0 changes only AI plugins.** Their rules read more of a request and an answer, such as cited sources, so
+  they can refuse or redact what 1.6.0 let through, and `ai_semantic_firewall` sends this text to its embedding
+  provider. `ai_tool_governor` now also decides about custom tools of the OpenAI Responses API. `ferrum-edge validate`
+  cannot see these changes. Bastion configures no AI plugin, but your own gateway configuration can: read the
+  [upgrade guide](docs/guides/upgrading.md#to-the-products-170-releases) first. Edge and Nexus have no database
+  migration from 1.6.0.
+- **Nexus 1.7.0 gives up on an email after five attempts** that ended without a recorded outcome, and marks it `failed`.
+  1.6.0 retried it without limit. The first start does this also for emails that 1.6.0 left in the queue.
+- **`ferrum-migrate` 1.7.0 refuses or reports settings that earlier versions lost without a word**, for example an NGINX
+  `include`, so `integrations/migration/onboard.sh` stops there more often (exit 4). Some NGINX routes no longer pass
+  WebSocket upgrades, and only the warning `nginx-websocket-unknown` in the report says so. Read the report also when
+  the script does not stop.
+- **A GitForgeOps repository made from the template of 1.6.0 or older updates to 1.7.0 in two pull requests**, because
+  the old dependency audit refuses the new `Cargo.lock`. GitForgeOps describes both in `docs/template-updates.md`.
+
 ### Added
 
+- Suite `@@SUITE@@`: Edge, Foundry, Nexus, GitForgeOps, Anvil, Alloy and Migration 1.7.0 with
+  `contracts-edge-1.7.0`. The older suites stay available.
+- The [upgrade guide](docs/guides/upgrading.md#to-the-products-170-releases) describes the move to the 1.7.0 products:
+  what the AI plugins of Edge newly read, and the way back without a restore.
 - Tests for the scripts of the pipeline templates (`bastion-plan.sh`, `bastion-deploy.sh`, `cluster-login.sh`), for the
   unit that fetches the Key Vault secrets of an Azure fleet, and for further failure cases of the CLI, the installer,
   the migration helpers and the GitForgeOps bootstrap.

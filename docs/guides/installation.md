@@ -36,7 +36,7 @@ your platform, the bundles and the signed list of checksums, verifies them, and 
 for your user. Any failure stops it before anything is extracted or run, and leaves your shell open:
 
 ```bash
-VERSION=1.6.0
+VERSION=1.7.0
 (
   set -eu
   case "$(uname -s)-$(uname -m)" in
