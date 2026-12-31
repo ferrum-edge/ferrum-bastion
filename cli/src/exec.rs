@@ -8190,13 +8190,15 @@ impl<'a> Executor<'a> {
                 Some(p) => p,
                 None => live_ca(&g.name)?,
             };
-            // A CA Secret of ours is kept when it holds the CA of the server Secret. One that does
-            // not is of an earlier chain: a run stopped between the writes of the two.
+            // A CA Secret of ours is kept when it holds the CA of the server Secret, whatever the
+            // line breaks of a bundle are. One that does not is of an earlier chain: a run stopped
+            // between the writes of the two.
+            let compact = |pem: &str| pem.split_whitespace().collect::<String>();
             if owner == LiveOwner::Ours
                 && !is_fresh
                 && (tls_owner != LiveOwner::Ours
                     || ca_pem.trim().is_empty()
-                    || live_ca(ca)?.contains(ca_pem.trim()))
+                    || compact(&live_ca(ca)?).contains(&compact(&ca_pem)))
             {
                 record(false, ca);
                 continue;

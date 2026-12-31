@@ -5053,9 +5053,13 @@ fn a_ca_secret_of_an_earlier_grpc_chain_is_repaired() {
     let b64 = base64::engine::general_purpose::STANDARD;
     let pem = |d: &Value| b64.decode(d["ca.crt"].as_str().unwrap()).unwrap();
     let bundle = json!({"ca.crt": b64.encode([pem(&old), pem(&server)].concat())});
-    set(CA, bundle.clone());
-    deploy();
-    assert_eq!(get(CA), bundle);
+    let text = String::from_utf8([pem(&old), pem(&server)].concat()).unwrap();
+    let crlf = json!({"ca.crt": b64.encode(text.replace('\n', "\r\n"))});
+    for kept in [bundle, crlf] {
+        set(CA, kept.clone());
+        deploy();
+        assert_eq!(get(CA), kept);
+    }
     set(CA, old.clone());
     set(SERVER, json!({"tls.crt": "", "tls.key": ""}));
     deploy();
